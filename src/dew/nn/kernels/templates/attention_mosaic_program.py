@@ -323,10 +323,10 @@ class Tiles:
     (`transposed_swizzles`), where its family reads operands from registers: a load one instruction's depth
     of them (`Family.rhs_fragment_depth`), not a wide swizzle tile's, a wide stage's bandwidth traded for
     registers (ET-CENSUS80: a 64 x 192 forward's keys at the widest 162 of its 291 registers)."""
-    shared: tuple[int, int] | None = dataclasses.field(default=None, repr=False)
+    shared: tuple[int, int] | None = None
     """A rewalk's parent's query and key row multiples (`relaunch`), the operands both walks read being
-    padded once to them; None for a launch of its own operands. Not in the kernel's name: the launch's
-    program is its own tiles', its operands' extents its call's."""
+    padded once to them; None for a launch of its own operands. Part of its identity, as its extents are:
+    a rewalk and a standalone config of its tiles pad a call apart (`report`'s caller digests)."""
 
     def __post_init__(self):
         if self.stages < 2:

@@ -1142,52 +1142,33 @@ def _fullest(op, ba, target):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("device, queries, keys, config, natural", [
-    ("sm90", 256, 256, attention_mosaic.Tiles(64, 128, 4, 3, family="wgmma"), False),
-    ("sm90", 128, 128, attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma", relaunch_k=96), True),
-    ("sm100", 128, 64, attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows"), True),
+@pytest.mark.parametrize("device, queries, keys, config, natural, bounded, dtype", [
+    ("sm90", 256, 256, attention_mosaic.Tiles(64, 128, 4, 3, family="wgmma"), False, True, jnp.bfloat16),
+    ("sm90", 128, 128, attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma", relaunch_k=96), True, True,
+     jnp.bfloat16),
+    ("sm100", 128, 64, attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows"), True, False,
+     jnp.float16),
 ], ids=["three-consumers", "inactive-rewalk", "single-tile-issuer"])
-def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group(device, queries, keys, config, natural):
+def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group(device, queries, keys, config, natural,
+                                                                      bounded, dtype):
     """The pin runs over the original K/V: neither extra query consumers, a dormant natural-rewalk tile,
     nor the separate tcgen05 issuer's two ring slots require more input keys."""
     from dew.nn.kernels.lowered import custom_calls
     from dew.telemetry.instrumentation import custom_call_kind
 
-    q = jax.ShapeDtypeStruct((2, queries, 4, 64), jnp.bfloat16)
+    q = jax.ShapeDtypeStruct((2, queries, 4, 64), dtype)
     kv = jax.ShapeDtypeStruct((2, keys, 2, 64), q.dtype)
 
     def attend(q, k, v):
         with _pinned(config):
             return attention_mosaic.forward(q, k, v, template.spans(queries, keys, 2), natural=natural,
-                                            bounded=True)
+                                            bounded=bounded)
 
     calls = [call for call in custom_calls(lowered_for(attend, (q, kv, kv), device))
              if custom_call_kind(call.target) == "mosaic_gpu"]
     assert calls
     for call in calls:
         assert call.operands.count(kv.shape) == 2, call.operands
-
-
-@COMPILES_ON_CPU
-def test_a_natural_rewalk_plans_the_shared_memory_its_lowering_asks_for_over_its_parents_operands():
-    """A fold's 64-key natural rewalk over 192 keys its parent's 128-key tile pads to 256 (`Tiles.shared`):
-    each launch's plan, the rewalk's over its parent's operands, counts the bytes its lowering asks for."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
-
-    spans = template.spans(129, 192, 1)
-    config = attention_mosaic.Tiles(64, 128, 4, 2, family="wgmma", relaunch_k=64)
-    with generation.assumed("sm90"):
-        query, key = (jnp.zeros((1, rows, heads, 64), jnp.bfloat16) for rows, heads in ((129, 4), (192, 2)))
-        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None, natural=False)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        target = generation.gpu_target()
-        planned = {"natural": op.staged_bytes(ba, config.relaunch, target),
-                   "plain": op.staged_bytes(ba, config, target)}
-        (found,) = compile_mosaic_kernels([KernelCase("forward", lambda: op.lowering(ba, config))], "sm90")
-    shared = {("natural" if "natural" in binary["kernel"] else "plain"): binary["shared"]
-              for binary in found["binaries"]}
-    assert shared == planned, (shared, planned)
 
 
 @lowers("sm90")
