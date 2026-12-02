@@ -1686,7 +1686,7 @@ def _compile_phases(
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         if not tokens:
-            _updates_aligned(source.ends, batches, partition.window)
+            _updates_aligned(source.ends, batches, partition.window, [loaded.device for loaded, _ in built])
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
             return StepPhases(readers, source.ends, batches=batches,
@@ -1791,15 +1791,19 @@ def _stamped(staged: _Staged, members: Mapping[str, str]) -> _Staged:
     return dataclasses.replace(staged, build=dataclasses.replace(staged.build, stamped=frozenset(members)))
 
 
-def _updates_aligned(ends: Sequence[int | None], batches: Sequence[int], window: int = 1) -> None:
-    """Refuse phases on the step clock where one whose batch differs from the one before it begins inside
-    an update of `window` steps (`DataPartition.window`): an update pools one batch's microbatches, so the
-    run would drop the part of the update read in the batch before it (`Trainer._staged`)."""
+def _updates_aligned(ends: Sequence[int | None], batches: Sequence[int], window: int = 1,
+                     devices: Sequence[tuple[DeviceStep, ...]] = ()) -> None:
+    """Refuse phases on the step clock where one whose batch or device steps (`devices`, each phase's,
+    told apart by their objects) differ from the one before it begins inside an update of `window` steps
+    (`DataPartition.window`): an update pools one batch's microbatches, through one program's steps, so
+    the run would drop the part of the update read in the batch before it (`Trainer._staged`)."""
+    steps = [tuple(map(id, held)) for held in devices] or [()] * len(batches)
     for index, (until, batch, after) in enumerate(zip(ends, batches, batches[1:], strict=False)):
-        if after != batch and until is not None and until % window:
-            raise ValueError(f"phase {index + 1} reads batches of {after} rows after phase {index}'s "
-                             f"{batch}, from step {until}, inside an update of {window} steps, which pools "
-                             f"one batch's microbatches; end phase {index} at a multiple of {window} steps")
+        if (after != batch or steps[index + 1] != steps[index]) and until is not None and until % window:
+            raise ValueError(f"phase {index + 1} begins at step {until}, inside an update of {window} steps, "
+                             f"reading batches of {after} rows after phase {index}'s {batch}, or through "
+                             "other device steps; an update pools one batch's microbatches through one "
+                             f"program's steps: end phase {index} at a multiple of {window} steps")
 
 
 def _skipping(staged: _Staged, consumed: Mapping[str, _Trained], pipeline: Pipeline,

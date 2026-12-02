@@ -404,16 +404,16 @@ class HostRun:
         return stepped
 
     def windowed(self, current: TrainState, batch: Batch) -> TrainState:
-        """`current` with the window its step reads: the one built with the step at a run's first, a
-        ramp's stage's built afresh where its window replays other shapes (`builds_window`)."""
+        """`current` with the window its step reads: the one built with the step at a run's first, one
+        built afresh where its window replays other shapes, a ramp's stage's or a phase's of other device
+        steps (`builds_window`)."""
         stepping, window, split = self.stepping, self.window, self.split
         if window > 1 and current.accumulation is None and self.empty is not None:
             empty, self.empty = self.empty, None
             return dataclasses.replace(current, accumulation=empty,
                                        window_size=jax.device_put(np.int32(window)))
-        if window > 1 and (current.accumulation is None or (
-                (stepping.shape.ramp or stepping.shape.stage_starts)
-                and not current.accumulation.replays(self.prepared.accumulation))):
+        if window > 1 and (current.accumulation is None
+                           or not current.accumulation.replays(self.prepared.accumulation)):
             # The window, and with it the split, the state's from here on, as a device step's.
             return dataclasses.replace(
                 stepping.initialize_accumulation(current, microbatch_shapes(batch, split), self.shapes,
