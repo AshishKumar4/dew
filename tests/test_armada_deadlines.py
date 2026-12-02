@@ -6,6 +6,7 @@ import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -283,6 +284,26 @@ def test_a_task_says_each_red_row_last_where_armada_keeps_its_tail(ci, tmp_path,
     assert "the sum is wrong" in said[red + 1] and "  | ..." in said[red:]
 
 
+ABORTS = """import ctypes, os
+
+
+class Found(ctypes.Structure):
+    _fields_ = [("file", ctypes.c_char_p), ("base", ctypes.c_void_p), ("symbol", ctypes.c_char_p),
+                ("address", ctypes.c_void_p)]
+
+
+def test_aborts():
+    print('before the abort')
+    os.write(2, b'F1201 a native library: the reason it aborts\\n')
+    libc, found = ctypes.CDLL(None), Found()
+    assert libc.dladdr(ctypes.cast(libc.abort, ctypes.c_void_p), ctypes.byref(found))
+    os.write(2, f'abort at {found.address:#x} in {found.file.decode()} loaded at {found.base:#x}\\n'.encode())
+    os.abort()
+"""
+"""A test that aborts, having written a native library's fatal line and where the dynamic loader holds abort (the
+file, its load base, abort's address: dladdr's) to its stderr."""
+
+
 def test_a_pytest_a_signal_ends_keeps_its_whole_output_and_its_native_stacks(ci, tmp_path, monkeypatch):
     """A pytest an abort ends (a native library's, here os.abort) keeps its whole output and its processes'
     native stacks among the task's artifacts, named on its red row, so the cause is read from what it left
@@ -293,9 +314,7 @@ def test_a_pytest_a_signal_ends_keeps_its_whole_output_and_its_native_stacks(ci,
     scratch.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     interpreter(tmp_path, "3.12")
-    written(tmp_path, {"test_any.py": "import os\n\n\ndef test_aborts():\n    print('before the abort')\n"
-                                      "    os.write(2, b'F1201 a native library: the reason it aborts\\n')\n"
-                                      "    os.abort()\n"})
+    written(tmp_path, {"test_any.py": ABORTS})
     ci.task("3.12", ["tests/test_any.py"], "", tmp_path / "aborted.json", 30.0, cache="off")
     [aborted] = json.loads((tmp_path / "aborted.json").read_text())["rows"]
     assert (aborted["exitCode"], aborted.get("signal")) == (1, 6)
@@ -310,10 +329,38 @@ def test_a_pytest_a_signal_ends_keeps_its_whole_output_and_its_native_stacks(ci,
     # read through /proc while the handler held the process, a native library's fatal message among it (train
     # 1583, 2026-12-01: an XLA worker's abort left faulthandler's stacks alone).
     assert "before the abort" in natives and "F1201 a native library: the reason it aborts" in natives
+    # Every native frame located with its file's GNU build ID, so a frame read as ??? is symbolized after the run
+    # (row 15042): abort's own frame lies in the file the dynamic loader says holds abort, at the base it loaded
+    # that file, its offset within abort's code.
+    loader = re.search(r"abort at (0x[0-9a-f]+) in (\S+) loaded at (0x[0-9a-f]+)\n", natives)
+    frame = re.search(r"#\d+ (0x[0-9a-f]+) (\S+) base (0x[0-9a-f]+) offset (0x[0-9a-f]+) build-id ([0-9a-f]{16,})  "
+                      r"(?:__GI_)?abort\n", natives)
+    assert loader and frame, natives
+    entry, loaded, base, offset = (int(text, 16) for text in (loader[1], loader[3], frame[3], frame[4]))
+    assert os.path.realpath(frame[2]) == os.path.realpath(loader[2]) and base == loaded
+    assert entry - loaded <= offset < entry - loaded + 0x1000
     assert not list(scratch.glob("dew-capture-*"))
     # The row says its capture was armed and the stacks were read: what the land queue publishes a red that
     # does not repeat on (bible §88).
     assert (aborted["capture"], aborted["natives"]) == ("armed", "read")
+
+
+def test_a_files_gnu_build_id_is_read_from_its_note_segment(ci, tmp_path):
+    """The build ID a frame's offset is symbolized against is the file's NT_GNU_BUILD_ID note, read from its
+    PT_NOTE segment past a note of another kind; a file with none says none, and one not an ELF says so."""
+    def elf(*notes: tuple[int, bytes]) -> bytes:
+        segment = b"".join(struct.pack("<III", 4, len(desc), kind) + b"GNU\0" + desc for kind, desc in notes)
+        header = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56,
+                                                                    1, 0, 0, 0)
+        return header + struct.pack("<IIQQQQQQ", 4, 4, 120, 0, 0, len(segment), len(segment), 4) + segment
+
+    build = bytes(range(7, 27))
+    for name, data, said in (("built.so", elf((5, bytes(8)), (3, build)), build.hex()),
+                             ("unbuilt.so", elf((5, bytes(8))), "none"),
+                             ("text.so", b"not an ELF file at all, longer than its header" * 2,
+                              "unread (not a 64-bit little-endian ELF)")):
+        (tmp_path / name).write_bytes(data)
+        assert ci.natives.build_id(str(tmp_path / name)) == said
 
 
 def test_a_red_whose_capture_could_not_be_armed_says_why(ci, tmp_path, monkeypatch):
