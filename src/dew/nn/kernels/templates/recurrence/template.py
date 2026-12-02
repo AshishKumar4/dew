@@ -900,12 +900,11 @@ class Mosaic(base.Template[mainloop.Tiles]):
         launches = self.launches(ba, joined, target, backward=True)
         owned = _owners(spilled, launches)
         narrowest = family.narrowest_columns(jnp.bfloat16)
-        stepping = {launch.name: launch.block for launch in launches
-                    if launch.name in owned and launch.block is not None and launch.block // 2 >= narrowest}
-        if not stepping:
+        blocks = {launch.name: launch.block for launch in launches
+                  if launch.name in owned and launch.block is not None}
+        keys = joined.keys.halved(blocks, narrowest)
+        if keys is None:
             return None
-        keys = joined.keys.halved(stepping, narrowest)
-        assert keys is not None, "every launch stepping walks past the narrowest block"
         # Its narrowed blocks alone: every other cap, its forward's tiles too, as `joined` has them.
         return dataclasses.replace(joined, keys=keys)
 
