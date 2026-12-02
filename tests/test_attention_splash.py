@@ -296,18 +296,22 @@ def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(
     k = jnp.zeros((batch, keys, heads, width), q.dtype)
     v = k.at[..., 0].set(jnp.asarray(np.ldexp(pos[None, :, None], v_exp[:, None, :]), q.dtype))
     dy = q.at[..., 0].set(jnp.asarray(np.ldexp(cot[None, :, None], do_exp[:, None, :]), q.dtype))
-    bias = jnp.zeros((1, 1, queries, keys) if shared else (batch, heads, queries, keys), q.dtype)
+    # Distinguish a read at (q,k) from its transpose, but keep each score equal: side * side is 1.
+    signs = np.where((np.arange(queries)[:, None] + 2 * np.arange(keys)) % 5 < 2, -1., 1.)
+    bias = jnp.asarray(np.broadcast_to(signs, (1, 1, queries, keys) if shared else (batch, heads, queries, keys)),
+                       q.dtype)
     spans = template.spans(queries, keys, batch, lengths=jnp.asarray(lengths))
 
     def pull(q, k, v, bias, dy):
-        hooks = template.Hooks(score=Hook(template.Biased(None), (Side(bias, template.Kind.TILE),)))
+        hooks = template.Hooks(score=Hook(lambda s, q, k, dense: s + dense * dense,
+                                         (Side(bias, template.Kind.TILE),)))
         if banded:
             # Band column 256 is key zero; its first half must remain unwritten.
             band = jnp.zeros((batch, heads, queries, 512), bias.dtype)
             origins = jnp.full((batch, 1, queries), -256, jnp.int32)
             sides = (Side(bias, template.Kind.TILE), Side(band, template.Kind.BAND),
                      Side(origins, template.Kind.QUERY))
-            hooks = template.Hooks(score=Hook(lambda s, q, k, dense, stripe, origin: s + dense + 2 * stripe,
+            hooks = template.Hooks(score=Hook(lambda s, q, k, dense, stripe, origin: s + dense*dense + 2*stripe,
                                               sides))
         _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, interpret=True,
                                             residuals=template.Kept.SPLIT)
@@ -316,10 +320,11 @@ def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(
 
     with generation.assumed("v5e", interpreted=True):
         got = jax.jit(pull)(q, k, v, bias, dy)
-    # Logits are all zero and visible values have zero mean, so dS = dO·V / length on each live key.
+    # Scores are equal and visible values have zero mean, so dS = dO·V / length on each live key.
     by_head = np.ldexp(cot[:, None] * pos[None, :], (v_exp + do_exp)[:, :, None, None])
     by_head *= (np.arange(keys) < lengths[:, None])[:, None, None, :] / lengths[:, None, None, None]
-    expected = by_head.sum(axis=(0, 1), keepdims=True) if shared else by_head
+    dense_grad = by_head * (2 * signs)
+    expected = dense_grad.sum(axis=(0, 1), keepdims=True) if shared else dense_grad
     np.testing.assert_array_equal(got[0], jnp.asarray(expected, q.dtype))
     if banded:
         expected_band = np.zeros((batch, heads, queries, 512))

@@ -1246,8 +1246,8 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
     operation takes (jax 0.11.2's layout inference finds none for a `[64, 1]` or `[1, 64]` array's convert or
     compare, a lowering probe for an H100), so a hook that reshapes or indexes an axis fails to lower here,
     never silently; a pointwise hook is the same function of either. A score tile whose rows are its keys
-    (`keys_first`, `[bk, bq]`) reads a tile parameter's entries from its keys-first copy `[B, H, Kp, Qp]`. A
-    walk's `held` value of it (`held_params`), where it holds one, is the tile's, its vector broadcast along
+    (`keys_first`, `[bk, bq]`) reads the dense side from its physical K×Q copy, or transposes the
+    selected Q×K tile locally on TPU. A walk's `held` value of it (`held_params`) is its vector broadcast along
     the tile's rows; a step's `slot` of it where it rides the walk's stream (`score_streams`), the tile's
     share of the slot from `at` (its rows' first and its columns'), a vector's along the tile's columns, the
     stream's axis. A band's (`Kind.BAND`) the tile at the keys' column of its query tile's band from their
@@ -1269,15 +1269,17 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
         return ref[head]
     if kind is not Kind.OUTPUT:
         row, head = shared_place(ref.shape, row, head)
-    # Its block at the tile's place along each of its axes (its `Kind`), a tile parameter's keys-first
-    # copy's keys before its queries.
-    laid = kind[:2] + kind[2:][::-1] if keys_first and kind is Kind.TILE else kind
+    # A TPU reads the original dense side in query order. Reorient the tile in VMEM, not the full input.
+    transposed = keys_first and kind is Kind.TILE
+    local = transposed and family.copies_tiled_rows
+    laid = kind[:2] + kind[2:][::-1] if transposed and not local else kind
     places = {"batch": row, "heads": head, "queries": pl.ds(first, queries), "keys": pl.ds(k_first, keys)}
     if column is not None:
         places["width"] = pl.ds(column, like.shape[-1])
     block = ref.at[axes.placed(laid, places)]
     if kind in (Kind.TILE, Kind.OUTPUT):
-        return family.tile_of(block)
+        value = family.tile_of(block)
+        return value.T if local else value
     # A query's or a key's along the tile's rows or its columns, as the tile lays its queries.
     along_rows = (kind is Kind.QUERY) != keys_first
     return (algebra.expand(family.rows_of(block), like) if along_rows
