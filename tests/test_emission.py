@@ -2273,13 +2273,14 @@ def _scan_requests(body, row, *inputs):
     (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
                  if "cost_estimate" in equation.params]
     with generation.assumed("sm90"):
-        return emission.work_of(kernel).global_reductions
+        work = emission.work_of(kernel)
+        return work.global_reductions, work.pair_reductions
 
 
 def test_an_unrolled_scan_prices_each_atomic_add_in_its_own_layout():
     """Two copies of one scan body add the same row, first at two words a lane and then one: on the pin's
-    fork the first trip's adds are `.v2.f32`, eight warp instructions of four requests each (32), the second's
-    scalar, eight warp stores of four sectors each (32)."""
+    fork the four warps each issue one `.v2.f32` (eight sectors) on the first trip and two scalar `.f32`
+    (four sectors each) on the second. The trips contribute to different issue rates."""
     row = jax.ShapeDtypeStruct((256,), jnp.float32)
     wide = plgpu.Layout.WG_STRIDED(row.shape, vec_size=2)
     narrow = plgpu.Layout.WG_STRIDED(row.shape, vec_size=1)
@@ -2293,7 +2294,7 @@ def test_an_unrolled_scan_prices_each_atomic_add_in_its_own_layout():
 
         lax.scan(add, plgpu.layout_cast(x_ref[...], wide), None, length=2, unroll=True)
 
-    assert _scan_requests(body, row, row, row) == 32 + 32
+    assert _scan_requests(body, row, row, row) == (32, 32)
 
 
 def test_two_calls_of_an_unrolled_scan_keep_their_operand_layouts():
@@ -2316,7 +2317,7 @@ def test_two_calls_of_an_unrolled_scan_keep_their_operand_layouts():
         added(o_ref, value, ones)
         added(o_ref, ones, value)
 
-    assert _scan_requests(body, row, row) == 4 * 32
+    assert _scan_requests(body, row, row) == (4 * 32, 0)
 
 
 @pytest.mark.parametrize(("start", "requests"), [(0, 32), (2, 36), (None, 36)])
@@ -2348,19 +2349,24 @@ def test_a_load_an_inlined_body_takes_holds_the_layout_its_arguments_state():
     row 14289's review)."""
     tile = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
 
-    def body(x_ref, o_ref):
-        loaded = x_ref[...]
+    def body(x_ref, o_ref, staged, ready):
+        plgpu.copy_gmem_to_smem(x_ref, staged, ready)
+        plgpu.barrier_wait(ready)
+        loaded = staged[...]
         plgpu.inline_mgpu(arg_types=(plgpu.Layout.WGMMA,))(lambda ctx, x: None)(loaded)
         plgpu.atomic_add(o_ref, loaded.astype(jnp.float32))
 
     launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 128), jnp.float32), grid=(1,),
-                          grid_names=("programs",), compiler_params=plgpu.CompilerParams())
+                          grid_names=("programs",), compiler_params=plgpu.CompilerParams(),
+                          scratch_types=[plgpu.SMEM(tile.shape, tile.dtype), plgpu.Barrier()])
+    lowered_for(launch, (tile,), "sm90")
     traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
     (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
                  if "cost_estimate" in equation.params]
-    # WGMMA's lanes span eight sectors per scalar warp store; the bf16 load's default spans sixteen.
+    # Each of four warps issues 32 vector stores; its lanes cover eight sectors per `.v2.f32`.
     with generation.assumed("sm90"):
-        assert emission.work_of(kernel).global_reductions == 256 * 8
+        work = emission.work_of(kernel)
+    assert (work.global_reductions, work.pair_reductions) == (0, 32 * 4 * 8)
 
 
 def test_an_inlined_bodys_results_hold_the_layouts_its_return_types_state():
