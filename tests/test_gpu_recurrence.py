@@ -388,6 +388,11 @@ def selective_cells() -> list[Cell]:
                functools.partial(selective_template.the_template_holds_its_hardest_regime, regime),
                target, mosaic=True, fault=NATIVE_ROUNDING)
           for target in ("sm90", "sm80") for regime in selective_template.REGIMES),
+        *(Cell(f"the unforked selective template holds deep-decay, bucket-cancellation and overflow-edge "
+               f"witnesses natively on an {target}",
+               selective_template.the_unforked_blocked_forward_holds_edge_cases,
+               target, mosaic=True, at_run=BITWISE)
+          for target in ("sm90", "sm80")),
     ]
 
 

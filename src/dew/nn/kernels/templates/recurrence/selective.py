@@ -3,15 +3,15 @@ channel and state, `h_t = exp(dt_t A) h_{t-1} + dt_t x_t B_t`, `y_t = C_t . h_t 
 (`dew.nn.mixers.mamba`'s `selective_scan`), which no chunk product computes: the decay between two tokens
 depends on the channel and the state together, so a chunk's pairs cost `C` times the scan's work.
 
-The forward's program holds a row's block of `block` channels, one a thread of its consumer warpgroup, each
-thread its channel's `N` states in registers, and walks the row's chunks in turn on its family's streams
-(`Family.walk`: TMA rings on sm90, `emit_pipeline` on sm80), a chunk's tokens one by one, B and C staged in
-fp32 (`STAGED`), its decays the hardware's `ex2.approx` as mamba_ssm's are, a forked call's libdevice's expf
-(`Scan.approx_math`, row 14282). Its output is staged a token at a time and stored a chunk at a time; with
-`entered`, each chunk's entering state too, which the backward starts its blocks from. The backward's program
-takes a row's channel, a warpgroup's threads over a block of its tokens, each state scanned across them
-(`templates.scan`), as mamba_ssm's backward does."""
-
+The unforked forward's program (`blocked_forward`, row 7878) takes a row and a channel across a warpgroup's
+threads over a block of tokens (`block_scan.blocked`), matching the backward's `[R, D, T]` layout so a
+training step transposes each operand once and skips the chunked forward's 40-CTA bottleneck; fp32 calls sum
+across states with Knuth TwoSum so narrow decays hold portable accuracy, while 16-bit calls sum directly. A
+forked call's forward (`forward`) holds a row's block of `block` channels on its family's streams
+(`Family.walk`: TMA rings on sm90, `emit_pipeline` on sm80), staging B and C in fp32 (`STAGED`), its decays
+libdevice's expf (`Scan.approx_math`, row 14282) where unforked calls take `ex2.approx` as mamba_ssm does.
+The backward's program takes a row's channel, a warpgroup's threads over a block of its tokens, each state
+scanned across them (`templates.scan`), as mamba_ssm's backward does."""
 import dataclasses
 import functools
 import math
@@ -70,6 +70,8 @@ class Scan:
     taking its state up from a slot of its table at its first token."""
     held: int = 0
     """A forked call's stored slots a row, each a document's final a later one takes up."""
+    forward_resident: int = 1
+    """The unforked blocked forward's resident programs per multiprocessor (`forward_programs`)."""
 
     @property
     def forked(self) -> bool:
@@ -130,32 +132,36 @@ alike, 3.2 of an A100's 10.4 instructions a token and state (scratch jsf9-expsas
 0.977x on a GH200 (M-JS-335, row 14282)."""
 
 
-def forward_scope(family: mosaic.Family, chunk: int, states: int, dtypes: tuple,
-                  packed: bool) -> resources.Scope:
-    """`forward`'s shared memory by lifetime at `chunk` tokens (`forward_allocations`), its streams where the
-    family states they live (`mainloop.allocation_scope`, `Family.lifetimes`), no reduction across warps."""
-    streams, allocations = forward_allocations(family, chunk, block_scan.THREADS, states, dtypes, packed)
+def forward_scratch(states: int) -> tuple:
+    """The unforked blocked forward's shared memory (`blocked_forward`): its log block scan's warp scratch
+    and one fp32 carried state per state dimension."""
+    return block_scan.log_scratch(), plgpu.SMEM((states,), jnp.float32)
+
+def forward_scope(family: mosaic.Family, chunk: int, states: int, dtypes: tuple, *,
+                  forked: bool = False) -> resources.Scope:
+    """The forward's shared memory by lifetime: `forward_scratch` for an unforked blocked forward, or
+    `forward_allocations` for a forked chunked forward at `chunk` tokens."""
+    if not forked:
+        return resources.Scope(program=forward_scratch(states), reduces=False)
+    streams, allocations = forward_allocations(family, chunk, block_scan.THREADS, states, dtypes)
     return mainloop.allocation_scope(family, streams, allocations, reduces=False)
 
 
-def forward_allocations(family: mosaic.Family, chunk: int, block: int, states: int, dtypes: tuple,
-                        packed: bool) -> tuple[dict, tuple]:
-    """`forward`'s shared memory at `chunk` tokens and `block` channels a program: its streams (a ring of two
-    chunks of `x` and `dt` in `dtypes`' x and dt dtypes, `B` and `C` in fp32 (`STAGED`) and, `packed`, the
-    resets; the parameters and the entering state once) and its output chunk and state row, which `Selective`
-    sizes its chunk by (`resources.shared_bytes`)."""
+def forward_allocations(family: mosaic.Family, chunk: int, block: int, states: int,
+                        dtypes: tuple) -> tuple[dict, tuple]:
+    """Forked `forward`'s shared memory at `chunk` tokens and `block` channels a program: its streams (a ring
+    of two chunks of `x` and `dt` in `dtypes`' x and dt dtypes, `B` and `C` in fp32 (`STAGED`); the parameters
+    and the entering state once) and its output chunk and state row, which `Selective` sizes its forked chunk
+    by (`resources.shared_bytes`)."""
     x_dtype, dt_dtype = dtypes
     blocks = {"x": ((chunk, block), x_dtype), "dt": ((chunk, block), dt_dtype),
               "b": ((chunk, states), STAGED), "c": ((chunk, states), STAGED)}
-    if packed:
-        blocks["resets"] = ((chunk, RESET_WIDTH), jnp.int8)
     once = {"parameters": ((states + PARAMETER_ROWS, block), jnp.float32),
             "entering": ((states, block), jnp.float32)}
     # Each tile read a row at a time, at a traced row: staged plain (`swizzling.UNSWIZZLED`).
     streams = {"walked": family.streams(blocks, 2, 1, swizzles=dict.fromkeys(blocks, swizzling.UNSWIZZLED)),
                "once": family.streams(once, 1, 1, swizzles=dict.fromkeys(once, swizzling.UNSWIZZLED))}
     return streams, (plgpu.SMEM((chunk, block), x_dtype), plgpu.SMEM((block,), jnp.float32))
-
 
 def _slot_at(row, slot, slots: int):
     """Row `row`'s slot `slot` of its `slots`, in range: one-based, a given slot's a chunk's load
@@ -229,21 +235,18 @@ def token_stage(h: list, rates: list, b_of: Callable[[int], jax.Array], step, va
 
 
 @tuning.lowered_once(("scan",))
-def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = ()):
-    """The scan's outputs from padded operands: `x`, `dt` `[R, T, D]`, `b`, `c` `[R, T, N]`, `parameters`
-    `[N + PARAMETER_ROWS, D]` fp32 (the rates `A` transposed, then the skip `D`), `state` `[R, N, D]`
-    fp32 and `resets` `[R, T, RESET_WIDTH]` int8 (a token's flag in every column; ignored unless
-    `scan.packed`). Returns `y` `[R, T, D]` in `x`'s dtype, the final state `[R, N, D]` fp32, with
-    `scan.entered` the entering state of each chunk opening a backward block `[R, chunks / opening, N, D]`
-    fp32 (`Scan.opening`; None without): every chunk's kept 64 times what 2048-token blocks of 32-token
-    chunks read (4.3 GB at Falcon 7B's step, 2970); and a forked call's stored slots `[R * held, N, D]`
-    fp32 (None without). A forked call's `table` (`scan.forked`) is its given states `[R * count, N, D]`
-    fp32 and the slot each token takes up and stores (`Forked.tokens`' loads and stores `[R, T]`), the walk
-    from a zero state."""
+def forward(x, dt, b, c, parameters, state, scan: Scan, table: tuple):
+    """The forked scan's outputs from padded operands: `x`, `dt` `[R, T, D]`, `b`, `c` `[R, T, N]`,
+    `parameters` `[N + PARAMETER_ROWS, D]` fp32 (the rates `A` transposed, then the skip `D`), `state`
+    `[R, N, D]` fp32, and its document `table` (given states `[R * count, N, D]` fp32 and `Forked.tokens`'
+    loads and stores `[R, T]`). Returns `y` `[R, T, D]` in `x`'s dtype, the final state `[R, N, D]` fp32,
+    with `scan.entered` the entering state of each chunk opening a backward block
+    `[R, chunks / opening, N, D]` fp32 (`Scan.opening`; None without), and its stored slots
+    `[R * held, N, D]` fp32 (None without)."""
+    assert scan.forked, "chunked `forward` serves forked scans alone (`blocked_forward` runs unforked)"
     family, chunk, block, states = scan.family, scan.chunk, scan.block, scan.states
-    # B and C staged as every thread reads them (`STAGED`), each thread a token's every state of both.
     b, c = b.astype(STAGED), c.astype(STAGED)
-    streams, allocations = forward_allocations(family, chunk, block, states, (x.dtype, dt.dtype), scan.packed)
+    streams, allocations = forward_allocations(family, chunk, block, states, (x.dtype, dt.dtype))
     out_type = [jax.ShapeDtypeStruct(x.shape, x.dtype),
                 jax.ShapeDtypeStruct((scan.rows, states, scan.channels), jnp.float32)]
     if scan.entered:
@@ -252,20 +255,17 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
     if scan.held:
         out_type.append(jax.ShapeDtypeStruct((scan.rows * scan.held, states, scan.channels), jnp.float32))
 
-    def entry(x_ref, dt_ref, b_ref, c_ref, parameters_ref, state_ref, resets_ref, *refs):
-        table_refs, (y_ref, final_ref, *outputs) = ((refs[:3], refs[3:]) if scan.forked else ((), refs))
+    def entry(x_ref, dt_ref, b_ref, c_ref, parameters_ref, state_ref, *refs):
+        table_refs, (y_ref, final_ref, *outputs) = refs[:3], refs[3:]
         entered_ref = outputs[:1] if scan.entered else []
         stored_ref = outputs[-1] if scan.held else None
         row, part = lax.axis_index("rows"), lax.axis_index("blocks")
         columns = pl.ds(part * block, block)
-        documents = (Documents(scan, *table_refs, stored=stored_ref, row=row, columns=columns, family=family)
-                     if scan.forked else None)
+        documents = Documents(scan, *table_refs, stored=stored_ref, row=row, columns=columns, family=family)
         # Each view the program's own columns, its steps down its rows (an sm80 pipeline's index map takes
         # no traced block index).
         views = {"x": (x_ref.at[row, :, columns], _down), "dt": (dt_ref.at[row, :, columns], _down),
                  "b": (b_ref.at[row], _down), "c": (c_ref.at[row], _down)}
-        if scan.packed:
-            views["resets"] = (resets_ref.at[row], _down)
         once_views = {"parameters": (parameters_ref.at[:, columns], _down),
                       "entering": (state_ref.at[row, :, columns], _down)}
 
@@ -287,10 +287,9 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
                                                    scan.interpret)
 
                 def step(index, slots, h, accumulators):
-                    if documents is not None:
-                        # A document beginning at the chunk's first token, its state the one the backward's
-                        # block opening here keeps.
-                        h = documents.taken(index * chunk, h)
+                    # A document beginning at the chunk's first token, its state the one the backward's
+                    # block opening here keeps.
+                    h = documents.taken(index * chunk, h)
                     if scan.entered:
                         @pl.when(index % scan.opening == 0)
                         def _():
@@ -298,20 +297,16 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
                             family.stored(list(h), [entered_ref[0].at[row, kept, n, columns]
                                                     for n in range(states)], smem=state_smem)
                     xs, dts, bs, cs = (slots[name] for name in ("x", "dt", "b", "c"))
-                    resets = slots["resets"] if scan.packed else None
 
                     def token(t, h):
-                        if documents is not None:
-                            h = documents.taken(index * chunk + t, h)
+                        h = documents.taken(index * chunk + t, h)
                         step_ = dts[t, :].astype(jnp.float32)
                         value = xs[t, :].astype(jnp.float32)
-                        kept = None if resets is None else 1.0 - resets[t, 0].astype(jnp.float32)
-                        h = token_stage(h, rates, lambda n: bs[t, n], step_, value, kept)
+                        h = token_stage(h, rates, lambda n: bs[t, n], step_, value, None)
                         c = [cs[t, n] for n in range(states)]
                         read = algebra.selective_read(h, c, skip, value)
                         out_smem[t, :] = read.astype(out_smem.dtype)
-                        if documents is not None:
-                            documents.kept(index * chunk + t, h, smem=state_smem)
+                        documents.kept(index * chunk + t, h, smem=state_smem)
                         return h
 
                     h = lax.fori_loop(0, chunk, token, h, unroll=UNROLLED)
@@ -337,10 +332,138 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
     launched = family.kernel(entry, out_type=tuple(out_type), grid=(scan.rows, scan.blocks),
                              grid_names=("rows", "blocks"), consumers=1, interpret=scan.interpret,
                              approx_math=scan.approx_math, name="selective_scan")
-    outs = launched(x, dt, b, c, parameters, state, resets, *table)
+    outs = launched(x, dt, b, c, parameters, state, *table)
     if not scan.entered:
         outs = (*outs[:2], None, *outs[2:])
     return tuple(outs) if scan.held else (*outs, None)
+
+FORWARD_CARRIED = ("x", "dt", "small_hi", "small_lo", "big_hi", "big_lo")
+"""Token vectors a blocked forward thread carries across its rolled state loop (`blocked_forward`), plus one
+for document resets (`packed`)."""
+
+FORWARD_STATE = ("B", "decay", "write", "state")
+"""Token vectors held inside one state turn of `blocked_forward` beside `FORWARD_CARRIED` (`C` loads after
+the scan, never overlapping `B`)."""
+
+FORWARD_SCALARS = {"addresses": 16, "block scan": 8, "state loop": 8}
+"""Scalar registers `blocked_forward` holds beside its token vectors."""
+
+
+def forward_registers(positions: int, *, packed: bool = False) -> int:
+    """Registers a `blocked_forward` thread holds at `positions` tokens a thread."""
+    vectors = len(FORWARD_CARRIED) + len(FORWARD_STATE) + int(packed)
+    return vectors * positions + sum(FORWARD_SCALARS.values()) + resources.CONTROL_REGISTERS
+
+
+def forward_programs(positions: int, target: generation.GpuTarget, *, packed: bool = False) -> int:
+    """Resident programs per multiprocessor for `blocked_forward` at `positions` tokens a thread."""
+    return max(1, backward_programs(forward_registers(positions, packed=packed), target))
+
+@tuning.lowered_once(("scan",))
+def blocked_forward(x, dt, b, c, parameters, state, resets, scan: Scan):
+    """Unforked selective scan forward over channels-leading operands (`x`, `dt` `[R, D, T]`, `b`, `c`
+    `[R, N, T]`, `parameters` `[N + PARAMETER_ROWS, D]` fp32, `state` `[R, N, D]` fp32, `resets` `[R, T]`
+    int8), `T` a multiple of `block_positions(T, scan.positions)`: launches one warpgroup per `(row, channel)`
+    to match `backward`'s layout and fill every SM (row 7878). Returns `(y [R, D, T], final [R, N, D] fp32,
+    entered [R, blocks, N, D] fp32 or None, None)`."""
+    rows, channels, length = x.shape
+    states, positions = b.shape[1], block_positions(length, scan.positions)
+    blocks = length // positions
+    interpret = scan.interpret
+    layout = block_scan.blocked(positions)
+    out_type = [jax.ShapeDtypeStruct(x.shape, x.dtype),
+                jax.ShapeDtypeStruct((rows, states, channels), jnp.float32)]
+    if scan.entered:
+        out_type.append(jax.ShapeDtypeStruct((rows, blocks, states, channels), jnp.float32))
+
+    def entry(x_ref, dt_ref, b_ref, c_ref, parameters_ref, state_ref, resets_ref, y_ref, final_ref, *rest):
+        entered_ref = rest[0] if scan.entered else None
+        exchanged, carried = rest[1:] if scan.entered else rest
+        row, channel = lax.axis_index("rows"), lax.axis_index("channels")
+        skip = parameters_ref[states, channel]
+
+        def load(ref):
+            return plgpu.load(ref, layout=layout, optimized=False).astype(jnp.float32)
+
+        for n in range(states):
+            carried[n] = state_ref[row, n, channel]
+
+        def block(k, carry):
+            span = pl.ds(k * positions, positions)
+            xs = load(x_ref.at[row, channel, span])
+            dts = load(dt_ref.at[row, channel, span])
+            reset_f = load(resets_ref.at[row, span]) if scan.packed else None
+
+            def _two_sum(acc_pair, addend):
+                hi, lo = acc_pair
+                total = hi + addend
+                delta = total - hi
+                err = (hi - (total - delta)) + (addend - delta)
+                return total, lo + err
+
+            def _add_rto(a, b):
+                """Round-to-odd sum of two fp32 values so a later addition rounds once without tie drift."""
+                u, e = _two_sum((a, jnp.float32(0.0)), b)
+                bits = lax.bitcast_convert_type(u, jnp.int32)
+                e_bits = lax.bitcast_convert_type(e, jnp.int32)
+                finite = (bits & jnp.int32(0x7F800000)) != jnp.int32(0x7F800000)
+                even = ((bits & jnp.int32(1)) == jnp.int32(0)) & (e != jnp.float32(0.0)) & (
+                    u != jnp.float32(0.0)) & finite
+                step = jnp.where((bits >= jnp.int32(0)) == (e_bits >= jnp.int32(0)),
+                                 jnp.int32(1), jnp.int32(-1))
+                return lax.bitcast_convert_type(jnp.where(even, bits + step, bits), jnp.float32)
+
+            def state_step(n, acc):
+                rate = parameters_ref[n, channel]
+                bs = load(b_ref.at[row, n, span])
+                log_d = jnp.multiply(dts, rate)
+                if reset_f is not None:
+                    log_d = jnp.where(reset_f != 0.0, jnp.float32(-1e9), log_d)
+                written = dts * xs * bs
+                entering = carried[n]
+                if entered_ref is not None:
+                    entered_ref[row, k, n, channel] = entering
+                h, leaving = block_scan.log_linear_scan(log_d, written, entering, exchanged,
+                                                        interpret=interpret)
+                carried[n] = leaving
+                term = h * load(c_ref.at[row, n, span])
+                # Split |term| > 2^110 into a 2^-16-scaled bucket and keep Knuth TwoSum compensation in both
+                # buckets for all dtypes so cancelling +-2^127 and BF16 [2^25, 1, -2^25, -1] sums stay exact.
+                is_big = jnp.abs(term) > jnp.float32(2.0 ** 110)
+                small_t = jnp.where(is_big, jnp.float32(0.0), term)
+                big_t = jnp.where(is_big, term * jnp.float32(2.0 ** -16), jnp.float32(0.0))
+                return _two_sum(acc[0], small_t), _two_sum(acc[1], big_t)
+
+            zeros = jnp.zeros((positions,), jnp.float32)
+            acc = lax.fori_loop(0, states, state_step, ((zeros, zeros), (zeros, zeros)))
+            (small_hi, small_lo), (big_hi, big_lo) = acc
+            scale_down, scale_up = jnp.float32(2.0 ** -16), jnp.float32(2.0 ** 16)
+            tiny = jnp.float32(jnp.finfo(jnp.float32).smallest_subnormal)
+            s_hi_raw = small_hi * scale_down
+            s_hi = jnp.where((small_hi != 0.0) & (s_hi_raw == 0.0),
+                             jnp.where(small_hi > 0.0, tiny, -tiny), s_hi_raw)
+            s_lo = small_lo * scale_down
+            low_hi, low_err = _two_sum((big_lo, jnp.float32(0.0)), s_hi)
+            low_rto = _add_rto(low_hi, _add_rto(low_err, s_lo))
+            u_hi, u_err = _two_sum((big_hi * scale_up, jnp.float32(0.0)), small_hi)
+            u_lo = _add_rto(_add_rto(big_lo * scale_up, small_lo), u_err)
+            state_sum = jnp.where(jnp.abs(big_hi) > jnp.float32(2.0 ** 110),
+                                  (big_hi + low_rto) * scale_up, u_hi + u_lo)
+            y = state_sum + skip * xs
+            plgpu.store(y_ref.at[row, channel, span], y.astype(y_ref.dtype), optimized=False)
+            return carry
+
+        lax.fori_loop(0, blocks, block, None)
+        for n in range(states):
+            final_ref[row, n, channel] = carried[n]
+
+    outs = mosaic.kernel(
+        entry, out_type=out_type, grid=(rows, channels), grid_names=("rows", "channels"), warpgroups=1,
+        interpret=interpret, family=scan.family.name,
+        compiled=mosaic.compiler_params(approx_math=scan.approx_math, resident=scan.forward_resident),
+        name="selective_scan", scratch=forward_scratch(states))(
+            x, dt, b, c, parameters, state, resets)
+    return (*outs, None) if scan.entered else (*outs, None, None)
 
 
 PARTIALS = 32
@@ -441,7 +564,8 @@ def backward_scratch(states: int, positions: int, *, forked: bool) -> tuple:
     (`block_scan.exchange_scratch`), its states' two rows and, `forked`, its documents' token rows
     (`DocumentsBack`: the states entered, the lasts, the two parts of `dm` and the `G` each first token
     takes)."""
-    scratch = (block_scan.scratch(), block_scan.exchange_scratch(positions),
+    scan_smem = block_scan.scratch() if forked else block_scan.log_scratch()
+    scratch = (scan_smem, block_scan.exchange_scratch(positions),
                plgpu.SMEM((2, states), jnp.float32))
     return (*scratch, plgpu.SMEM((5, positions), jnp.float32)) if forked else scratch
 
@@ -687,7 +811,8 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 entering = entered_ref[row, k, n, channel]
                 read = cs * dys
                 before, after, carried[0, n] = (
-                    _block_scans(a, written, read, entering, carried[0, n], exchanged, interpret)
+                    _block_scans(dts, rate, kept, a, written, read, entering, carried[0, n], exchanged,
+                                 interpret)
                     if documents is None else
                     documents.scans(k, n, firsts, a, written, read, entering, carried[0, n]))
                 d_value, d_step, d_b, d_c, d_rate = algebra.selective_adjoint(
@@ -728,11 +853,15 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                               programs=channels // turns, partials=partials)
 
 
-def _block_scans(a, written, read, entering, carried, exchanged, interpret: bool):
+def _block_scans(dts, rate, kept, a, written, read, entering, carried, exchanged, interpret: bool):
     """A state's two scans through a backward block without documents (`DocumentsBack.scans` a forked
-    call's): its states before each token from the block's `entering` one, and its cotangents after each
-    from `carried`, the block after's; returns both and the cotangent the block passes to the one before."""
-    before, _ = block_scan.linear_scan(a, written, entering, exchanged, exclusive=True, interpret=interpret)
+    call's): its states before each token from the block's `entering` one via range-safe `log_linear_scan`,
+    and its cotangents after each from `carried`, the block after's; returns both and the cotangent passed."""
+    log_d = jnp.multiply(dts, rate)
+    if kept is not None:
+        log_d = jnp.where(kept == 0.0, jnp.float32(-1e9), log_d)
+    before, _ = block_scan.log_linear_scan(log_d, written, entering, exchanged, exclusive=True,
+                                           interpret=interpret)
     after, passed = block_scan.linear_scan(a, a * read, carried, exchanged, reverse=True, exclusive=True,
                                            interpret=interpret)
     return before, after, passed
@@ -809,38 +938,52 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
     row's last."""
     # The backward's plan its caller derived (`Selective.derived`), else this device's, interpreted the
     # interpreted target's (`generation.interpreted_target`).
-    positions, resident = plan or backward_plan(generation.interpreted_target() if interpret
-                                                else generation.gpu_target(), forked=forked is not None)
+    target = generation.interpreted_target() if interpret else generation.gpu_target()
+    positions, resident = plan or backward_plan(target, forked=forked is not None)
+    rows, length, channels = x.shape
+    states = A.shape[-1]
+    if forked is None:
+        # Unforked calls transpose and pad once to backward's `[R, D/N, T]` layout (row 7878).
+        block_len = block_positions(length, positions)
+        padded = whole(length, block_len)
+
+        def leading(t):
+            return zero_padded(jnp.moveaxis(t, 1, -1), axis=t.ndim - 1, size=padded)
+
+        resets = (jnp.zeros((rows, padded), jnp.int8) if starts is None
+                  else zero_padded(jnp.asarray(starts, jnp.int8), axis=1, size=padded))
+        entering = (jnp.zeros((rows, states, channels), jnp.float32) if state is None
+                    else jnp.swapaxes(jnp.asarray(state, jnp.float32), 1, 2))
+        fwd_res = forward_programs(positions, target, packed=starts is not None)
+        scan = Scan(rows, padded, channels, states, CHUNK, block, family, positions, resident, interpret,
+                    packed=starts is not None, launch=report.launch_digest(),
+                    owned=deterministic_ops_requested(), forward_resident=fwd_res)
+        y, final = _scan(leading(x), leading(dt), jnp.asarray(A, jnp.float32), leading(B), leading(C),
+                         jnp.asarray(D, jnp.float32), entering, resets, scan)
+        return jnp.moveaxis(y[..., :length], -1, 1), jnp.swapaxes(final, 1, 2).astype(x.dtype)
+
     if block_scan.THREADS * positions % chunk:
         raise ValueError(f"a chunk of {chunk} tokens divides no backward block of "
                          f"{block_scan.THREADS * positions}: its blocks start at no kept state")
-    rows, length, channels = x.shape
-    states = A.shape[-1]
     padded = whole(length, chunk)
-    table, count, held = (), 0, 0
-    if forked is not None:
-        # The given states `[B, S', D, N]` as the walk reads a slot, `[N, D]`, rows leading; each token's
-        # load and store (`Forked.tokens`), a padded token's none.
-        given = jnp.swapaxes(jnp.asarray(state, jnp.float32), 2, 3)
-        count, held, state = given.shape[1], forked.held, None
-        loads, stores = (jnp.pad(t, ((0, 0), (0, padded - length)), constant_values=fill)
-                         for t, fill in zip(forked.tokens(length)[:2], (-1, 0), strict=True))
-        # Each document's first token (past the padded row where it holds none), slot and stored slot, the
-        # backward's (`DocumentsBack`).
-        documents = (jnp.where(forked.firsts < length, forked.firsts, padded).astype(jnp.int32),
-                     jnp.asarray(forked.loads, jnp.int32), jnp.asarray(forked.stores, jnp.int32))
-        table = (given.reshape(rows * count, states, channels), loads, stores, *documents)
-        # A forked call's documents' first tokens: the backward's isolation, the forward's take its table's
-        # (`scan.packed` off).
-        starts = loads[:, :length] >= 0
-
+    # load and store (`Forked.tokens`), a padded token's none.
+    given = jnp.swapaxes(jnp.asarray(state, jnp.float32), 2, 3)
+    count, held = given.shape[1], forked.held
+    loads, stores = (jnp.pad(t, ((0, 0), (0, padded - length)), constant_values=fill)
+                     for t, fill in zip(forked.tokens(length)[:2], (-1, 0), strict=True))
+    # Each document's first token (past the padded row where it holds none), slot and stored slot, the
+    # backward's (`DocumentsBack`).
+    documents = (jnp.where(forked.firsts < length, forked.firsts, padded).astype(jnp.int32),
+                 jnp.asarray(forked.loads, jnp.int32), jnp.asarray(forked.stores, jnp.int32))
+    table = (given.reshape(rows * count, states, channels), loads, stores, *documents)
+    # A forked call's documents' first tokens: the backward's isolation, the forward's take its table's
+    # (`scan.packed` off).
+    starts = loads[:, :length] >= 0
     pad = functools.partial(zero_padded, axis=1, size=padded)
-    resets = (jnp.zeros((rows, padded, RESET_WIDTH), jnp.int8) if starts is None else
-              jnp.broadcast_to(pad(jnp.asarray(starts, jnp.int8))[..., None], (rows, padded, RESET_WIDTH)))
-    entering = (jnp.zeros((rows, states, channels), jnp.float32) if state is None
-                else jnp.swapaxes(jnp.asarray(state, jnp.float32), 1, 2))
+    resets = jnp.broadcast_to(pad(jnp.asarray(starts, jnp.int8))[..., None], (rows, padded, RESET_WIDTH))
+    entering = jnp.zeros((rows, states, channels), jnp.float32)
     scan = Scan(rows, padded, channels, states, chunk, block, family, positions, resident, interpret,
-                packed=starts is not None and forked is None, launch=report.launch_digest(),
+                packed=False, launch=report.launch_digest(),
                 owned=deterministic_ops_requested(), count=count, held=held)
     y, final = _scan(pad(x), pad(dt), jnp.asarray(A, jnp.float32), pad(B), pad(C),
                      jnp.asarray(D, jnp.float32), entering, resets, scan, *table)
@@ -855,33 +998,47 @@ def _parameters(A, D, channels: int):
 
 
 def _scan_primal(x, dt, A, B, C, D, entering, resets, scan: Scan, *table):
-    """`forward` over padded operands, its gradient `backward`'s: `(y, final [R, N, D] fp32)`; a forked
-    call's `table` (`forward`'s)."""
-    y, final, *_ = forward(x, dt, B, C, _parameters(A, D, scan.channels), entering, resets, scan, table[:3])
+    """`blocked_forward` (unforked) or `forward` (forked) over padded operands: `(y, final)`."""
+    params = _parameters(A, D, scan.channels)
+    if scan.forked:
+        y, final, *_ = forward(x, dt, B, C, params, entering, scan, table[:3])
+    else:
+        y, final, *_ = blocked_forward(x, dt, B, C, params, entering, resets, scan)
     return y, final
 
 
 def _scan_forward(x, dt, A, B, C, D, entering, resets, scan: Scan, *table):
     kept = dataclasses.replace(scan, entered=True)
-    y, final, entered, stored = forward(x, dt, B, C, _parameters(A, D, scan.channels), entering, resets,
-                                        kept, table[:3])
+    params = _parameters(A, D, scan.channels)
+    if scan.forked:
+        y, final, entered, stored = forward(x, dt, B, C, params, entering, kept, table[:3])
+    else:
+        y, final, entered, stored = blocked_forward(x, dt, B, C, params, entering, resets, kept)
     return (y, final), (x, dt, A, B, C, D, entered, resets, table, stored)
-
 
 def _scan_backward(scan: Scan, residuals, grads):
     x, dt, A, B, C, D, entered, resets, table, stored = residuals
     dy, dfinal = grads
+    params = _parameters(A, D, scan.channels)
+    if not scan.forked:
+        # Unforked operands already arrive in backward's `[R, D/N, padded]` layout: zero transposes.
+        with report.relaunched(scan.launch):
+            dx, ddt, db, dc, da, dd, dstate, _ = backward(
+                x, dt, B, C, params, entered, resets, dy.astype(x.dtype), dfinal.astype(jnp.float32), scan)
+        inputs = (dx, ddt, db.astype(B.dtype), dc.astype(C.dtype), dstate)
+        (dx, ddt, db, dc, dstate), (da, dd) = derivatives.with_gradients_formed(
+            inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype)))
+        return (dx, ddt, da, db, dc, dd, dstate, None)
+
     # A forked call's table as the backward reads it: given, stored (one slot of zeros where none is held),
     # then its documents' firsts, slots and stored slots, and each block's documents (`DocumentsBack`).
     positions = block_positions(scan.length, scan.positions)
     padded = whole(scan.length, positions)
-    tabled = ()
-    if table:
-        given, _, _, firsts, loads, stores = table
-        edges = jnp.arange(padded // positions + 1, dtype=jnp.int32) * positions
-        ranges = jax.vmap(lambda row: jnp.searchsorted(row, edges, side='left'))(firsts).astype(jnp.int32)
-        tabled = (given, stored if stored is not None else jnp.zeros((1, *given.shape[1:]), jnp.float32),
-                  firsts, loads, stores, ranges)
+    given, _, _, firsts, loads, stores = table
+    edges = jnp.arange(padded // positions + 1, dtype=jnp.int32) * positions
+    ranges = jax.vmap(lambda row: jnp.searchsorted(row, edges, side='left'))(firsts).astype(jnp.int32)
+    tabled = (given, stored if stored is not None else jnp.zeros((1, *given.shape[1:]), jnp.float32),
+              firsts, loads, stores, ranges)
 
     def leading(t):
         """`t` `[R, T, ...]` with its tokens last, padded to whole blocks: a zero token decays nothing,
@@ -892,7 +1049,7 @@ def _scan_backward(scan: Scan, residuals, grads):
     # that launch's scope ended: a spill of it refuses the launch and steps its tokens down (`Selective`).
     with report.relaunched(scan.launch):
         dx, ddt, db, dc, da, dd, dstate, dgiven = backward(
-            leading(x), leading(dt), leading(B), leading(C), _parameters(A, D, scan.channels), entered,
+            leading(x), leading(dt), leading(B), leading(C), params, entered,
             leading(resets[..., 0]), leading(dy.astype(x.dtype)), dfinal.astype(jnp.float32), scan, tabled)
 
     def trailing(t):
@@ -904,7 +1061,7 @@ def _scan_backward(scan: Scan, residuals, grads):
               trailing(dc).astype(C.dtype), dstate, dgiven)
     (dx, ddt, db, dc, dstate, dgiven), (da, dd) = derivatives.with_gradients_formed(
         inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype)))
-    return (dx, ddt, da, db, dc, dd, dstate, None, *(() if not table else (dgiven, *(None,) * 5)))
+    return (dx, ddt, da, db, dc, dd, dstate, None, dgiven, *(None,) * 5)
 
 
 _scan = derivatives.contracted("test_the_selective_scan_holds_its_orders")(
@@ -939,8 +1096,8 @@ class Selective(base.Template[Tiles]):
     # (`STAGED`, row 14282), as 2 the backward's exp2, its token-only products and its scans' fused joins (row
     # 1300), change its speed, so a pick measured before them stops matching (`tuning.KernelOp.revision`): a
     # field, as the op's identity reads its fields (`tuning._identity`); a class attribute alone, the instance
-    # kept KernelOp's 1 (row 12421).
-    revision: int = 3
+    # kept KernelOp's 1 (row 12421). Revision 4 switches unforked forward to `blocked_forward` (row 7878).
+    revision: int = 4
 
     def _fwd(self, x, dt, A, B, C, D, state=None, starts=None, *, forked: Forked | None = None,
              interpret: bool = False, config: Tiles, return_residuals: bool = False):
@@ -967,23 +1124,24 @@ class Selective(base.Template[Tiles]):
         6.34 to 6.40 (sel-chunk-sxm at 5bf70d36b)."""
         facts, forked = self._facts(ba, target), ba.arguments.get("forked") is not None
         plans = backward_plans(facts, forked=forked)
-        chunk, length = CHUNK, ba.arguments["x"].shape[1]
-        padded = whole(length, CHUNK)
-        while (2 * chunk <= block_scan.THREADS and padded % (2 * chunk) == 0 and self.staged_bytes(
-                ba, Tiles(2 * chunk, *plans[0]), facts) <= generation.shared_budget(facts)):
-            chunk *= 2
-        # A launch whose compile found a kernel spilling steps the plan that sets that kernel's registers: the
-        # backward's. The forward's registers no tile sets (its chunk's loop is rolled, `UNROLLED`), so a
-        # forward spill leaves no config.
+        chunk = CHUNK
+        if forked:
+            length = ba.arguments["x"].shape[1]
+            padded = whole(length, CHUNK)
+            while (2 * chunk <= block_scan.THREADS and padded % (2 * chunk) == 0 and self.staged_bytes(
+                    ba, Tiles(2 * chunk, *plans[0]), facts) <= generation.shared_budget(facts)):
+                chunk *= 2
+        # A launch whose compile found a kernel spilling steps the plan that sets that kernel's registers:
+        # both kernels on unforked calls (`blocked_forward` and `backward`), or backward alone on forked
+        # calls (whose chunked forward's rolled loop has no tile setting its registers).
         for positions, resident in plans:
             tiles = Tiles(chunk, positions, resident)
             spilled = report.refused_at(self, ba, tiles, target)
             if not spilled:
                 return tiles
-            if not all(name.startswith("selective_scan_backward") for name in spilled):
+            if forked and not all(name.startswith("selective_scan_backward") for name in spilled):
                 return None
         return None
-
     def neighbours(self, ba: tokamax.BoundArguments, config: Tiles) -> list[Tiles]:
         """The configs the opt-in tuner times beside the derived `config` (`variants`, which keeps the legal
         ones): the backward at every other token count a thread's registers hold, each at its own residency
@@ -997,8 +1155,8 @@ class Selective(base.Template[Tiles]):
                    for positions, programs in backward_fits(facts, forked=forked)
                    if positions != config.positions]
         fewer = [dataclasses.replace(config, resident=config.resident - 1)] if config.resident > 1 else []
-        chunks = [dataclasses.replace(config, chunk=chunk) for chunk in (config.chunk // 2, 2 * config.chunk)
-                  if CHUNK <= chunk <= block_scan.THREADS]
+        chunks = ([dataclasses.replace(config, chunk=chunk) for chunk in (config.chunk // 2, 2 * config.chunk)
+                   if CHUNK <= chunk <= block_scan.THREADS] if forked else [])
         return [tiles for tiles in (*stepped, *fewer, *chunks) if tiles.resident >= 1]
 
     @staticmethod
@@ -1037,13 +1195,11 @@ class Selective(base.Template[Tiles]):
         x, dt, b = (arguments[name] for name in ("x", "dt", "B"))
         family = bundles.of(self._facts(ba, target).generation, x.dtype)
         assert family is not None, f"no bundle of the template claims {target.generation} (`eligible`)"
+        forked = arguments.get("forked") is not None
         forward = resources.shared_bytes(family, forward_scope(family, config.chunk, b.shape[-1],
-                                                               (x.dtype, dt.dtype),
-                                                               arguments.get("starts") is not None))
-        scratch = backward_scratch(b.shape[-1], block_positions(x.shape[1], config.positions),
-                                   forked=arguments.get("forked") is not None)
+                                                               (x.dtype, dt.dtype), forked=forked))
+        scratch = backward_scratch(b.shape[-1], block_positions(x.shape[1], config.positions), forked=forked)
         return max(forward, resources.shared_bytes(family, resources.Scope(program=scratch, reduces=False)))
-
     def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
         """Whether a bundle of the template claims the call's GPU (interpreted, the interpreted bundle)."""
         from dew.nn.kernels.templates import bundles
