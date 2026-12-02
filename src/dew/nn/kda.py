@@ -42,7 +42,7 @@ from dew.nn.activations import logistic
 from dew.nn.dense import Dense, watched_or_owned
 
 from .flops import conv_flops, delta_flops, projection_flops
-from .inputs import PLAIN_CALL, MixerCall, coordinates_of
+from .inputs import PLAIN_CALL, MixerCall
 from .kernels import recurrence
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
@@ -53,6 +53,7 @@ from .linear import (
     decode_delta_rule,
     decode_kernel,
     fused_token,
+    held_call,
     held_scan,
     scan_cache,
     sequence_delta_rule,
@@ -96,7 +97,8 @@ class KimiDeltaAttention(nn.Module):
     `chunk_kda`, fla-core 0.5.2, fla/ops/kda/gate.py:57-70).
     """
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
     (`dew.batch.Forks`), each read from the memory and the conv history its parent leaves
     (`dew.nn.linear.forked_conv`, `forked_scan`); no mask, runs or bias, which a recurrence reading every
@@ -199,14 +201,12 @@ class KimiDeltaAttention(nn.Module):
 
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
-        decode, attention_metadata = call.decode, call.metadata
+        decode = call.decode
         B, S, _ = x.shape
-        tokens = coordinates_of(attention_metadata, B, S)
+        # The reference zeroes padded rows before projecting them (apply_mask_to_padding_states,
+        # modeling_glm5_next.py:361-370); a server's mixed call runs its rows' recurrences apart.
+        x, tokens, admitted = held_call(self, x, call, 'conv_state')
         valid = tokens.valid
-        if valid is not None:
-            # The reference zeroes padded rows before projecting them
-            # (apply_mask_to_padding_states, modeling_glm5_next.py:361-370).
-            x = jnp.where(valid[:, :, None], x, 0)
         projections = (self.q_proj(x), self.k_proj(x), self.v_proj(x))
         if decode:
             # At one row XLA lowers each projection to a reduction and fuses the three into their
@@ -236,31 +236,33 @@ class KimiDeltaAttention(nn.Module):
             token = self._fused_token(taps, g, beta, gate, valid, tokens.starts, projected.dtype)
 
         def split(part):
-            return part.reshape(B, S, self.num_heads, self.head_dim)
+            return part.reshape(*part.shape[:2], self.num_heads, self.head_dim)
 
         # The chunked op, where the layer has made its parameters, gates and norms its output in its epilogue
-        # (`_chunk_hooks`), as the decode token does.
-        chunked = S > 1 or forked
-        normed = chunked and fusing
+        # (`_chunk_hooks`), as the decode token does. A mixed call's rows run each recurrence as their own
+        # calls do, a decoding row's a token's, and norm on the call's one row.
+        normed = (S > 1 or forked) and fusing and admitted is None
         # The epilogue's gate, weight and output dtype, the sequence's either path's.
         hooks = self._chunk_hooks(projected.dtype, normed)
-        sides = {'z': gate, 'weight': self.o_norm.variables['params']['weight']} if normed else {}
+        weight = {'weight': self.o_norm.variables['params']['weight']} if normed else {}
         normed_dtype = (self.o_norm.dtype or projected.dtype) if normed else None
+        # Each token's own operands beside its convolved ones (`held_scan`'s `sides`).
+        per_token = {'g': g, 'beta': beta, **({'z': gate} if normed else {})}
 
-        def scan(convolved, *, starts, valid, held, forked=None):
+        def scan(convolved, *, starts, valid, held, sides, forked=None):
             query, key, value = (split(part) for part in convolved)
-            if not chunked:
-                return decode_delta_rule(query, key, value, g, beta, held, starts=starts)
+            if query.shape[1] == 1 and forked is None:
+                return decode_delta_rule(query, key, value, sides['g'], sides['beta'], held, starts=starts)
             # The batch's documents' firsts, built once with it (`Coordinates.firsts`); a forked call's
             # documents from its table (`held_scan`, `Chunk.loads`), its padded tokens keeping the memory
             # (`Chunk.valid`). The layer's decay its own (`_decay`), its write gate the op's.
             loads, stores, table = (None, None, 0) if forked is None else forked
             return chunk(hooks, Chunk(
-                query, key, value, log_decay=g, beta=beta, state=held, starts=starts,
-                firsts=tokens.firsts if forked is None else None,
-                loads=loads, stores=stores, held=table, valid=tokens.valid if forked is None else valid,
-                **sides), chunk_size=self.chunk_size, max_segments=tokens.max_segments,
-                dtype=normed_dtype)
+                query, key, value, log_decay=sides['g'], beta=sides['beta'], state=held, starts=starts,
+                firsts=tokens.firsts if forked is None and admitted is None else None,
+                loads=loads, stores=stores, held=table, valid=valid, **weight,
+                **({'z': sides['z']} if normed else {})), chunk_size=self.chunk_size,
+                max_segments=tokens.max_segments, dtype=normed_dtype)
 
         # The decode state is GatedDeltaNet's pair, here in fp32 (`cache_spec`). The conv
         # normalises the queries and keys (`l2norm`) and rounds once, to the
@@ -269,6 +271,10 @@ class KimiDeltaAttention(nn.Module):
         rows, keys, values = (split(part) for part in jnp.split(projected, 3, axis=-1))
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces).
         ported = S > 1 and kernel_routed(rows, keys, values, g, beta, **self.declared)
+        if admitted is not None:
+            # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
+            ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
+                                   **self.declared)
         heads = ((self.qkv_features, self.head_dim),) * 2 + ((self.qkv_features, None),)
         shards = sequence_split(decode, tokens)
         if shards > 1:
@@ -279,13 +285,14 @@ class KimiDeltaAttention(nn.Module):
                                       key_heads=self.num_heads, widths=(self.head_dim,) * 3, parts=heads,
                                       conv_dtype=projected.dtype if ported else wide, rule=rule,
                                       chunk_size=self.chunk_size, output=hooks.output, dtype=normed_dtype,
-                                      **sides)
+                                      **weight, **({'z': gate} if normed else {}))
         else:
             out = held_scan(self, projected, taps, None, scan,
                             (self.num_heads, self.head_dim, self.head_dim), decode=decode, coordinates=tokens,
-                            spec=self.cache_spec(B) if decode else None, state='recurrent_state',
-                            state_dtype=wide, conv_dtype=wide, parts=heads,
-                            dtype=projected.dtype if ported else wide, token=token,
+                            spec=self.cache_spec(admitted.rows if admitted else B) if decode else None,
+                            state='recurrent_state', state_dtype=wide, conv_dtype=wide, parts=heads,
+                            dtype=projected.dtype if ported else wide, token=token, sides=per_token,
+                            admitted=admitted, dtypes=(wide, projected.dtype if ported else wide),
                             # The chunked op names the recurrence's output before its gated norm.
                             named=not normed)
         if token is not None:
@@ -337,6 +344,9 @@ class KimiDeltaAttentionMixer(MixerBase):
     reads_forks = True
     # Its cached prefill resets its state at each packed document's start (`dew.nn.linear`).
     packed_cache = True
+    # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
+    # on the call's one row.
+    mixed_step = True
 
     linear_num_heads: int = 64
     linear_head_dim: int = 128
