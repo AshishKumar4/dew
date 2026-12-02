@@ -336,11 +336,13 @@ def translates(position: bytes) -> bool:
     read it: true for a global position, an elastic read's and a ramp's over
     one, false for one shard's own offset; a read of phases' as its phase's
     own reader's (`phase_position`) where the draws it carries for later phases are the pool's, and not
-    where a phase read per share left any of them (`apart`), which hold that share's alone; not one
-    standing in a phase it has read nothing of, whose reader it holds none of to say."""
+    where a phase read per share left any of them (`apart`), which hold that share's alone; one standing in
+    a phase it has read nothing of, whose reader it holds none of, as the reader of the phase it read last
+    said (`translates`)."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
         phased = phase_position(position)
-        return phased is not None and not held.get("apart") and translates(phased)
+        read = bool(held.get("translates")) if phased is None else translates(phased)
+        return read and not held.get("apart")
     # A global position by its envelope alone: one a reader refuses (`decode`) still translates.
     return (_enveloped(position, ENVELOPE) is not None or replicated(position) is not None
             or ramped(position) is not None)
