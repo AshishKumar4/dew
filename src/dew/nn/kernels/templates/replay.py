@@ -7,7 +7,7 @@ import jax
 import numpy as np
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, verdicts
 
 
 def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
@@ -56,7 +56,7 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, device, name: str
     its manual axes where it was traced in one (each operand cast to the axes it varied over, each output
     summed over its), as a call without a gradient runs it or, `reverse`, as reverse mode does (its forward
     and its pullback of a unit cotangent), named `name`; its kernels' verdict read back where stored on
-    `device`'s GPU model (`_lowered_verdict_key`), else compiled (`_launch_binaries`). Its kernels, their
+    `device`'s GPU model (`verdicts.lowered_key`), else compiled (`_launch_binaries`). Its kernels, their
     verdict's key, and whether the verdict was read."""
     from jax._src.interpreters import partial_eval as pe
     from jax.extend import core as jax_core
@@ -115,7 +115,7 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, device, name: str
     with meshless(mesh):
         lowered = owned_program(certified).trace(*specs).lower()
     modules, lowered_key = report._lowered_kernels(lowered)
-    target = report.verdict_target(device)
+    target = verdicts.verdict_target(device)
     verdict = None if lowered_key is None else tuning.stored_verdict(target, lowered_key)
     if isinstance(verdict, dict):
         return verdict, lowered_key, True

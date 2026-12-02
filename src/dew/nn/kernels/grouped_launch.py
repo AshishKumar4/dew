@@ -79,6 +79,12 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     # A direct call, like gemm's full route, reuses hook analyses between legality and emission.
     __call__ = tuning.one_call(base.Template.__call__)
 
+    def hooked(self, ba) -> bool:
+        """Whether its hooks hold a prologue or an epilogue (`tuning.KernelOp.hooked`): `NO_HOOKS`, a plain
+        product's, holds neither; a stored launch's keyed hooks are taken as holding one."""
+        hooks = ba.arguments.get('hooks', NO_HOOKS)
+        return not isinstance(hooks, Hooks) or hooks.prologue is not None or hooks.epilogue is not None
+
     def bind(self, *args, **kwargs):
         """tokamax's binding, its hooks stating the dtypes a kernel traces them at where the call left them
         unstated (a launch called itself): the prologue's at the tokens' and its side operands' dtypes, the

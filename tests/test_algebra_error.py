@@ -228,8 +228,8 @@ def test_an_algorithm_at_least_ieee_fp32_holds_fp32s_range():
 
 def test_a_program_naming_a_dot_algorithm_compiles_for_a_gpu():
     """A program whose product names a dot algorithm compiles through Dew's compile point for a GPU on this
-    CPU, as a prepare compiles it (`generation.assumed`, a compile-only device): the compile's own checks
-    read the algorithm's arithmetic (`report.triton_wrong`, `programs.algorithm_arithmetic`) outside any MLIR
+    CPU, as a prepare compiles it (`generation.assumed`, a compile-only device): the compile's own checks read
+    the algorithm's arithmetic (`programs.triton_wrong`, `programs.algorithm_arithmetic`) outside any MLIR
     context of theirs, its precision types' digits read in the attribute's own (row 5473)."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.options import owned_program
