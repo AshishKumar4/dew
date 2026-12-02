@@ -42,9 +42,9 @@ class Control:
     (`WARPGROUP.ARRIVE`); `descriptor` the shared-memory descriptor a call forms of each operand a ring's slot
     holds (`USHF.R.U64`, `ULOP3.LUT`, `UMOV`, `UIADD3`, `UIADD3.X`; one of an operand a walk holds whole is
     formed once, outside its loop) and `advance` its step to each of the call's further instructions
-    (`UIADD3.64`), `wide` the no-ops the assembler places after a call 256 columns wide (`NOP`); `copy` a TMA
-    copy's (its elected thread, its coordinates moved to uniform registers, `UTMALDG` or `UTMASTG`, its
-    expected bytes' arrival and its warpgroup's `BAR.SYNC`); `commit` a fence of shared memory's writes before
+    (`UIADD3.64`), `wide` the no-ops after a 256-column call (`NOP`); `load_coordinates` the per-load
+    instructions of the tiled TMA coordinate workaround, not the shared lane ID or descriptor setup
+    (`transfer_work.issued`); `commit` a fence of shared memory's writes before
     an asynchronous read (`MEMBAR`, `FENCE.VIEW.ASYNC.S`); and `trip` a loop's trip (its back-edge branch)."""
 
     wait: float
@@ -55,7 +55,7 @@ class Control:
     descriptor: float
     advance: float
     wide: float
-    copy: float
+    load_coordinates: float
     commit: float
     trip: float
 
