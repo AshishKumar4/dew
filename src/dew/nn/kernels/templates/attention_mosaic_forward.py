@@ -233,14 +233,18 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
     """Whether a forward program issues each key tile's logits a step before its softmax reads them, the next
     tile's product running under this one's softmax (FlashAttention 4's S in flight, row 5368: at the 4B
     decision call a tile's wait for its logits, 1.2k to 1.4k cycles, and its softmax, 2.5k, ran in series
-    against a 1.2k-cycle tensor floor, nvgpu-lean's model of the B200 forward): where its issuer keeps the
-    product in memory of its own (`Issuer.issues_ahead`, tcgen05's chunks), its operands 16-bit and plain
-    (no parts, no codes), its rings two steps deep (`mosaic.ahead_stages`), and every consumer's
-    accumulators, the logits' second one among them, within the multiprocessor's tensor memory
-    (`Issuer.product_columns`, `GpuTarget.tmem_columns`: two consumers' two 64-column logits and 128 value
-    columns fill 512)."""
+    against a 1.2k-cycle tensor floor, nvgpu-lean's model of the B200 forward; FlashAttention 3's
+    intra-warpgroup overlap on an H100's wgmma): where its issuer issues it ahead (`Issuer.issues_ahead`), its
+    operands 16-bit and plain (no parts, no codes), its rings two steps deep (`mosaic.ahead_stages`), and
+    every consumer's accumulators, the logits' second one among them, within the multiprocessor's tensor
+    memory where its issuer keeps them there (`Issuer.product_columns`, `GpuTarget.tmem_columns`: two
+    consumers' two 64-column logits and 128 value columns fill 512)."""
     if not family.issues_ahead or parts > 1 or coded or stages < mosaic.ahead_stages(declared(ahead=True)):
         return False
+    if not scopes_products(family):
+        # A register family's second logits are registers (`WgmmaIssuer.ahead_scoped`, FlashAttention 3's
+        # intra-warpgroup overlap): its register statement holds them (`forward_registers`' `ahead`).
+        return True
     columns = family.product_columns(forward_products(family, tiles, value_width, dtype, peaks=peaks,
                                                       ahead=True, scaled=scaled, training=training,
                                                       tmem_columns=tmem_columns))

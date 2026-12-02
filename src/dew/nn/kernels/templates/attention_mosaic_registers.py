@@ -182,7 +182,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                       runs: int = 1,
                       merged: bool = False, started: bool = False, dropped: bool = False,
                       weight_parts: int = 1, scaled_products: bool = False,
-                      block_plan: BlockPlan | None = None, masked: bool = False) -> int:
+                      block_plan: BlockPlan | None = None, masked: bool = False, ahead: bool = False) -> int:
     """The registers a forward consumer holds at `tiles` (`resources.live_registers`): its weighted values'
     sums `[bq, Dv]` fp32 carried, and a step's logits fp32 beside its weights in the operands' dtype. A
     training forward (`_trained`, at its anchor known) holds the other keys' weights beside them too, in the
@@ -219,7 +219,8 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     call's parts walk its weights at the scale its own fp32 weights (priced apart, its decode step's 292
     refused the 64 x 64 tile ptxas holds in 240, et-fp32decneed, and one fp32 tile fewer 212, et-parity-w); a
     family whose products read registers its values' fragments beside the parts' products (unpriced, an
-    A100's at width 128 spilled 128 bytes at 255).
+    A100's at width 128 spilled 128 bytes at 255). A register family issuing its next tile's logits `ahead`
+    holds them beside the walk's carry, a second fp32 logits tile across every phase.
     """
     block_q, block_k = tiles.block_q, tiles.block_k
     if family.places_on_role:
@@ -286,6 +287,10 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                           alone=parts == weight_parts == 1 and not (scaled or scaled_products)),
         narrow=tiles.narrow, lhs_swizzle=query_swizzle(family))
     carried = [] if kept else [(block_q, value_width, jnp.float32)]
+    if ahead:
+        # The next tile's logits in flight in a register accumulator of their own across the step
+        # (`WgmmaIssuer.ahead_scoped`, FlashAttention 3's intra-warpgroup overlap).
+        carried.append(logits)
     scored = resources.live_registers(family, carried, [logits, *hooked]) + vectors
     if codes:
         phases += _converted(block_k, depth, value_width)
@@ -469,8 +474,15 @@ class ForwardRegisters:
         plan = forward_block_plan(padded_v, columns or tiles.columns, self.out_dtype,
                                   has_output_mod=self.has_output_mod, training=self.residuals,
                                   output=self.output, rows=tiles.block_q)
+        # A register family issuing its next logits under this step's softmax holds them beside its own
+        # (`logits_ahead`), at the stages its config names (a shorter call's ring may hold fewer).
+        from dew.nn.kernels.templates.attention_mosaic_forward import logits_ahead
+
+        ahead = not scopes_products(family) and logits_ahead(
+            family, tiles, value_width, self.dtype, stages=tiles.stages, parts=self.parts, coded=self.codes,
+            scaled=self.scaled, training=self.residuals)
         return max(before, forward_registers(
-            family, tiles, value_width, self.dtype, self.residuals,
+            family, tiles, value_width, self.dtype, self.residuals, ahead=ahead,
             natural=tiles.natural_form or self.natural, params=self.params, width=width, parts=self.parts,
             scaled=self.scaled, codes=self.codes,
             positions=self.positions, per_span=self.per_span, runs=self.runs, merged=self.merged,
