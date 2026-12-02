@@ -52,6 +52,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_views,
     whole_blocks,
 )
+from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.resources import largest_live_set
 
 
@@ -139,7 +140,7 @@ def _key_scores_back(scores, do, corrected, taken, call: Call):
 
 @lowered_once
 def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken, call: Call, *,
-                     scale: float, reads=None):
+                     scale: float, reads=None, turn_loads=None):
     """`(dq, dk, dg [R, HV * Dk], dA [R, HV * C], dbeta [HV, R])` fp32: each chunk and value head's gradients
     from the memory and the weights' part of the WY representation (`algebra.key_memory_block` a key block a
     step, its system's and write gates' terms carried across them and stored on the last; fla_kda's
@@ -174,15 +175,19 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
     def program(at, q_ref, k_ref, *refs, streams, staging, landing):
         reads_ref, refs = (refs[0], refs[1:]) if reading else (None, refs)
         prefix_refs, refs = refs[:len(prefix)], refs[len(prefix):]
-        (do_ref, v_new_ref, dv_ref, h_ref, dh_ref, a_ref, beta_ref, _taken_ref, dq_ref, dk_ref, *rest) = refs
-        dr_ref, dg_ref, da_ref, db_ref = rest if reading else (None, *rest)
+        (do_ref, v_new_ref, dv_ref, h_ref, dh_ref, a_ref, beta_ref, _taken_ref, *refs) = refs
+        loads_ref, refs = (refs[0], refs[1:]) if turn_loads is not None else (None, refs)
+        dq_ref, dk_ref, *rest = refs
+        dr_ref, rest = (rest[0], rest[1:]) if reading else (None, rest)
+        dg_ref, rest = (rest[0], rest[1:]) if call.decayed else (None, rest)
+        da_ref, db_ref = rest
         weights, scratch = staging
         n, h = at["chunks"], at["heads"]
         row, span, last = n * chunk, pl.ds(n * chunk, chunk), n * chunk + chunk - 1
+        load_scale = turn_load_scale(loads_ref, n)
         views = _key_memory_views(call, n, h, value_steps, (q_ref, k_ref, reads_ref), prefix_refs,
                                   (do_ref, v_new_ref, dv_ref, a_ref, h_ref, dh_ref))
         issue = Issuer(call, {"weights_merge": list(weights)})
-
         def sums(slots, carried) -> tuple:
             """The step's value blocks' memory sums (`algebra.key_memory_sums`), onto the `carried` ones
             (`_carried_summed`)."""
@@ -212,14 +217,12 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
                 stream_tile(slots, "queries", given), stream_tile(slots, "keys", given),
                 tuple(tile.value() for tile in limb_tiles(call, slots)), last_prefix,
                 sums(slots, tuple(carried) if walked else (None,) * 3), stream_tile(slots, "lower", held),
-                betas, d_system, scale, held.dtype, issue, emit=stored, columns=column_sums(call, scratch),
-                read=stream_tile(slots, "reads", given) if reading else None)
+                betas, d_system, scale, held.dtype, issue, emit=stored,
+                columns=column_sums(call, scratch) if call.decayed else None,
+                read=stream_tile(slots, "reads", given) if reading else None, memory_scale=load_scale,
+                decayed=call.decayed)
             d_betas = d_betas + beta_terms
-
-            # The weights' terms stored once every key block's are in: the inverse's gradient a key block's
-            # columns at a time through the key block's landing, whose `[C, C]` own landing, held for this
-            # one store a program, took Kimi delta attention's reads past a 99 KB part's shared memory by its
-            # 16 KB (102560 bytes of 101376 at 16 keys and 128 values on sm120, row 12890).
+            # Store the inverse's gradient a key block's columns at a time (row 12890).
             @pl.when(index == steps - 1)
             def _():
                 for start in range(0, chunk, keys):
@@ -246,7 +249,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
             *sums_carried()))
 
     fp32_rows = square.shape(call.heads * width)
-    out_type = (*(fp32_rows,) * (3 + reading), square.shape(call.heads * chunk),
+    out_type = (*(fp32_rows,) * (2 + call.decayed + reading), square.shape(call.heads * chunk),
                 jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
     products = 2 * 3 * chunk * width * value_width + 2 * 2 * chunk * chunk * width
     inputs = (q, k, *((reads,) if reading else ()), *prefix, do, corrected, dv, memory, dh, a, beta, taken)
@@ -255,7 +258,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
                          blocks=_key_memory_streams(call, keys, values, reads=reading),
                          stages=(1, 2), live=chunk_liveness(len(inputs) - 1), steps=steps, model=products,
                          held=_key_memory_held(call, keys, values, reads=reading), staging=staging,
-                         landing=landing)(*inputs)
+                         landing=landing)(*inputs, *(() if turn_loads is None else (turn_loads,)))
 
 
 def _key_memory_views(call: Call, n, h, value_steps: int, keyed_refs: tuple, prefix_refs: tuple,
@@ -325,7 +328,8 @@ def _key_memory_staged(call: Call, keys: int) -> tuple:
     a key block's, the column sums' scratch where they take the consumer's own
     (`mainloop.column_sums_scratch`); a key block's landing and the system's square."""
     held = dataclasses.replace(call.held, rows=call.rows)
-    staging = ([staging_tiles(held, (call.chunk, keys))[0] for _ in range(2)], column_sums_scratch(call))
+    staging = ([staging_tiles(held, (call.chunk, keys))[0] for _ in range(2)],
+               column_sums_scratch(call) if call.decayed else ())
     return staging, _landings(call, keys)
 
 
@@ -550,19 +554,17 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
     pairs' launch finishes (`own_pairs.key_pairs_own`). Under an erase along reads of their own (`reads`
     `[R, H * Dk]`), `(dq, dk, dr, dg, dbeta)`: the system's rows the reads (`intra.intra_rows`), their
     gradient `dr`, the keys' their columns' (`own_pairs.pairs_back_stored`'s `read`)."""
-    chunk = call.chunk
-    width, family = call.width, call.family
-    given, square = call.given, fp32_operand(call)
-    reading = reads is not None
+    chunk, width, family = call.chunk, call.width, call.family
+    given, square, reading = call.given, fp32_operand(call), reads is not None
     keys = key_block(call, functools.partial(_key_pairs_held, call, reads=reading),
                      functools.partial(_key_pairs_staged, call))
     steps = width // keys
-
     def program(at, q_ref, k_ref, *refs, streams, staging, landing):
         reads_ref, refs = (refs[0], refs[1:]) if reading else (None, refs)
         prefix_refs, refs = refs[:len(prefix)], refs[len(prefix):]
         beta_ref, ds_ref, da_ref, _taken_ref, dq_ref, dk_ref, *grads, db_ref = refs
-        dr_ref, dg_ref = grads if reading else (None, *grads)
+        dr_ref, grads = (grads[0], grads[1:]) if reading else (None, grads)
+        dg_ref = grads[0] if call.decayed else None
         keyed, squares, gated_rows, referenced = staging
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
@@ -630,12 +632,12 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
                 gated, reference, Issuer(call).summed_together, staged, raised, chunk=chunk,
                 emit=lambda kind, p, c, grad: found.__setitem__((kind, p), grad))
             d_query, d_keyed, d_key = found["rows", 0], found["rows", 1], found["keys", 0]
-            refs = (dq_ref, dk_ref, dg_ref, *((dr_ref,) if reading else ()))
+            refs = (dq_ref, dk_ref, *((dg_ref,) if call.decayed else ()), *((dr_ref,) if reading else ()))
             d_betas = d_betas + own_pairs.pairs_back_stored(
                 call, refs, (row, h * width + index * keys), keys, (landing["block"],) * len(refs),
                 (query(0), key(0), betas), (d_query, d_keyed, d_key),
                 added=((),) * len(refs), finished=(None,) * len(refs),
-                read=rows(0) if reading else None)
+                read=rows(0) if reading else None, decayed=call.decayed)
 
             @pl.when(index == steps - 1)
             def _():
@@ -651,7 +653,8 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
                           **limb_blocks(call, chunk, keys))
     staging, landing = _key_pairs_staged(call, keys)
     fp32_rows = square.shape(call.heads * width)
-    out_type = (*(fp32_rows,) * (3 + reading), jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
+    out_type = (*(fp32_rows,) * (2 + call.decayed + reading),
+                jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
     products = 2 * 2 * 2 * chunk * chunk * keys * (chunk // algebra.SUB) * steps
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, d_scores, d_system, taken)
     return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
@@ -725,12 +728,12 @@ class KeyKept(NamedTuple):
     dh: jax.Array
     dv: jax.Array
     dh0: jax.Array
-    decayed: jax.Array
+    decayed: jax.Array | None
     """`_reverse`'s gradient of the memory each chunk leaves, corrected values' and initial memory's
-    gradients, and its memory decay's terms."""
+    gradients, and its memory decay's terms (None where no gradient reaches the decay)."""
     dq_memory: jax.Array
     dk_memory: jax.Array
-    dg_memory: jax.Array
+    dg_memory: jax.Array | None
     d_weights: jax.Array
     dbeta_memory: jax.Array
     """`_key_memory_back`'s queries', keys' and log decay's gradients, the weights' and beta's."""
@@ -740,7 +743,7 @@ class KeyKept(NamedTuple):
     """`_key_values_back`'s values' gradient, the system's and beta's."""
     dq_pairs: jax.Array
     dk_pairs: jax.Array
-    dg_pairs: jax.Array
+    dg_pairs: jax.Array | None
     dbeta_pairs: jax.Array
     """`own_pairs.key_pairs_own`'s queries' and keys' gradients (finished, the factored pairs' and the
     memory's added), its log decay's (finished: every launch's terms summed back over each chunk, each
@@ -819,30 +822,45 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
     query = jnp.repeat(query.reshape(rows, heads // group, width), group, axis=1).reshape(rows, heads * width)
     gated = held.split(algebra.key_gated(query, run.prefix, run.scale))
     d_scores, local = _key_scores_back(run.scores, laid_do, run.corrected, run.taken, call)
-    dh, dv2, dh0, decayed, *taken = _reverse(gated, run.keys, run.w, laid_do, local, run.prefix, dht,
-                                             run.sequences, None, None, call, tiles, scale=run.scale,
-                                             memory=run.h, table=run.table)
-    taken = taken[0] if taken else None
+    dh, dv2, dh0, *rev_rest = _reverse(gated, run.keys, run.w, laid_do, local, run.prefix, dht,
+                                       run.sequences, call, tiles, scale=run.scale,
+                                       memory=run.h if call.decayed else None, table=run.table)
+    decayed = rev_rest.pop(0) if call.decayed else None
+    taken = rev_rest[0] if rev_rest else None
     reads = run.reads
-    dq_m, dk_m, *dr_m, dg_m, d_weights, dbeta_m = _key_memory_back(
+    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
+    dq_m, dk_m, *mem_rest = _key_memory_back(
         run.q, run.k, prefix, laid_do, run.corrected, dv2, run.h, dh, run.a, run.beta, run.taken,
-        call, scale=run.scale, reads=reads)
+        call, scale=run.scale, reads=reads, turn_loads=turn_loads)
+    dr_m = [mem_rest.pop(0)] if reads is not None else []
+    dg_m = mem_rest.pop(0) if call.decayed else None
+    d_weights, dbeta_m = mem_rest
     dv, d_system, dbeta_v = _key_values_back(dv2, run.v, run.a, run.beta, d_weights, run.taken, call)
     pairs = (run.q, run.k, prefix, run.beta, d_scores, d_system, run.taken)
     # The sub-chunks' factored pairs' gradients, then their own pairs', two launches, the latter finishing
     # the queries' and keys' (`own_pairs.key_pairs_own`).
-    dq_f, dk_f, *dr_f, dg_f, dbeta_f = _key_pairs_back(*pairs, call, scale=run.scale, reads=reads)
-    # The memory decay's term on each chunk's last token, `sum(h dh) exp2(g_last)`, the reverse walk's value
-    # blocks' sums added: each suffix sum's start in the own pairs' launch, which sums the decay's gradient
-    # back over each chunk (`own_pairs.key_pairs_own`).
-    last = (limb.reshape(call.chunks, call.chunk, heads * width)[:, -1] for limb in prefix)
-    ending = decayed.sum(0).reshape(call.chunks, -1) * algebra.raised(*last)
-    dq_p, dk_p, *dr_p, dg_p, dbeta_o = own_pairs.key_pairs_own(
-        *pairs, (dq_f, dk_f), (dq_m, dk_m), (dg_f, dg_m), ending, call, scale=run.scale, clamp=clamp,
+    dq_f, dk_f, *pair_rest = _key_pairs_back(*pairs, call, scale=run.scale, reads=reads)
+    dr_f = [pair_rest.pop(0)] if reads is not None else []
+    dg_f = pair_rest.pop(0) if call.decayed else None
+    (dbeta_f,) = pair_rest
+    if call.decayed:
+        # The memory decay's term on each chunk's last token, `sum(h dh) exp2(g_last)`, the reverse walk's
+        # value blocks' sums added: each suffix sum's start in `own_pairs.key_pairs_own`.
+        assert decayed is not None
+        last = (limb.reshape(call.chunks, call.chunk, heads * width)[:, -1] for limb in prefix)
+        ending = decayed.sum(0).reshape(call.chunks, -1) * algebra.raised(*last)
+        decays = (dg_f, dg_m)
+    else:
+        ending, decays = None, ()
+    dq_p, dk_p, *own_rest = own_pairs.key_pairs_own(
+        *pairs, (dq_f, dk_f), (dq_m, dk_m), decays, ending, call, scale=run.scale, clamp=clamp,
         reads=reads, read_grads=(*dr_f, *dr_m))
+    dr_p = [own_rest.pop(0)] if reads is not None else []
+    dg_p = own_rest.pop(0) if call.decayed else None
+    (dbeta_o,) = own_rest
     dbeta_p = dbeta_f + dbeta_o
-    dg = _first_decays(dg_p.reshape(rows, heads * width), run, dh0, taken, clamp)
-
+    dg = (_first_decays(dg_p.reshape(rows, heads * width), run, dh0, taken, clamp)
+          if dg_p is not None else None)
     def keyed(x):
         """A value head's gradient `[R, HV * Dk]` summed onto its key head's `[R, H * Dk]`."""
         return x.reshape(rows, heads // group, group, width).sum(2).reshape(rows, -1)
