@@ -1708,15 +1708,18 @@ def test_a_decode_step_with_output_hooks_compiles_spill_free(generation_name, st
     from dew.nn.kernels.templates import merged
 
     call, operands, merged_mod = _hooked_step(step)
-    with generation.assumed(generation_name):
-        traced = jax.make_jaxpr(call)(*operands)
-        merges = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive is merged.merged_padded_p]
+
+    def check_trace(traced):
+        merges = [eq for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive is merged.merged_padded_p]
         if merged_mod is not None:
             assert len(merges) == 1 and merges[0].params.get("output_mod") is merged_mod, merges
         if step.startswith("single-"):
             padded = merges[0].invars[0].aval
             assert isinstance(padded, ShapedArray) and padded.shape[1] == 1
-        found = compile_mosaic_kernels([KernelCase(step, lambda: (call, operands))], generation_name)
+
+    with generation.assumed(generation_name):
+        case = KernelCase(step, lambda: (call, operands), check_trace=check_trace)
+        found = compile_mosaic_kernels([case], generation_name)
     assert found and not (failed := mosaic_failures(found)), "\n".join(failed)
     if step == "split":
         # A split plan certifies its split walks alone (`_split` the last of a walk kernel's suffixes, a

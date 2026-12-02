@@ -41,6 +41,8 @@ class KernelCase(NamedTuple):
     expected: "Expected | None" = None
     """What its program shows compiled on a mesh of the GPUs where it is a public route's
     (`kernel_compile.Expected`: its launches, each one's shards, its collectives), else None."""
+    check_trace: Callable[[jax.stages.Traced], None] | None = None
+    """A behavioral check on the trace that the build actually lowers, before it is discarded."""
 
 
 def _pinned(launch, entry: Callable, tiles, *args, compensated: bool = False, terms: bool = False, **kwargs):
