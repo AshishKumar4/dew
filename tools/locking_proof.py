@@ -16,7 +16,8 @@ lock and `_removed` removes a tree by its paths:
   publishers of one release at once leave it one publisher's whole;
 - integrity: writers that append records in pieces, each record under the exclusive lock of a separate file
   (a Windows lock is mandatory, so the data is never the locked file), leave every record whole;
-- tree: a tree removed with a link to a folder outside it (a junction on Windows) leaves that folder's file.
+- tree: a tree removed with a link to a folder outside it (a junction on Windows) leaves that folder's file;
+- sandbox (Windows alone): the RL sandbox refuses before any process starts.
 """
 
 from __future__ import annotations
@@ -252,8 +253,31 @@ def tree(root: Path) -> None:
     assert (outside / "keep.txt").read_text() == "kept", "a folder linked from the tree lost its file"
 
 
-STEPS = (shared, exclusive, waits, publication, integrity, tree)
-"""Every step, in order."""
+def sandbox(root: Path) -> None:
+    """On Windows, which enforces neither RLIMIT_CPU/AS nor a process group the sandbox owns, the RL sandbox
+    refuses before any process starts (`dew.rl.sandbox.launched`), and dew.rl imports there."""
+    import subprocess as spawning
+
+    from dew.rl import sandbox as rl_sandbox
+
+    def started(*_: object, **__: object) -> None:
+        raise AssertionError("the sandbox started a process on Windows")
+
+    kept = spawning.Popen, rl_sandbox.owned_group
+    spawning.Popen = rl_sandbox.owned_group = started
+    try:
+        rl_sandbox.launched((sys.executable, "-c", "pass"), rl_sandbox.SandboxLimits(), str(root))
+    except NotImplementedError as refused:
+        assert "RLIMIT_CPU and RLIMIT_AS" in str(refused), refused
+    else:
+        raise AssertionError("the sandbox did not refuse Windows")
+    finally:
+        spawning.Popen, rl_sandbox.owned_group = kept
+
+
+STEPS = (shared, exclusive, waits, publication, integrity, tree,
+         *((sandbox,) if sys.platform == "win32" else ()))
+"""Every step, in order: the sandbox's refusal on Windows alone, where it refuses."""
 
 
 def proved(root: Path) -> None:
