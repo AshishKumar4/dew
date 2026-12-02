@@ -30,6 +30,7 @@ from dew.nn.kernels.templates.recurrence import anchored
 from dew.nn.kernels.templates.recurrence.intra import (
     _named,
     copied_by_thread,
+    inline_by_thread,
     intra_rows,
     inverse_form,
     pair_streams,
@@ -39,6 +40,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
     Operand,
+    building,
     chunk_liveness,
     clamped_gradient,
     f32,
@@ -302,6 +304,7 @@ def shifted_up(call: Call, e, value: jax.Array) -> jax.Array:
     return call.family.row_shifted(value, -e, period=algebra.SUB, interpret=call.interpret)
 
 
+@building(lambda launch: ("recurrence_intra_own", "recurrence_intra_own_scores"))
 def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: tuple[str, ...],
               reads=None) -> tuple:
     """Each output of the intra walk's (`products`) sub-chunks' own pairs, each its own decay, a compact
@@ -425,36 +428,38 @@ def _own_read(call: Call, products: tuple[str, ...], forms: dict, outs: Sequence
     `_inverses_stored` from `bands`), the scores' masked and scaled, a one-part form copied from the summed
     blocks straight, scaled and rounded as each word is copied (no landing)."""
     chunk = call.chunk
+    col = head * algebra.SUB
     for o, (name, ref) in enumerate(zip(products, outs, strict=True)):
         form = forms[name]
-        views = tuple(form.views(ref, row, chunk, head * algebra.SUB, algebra.SUB))
         if name == "system":
             if threaded:
-                _inverses_written(threaded[-1].at[o], views, parts=form.parts)
+                _inverses_written(threaded[-1], o, ref, row, col, parts=form.parts, stride=form.rows)
             else:
+                views = tuple(form.views(ref, row, chunk, col, algebra.SUB))
                 _inverses_stored(call, bands[o], views, form)
             continue
         if threaded and form.parts == 1:
-            copied_by_thread((threaded[-1].at[o],), (views[0],), scale=scale)
+            copied_by_thread(threaded[-1], ref, row_offset=row, col_offset=col, lead=o, scale=scale)
             continue
         block = call.family.tile_of(threaded[-1].at[o]) if threaded else bands[o]
         masked = algebra.block_masked(block, strict=False, scale=scale)
-        _blocks_written(call, masked, views, form, landing[name])
+        _blocks_written(call, masked, ref, row, col, form, landing[name])
 
 
-def _blocks_written(call: Call, blocks, views: tuple, form, landing) -> None:
+def _blocks_written(call: Call, blocks, ref, row, col, form, landing) -> None:
     """A chunk's own pairs' compact blocks `blocks` `[C, SUB]` (a row's columns its sub-chunk's diagonal
-    block's) written to `views`, `form`'s parts each through `landing`, a `[C, SUB]` tile of its stored
-    dtype, from which each part is copied by its threads' own words (`intra.copied_by_thread`)."""
+    block's) written to `ref` at `(row, col)`, `form`'s parts each through `landing`, a `[C, SUB]` tile of
+    its stored dtype, from which each part is copied by its threads' own words (`intra.copied_by_thread`)."""
     pieces = product.formed(blocks.astype(jnp.float32), form.parts) if form.parts > 1 else (blocks,)
-    for piece, view in zip(pieces, views, strict=True):
+    views = tuple(form.views(ref, row, call.chunk, col, algebra.SUB)) if call.interpret else ()
+    for part, piece in enumerate(pieces):
         piece = piece.astype(form.stored)
         if call.interpret:
-            view[...] = piece
+            views[part][...] = piece
             continue
         plgpu.store(landing, piece, optimized=False)
         mosaic.synced(call.interpret)
-        copied_by_thread(landing, view)
+        copied_by_thread(landing, ref, row_offset=part * form.rows + row, col_offset=col)
         mosaic.synced(call.interpret)
 
 
@@ -473,22 +478,23 @@ def _inverses_stored(call: Call, bands, views: tuple, form) -> None:
         view[...] = piece.astype(form.stored)
 
 
-def _inverses_written(source, views: tuple, *, parts: int) -> None:
-    """Each sub-chunk's block of the system's summed bands `source` `[C, SUB]` (fp32, a row's columns its
-    sub-chunk's diagonal block's) inverted, `(I + D)^-1` of its strict block `D` by forward substitution, and
-    written to `views` (a part each, `[C, SUB]`): a thread a column of a block (`_inverted`)."""
-    plgpu.inline_mgpu(arg_types=(mosaic.READ,) + (plgpu.RefType(),) * len(views), return_type=())(
-        lambda ctx, from_ref, *to_refs: _inverted(from_ref, to_refs, parts=parts))(source, *views)
+def _inverses_written(source, output: int, target, row, col, *, parts: int, stride: int) -> None:
+    """Each sub-chunk's block of the system's summed bands `source[output]` `[C, SUB]` (fp32, a row's columns
+    its sub-chunk's diagonal block's) inverted, `(I + D)^-1` of its strict block `D` by forward substitution,
+    and written to `target` at `(row, col)` across `parts` stacked `stride` rows apart: a thread a column of
+    a block (`_inverted`)."""
+    inline_by_thread(source, target, row, col,
+                     functools.partial(_inverted, output=output, parts=parts, stride=stride))
 
 
-def _inverted(source_ref, view_refs, *, parts: int) -> None:
+def _inverted(source_ref, target_ref, row_off, col_off, *, output: int, parts: int, stride: int) -> None:
     """`_inverses_written` in Mosaic GPU's terms: thread `s * SUB + c` (of the first `C`) column `c` of
     sub-chunk `s`'s inverse, `x_i = -sum_{m < i} D_im x_m` past its unit entry, zero above it, an fp32 sum in
     order of `m` (fla's forward substitution), each entry split into the parts it is stored in
     (`_parts_of`)."""
     index, i32, f32 = ir.IndexType.get(), ir.IntegerType.get_signless(32), ir.F32Type.get()
-    chunk, sub = ir.MemRefType(source_ref.type).shape
-    stored = ir.MemRefType(view_refs[0].type).element_type
+    _, chunk, sub = ir.MemRefType(source_ref.type).shape
+    stored = ir.MemRefType(target_ref.type).element_type
 
     def const(value):
         return arith.constant(i32, value)
@@ -497,6 +503,7 @@ def _inverted(source_ref, view_refs, *, parts: int) -> None:
         return [arith.index_cast(index, value) for value in values]
 
     zero, one = arith.constant(f32, 0.0), arith.constant(f32, 1.0)
+    out_idx = const(output)
     thread = arith.remui(utils.thread_idx(), const(scan.THREADS))
     with utils.when(arith.cmpi(arith.CmpIPredicate.ult, thread, const(chunk))):
         block, column = arith.divui(thread, const(sub)), arith.remui(thread, const(sub))
@@ -506,15 +513,18 @@ def _inverted(source_ref, view_refs, *, parts: int) -> None:
             row = arith.addi(base, const(i))
             total = zero
             for m in range(i):
-                entry = memref.load(source_ref, at(row, const(m)))
+                entry = memref.load(source_ref, at(out_idx, row, const(m)))
                 total = arith.addf(total, arith.mulf(entry, found[m]))
             # Zero above the column's unit entry, one at it, the substituted sum below.
             above = arith.cmpi(arith.CmpIPredicate.ult, const(i), column)
             unit = arith.cmpi(arith.CmpIPredicate.eq, const(i), column)
             found.append(arith.select(above, zero, arith.select(unit, one, arith.negf(total))))
+        dst_col = arith.addi(col_off, column)
         for i, value in enumerate(found):
-            for part, view_ref in zip(_parts_of(value, parts, stored), view_refs, strict=True):
-                memref.store(part, view_ref, at(arith.addi(base, const(i)), column))
+            dst_row = arith.addi(row_off, arith.addi(base, const(i)))
+            for part_index, part in enumerate(_parts_of(value, parts, stored)):
+                part_row = dst_row if part_index == 0 else arith.addi(const(part_index * stride), dst_row)
+                memref.store(part, target_ref, at(part_row, dst_col))
 
 
 def _parts_of(value, parts: int, stored) -> list:
@@ -683,6 +693,7 @@ def pairs_back_stored(call: Call, refs: tuple, at: tuple, keys: int, smem, opera
     return jnp.sum(d_keyed * rows, axis=1)
 
 
+@building(lambda launch: ("recurrence_key_pairs_own",))
 def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memory, decays: tuple, ending,
                   call: Call, *, scale: float, clamp=None, reads=None, read_grads: tuple = ()):
     """`(dq, dk, dg [R, HV * Dk], dbeta [HV, R])`: each chunk and value head's gradients through its
