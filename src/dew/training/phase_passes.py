@@ -364,12 +364,14 @@ class PhasePasses[L, E]:
 
     def apart(self, phase: int) -> PhasePasses[L, E]:
         """These counts with their step at phase `phase`'s count and device steps over an objective of its
-        own: `base`'s copy at that count (`base` itself where the run states none), kept by no one else
-        (`built` holds none of it), which a compile off the loop builds and climbs its step's rungs on
+        own: `base`'s copy at that count (at its own where the run states none), kept by no one else (`built`
+        holds none of it), which a compile off the loop builds and climbs its step's rungs on
         (`dew.training.ahead.LaterPlans`) while the loop's objectives stay as they are."""
         passes, device, first = self._selected(phase)
-        objective = (self.base if passes is None
-                     else self.base.substituted(_counted(self.base, passes, self.horizons)))
+        # A copy whatever its count, whose rungs the compile off the loop climbs in place (`Planned.at`).
+        modules = ([entry.module for entry in self.base.program_key()] if passes is None
+                   else _counted(self.base, passes, self.horizons))
+        objective = self.base.substituted(modules)
         return PhasePasses(objective, self.counts, passes, dict.fromkeys(self.counts, objective),
                            self.horizons, devices=self.devices, firsts=self.firsts, device=device,
                            first=first)

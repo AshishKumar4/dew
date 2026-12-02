@@ -22,6 +22,7 @@ from dew.data.pipeline import (
     BatchStage,
     Combined,
     Interleave,
+    Limit,
     Mixture,
     Phases,
     Pipeline,
@@ -82,7 +83,7 @@ def _corpus_keys(phases: Phases) -> Callable[[Pipeline], str]:
     return key
 
 
-def _order_keys(phases: Phases) -> Callable[[Pipeline], str]:
+def _order_keys(phases: Phases, records: Callable[[Pipeline], int | None]) -> _OrderKeys:
     """The key one global order's continuation tallies each corpus `phases` read by
     (`dew.data.compile._consumed_by`, `_continued`): the name its phase reads it under (`_name`), as a
     mix's member's draws and shuffles are keyed by it, so a store read under two names is two corpora, and
@@ -95,7 +96,8 @@ def _order_keys(phases: Phases) -> Callable[[Pipeline], str]:
     phase prepared, so a store it provisioned in place states its index for every copy, as a resume's does:
     taken before, a copy's facts were held without it and its plan moved on resuming; the review of train
     1504's F5), and kept by each chain the phases wrote, which every reader of the order asks by (a store a
-    later phase provisions in place keeps its chain's key)."""
+    later phase provisions in place keeps its chain's key); with where each chain places its corpus among
+    its whole's places (`_OrderKeys.coordinates`), `records` counting a chain's records a pass."""
     @functools.cache
     def keys() -> dict[int, str]:
         # By name, each content and view in the order the phases first read them, a view told from another
@@ -119,7 +121,102 @@ def _order_keys(phases: Phases) -> Callable[[Pipeline], str]:
     def key(chain: Pipeline) -> str:
         return keys()[id(chain)]
 
-    return key
+    return _OrderKeys(key, records)
+
+
+class _OrderKeys:
+    """Each corpus of phases read in one global order by its key (`_order_keys`; called), and where each chain
+    the phases wrote places it among its whole's places (`coordinates`), each found once."""
+
+    def __init__(self, key: Callable[[Pipeline], str], records: Callable[[Pipeline], int | None]):
+        self._key, self._records = key, records
+        self._placed: dict[int, tuple[Pipeline, _Coordinates]] = {}
+
+    def __call__(self, chain: Pipeline) -> str:
+        return self._key(chain)
+
+    def coordinates(self, chain: Pipeline) -> _Coordinates:
+        """Where `chain` places its corpus among its whole's places (`_Coordinates`): through the first bound
+        it cuts its view to before it places its records (`_bound`), its whole's records a pass counted where
+        a place past the bound asks (`records`), once; its whole's own places where it bounds none."""
+        if id(chain) not in self._placed:
+            bound = _bound(chain)
+            whole = (_Coordinates() if bound is None else _Coordinates(
+                bound[1], functools.cache(functools.partial(
+                    self._records, dataclasses.replace(chain, stages=chain.stages[:bound[0]]))),
+                _name(chain)))
+            self._placed[id(chain)] = chain, whole
+        return self._placed[id(chain)][1]
+
+
+def _bound(chain: Pipeline) -> tuple[int, int] | None:
+    """The first bound `chain` cuts its view (`_view`) to before it places its records (`_placing`), a take or
+    a slice from its start, by its stage and the records it keeps a pass; None where it cuts none."""
+    for at in range(len(_view(chain)), _placing(chain)):
+        match chain.stages[at]:
+            case Limit(count=count):
+                return at, count
+            case Slice(selection=selection) if selection.stop is not None and selection.stop >= 0:
+                return at, selection.stop
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Coordinates:
+    """Where a chain's places (its first repeat's rows, `place_of`) stand among its whole's (the same view's,
+    bound by nothing): a chain that bounds its view to its first `limit` records before it repeats them (a
+    take, a slice from its start) places its `k`th row at its whole's place `k // limit * length + k % limit`,
+    `length` its whole's records a pass (`length`, counted only where a place past the bound asks): the same
+    record in the same pass of the whole, so phases reading one corpus through other bounds continue each
+    other's places, each once, where a bound's passes had placed its rows past its records into records of
+    the whole no phase read (row 15073: two passes of a take of two, four places, continued a whole of eight
+    at its fifth record). Its whole's own places where it bounds none, or its bound holds its whole."""
+
+    limit: int | None = None
+    length: Callable[[], int | None] = dataclasses.field(default=lambda: None, compare=False)
+    name: str = ""
+
+    def _whole(self) -> int:
+        """The whole's records a pass, refused where its read counts none."""
+        length = self.length()
+        if length is None:
+            raise ValueError(f"a phase reads {self.name} through its first {self.limit} records a pass and "
+                             "past them, placing its rows by its whole's records a pass, which its read "
+                             "counts none of: read it by index, or within its first pass")
+        return length
+
+    def whole(self, place: int) -> int:
+        """The whole's place of this chain's `place`."""
+        if self.limit is None or place < self.limit:
+            return place
+        length = self._whole()
+        return place if length <= self.limit else place // self.limit * length + place % self.limit
+
+    def chain(self, trained: _Trained) -> _Trained:
+        """`trained`, places of the whole, as this chain's places: its first place whose whole's place they
+        hold not, and those past it they hold, each a record its passes read."""
+        limit = self.limit
+        if limit is None or (trained.low <= limit and all(held < limit for held in trained.past)):
+            return trained
+        length = self._whole()
+        if length <= limit:
+            return trained
+        passes, record = divmod(trained.low, length)
+        held = {place // length * limit + place % length for place in trained.past if place % length < limit}
+        low = passes * limit + min(record, limit)
+        while low in held:
+            low += 1
+        return _Trained(low, frozenset(place for place in held if place > low))
+
+    def drawn(self, before: _Trained, count: int) -> _Trained:
+        """`before`, places of the whole, and the next `count` rows this chain draws reading on in order from
+        where they leave it (`_Trained.drawn`), as places of the whole."""
+        if self.limit is None:
+            return before.drawn(count)
+        mine = self.chain(before)
+        after = mine.drawn(count)
+        drew = (place for place in range(mine.low, after.low) if place not in mine.past)
+        return before.joined(map(self.whole, drew))
 
 
 def _view(chain: Pipeline) -> tuple[Stage, ...]:
@@ -259,8 +356,9 @@ def _placed(pipeline: Pipeline, place: tuple[int, ...] = ()) -> Iterator[tuple[t
 
 @dataclasses.dataclass(frozen=True)
 class _Trained:
-    """What the phases before one trained of a corpus, by its places, where its chain's first repeat reads
-    it (its rows where it repeats nothing): every place before `low`, and `past`, each past it."""
+    """What the phases before one trained of a corpus, by its places, where its whole's first repeat reads
+    it (its rows where it repeats nothing; a chain bounding it places its rows among them, `_Coordinates`):
+    every place before `low`, and `past`, each past it."""
 
     low: int = 0
     past: frozenset[int] = frozenset()
@@ -294,18 +392,18 @@ class _Trained:
         return tuple(sorted(place - self.low for place in self.past))
 
 
-def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained], key: Callable[[Pipeline], str]
-               ) -> Pipeline:
-    """`pipeline` reading each corpus on from where the phases before left it (`consumed`): from the first
-    place they did not train (a slice after its chain's first repeat), the places past it they did drawn past
-    by its build (`dew.data.compile._skipping`)."""
+def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained], key: _OrderKeys) -> Pipeline:
+    """`pipeline` reading each corpus on from where the phases before left it (`consumed`, places of each
+    whole): from the first of its chain's places whose whole's place they did not train (a slice after its
+    first repeat, `_OrderKeys.coordinates`), the places past it they did drawn past by its build
+    (`dew.data.compile._skipping`)."""
     if isinstance(pipeline.source, Phases):
         raise ValueError("nested phases are not an indexed record order")
     if not consumed:
         return pipeline
     if isinstance(pipeline.source, Mixture):
         return with_children(pipeline, functools.partial(_continued, consumed=consumed, key=key))
-    trained = consumed.get(key(pipeline), _Trained())
+    trained = key.coordinates(pipeline).chain(consumed.get(key(pipeline), _Trained()))
     offset = trained.low
     if not offset and not trained.past:
         return pipeline
@@ -320,13 +418,13 @@ def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained], key: Callab
 
 
 def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping[str, _Trained],
-               consumed: dict[str, _Trained], key: Callable[[Pipeline], str]) -> None:
+               consumed: dict[str, _Trained], key: _OrderKeys) -> None:
     """Into `consumed`, the next `count` records of each corpus a phase's order reads of `staged`, the chain
     `pipeline` as staged, each by its written chain's key (`key`, `dew.data.compile._consumed_by`): a mix's
     members' by the counts its indexed read draws them by (`ProportionalSelection`), its weights as staged.
     Each read of a corpus draws on from where the phases `before` this one left it, two reads of it (two
     members of a mix under two names) the union of their places, not one read on past the other's (train
-    1504's F5 review)."""
+    1504's F5 review), each place its whole's (`_OrderKeys.coordinates`)."""
     match staged.source, pipeline.source:
         case Phases(), _:
             raise ValueError("nested phases have no single corpus share")
@@ -338,5 +436,5 @@ def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping
             raise TypeError("a phase staged reads the mixes it was written with")
         case _:
             corpus = key(pipeline)
-            drawn = before.get(corpus, _Trained()).drawn(count)
+            drawn = key.coordinates(pipeline).drawn(before.get(corpus, _Trained()), count)
             consumed[corpus] = consumed.get(corpus, _Trained()).union(drawn)

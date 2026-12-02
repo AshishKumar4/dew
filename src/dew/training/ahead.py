@@ -1259,8 +1259,9 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     # and each later phase's, as a job's prepare compiles its node's run (`topology`, row 5460). A
     # phase's step is planned afresh at the split the run was given, as its run plans it at its
     # boundary; the evaluations' programs compile with the first step's.
-    batches = ([phase_batch(trainer, batch, phase) for phase in target.phases] if target.phases else
-               [batch, *(phase_batch(trainer, batch, phase) for phase in later_phases(trainer, batch))])
+    phases = list(target.phases) if target.phases else later_phases(trainer, batch)
+    batches = [*([] if target.phases else [batch]),
+               *(_read_by_its_steps(trainer, phase_batch(trainer, batch, phase), phase) for phase in phases)]
     ahead, untuned = None, []
     for index, stepped in enumerate(batches):
         first = not index and not target.phases
@@ -1389,6 +1390,24 @@ def phase_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch
 
     return {**{name: jax.tree.map(resized, leaf) for name, leaf in batch.items() if name != PHASE},
             PHASE: Phase(phase)}
+
+
+def _read_by_its_steps[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, phase: int) -> Batch:
+    """`batch`, data phase `phase`'s as compile-ahead lays it out (`phase_batch`: the first phase's fields at
+    that phase's rows), refused where that phase's device steps read a field it lacks, before anything is
+    traced: that phase's step compiles at its boundary, over the batches its reader hands it."""
+    from dew.distributed.batches import split_fields
+    from dew.training.model_flops import model_inputs
+
+    steps = trainer.phase_passes.steps(batch)
+    try:
+        jax.eval_shape(functools.partial(model_inputs, steps), split_fields(batch)[0])
+    except KeyError as missing:
+        raise ValueError(f"data phase {phase}'s device steps read {missing}, which the first phase's "
+                         "batches, that compile-ahead lays each later phase's step out over, lack: compile "
+                         "ahead the phases whose batches hold it, by name, and the rest compile at their "
+                         "boundaries") from missing
+    return batch
 
 
 def later_phases[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch) -> tuple[int, ...]:
