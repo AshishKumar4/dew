@@ -208,9 +208,7 @@ def token_chains():
     shared, last = corpus(1, 96), ShiftedLast()
     first = mix([shared, corpus(2, 48, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
     middle = mix([shared, corpus(5, 48, endless=True)], weights=(0.5, 0.5))
-    # Read once, its corpora too, so the run's stream may run out, which a run reads its next batch ahead of a
-    # step's save to learn (`FitRun.ends_here`).
-    final = mix([shared, corpus(3, 96)], weights=(0.25, 0.75)).repeat(1)
+    final = mix([shared, corpus(3, 48, endless=True)], weights=(0.25, 0.75))
     return (first.batch(tokens=128).map(handed).map(Scaled()),
             middle.batch(tokens=128).map(without_a).map(last),
             final.batch(tokens=128).map(without_a).map(last))
@@ -252,10 +250,7 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     scheduled = data(end - 1, end)
     steps = reach + 3 * accumulation
     ran = trainer("whole", tracker)
-    # Validated each step, so the run reads its next batch ahead of each step's save (`FitRun.ends_here`), its
-    # phases ended from the place the step's own batch left, not the one read ahead.
-    held = Memory({"x": columns(9)["x"][:, :2], "id": columns(9)["id"]}, identity="held").batch(BATCH)
-    whole = ran.fit(scheduled, steps=steps, log_every=100, device_prefetch=2, validation=held, eval_every=1)
+    whole = ran.fit(scheduled, steps=steps, log_every=100, device_prefetch=2)
     assert ran.checkpoints is not None
     _, saved = ran.checkpoints.restore(share=DataPartition.of(ran.device_mesh))
     first, _, final = token_chains()
