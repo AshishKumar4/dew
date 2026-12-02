@@ -374,13 +374,6 @@ class _Logical:
             declared_tangent(KernelGlue(), applied, tangent))(y)
 
 
-def _runs(case) -> bool:
-    """Whether the Pallas kernels run here: on a GPU Dew's Triton kernels run on (`generation.triton_runs`),
-    the assumed one's within `generation.assumed`. Off one, every call takes XLA's arithmetic, a kernel
-    named per call too; a test interprets the kernels by calling them (`rms_norm`, `swiglu`) itself."""
-    return generation.triton_runs()
-
-
 def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: bool) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh
     `spec` places them (`_shard_spec` or `_packed_specs`), with `whole_last`
@@ -512,7 +505,8 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
 
 
 NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
-    Requirement('capability', _runs, "the Pallas kernels need a GPU of sm80 or later", row=INHERENT),
+    Requirement('capability', lambda case: generation.cuda_at_least(8, 0),
+                "the norm's compensated backward uses CUDA PTX", row=INHERENT),
     Requirement('activation', lambda case: not case.activated,
                 "the norm is followed by an activation that is not elementwise or that Pallas's Triton "
                 "lowering does not take (`elementwise`), which the kernel cannot apply", row=INHERENT),
@@ -624,7 +618,8 @@ class SwigluCase:
 
 
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
-    Requirement('capability', _runs, "the Pallas kernels need a GPU of sm80 or later", row=INHERENT),
+    Requirement('capability', lambda case: generation.triton_runs(),
+                "the SiLU product needs a Pallas Triton lowering", row=INHERENT),
     *_dtype_requirements('SwiGLU', SwigluCase),
     Requirement('matching', lambda case: len(set(case.dtypes)) == 1,
                 lambda case: f"SwiGLU of {' and '.join(map(str, case.dtypes))} operands; the kernel reads "
@@ -1188,7 +1183,7 @@ def _cotangent(value):
 def _norm(epsilon: float, dtype, offset: bool, after_cast: bool, scale, activation: str = 'silu') -> _Norm:
     stored = jnp.dtype(jnp.float32 if scale is None else scale.dtype).name
     return _Norm(float(epsilon), jnp.dtype(dtype).name, offset, stored, after_cast, activation,
-                 not generation.triton_runs())
+                 not generation.cuda_at_least(8, 0))
 
 
 def _widened(scale):
