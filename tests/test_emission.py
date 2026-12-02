@@ -1606,7 +1606,7 @@ def test_a_devices_lowering_platform_is_one_rule_for_concrete_and_abstract_gpus(
 
     def device(version: str, capability: str | None = None):
         return SimpleNamespace(platform="gpu", client=SimpleNamespace(platform_version=version),
-                               compute_capability=capability)
+                               device_kind="GPU", compute_capability=capability)
 
     assert programs.lowering_platform(device("rocm 6.4.1", "gfx942")) == "rocm"
     assert programs.lowering_platform(device("oneapi 2025.1")) == "oneapi"
