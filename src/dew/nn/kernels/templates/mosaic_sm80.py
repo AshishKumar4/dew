@@ -74,14 +74,17 @@ class _Contiguous:
     guards_refill: ClassVar[bool] = False
 
     def groups(self, pipeline: "Pipeline") -> int:
-        return len(pipeline.blocks)
+        return 1 if _pieces(pipeline) > 1 else len(pipeline.blocks)
 
-    def fill(self, walk: "_Walk", slot, trip, ordinal) -> None:
+    def fill(self, walk: "_Walk", slot, trip, ordinal, piece: int | None = None) -> None:
         """Trip `trip`'s blocks into `slot`, the walk's `ordinal`-th fill, which the walk issues only within
         its trips (`_Walk.fetched`, `prologue`): unguarded where the walk fetches past its step's meeting
-        (`_Walk.lead`), which orders every consumer's reads of the slot before its refill."""
+        (`_Walk.lead`), which orders every consumer's reads of the slot before its refill; `piece`, one of
+        its `_pieces` of each block's rows, the walk's step spreading them among its products (one group,
+        committed with the last), else the whole fill."""
         del ordinal
-        _filled(walk.pipeline, self.sources, walk.slots, slot, trip, walk.interpret, guarded=not walk.lead)
+        _filled(walk.pipeline, self.sources, walk.slots, slot, trip, walk.interpret, guarded=not walk.lead,
+                piece=piece)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,8 +160,29 @@ def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -
     return (*slots, plgpu.CtaBarrier(num_arrivals=pipeline.consumers))
 
 
+PIECES = 4
+"""The pieces a step spreads its walk's next fill over at most, one after each of its products' first
+instruction slices (an A100's 64-deep bf16 step issues four), as cuBLAS's 256x128x64 3-stage kernel spreads
+its 12 copies a thread among its 128 products, where a fill issued whole at a step's start queued its copies
+(M-NG-104: 6% of the stall samples the load queue's, 7% shared memory's)."""
+
+
+def _pieces(pipeline: "Pipeline") -> int:
+    """The pieces a fill of `pipeline`'s blocks spreads over (`PIECES`): each of its blocks 2-D, staged
+    swizzled, and each consumer's share of its rows whole 8-row tiles in every piece; else 1, the fill whole.
+    A gathered walk's rows are its own copier's (`_Gathered`)."""
+    if pipeline.gathered or pipeline.consumers > 2:
+        return 1
+    for name, (shape, dtype) in pipeline.blocks.items():
+        if len(shape) != 2 or pipeline.swizzles.get(name) == swizzling.UNSWIZZLED:
+            return 1
+        if shape[0] % (pipeline.consumers * 8 * PIECES):
+            return 1
+    return PIECES
+
+
 def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool, *,
-            guarded: bool = True) -> None:
+            guarded: bool = True, piece: int | None = None) -> None:
     """Each stream's block of the walk's `trip` (`sources[name]`: its `[S, D]` operand and its block indices
     at a trip) copied into its `slot`: by cp.async, each copy a group of its own, every consumer its share of
     the block's rows (whole 8-row tiles of each of a warpgroup's four warps; a vector's whole 16-byte
@@ -170,6 +194,7 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     a warpgroup barrier (a slot another thread may still read, `_copied`); unguarded where the walk's own
     meeting orders those reads first: an A100's two-consumer GEMM met at three barriers a step, two of them
     its copies', where cuBLAS meets at one (M-NG-104)."""
+    last = list(pipeline.blocks)[-1]
     for name, (shape, _) in pipeline.blocks.items():
         ref, index_map = sources[name]
         source = axes.blocked(ref, shape, index_map(trip))
@@ -184,8 +209,19 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
             else:
                 pl.when(lax.axis_index("wg") == 0)(copied)
             continue
+        if piece is not None:
+            # Each consumer's share of the rows, and its piece of them: whole 8-row tiles (`_pieces`).
+            part = shape[0] // pipeline.consumers // PIECES
+            start = lax.axis_index("wg") * (part * PIECES) + piece * part if pipeline.consumers > 1 else \
+                piece * part
+            taken = pl.ds(pl.multiple_of(start, part), part)
+            _copied(source.at[taken], destination.at[taken], guarded,
+                    committed=piece == PIECES - 1 and name == last)
+            continue
+        # A fill in pieces is one group however it is issued (`_Contiguous.groups`): its last copy commits it.
+        committed = _pieces(pipeline) == 1 or name == last
         if pipeline.consumers == 1:
-            _copied(source, destination, guarded)
+            _copied(source, destination, guarded, committed=committed)
             continue
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
@@ -208,13 +244,14 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         # (M-NG-97, row 14427).
         taken = pl.ds(pl.multiple_of(lax.axis_index("wg") * part, part), part)
         at = (slice(None), taken) if by_columns else (taken,)
-        _copied(source.at[at], destination.at[at], guarded)
+        _copied(source.at[at], destination.at[at], guarded, committed=committed)
 
 
-def _copied(source, destination, guarded: bool) -> None:
+def _copied(source, destination, guarded: bool, *, committed: bool = True) -> None:
     """`destination` (a slot's share) copied from `source` by cp.async, one group: a 2-D block staged
     swizzled by Dew's own copies (`gathered.BlockCopies`) unless `guarded`; else, or a vector's, or a plain
-    block's, the native copy behind its warpgroup barrier."""
+    block's, the native copy behind its warpgroup barrier. Not `committed`, its copies join the thread's
+    open group, a later piece's commit closing it."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
     swizzle = swizzling.swizzle_of(destination)
@@ -223,7 +260,7 @@ def _copied(source, destination, guarded: bool) -> None:
         return
     transforms = swizzling.swizzle_transforms(destination.dtype, swizzle)
     plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(transforms)))(
-        gathered_rows.BlockCopies(swizzle))(source, destination)
+        gathered_rows.BlockCopies(swizzle, committed))(source, destination)
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
@@ -349,17 +386,21 @@ class _Walk:
         following = trip + 1
         return jnp.where(following == self.trips, 0, following)
 
-    def fetched(self, index, ahead, slot) -> None:
+    def fetched(self, index, ahead, slot, piece: int | None = None) -> None:
         """The fetch of trip `ahead` (wrapped) into `slot`, the walk's `index`-th step's, the walk's fill
         `index + stages - lead` (not wrapped): a copier committing a group every step (`empty_commits`) fills
-        each, past the last trip an empty one; another fills a trip the walk holds alone."""
+        each, past the last trip an empty one; another fills a trip the walk holds alone. `piece`, one of a
+        spread fill's (`spread`), else the whole."""
         ordinal = index + (self.stages - self.lead)
         if self.copier.guards_refill:
             mosaic.synced(self.interpret)
         if self.copier.empty_commits:
             self.copier.fill(self, slot, ahead, ordinal)
             return
-        lax.cond(ordinal < self.trips, lambda: self.copier.fill(self, slot, ahead, ordinal), lambda: None)
+        filled = functools.partial(self.copier.fill, self, slot, ahead, ordinal)
+        if piece is not None:
+            filled = functools.partial(filled, piece=piece)
+        lax.cond(ordinal < self.trips, filled, lambda: None)
 
     def prologue(self) -> None:
         """The steps before the first fetched, a slot each, its trip carried (`wrapped`) beside the slot,
@@ -397,6 +438,13 @@ class _Walk:
 
         return boundary, called
 
+    @property
+    def spread(self) -> bool:
+        """Whether a step spreads its fetch among its products (`Spread`): a walk with a prefetch fetching
+        past its meeting, its copier's fill in pieces (`_pieces`)."""
+        return (self.prefetch is not None and self.lead and not self.own and not self.interpret
+                and isinstance(self.copier, _Contiguous) and _pieces(self.pipeline) > 1)
+
     def step(self, body: Callable, index, state, *, wait: int, next_wait: int):
         """One step: its trip and the one it fetches carried (`wrapped`), as its slot and the one it fills
         are; its tests read the loop's `index`."""
@@ -405,12 +453,16 @@ class _Walk:
             self.fetched(index, ahead, fill_slot)
         if self.prefetch is None:
             self.landed(wait)
-        if self.lead and not self.own:
+        if self.lead and not self.own and not self.spread:
             self.fetched(index, ahead, fill_slot)
         if self.prefetch is None:
             carried = body(trip, self.at(slot), carried)
         else:
             boundary, called = self.boundary(index, slot, prefetched, next_wait)
+            if self.spread:
+                boundary = Spread(boundary, tuple(
+                    functools.partial(self.fetched, index, ahead, fill_slot, piece)
+                    for piece in range(_pieces(self.pipeline))))
             carried, prefetched = body(trip, self.at(slot), carried, prefetched, boundary)
             if not called:
                 raise ValueError("a walk's body with a prefetch calls its boundary: the next step does not "
@@ -471,6 +523,29 @@ class _Walk:
         if self.lead and not self.own:
             self.meet()
         return state[2]
+
+
+@dataclasses.dataclass
+class Spread:
+    """A walk step's boundary (`_Walk.boundary`) beside the pieces of its fetch (`_Walk.spread`): the step's
+    products issue each piece among their instruction slices (`MmaIssuer.products_across`), and the boundary
+    issues those left before it waits, so each piece fills the slot the step's meeting freed, ahead of the
+    next step's wait, and its group is committed with its last piece (`_filled`)."""
+
+    boundary: Callable
+    pieces: tuple[Callable, ...]
+    issued: int = 0
+
+    def piece(self) -> None:
+        """The next piece of the fetch, where one is left."""
+        if self.issued < len(self.pieces):
+            self.pieces[self.issued]()
+            self.issued += 1
+
+    def __call__(self):
+        while self.issued < len(self.pieces):
+            self.piece()
+        return self.boundary()
 
 
 def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
@@ -884,14 +959,17 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         acc, last = self._all_but_last(acc, *self._fragments(lhs, rhs)[:2])
         return self._mma(acc, *last)
 
-    def _all_but_last(self, acc, loaded: Callable, starts: range) -> tuple[jax.Array, tuple]:
+    def _all_but_last(self, acc, loaded: Callable, starts: range, between: Callable | None = None
+                      ) -> tuple[jax.Array, tuple]:
         """`acc` with every instruction's product of `starts` issued but the last, each instruction's
         fragments loaded (`loaded`) before the product ahead of it issues, and the last instruction's
-        fragments."""
+        fragments; `between()` called after each product (a walk's fetch in pieces, `Spread.piece`)."""
         fragments = loaded(starts[0])
         for following in starts[1:]:
             ahead = loaded(following)
             acc = self._mma(acc, *fragments)
+            if between is not None:
+                between()
             fragments = ahead
         return acc, fragments
 
@@ -944,7 +1022,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
     def products_across(self, acc, lhs, rhs, prefetched, boundary: Callable):
         if jnp.dtype(lhs.dtype) != self.dtype:
             return self.for_dtype(lhs.dtype).products_across(acc, lhs, rhs, prefetched, boundary)
-        acc, last = self._all_but_last(acc, *self._fragments(lhs, rhs, seeded=prefetched)[:2])
+        acc, last = self._all_but_last(acc, *self._fragments(lhs, rhs, seeded=prefetched)[:2],
+                                       between=boundary.piece if isinstance(boundary, Spread) else None)
         # The last product's operands are in registers: the next step's slots awaited and its first
         # fragments read now, under it.
         following = boundary()
