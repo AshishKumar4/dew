@@ -347,8 +347,11 @@ FOUR_CHANNELS = dict.fromkeys(range(4), 2.0 ** 62)
     ({0: 2.0 ** 62}, 2.0 ** 61, 1.0, {1: 2.0 ** 127, 2: 2.0 ** -30}, {1: 2.0 ** 126, 2: 2.0 ** -31}),
     (FOUR_CHANNELS, 2.0 ** 62, 1.0, {0: 2.0 ** -30, 4: 2.0 ** 127},
      {0: 3 * 2.0 ** -33, 1: -(2.0 ** -33), 2: -(2.0 ** -33), 3: -(2.0 ** -33), 4: 2.0 ** 126}),
+    (FOUR_CHANNELS, 2.0 ** 62, 1.0, {0: 3 * 2.0 ** -24, 4: 2.0 ** 127},
+     {0: 9 * 2.0 ** -27, 1: -3 * 2.0 ** -27, 2: -3 * 2.0 ** -27, 3: -3 * 2.0 ** -27, 4: 2.0 ** 126}),
 ], ids=["its-projection-past-the-range", "its-part-across-past-the-range", "its-part-across-near-an-axis",
-        "a-small-seed-beside-a-large-one", "a-small-seed-along-a-head-beside-a-large-one"])
+        "a-small-seed-beside-a-large-one", "a-small-seed-along-a-head-beside-a-large-one",
+        "a-seed-the-large-ones-binade-takes-subnormal"])
 def test_a_giant_heads_derivative_holds_a_seed_of_any_size_and_its_part_across_near_an_axis(
         head, threshold, epsilon, seed, expected):
     """A giant head clipped to half its length moves a seed (a tangent forward, a cotangent back) to its
@@ -359,7 +362,9 @@ def test_a_giant_heads_derivative_holds_a_seed_of_any_size_and_its_part_across_n
     2^42]` near its first axis to `2^-41 (1 + 2^-22)` there, its part across `2^-40` the other channel's
     square, where `1 - u_0^2` cancelled to leave epsilon's `2^-63` (its (g)); and a seed `2^-30` beside one
     `2^127` keeps its share, across the head (`2^-31`) and along four channels (`3 2^-33` at its own and
-    `-2^-33` at the others'), where the large seed's binade flushed it."""
+    `-2^-33` at the others'), where the large seed's binade flushed it; and one `3 2^-24`, which that binade
+    takes subnormal, wholly in the lower part (`9 2^-27`, `-3 2^-27`), where a backend keeping subnormals
+    rounded it to `2^-149` and left a negative remainder."""
     from dew.nn.attention_terms import clipped
 
     x, seeded, wanted = (np.zeros(8, np.float32) for _ in range(3))
