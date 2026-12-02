@@ -181,6 +181,28 @@ def _abstractly(mesh: jax.sharding.AbstractMesh) -> tuning.Placement:
     return tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)
 
 
+def test_a_measured_derived_forward_reports_no_spurious_tuning_win(tmp_path, monkeypatch):
+    """The measured knob has no machine-dependent emission mode; its timing still belongs to the
+    derived program on this GPU. A genuinely faster different tile remains a measurable gap."""
+    from dew.nn.kernels.templates import attention_mosaic
+
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    q = jax.ShapeDtypeStruct((1, 640, 4, 128), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 640, 2, 128), jnp.bfloat16)
+    spans = attention.spans(640, 640, 1, causal=True)
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    with generation.assumed(target):
+        op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=False)
+        ba = op.keyed(op.bind(*args, interpret=False, residuals=attention.Kept.NONE))
+        derived = op.tuning_config(ba.heuristics_config)
+        other = next(config for config in ba.autotuning_configs if config != derived)
+        _merged_pick(target.device_kind, ba, tuning.Timings({derived: _timed(1.0)}))
+        assert tuning.gaps(target.device_kind) == []
+        _merged_pick(target.device_kind, ba, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}))
+        [gap] = tuning.gaps(target.device_kind)
+        assert gap.derived == derived and gap.picked == other and gap.gain == 2.0
+
+
 def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_tile(tmp_path, monkeypatch):
     """Hooks that agree at the 16-row lookup probe can disagree in legality or work on a real 64-row
     tile. Only the measured program can use its timing, at every placement of the grouped launch."""
@@ -214,6 +236,7 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
         assert wide not in measured.keyed.autotuning_configs and wide not in unchunked.admission.programs
         assert measured.admission.programs.keys() == different.admission.programs.keys()
         assert len({tuning._distinct_key(c) for c in (measured, different, unchunked)}) == 1
+        completed = rebuilt.op.completed(rebuilt.arguments, wide)
         signature = measured.admission.programs[wide]
         timing = dataclasses.replace(_timed(1.0), metadata={"program": signature})
         _merged_pick(target.device_kind, measured.keyed, tuning.Timings({wide: timing}))
@@ -221,10 +244,10 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
         assert key == tuning._launch_key(rebuilt.keyed)
         _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved})
         with tuning.reading():
-            assert rebuilt.op.taken(rebuilt.arguments) == wide
-            assert different.op.taken(different.arguments) != wide
+            assert rebuilt.op.taken(rebuilt.arguments) == completed
+            assert different.op.taken(different.arguments) != completed
         assert tuning._settle([measured, rebuilt], measurer=None) == 0
-        assert tuning._effective(rebuilt) == wide
+        assert tuning._effective(rebuilt) == completed
         op = measured.op
         if not isinstance(op, attention_mosaic.MosaicForward):
             raise TypeError(op)
@@ -250,13 +273,13 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
     [(_, (_, saved_b))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
     _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved_b})
     with tuning._placed_in(rebuilt.placed), tuning.reading():
-        assert different.op.taken(different.arguments) == wide
-        assert rebuilt.op.taken(rebuilt.arguments) != wide
+        assert different.op.taken(different.arguments) == completed
+        assert rebuilt.op.taken(rebuilt.arguments) != completed
 
     unverified = tuning.Timings({wide: _timed(1.0)})
     _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: unverified})
     with tuning._placed_in(rebuilt.placed), tuning.reading():
-        assert rebuilt.op.taken(rebuilt.arguments) != wide
+        assert rebuilt.op.taken(rebuilt.arguments) != completed
 
 
 def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():
