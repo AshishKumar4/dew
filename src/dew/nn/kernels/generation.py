@@ -1540,9 +1540,10 @@ def device_generation() -> str:
     import jax
     if (found := assumption()) is not None:
         return found.generation
-    if (platform := placed_platform()) != jax.default_backend():
-        device = jax.sharding.get_abstract_mesh().abstract_device
-        return _generation(device) if platform == 'gpu' and device is not None else platform
+    platform = placed_platform()
+    if platform != jax.default_backend() and (platform != 'gpu' or
+                                               jax.sharding.get_abstract_mesh().abstract_device is None):
+        return platform
     return _generation(placed_device())
 
 
@@ -2255,13 +2256,14 @@ def placed_device():
     first its context places it on (`placed_devices`), so a call on a second local GPU reads that GPU's
     instruction family and resources; where the context places it on an abstract mesh alone (devices none
     of this process's, a compile-only lowering's, `jax.sharding.use_abstract_mesh`), that mesh's abstract
-    device, whose kind names its SKU."""
+    device. An explicit abstract target can differ from the enclosing concrete mesh's device."""
     import jax
     from jax._src import mesh as mesh_lib
 
     concrete = mesh_lib.get_concrete_mesh()
     abstract = jax.sharding.get_abstract_mesh().abstract_device
-    if abstract is not None and (concrete is None or concrete.empty):
+    if abstract is not None and (concrete is None or concrete.empty
+                                 or abstract != concrete.abstract_mesh.abstract_device):
         return abstract
     return _placed()[0]
 
