@@ -1706,6 +1706,8 @@ class PhasedStream(Cursored):
         if len(batches) != len(phases):
             raise ValueError(f"phases need one batch each: {len(phases)} phases and {len(batches)} batches")
         self.batches, self.stages = tuple(batches), tuple(stages)
+        # The records a phase of other device steps begins at under a batch ramp (`ramp`), none before one.
+        self.staged_at: tuple[int, ...] = ()
         if tokens is None:
             phase_ends(ends, "record")
         elif any(end is not None for end in ends) or len(tokens) != len(ends):
@@ -1753,7 +1755,14 @@ class PhasedStream(Cursored):
         for index in range(1, len(self._open)):
             if (stream := self._streams.pop(index, None)) is not None:
                 stream.close()
+        # Of one batch, a phase begins a stage of its own only where its device steps differ from the one
+        # before it (`phase_stages`): the phases beginning one, by where they began before the ramp cut them.
+        begun = [0, *self._ends]
+        staging = [begun.index(stage.records) for stage in self.stages[1:] if stage.records in begun[1:]]
         self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
+        # Where each such phase begins as the ramp cuts the run, which the ramp's own stages state beside its
+        # rows' (`dew.data.ramp.RampedStream.stages`).
+        self.staged_at = tuple(end for index in staging if (end := self._ends[index - 1]) is not None)
         self._ramped = True
         for index in range(len(self._open)):
             self._stream(index)

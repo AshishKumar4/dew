@@ -33,7 +33,7 @@ from dew.batch import PHASE, VALID_ROWS, Phase
 from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp, StepPhases
-from dew.data.pipeline import Pipeline
+from dew.data.pipeline import DeviceStep, Pipeline
 from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective
@@ -1371,3 +1371,71 @@ def test_a_boundary_rewound_on_a_stream_that_read_past_it_keeps_its_own_process_
         stream.set_state(boundary)
         resaved = stream.get_state()
     assert json.loads(resaved) == json.loads(boundary) and not translates(resaved)
+
+
+class _RejectedOn(phase_device_worker.Pooled):
+    """`phase_device_worker.Pooled` whose loss is not finite on a batch holding the record `rejected`, as a
+    dynamic loss scale rejects an overflowing step."""
+
+    def __init__(self, rejected: int):
+        super().__init__()
+        self.rejected = rejected
+
+    def loss(self, variables, batch, step):
+        loss, aux = super().loss(variables, batch, step)
+        return jnp.where(jnp.any(batch["id"] == self.rejected), jnp.inf, loss), aux
+
+
+def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_device_steps_begins():
+    """Two phases of one batch under a batch ramp, the second cropping no positions where the first crops
+    to two, beginning at step 2 while the ramp still reads eight rows: a rejected step 0 leaves step 1
+    alone in its window, which the second phase's first step drops as a stage of its own begins there
+    (`RampedStream.stages`, `PhasedStream.staged_at`), so steps 2 and 3 make an update and 4 and 5,
+    of sixteen rows, the next, no update pooling two programs' microbatches."""
+    columns = {name: phase_device_worker.columns(0, 64)[name] for name in ("x", "a", "b", "id")}
+
+    def chain(name: str, step: DeviceStep) -> Pipeline:
+        return Memory(columns, identity=name).repeat().batch(16).map(step)
+
+    def data() -> Loader:
+        return ramped(compile(phases(DataPhase(chain("cropped", phase_device_worker.Scaled()), Steps(2)),
+                                     DataPhase(chain("whole", phase_device_worker.Shifted()))),
+                              read="indexed", loading=READ), Ramp(start=8, increment=8, samples=32))
+
+    stream = data().train(DataPartition(window=2))
+    try:
+        assert [stage.records for stage in stream.stages] == [0, 16, 32]
+        first = next(stream)
+    finally:
+        stream.close()
+    trainer = Trainer(_RejectedOn(int(first["id"][0])), optax.sgd(0.125), key=jax.random.key(0),
+                      accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True,
+                                                               layout=Layout(min_shard=1, tolerance=1.0)))
+    state = trainer.fit(data(), steps=6, log_every=100)
+    assert (int(state.step), int(state.updates)) == (6, 2)
+
+
+class _OnDataAxis(DeviceStep):
+    """A device step that lays `x` out along the mesh's data axis, as a step tracing on the run's mesh may."""
+
+    def __call__(self, batch):
+        from jax.sharding import PartitionSpec
+
+        return {**batch, "x": jax.lax.with_sharding_constraint(batch["x"], PartitionSpec("data"))}
+
+
+def test_a_later_phase_compiled_ahead_reads_its_device_steps_on_the_runs_mesh():
+    """A later phase compiled ahead over the first phase's fields (`dew.training.ahead._read_by_its_steps`)
+    traces its device steps as its step does, on the run's mesh over the batch as placed: a step laying its
+    batch out on the data axis is admitted, and one reading a field the first phase's batches lack is
+    refused before anything compiles."""
+    from dew.training.ahead import _read_by_its_steps
+
+    trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0))
+    trainer.phase_passes.read([(phase_device_worker.Scaled(),), (_OnDataAxis(),),
+                               (phase_device_worker.Shifted(),)])
+    rows = jax.device_count()
+    batch = {name: phase_device_worker.columns(0)[name][:rows] for name in ("x", "a")}
+    assert _read_by_its_steps(trainer, {**batch, PHASE: Phase(1)}, 1)[PHASE] == Phase(1)
+    with pytest.raises(ValueError):
+        _read_by_its_steps(trainer, {**batch, PHASE: Phase(2)}, 2)
