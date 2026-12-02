@@ -167,7 +167,9 @@ class RampedStream(Forwarding, Cursored):
             return _position.Ramped(self._mark, self._records - self._marked, self._records)
         source = self._source
         if isinstance(source, PhasedStream):
-            return dataclasses.replace(_position.read(source.get_state()), records=self._records)
+            # The phases' place at the ramp's count: its phase, the phases before it and their plans, not
+            # those of the records the phases have read (a resume's are behind it, at a batch's start).
+            return source.at(self._records)
         # The source's own count lags the ramp's where a restart opened it at its start (`origin`).
         return dataclasses.replace(_place(source), records=self._records, origin=self._origin)
 

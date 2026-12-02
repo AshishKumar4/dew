@@ -894,9 +894,11 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(until, expected):
     tagged (`tagged`), ramped from two records a step to four over the first eight: the first phase ends after
     its steps as the ramp cuts them, not after that many batches of four, and the second reads the corpus on
     from the records the first read, at the ramp's own stage, no step reading two phases' records (row 5401).
-    One process or two read those steps; a read saved after any step resumes there exactly. A restart at a
-    step (the relaxed contract, `restarted`) reads the phase the run stands in again from its start, at the
-    ramp's own steps: each step the size and the phase of the run's, the phase after it as the run read it."""
+    One process or two read those steps; a read saved after any step resumes there exactly, and saved again
+    once restored, before a read, it is the same place (its phase the step's, not that of the batch start a
+    resume reopens its phase at). A restart at a step (the relaxed contract, `restarted`) reads the phase the
+    run stands in again from its start, at the ramp's own steps: each step the size and the phase of the
+    run's, the phase after it as the run read it."""
     corpus = Pipeline(Memory(Indexed(1, 64)), name="a")
     loader = compile(phases(DataPhase(corpus.batch(4), until=Steps(until)),
                             DataPhase(corpus.map(tagged).batch(4))),
@@ -918,6 +920,14 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(until, expected):
     for steps, state in enumerate(saved[:-1], start=1):
         assert pooled(build, 1, len(expected) - steps, state) == expected[steps:]
         assert pooled(build, 2, len(expected) - steps, state) == expected[steps:]
+        # Restored and saved again before a read: the same place, its phase the step's, and it resumes alike.
+        restored = build(DataPartition())
+        assert isinstance(restored, RampedStream)
+        restored.set_state(state)
+        resaved = restored.get_state()
+        assert resaved == state
+        assert pooled(build, 1, len(expected) - steps, resaved) == expected[steps:]
+        assert pooled(build, 2, len(expected) - steps, resaved) == expected[steps:]
         restarting = build(DataPartition())
         assert isinstance(restarting, RampedStream)
         again = pooled(build, 1, len(expected) - steps, restarting.restarted(steps))
