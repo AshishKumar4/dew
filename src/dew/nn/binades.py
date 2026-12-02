@@ -71,15 +71,6 @@ def largest_binade(value: jax.Array, axis: int = -1) -> jax.Array:
     return _binade(jnp.max(jnp.abs(value), axis=axis, keepdims=True))
 
 
-def over_power(value: jax.Array, exponent: jax.Array) -> jax.Array:
-    """`value / 2^exponent` for an `exponent` from the least subnormal's binade to the largest's, as two
-    correctly rounded divisions by exact normal powers of two, each half the exponent, so a subnormal value
-    is raised to its significand and a large one lowered, every step normal and exact."""
-    first = exponent // 2
-    halves = (exact_power2(first, value.dtype), exact_power2(exponent - first, value.dtype))
-    return divided_in(divided_in(value, halves[0]), halves[1])
-
-
 def _scaled_by(value: jax.Array, exponent: jax.Array) -> jax.Array:
     """`value * 2^exponent` for a `value` within a few binades of one: up by two exact products (infinite
     past the largest), down by a division by an exact power that keeps it normal and a last correctly
@@ -94,59 +85,46 @@ def _scaled_by(value: jax.Array, exponent: jax.Array) -> jax.Array:
     return jnp.where(exponent >= 0, raised, lowered)
 
 
-def balanced(value: jax.Array, multipliers: Sequence[jax.Array],
-             divisors: Sequence[jax.Array], *, held: bool = False, exponent: jax.typing.ArrayLike = 0
-             ) -> jax.Array:
+def balanced(value: jax.Array, multipliers: Sequence[jax.Array], divisors: Sequence[jax.Array], *,
+             exponent: jax.typing.ArrayLike = 0) -> jax.Array:
     """`value * prod(multipliers) / prod(divisors) * 2^exponent` for finite operands, the divisors nonzero,
-    linear in `value`: each operand over its binade's power of two (`over_power`, its significand in [1, 2)),
-    their product and quotients taken over the significands as a double float (each product's and quotient's
-    rounding kept, `precision.two_product`), in `[2^-len(divisors), 2^(1 + len(multipliers)))`, and the
-    binades' sum and `exponent` (an int32 power broadcast against the result) set back last (`_scaled_by`) on
-    that pair rounded once, so no intermediate leaves the range where the result does not (`2^-12 * 2^-149 /
-    2^-140 / 2^-140` is `2^119`, where `2^-12 / 2^-140` overflows and `2^-12 * 2^-149` flushes) and a normal
-    result is the exact one rounded once (`(1.5 + a) / 4 * 4 (1.5 - a) / (1.5 2^-64)^2` at `a = 5 2^-14` is
-    fp32's largest, where the significands' rounded product `2.25` carried it to the infinity: row 13232's
-    (e)); a subnormal result rounds again where it is set back. The other operands held constant, no
-    derivative taken in them; JAX differentiates `value`'s rounded chain, the pair's low part held, its every
-    step a product or a division by a significand or an exact power. With `held`, `value` is held constant
-    too, a value no derivative is taken of (a surrogate's own value, `derivatives.surrogate`), its
-    significand read from its bits as the others' are. A float64 subnormal is its value only where the
-    backend keeps one."""
+    as a value no derivative is taken of (a surrogate's own, `derivatives.surrogate`, whose rule states its
+    derivatives): each operand's significand in [1, 2) and its binade read from its bits
+    (`_held_significand`), the significands' product and quotients carried as a double float (each product's
+    and quotient's rounding kept, `precision.two_product`) within `[2^-len(divisors), 2^(1 +
+    len(multipliers)))`, and the binades' sum and `exponent` (an int32 power broadcast against the result) set
+    back last (`_scaled_by`) on that pair rounded once. So no intermediate leaves the range where the result
+    does not (`2^-12 * 2^-149 / 2^-140 / 2^-140` is `2^119`, where `2^-12 / 2^-140` overflows and `2^-12 *
+    2^-149` flushes), and a normal result rounds once from a pair whose low part each quotient rounds: the
+    exact value's rounding but within a few `2^-48` of the result of a tie (`(1.5 + a) / 4 * 4 (1.5 - a) /
+    (1.5 2^-64)^2` at `a = 5 2^-14` is fp32's largest, where the significands' rounded product `2.25` carried
+    it to the infinity: row 13232's (e)); a subnormal result rounds again where it is set back, and a zero
+    keeps its sign. A float64 subnormal is its value only where the backend keeps one."""
     from .precision import two_product
 
-    # The other operands held constant: a derivative in them would stage this expression again at every
-    # order; a caller's higher orders are its own surrogate's (`ranged_product`, row 13232). Each one's
-    # significand is read from its bits (`_held_significand`), the value `over_power` divides out, so only
-    # `value`, the operand the result is a map of, divides (row 12769: two correctly rounded divisions an
-    # operand, 110 operations each on a CPU, most of a QKClip giant head's derivative).
-    multipliers, divisors = jax.lax.stop_gradient((tuple(multipliers), tuple(divisors)))
-    if held:
-        high, binades = _held_significand(value)
-    else:
-        binades = _binade(value)
-        high = over_power(value, binades)
+    value, multipliers, divisors = jax.lax.stop_gradient((value, tuple(multipliers), tuple(divisors)))
+    high, binades = _held_significand(value)
     low = jnp.zeros_like(high)
     for multiplier in multipliers:
         significand, binade = _held_significand(multiplier)
         binades = binades + binade
-        _, error = two_product(jax.lax.stop_gradient(high), significand, bit_split=True)
+        high, error = two_product(high, significand, bit_split=True)
         low = error + low * significand
-        high = high * significand
     for divisor in divisors:
         significand, binade = _held_significand(divisor)
         binades = binades - binade
         quotient = divided_in(high, significand)
         # A correctly rounded quotient's remainder is a float: the product's rounding taken back exactly.
-        product, error = two_product(jax.lax.stop_gradient(quotient), significand, bit_split=True)
-        low = (((jax.lax.stop_gradient(high) - product) - error) + low) / significand
+        product, error = two_product(quotient, significand, bit_split=True)
+        low = (((high - product) - error) + low) / significand
         high = quotient
-    # A special operand's pair is its high part alone, as IEEE's product gives it.
-    low = jax.lax.stop_gradient(jnp.where(jnp.isfinite(low), low, 0))
-    return _scaled_by(high + low, binades + exponent)
+    # A special operand's pair is its high part alone, as IEEE's product gives it; a zero's sign its own.
+    landed = jnp.where(jnp.isfinite(low) & (low != 0), high + low, high)
+    return _scaled_by(landed, binades + exponent)
 
 
 def _held_significand(value: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """A held operand's significand `over_power(value, _binade(value))` gives, in [1, 2) with its sign, set
+    """A held operand's significand `value / 2^_binade(value)`, in [1, 2) with its sign, set
     in its bits (its normalized fraction under the format's own bias, `float_bits`): exactly that quotient, a
     subnormal's raised by its leading bit, with no division; a zero or a special value as it is. And its
     binade (`_binade`), both from one read of its bits."""
@@ -238,7 +216,7 @@ def _over_exact(quotient, numerator, denominator, moving):
     kept_numerator, kept_denominator = (jnp.where(torch, 1, value) for value in (numerator, denominator))
     return jnp.where(torch, jnp.where(special, moving * twice, product),
                      balanced(jnp.where(torch, 0, moving), (kept_numerator,),
-                              (kept_denominator, kept_denominator), held=True))
+                              (kept_denominator, kept_denominator)))
 
 
 _over_valued = contracted("test_the_precision_seams_hold_every_order")(
