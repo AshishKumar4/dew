@@ -195,16 +195,13 @@ def analysis(region, *inputs) -> Analysis:
     priced_calls: list = []
     token = _PRICED.set(priced_calls)
     try:
-        # Its routes are its own, no caller's report's: what a pass only weighs is no decision a call took.
-        # Weighed, not built (`gemm.unbuilt`): what the analysis reads is the routes and the shapes, never a
-        # launch's kernel, which the region's splice traces once it is taken.
-        with (generation.routes(alone=True) as found, _cache.KERNEL_SEEN(None), grouped_matmul.weighed(),
-              gemm.unbuilt()):
-            made, direct = _discover(region, inputs)
-            if made:
+        # Discovery already observed the actual unbuilt direct calls. Only a region with a declared
+        # fusible product needs the fuser's own stage, launch and price decisions.
+        made, found = _discover(region, inputs)
+        if made:
+            with (generation.routes(alone=True) as found, _cache.KERNEL_SEEN(None), grouped_matmul.weighed(),
+                  gemm.unbuilt()):
                 jax.eval_shape(functools.partial(_fuse, region), inputs)
-            else:
-                found = direct
     except KernelRefused as refusal:
         return Analysis(None, None, None, refused=str(refusal))
     finally:
