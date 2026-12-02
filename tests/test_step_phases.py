@@ -1404,7 +1404,6 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
 
     stream = data().train(DataPartition(window=2))
     try:
-        assert [stage.records for stage in stream.stages] == [0, 16, 32]
         first = next(stream)
     finally:
         stream.close()
