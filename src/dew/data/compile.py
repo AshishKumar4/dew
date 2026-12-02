@@ -85,6 +85,7 @@ from dew.data.dataset import (
     PhasedStream,
     Reader,
     Records,
+    Stage as RampStage,
     StepPhases,
     phase_stages,
 )
@@ -1711,7 +1712,7 @@ def _compile_phases(
 
 
 def _phases_loader(built: Sequence[Loader], training: Reader, reading: Mapping[int, _Statistics],
-                   batches: tuple[int, ...], stages: tuple[Stage, ...], *,
+                   batches: tuple[int, ...], stages: tuple[RampStage, ...], *,
                    token_ends: tuple[int | None, ...] | None) -> Loader:
     """The loader of phases `built`, each phase's compiled, read by `training`: its first's, its statistics
     those of the phases' loaders the run's reads opened (`reading`, `statistics_of`), each phase's batch

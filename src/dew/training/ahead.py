@@ -1395,14 +1395,16 @@ def phase_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch
 
 def _read_by_its_steps[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, phase: int) -> Batch:
     """`batch`, data phase `phase`'s as compile-ahead lays it out (`phase_batch`: the first phase's fields at
-    that phase's rows), refused where that phase's device steps read a field it lacks, before anything is
-    traced: that phase's step compiles at its boundary, over the batches its reader hands it."""
-    from dew.distributed.batches import split_fields
-    from dew.training.model_flops import model_inputs
+    that phase's rows), refused where that phase's device steps read a field it lacks, before its step is
+    traced: that phase's step compiles at its boundary, over the batches its reader hands it. Its steps are
+    traced as the step traces them, on the run's mesh over the batch as placed (`model_shapes`)."""
+    from dew.distributed.batches import placed_abstract, split_fields
+    from dew.training.model_flops import model_shapes
 
-    steps = trainer.phase_passes.steps(batch)
+    steps, mesh = trainer.phase_passes.steps(batch), trainer.device_mesh
     try:
-        jax.eval_shape(functools.partial(model_inputs, steps), split_fields(batch)[0])
+        with jax.set_mesh(mesh):
+            model_shapes(steps, split_fields(placed_abstract(mesh, batch))[0])
     except KeyError as missing:
         raise ValueError(f"data phase {phase}'s device steps read {missing}, which the first phase's "
                          "batches, that compile-ahead lays each later phase's step out over, lack: compile "

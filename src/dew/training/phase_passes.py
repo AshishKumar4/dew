@@ -364,8 +364,9 @@ class PhasePasses[L, E]:
 
     def apart(self, phase: int) -> PhasePasses[L, E]:
         """These counts with their step at phase `phase`'s count and device steps over an objective of its
-        own: `base`'s copy at that count (at its own where the run states none), kept by no one else (`built`
-        holds none of it), which a compile off the loop builds and climbs its step's rungs on
+        own: `base`'s copy at that count (at its own where the run states none; at the cap of a run drawing
+        its count per microbatch, whose policy it keeps, `sampled`), kept by no one else (`built` holds none
+        of it), which a compile off the loop builds and climbs its step's rungs on
         (`dew.training.ahead.LaterPlans`) while the loop's objectives stay as they are."""
         passes, device, first = self._selected(phase)
         # A copy whatever its count, whose rungs the compile off the loop climbs in place (`Planned.at`).
@@ -373,8 +374,8 @@ class PhasePasses[L, E]:
                    else _counted(self.base, passes, self.horizons))
         objective = self.base.substituted(modules)
         return PhasePasses(objective, self.counts, passes, dict.fromkeys(self.counts, objective),
-                           self.horizons, devices=self.devices, firsts=self.firsts, device=device,
-                           first=first)
+                           self.horizons, sampled=self.sampled, devices=self.devices, firsts=self.firsts,
+                           device=device, first=first)
 
     def begun(self, first: int, phases: Sequence[int]) -> list[int]:
         """Those of `phases` whose step is planned at its boundary, after the run's `first` phase: each the

@@ -103,9 +103,16 @@ class RampedStream(Forwarding, Cursored):
 
         The trainer reads them from the stream it opened. One compiled step per
         stage covers every shape a ramped run uses, and the mesh has to divide
-        each of them.
+        each of them. Over phases, a phase of other device steps begins a stage
+        too, of the ramp's batch where it begins (`PhasedStream.staged_at`), so
+        an update a rejection left part filled is dropped there.
         """
-        return self._stages
+        if self._phases is None or not self._phases.staged_at:
+            return self._stages
+        held = {stage.records: stage for stage in self._stages}
+        for records in self._phases.staged_at:
+            held.setdefault(records, Stage(self._stages[self._ramp.holding(records)].batch, records))
+        return tuple(held[records] for records in sorted(held))
 
     def _stage(self) -> Stage:
         """The stage the records read so far leave the run in."""
