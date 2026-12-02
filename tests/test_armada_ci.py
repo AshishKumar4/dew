@@ -1448,6 +1448,25 @@ def test_a_shared_modules_comments_and_docstrings_rekey_no_row_and_its_code_does
     assert ci.shared("3.12") != before
 
 
+def test_a_new_fixture_epoch_rebuilds_the_image_and_rekeys_no_row_where_another_key_file_does(ci, tmp_path):
+    """tools/armada/fixtures.epoch is one of the image's key files (.armada.json) and of no row's key
+    (`UNKEYED_ENVIRONMENT`): written anew between trains it fills the image's store with every pin and reruns
+    no row, as a pin's file is the input of the runs that open it; the fixture tool itself, a key file too,
+    re-keys every row as before."""
+    config = {"environment": {"setup": "tools/armada/setup.sh", "install": "tools/armada/install.sh",
+                              "key": ["tools/fetched_fixtures.py", "tools/armada/fixtures.epoch"]}}
+    (tmp_path / ".armada.json").write_text(json.dumps(config))
+    for name, text in (("tools/armada/setup.sh", "true\n"), ("tools/armada/install.sh", "true\n"),
+                       ("tools/fetched_fixtures.py", "PINS = 1\n"), ("tools/armada/fixtures.epoch", "a\n")):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    before = ci.shared("3.12")
+    (tmp_path / "tools/armada/fixtures.epoch").write_text("b\n")
+    assert ci.shared("3.12") == before
+    (tmp_path / "tools/fetched_fixtures.py").write_text("PINS = 2\n")
+    assert ci.shared("3.12") != before
+
+
 def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path):
     """A CPU task's shared key holds the lock its environment is built from (.armada.json's key) and no other,
     so a CUDA or site lock's change reuses every CPU row; a GPU lane's (`lane_inputs`) holds every lock, so
