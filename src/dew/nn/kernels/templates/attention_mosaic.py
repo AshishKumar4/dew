@@ -122,6 +122,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     loads_parts,
     mixed_operands,
     most_consumers,
+    padding_for,
     placed_draws,
     placed_scratch,
     reducing,
@@ -1709,9 +1710,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                    certify=certify)
         if certify:
             return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                             scale=self.scale, rounded=self.rounded, certify=True)
+                             scale=self.scale, rounded=self.rounded, prepare=padding_for(family), certify=True)
         return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                         scale=self.scale, rounded=self.rounded)
+                         scale=self.scale, rounded=self.rounded, prepare=padding_for(family))
 
     def _spec(self, queries: int, keys: int, *, ids: bool, initial: bool,
               config: BackwardTiles) -> algebra.Forward:

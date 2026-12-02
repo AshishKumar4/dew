@@ -59,8 +59,11 @@ from dew.nn.kernels.templates.attention import (
     floating_params,
     head_width,
     kept_dtype,
+    kept_value,
     key_tiles,
     kind_of,
+    padded_call,
+    padded_side,
     shared_place,
 )
 from dew.nn.kernels.templates.cost import Stated
@@ -498,6 +501,17 @@ def dkv_holders(config: BackwardTiles) -> int:
     """The key blocks a program of the dK/dV launch at `config` holds (`holders`), its layout's own."""
     dkv = config.dkv
     return holders(bundles.named(dkv.family, jnp.bfloat16, None), dkv.consumers)
+
+
+def _tpu_score_side(param: Side, queries: int, keys: int, value_width: int) -> jax.Array:
+    # Full BF16 score matrices stay in HBM as stored. Every score hook still receives its logical
+    # dtype from params_read. Integer/boolean sides, BANDs and other floating types are unchanged.
+    tile_bf16 = kind_of(param) == Kind.TILE and param.value.dtype == jnp.bfloat16
+    return padded_side(param, queries, keys, value_width, widened=not tile_bf16)
+
+
+def padding_for(family: mosaic.Family) -> Callable:
+    return functools.partial(padded_call, pad_score=_tpu_score_side) if family.copies_tiled_rows else padded_call
 
 
 def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int, int]:
@@ -1305,7 +1319,8 @@ def params_read(refs: tuple, kinds: tuple[Kind, ...], read: Callable) -> tuple:
     origins (`band_paired`), and its origins' side `ORIGINS_READ`, which its hook leaves."""
     origins = band_paired(refs, kinds)
     skipped = set(band_origins_of(kinds).values())
-    return tuple(jnp.int32(ORIGINS_READ) if index in skipped else read(index, ref, kind, origins[index])
+    return tuple(jnp.int32(ORIGINS_READ) if index in skipped else
+                 kept_value(read(index, ref, kind, origins[index]))
                  for index, (ref, kind) in enumerate(zip(refs, kinds, strict=True)))
 
 
