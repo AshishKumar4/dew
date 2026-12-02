@@ -61,22 +61,22 @@ def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program():
     analysis or the executable. Its result has one priced epilogue; its VJP includes both products."""
     from dew.nn.kernels import tuning
 
-    a, b, w = (jnp.asarray(np.random.default_rng(seed).integers(-2, 3, (128,128)), jnp.bfloat16)
+    a, b, w = (jnp.asarray(np.random.default_rng(seed).integers(-2, 3, (128, 128)), jnp.bfloat16)
                for seed in (1, 2, 3))
     def region(a, b, w):
-        direct = gemm.gemm_t(a, b, None, out_dtype=jnp.float32, interpret_on_cpu=True)
-        staged = fused_gemm.product(a, w, out_dtype=jnp.float32, interpret_on_cpu=True)
-        return direct + staged
+        matrix = gemm.gemm_t(a, b, None, out_dtype=a.dtype, interpret_on_cpu=True)
+        return fused_gemm.product(a, matrix, out_dtype=jnp.float32, interpret_on_cpu=True) + w
     def plain(a, b, w):
         x, y, z = (v.astype(jnp.float32) for v in (a, b, w))
-        return x.T @ y + x @ z
+        return x @ (x.T @ y).astype(jnp.bfloat16).astype(jnp.float32) + z
     def differentiate(call):
         value, pull = jax.vjp(call, a, b, w)
         return value, pull(jnp.ones_like(value))
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
         with generation.routes() as leaked, tuning.seen() as built:
             finding = fused_gemm.analysis(region, a, b, w)
-        assert finding.epilogue is not None and finding.launch is not None and finding.refused is None, finding
+        assert finding.epilogue is not None and finding.launch is not None, finding
+        assert finding.refused is None, finding
         assert finding.fused_seconds is not None and finding.unfused_seconds is not None, finding
         assert not leaked and not built
         got = differentiate(functools.partial(fused_gemm.fused, region))
