@@ -187,7 +187,8 @@ class _Coordinates:
         kept = None
         for bound in self.bounds:
             if bound < 0:
-                kept = max((self._whole() if kept is None else kept) + bound, 0)
+                # All but `-bound` of what reaches it: of the whole's records, or of fewer a bound kept.
+                kept = max(min(self._whole(), self._whole() if kept is None else kept) + bound, 0)
             else:
                 kept = bound if kept is None else min(kept, bound)
         return kept
