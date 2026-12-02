@@ -1267,11 +1267,14 @@ def _compiled(
 def _fed(source: Source) -> bool:
     """Whether a producer's iterator hands `source`'s records as it is asked, no store holding them: an
     iterator's (`from_iter`), a Grain `IterDataset`'s, a streamed Hugging Face `IterableDataset`'s
-    (`Loader.stored`)."""
+    (`Loader.stored`), beneath every view of it (`View`)."""
+    from dew.data.sources.base import View
     from dew.data.sources.grain import Grain
     from dew.data.sources.hf import HF
     from dew.data.sources.iterator import Iterated
 
+    while isinstance(source, View):
+        source = source.source
     return isinstance(source, Iterated | Grain | HF) and not source.supports("indexed")
 
 
