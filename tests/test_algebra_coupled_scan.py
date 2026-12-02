@@ -128,6 +128,31 @@ def test_scan_reader_preserves_weak_scalar_promotion(coupled, weak_first):
             check(gain)
 
 
+def test_laid_write_factors_round_before_the_outer_product():
+    def update(h, k, v, g, gain):
+        left = (k[:, None] * gain).astype(jnp.float32)
+        right = (v[None, :] * gain).astype(jnp.float32)
+        return jnp.exp(g) * h + left * right
+
+    def readout(h, k, v, g, gain):
+        del v, g, gain
+        return k.astype(jnp.float32) @ h
+
+    axes = {"k": ("time", "key"), "v": ("time", "value"), "g": ("time",), "gain": ()}
+    spec = scan.Scan(update, readout, axes, walked="time", state=((2, 2), jnp.float32))
+    forms = scan.derive_scan(spec, saturation=SATURATION)
+    vectors = jnp.asarray([[3, 0]], jnp.bfloat16)
+    with jax.enable_x64(new_val=False):
+        gain = jnp.asarray(1 / 3)
+        tokens = {"k": vectors, "v": vectors, "g": jnp.zeros(1), "gain": gain}
+        state = forms.init({})
+        expected = update(state[1], vectors[0], vectors[0], tokens["g"][0], gain)
+        prepared = forms.prepare(tokens)
+        leaving, _ = forms.step(state, prepared)
+        np.testing.assert_array_equal(leaving[1], expected)
+        np.testing.assert_array_equal(forms.replay(tokens, state[1])[1], expected)
+
+
 def test_coupled_chunk_checks_its_length_after_a_short_chunk_with_the_same_token_types():
     spec = declaration(1.0, STATE, WIDTH, jnp.float32, reset=False, bound=2.0 ** 120)
     forms = scan.derive_scan(spec, saturation=SATURATION)

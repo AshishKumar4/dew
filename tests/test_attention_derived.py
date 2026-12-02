@@ -15,10 +15,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import shaped, walked
 from generation_support import COMPILES_ON_CPU
 from jax.sharding import Mesh
 from reference_error import assert_as_exact
-from test_algebra_derive import shaped, walked
 
 from dew.algebra import SATURATION, derive
 from dew.nn.kernels import decode_launch, generation
