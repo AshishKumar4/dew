@@ -26,7 +26,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import stablehlo
 
 from dew import _cache, _facts, communicators
 from dew._code import op_provenance
@@ -42,6 +41,7 @@ from dew.nn.kernels.templates.assembled import (
     kernel_of,
     launch_name,
 )
+from dew.nn.programs import any_op, triton_wrong
 
 if TYPE_CHECKING:
     import tokamax
@@ -1742,21 +1742,6 @@ def at_run_time(lowered: jax.stages.Lowered) -> bool:
     return any_op(lowered, lambda op: op.name == "stablehlo.convolution")
 
 
-def any_op(lowered: jax.stages.Lowered, holds: Callable[[ir.Operation], bool]) -> bool:
-    """Whether an operation of `lowered`'s StableHLO `holds`, its walk stopped at the first."""
-    found = False
-
-    def visit(op: ir.Operation) -> ir.WalkResult:
-        nonlocal found
-        found = holds(op)
-        return ir.WalkResult.INTERRUPT if found else ir.WalkResult.ADVANCE
-
-    module = lowered.compiler_ir("stablehlo")
-    assert module is not None, "a lowered program states its StableHLO module"
-    module.operation.walk(visit)
-    return found
-
-
 def left_at_run(compiled: jax.stages.Compiled) -> bool:
     """Whether `compiled` holds a cuDNN convolution whose algorithm its compile left to run time (its backend
     config's `algo_id` -1), as every compile without the GPU leaves it (`DEVICELESS_CONVOLUTION_PICKS`):
@@ -1970,48 +1955,6 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         return {**(options or {}), "xla_gpu_experimental_autotune_cache_mode": AUTOTUNE_CACHE_READ,
                 "xla_gpu_require_complete_aot_autotune_results": True}
     return options
-
-
-def triton_wrong(lowered: jax.stages.Lowered, target: generation.GpuTarget) -> bool:
-    """Whether XLA's Triton GEMM computes one of `lowered`'s own dots (a kernel's products are its custom
-    call's) wrong on `target`, as the program states each dot, whatever stated it:
-    a product of an int8 operand, which it computes as two or four times the product (openxla/xla#51016)
-    on every GPU measured (`GpuTarget.int8_triton_gemm`); with CUDA 13 cuBLAS refuses some int8 shapes
-    (on an A100 a contraction of 16 or 48), and then the program does not compile rather than compute
-    wrong;
-    or fp32 operands at IEEE fp32 products (a precision of `HIGHEST` on either operand, XLA's GPU taking the
-    higher of a pair, or an algorithm of fp32 operands one product a term, the F32_F32_F32 preset), which it
-    sums farther from float64 than cuBLAS, whose sum a float32 reference is
-    (`dew.nn.precision.FP32_PRODUCTS`), as JAX lowers each dot at the precision it resolved: the run's
-    default, a model's, an operation's own."""
-    from dew.nn.precision import FP32_PRODUCTS, declares_fp32_products
-    from dew.nn.programs import algorithm_arithmetic, dot_arithmetic
-
-    def wrong(op: ir.Operation) -> bool:
-        if op.name != "stablehlo.dot_general":
-            return False
-        types = [ir.RankedTensorType(operand.type).element_type for operand in list(op.operands)[:2]]
-        if any(isinstance(each, ir.IntegerType) and ir.IntegerType(each).width == 8 for each in types):
-            return not target.int8_triton_gemm
-        if not all(isinstance(each, ir.F32Type) for each in types):
-            return False
-        attributes = op.attributes
-        if "precision_config" in attributes:
-            # Each operand's precision as JAX's enum names it, the pair read as a run's precision is.
-            lhs, rhs = (jax.lax.Precision[stablehlo.PrecisionAttr(each).value]
-                        for each in ir.ArrayAttr(attributes["precision_config"]))
-            if declares_fp32_products((lhs, rhs)):
-                return True
-        if "algorithm" in attributes:
-            # The names that are a preset's, the ones stating an algorithm to compare ('HIGHEST' names a
-            # `Precision`, which JAX's conversion reads by no such name).
-            stated = algorithm_arithmetic(stablehlo.DotAlgorithm(attributes["algorithm"]))
-            presets = jax.lax.DotAlgorithmPreset.__members__
-            return any(stated == dot_arithmetic(presets[name], jnp.float32, jnp.float32)
-                       for name in FP32_PRODUCTS if name in presets)
-        return False
-
-    return any_op(lowered, wrong)
 
 
 def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
