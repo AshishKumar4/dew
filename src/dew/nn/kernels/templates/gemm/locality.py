@@ -296,10 +296,10 @@ class DenseProgram(FieldHook):
                 dynamic = shapes[eq.outvars[0]]
                 params = {**params, 'shape': tuple(rows if i in dynamic else size
                                                    for i,size in enumerate(params['shape']))}
-            # Rebound as the jaxpr's evaluator rebinds it: in its context (a no-contract mark among it).
-            subfuns, bind_params = eq.primitive.get_bind_params(params)
+            # Rebound in its equation's context, as the jaxpr's evaluator rebinds it (a no-contract mark
+            # among it); `row_whole` admits no equation of a nested program.
             with eq.ctx.manager:
-                out = eq.primitive.bind(*subfuns, *map(get, eq.invars), **bind_params)
+                out = eq.primitive.bind(*map(get, eq.invars), **params)
             env.update(zip(eq.outvars, out if eq.primitive.multiple_results else (out,), strict=True))
         return jax.tree.unflatten(jax.tree.structure(outputs), list(map(get, flat.outvars)))
 
