@@ -171,18 +171,6 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         return swizzling.run_scoped(lambda held: (pltpu.sync_copy(ref.at[pl.ds(0, 1)], held), held[0])[1],
                                     pltpu.SMEM((1,), ref.dtype))
 
-    def entry_of(self, row, index) -> jax.Array:
-        # Start the DMA at a 4096-bit word boundary. An incomplete final word is not a full source
-        # slice: a short or ragged document table is copied whole and indexed in SMEM instead.
-        word = 4096 // jax.dtypes.itemsize_bits(row.dtype)
-        if row.shape[0] <= word or row.shape[0] % word:
-            source, at = row, index
-        else:
-            start = pl.multiple_of(lax.div(index, word) * word, word)
-            source, at = row.at[pl.ds(start, word)], index - start
-        return swizzling.run_scoped(lambda held: (pltpu.sync_copy(source, held), held[at])[1],
-                                    pltpu.SMEM(source.shape, row.dtype))
-
     def keys_read(self, tile) -> tuple[jax.Array, int]:
         # A core's tile as it lies, its columns along its second axis.
         return tile[...], 1
@@ -263,6 +251,18 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # Mosaic TPU lays a one-dimensional block out in rows of 128 32-bit lanes (`_check_block_mappings` in
         # jax's Pallas TPU lowering): 256 elements of a 16-bit vector.
         return 128 * 4 // jnp.dtype(dtype).itemsize
+
+    def entry_of(self, row, index) -> jax.Array:
+        # Start the DMA at a 4096-bit word boundary. An incomplete final word is not a full source
+        # slice: a short or ragged document table is copied whole and indexed in SMEM instead.
+        word = self.vector_unit(row.dtype)
+        if row.shape[0] <= word or row.shape[0] % word:
+            source, at = row, index
+        else:
+            start = pl.multiple_of(lax.div(index, word) * word, word)
+            source, at = row.at[pl.ds(start, word)], index - start
+        return swizzling.run_scoped(lambda held: (pltpu.sync_copy(source, held), held[at])[1],
+                                    pltpu.SMEM(source.shape, row.dtype))
 
     def depths(self, dtype) -> tuple[int, ...]:
         # A step's depth in doublings of the MXU's side, widest first, as the launch this one replaced took
