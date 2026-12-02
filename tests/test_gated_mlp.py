@@ -78,8 +78,9 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
 
                 return jax.jit(run)
 
-            assert_as_exact(frozen(run_form), frozen(_apart(activation, limit)), _draw, label + " frozen gate/up",
-                            seeds=SEEDS, truth_fn=frozen(_apart(activation, limit, truth=True)))
+            assert_as_exact(frozen(run_form), frozen(_apart(activation, limit)), _draw,
+                            label + " frozen gate/up", seeds=SEEDS, truth_fn=frozen(_apart(activation, limit,
+                                                                                          truth=True)))
     expected = {"mosaic", "xla"} if (form, generation_name, activation, limit) == (
         "wide", "sm80", "swiglu", None) else {"mosaic"}
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == expected
@@ -778,9 +779,11 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
                     y, pull = jax.vjp(layer.apply, params, rows)
                     return y, pull(dy)
 
-            dense = kernel_launches(lowered_for(ordinary, (params, x, x), target))
-            assert sum(n for c, n in dense if c.kind == "mosaic_gpu") == 1, dense
-            assert any(c.name and "swiglu_backward" in c.name for c, _ in dense), dense
+            for child in ({}, {"grouped_matmul": "mosaic"}):
+                with generation.chosen(**child):
+                    dense = kernel_launches(lowered_for(ordinary, (params, x, x), target))
+                assert sum(n for c, n in dense if c.kind == "mosaic_gpu") == 1, dense
+                assert any(c.name and "swiglu_backward" in c.name for c, _ in dense), dense
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
         eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))

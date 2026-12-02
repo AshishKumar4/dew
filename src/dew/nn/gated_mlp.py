@@ -567,8 +567,8 @@ def _wide_packed_jvp(spec, primals, tangents):
         return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
 
     def dense(lhs, rhs):
-        summed = xla_dot(lhs, rhs, precision=spec.precision, preferred_element_type=jnp.promote_types(
-            jnp.float32, lhs.dtype))
+        summed = xla_dot(lhs, rhs.astype(lhs.dtype), precision=spec.precision,
+                         preferred_element_type=jnp.promote_types(jnp.float32, lhs.dtype))
         return summed.astype(spec.dtype)
 
     direction = symbolic_tangent(dense, primals, tangents, rounded)
