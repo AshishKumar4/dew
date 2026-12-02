@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 import types
 from pathlib import Path
 
@@ -76,6 +77,38 @@ def unit(path: str, name: str) -> bytes:
 UNITS: dict[bytes, dict[str, bytes] | None] = {}
 """Each module text's units' digests (`digested`), by the text's digest: a plan keys a module's units for
 many files, and reads and hashes its text once a key (`cache_key`'s `read`)."""
+
+VERSION = hashlib.sha256(Path(__file__).read_bytes() + Path(followed.__file__).read_bytes()
+                         + f"{sys.version_info[0]}.{sys.version_info[1]}".encode()).hexdigest()[:16]
+"""The version of what `digested` makes of a text: this file's code, the followed.py it reads TOP from,
+and the interpreter's minor version, whose ast.dump it hashes. A table of units (`table`) is kept under
+it, so a change to any of them reads no table made before (run_keys.py's `digest_table`)."""
+
+
+def table() -> dict[str, dict[str, str] | None]:
+    """UNITS as a table a task keeps for its commit's other tasks (run_keys.py's `digest_table`): each text's
+    digest, hex, by its units' digests, hex, or None where the text does not compile."""
+    return {text.hex(): None if found is None else {name: digest.hex() for name, digest in found.items()}
+            for text, found in UNITS.items()}
+
+
+def seeded(held: object) -> int:
+    """UNITS given what table `held` holds (`table`'s form), for the texts UNITS lacks: each kept by its
+    text's own digest, so an entry is read only for the very text it was made of. Returns how many it
+    added; a table not of that form adds none."""
+    if not isinstance(held, dict):
+        return 0
+    added = 0
+    for text, found in held.items():
+        try:
+            key = bytes.fromhex(text)
+            value = None if found is None else {name: bytes.fromhex(digest) for name, digest in found.items()}
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if len(key) == 32 and key not in UNITS:
+            UNITS[key] = value
+            added += 1
+    return added
 
 
 def units(path: str) -> dict[str, bytes] | bytes:
