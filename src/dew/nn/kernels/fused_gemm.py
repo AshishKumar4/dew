@@ -1063,7 +1063,7 @@ def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
 
 
 def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]
-                   ) -> tuple[str, base.Template, tokamax.BoundArguments] | None:
+                   ) -> "tuple[str, base.Template, tokamax.BoundArguments] | None":
     """The last launch `grouped_matmul.weighed` collected where it is a Mosaic template's: its kernel's
     name, its template and its call's bindings; None for any other launch, or none."""
     if not hooked:

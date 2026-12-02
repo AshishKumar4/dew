@@ -30,7 +30,6 @@ import contextvars
 import dataclasses
 import functools
 import math
-import typing
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, ClassVar
 
@@ -2009,7 +2008,8 @@ class GroupedCase:
         if bound is None:
             return True
         op, ba = bound
-        op = typing.cast(_GroupedLaunch, op)  # a grouped call's every launch
+        if not isinstance(op, _GroupedLaunch):
+            return True  # a launch no grouped template makes binds no hook of its own
         if not op.tiled_hooks(ba):
             return False
         from .templates.gemm.locality import dense_needs
@@ -2341,7 +2341,8 @@ def _pinned_epilogue(implementation, arguments, options, pin):
         return implementation(*arguments, **options)
 
 
-def _output_launch(call, route, arguments, options) -> tuple[generation.Route, Callable | object]:
+def _output_launch(call, route, arguments, options
+                   ) -> tuple[generation.Route, Callable | selection.Kernel[GroupedCase]]:
     """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
     Use the chosen binding's prepared epilogue. All prologue arguments and route previews are intact."""
     from .templates.gemm.locality import epilogue_restriction
