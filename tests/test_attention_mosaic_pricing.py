@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax._src.state import types as state_types
 from test_attention_mosaic import FED, FORM_WIDTHS, WGMMA, _backward_call, _pinned
 
@@ -232,18 +232,66 @@ def test_a_rewalk_on_fewer_consumers_reads_the_last_query_and_its_own_keys(kept)
         np.testing.assert_array_equal(total[0, :, -1], 1)
 
 
-@INTERPRETS
+def _forward_grids(config, queries: int, keys: int, **call) -> dict[str, int]:
+    """The programs each forward launch of a pinned fp16 call (4/2 heads, width 64, its values bounded so no
+    scaled launch beside it) traced for an H100 launches (`emission.launch_programs`): its main walk's and its
+    natural rewalk's."""
+    from dew.nn.kernels.templates import emission
+
+    rows = jax.ShapeDtypeStruct((1, queries, 4, 64), jnp.float16)
+    key = jax.ShapeDtypeStruct((1, keys, 2, 64), jnp.float16)
+    spans = template.spans(queries, keys, 1)
+    with generation.assumed("sm90"), _pinned(config):
+        traced = jax.make_jaxpr(
+            lambda q, k, v: attention_mosaic.forward(q, k, v, spans, bounded=True, **call))(rows, key, key)
+    return {"natural" if "natural" in str(eq.params.get("name")) else "main": emission.launch_programs(eq)
+            for eq in programs.equations(traced.jaxpr)
+            if eq.primitive in programs.NATIVE_KERNELS and "attention_forward" in str(eq.params.get("name"))}
+
+
 def test_a_split_plans_the_query_grid_shared_with_its_rewalk():
-    from dew.nn.kernels.templates import attention_decode, emission
+    """A split decode's programs as its plan counts them (`attention_decode.launch_programs`, over the query
+    extent its rewalk shares) are its main launch's, each slice's."""
+    from dew.nn.kernels.templates import attention_decode
 
     config = attention_mosaic.Tiles(64, 64, 2, 3, family=WGMMA, relaunch_k=64, relaunch_consumers=2)
+    grids = _forward_grids(config, 129, 256, splits=2, residuals=template.Kept.OUTPUT)
     rows = jax.ShapeDtypeStruct((1, 129, 2, 64), jnp.float16)
-    keys = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.float16)
-    spans = template.spans(129, 256, 1)
-    with generation.assumed("sm90"), _pinned(config):
-        traced = jax.make_jaxpr(lambda q, k, v: attention_mosaic.forward(
-            q, k, v, spans, splits=2))(rows, keys, keys)
-    main, = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive in programs.NATIVE_KERNELS
-             and "attention_forward__" in str(eq.params.get("name"))]
-    assert emission.launch_programs(main) == 2 * attention_decode.launch_programs(rows, config)
+    assert grids["main"] == 2 * attention_decode.launch_programs(rows, config), grids
 
+
+def test_a_rewalk_prices_the_grid_its_parents_operands_hold():
+    """A rewalk on fewer consumers (Q64 on one) of a two-consumer parent pads no query or key apart from it:
+    both walks' launches cover one padded extent (the rewalk's programs twice the parent's at half its rows
+    a program), and the rewalk's priced padding is the parent's (`Tiles.shared`), not its own tiles' alone."""
+    config = attention_mosaic.Tiles(64, 128, 4, 2, family=WGMMA, relaunch_k=64, relaunch_consumers=1)
+    grids = _forward_grids(config, 129, 192, natural=False)
+    assert grids["natural"] == 2 * grids["main"], grids
+    query, key = (jnp.zeros((1, rows, heads, 64), jnp.float16) for rows, heads in ((129, 4), (192, 2)))
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._forward_call(query, key, key, template.spans(129, 192, 1), None,
+                                                  scale=None, natural=False)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+    assert op.padded(ba, config.relaunch) == op.padded(ba, config) == 1 - 129 * 192 / (256 * 256)
+
+
+@COMPILES_ON_CPU
+def test_a_natural_rewalk_plans_the_shared_memory_its_lowering_asks_for_over_its_parents_operands():
+    """A fold's 64-key natural rewalk over 192 keys its parent's 128-key tile pads to 256: each launch's
+    plan, its ring slots its reachable keys' (`ring_stages`), counts the bytes its lowering asks for."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels
+
+    spans = template.spans(129, 192, 1)
+    config = attention_mosaic.Tiles(64, 128, 4, 2, family="wgmma", relaunch_k=64)
+    with generation.assumed("sm90"):
+        query, key = (jnp.zeros((1, rows, heads, 64), jnp.bfloat16) for rows, heads in ((129, 4), (192, 2)))
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None, natural=False)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        target = generation.gpu_target()
+        planned = {"natural": op.staged_bytes(ba, config.relaunch, target),
+                   "plain": op.staged_bytes(ba, config, target)}
+        (found,) = compile_mosaic_kernels([KernelCase("forward", lambda: op.lowering(ba, config))], "sm90")
+    shared = {("natural" if "natural" in binary["kernel"] else "plain"): binary["shared"]
+              for binary in found["binaries"]}
+    assert shared == planned, (shared, planned)
