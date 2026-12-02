@@ -1570,17 +1570,12 @@ def _built_phases(source: Phases, staged: Sequence[tuple[_Staged, int | None]],
                   packed: tuple[Coordinated, ...], *,
                   host: tuple[HostStep, ...], resume: DataResume, chooser: Chooser, steps: int | None,
                   budget: int | None, tokens: bool) -> list[tuple[Loader, int | None]]:
-    """Each staged phase compiled (`_compiled`) at the batches it reads (`_phase_batches`), beside its end:
-    every phase of a run runs the first's device steps, so a phase whose own differ is refused."""
+    """Each staged phase compiled (`_compiled`) at the batches it reads (`_phase_batches`), beside its end,
+    its own device steps among it (`Loader.phase_device`)."""
     built: list[tuple[Loader, int | None]] = []
     for index, (phase, end) in enumerate(staged):
         batches = _phase_batches(source, index, phase, steps=steps, budget=budget, tokens=tokens)
         loaded = _compiled(phase, packed, host=host, resume=resume, chooser=chooser, batches=batches)
-        if built and loaded.device != built[0][0].device:
-            # The run applies one set of device steps to every batch (`Loader.device`), so a phase
-            # whose own differ would run the first phase's.
-            raise ValueError(f"phase {index} ends in other device steps than phase 0; every phase of "
-                             f"a run runs the same ones, written after the phases")
         built.append((loaded, end))
     return built
 
@@ -1712,6 +1707,7 @@ def _compile_phases(
     return dataclasses.replace(built[0][0], train=training, statistics=statistics, tail=built[-1][0].tail,
                                order_records=None, reading=_phases_read([loaded for loaded, _ in built]),
                                token_ends=source.ends if tokens else None, batches=batches, stages=stages,
+                               phase_device=tuple(loaded.device for loaded, _ in built),
                                token_batches=tuple(loaded.batch_tokens for loaded, _ in built),
                                widths=merge_facts(loaded.widths for loaded, _ in built))
 

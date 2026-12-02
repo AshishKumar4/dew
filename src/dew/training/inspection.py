@@ -173,9 +173,10 @@ def inspected[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         raise ValueError("the trainer names no inspection (TrainerAdvanced(inspection=...)) to report")
     # The phase the batch was read in (`PhasePasses.at`), read off its host fields, which no step takes.
     trainer.phase_passes.at(batch)
-    batch, _ = split_fields(batch)
-    # An objective that names its input field alone reads its shape off the batch, as `fit` does.
+    # An objective that names its input field alone reads its shape off the batch, as `fit` does, through
+    # the device steps of that phase.
     trainer._declare_input(lambda: batch)
+    batch, _ = split_fields(batch)
     trainer._horizon(None if steps is None else steps // trainer.accumulation)
     state, _, _ = trainer.place()
     # The step at that phase's pass count, as `fit` and a step compiled ahead build it, not the run's base.

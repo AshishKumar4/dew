@@ -7,7 +7,10 @@ and no new device_get waits in the step loop. The log's existing counters
 sum these scalars along with losses across the reporting interval.
 """
 
+from __future__ import annotations
+
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -15,8 +18,12 @@ import numpy as np
 
 from dew.batch import CLOSES_WINDOW, EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.dataset import rows_of, take_batch
+from dew.nn.sharding import explicit_placement
 from dew.objectives.base import Objective
 from dew.state import TokenCount
+
+if TYPE_CHECKING:
+    from dew.data.pipeline import DeviceStep
 
 TRAINING_FLOPS = "__dew_training_flops"
 TOKENS = "__dew_real_tokens"
@@ -96,3 +103,23 @@ def model_batch(batch: Batch) -> Batch:
     """The objective sees only its own inputs, not the trainer's accounting columns."""
     return {name: value for name, value in batch.items()
             if name not in (TRAINING_FLOPS, TOKENS, EXAMPLES_CONSUMED, CLOSES_WINDOW)}
+
+
+def model_inputs(device: Sequence[DeviceStep], batch: Batch) -> Batch:
+    """The objective's inputs of `batch`: the batch after the `device` steps its phase runs
+    (`dew.training.phase_passes.PhasePasses.device`), traced into the compiled step, without the trainer's
+    accounting columns (`model_batch`)."""
+    for step in device:
+        batch = step(batch)
+    return model_batch(batch)
+
+
+def model_shapes(device: Sequence[DeviceStep], batch: Batch) -> Batch:
+    """`model_inputs`' output, traced only where `device` steps change it, each leaf of an Explicit axis
+    typed as the step reads it (which `jax.eval_shape` drops on a mesh whose other axes are Auto)."""
+    if not device:
+        return model_batch(batch)
+    traced, shapes = jax.make_jaxpr(lambda batch: model_inputs(device, batch), return_shape=True)(batch)
+    return jax.tree.map(lambda aval: jax.ShapeDtypeStruct(
+        aval.shape, aval.dtype, sharding=explicit_placement(aval), weak_type=aval.weak_type),
+        jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals))
