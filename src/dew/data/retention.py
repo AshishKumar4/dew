@@ -9,7 +9,6 @@ import re
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO
 
 from filelock import FileLock
 
@@ -56,7 +55,7 @@ class LocalRetention:
         self.directory, self.max_bytes, self.evicts = directory, max_bytes, evicts
 
     @staticmethod
-    def pin(directory: Path) -> BinaryIO:
+    def pin(directory: Path) -> Unlocking:
         return read_pin(_pin_path(directory))
 
     @staticmethod
