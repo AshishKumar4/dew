@@ -1090,6 +1090,10 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
         # the next logits and softmax), its values' slot given back a step late (`RingFamily._walked`).
         s = family.scored(next(product for product in program.products if product.ahead), q, index, slots,
                           shape, pending=0 if training else _runs_past(program))
+        if turn is not None:
+            # Its turn once the next logits are issued, as a fresh product's (`product_with`): the partner's
+            # softmax under this one's products, FlashAttention 3's both overlaps together.
+            turn()
     elif program.parts > 1:
         # An fp32 call's logits its parts' products (`product.terms`), smallest first, into one fresh
         # accumulator in place (`Family.issued`: a term's own accumulator read before the next serializes
