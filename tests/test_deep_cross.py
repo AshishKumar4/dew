@@ -15,17 +15,21 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from model_support import (
     decode_steps,
     decode_with,
+    draft_taps,
     float64_twin,
     ids_beside,
     prefixes_forward,
     scanning,
     unrolled,
+    variables_vjp,
 )
-from reference_error import assert_as_exact, dew_path, widened, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
+from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
 
 from dew.batch import merge
 from dew.nn.attention_residuals import AttentionResiduals, DepthAttention
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.block_draft import MarkovBlockDraft
 
 READ_SEEDS = 16
 """The rectified read's check-1 seeds, sized by `seeds_for` on armada (as written alike)."""
@@ -46,6 +50,15 @@ PIPELINED_SEEDS = 8
 DIT_SEEDS = {"retrofit": 8, 1: 8, 2: 8, None: 8, ("routed", 2): 8, ("routed", None): 8}
 """A DiT's check-1 seeds: gaining the residual, against the written forward by window, and routed by window,
 sized by `seeds_for` on armada (as written alike)."""
+PACKED_SEEDS = {"outputs": 8, "gradients": 128}
+"""A DCA decoder over a tree packed for its base's check-1 seeds, sized by `seeds_for` on armada."""
+
+TAPS_SEEDS = {2: 32, None: 16}
+"""A DCA target's drafter taps' check-1 seeds, by its window, sized by `seeds_for` on armada."""
+
+REPLAY_SEEDS = 64
+"""A windowed DCA target's replayed draft's check-1 seeds, sized by `seeds_for` on armada."""
+
 SPLIT_SEEDS = 8
 """Values read apart over a split sequence's check-1 seeds, sized by `seeds_for` on armada."""
 VISION_SEEDS = 8
@@ -202,23 +215,29 @@ def test_a_decoder_gaining_deep_cross_attention_takes_its_sources_gradients_and_
     assert not untrained, f"a first step leaves {untrained} where they were, or not finite"
 
 
-def crossed_decoder(window: int | None, num_layers: int = 5) -> tuple[CausalTransformer, dict]:
-    """A tiny decoder under DeepCrossAttention's residual of `window`, its norms and reads drawn away from a
-    fresh draw's, so every read weighs its sources."""
+def crossed_decoder(window: int | None, num_layers: int = 5, **fields) -> tuple[CausalTransformer, dict]:
+    """A tiny decoder under DeepCrossAttention's residual of `window` (and `fields`), its norms and reads
+    drawn away from a fresh draw's, so every read weighs its sources."""
     model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=num_layers, num_heads=2,
                               num_kv_heads=2, head_dim=8, mlp_features=32, max_seq_len=16,
-                              attention_residuals=AttentionResiduals.deep_cross(window=window))
+                              attention_residuals=AttentionResiduals.deep_cross(window=window), **fields)
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 8), jnp.int32)))
     return model, {**variables, "params": _drawn(variables["params"], 2, _norms_and_reads)}
 
 
 def figure_logits(model: CausalTransformer, variables, ids):
+    """DCA's forward as its paper draws it (`figure_states`), its final states scored by the model's head."""
+    final, _ = figure_states(model, variables, ids)
+    return model.apply(variables, final, method=model.logits_from_hidden)
+
+
+def figure_states(model: CausalTransformer, variables, ids):
     """DCA's forward as its paper draws it (Fig. 3's GRN-v3 read, Fig. 4's block, sec. 3.1's first and last
     k), written apart over `model`'s weights: the stack a list of entries (the first, the sum of those past
     the window, the window's, the newest), each read the rectified sum over them, and the attention and
     feed-forward Dew's own modules. A source's bias row is its slot in the model's state: under a window
     the input first from the first layer on and the older ones' sum second, the newest last; every entry
-    at its own place else."""
+    at its own place else. Its final normed states, and the entry each layer appends, in order."""
     from dew.nn.inputs import MixerCall
 
     params, depth, eps = variables["params"], model.attention_residuals, model.norm_eps
@@ -237,7 +256,7 @@ def figure_logits(model: CausalTransformer, variables, ids):
     embedded = model.apply(variables, model.apply(variables, ids, method=model.token_embeddings),
                            method=model.scaled_embeddings)
     # A window's input is its first entry from the first layer on, the newest none yet; else the newest.
-    older, held = None, []
+    older, held, appended = None, [], []
     first, partial = (None, embedded) if window is None else (embedded, None)
 
     def entries(partial):
@@ -265,8 +284,9 @@ def figure_logits(model: CausalTransformer, variables, ids):
         fed = block.feedforward(parent=None).apply(
             {"params": layer["mlp"]}, norm(query + attended, layer["post_attention_layernorm"]["scale"]))
         partial = attended + fed
+        appended.append(partial)
     final = norm(grn(entries(partial), params["output_res"]), params["norm"]["scale"])
-    return model.apply(variables, final, method=model.logits_from_hidden)
+    return final, appended
 
 
 @pytest.mark.parametrize("window", [1, 2, None], ids=["1-DCA", "2-DCA", "every layer"])
@@ -631,3 +651,146 @@ def test_a_dit_reading_its_depth_takes_a_positive_epsilon():
         else:
             out = model.apply(model.init(jax.random.key(0), images, times), images, times)
             assert np.all(np.isfinite(np.asarray(out)))
+
+
+def _base_params(params) -> dict:
+    """`params` without the depth reads and site norms DeepCrossAttention adds: the tree of the decoder
+    without its residual."""
+    def kept(path: tuple[str, ...]) -> bool:
+        return not any(part.startswith(("attention_res", "input_layernorm_")) or part == "output_res"
+                       for part in path)
+
+    return unflatten_dict({path: leaf for path, leaf in flatten_dict(dict(params)).items() if kept(path)})
+
+
+def test_a_deep_cross_decoder_over_a_tree_packed_for_its_base_projects_each_site_by_its_own_columns():
+    """A 2-DCA decoder whose attention takes biases, handed, as stored, a tree a server packed as the decoder
+    without the residual packs (every layer's `qkv_proj`: `pending`), projects its query's, keys' and
+    values' inputs, each its own read of the state, by their own members' columns of the kernel and bias
+    alone (`joined.members_apart`): the products it traces are its own projections' (`forward_products`),
+    its logits are theirs, and the packed kernel's and bias's gradients, split back to their members, are
+    theirs (check 1 against them in float64). A packed tree without the bias its call declares is refused,
+    as the packed layer's own call refuses it."""
+    from flax.errors import ScopeParamNotFoundError
+    from test_model_flops import forward_products
+
+    from dew.nn.projections import pack_projections, pending, unpacked
+
+    model, variables = crossed_decoder(2, attention_bias=True)
+    groups = pending(model.clone(attention_residuals=None), {"params": _base_params(variables["params"])})
+    assert {group.path[0] for group in groups if group.packed == "qkv_proj"} == {
+        f"layers_{index}" for index in range(model.num_layers)}
+    unbiased = flatten_dict(dict(pack_projections(variables, groups)["params"]))
+    unbiased = {path: leaf for path, leaf in unbiased.items() if path[-2:] != ("qkv_proj", "bias")}
+    with pytest.raises(ScopeParamNotFoundError):
+        model.apply({**variables, "params": unflatten_dict(unbiased)}, jnp.ones((1, 8), jnp.int32))
+    ids = jax.random.randint(jax.random.key(3), (2, 8), 0, model.vocab_size)
+    assert forward_products(model.apply, pack_projections(variables, groups), ids) == forward_products(
+        model.apply, variables, ids)
+    apply, wide = jax.jit(model.apply), float64_twin(model)
+
+    @as_given
+    def packed(variables, ids):
+        return apply(pack_projections(variables, groups), ids)
+
+    # Its own projections are Dew's own path (`dew_path`): the packed tree's invariance.
+    assert_as_exact(packed, dew_path(apply), ids_beside(variables, model.vocab_size),
+                    "a DCA decoder over a packed tree", seeds=PACKED_SEEDS["outputs"],
+                    truth_fn=jax.jit(wide.apply))
+    run = variables_vjp(model.apply)
+
+    @as_given
+    def packed_gradients(variables, ids, cotangent):
+        out, gradients = run(pack_projections(variables, groups), ids, cotangent)
+        return out, unpacked(model, gradients)
+
+    def with_cotangent(seed):
+        held, ids = ids_beside(variables, model.vocab_size)(seed)
+        cotangent = np.random.default_rng([0x1504, seed]).normal(size=(*ids.shape, model.vocab_size))
+        return held, ids, cotangent.astype(np.float32)
+
+    assert_as_exact(packed_gradients, dew_path(run), with_cotangent,
+                    "a DCA decoder over a packed tree's gradients",
+                    seeds=PACKED_SEEDS["gradients"], truth_fn=variables_vjp(wide.apply))
+
+
+DRAFT = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=1, head_dim=8, mlp_features=16, block_size=3,
+                         taps=(1, 3, 5), markov_rank=2, rope_theta=10000.0, norm_eps=1e-6)
+"""A drafter over a five-layer DCA target: visits 1 and 3 tapped past the first, and its final states."""
+
+
+def drafted_decoder(window: int | None) -> tuple[CausalTransformer, dict]:
+    """`crossed_decoder(window)` with `DRAFT` drafting from it, its trunk's weights the same."""
+    model, variables = crossed_decoder(window)
+    drafted = model.clone(block_draft=DRAFT)
+    drawn = nn.unbox(drafted.init(jax.random.key(1), jnp.ones((1, 8), jnp.int32)))
+    return drafted, {**drawn, "params": {**drawn["params"], **variables["params"]}}
+
+
+def figure_taps(model: CausalTransformer, variables, ids):
+    """The drafter's context as the paper's forward written apart gives it (`figure_states`): each tapped
+    visit past the first handed the entry the layer before it appended, as the state's partial, then the
+    final normed states."""
+    final, appended = figure_states(model, variables, ids)
+    assert model.block_draft is not None
+    return jnp.concatenate([*(appended[visit - 1] for visit in model.block_draft.visits), final], axis=-1)
+
+
+@pytest.mark.parametrize("window", [2, None], ids=["2-DCA", "every layer"])
+def test_a_drafter_over_a_deep_cross_target_reads_the_entries_its_layers_append(window):
+    """A Markov block drafter tapping a DCA target's visits past the first reads, at each, the entry the layer
+    before appended, the partial its state hands the visit, windowed or kept whole, and the final normed
+    states last: the paper's forward written apart (`figure_taps`; check 1, both against it in float64)."""
+    model, variables = drafted_decoder(window)
+    wide = float64_twin(model)
+    stack = "every layer's" if window is None else f"a {window}-DCA"
+    assert_as_exact(jax.jit(functools.partial(draft_taps, model)),
+                    jax.jit(functools.partial(figure_taps, model)),
+                    ids_beside(variables, model.vocab_size), f"a drafter's taps of {stack} target",
+                    seeds=TAPS_SEEDS[window], truth_fn=jax.jit(functools.partial(figure_taps, wide)))
+
+
+def test_a_windowed_deep_cross_target_refuses_a_drafter_tapping_an_empty_partial():
+    """A windowed DCA target's first visit is handed an empty partial (its input entered the first slot), and
+    a pass passing messages enters at the stack's saved input, so a drafter tapping visit 0, or any over a
+    loop (the second pass's first visit, 5), is refused as it is built, where the same loop alone builds;
+    one tapping past visit 0 over a stack visited once builds, and a state kept whole hands its first visit
+    its input, so a drafter there taps it."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.cross_pass import CrossPass
+
+    ids = jnp.ones((1, 8), jnp.int32)
+
+    def built(window: int | None, taps: tuple[int, ...] | None, loop: Loop | None = None):
+        model, _ = crossed_decoder(window)
+        draft = None if taps is None else dataclasses.replace(DRAFT, taps=taps)
+        drafted = model.clone(block_draft=draft, loop=loop)
+        return jax.eval_shape(lambda: drafted.init(jax.random.key(0), ids))
+
+    # Passes passing messages, each entering the stack at its input: visit 5 starts the second.
+    looped = Loop(2, step_norm=False, messages=CrossPass(block_size=1))
+    with pytest.raises(ValueError):
+        built(2, (0, 3, 5))
+    built(2, None, looped)
+    with pytest.raises(ValueError):
+        built(2, (5, 10), looped)
+    built(2, (1, 3, 5))
+    built(None, (0, 3, 5))
+
+
+@pytest.mark.check1_shards(seeds=64, per_task=8)
+def test_a_windowed_deep_cross_targets_replayed_block_drafts_as_a_prefill_of_its_history():
+    """Over a 2-DCA target, a speculative block's verified stretch replayed into the cache saved before it,
+    its rows keeping three tokens and fewer, drafts its next block as a fresh prefill of each row's history
+    does, and emits the target's greedy walk (`speculative_support`, check 1 from the prefill's float64
+    run): the drafter's cached taps over a windowed state are its prefill's."""
+    model, variables = drafted_decoder(2)
+    walk = greedy_walk(model, variables)
+
+    def drawn(seed):
+        rng = np.random.default_rng([0x1504, seed])
+        rows = rng.integers(0, model.vocab_size, (2, 12)).astype(np.int32)
+        return block_draw(walk, rows, 6, DRAFT.block_size, rng)
+
+    assert_replay_drafts_as_a_prefill(model, variables, drawn, "a 2-DCA target's replayed block's draft",
+                                      seeds=REPLAY_SEEDS)
