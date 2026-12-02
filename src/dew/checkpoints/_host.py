@@ -60,15 +60,23 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
     return merge(params, restored["ema"]) if "ema" in restored else params
 
 
-def placement(checkpoints: Checkpoints, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement:
-    """Where `variables` places `step`'s variables (`dew.distributed.host.HostPlacement`): onto `layout`
-    over `mesh`, else the one a default `MeshSpec` builds, under the run's boxed axes the step records
-    (`_boxed`), read off the step once."""
+def placement(checkpoints: Checkpoints, step: int | str | None, *, mesh=None, layout=None,
+              unread: tuple[tuple[str, ...], ...] = (), kept: Variables | None = None) -> HostPlacement:
+    """Where `variables` places `step`'s variables, the subtrees at `unread`'s paths left out
+    (`dew.distributed.host.HostPlacement`): onto `layout` over `mesh`, else the one a default `MeshSpec`
+    builds, each leaf at the step's own path and collection under the run's boxed axes the step records,
+    resolved off the step once as its placed read resolves it, checked over the leaves `kept` names where
+    given (`Checkpoints._read_placement`)."""
+    from dew.batch import without
     from dew.distributed.host import HostPlacement
-    from dew.distributed.placement import MeshSpec as DefaultMesh, device_mesh as resolve_mesh
+    from dew.distributed.placement import Layout, MeshSpec as DefaultMesh, device_mesh as resolve_mesh
 
-    return HostPlacement(resolve_mesh(DefaultMesh() if mesh is None else mesh), layout,
-                         checkpoints._boxed(checkpoints.pinned(step)))
+    step = checkpoints.pinned(step)
+    device_mesh = resolve_mesh(DefaultMesh() if mesh is None else mesh)
+    chosen = Layout() if layout is None else layout
+    template = {"variables": without(checkpoints.stored(step)["variables"], unread)}
+    return HostPlacement(device_mesh, chosen, checkpoints._read_placement(step, template, device_mesh, chosen,
+                                                                          kept)["variables"])
 
 
 def placed(checkpoints: Checkpoints, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
@@ -87,4 +95,5 @@ def placed(checkpoints: Checkpoints, step: int | str | None, tree: Variables, *,
     def dtype(path, stored: np.dtype) -> np.dtype:
         return storage.leaf(path, stored) if storage is not None and path in cast else stored
 
-    return placement(checkpoints, step, mesh=mesh, layout=layout).place(held, dtypes=dtype, in_place=True)
+    return placement(checkpoints, step, mesh=mesh, layout=layout, kept=held).place(held, dtypes=dtype,
+                                                                                   in_place=True)

@@ -790,6 +790,43 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     assert titans_rungs == [None, "minimal", "save_dot_except_mlpwi", "full"]
 
 
+@pytest.mark.parametrize("mixer", ["gated_delta_net", "kimi_delta_attention"])
+@pytest.mark.parametrize("scan", ["plain", "scanned"])
+def test_a_rung_recomputing_the_delta_memory_holds_less_at_the_steps_peak(scan, mixer):
+    """Two delta rule layers over 256 tokens compiled for an H100 at four microbatches, their port's (fla's
+    gated delta rule, a decay a head; its Kimi delta attention, a decay a key dimension): the step whose
+    rung recomputes the delta rule's memory in its backward ('all_but_delta_memory') holds fewer bytes of
+    temporaries than the step keeping it, whether the stack is unrolled or scanned (row 15043: unrolled,
+    XLA formed each layer's recomputed memory where the forward's residuals stood, the peak holding it as
+    the step keeping it did, to the byte)."""
+    import optax
+    from test_compile_ahead import gpus
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.generation import assumed
+    from dew.objectives.lm import LMObjective
+    from dew.registry import mixers
+    from dew.training import MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+
+    fields = ({"linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
+               "linear_value_head_dim": 8} if mixer == "gated_delta_net"
+              else {"linear_num_heads": 2, "linear_head_dim": 8, "linear_conv_kernel_dim": 4})
+    batch = {"text": jnp.asarray((np.arange(32 * 257).reshape(32, 257) * 7) % 64, jnp.int32)}
+
+    def temporaries(remat: str | None) -> int:
+        model = CausalTransformer(vocab_size=64, emb_features=64, num_layers=2, num_heads=2, mlp_features=128,
+                                  max_seq_len=256, mixer=mixers.build(mixer, **fields),
+                                  **({} if remat is None else {"remat": remat}))
+        trainer = Trainer(LMObjective(model, seq_len=256), optax.sgd(1e-2), key=jax.random.key(0),
+                          mesh=MeshSpec().build(gpus("sm90")), split=4)
+        with assumed("sm90"), generation.chosen(layer_scan=scan), row_names_port("gated_delta_rule", "fla"):
+            return compile_ahead(trainer, batch).temp_bytes
+
+    assert temporaries("all_but_delta_memory") < temporaries(None)
+
+
 def test_muon_steps_each_memory_heads_matrices_on_their_own():
     """A memory decoder trains under Muon: each head's inner matrices are matrices Muon orthogonalizes on
     their own, by Linen's kernel convention (inputs into outputs), its biases take AdamW's update, and

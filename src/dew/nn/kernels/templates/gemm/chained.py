@@ -162,6 +162,12 @@ class ChainedRefs:
             for gmem, start in zip(self.gmems, chained.starts, strict=True)))
 
 
+def _absent(part) -> bool:
+    """Whether an optional `chained_refusal` part is absent, tested by identity/type so traced arrays
+    never invoke `__eq__`."""
+    return part is None or part is False or (isinstance(part, tuple) and not part)
+
+
 def chained_refusal(lhs, rhs, chained: tuple, tiles: "Tiles", family: mosaic.Family, *, transpose_rhs: bool,
                     parts: tuple) -> str | None:
     """Dew: why a launch at `tiles` on `family` cannot join `lhs @ rhs` and `chained`'s products end to end
@@ -172,7 +178,7 @@ def chained_refusal(lhs, rhs, chained: tuple, tiles: "Tiles", family: mosaic.Fam
     views choose their source at run time (`selects_sources`), whose products are no pair's."""
     if not family.selects_sources or family.pairs_product:
         return f"chained products choose each step's source at run time, which {family.name}'s walk does not"
-    if any(part not in (None, False, ()) for part in parts):
+    if any(not _absent(part) for part in parts):
         return "chained products take no hooks, pair, scales, tables, exact sums, beside or packed rows"
     if tiles.splits != 1:
         return f"chained products walk their depth whole, not split {tiles.splits} ways"

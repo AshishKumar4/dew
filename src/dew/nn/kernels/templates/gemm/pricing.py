@@ -123,7 +123,7 @@ class Walk:
         return unit_cost.Stated(steps, unit_cost.stored(*arrays), tiles=self.slots, issued=issued,
                                 bounded=self.bounded)
 
-    def priced(self, *, operand_bytes: float, held: int, width: int, stored: float,
+    def priced(self, *, operand_bytes: float, held: int, width: int, stored: float, uniform_depth: bool,
                itemsizes: tuple[float, float], multiprocessors: int, step_seconds: float | None,
                bandwidth: float | None, launch_seconds: float | None,
                target: generation.GpuTarget | None = None,
@@ -133,7 +133,8 @@ class Walk:
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
         streamed once at `bandwidth`, its `held` output rows by `width` stored at `stored` bytes an element
         and, split, their fp32 partials' passes (`partial_bytes` a slice's, `held` rows' by `width` where
-        None) and their sum's launch (`launch_seconds`)."""
+        None) and their sum's launch (`launch_seconds`). `uniform_depth` means every store follows a full
+        depth walk, not a typical group's estimated share of it."""
         output = self.tiles.cluster * self.routed
         if step_seconds is None or bandwidth is None or output == 0:
             return None
@@ -143,7 +144,7 @@ class Walk:
                          0.0 if launch_seconds is None else launch_seconds / step_seconds,
                          held * width * stored / bandwidth / step_seconds,
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
-                         itemsizes)
+                         itemsizes, self.routed_steps if uniform_depth else 0)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -652,6 +653,9 @@ class SplitWalk:
     """The bytes an element of its left and right operands moves (`step_shared_bytes`'s: a decoded form's a
     fraction of a byte)."""
 
+    first_steps: int = 0
+    """Steps before *any* output can be stored; zero when a routed group's depth is data-dependent."""
+
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
         holds none, its tile summed in registers."""
@@ -697,18 +701,18 @@ class SplitWalk:
         6144-deep product, its output stored once, took the 0.855 its walk's 0.790 priced (M-EM-70d). Where
         its tiles take two accumulator turns (`turns`) and a program walks several (more than one wave),
         unsplit, each tile is stored while the next one's products fill the other turn: its products and its
-        last wave's stores after them, or, the longer, its operands' reads and its stores at the memory's
-        one rate (row 14189), its last wave's tiles' share of the stores drained (150 tiles over 148
-        multiprocessors drain 2 of them). One wave stores after its products as one turn does, and a split's
-        partials and their sum pass after its walk, then its replay's launch, idle but for a tile a run
-        flagged (`mosaic_gpu._split_merged`)."""
+        last wave's stores after them (150 tiles over 148 multiprocessors drain two tiles). All stores
+        also follow the first tile's products and share bandwidth with operand reads. Those two bounds
+        overlap: reads may run before the first store (row 14189). One wave stores after its products
+        as one turn does, and a split's partials and their sum pass after its walk, then its replay's
+        launch, idle but for a tile a run flagged (`mosaic_gpu._split_merged`)."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waves = unit_cost.spread(self.output * splits, self.wave)
         if self.turns < 2 or waves < 2 or splits > 1:
             return (self.walk(splits) + self.stored + added) * self.step_seconds
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
-        return max(products + drained, stream + self.stored) * self.step_seconds
+        return max(products + drained, max(stream, self.first_steps) + self.stored) * self.step_seconds
 
     def idles(self, splits: int) -> bool:
         """Whether a multiprocessor idles while the busiest runs the walk at `splits` slices a tile: its

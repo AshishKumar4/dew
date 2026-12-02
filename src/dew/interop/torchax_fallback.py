@@ -1659,7 +1659,7 @@ def _seam_of(model, env: Environment, layers: list | None, loop: Loop | None,
     if stack is None:
         raise ValueError(f"tier 3 runs a source's decoder layers apart, and {type(held).__name__} holds no "
                          "`layers` list")
-    first, end = (0, len(stack)) if loop is None or loop.layers is None else loop.layers
+    first, end = (0, len(stack)) if loop is None else loop.span(len(stack))
     if loop is not None and not 0 <= first < end <= len(stack):
         raise ValueError(f"a loop's block of layers lies in the decoder's {len(stack)}, not [{first}, {end})")
     norm = vars(held).get('_modules', {}).get('norm')

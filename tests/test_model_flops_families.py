@@ -285,6 +285,8 @@ def diffusion_family(family):
     {"attention_residuals": AttentionResiduals(block_size=2)},
     {"attention_residuals": AttentionResiduals(block_size=1)},
     {"attention_residuals": AttentionResiduals(block_size=3)},
+    {"attention_residuals": AttentionResiduals.deep_cross()},
+    {"attention_residuals": AttentionResiduals.deep_cross(window=2)},
 ])
 def test_multistream_projection_and_mixing_counts_match_the_forward(fields):
     model = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, num_kv_heads=2,

@@ -1296,12 +1296,14 @@ class FitSearch[LossT, EffectsT]:
             self.at(top[1])
             if remat_offloaded(self.objective) and self.fits_here(top[0]):
                 found.append(self.probes[-1])
-        if regathered and not decoder_stages.scanned():
+        if regathered and not admitted.gathered and not decoder_stages.scanned():
             # Where the plan's compile gathers weights again in its backward, the plan keeping each layer's
             # gathered compute weights for it, at its split and rung: another program, its speed and room its
             # compile's to tell (row 14441), listed where its backward is read to gather less, else holding
-            # more for no fewer gathers. An unrolled stack's alone: a scanned run's products are the
-            # partitioner's, which gather through no kept copy.
+            # more for no fewer gathers. None where the plan keeps them already, whatever it gathers again
+            # (a split vector, which no product names): that sibling is the plan (train 1581's F2). An
+            # unrolled stack's alone: a scanned run's products are the partitioner's, which gather through
+            # no kept copy.
             self.at(dataclasses.replace(admitted, gathered=True))
             kept = self.probes[-1].regathered() if self.fits_here(split) else None
             if kept is not None and kept < regathered:
@@ -1501,8 +1503,7 @@ class FitSearch[LossT, EffectsT]:
         # Its memory the executable's whose fit it states, the sampled step's where it stood for the step:
         # one measurement its refusal, its diagnostics and its splits' forecast all read.
         probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate),
-                           gathers=(weight_gathers(executable) if self.frontier and executable is not None
-                                    else None))
+                           gathers=self.gathers(executable))
         probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds, spent=spent,
                                     admitted=admitted)
         return options, candidate, executable, probe, judged
@@ -1741,10 +1742,21 @@ class FitSearch[LossT, EffectsT]:
         jumped.append(again.rung)
         return None, jumped
 
+    def gathers(self, executable: jax.stages.Compiled | None) -> Mapping[str, float] | None:
+        """The weights a frontier's compile gathers (`weight_gathers`), the variables among its step's
+        arguments read off the arguments it traced (`step_weights`); None off the frontier (a module's text
+        read for each compile, which a run's own search spares its start) or uncompiled."""
+        from dew.training._candidates import step_weights
+
+        if not self.frontier or executable is None:
+            return None
+        return weight_gathers(executable, step_weights(executable))
+
     def tiled(self, candidate: Candidate | None) -> Tiled | None:
-        """What a head tiled holds as priced off `candidate`'s schedule: by the product its head took as it
-        traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles no head
-        or the trace stated no one product (no table, two, or none observed)."""
+        """What a head tiled holds at the split `candidate`'s step was lowered at: by the product its head
+        took as it traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles
+        no head, no step was lowered there, or its trace stated no one product (no table, two, or none
+        observed)."""
         if (not isinstance(self.objective, HeadedObjective) or candidate is None
                 or candidate.head_product is None):
             return None
@@ -2001,12 +2013,13 @@ class FitSearch[LossT, EffectsT]:
         # Each place and split read as fitting, by the quote that clears its shortfall most: what it frees,
         # the split the start missed at whose profile priced it, and what the start was short by there.
         quotes: dict[tuple[int, int], tuple[int, int, int]] = {}
+        # A tile priced by the product the head takes at the split it is priced for, as that split's step
+        # traced (trains 1580 and 1582: one product kept for the search, then the profile's own split's,
+        # priced a finer split's tile by another's); none where that split's trace states none.
+        tiled_at = {finer: self.tiled(self.lowered.get((finer, begun))) for finer in candidates}
         for split, profile in profiles.items():
             short = self.shortfall_at(begun, split)
             candidate = self.lowered.get((split, begun))
-            # A tile priced by the product the head took in this profile's own trace (train 1580: one
-            # product kept for the search priced every split's profile by whichever traced last).
-            tiled = self.tiled(candidate)
             # The copies' bank is no temporary, which the shortfall's units scale (`MemoryMiss.shortfall`).
             bank = (0 if candidate is None or candidate.prepared.compute is None
                     else placed_bytes(candidate.prepared.compute) // self.factor)
@@ -2015,7 +2028,7 @@ class FitSearch[LossT, EffectsT]:
                      if finer >= split and finer % split == 0]
             for at, place in enumerate(places):
                 for index, ratio in finer:
-                    frees = priced(place, start, profile, bank, tiled, ratio)
+                    frees = priced(place, start, profile, bank, tiled_at[candidates[index]], ratio)
                     held = quotes.get((at, index))
                     if (short is not None and frees is not None and frees >= short
                             and (held is None or frees - short > held[0] - held[2])):

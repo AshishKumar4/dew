@@ -45,7 +45,7 @@ from dew.batch import Coordinates, Forks, document_ranks, prefix_sum, real_bound
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, logical_spec, mesh_axes
 from dew.nn.dense import Dense, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
-from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import AdmittedRows, Opened, admitted_rows, cache_variables, compute_dtype, kept, stated
 from dew.nn.residuals import Residual, recurrence_output
 
 from . import norms
@@ -399,6 +399,20 @@ def _behind(x, *, kernel, held, bias, valid=None, segments=None, parts=None, dty
     return jax.tree.map(lambda piece: piece[:, width:], out)
 
 
+def held_call(module: nn.Module, x, call: MixerCall, leaf: str) -> tuple[jax.Array, Coordinates,
+                                                                          AdmittedRows | None]:
+    """A recurrent layer's call `x` `[B, S, D]` as its held state reads it: `x` with its padded tokens zeroed,
+    as the references zero them before they project them (`apply_mask_to_padding_states`), the call's
+    `Coordinates`, and a server's mixed call where the call is one (`admitted_rows`, the rows its cache leaf
+    `leaf` holds), whose recurrences run apart and whose projections run on its one row."""
+    batch, length, _ = x.shape
+    tokens = coordinates_of(call.metadata, batch, length)
+    admitted = admitted_rows(module, call.metadata, length, leaf) if call.decode else None
+    if tokens.valid is not None:
+        x = jnp.where(tokens.valid[:, :, None], x, 0)
+    return x, tokens, admitted
+
+
 def scan_cache(rows: int, taps: int, width: int, state: str, state_shape: tuple[int, ...], state_dtype,
                conv_dtype) -> dict[str, Opened]:
     """A held scan's leaves for `rows` rows (`held_scan`): the conv's history, the last `taps - 1` of its
@@ -409,7 +423,8 @@ def scan_cache(rows: int, taps: int, width: int, state: str, state_shape: tuple[
 
 def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int, ...], *, decode: bool,
               coordinates: Coordinates, spec: Mapping[str, Opened] | None = None, state: str = 'ssm_state',
-              state_dtype=None, conv_dtype=None, parts=None, dtype=None, token=None, named: bool = True):
+              state_dtype=None, conv_dtype=None, parts=None, dtype=None, token=None, named: bool = True,
+              sides=None, between=None, admitted: AdmittedRows | None = None, dtypes=None):
     """The conv and scan of a mixer that holds per-row state: a decode step or
     prefill advancing `module`'s flax cache, `conv_state` `[B, K-1, D]` held
     in `conv_dtype` and `state` `[B, *state_shape]` held in `state_dtype`
@@ -417,9 +432,12 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     (`scan_cache`, which a forward computing either otherwise refuses by its
     name), or rows with padding slots. `mixed`
     `[B, S, D]` is the conv's input in its own dtype and layout, and
-    `scan(convolved, *, starts, valid, held)` the rest, given the convolved
+    `scan(convolved, *, starts, valid, held, sides)` the rest, given the convolved
     `[B, S, D]` in `dtype` (`mixed`'s where None), or its `parts` where given
-    (`causal_conv1d`), and the held state as it is stored and returning
+    (`causal_conv1d`), as `between(convolved, valid)` maps them token by token where given (the scan's
+    operands a token's own projection of its convolved inputs gives, Mamba's), its call's `sides` (a tree
+    of the `[B, S, ...]` operands it reads a token's own of beside them: its gates, its output gate), and
+    the held state as it is stored and returning
     `(output, final state)`, which the cache keeps cast to the state's dtype. The
     tokens' `coordinates` say which are real and which start a packed
     document, where the conv and the state reset; the held state counts as
@@ -428,6 +446,13 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     history and state as they are stored, returning `(output, history',
     final state)`; the cache stays this function's either way.
 
+    A server's mixed call (`admitted`, its `[1, rows + A * W]` tokens over the cache's rows, `spec` stating
+    them) runs the conv and the scan apart over the decoding rows and the admitted pieces, each from the
+    history and state its row holds or a fresh row's, the cache written by the one policy every such layer
+    reads (`AdmittedRows.held`); `between`, the call's projections, runs on the call's one row. Each side's
+    conv rounds to the dtype its own separate call's takes (`dtypes`: the decoding rows' and the pieces',
+    `dtype` both where None).
+
     A call over forks (`coordinates.forks`) runs each document after its chain's conv history and from the
     state its parent leaves, a root from the row's start (`forked_conv`, `forked_scan`), `scan` taking a
     forked call's table (`forked` its `(loads, stores, held)`, `held` its given memories,
@@ -435,7 +460,7 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     from the cache and leaves it as it was. The scan's output is named as a remat keeps it
     (`residuals.recurrence_output`) unless `named` is False: a scan whose op names its own output, the
     output its gated norm reads (`recurrence_chunk.chunk`'s epilogue), the scan's output its normed one."""
-    batch = mixed.shape[0]
+    batch = mixed.shape[0] if admitted is None else admitted.rows
     held = conv_state = None
     if decode:
         assert spec is not None, "a decode call holds its cache as its module states it"
@@ -443,11 +468,18 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
         stated(spec, state, (batch, *state_shape), state_dtype or mixed.dtype)
         holding = cache_variables(module, spec)
         conv_state, held = holding['conv_state'], holding[state]
+    mapped = (lambda convolved, valid: convolved) if between is None else between
+    if admitted is not None:
+        assert spec is not None and conv_state is not None and held is not None, "a mixed call decodes"
+        assert coordinates.forks is None, "a mixed call runs its server's rows, no forks"
+        return _admitted(admitted, mixed, taps, bias, scan, coordinates.valid, spec, (conv_state, held),
+                         state=state, parts=parts, dtypes=(dtype, dtype) if dtypes is None else dtypes,
+                         sides=sides, between=mapped, named=named)
     if coordinates.forks is not None:
         return _forked(mixed, taps, bias, scan, state_shape, coordinates=coordinates,
                        held=None if held is None or conv_state is None else (conv_state.value, held.value),
                        wide=jnp.promote_types(at_least_fp32(mixed.dtype), state_dtype or mixed.dtype),
-                       parts=parts, dtype=dtype, named=named)
+                       parts=parts, dtype=dtype, named=named, sides=sides, between=mapped)
     if decode:
         assert conv_state is not None and held is not None
         if token is not None:
@@ -463,12 +495,39 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
                                  right_padded=coordinates.right_padded, parts=parts, dtype=dtype)
     if conv_state is not None:
         kept(conv_state, history.astype(conv_state.value.dtype), 'conv_state')
-    out, final = scan(mixed, starts=coordinates.starts, valid=valid,
-                      held=None if held is None else held.value)
+    out, final = scan(mapped(mixed, valid), starts=coordinates.starts, valid=valid,
+                      held=None if held is None else held.value, sides=sides)
     if held is not None:
         kept(held, final.astype(held.value.dtype), state)
     # The scan's output under both names a remat policy reads it by (`RESIDUALS`): a mixer's
     # 'context', as MaxText's recipes keep it, and the 'scan' only a recurrence marks.
+    return recurrence_output(out) if named else out
+
+
+def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapping[str, Opened], cache, *,
+              state: str, parts, dtypes, sides, between, named: bool):
+    """`held_scan` of a server's mixed call (`admitted`): the conv over the decoding rows and the admitted
+    pieces apart, each after the history its row holds or a fresh row's, rounded to its side's dtype
+    (`dtypes`, the decoding rows' then the pieces'), then `between` over the call's one row, then the scan
+    apart again, each from its row's state or a fresh row's, the cache leaves `cache` (`conv_state`, then
+    `state`) written as `AdmittedRows.held` writes them."""
+    conv_state, held = cache
+
+    def convolved(dtype):
+        def run(x, valid, history):
+            return held_conv1d(x, taps, valid, history.astype(x.dtype), bias=bias, parts=parts, dtype=dtype)
+        return run
+
+    mixed, history = admitted.held(convolved(dtypes[0]), mixed, valid, conv_state.value, spec['conv_state'],
+                                   pieces=convolved(dtypes[1]))
+    kept(conv_state, history, 'conv_state')
+
+    def scanned(operands, valid, state):
+        convolved, sides = operands
+        return scan(convolved, starts=None, valid=valid, held=state, sides=sides)
+
+    out, final = admitted.held(scanned, (between(mixed, valid), sides), valid, held.value, spec[state])
+    kept(held, final, state)
     return recurrence_output(out) if named else out
 
 
@@ -603,7 +662,7 @@ def forked_scan(convolved, rule, coordinates: Coordinates, start, *, named: bool
 
 
 def _forked(mixed, taps, bias, scan, state_shape: tuple[int, ...], *, coordinates: Coordinates, held,
-            wide, parts, dtype, named: bool = True):
+            wide, parts, dtype, named: bool = True, sides=None, between):
     """`held_scan` of a call over forks: its conv (`forked_conv`) and its scan a level of the forks' chains
     in one pass (`forked_scan`), `scan(convolved, *, starts, valid, held, forked)` running each document from
     its table slot (`forked` its `(loads, stores, held)`, `held` its given memories, `Chunk.loads`); a cached
@@ -612,9 +671,14 @@ def _forked(mixed, taps, bias, scan, state_shape: tuple[int, ...], *, coordinate
     `named` is False (`held_scan`'s)."""
     history, held = (None, None) if held is None else held
     convolved = forked_conv(mixed, taps, coordinates, history=history, bias=bias, parts=parts, dtype=dtype)
+    # The tokens the forked scan runs (`forked_scan`'s), each mapped as its own.
+    segments = jnp.asarray(coordinates.segments, jnp.int32)
+    convolved = between(convolved, (segments > 0) if coordinates.valid is None
+                        else jnp.asarray(coordinates.valid, bool) & (segments > 0))
 
     def rule(convolved, *, valid, starts, state, loads, stores, held):
-        return scan(convolved, starts=starts, valid=valid, held=state, forked=(loads, stores, held))
+        return scan(convolved, starts=starts, valid=valid, held=state, sides=sides,
+                    forked=(loads, stores, held))
 
     return forked_scan(convolved, rule, coordinates, fork_start(held, (mixed.shape[0], *state_shape), wide),
                        named=named)
@@ -1148,7 +1212,8 @@ class GatedDeltaNet(nn.Module):
     `fix_query_key_value_ordering` does (modeling_qwen3_next.py:540-586).
     """
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
     (`dew.batch.Forks`), each read from the memory and the conv history its parent leaves (`forked_conv`,
     `forked_scan`); no mask, runs or bias, which a recurrence reading every earlier token of its document
@@ -1242,6 +1307,40 @@ class GatedDeltaNet(nn.Module):
                                   (self.num_v_heads,), jnp.float32)
         self.norm = RMSNormGated(epsilon=self.norm_eps, activation=self.gate_activation,
                                  dtype=self.dtype, name='norm')
+
+    def _scan(self, convolved, *, starts, valid, held, sides, hooks: recurrence.Hooks, widths, wide,
+              stepped: bool, normed_dtype, firsts, max_segments: int, weight: dict, forked=None):
+        """The rule after the conv (`held_scan`'s `scan`): the convolved queries, keys and values `[B, S,
+        ...]` (`widths` a head's each) from the state `held`, in `wide`, each token's gates and, where its
+        epilogue norms the output (`hooks`), its output gate, its own (`sides`), and the norm's `weight`. A
+        call of several tokens or over forks runs the chunked op (`chunk`), its padded tokens keeping the
+        memory (`valid`), its documents from `starts` and their `firsts` or a forked call's table (`forked`);
+        one token a row steps the recurrence, on the stepped kernel where `stepped`, its bf16 state rounded
+        as vLLM's."""
+        from .kernels.recurrence_chunk import Chunk, chunk
+
+        query, key, value = (self._split_heads(part, width)
+                             for part, width in zip(convolved, widths, strict=True))
+        state = None if held is None else held.astype(wide)
+        if query.shape[1] > 1 or forked is not None:
+            # fla's layer hands its rule the projections' dtype, the queries and keys on their own heads and
+            # the gates beside them.
+            loads, stores, table = (None, None, 0) if forked is None else forked
+            return chunk(hooks, Chunk(
+                query, key, value, gate=sides['a'].astype(wide), log_a=self.A_log.astype(wide),
+                bias=self.dt_bias.astype(wide), beta=sides['b'].astype(wide), state=state, starts=starts,
+                firsts=firsts if forked is None else None, loads=loads, stores=stores, held=table,
+                valid=valid,                **weight, **({'z': sides['z']} if 'z' in sides else {})),
+                chunk_size=self.chunk_size, max_segments=max_segments, dtype=normed_dtype)
+        # One key head serves `per_v` value heads, the reference's `repeat_interleave`.
+        query, key = (repeat_kv_heads(x, self.num_v_heads) for x in (query, key))
+        if stepped and held is not None:
+            return decode_gated_delta_rule(query, key, value, sides['g'], sides['beta'], held,
+                                           None if valid is None else valid[:, 0])
+        out, final = recurrent_gated_delta_rule(query, key, value, sides['g'], sides['beta'], state)
+        if held is not None and held.dtype == jnp.bfloat16:
+            final = recurrence.round_to_bf16(final, key[:, 0].astype(wide), value[:, 0].astype(wide))
+        return out, final
 
     def _split_heads(self, mixed, last_dim: int):
         return mixed.reshape(*mixed.shape[:-1], -1, last_dim)  # [B, S, H, D]
@@ -1349,11 +1448,13 @@ class GatedDeltaNet(nn.Module):
 
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
-        from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
+        from .kernels.recurrence_chunk import chunk_gated_delta_rule, kernel_routed
         decode, attention_metadata = call.decode, call.metadata
         B, S, _ = x.shape
         tokens = coordinates_of(attention_metadata, B, S)
         valid = tokens.valid
+        # A server's mixed call runs its rows' recurrences apart, its projections and norm on its one row.
+        admitted = admitted_rows(self, attention_metadata, S, 'conv_state') if decode else None
         mixed, z, b, a = self._project(x)
         key_dim = self.key_features
         operand = mixed.dtype
@@ -1390,43 +1491,26 @@ class GatedDeltaNet(nn.Module):
                               zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces).
         ported = S > 1 and kernel_routed(rows, keys, values, g, beta, **self.declared)
+        if admitted is not None:
+            # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
+            ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
+                                   **self.declared)
 
         gate = z.reshape(B, S, -1, self.head_v_dim)
         # The chunked op forms the gates from their pre-activations and, where the layer has made its
         # parameters, gates and norms its output in its epilogue (`_chunk_hooks`), as the decode token does:
-        # its gate, weight and output dtype, the sequence's either path's.
-        chunked = S > 1 or forked
-        normed = chunked and fusing
+        # its gate, weight and output dtype, the sequence's either path's. A mixed call's rows run each
+        # recurrence as their own calls do, a decoding row's a token's, and norm on the call's one row.
+        normed = (S > 1 or forked) and fusing and admitted is None
         hooks = self._chunk_hooks(operand, normed)
-        sides = {'z': gate, 'weight': self.norm.variables['params']['weight']} if normed else {}
+        weight = {'weight': self.norm.variables['params']['weight']} if normed else {}
         normed_dtype = (self.norm.dtype or operand) if normed else None
-
-        def scan(convolved, *, starts, valid, held, forked=None):
-            query, key, value = (self._split_heads(part, width)
-                                 for part, width in zip(convolved, widths, strict=True))
-            state = None if held is None else held.astype(wide)
-            if chunked:
-                # fla's layer hands its rule the projections' dtype, the
-                # queries and keys on their own heads and the gates beside them.
-                # The batch's documents' firsts, built once with it (`Coordinates.firsts`); a forked call's
-                # documents from its table (`held_scan`, `Chunk.loads`), its padded tokens keeping the
-                # memory (`Chunk.valid`).
-                loads, stores, held = (None, None, 0) if forked is None else forked
-                return chunk(hooks, Chunk(
-                    query, key, value, gate=a.astype(wide), log_a=self.A_log.astype(wide),
-                    bias=self.dt_bias.astype(wide), beta=b.astype(wide), state=state, starts=starts,
-                    firsts=tokens.firsts if forked is None else None, loads=loads, stores=stores, held=held,
-                    valid=tokens.valid if forked is None else valid, **sides),
-                    chunk_size=self.chunk_size, max_segments=tokens.max_segments, dtype=normed_dtype)
-            # One key head serves `per_v` value heads, the reference's `repeat_interleave`.
-            query, key = (repeat_kv_heads(x, self.num_v_heads) for x in (query, key))
-            if stepped and held is not None:
-                return decode_gated_delta_rule(query, key, value, g, beta, held,
-                                               None if valid is None else valid[:, 0])
-            out, final = recurrent_gated_delta_rule(query, key, value, g, beta, state)
-            if held is not None and held.dtype == jnp.bfloat16:
-                final = recurrence.round_to_bf16(final, key[:, 0].astype(wide), value[:, 0].astype(wide))
-            return out, final
+        # Each token's own operands beside its convolved ones (`held_scan`'s `sides`).
+        per_token = {'a': a, 'b': b, 'g': g, 'beta': beta, **({'z': gate} if normed else {})}
+        scan = functools.partial(self._scan, hooks=hooks, widths=widths, wide=wide, stepped=stepped,
+                                 normed_dtype=normed_dtype,
+                                 firsts=tokens.firsts if admitted is None else None,
+                                 max_segments=tokens.max_segments, weight=weight)
 
         # The conv state holds the projections' own values, so it is held in
         # their dtype at no cost; the recurrent state is held as the
@@ -1443,13 +1527,14 @@ class GatedDeltaNet(nn.Module):
                                       key_heads=self.num_k_heads, widths=widths, parts=heads,
                                       conv_dtype=operand if ported else wide, rule=rule,
                                       chunk_size=self.chunk_size, output=hooks.output, dtype=normed_dtype,
-                                      **sides)
+                                      **weight, **({'z': gate} if normed else {}))
         else:
             out = held_scan(self, mixed, self.conv1d()[0], None, scan,
                             (self.num_v_heads, self.head_k_dim, self.head_v_dim), decode=decode,
-                            coordinates=tokens, spec=self.cache_spec(B) if decode else None,
-                            state='recurrent_state', state_dtype=stored, conv_dtype=conv,
-                            parts=heads, dtype=operand if ported else wide, token=token,
+                            coordinates=tokens, spec=self.cache_spec(admitted.rows if admitted else B)
+                            if decode else None, state='recurrent_state', state_dtype=stored, conv_dtype=conv,
+                            parts=heads, dtype=operand if ported else wide, token=token, sides=per_token,
+                            admitted=admitted, dtypes=(wide, operand if ported else wide),
                             # The chunked op names the recurrence's output before its gated norm.
                             named=not normed)
         if token is not None:

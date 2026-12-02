@@ -45,12 +45,13 @@ from dew.nn.activations import silu
 from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
-from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of, sequence_blocks
+from dew.nn.inputs import PLAIN_CALL, MixerCall, sequence_blocks
 from dew.nn.kernels import chunked_launch, recurrence_algebra, recurrence_chunk, recurrence_forked
 from dew.nn.kv_cache import Opened, compute_dtype
 from dew.nn.linear import (
     DepthwiseConv1d,
     Heads,
+    held_call,
     held_scan,
     over_sequence,
     scan_cache,
@@ -264,7 +265,8 @@ class Mamba(nn.Module):
     (`segment_ids`) run as if alone.
     """
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
     (`dew.batch.Forks`), each from the state and the conv history its parent leaves
     (`dew.nn.linear.forked_conv`, `forked_scan`)."""
@@ -347,13 +349,12 @@ class Mamba(nn.Module):
 
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
-        decode, attention_metadata = call.decode, call.metadata
-        batch, length, _ = x.shape
-        tokens = coordinates_of(attention_metadata, batch, length)
+        decode = call.decode
+        batch = x.shape[0]
+        # A server's mixed call runs its rows' conv and scan apart, its projections on its one row.
+        x, tokens, admitted = held_call(self, x, call, 'conv_state')
         valid = tokens.valid
         shards = sequence_split(decode, tokens)
-        if valid is not None:
-            x = jnp.where(valid[:, :, None], x, 0)
         mixed, gate = jnp.split(self.in_proj(x), 2, axis=-1)
         # The conv and the scan run in fp32, as the reference's torch path
         # casts them, or in the model's own dtype where it is wider.
@@ -376,20 +377,25 @@ class Mamba(nn.Module):
             # The scan's output as `held_scan` names it, a mixer's 'context' and a recurrence's 'scan'.
             out = recurrence_output(out)
         else:
+            # The step, B and C a token's own projection of its convolved channels (`_projected`), on the
+            # call's one row.
             out = held_scan(self, mixed, taps, bias, self._scan, (self.intermediate_size, self.state_size),
                             decode=decode, coordinates=tokens,
-                            spec=self.cache_spec(batch) if decode else None, state_dtype=wide,
-                            conv_dtype=wide, dtype=wide)
+                            spec=self.cache_spec(admitted.rows if admitted else batch) if decode else None,
+                            state_dtype=wide, conv_dtype=wide, dtype=wide, between=self._projected,
+                            admitted=admitted)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
         gated = out * silu(gate.astype(wide))
         return self.out_proj(gated.astype(gate.dtype))
 
-    def _scan(self, convolved, *, starts, valid, held, forked=None):
-        """The selective scan of the convolved `[B, S, D]` inner channels (`_projected`). Returns `[B, S,
-        D]` before the gate and the state leaving it; a forked call's documents from its table (`forked`
-        its `(loads, stores, held)`, `held` its given states, `recurrence_chunk.selective_scan`)."""
-        xs, step, B, C = self._projected(convolved, valid)
+    def _scan(self, projected, *, starts, valid, held, sides=None, forked=None):
+        """The selective scan of the convolved `[B, S, D]` inner channels, `projected` the channels, the step,
+        B and C (`_projected`). Returns `[B, S, D]` before the gate and the state leaving it; a forked call's
+        documents from its table (`forked` its `(loads, stores, held)`, `held` its given states,
+        `recurrence_chunk.selective_scan`). It reads no operand of a token's beside them (`sides`)."""
+        del valid, sides
+        xs, step, B, C = projected
         wide = xs.dtype
         # The scan on the kernel its selector gives each product (`recurrence_chunk.SELECTIVE`).
         rate = -accurate_exp(jnp.asarray(self.A_log, wide))
@@ -490,6 +496,9 @@ class MambaMixer(MixerBase):
     reads_forks = True
     # Its cached prefill resets its state at each packed document's start (`dew.nn.linear`).
     packed_cache = True
+    # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
+    # on the call's one row.
+    mixed_step = True
 
     intermediate_size: int = 1536
     state_size: int = 16

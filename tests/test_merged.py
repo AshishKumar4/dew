@@ -94,29 +94,27 @@ def state_orders(state):
         def loss(padded, stacked):
             return jnp.vdot(cotangent, state(padded, stacked)[0])
 
+        # A differentiated merge gets even its primal from the law's JVP. Take the two state leaves
+        # from an ordinary call, so the test still judges the forward kernel it actually launches.
         gradient = jax.grad(loss, argnums=(0, 1))
-        return (*state(padded, stacked), *gradient(padded, stacked),
-                *jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked))[1])
+        gradients, changes = jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked))
+        return *state(padded, stacked), *gradients, *changes
     return orders
 
 
 def finished_state(merge, spec):
     """`merge`'s state as `_plain_state` gives it: its output finished, normalized, and its total read at the
     slices' largest maximum, the meaning of its maximum and total together, whichever anchor it lands at."""
-    finished = _finished(merge, spec)
-
     def state(padded, stacked):
-        _, maximum, total = merge(padded, stacked)[:3]
-        return finished(padded, stacked), total * jnp.exp((maximum - _top(stacked)) * _rate(spec))
+        partial = algebra.Partial(*merge(padded, stacked))
+        output = _finished(spec, partial)
+        return output, partial.total * jnp.exp((partial.m - _top(stacked)) * _rate(spec))
     return state
 
 
-def _finished(merge, spec):
-    """`merge`'s finished output, normalized (`attention_algebra.finish`)."""
-    def finished(padded, stacked):
-        return algebra.finish(spec, algebra.Partial(*merge(padded, stacked)), initial=True,
-                              normalized=True)[0]
-    return finished
+def _finished(spec, partial):
+    """The normalized output of an already merged state."""
+    return algebra.finish(spec, partial, initial=True, normalized=True)[0]
 
 
 def _merges(form):
@@ -143,7 +141,10 @@ def test_a_padded_merges_gradient_along_one_operand_alone_is_on_par(form, argnum
                 padded, stacked)
         return pullback
 
-    assert_as_exact(jax.jit(alone(_finished(ours, spec))), as_given(alone(_plain(spec))), _drawn,
+    def finished(padded, stacked):
+        return _finished(spec, algebra.Partial(*ours(padded, stacked)))
+
+    assert_as_exact(jax.jit(alone(finished)), as_given(alone(_plain(spec))), _drawn,
                     f"a padded merge's pullback along one operand, {form}", seeds=MERGE_SEEDS)
 
 
@@ -739,6 +740,44 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     # same slot-bound wait as the slots those chunks hold.
     width = windows.chunk_width(9)
     assert waited(9) == waited(-(-9 // width) * width)
+
+
+@pytest.mark.parametrize("backend", ["mosaic", "triton"])
+def test_a_merges_three_passes_reuse_only_its_resident_slices(backend):
+    """A channel tail, unused padded query rows and scalar stats shared by several channel blocks.
+    Enumerate the distinct input sectors, independently of the cost model. The initial state and final
+    stores still count even though the slice reads can be reused."""
+    batch, slices, pq, heads, queries, width, block = 2, 7, 9, 3, 4, 17, 16
+    padded = jax.ShapeDtypeStruct((batch, slices, pq, heads, 25), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((2, batch, heads, slices, pq), jnp.float32)
+    target = generation.gpu_target("NVIDIA A100-SXM4-40GB")
+    rows = batch * queries * heads
+    cols = width if backend == "mosaic" else 25
+    blocks = 2
+
+    def sectors(addresses):
+        return 32 * len(np.unique(addresses // 32))
+
+    v = np.arange(math.prod(padded.shape)).reshape(padded.shape)[:, :, :queries, :, :cols] * 4
+    s = np.arange(math.prod(stacked.shape)).reshape(stacked.shape)[:, :, :, :, :queries] * 4
+    cold = sectors(v) + sectors(s)
+    issued = 3 * (v.size + blocks * s.size) * 4
+    # Three initial inputs (maximum, total, accumulator) plus one finished bf16 output.
+    extras = (4 * rows, 4 * rows, 4 * rows * width, 2 * rows * width)
+    capacity = cold + sum(32 * -(-size // 32) for size in extras)
+    other = 4 * rows * (width + 2 * blocks) + 2 * rows * width
+
+    def work(cache):
+        part = dataclasses.replace(target, l2_bytes=cache)
+        family = "mma.sync" if backend == "mosaic" else None
+        work, _ = merged._launch_for_block(algebra.units_of(SPECS["fold"]), padded, stacked, queries, width,
+                                           block, part, has_initial=True, out_dtype=jnp.bfloat16,
+                                           out_heads=heads, family=family)
+        return work
+
+    fits, exceeds = work(capacity), work(capacity - 1)
+    assert (fits.device_bytes, fits.l2_bytes) == (cold + other, issued - 4 * (v.size + s.size))
+    assert (exceeds.device_bytes, exceeds.l2_bytes) == (issued + other, 0)
 
 
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
