@@ -416,8 +416,7 @@ def _certified_since(count: int) -> list[dict]:
 
 
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
-              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None,
-              read_binaries=assembled.binaries, binary_reader=None
+              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None
               ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
     """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a
     compile-only device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and
@@ -504,42 +503,73 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     finally:
         if compiling is not None:
             _read_printed(compiling.glob("*.ptx"), modules)
+    runtime = executable.runtime_executable()
+    if runtime is None:
+        raise ValueError("a compiled program with no runtime executable carries no kernel binaries to read")
+    thunks = assembled._thunk_protos(runtime.serialize())
     if directory is not None:
-        reader = _executable_binaries if binary_reader is None else binary_reader
-        record["binaries"] = reader(executable, modules, judge, read_binaries=read_binaries)
+        record["binaries"] = _executable_binaries(thunks, modules, judge)
     if expected is not None:
         record["route"] = _route(lowered, executable, _device(generation, expected.axes))
-    record["thunks"] = assembled.launched_thunks(executable)
-    return assembled.launched_kernels(executable), triton_kernels(lowered)
+    record["thunks"] = [name for name, _ in thunks]
+    launched = [(name, kernel[1]) for name, proto in thunks
+                if (kernel := assembled.custom_kernel(proto)) is not None]
+    return launched, triton_kernels(lowered)
 
 
-def _executable_binaries(executable, modules: Mapping[str, str], judge: report.Judge | None, *,
-                         read_binaries=assembled.binaries, rebuild=None) -> list[dict]:
-    """`executable`'s binaries as JSON dicts (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every
-    kernel in `executable` from its dumped PTX (`rebuild`, `_assembly` where None), return those rebuilt
-    binaries directly without running `nvdisasm` on the host compiler's discarded cubins; whenever any kernel
-    is non-Mosaic (Triton or mixed files), lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s
-    ptxas (`rejected`), fall back to `read_binaries(executable, decoded=True)` so original disassembly is
-    preserved."""
-    if isinstance(judge, _Rebuilt):
-        assemble = _assembly if rebuild is None else rebuild
-        raw = read_binaries(executable, decoded=False)
-        supplied: list[assembled.Binary] = []
-        for found in raw:
-            if found.kind != "mosaic_gpu":
-                break
-            module = modules.get(assembled.launch_name(found.kernel, found.launch))
-            if module is None or module not in PTX:
-                break
-            if (rebuilt := assemble(module, judge.generation, judge.build).binary) is None:
-                break
-            supplied.append(dataclasses.replace(
-                rebuilt, kernel=found.kernel, launch=found.launch, caller=found.caller,
-                shared=found.shared, index=found.index))
-        if len(supplied) == len(raw):
-            return [dataclasses.asdict(found) for found in supplied]
-    return [dataclasses.asdict(found) for found in read_binaries(executable, decoded=True)]
+def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, str],
+                         judge: report.Judge | None) -> list[dict]:
+    """`thunks`' kernel binaries (`assembled._thunk_protos` of one serialized executable) as JSON dicts
+    (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every kernel from dumped PTX (`_assembly`),
+    return those rebuilt binaries directly without running `nvdisasm` on the host compiler's cubins; whenever
+    any kernel is non-Mosaic, lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas
+    (`rejected`), decode the same parsed kernel thunks/cubins so native disassembly is preserved without
+    serializing or extracting thunks a second time."""
+    if not isinstance(judge, _Rebuilt):
+        found: list[assembled.Binary] = []
+        for name, proto in thunks:
+            found.extend(assembled.thunk_kernels(proto, decoded=True))
+            kernel = assembled.custom_kernel(proto) if assembled.LAUNCH_SUFFIX.search(name) else None
+            if kernel is not None:
+                elf, shared = kernel
+                found.append(dataclasses.replace(
+                    assembled.binary_of(name, elf, decoded=True, kind="triton"), shared=shared))
+        return [dataclasses.asdict(item) for item in found]
 
+    entries: list[tuple[str, str, bytes, int]] = []
+    supplied: list[assembled.Binary] = []
+    complete = True
+    for name, proto in thunks:
+        mosaics = assembled.thunk_kernels(proto, decoded=False)
+        if mosaics:
+            entries.append(("mosaic", name, proto, 0))
+            if complete:
+                for item in mosaics:
+                    module = modules.get(assembled.launch_name(item.kernel, item.launch))
+                    if module is None or module not in PTX:
+                        complete = False
+                        break
+                    if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
+                        complete = False
+                        break
+                    supplied.append(dataclasses.replace(
+                        rebuilt, kernel=item.kernel, launch=item.launch, caller=item.caller,
+                        shared=item.shared, index=item.index))
+        kernel = assembled.custom_kernel(proto) if assembled.LAUNCH_SUFFIX.search(name) else None
+        if kernel is not None:
+            elf, shared = kernel
+            entries.append(("triton", name, elf, shared))
+            complete = False
+    if complete:
+        return [dataclasses.asdict(item) for item in supplied]
+    decoded: list[assembled.Binary] = []
+    for kind, name, payload, shared in entries:
+        if kind == "mosaic":
+            decoded.extend(assembled.thunk_kernels(payload, decoded=True))
+        else:
+            decoded.append(dataclasses.replace(
+                assembled.binary_of(name, payload, decoded=True, kind="triton"), shared=shared))
+    return [dataclasses.asdict(item) for item in decoded]
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
     """Each Mosaic GPU call's resource estimate by its kernel's name and launch (`assembled.launch_name`),
@@ -975,8 +1005,7 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -
     return found
 
 
-def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None, *,
-                   read_binaries=assembled.binaries, binary_reader=None) -> list[dict]:
+def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None) -> list[dict]:
     """`compile_mosaic_kernels`' records, compiled in this process: each case run once a build its
     generation's GPUs run (`judged_builds`; this process's own compiler's first, `_ordered_builds`), or once
     each of `builds` among them (a gate stepping a build's launches down by that build's spills alone), its
@@ -1000,8 +1029,7 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
             # build's remakes them as that build assembles them (`_Rebuilt`).
             rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
             _run(case, generation, run, build, judge=rebuilt or _Bound(),
-                 earlier={each["lowered"]: each for each in runs.values() if "lowered" in each},
-                 read_binaries=read_binaries, binary_reader=binary_reader)
+                 earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
             if rebuilt is not None:
                 run["unjudged"], run["rejected"] = rebuilt.unjudged, rebuilt.rejected
                 run["unqualified"] = sorted({*rebuilt.unqualified, *(
@@ -1022,8 +1050,7 @@ def _header(case, generation: str) -> dict:
 
 
 def _run(case, generation: str, record: dict, build: str, *,
-         judge: report.Judge | None = None, earlier: Mapping[str, dict] | None = None,
-         read_binaries=assembled.binaries, binary_reader=None) -> None:
+         judge: report.Judge | None = None, earlier: Mapping[str, dict] | None = None) -> None:
     """`case` compiled into `record` (`_compiled`) and its Mosaic GPU kernels read (`mosaic_kernels`) as JAX's
     CUDA `build` assembles them: its launches certified as this process's compiler certifies them, or, given
     a `judge`, as it remakes their kernels (`report.judging`, a build's `_Rebuilt`), its derivations stepping
@@ -1039,8 +1066,7 @@ def _run(case, generation: str, record: dict, build: str, *,
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
           tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
-        _compiled(case, generation, record, directory, earlier=earlier, judge=judge,
-                  read_binaries=read_binaries, binary_reader=binary_reader)
+        _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
         kernels = mosaic_kernels(record, judge)
         # Each kernel's model its launch stated as it traced (`report.Launch.kernels`), whose producer its
         # schedule lowers to (`producer_failures`).
