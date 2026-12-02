@@ -103,6 +103,38 @@ def test_a_prepares_flow_counts_the_cells_it_defers_to_its_run(monkeypatch):
     gpu_flow.REPORTED.clear()
 
 
+def test_a_cell_compiling_at_its_run_names_its_arms_compiled_at_run_not_unprepared(tmp_path, monkeypatch):
+    """In a GPU tier part's run, a cell its prepare passed by (`Cell.at_run`: a derivative contract's, which
+    runs its programs at every order) reaches arms its prepare never compiled: each is named compiled at run
+    on its GPU as its prepare declared (`truths_ahead.AT_RUN`), and none unprepared;
+    the same arm in a cell its prepare should have reached is named unprepared (row 14626: the fused router's
+    contract cells, at_run, named the router matrix unprepared at main 1ff3268c8)."""
+    import json
+
+    import numpy as np
+    import tier_wire
+    from reference_error import ahead_arm
+    from truths_ahead import AT_RUN, UNPREPARED, compiled_truths
+
+    monkeypatch.setattr(tier_wire, "preparing", lambda: False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_flow_cells.py::test_flow (call)")
+
+    def doubled(x):
+        return x * 2
+
+    def reached(label: str):
+        np.testing.assert_array_equal(ahead_arm(doubled, label)(np.ones(3, np.float32)), np.full(3, 2.0))
+
+    records = {}
+    for at_run, store in (("no check-1 site", tmp_path / "at-run"), (None, tmp_path / "ahead")):
+        with compiled_truths(store, prepare=False, stamp="run"):
+            run_cells([Cell("a cell", lambda: reached("an arm"), at_run=at_run)])
+        records[at_run] = {name: json.loads((store / name).read_text())["reasons"]
+                           for name in (AT_RUN, UNPREPARED) if (store / name).is_file()}
+    assert [(name, len(reasons)) for name, reasons in records["no check-1 site"].items()] == [(AT_RUN, 1)]
+    assert [(name, len(reasons)) for name, reasons in records[None].items()] == [(UNPREPARED, 1)]
+
+
 def test_a_cell_failing_by_pytests_own_failures_ends_no_flow_and_is_counted():
     """A cell's `pytest.fail`, and a `pytest.raises` that saw nothing, are its failures (they derive from
     BaseException): each is kept and raised with the rest, the cells after it still run, and the flow's
