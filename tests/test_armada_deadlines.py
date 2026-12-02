@@ -295,6 +295,7 @@ class Found(ctypes.Structure):
 def test_aborts():
     print('before the abort')
     os.write(2, b'F1201 a native library: the reason it aborts\\n')
+    os.write(2, b'a worker ended by signal 6 before this one\\n')
     libc, found = ctypes.CDLL(None), Found()
     assert libc.dladdr(ctypes.cast(libc.abort, ctypes.c_void_p), ctypes.byref(found))
     os.write(2, f'abort at {found.address:#x} in {found.file.decode()} loaded at {found.base:#x}\\n'.encode())
@@ -386,7 +387,30 @@ def test_a_signalled_process_the_collector_never_read_leaves_its_rows_natives_un
     capture.collector.wait()
     subprocess.run([sys.executable, "-c", "import os; os.abort()"], env={**os.environ, **capture.variables},
                    check=False, timeout=60)
-    assert capture.evidence(capture.stacks()) == {"capture": "armed", "natives": "unread"}
+    capture.stacks()
+    assert capture.evidence() == {"capture": "armed", "natives": "unread"}
+
+
+def test_a_signalled_processs_outcome_is_the_collectors_record_never_its_output(ci, tmp_path):
+    """Whether a signalled process's stacks were read is the collector's record of that process, never words
+    in its output, which the stacks' text carries: a process whose stacks no reader could read stays unread
+    though its stderr wrote a read's very header (audit, 2026-12-02; the aborting pytest above, whose stderr
+    names another process's signal, stays read)."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("py-spy", "pystack"):
+        (tools / name).write_text("#!/bin/sh\nexit 1\n")
+        (tools / name).chmod(0o755)
+    capture = ci.natives.Capture(tools / "py-spy")
+    assert capture.variables, capture.why
+    mimic = f"): {ci.natives.HELD}\n"
+    aborts = f"import os, sys; sys.stderr.write({mimic!r}); sys.stderr.flush(); os.abort()"
+    with (tmp_path / "stderr").open("w") as stderr:
+        subprocess.run([sys.executable, "-c", aborts], env={**os.environ, **capture.variables}, stderr=stderr,
+                       check=False, timeout=120)
+    stacks = capture.stacks()
+    assert ci.natives.UNREAD in stacks and mimic in stacks
+    assert capture.evidence() == {"capture": "armed", "natives": "unread"}
 
 
 SECOND_FAULT = """import ctypes, faulthandler, os, threading, time
@@ -439,10 +463,10 @@ def test_a_process_two_threads_of_which_a_signal_ends_keeps_its_native_stacks(ci
         except subprocess.TimeoutExpired:
             child.kill()
             ended = child.wait()
-        stacks = capture.stacks()
+        capture.stacks()
     assert overlapped, "the second fault ended the process before its stacks were read"
     assert ended == -signal.SIGSEGV
-    assert capture.evidence(stacks) == {"capture": "armed", "natives": "read"}
+    assert capture.evidence() == {"capture": "armed", "natives": "read"}
 
 
 def test_a_worker_a_signal_ends_keeps_its_native_stacks_though_pytest_exits_red(ci, tmp_path):
