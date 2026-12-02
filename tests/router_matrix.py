@@ -146,6 +146,12 @@ CASES = (
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selector serves
 (`kernel_matrix.covering("router")`, regenerated where the axes or the selector's support change)."""
 
+SEEDS = {"sm80-60-8-scored": 64, "sm80-128-2-scored": 128, "sm80-512-8-normalized": 32}
+"""Check 1's declared seeds of the cells an A100 sized natively, paired by `seeds_for` under
+DEW_CHECK1_QUALIFY over the GPU tier's own test at main 5c5bce7605 (measurement M-IG-15050): the input
+gradient's ratio, 384 values a draw, resolves there only over these (row 14618); every other cell its
+`FEWEST_SEEDS`."""
+
 
 @cell("router", covers=lambda case: dict(zip(AXES["router"], case, strict=True)))
 @pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
@@ -165,4 +171,6 @@ def on_par(case: tuple[str, ...]) -> None:
     with generation.routes() as found:
         jax.eval_shape(_step(named, KERNEL), *draw(0))
     assert {route.kernel for route in found if route.choice == ROUTER.choice} == {KERNEL}, found
-    assert_as_exact(_step(named, KERNEL), _step(named, "xla"), draw, "-".join(case), seeds=FEWEST_SEEDS)
+    label = "-".join(case)
+    assert_as_exact(_step(named, KERNEL), _step(named, "xla"), draw, label,
+                    seeds=SEEDS.get(label, FEWEST_SEEDS))
