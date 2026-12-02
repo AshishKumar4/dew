@@ -472,7 +472,7 @@
 "tests/test_attention_mosaic_compile.py::test_bf16_template_compiles_for_a_v5e[v5e-fwd-d64]",
 "tests/test_attention_mosaic_compile.py::test_bf16_template_compiles_for_a_v5e[v5e-step-8192]",
 "tests/test_attention_mosaic_compile.py::test_bf16_template_compiles_for_a_v5e[v5e-step]",
-"tests/test_attention_mosaic_compile.py::test_decode_deepens_to_3_stages_without_losing_residency",
+"tests/test_attention_mosaic_compile.py::test_a_long_decode_compiles_spill_free_at_two_and_three_stages_of_one_residency",
 "tests/test_attention_mosaic_compile.py::test_each_tcgen05_forward_legal_for_the_4b_step_lowers_for_a_b200[decision-inference-split]",
 "tests/test_attention_mosaic_compile.py::test_each_tcgen05_forward_legal_for_the_4b_step_lowers_for_a_b200[decision-training-split]",
 "tests/test_attention_mosaic_compile.py::test_each_tcgen05_forward_legal_for_the_4b_step_lowers_for_a_b200[step-inference-split]",
