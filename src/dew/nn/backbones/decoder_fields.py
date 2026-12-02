@@ -463,6 +463,10 @@ def _check_block_draft(model: CausalTransformer) -> None:
         raise ValueError("a Markov block drafter scores a place's states and its correction apart with the "
                          "target's head and sums them, which a linear head alone sums as it scores their "
                          "sum: no head bias, head transform or continuum levels")
+    depth = model.attention_residuals
+    if depth is not None and depth.window is not None:
+        raise ValueError("a Markov block drafter reads the partial block each visit is handed, which a "
+                         "windowed depth state's first visit does not hold: its input enters its first slot")
     visits = len(model.visits())
     if spec.taps[-1] != visits:
         raise ValueError(f"a Markov block drafter's last tap is its target's {visits} visits, standing for "

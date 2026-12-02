@@ -37,9 +37,10 @@ key and value each read the state through their own site and norm, and the
 feed-forward reads the query's read plus the attention output, normed (Fig. 4's
 `Add & Norm`). k-DCA keeps the first block, the sum of the blocks older than its
 window and the window's latest blocks apart (`AttentionResiduals.window`): a
-fixed `[B, S, window + 2, D]` whose every site past the first reads and rolls
-alike, so the stack scans. A zero `w` with a unit `b` reads the plain residual
-sum: a decoder gains it with its function unchanged in real arithmetic (the
+fixed `[B, S, window + 2, D]`, entered with the embeddings in its first slot,
+whose every site reads and rolls alike, so the stack scans and pipelines
+whole. A zero `w` with a unit `b` reads the plain residual sum: a decoder
+gains it with its function unchanged in real arithmetic (the
 paper's Table 4), on par in floating point rather than bit for bit, each block's
 entry rounded once where the plain stream rounds each of its two additions; the
 unit `b` and the norms' copied scales are the retrofit's choices, which the paper
@@ -108,12 +109,26 @@ class AttentionResiduals:
         return cls(block_size=1, gained=False, rectified=True, window=window, query_fed=True)
 
     def entered(self, x: jax.Array, num_layers: int) -> jax.Array:
-        """The embeddings `[B, S, D]` as the state the first block takes: the first partial after empty
-        blocks, `[B, S, blocks + 1, D]`."""
-        return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (self.blocks(num_layers), 0), (0, 0)))
+        """The embeddings `[B, S, D]` as the state the first block takes, `[B, S, blocks + 1, D]`: the first
+        partial after empty blocks, or under a window the first slot's own with an empty partial, so every
+        layer's close, the first's among them, rolls the window alike (`window_rolled`)."""
+        if self.window is None:
+            return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (self.blocks(num_layers), 0), (0, 0)))
+        return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (0, self.blocks(num_layers)), (0, 0)))
+
+    def skipped(self, state: jax.Array, layers: range) -> jax.Array:
+        """`state` `[B, S, blocks + 1, D]` as `layers` leave it where they add nothing to it: each opening
+        closes the partial it receives and starts an empty one, so a token routed past them (TREAD's) keeps
+        each later entry in its own layer's slot, every skipped layer's entry empty."""
+        blocks, partial = state[:, :, :-1], state[:, :, -1]
+        for index in layers:
+            if (site := self.site(index)).opens:
+                blocks, partial = closed(blocks, partial, site), jnp.zeros_like(partial)
+        return jnp.concatenate([blocks, partial[:, :, None]], axis=2)
 
     def output_read(self, emb_features: int, norm_eps: float, num_layers: int, **module) -> DepthAttention:
         """The read of the whole state after the last of `num_layers` layers, before the final norm."""
+        zero_read_eps(norm_eps, reads_zeros=self.window is not None)
         return DepthAttention(emb_features=emb_features, norm_eps=norm_eps,
                               normalize_values=self.normalize_values, scaled=self.scaled, gained=self.gained,
                               rectified=self.rectified, sources=self.blocks(num_layers) + 1, **module)
@@ -125,12 +140,12 @@ class AttentionResiduals:
 
     def site(self, index: int) -> ResidualSite:
         """Layer `index`'s place in the blocks: under a `window` every layer reads the whole state, its
-        unfilled slots zero, and every opening but the first rolls the window (`window_rolled`)."""
-        windowed = self.window is not None
+        unfilled slots zero, and every opening rolls the window (`window_rolled`), so every layer's site is
+        the same and a stack of them scans or pipelines whole."""
         return ResidualSite(finished=-(-index // self.block_size) if self.window is None else self.window + 1,
                             opens=index % self.block_size == 0, normalize_values=self.normalize_values,
                             scaled=self.scaled, gained=self.gained, rectified=self.rectified,
-                            rolls=windowed and index > 0, windowed=windowed, query_fed=self.query_fed)
+                            windowed=self.window is not None, query_fed=self.query_fed)
 
 
 NORMALIZED_UNWRITTEN = ("the source's format mixes its attention residuals' values as they are, and this "
@@ -152,9 +167,8 @@ class ResidualSite:
     `finished` counts the blocks done before the layer runs, which its
     attention input mixes with the partial sum (under a window, the whole
     state's slots); `opens` makes the layer close the partial it received into
-    block `finished` and restart it, or under a window into the first slot
-    (the embeddings) or, where it `rolls`, into the window (`window_rolled`); the rest
-    are its mixtures' (`AttentionResiduals`).
+    block `finished` and restart it, or under a window into the window
+    (`window_rolled`); the rest are its mixtures' (`AttentionResiduals`).
     """
 
     finished: int
@@ -163,7 +177,6 @@ class ResidualSite:
     scaled: bool = False
     gained: bool = True
     rectified: bool = False
-    rolls: bool = False
     windowed: bool = False
     query_fed: bool = False
 
@@ -189,19 +202,28 @@ def sources(state, finished: int, partial):
     return jnp.concatenate([state[:, :, :finished], partial[:, :, None, :]], axis=2)
 
 
+def zero_read_eps(eps: float, *, reads_zeros: bool) -> float:
+    """`eps` for a read of a depth state, refused where the read can meet a zero source (`reads_zeros`: a
+    window's unfilled slots, or a block whose output is zero, a DiT's adaLN-Zero at its draw) and `eps` is
+    not positive: a read takes each source at unit RMS, and a zero epsilon makes a zero source NaN."""
+    if reads_zeros and eps <= 0:
+        raise ValueError(f"a depth read takes each source at unit RMS and can meet a zero one here (a "
+                         f"window's unfilled slots, a zero block output): its epsilon is positive, got {eps}")
+    return eps
+
+
 def closed(blocks: jax.Array, partial: jax.Array, site: ResidualSite) -> jax.Array:
     """`blocks` with the `partial` a layer opening at `site` closes: into block `site.finished`, or under a
-    window into the first slot where the layer is the first, else into the window (`window_rolled`)."""
-    if not site.windowed:
-        return blocks.at[:, :, site.finished].set(partial)
-    return window_rolled(blocks, partial) if site.rolls else blocks.at[:, :, 0].set(partial)
+    window into the window (`window_rolled`)."""
+    return window_rolled(blocks, partial) if site.windowed else blocks.at[:, :, site.finished].set(partial)
 
 
 def window_rolled(blocks: jax.Array, partial: jax.Array) -> jax.Array:
     """A window's state `[B, S, window + 1, D]` (the first block, the older blocks' sum, the window's
     finished blocks oldest first) with `partial` closed into the window, its oldest block added into the
-    sum; a window of one sums the partial at once. A slot not yet filled is zero, so every roll is the same
-    program whatever the layer."""
+    sum; a window of one sums the partial at once. A slot not yet filled is zero, and the first layer's
+    partial is empty (`AttentionResiduals.entered`), so every roll is the same program whatever the
+    layer."""
     first, older, held = blocks[:, :, :1], blocks[:, :, 1:2], blocks[:, :, 2:]
     if not held.shape[2]:
         return jnp.concatenate([first, older + partial[:, :, None]], axis=2)
