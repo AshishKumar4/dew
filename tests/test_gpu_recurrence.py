@@ -58,6 +58,7 @@ import test_mamba_ssd as mamba_ssd
 import test_recurrence_chunk as chunked
 import test_recurrence_mosaic as forward
 import test_recurrence_mosaic_gradient as gradient
+import test_recurrence_readout_stride as strided
 import test_recurrence_stability as stability
 import test_recurrence_template_stability as template_stability
 import test_selective_template as selective_template
@@ -457,6 +458,15 @@ def forked_cells() -> list[Cell]:
             for each in ([cell(hooks, taken) for taken in TURNED_TAKEN] if hooks.turns else [cell(hooks)])]
 
 
+def strided_cells() -> list[Cell]:
+    """Native BF16 backward through both split-warp layouts; the compile gate also covers their spills."""
+    return [Cell(f"the strided delta readout retains its gradients: {stride} updates on {target}",
+                 functools.partial(strided.test_structural_readout_stride_matches_the_token_recurrence,
+                                   stride, 'forked' if stride == 2 else 'normed_bwd', 'bf16'),
+                 target, mosaic=True, fault="readout gradient crosses column warps (row 9715)")
+            for target in ('sm80', 'sm90', 'sm100') for stride in (2, 4)]
+
+
 def fp32_template_cells() -> list[Cell]:
     """The template's fp32 forward and training step at the default precision (the fast forms, `formed`'s) on
     each GPU's instruction family, in a user's process (`USERS`), where the default precision is JAX's own:
@@ -547,7 +557,8 @@ FAMILIES = {"two-role walk": walk_cells,
             "template stability: Kimi at the floor": kimi_floor_cells, "lightning": lightning_cells,
             "solve on mma.sync": mma_sync_solve_cells,
             "portable": portable_cells, "SSD port": ssd_port_cells, "selective scan": selective_cells,
-            "forked template": forked_cells, "fp32 template": fp32_template_cells,
+            "forked template": forked_cells, "strided readout": strided_cells,
+            "fp32 template": fp32_template_cells,
             "port training: gdn": gdn_port_cells, "port training: kda": kda_port_cells,
             "port against fla": fla_port_cells, "decode": decode_cells}
 """The recurrence cells by family, each family a test of its own: the planner times and packs each, and one

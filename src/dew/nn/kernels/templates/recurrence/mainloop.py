@@ -789,20 +789,6 @@ def solve_persistent(call: Call) -> bool:
     return not (call.family.operands_in_registers and _merged(call).dtype == jnp.float32)
 
 
-def summing_staging(call: Call, rows: int | None = None) -> tuple:
-    """`algebra.summed_pairs`' staging for `[rows, pair]` pairs (`rows` defaults to `call.pair`)."""
-    chunk = call.pair
-    r = chunk if rows is None else rows
-    exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
-    if call.family.operands_in_registers:
-        # With column warps, the accumulator-to-left-operand cast crosses a warp. The relay is
-        # reused by every part; whole-row warps cast in registers.
-        staged = (swizzling.plain((r, chunk), jnp.bfloat16),) if call.family.relay_bytes(r, chunk) else ()
-    else:
-        staged = staging_tiles(Operand(r, exact_parts, jnp.dtype(jnp.float32)), (r, chunk))
-    return (*staged, (plgpu.SMEM((chunk, chunk), jnp.bfloat16),), column_sums_scratch(call))
-
-
 def column_sums_scratch(call: Call) -> tuple:
     """The shared memory the family's column sums take (`Family.column_scratch` fp32 entries), none where
     its reductions take Mosaic GPU's implicit scratch."""
@@ -814,19 +800,6 @@ def column_sums(call: Call, reserved: tuple):
     """A `[rows, columns]` value's column sums in the family's reduction (`Family.column_sums`), through the
     shared memory `column_sums_scratch` reserved for them."""
     return lambda value: call.family.column_sums(value, reserved[0] if reserved else None, call.interpret)
-
-
-def summed_issuer(staging: tuple, call: Call) -> tuple:
-    """`algebra.summed_pairs`' issuer and column sums on `summing_staging`'s staging: its fp32 operand's parts
-    staged, or held in registers where the family's products read them there."""
-    *staged, exact, scratch = staging
-    if call.family.operands_in_registers:
-        if staged:
-            call = dataclasses.replace(call, family=call.family.relaying(staged[0]))
-        parts = product.bf16_part_count(jnp.float32, accurate=True)
-    else:
-        parts = staged[0]
-    return Issuer(call, {"summed": parts, "summed.exact": exact}), column_sums(call, scratch)
 
 
 def _merging(staging, call: Call) -> Issuer:

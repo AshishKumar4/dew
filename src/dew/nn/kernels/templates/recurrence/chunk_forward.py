@@ -59,8 +59,8 @@ def _record_observed(call: Call) -> None:
 
 
 def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=None, *, chunk: int,
-            forked: bool = False):
-    """A call's tokens `chunk` at a time: `(chunks, taken [chunks], sequences [N, 5], laid, unlaid)`, each
+            forked: bool = False, stride: int = 1):
+    """A call's chunks, token counts, sequences, and (lay, unlay) maps for update and readout rows: each
     chunk's tokens, each sequence's walk (`Walked`; `_states`), and the maps from `[B, T, ...]` to the
     chunks' rows
     `[chunks * C, ...]` (a chunk's rows past its tokens zero) and back. An aligned call's chunks are its
@@ -75,17 +75,22 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
                                                  np.full(batch, length // chunk), np.arange(batch),
                                                  np.ones(batch), np.ones(batch)), np)
 
-        return (chunks, jnp.full((chunks,), chunk, jnp.int32), jnp.asarray(sequences, jnp.int32),
-                lambda x: x.reshape(tokens, *x.shape[2:]), lambda x: x.reshape(batch, length, *x.shape[1:]))
+        def contiguous(rate):
+            return (lambda x: x.reshape(tokens // rate, *x.shape[2:]),
+                    lambda x: x.reshape(batch, length // rate, *x.shape[1:]))
+
+        laid = contiguous(1)
+        return chunks, jnp.full((chunks,), chunk, jnp.int32), jnp.asarray(sequences, jnp.int32), *laid, *(
+            contiguous(stride) if stride != 1 else laid)
     if starts is None:
         spans = chunked_launch.sequences(batch, length, chunk=chunk)
     else:
         bound = length if max_segments is None else max_segments
-        spans = chunked_launch.packed_sequences(starts, firsts, bound, chunk=chunk)
+        spans = chunked_launch.packed_sequences(starts, firsts, bound, chunk=chunk, alignment=stride)
     table = tables.unpacked(chunked_launch.ChunkSpan, lambda i: jnp.asarray(spans.chunks)[:, i])
     span = tables.unpacked(chunked_launch.Span, lambda i: jnp.asarray(spans.spans)[:, i])
     chunks, taken = table.taken.shape[0], table.taken
-    sizes = -(-span.tokens // chunk)
+    sizes = chunked_launch.chunks_in_span(span.first, span.tokens, chunk, stride)
     live = span.tokens > 0
     sequences = tables.packed(Walked(jnp.cumsum(sizes) - sizes, sizes, span.memory,
                                              live & (span.takes == 1), live & (span.gives == 1)))
@@ -97,22 +102,31 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
         walked = jax.ops.segment_sum(jnp.where(live, sizes, 0), row, num_segments=batch)
         sequences = tables.packed(Walked(opening, walked, jnp.arange(batch), jnp.ones(batch, jnp.int32),
                                          jnp.ones(batch, jnp.int32)))
-    place = jnp.arange(chunk)
-    real = (place[None, :] < taken[:, None]).reshape(-1)
-    index = jnp.where(real, (table.start[:, None] + place[None, :]).reshape(-1), tokens)
-    rows = jnp.zeros((tokens,), jnp.int32).at[index].set(jnp.arange(chunks * chunk, dtype=jnp.int32),
-                                                         mode="drop")
+    # Preserve the global readout phase when a document starts between two reads. Neutral rows
+    # before its first update make tile row m-1 correspond to a true emitting update.
+    place = jnp.arange(chunk)[None, :]
+    if stride > 1:
+        place = place - (table.start % stride)[:, None]
+    real = (place < taken[:, None]) & (place >= 0) if stride > 1 else place < taken[:, None]
+    index = jnp.where(real, table.start[:, None] + place, tokens).reshape(-1)
 
-    def laid(x):
-        # A host array taken as JAX's (a cotangent given as one), whose rows the traced index gathers.
-        flat = jnp.reshape(x, (tokens, *x.shape[2:]))
-        kept = real.reshape((-1,) + (1,) * (flat.ndim - 1))
-        return jnp.where(kept, flat[jnp.minimum(index, tokens - 1)], jnp.zeros((), x.dtype))
+    def maps(rate):
+        at = index if rate == 1 else index[rate - 1::rate] // rate
+        size = tokens // rate
+        rows = jnp.zeros((size,), jnp.int32).at[at].set(jnp.arange(at.size, dtype=jnp.int32), mode='drop')
 
-    def unlaid(x):
-        return x[rows].reshape(batch, length, *x.shape[1:])
+        def laid(x):
+            flat = jnp.reshape(x, (size, *x.shape[2:]))
+            live = (at < size).reshape((-1,) + (1,) * (flat.ndim - 1))
+            return jnp.where(live, flat[jnp.minimum(at, size - 1)], jnp.zeros((), x.dtype))
 
-    return chunks, taken, sequences, laid, unlaid
+        def unlaid(x):
+            return x[rows].reshape(batch, length // rate, *x.shape[1:])
+
+        return laid, unlaid
+
+    update = maps(1)
+    return chunks, taken, sequences, *update, *(maps(stride) if stride != 1 else update)
 
 
 @jax.tree_util.register_dataclass
@@ -176,16 +190,6 @@ def readout_prefix(prefix: tuple, call: Call) -> tuple | None:
     return None
 
 
-def _read_layout(batch: int, length: int, starts, max_segments: int | None, firsts, *, chunk: int,
-                 forked: bool, readout_stride: int, laid, unlaid):
-    """Layout maps `(read_laid, read_unlaid)` for readout operands `[B, length // readout_stride, ...]`."""
-    if readout_stride == 1:
-        return laid, unlaid
-    starts_q = None if starts is None else starts[:, ::readout_stride]
-    firsts_q = None if firsts is None else firsts // readout_stride
-    _, _, _, read_laid, read_unlaid = _layout(batch, length // readout_stride, starts_q, max_segments,
-                                              firsts_q, chunk=chunk // readout_stride, forked=forked)
-    return read_laid, read_unlaid
 
 
 def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None,
@@ -437,6 +441,12 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     family = _taken(dtype, family, per_key=per_key, rounded=rounded, delta=delta, skipped=skipped)
     batch, length, _, key_width = k.shape
     heads, value_width = v.shape[2:]
+    if readout_stride < 1 or (readout_stride > 1 and (
+            per_key or apart or before or skipped or length % readout_stride
+            or q.shape[1] * readout_stride != length or tiles.chunk % readout_stride
+            or (tiles.chunk // readout_stride) % 16)):
+        raise NotImplementedError("structural readout_stride requires head/no decay, reads='after', no skip, "
+                                  "and chunk // readout_stride a multiple of 16")
     scale = key_width ** -0.5 if scale is None else scale
     width, columns = padded_widths(family, key_width, value_width, kept=keeps, per_key=per_key, tiles=tiles,
                                    readout_stride=readout_stride)
@@ -452,11 +462,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     if starts is not None:
         starts = jnp.asarray(starts, bool)
         h0 = jnp.where(starts[:, 0, None, None, None], 0.0, h0)
-    chunks, taken, sequences, laid, unlaid = _layout(batch, length, starts, max_segments, firsts,
-                                                     chunk=tiles.chunk, forked=forked is not None)
-    read_laid, read_unlaid = _read_layout(batch, length, starts, max_segments, firsts, chunk=tiles.chunk,
-                                          forked=forked is not None, readout_stride=readout_stride,
-                                          laid=laid, unlaid=unlaid)
+    chunks, taken, sequences, laid, unlaid, read_laid, read_unlaid = _layout(
+        batch, length, starts, max_segments, firsts, chunk=tiles.chunk, forked=forked is not None,
+        stride=readout_stride)
     rows = chunks * tiles.chunk
     given = Operand(rows, _parts(dtype, family, rounded), dtype)
     # Held intermediates: operands' dtype under delta/rounded (fla/mamba_ssm), else 3-part fp32.
@@ -467,12 +475,6 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     if before and (per_key or apart):
         raise NotImplementedError("the mainloop reads a token's entering state under a head or no decay "
                                   "without `apart` alone")
-    if readout_stride < 1 or (readout_stride > 1 and (
-            per_key or apart or before or skipped or length % readout_stride
-            or q.shape[1] * readout_stride != length or tiles.chunk % readout_stride
-            or (tiles.chunk // readout_stride) % 16)):
-        raise NotImplementedError("structural readout_stride requires head/no decay, reads='after', no skip, "
-                                  "and chunk // readout_stride a multiple of 16")
     target = generation.interpreted_target() if interpret else generation.gpu_target()
     call = Call(heads, heads // k.shape[2], width, columns, rows, given, held, per_key, delta, family,
                 interpret, target, tiles.chunk, ranged=ranged, apart=apart, before=before,

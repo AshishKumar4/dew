@@ -29,6 +29,8 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Walked,
     block_stored,
     chunk_liveness,
+    column_sums,
+    column_sums_scratch,
     column_tile,
     diagonal,
     f32,
@@ -53,8 +55,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_blocks,
     stream_tile,
     stream_views,
-    summed_issuer,
-    summing_staging,
     table_held,
     value_unit,
     vector_blocks,
@@ -500,8 +500,7 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
                         ending = tuple(jnp.full((pair,), ref[h, last]) for ref in (hi_ref, lo_ref))
                         dv = memory * algebra.range_decay(ending, rows_of(c))[:, None] + dv
                         if gates:
-                            out = stream_tile(slots, "out", given, rows=rows, columns=columns)
-                            dv = _gated_values_stored(call, slots, columns, out, dv,
+                            dv = _gated_values_stored(call, slots, columns, dv,
                                                       (beta_ref, skip_ref, gated_ref), h,
                                                       pl.ds(first + c * pair, pair), j, rows=rows)
                     grads.store(dv_ref, dv, first + c * pair, pair, h * value_width + j * vb, vb,
@@ -928,7 +927,7 @@ def _reverse_carried(call: Call, slots, grad: list, columns, issue: Issuer, pref
         read_prefixes=read_prefixes)
 
 
-def _values_gated_back(call: Call, slots, columns, out: Parts, dv, betas, skip, *, rows=None) -> tuple:
+def _values_gated_back(call: Call, slots, columns, dv, betas, skip, *, rows=None) -> tuple:
     """`_local_back`'s gate on the values (`algebra.gated_values_back`) and, with a `skip`, the skip's
     two-band sum (`algebra.skipped_bands`) on the output's gradient `out`: `(dv, beta's terms)`, then
     `(skip_hi, skip_lo)`; the walk's tiles' `rows` where given (a block of the chunk's)."""
@@ -936,6 +935,7 @@ def _values_gated_back(call: Call, slots, columns, out: Parts, dv, betas, skip, 
     dv, beta_grad = algebra.gated_values_back(dv, values, betas)
     if skip is None:
         return dv, beta_grad
+    out = stream_tile(slots, 'out', call.given, rows=rows, columns=columns)
     skipped, skip_hi, skip_lo = algebra.skipped_bands(out.value().astype(jnp.float32), values, skip)
     return dv + skipped, beta_grad, (skip_hi, skip_lo)
 
@@ -1330,7 +1330,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                         _scores_summed, call, issue, ds, tile("keys", given, None)(0),
                         tile("queries", read_given, None)(0), sums=sums, landing=landing,
                         held_sums=block_sums, scored=scored))
-                if after_ref is not None and leaving_ref is not None:
+                if after is not None and leaving is not None:
                     after_row = after_ref.at[split * key_blocks + c, h, read_span]
                     plgpu.store(after_row, after, optimized=call.read_pair * after.dtype.itemsize >= 128)
                     leaving_ref.at[split * key_blocks + c, h, span][...] = leaving
@@ -1463,13 +1463,13 @@ def _value_grads(call: Call) -> Operand:
                                                                                        jnp.dtype(jnp.float32))
 
 
-def _gated_values_stored(call: Call, slots, columns, out, dv, refs, h, span, slice_index, *, rows=None):
+def _gated_values_stored(call: Call, slots, columns, dv, refs, h, span, slice_index, *, rows=None):
     """A block of a chunk's rows' values' gradient through the walk's gate (`_values_gated_back`, at the
     head's write gate and skip; the block's `rows` of the walk's tiles, `span` of the call's), its gate's and
     two-band skip's terms stored at the block's span of their outputs: the gated gradient."""
     beta_ref, skip_ref, gated_ref = refs
     skip = None if skip_ref is None else skip_ref[h]
-    dv, beta_grad, *skipped = _values_gated_back(call, slots, columns, out, dv,
+    dv, beta_grad, *skipped = _values_gated_back(call, slots, columns, dv,
                                                  call.family.rows_of(beta_ref.at[h, span]), skip, rows=rows)
     gated_ref[0].at[slice_index, h, span][...] = beta_grad
     if skipped:
@@ -1508,6 +1508,33 @@ def _grouped_scores(ds: jax.Array, call: Call) -> jax.Array:
         return ds
     summed = compensated_sum(ds.reshape(ds.shape[0], call.heads // call.group, call.group, call.chunk), (2,))
     return _score_grads(call).split(summed.reshape(ds.shape[0], -1))
+
+
+def summing_staging(call: Call, rows: int | None = None) -> tuple:
+    """`algebra.summed_pairs`' staging for `[rows, pair]` pairs (`rows` defaults to `call.pair`)."""
+    chunk = call.pair
+    r = chunk if rows is None else rows
+    exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
+    if call.family.operands_in_registers:
+        # With column warps, the accumulator-to-left-operand cast crosses a warp. The relay is
+        # reused by every part; whole-row warps cast in registers.
+        staged = (swizzling.plain((r, chunk), jnp.bfloat16),) if call.family.relay_bytes(r, chunk) else ()
+    else:
+        staged = staging_tiles(Operand(r, exact_parts, jnp.dtype(jnp.float32)), (r, chunk))
+    return (*staged, (plgpu.SMEM((chunk, chunk), jnp.bfloat16),), column_sums_scratch(call))
+
+
+def summed_issuer(staging: tuple, call: Call) -> tuple:
+    """`algebra.summed_pairs`' issuer and column sums on `summing_staging`'s staging: its fp32 operand's parts
+    staged, or held in registers where the family's products read them there."""
+    *staged, exact, scratch = staging
+    if call.family.operands_in_registers:
+        if staged:
+            call = dataclasses.replace(call, family=call.family.relaying(staged[0]))
+        parts = product.bf16_part_count(jnp.float32, accurate=True)
+    else:
+        parts = staged[0]
+    return Issuer(call, {"summed": parts, "summed.exact": exact}), column_sums(call, scratch)
 
 
 def _scores_back_held(call: Call, grads: Operand) -> Held:

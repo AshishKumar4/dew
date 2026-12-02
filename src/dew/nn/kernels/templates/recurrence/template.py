@@ -77,11 +77,13 @@ def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: generati
     blocked = mainloop.paired(gated, arguments["g"].ndim == 4, arguments.get("apart", 0))
     if blocked and family.operands_in_registers:
         return rows
-    work = 2 * (3 * key_width + 2 * value_width) + 4 * rows * (math.log2(rows) - 1)
+    stride = arguments.get('readout_stride', 1)
+    read_work = (key_width + value_width) / stride
+    work = 2 * (2 * key_width + value_width + read_work) + 4 * rows * (math.log2(rows) - 1)
     words = 2 * key_width * value_width * dtype.itemsize
 
     def price(chunk: int) -> float:
-        flops = (key_width + value_width) * (chunk + rows) if blocked else chunk * work
+        flops = read_work * (chunk + rows) if blocked else chunk * work
         limbs = mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=False) else 1
         return flops / tensor + words * limbs / (chunk * memory)
 
@@ -345,7 +347,8 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     table = None
     if forked is not None:
         batch, length = key.shape[:2]
-        table, starts, firsts, max_segments = forked_table(state, forked, batch, length, tiles.chunk)
+        table, starts, firsts, max_segments = forked_table(state, forked, batch, length, tiles.chunk,
+                                                         readout_stride)
         state = None
     # The call's forms every launch it plans or runs reads, beside its geometry (a forked call's documents'
     # bound its table's).
@@ -417,12 +420,13 @@ def _refused_backward(dtype, delta: bool, g) -> NotImplementedError:
         "port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
 
 
-def forked_table(given, forked: chunked_launch.Forked, batch: int, length: int, chunk: int) -> tuple:
+def forked_table(given, forked: chunked_launch.Forked, batch: int, length: int, chunk: int,
+                 readout_stride: int = 1) -> tuple:
     """A forked call (`mosaic_rule`'s) as a packed call of its documents: its table as the walks take it,
     `(given, loads, stores, entries, turning)` on its documents' chunks with its memories fp32
     (`chunk_forward.ForkedTable`, `chunked_launch.ForkedChunks`), its documents' first tokens, their firsts
     and its documents' bound, the packed call's `starts`, `firsts` and `max_segments`."""
-    chunks = chunked_launch.ForkedChunks.of(forked, batch, length, chunk)
+    chunks = chunked_launch.ForkedChunks.of(forked, batch, length, chunk, readout_stride)
     entries = chunks.entries(forked)
     table = chunk_forward.ForkedTable(given.astype(jnp.float32), chunks.loads, chunks.stores,
                                       None if entries is None else entries.astype(jnp.float32), chunks.rows,
@@ -562,8 +566,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # its table.
             batch, length = arguments["key"].shape[:2]
             table, starts, _, _ = jax.eval_shape(
-                functools.partial(forked_table, batch=batch, length=length, chunk=config.chunk), given[5],
-                forked)
+                functools.partial(forked_table, batch=batch, length=length, chunk=config.chunk,
+                                  readout_stride=arguments.get('readout_stride', 1)), given[5], forked)
             shapes, max_segments = (*shapes[:5], None, starts), forked.loads.shape[1]
         return _planned(shapes, config, family, target, max_segments, delta, bool(fast) and backward,
                         arguments.get("rounded", False), arguments.get("wide", False),
