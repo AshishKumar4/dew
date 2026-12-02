@@ -581,8 +581,9 @@ def test_a_state_cut_whose_tokens_are_proved_apart_lays_out_the_row_the_walk_of_
 
 
 def _normalized_added(directory: Path) -> str:
-    """A vocabulary of bytes under NFC with an added token of 60 Kelvin signs and a "Z", matched as NFC
-    normalizes it: sixty "K"s and a "Z" are then one token, though no spelling holds "KK"."""
+    """A vocabulary of bytes under NFC with an added token of 600 Kelvin signs and a "Z", matched as NFC
+    normalizes it: 600 "K"s and a "Z" are then one token, though no spelling holds "KK" (longer than a row,
+    so a bound read off its spelling would stop the walk short of it)."""
     from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers, processors
 
     alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
@@ -599,15 +600,15 @@ def _normalized_added(directory: Path) -> str:
 
 def test_a_state_cut_under_an_added_token_nfc_matches_as_it_normalizes_walks_every_longer_cut(tmp_path):
     """Under NFC an added token stated normalized is matched as it normalizes, not as it is spelled
-    (`_normalized_added`: sixty Kelvin signs and a "Z" match sixty "K"s and a "Z"), so no pair its spelling
-    misses splits an encoding: its row keeps the sixty "K"s merged with the "Z" after them, as the walk of
+    (`_normalized_added`: 600 Kelvin signs and a "Z" match 600 "K"s and a "Z"), so no pair its spelling
+    misses splits an encoding: its row keeps the 600 "K"s merged with the "Z" after them, as the walk of
     every longer cut does (review of row 11839)."""
     files = _normalized_added(tmp_path)
     proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
     segments = (Text("S:"), State(render="state"), Text("Z"))
-    room = len(_rows(proved, segments, "K" * 60, 1 << 16)[0].tokens)
-    [laid] = _rows(proved, segments, "K" * 60 + "q" * 40, room)
-    assert [laid] == _rows(walked, segments, "K" * 60 + "q" * 40, room)
+    room = len(_rows(proved, segments, "K" * 600, 1 << 16)[0].tokens)
+    [laid] = _rows(proved, segments, "K" * 600 + "q" * 40, room)
+    assert [laid] == _rows(walked, segments, "K" * 600 + "q" * 40, room)
     assert laid.state_characters_cut == 40, laid
 
 def _rows(encoder, segments, state: str, max_len: int):
