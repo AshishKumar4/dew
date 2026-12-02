@@ -44,6 +44,7 @@ set); their shapes and hooks past these are the CPU's, interpreted and through t
 
 import functools
 
+import generation_support
 import gpu_flow
 import jax
 import jax.numpy as jnp
@@ -568,6 +569,7 @@ def test_the_recurrence_matrix_holds_on_this_gpu():
 
 @pytest.mark.gpu(reason="the generated score tile has to hold on the native compiler, not only the CPU")
 @pytest.mark.generations("sm90")
+@generation_support.pinned("sm90")
 def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
     from jax.experimental.pallas import mosaic_gpu as plgpu
 

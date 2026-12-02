@@ -252,9 +252,10 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                                         zero_padded(weight, 0, columns).astype(jnp.float32))
         epilogue = Normed.of(hook, jnp.dtype(normed.read_in or jnp.float32).name)
         sides = tuple(side.value for side in hook.sides)
+    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
                       scale=run.scale, out_dtype=out_dtype, scores=run.scores, skip=fused, normed=epilogue,
-                      sides=sides)
+                      sides=sides, turn_loads=turn_loads)
     final = run.final
 
     def unlaid(o):
