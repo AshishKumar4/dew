@@ -9,6 +9,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from generation_support import COMPILES_ON_CPU
 from test_recurrence_chunk import chunk_on
 
@@ -68,3 +69,72 @@ def test_a_forward_only_turned_call_keeps_no_more_than_its_frames():
     whole = temporaries(called(hooks), *pairs, *rest, turn)
     unturned = temporaries(called(dataclasses.replace(hooks, turns=0)), *pairs, *rest)
     assert whole <= unturned + framed
+
+
+@pytest.mark.parametrize("group", [1, 4])
+def test_turned_halves_batches_levels_with_one_pair_score_pass(group):
+    """Row 7672: `turned._halves` computes the pair scores (`do @ v^T`, `compensated_difference`, `exp`) once
+    per chunk and batches all bisection levels' rotations and contractions instead of repeating the pair-score
+    matmul at every level. Checks both the lowered HLO dot count (<= 5: one `do @ v^T`, two batched `dA @ k`
+    and `dA^T @ q` contractions, vs 3*L = 18 before) and 8-seed check 1 exactness against the direct pairwise
+    crossing formula for `group in (1, 4)`."""
+    from reference_error import assert_as_exact
+
+    from dew.nn.kernels.templates.recurrence import turned
+
+    rows, heads, chunks, length, keys, values, pairs = 1, 2, 1, 64, 8, 8, 4
+    scale = 0.5
+
+    def direct_crossing(query, key, phi, value, d_out, log, beta, ids, teams):
+        """Direct float64 reference for `turned._halves`: `sum_{u < t <= s} dA_su (J R(phi_s - phi_u) q_s) .`
+        `k_u` over same-document, later-group pairs."""
+        q, k, v, do = (jnp.asarray(x, jnp.float64) for x in (query, key, value, d_out))
+        p = jnp.asarray(phi[0], jnp.float64) + jnp.asarray(phi[1], jnp.float64)
+        g = jnp.asarray(log[0], jnp.float64) + jnp.asarray(log[1], jnp.float64)
+        b = jnp.asarray(beta, jnp.float64)
+        doc, team = (jnp.broadcast_to(t, b.shape) for t in (ids, teams))
+        kept = (team[..., :, None] > team[..., None, :]) & (doc[..., :, None] == doc[..., None, :])
+        lag = g[..., :, None] - g[..., None, :]
+        da = (jnp.where(kept, jnp.einsum("...iv,...jv->...ij", do, v), 0.0)
+              * jnp.exp(jnp.where(kept, lag, -jnp.inf))
+              * jnp.where(kept, scale * b[..., None, :], 0.0))
+        d_phi = p[..., :, None, :] - p[..., None, :, :]
+        q_rot = turned.scan.rotated(q[..., :, None, :], jnp.cos(d_phi), jnp.sin(d_phi))
+        crossed = turned._crossed(q_rot, k[..., None, :, :]) * da[..., None]
+        idx = jnp.arange(length)
+        # Pair (s, u) crosses token t iff u < t <= s.
+        crosses = (idx[None, None, :] < idx[:, None, None]) & (idx[:, None, None] <= idx[None, :, None])
+        return jnp.einsum("...sua,tsu->...ta", crossed, crosses.astype(jnp.float64))
+
+    def draw(seed: int):
+        rng = np.random.default_rng([7672, group, seed])
+        q = jnp.asarray(rng.standard_normal((rows, heads, chunks, length, keys)).astype(np.float32))
+        k = jnp.asarray(rng.standard_normal((rows, heads, chunks, length, keys)).astype(np.float32))
+        v = jnp.asarray(rng.standard_normal((rows, heads, chunks, length, values)).astype(np.float32))
+        do = jnp.asarray(rng.standard_normal((rows, heads, chunks, length, values)).astype(np.float32))
+        ang = rng.uniform(-0.5, 0.5, (rows, heads, chunks, length, pairs)).astype(np.float32)
+        phi_f64 = np.cumsum(ang.astype(np.float64), axis=-2)
+        phi_hi = phi_f64.astype(np.float32)
+        phi_lo = (phi_f64 - phi_hi.astype(np.float64)).astype(np.float32)
+        g_step = -rng.uniform(0.01, 0.25, (rows, heads, chunks, length)).astype(np.float32)
+        log_f64 = np.cumsum(g_step.astype(np.float64), axis=-1)
+        log_hi = log_f64.astype(np.float32)
+        log_lo = (log_f64 - log_hi.astype(np.float64)).astype(np.float32)
+        beta = jnp.asarray(rng.uniform(0.1, 1.0, (rows, heads, chunks, length)).astype(np.float32))
+        # Two documents in the chunk to test doc boundary masking as well.
+        ids = jnp.broadcast_to((jnp.arange(length) >= (length // 2)).astype(jnp.int32),
+                               (rows, 1, chunks, length))
+        teams = jnp.broadcast_to((jnp.arange(length) // group).astype(jnp.int32),
+                                 (rows, 1, chunks, length))
+        return (q, k, (jnp.asarray(phi_hi), jnp.asarray(phi_lo)), v, do,
+                (jnp.asarray(log_hi), jnp.asarray(log_lo)), beta, ids, teams)
+
+    def ours(query, key, phi, value, d_out, log, beta, ids, teams):
+        return turned._halves(query, key, phi, value, d_out, log, beta, ids, teams,
+                              scale=scale, group=group)
+
+    hlo = jax.jit(ours).lower(*draw(0)).as_text()
+    assert hlo.count("dot(") <= 5, (group, hlo.count("dot("))
+    assert_as_exact(jax.jit(ours), jax.jit(direct_crossing), draw,
+                    f"turned _halves batched levels (group={group})", seeds=8,
+                    truth_fn=jax.jit(direct_crossing))
