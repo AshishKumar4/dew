@@ -22,3 +22,7 @@ jax==0.12.0.1.post142
 # The CA bundle requests, httpx and the Hub verify TLS with: 2026.10.19 dropped emSign ECC Root CA - G3,
 # whose intermediates' private keys were compromised in October 2026 (tests/test_trust_store.py).
 certifi>=2026.10.19
+
+# Orbax's save, 0.12.9 on: its commit no longer holds a save's source arrays on the device until the write lands
+# (row 12132; tools/lock_environment.sh dates it).
+orbax-checkpoint>=0.12.9
