@@ -46,6 +46,11 @@ MIN_WIDTH = 8
 """The narrowest chunk, head width or state width the kernel is chosen for.
 Below it a tile is mostly padding: 8 is Mosaic's sublane count."""
 
+TPU_SUBLANES = MIN_WIDTH
+TPU_LANES = 128
+"""Mosaic TPU's physical fp32 tile shape `(8, 128)` (sublanes x lanes): each `[P, N]` state slice staged in
+VMEM (`_whole`, carry) is padded to multiples of `(TPU_SUBLANES, TPU_LANES)`."""
+
 MIN_CHUNK = 64
 """The shortest chunk the kernel is chosen for: an admission heuristic, not a
 measured crossover (no TPU timing below 64 is on record). The intra-chunk term
@@ -54,19 +59,27 @@ on its own state recurrence than on the products it exists for. Re-time on a
 v5e and a v6e before changing it."""
 
 TPU_PROGRAM_WORDS = 1 << 20
-"""The most fp32 words of one program's logical blocks the kernel is chosen for,
+"""The most fp32 words of one program's blocks the kernel is chosen for,
 4 MiB (`_program_words`, one set of its blocks): an admission heuristic, not the
 scoped VMEM limit Mosaic enforces nor a peak-allocation or buffering bound, which
 each target's limits model apart. Re-time on a v5e and a v6e before changing
 it."""
 
 
+def _tiled_words(rows: int, cols: int) -> int:
+    """The physical fp32 words of a `[rows, cols]` window staged in `(TPU_SUBLANES, TPU_LANES)` tiles."""
+    padded_rows = ((rows + TPU_SUBLANES - 1) // TPU_SUBLANES) * TPU_SUBLANES
+    padded_cols = ((cols + TPU_LANES - 1) // TPU_LANES) * TPU_LANES
+    return padded_rows * padded_cols
+
+
 def _program_words(chunk_size: int, head_dim: int, state_size: int, *, tables: int = 0) -> int:
     """The fp32 words one program holds: a chunk's `[C, C]` segment sums, its
-    `[C, P]` input block, its two `[C, N]` blocks, the `[P, N]` carry state, and
-    any `tables` whole `[P, N]` state slices staged in VMEM for a forked call."""
+    `[C, P]` input block, its two `[C, N]` blocks, and its `[P, N]` carry state
+    plus any `tables` whole `[P, N]` state slices staged in VMEM for a forked
+    call, charging each `[P, N]` window its physical `(8, 128)` TPU tile size."""
     return (chunk_size * chunk_size + chunk_size * (head_dim + 2 * state_size)
-            + (1 + tables) * head_dim * state_size)
+            + (1 + tables) * _tiled_words(head_dim, state_size))
 
 
 def forked_tables(given: int, held: int, entry, product: str) -> int:
@@ -490,27 +503,29 @@ def _call(body, name: str, platform: str, grid: tuple[int, ...], in_specs, out_s
                                 interpret=_interpreting(platform), name=name)
 
 
-def _forked_blocks(forked, heads: int, chunk_size: int):
-    """`_ssd_scan`'s `forked` `(given [B, S', H, P, N], tokens (loads, stores, documents [B, T] int32),
-    entry (keys [B, D, R, H, N], values [B, D, R, H, P], weights [B, D, H]) or None)` in the kernels'
-    layout: each token's load, store and document a chunk's row `[B, NC, 1, C]` int32 (`_tokens_spec`), the
-    memories `[B, H, S', P, N]` and the entry write's operands each head's, `[B, H, D, R, N]` keys,
-    `[B, H, D, P, R]` values (a term a column) and `[B, H, D, 1, 1]` weights, float32."""
+def _prepare_forked(forked, chunk_size: int):
+    """`_chunk_scan`'s `forked` `(given [B, S', H, P, N], tokens (loads, stores, documents, adds [B, T]
+    int32), entry (keys [B, D, R, H, N], values [B, D, R, H, P], weights [B, D, H]) or None)` in the
+    kernels' layout, with any nonzero-rank entry writes materialized once (`_entry_writes`) ahead of
+    `_ssd_rule` so JAX differentiates `entry_write` and the layout transforms directly."""
+    if forked is None:
+        return None
     given, tokens, entry = forked
     batch, total = tokens[0].shape
     chunked = tuple(jnp.asarray(t, jnp.int32).reshape(batch, total // chunk_size, 1, chunk_size)
                     for t in tokens)
     memories = jnp.swapaxes(given, 1, 2).astype(jnp.float32)
-    if entry is None:
-        return chunked, memories, ()
+    if entry is None or not entry[0].shape[2]:
+        return memories, chunked, None
     key, value, weight = entry
-    return chunked, memories, (jnp.moveaxis(key, 3, 1).astype(jnp.float32),
-                               jnp.moveaxis(jnp.swapaxes(value, 2, 4), 3, 1).astype(jnp.float32),
-                               jnp.moveaxis(weight, 2, 1).astype(jnp.float32)[..., None, None])
+    entries = _entry_writes((jnp.moveaxis(key, 3, 1).astype(jnp.float32),
+                             jnp.moveaxis(jnp.swapaxes(value, 2, 4), 3, 1).astype(jnp.float32),
+                             jnp.moveaxis(weight, 2, 1).astype(jnp.float32)[..., None, None]))
+    return memories, chunked, entries
 
 
 def _tokens_spec(chunks: int, chunk_size: int, *, reverse: bool = False):
-    """The block spec of a chunk's tokens' loads, stores or documents (`_forked_blocks`), in scalar memory,
+    """The block spec of a chunk's tokens' loads, stores or documents (`_prepare_forked`), in scalar memory,
     which the forked kernels read a token at a time: a row of one chunk's tokens `[1, C]`, the array's own
     last two dimensions, as the TPU lowering takes a block in scalar memory (a squeezed second-to-last
     dimension it refuses)."""
@@ -549,8 +564,8 @@ def _forward(x, b, c, a, state, chunk_size: int, platform: str, *, keep_entered:
     in_specs = (x_spec, b_spec, c_spec, a_spec, carry_spec)
     body = _tpu_forward
     if forked is not None:
-        tokens, given, entry = _forked_blocks(forked, heads, chunk_size)
-        entries = (_entry_writes(entry),) if entry else ()
+        given, tokens, written = forked
+        entries = () if written is None else (written,)
         operands = (*tokens, *operands, given, *entries)
         in_specs = ((_tokens_spec(chunks, chunk_size),) * 4 + in_specs
                     + tuple(_whole(part.shape[2:]) for part in (given, *entries)))
@@ -584,15 +599,11 @@ def _backward(x, b, c, a, states, dy, dfinal, chunk_size: int, platform: str, fo
     operands = (_heads_first(x), _heads_first(b), _heads_first(c), _decay_blocks(a, chunk_size), states,
                 _heads_first(dy), dfinal)
     in_specs = (x_spec, b_spec, c_spec, a_spec, entered_spec, x_spec, carry_spec)
-    body, entry, pull_entry = _tpu_backward, (), None
+    body = _tpu_backward
     if forked is not None:
-        tokens, given, entry = _forked_blocks(forked, heads, chunk_size)
+        given, tokens, written = forked
         stored = () if table is None else (table,)
-        if entry:
-            written, pull_entry = jax.vjp(_entry_writes, entry)
-            entries = (written,)
-        else:
-            entries = ()
+        entries = () if written is None else (written,)
         operands = (*tokens, *operands, given, *stored, *entries)
         in_specs = ((_tokens_spec(chunks, chunk_size, reverse=True),) * 4 + in_specs
                     + tuple(_whole(part.shape[2:]) for part in (given, *stored, *entries)))
@@ -605,9 +616,6 @@ def _backward(x, b, c, a, states, dy, dfinal, chunk_size: int, platform: str, fo
     if forked is not None:
         # The stored slots' gradients are the walk's own (each joined its storing segment's).
         dforked = [dforked[0], *dforked[1 + bool(held):]]
-        if pull_entry is not None:
-            (dkey, dvalue, dweight), = pull_entry(dforked.pop())
-            dforked.extend((dkey, dvalue, dweight))
     return (_heads_first(dx), _heads_first(db), _heads_first(dc),
             _heads_first(da.reshape(batch, heads, total)), dstate, *dforked)
 
@@ -628,18 +636,20 @@ def _ssd_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
     `held` stored slots). Returns the output `[B, T, H, P]` and the final
     state, the same pair `xla_chunk_scan` returns.
     """
-    return tuple(_forward(x, b, c, a, state, chunk_size, platform, keep_entered=False, forked=forked,
-                          held=held)[:2])
+    return tuple(_forward(x, b, c, a, state, chunk_size, platform, keep_entered=False,
+                          forked=_prepare_forked(forked, chunk_size), held=held)[:2])
 
 
 @functools.cache
 def _ssd_rule(chunk_size: int, platform: str, held: int):
     """`_chunk_scan`'s first-order reverse-mode rule (`derivatives.declared_derivative`): its forward and
-    backward the TPU Pallas kernels (`ssd_forward`, `ssd_backward`). Forward mode and every higher order are
-    its route's: the products' wrapper (`recurrence_chunk._per_product`) takes them through the portable
-    chunked op, as it does every kernel's (row 9698)."""
+    backward the TPU Pallas kernels (`ssd_forward`, `ssd_backward`), taking any forked call's memories and
+    materialized entry writes already in kernel layout (`_prepare_forked`). Forward mode and every higher
+    order are its route's: the products' wrapper (`recurrence_chunk._per_product`) takes them through the
+    portable chunked op, as it does every kernel's (row 9698)."""
     def primal(x, b, c, a, state, forked):
-        return _ssd_scan(x, b, c, a, state, forked, chunk_size, platform, held)
+        return tuple(_forward(x, b, c, a, state, chunk_size, platform, keep_entered=False, forked=forked,
+                              held=held)[:2])
 
     def forward(x, b, c, a, state, forked):
         y, final, *kept = _forward(x, b, c, a, state, chunk_size, platform, keep_entered=True,
@@ -654,15 +664,9 @@ def _ssd_rule(chunk_size: int, platform: str, held: int):
                                                      forked=forked, table=table, held=held)
         dtaken = None
         if forked is not None:
-            given, tokens, entry = forked
-            dentry = None
-            if entry is not None:
-                dkey, dvalue, dweight = dforked[1:]
-                dentry = (jnp.moveaxis(dkey, 1, 3).astype(entry[0].dtype),
-                          jnp.swapaxes(jnp.moveaxis(dvalue, 1, 3), 2, 4).astype(entry[1].dtype),
-                          jnp.moveaxis(dweight[..., 0, 0], 1, 2).astype(entry[2].dtype))
+            _, tokens, written = forked
             no_tokens = tuple(jnp.zeros(t.shape, jax.dtypes.float0) for t in tokens)
-            dtaken = (jnp.swapaxes(dforked[0], 1, 2).astype(given.dtype), no_tokens, dentry)
+            dtaken = (dforked[0], no_tokens, dforked[1] if written is not None else None)
         return dx, db, dc, da, dstate, dtaken
 
     return derivatives.contracted("test_the_tpu_ssd_scan_holds_its_orders")(
@@ -673,4 +677,4 @@ def _chunk_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
                 held: int = 0) -> tuple[jax.Array, ...]:
     """Run the chunked SSD scan on the Pallas kernel for `platform`, reverse mode its own (`_ssd_rule`), every
     other order its route's (`recurrence_chunk._ssd_tpu` under `_per_product`)."""
-    return _ssd_rule(chunk_size, platform, held)(x, b, c, a, state, forked)
+    return _ssd_rule(chunk_size, platform, held)(x, b, c, a, state, _prepare_forked(forked, chunk_size))

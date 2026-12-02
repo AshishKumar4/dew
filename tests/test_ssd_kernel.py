@@ -663,16 +663,6 @@ def test_the_recurrence_matrix_holds_on_this_tpu():
     run_cells(cells_of(recurrence_matrix.a_recurrences_training_step_on_a_tpu_is_on_par))
 
 
-def _mlir_op_names(operation) -> set[str]:
-    """Every MLIR operation name inside `operation` and its nested regions."""
-    names = {operation.name}
-    for region in operation.regions:
-        for block in region.blocks:
-            for inner in block.operations:
-                names |= _mlir_op_names(inner)
-    return names
-
-
 @COMPILES_FOR_TPU
 def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_or_approx_exp():
     """Both v5e TPU failure modes caught on CPU via compile-only libtpu, inspecting the exact lowered
@@ -681,29 +671,26 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
     `ssd_backward` Mosaic TPU calls and compiles within v5e's 16 MiB scoped VMEM (rows 12124, 12125);
     (2) the packed fp32 rated scan (`v5e-rated scan-tpu-float32-packed`) lowers both SSD Mosaic TPU calls
     with no `math.exp` operation in their decoded MLIR (decays use `precision.accurate_exp`, rows 7063,
-    12126) and compiles cleanly on v5e."""
+    12126) and compiles cleanly on v5e;
+    (3) a narrow forked call (`C=64, P=N=16`, 1 given slot, 3,000 rank-1 documents) that fits logical words
+    but exceeds physical `(8, 128)` VMEM tiles routes off TPU to XLA and compiles cleanly on v5e."""
     import base64
 
     import recurrence_matrix
-    from jax.experimental import topologies
     from jax.extend.mlir import ir
+    from kernel_compile import lower_tpu_case
 
     from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.ssd import TPU_PROGRAM_WORDS, forked_tables, ssd_kernel_runs
 
-    topology_name = generation.TARGETS["v5e"].compile_topology
-    assert topology_name is not None
-    topology = topologies.get_topology_desc(topology_name, "tpu")
-    mesh = jax.sharding.Mesh(np.array(topology.devices[:1]), ("data",))
-    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-
-    def lower_and_compile(fn, args):
-        placed = jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
-            if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
-        with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-            lowered = jax.jit(fn).trace(*placed).lower()
+    def lower_and_compile(fn, args, *, expect_tpu: bool = True):
+        lowered = lower_tpu_case(fn, args, "v5e")
         calls = [call for call in kernel_calls(lowered) if call.kind == "mosaic_tpu"]
-        assert {"ssd_forward", "ssd_backward"} <= {call.name for call in calls}, [call.name for call in calls]
+        if expect_tpu:
+            assert {"ssd_forward", "ssd_backward"} <= {call.name for call in calls}, [
+                call.name for call in calls]
+        else:
+            assert not calls, [call.name for call in calls]
         lowered.compile()
         return calls
 
@@ -716,14 +703,48 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
     drawn = recurrence_matrix._drawn(named, 0)
     scan_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), drawn)
     scan_calls = lower_and_compile(recurrence_matrix._step(named, "tpu"), scan_shapes)
+    approx_calls: list[str] = []
     for call in scan_calls:
         if call.name not in ("ssd_forward", "ssd_backward"):
             continue
+
+        def visit(operation, call_name=call.name):
+            if operation.name == "math.exp":
+                approx_calls.append(call_name)
+            return ir.WalkResult.ADVANCE
+
         with ir.Context() as context:
             context.allow_unregistered_dialects = True
-            module = ir.Module.parse(base64.b64decode(call.ir))
-            op_names = _mlir_op_names(module.operation)
-        assert "math.exp" not in op_names, f"{call.name} emitted approximate math.exp on v5e"
+            ir.Module.parse(base64.b64decode(call.ir)).operation.walk(visit, ir.WalkOrder.PRE_ORDER)
+    assert not approx_calls, f"emitted approximate math.exp on v5e: {approx_calls}"
+    # C=64, P=N=16, 1 given slot, 3,000 rank-1 documents: 775,680 logical words (<= 1<<20), but 23.45 MiB in
+    # physical (8, 128) fp32 tiles (> v5e's 16 MiB scoped VMEM).
+    chunk_size, width, docs, seq_len = 64, 16, 3000, 3008
+    logical_words = chunk_size * chunk_size + chunk_size * 3 * width + (1 + 1 + docs) * width * width
+    assert logical_words <= TPU_PROGRAM_WORDS
+    narrow_shapes = (
+        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
+        jax.ShapeDtypeStruct((1, 1, 1, width, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, docs), jnp.int32),
+        jax.ShapeDtypeStruct((1, docs), jnp.int32),
+        jax.ShapeDtypeStruct((1, docs), jnp.int32),
+        jax.ShapeDtypeStruct((1, docs, 1, 1, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, docs, 1, 1, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, docs, 1), jnp.float32),
+    )
+    tables = forked_tables(1, 0, narrow_shapes[8:11], "forward")
+    assert not ssd_kernel_runs(chunk_size, width, width, "tpu", dtype=jnp.float32, tables=tables)
+
+    def narrow_forward(c, b, x, beta, state, firsts, loads, stores, e_key, e_val, e_weight):
+        operands = recurrence_chunk.Chunk(
+            c, b, x, beta=beta, rate=-jnp.ones((1,), jnp.float32), state=state, firsts=firsts, loads=loads,
+            stores=stores, entry_key=e_key, entry_value=e_val, entry_weight=e_weight, held=0)
+        return recurrence_chunk.chunk(LEVELS_HOOKS, operands, chunk_size=chunk_size)
+
+    lower_and_compile(narrow_forward, narrow_shapes, expect_tpu=False)
 
 
 def test_oversized_forked_entry_tables_route_off_tpu_ssd():
