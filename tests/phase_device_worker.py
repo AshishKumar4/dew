@@ -22,6 +22,7 @@ either side of it, or at it, and resumed, where the run nobody stopped does.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
 from pathlib import Path
@@ -97,6 +98,7 @@ def expected(names: list[str]) -> dict[str, np.ndarray]:
     return {kernel_name: kernel, bias_name: bias}
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
 class Scaled(DeviceStep):
     """A device step: `x`'s first two positions scaled by `a`."""
 
@@ -104,6 +106,7 @@ class Scaled(DeviceStep):
         return {**batch, "x": batch["x"][:, :2] * batch["a"][:, None, None]}
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
 class Shifted(DeviceStep):
     """A device step: `x` shifted by `b`."""
 
@@ -111,6 +114,7 @@ class Shifted(DeviceStep):
         return {**batch, "x": batch["x"] + batch["b"][:, None, None]}
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
 class ShiftedLast(DeviceStep):
     """A device step: `x`'s last two positions shifted by `b`, as wide as `Scaled`'s."""
 
