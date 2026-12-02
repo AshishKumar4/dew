@@ -22,7 +22,6 @@ from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     assembled,
     attention_algebra as algebra,
-    band,
     cost,
     emission,
     mosaic,
@@ -61,12 +60,17 @@ from dew.nn.kernels.templates.attention_mosaic_backward import _launch_backward
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_allocations
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
+    _band_held,
     _choice_key,
     _column_blocks_of,
     _columns_legal,
+    _computed,
     _derived,
     _fewer_hooked,
+    _keys,
     _least_keys,
+    _page,
+    _pages_hold,
     _planned_stages,
     _priced,
     _query_walk,
@@ -354,20 +358,6 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         return max(1, resources.register_model(family, config.consumers, regs,
                                                shared=staged, target=target, tmem=tmem, joined=joined).most)
 
-def _band_held(kinds: tuple[Kind, ...], config: Tiles | BackwardTiles) -> bool:
-    """Whether every tile `config`'s launches read a band side of (`Kind.BAND`) lies within one of its
-    origins' groups and wholly within its band or wholly past it: a program's query rows (its consumers')
-    dividing `band.BAND_GROUP`, a tile's origin one scalar (`attention_mosaic_program._param`), and each key
-    tile dividing `band.BAND_ALIGN` (`band.band_column`: a 192-key tile from key 192 straddles an origin of
-    256, and read as past the band dropped keys 256 to 383's biases, head review), the forward's, the dQ
-    launch's and the dK/dV launch's own (`BackwardTiles.dkv`)."""
-    if Kind.BAND not in kinds:
-        return True
-    tiles = (config, config.dkv) if isinstance(config, BackwardTiles) else (config,)
-    return all(band.BAND_GROUP % (tile.consumers * tile.block_q) == 0 and band.BAND_GROUP % tile.block_q == 0
-               and band.BAND_ALIGN % tile.block_k == 0 for tile in tiles)
-
-
 @dataclasses.dataclass(frozen=True)
 class MosaicForward(_Mainloop[Tiles]):
     """The template's forward on this mainloop over the call's own arrays (`forward` gives them): queries
@@ -381,6 +371,7 @@ class MosaicForward(_Mainloop[Tiles]):
     HOOKS = ("score_mod", "output_mod", "query_mod")
     config_cls = Tiles
     revision: int = 2
+    TILE_HOOK = "output_mod"
     output_mod: Callable | None = None
     output_kinds: tuple[Kind, ...] = ()
     output_dtypes: tuple[str, ...] = ()
@@ -463,6 +454,8 @@ class MosaicForward(_Mainloop[Tiles]):
         family = bundle_of(config, query.dtype, target=resolved)
         base = self.registered(query, value, score_params, residuals, table, sources, scales, initial, drop,
                                start)
+        if decides is None and config.mode is not None:
+            decides = config.mode[0]
         if decides is not None:
             model = dataclasses.replace(base, scaled=True) if decides else base
             count = model.at(family, config, peaks=peaks, columns=columns, masked=masked) if priced else None
@@ -611,15 +604,37 @@ class MosaicForward(_Mainloop[Tiles]):
         return not self.scaled or self.proposes(ba, config, self.launch_target())
 
     def completed(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
-        """Keep an active pin's rewalk or derive it where unnamed. An unrewalked call's overrides have
-        no launch to configure and contribute no operand padding."""
+        """Bind the call's mode (`_with_mode`); keep an active pin's rewalk or derive it where unnamed. An
+        unrewalked call's overrides have no launch to configure and contribute no operand padding."""
         if not isinstance(config, Tiles):
             return config
+        target = self.launch_target()
+        query = ba.arguments["query"]
+        if config.family not in self._named(target.generation, query.dtype, query.shape[1]):
+            return config  # Let pinnable diagnose an unavailable family.
+        config = self._with_mode(ba, config, target)
         if config.has_rewalk:
             return config.main_walk() if config.natural_form or self._unrewalked(ba) else config
         if config.natural_form:
             return config
-        return self._relaunched(ba, config, generation.gpu_target()) or config
+        return self._relaunched(ba, config, target) or config
+
+    def tuning_config(self, config: Hashable) -> Hashable:
+        return dataclasses.replace(config, mode=None) if isinstance(config, Tiles) and config.mode else config
+
+    def _with_mode(self, ba, config: Tiles, target: generation.GpuTarget) -> Tiles:
+        """Bind the program, not its prices. Another part can reuse its assembler verdict when it
+        makes the same decisions. Recompute a stored offer's mode at the actual call's extents."""
+        if config.mode is not None:
+            config = dataclasses.replace(config, mode=None)
+        args = ba.arguments
+        if args.get("residuals") is Kept.SPLIT:
+            return config
+        family = bundle_of(config, args["query"].dtype, target=target)
+        in_place = rewalks_in_place(family, args["query"], args["value"], masked=self.masked,
+                                    has_output_mod=self.output_mod is not None,
+                                    in_key=self.reads_key_slot(family), target=target)
+        return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> bool:
         """Its launch's (`_launch_legal`), and a fold's natural rewalk at the tiles the config names (the
@@ -811,13 +826,15 @@ class MosaicForward(_Mainloop[Tiles]):
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
             output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=())
 
+        proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
+
         def priced(*args):
-            return hookless._main_launch(*args, residuals=residuals, interpret=False, config=config,
+            return hookless._main_launch(*args, residuals=residuals, interpret=False, config=proxy,
                                          pricing=True)
 
         priced.__name__ = priced.__qualname__ = (
-            f"priced_{type(self).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
-        with generation.assumed(target), report.launching(self, ba, config):
+            f"priced_{type(self).__name__}_l{report._digest(identity)}_c{report._digest(repr(proxy))}")
+        with generation.assumed(target), report.launching(self, ba, proxy):
             traced = jax.make_jaxpr(priced)(*operands)
         # Its launches as their emission counted them (`emission.launched_kernels`, the one discovery): None
         # where one is uncounted or under control flow, its price unknown.
@@ -833,7 +850,7 @@ class MosaicForward(_Mainloop[Tiles]):
         serial = isinstance(family, mosaic_sm90.WgmmaIssuer)
         # Each launch at the residency its plan holds (`resident`) where its compile can hold it, else at what
         # it can (`emission.resident_at`; row 14308, half of M-NA-60's miss).
-        planned = self.resident(ba, config, target)
+        planned = self.resident(ba, proxy, target)
         return sum(cost.launch_seconds(launched.work, emission.launch_programs(kernel), target,
                                        resident=emission.resident_at(kernel, planned, target),
                                        warps=launched.warps if issued else 0.0, serial=serial)
@@ -930,6 +947,7 @@ class MosaicForward(_Mainloop[Tiles]):
         """`config` as it launches, its natural rewalk's tiles named (`_relaunched`), where that is legal
         (`legal`: a compile's refusal of the launch among its rules, keyed by this config); None where it is
         not or no tile holds the rewalk."""
+        config = self._with_mode(ba, config, target)
         if not (self._launch_legal(ba, config, target) and self.proposes(ba, config, target)):
             return None
         launched = self._relaunched(ba, config, target, priced=priced)
@@ -1058,9 +1076,9 @@ class MosaicForward(_Mainloop[Tiles]):
                       for consumers in range(config.consumers, 0, -1)
                       for block in walked_extents(family, query.dtype, config.block_k, parts=self.parts)
                       if config.block_k % block == 0)
-        in_place = rewalks_in_place(family, query, value, masked=self.masked,
-                                    has_output_mod=self.output_mod is not None,
-                                    in_key=self.reads_key_slot(family), target=target)
+        in_place = (config.mode[1] if config.mode is not None else rewalks_in_place(
+            family, query, value, masked=self.masked, has_output_mod=self.output_mod is not None,
+            in_key=self.reads_key_slot(family), target=target))
         for tiles in relaunches:
             if not (self._launch_legal(ba, tiles, target, decides=decides)
                     and self.proposes(ba, tiles, target,
@@ -1104,7 +1122,7 @@ class MosaicForward(_Mainloop[Tiles]):
         """`_Mainloop.neighbours`', each with its own natural rewalk's tiles (`_relaunched`), not the
         derived config's, which need not divide it (row 2584)."""
         target = generation.gpu_target()
-        found = (self._relaunched(ba, neighbour, target) for neighbour in super().neighbours(ba, config))
+        found = (self._launchable(ba, neighbour, target) for neighbour in super().neighbours(ba, config))
         return tuple(neighbour for neighbour in found if neighbour is not None)
 
     def _unrewalked(self, ba: tokamax.BoundArguments) -> bool:
@@ -1372,13 +1390,6 @@ class MosaicForward(_Mainloop[Tiles]):
         return None
 
 
-def _pages_hold(page: int, tile: int, family: mosaic.Family) -> bool:
-    """Whether a paged call's key tiles of `tile` keys lie in its pages of `page`: whole tiles a page, each
-    read where it lies (`attention_mosaic_forward._paged_views`), or whole pages a tile, any page, its rows
-    gathered through the table where `family` gathers rows (`attention_mosaic_forward.paged_reads`)."""
-    return page % tile == 0 or (tile % page == 0 and family.gathers_rows)
-
-
 def streams(query, target: generation.GpuTarget) -> bool:
     """Whether a call's walk the device's memory bounds: the products its keys and values feed, a query row
     of `query`'s `[B, Q, H, D]` each (4 flops a key entry, its logit's and its weighted value's), fewer a byte
@@ -1391,25 +1402,6 @@ def streams(query, target: generation.GpuTarget) -> bool:
     if not (tensor and memory):
         return False
     return 2 * query.shape[1] / jnp.dtype(query.dtype).itemsize < tensor / memory
-
-
-def _keys(ba: tokamax.BoundArguments) -> int:
-    """A call's keys, from its arrays: its key rows, or a paged call's table's slots, its pages a row times
-    its pools' page (`forward`'s `table`)."""
-    page = _page(ba)
-    return ba.arguments["key"].shape[1] if page is None else ba.arguments["table"].shape[1] * page
-
-
-def _computed(ba: tokamax.BoundArguments):
-    """The dtype a call's values are read in: the query's where they are quantized codes (their `scales`
-    given, `_codes_of`), their own otherwise."""
-    query, value = ba.arguments["query"], ba.arguments["value"]
-    return query.dtype if ba.arguments.get("scales") is not None else value.dtype
-
-
-def _page(ba: tokamax.BoundArguments) -> int | None:
-    """A paged call's keys a page, its pools' own (`forward`'s `table`); None for a call of rows of keys."""
-    return None if ba.arguments.get("table") is None else ba.arguments["key"].shape[2]
 
 
 @overload

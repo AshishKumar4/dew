@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Mosaic attention certification now distinguishes the same forward tile run with different
+  scale-decision or rewalk modes. Identical configured walks still share assembler evidence.
+
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
 - A memory learned at test time a mini-batch at a time is its own chunked form,
