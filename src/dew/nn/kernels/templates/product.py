@@ -375,15 +375,17 @@ class Scaled:
         return self.value.shape
 
 
-SMALL_EXPONENT = -110
-"""The least power of two whose fp32 values keep every bit in three bf16 parts (`formed`): a normal value at
-`2^-110` has its last bit at `2^-133`, bf16's least subnormal; one below loses what falls under it, its later
-parts rounded off bf16's lattice (row 6639: 32 of fp32's 149 binades, FS-6639-RANGED)."""
+SMALL_EXPONENT = -103
+"""The least power of two whose fp32 values keep every bit in three normal bf16 parts (`formed`): a value at
+`2^-103` has its last bit at `2^-126`, bf16's least normal; one below may leave a part under it, which a
+product flushing subnormal operands to zero loses (XLA's CPU products do), and one below `2^-110` leaves its
+last bits under bf16's least subnormal, `2^-133`, on every machine (row 6639: 23 of fp32's 126 normal
+binades)."""
 
 RAISED = 64
 """The power of two a value below `2^SMALL_EXPONENT` is raised by to take its parts (`ranged`), its products'
-sum taken back by `2^-RAISED`: every such value, fp32's least subnormal `2^-149` up, lands in bf16's normal
-range with its last bit above its lattice, and no raised product's sum leaves fp32's (each below `2^-46`)."""
+sum taken back by `2^-RAISED`: every such value, fp32's least subnormal `2^-149` up, lands with its last bit
+at bf16's least normal or above, and no raised product's sum leaves fp32's (each below `2^-39`)."""
 
 
 def ranged(x: jax.Array) -> tuple[jax.Array, jax.Array]:
