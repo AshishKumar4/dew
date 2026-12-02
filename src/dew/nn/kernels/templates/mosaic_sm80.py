@@ -229,8 +229,8 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
             part = share // count
             start = piece // (PIECES // count) * part
             if pipeline.consumers > 1:
-                start = lax.axis_index("wg") * share + start
-            taken = pl.ds(pl.multiple_of(start, part), part)
+                start = pl.multiple_of(lax.axis_index("wg") * share + start, part)
+            taken = pl.ds(start, part)
             _copied(source.at[taken], destination.at[taken], guarded, committed=False)
             continue
         # A fill in pieces is one group however it is issued (`_Contiguous.groups`): its last copy commits it.
