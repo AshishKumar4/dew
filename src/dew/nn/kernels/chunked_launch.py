@@ -224,7 +224,8 @@ def entry_write(key, value, weight, *, values_first: bool = False) -> jax.Array:
         return jnp.zeros(shape, jnp.result_type(jnp.float32, weight, key, value))
     if key.ndim >= 3 and value.ndim == key.ndim and jnp.ndim(weight) == key.ndim:
         mesh = jax.sharding.get_abstract_mesh()
-        rows = logical_spec(("activation_batch",), (key.shape[0],))[0]
+        spec_rows = logical_spec(("activation_batch",), (key.shape[0],))
+        rows = spec_rows[0] if spec_rows else None
         auto_rows = tuple(axis for axis in mesh_axes(rows)
                           if axis in mesh.auto_axes and mesh.shape.get(axis, 1) > 1)
         if auto_rows and value.shape[0] == key.shape[0] and weight.shape[0] == key.shape[0]:
