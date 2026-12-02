@@ -254,7 +254,12 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     bits = (block_q, block_k, jnp.int32)
     drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []
     masks = _mask_places(family, block_q, block_k)
-    step = _step_tiles(family, logits, weights, value_width, residuals, parts=parts,
+    # A register family's inference weights one instruction's depth beside its logits, ptxas narrowing each
+    # slice at its products (an A100's 128 x 128 at width 64 in 255 unspilled, stated 296 whole, M-NA-87).
+    sliced = (family.operands_in_registers and not (residuals or scaled or dropped)
+              and parts == weight_parts == 1)
+    held = (block_q, family.fragment_depth(block_k) * family.lhs_copies, dtype) if sliced else weights
+    step = _step_tiles(family, logits, held, value_width, residuals, parts=parts,
                        weight_parts=weight_parts, drop_tiles=drop_tiles) + masks
     if runs == 2:
         # A conservative charge of a logits tile more for two runs' walk, sized to a measured spill: an H100's
@@ -278,7 +283,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         # along the columns (`Family.lhs_copies`), beside the step's logits, where `_products` holds a
         # register left operand no fragment: unpriced, three of an sm103's narrow bounded walks priced 225
         # and 241 spilled 12 and 444 bytes at 255; priced, 257 (narrow-replication-grid).
-        phases.append([logits, (block_q, block_k * family.lhs_copies, dtype)])
+        phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
     if natural:
         # The exponential's terms (`algebra.natural_exp`); a scaled walk's raise its small weights within its
         # step (`algebra.raised_weights`), beside the step's own tiles and its weights at the scale, before
