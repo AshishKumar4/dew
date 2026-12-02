@@ -8,21 +8,19 @@ from pathlib import Path
 from typing import Literal, Self
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
 from dew import _records
 from dew._coordination import read_home, writes_weights
 from dew._files import write_atomically
-from dew.batch import Variables
 from dew.data.text import HFTokenizer
 from dew.interop.composite import CompositeSource, HeadComponent, NativeComponent, SourceKind
 from dew.interop.layouts import Unwritable
 from dew.interop.pretrained import Pretrained, with_overrides
 from dew.interop.releases import HeadFiles
 from dew.interop.safetensors_io import LazyTensors
-from dew.registry import dtype_name, from_record, import_path
+from dew.registry import dtype_name, import_path
 
 from .calibration import Calibration
 from .formats import beyond_default
@@ -42,7 +40,7 @@ from .layout import (
 )
 from .model import DecisionModel
 from .release import released_decision, released_length
-from .sources import PretrainedDecision, head_axes
+from .sources import PretrainedDecision, head_axes, initialized_head
 
 SLOT_SYSTEM = ("Apply the question to the state. Choose exactly one of the listed options. Respond with only "
                "its uppercase letter, with no explanation or reasoning.")
@@ -131,11 +129,6 @@ def _full_attention(overrides: Mapping[str, object]) -> str:
     if mask not in ("causal", "block_bidirectional"):
         raise ValueError(f"unknown full-attention override {mask!r}")
     return mask
-
-
-def _initialize(head: nn.Module, backbone: Pretrained) -> Variables:
-    return DecisionModel(backbone.model, from_record(Head, head)).initialize_head(
-        jax.random.key(0), backbone.variables, jnp.zeros((1, 1), jnp.int32))
 
 
 def _spelled(tokenizer: HFTokenizer) -> list[bool]:
@@ -350,6 +343,6 @@ class SlotSource(SourceKind):
                     "label_ids": [list(row) for row in ids]}}, _path)
                 if mode == "slot_lm" else SlotHeadSource({"class": import_path(SlotReadout), "fields": {
                     "label_ids": [row[0] for row in ids], "head_dim": dimension, "slot_rows": count}},
-                    _path, weight_file="readout_head.pt", initialize=_initialize))
+                    _path, weight_file="readout_head.pt", initialize=initialized_head))
         return CompositeSource(NativeComponent(config), head, PretrainedDecision.from_components, "",
                                {"layout": layout, "calibration": calibration, "strict_specials": False})
