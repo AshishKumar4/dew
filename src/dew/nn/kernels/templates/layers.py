@@ -254,12 +254,11 @@ def _weighed_body(index: fusion.Index, products: tuple[fusion.Region, ...], path
     found = []
     for region in products:
         variants = (region, *fusion.fewer(index, region))
-        product = next(place for place in region.places if fusion.product_form(body.eqns[place]) is not None)
         taken = fusion.taken(index, region)
         chosen = next((at for at, variant in enumerate(variants) if variant == taken), None)
         # The pass's selection is one of the variants it walks (`fusion.fewer`'s), both its `_fewer`.
         assert taken is None or chosen is not None, (taken, variants)
-        found.append(Weighed(path, product, tuple(
+        found.append(Weighed(path, region.product, tuple(
             _weighed(index, variant, () if flat is None else flat.crossed(variant.replayed))
             for variant in variants), chosen, _stops(body, index, region)))
     return tuple(found)
@@ -298,9 +297,7 @@ def _weighed(index, region, crossings: tuple[Crossing, ...]) -> Segment:
 def _epilogue(body: jcore.Jaxpr, region) -> bool:
     """Whether `region` holds an equation reading its product's value: an epilogue's first (its captured
     operands' layout equations read none of it)."""
-    from dew.algebra import fusion
-
-    (product,) = (place for place in region.places if fusion.product_form(body.eqns[place]) is not None)
+    product = region.product
     made = set(body.eqns[product].outvars)
     return any(place > product and any(isinstance(atom, jcore.Var) and atom in made
                                        for atom in body.eqns[place].invars) for place in region.places)
