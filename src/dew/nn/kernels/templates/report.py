@@ -611,6 +611,15 @@ def _kept() -> frozenset[tuple[str, Hashable]]:
         return frozenset(_registry().kept)
 
 
+def kept_since(snapshot: tuple) -> tuple | None:
+    """This context's refusals (`refusal_snapshot`) where it holds some `snapshot` does not and each of them
+    is kept (`keep_refusal`): a trace that read `snapshot` makes the program one under them makes. None
+    where it holds none more, or one more that is not kept."""
+    now, kept = refusal_snapshot(), _kept()
+    added = set(now) - set(snapshot)
+    return now if added and all((identity, config) in kept for identity, config, _ in added) else None
+
+
 _CERTIFYING: contextvars.ContextVar = contextvars.ContextVar("certifying_device", default=None)
 """The device a launch's derived config is certified on (`certified`) where a block names one
 (`certifying`)."""
