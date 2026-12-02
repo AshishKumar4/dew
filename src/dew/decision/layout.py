@@ -1502,9 +1502,10 @@ class SegmentLayout(Layout):
             if len(laid.tokens) > self.max_len or copy.keep == "all":
                 continue
             others = sum(inside(other, kept[other]) for other in range(len(copies)) if other != at)
+            cap = caps[at]
             for count in range(kept[at] + 1, lengths[at] + 1):
                 spent = inside(at, count)
-                if others + spent > self.max_len or (caps[at] is not None and spent > caps[at]):
+                if others + spent > self.max_len or (cap is not None and spent > cap):
                     break
                 over = own_over(at, count)
                 if over > 0:
