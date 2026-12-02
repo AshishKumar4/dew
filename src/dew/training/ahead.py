@@ -1498,8 +1498,8 @@ class LaterPlans:
     its phases at their boundaries."""
 
     def __init__(self, futures: Mapping[int, Future[tuple[Hashable, Release] | None]],
-                 stop: threading.Event) -> None:
-        self.futures, self._stop = dict(futures), stop
+                 stop: threading.Event, pool: concurrent.futures.ThreadPoolExecutor) -> None:
+        self.futures, self._stop, self._pool = dict(futures), stop, pool
 
     @classmethod
     def started[LossT, EffectsT](cls, trainer: Trainer[LossT, EffectsT], loader: Loader,
@@ -1544,7 +1544,7 @@ class LaterPlans:
         finally:
             pool.shutdown(wait=False)
         _log.info("planning the steps of data phases %s off the loop", list(later))
-        return cls(futures, stop)
+        return cls(futures, stop, pool)
 
     def waited(self, phase: int, key: Hashable) -> Release | None:
         """The plan of data phase `phase`'s step waited for where it is the step of `key` (`phase_key`), the
@@ -1573,7 +1573,8 @@ class LaterPlans:
 
     def stopped(self) -> None:
         """Every phase's plan waited for as the run ends, one not begun never begun, one that failed said,
-        and every program a phase the run never reached compiled dropped (`Release`)."""
+        every program a phase the run never reached compiled dropped (`Release`), and the planning thread
+        joined, so none outlives the run's fit."""
         self._stop.set()
         for phase, future in self.futures.items():
             if future.cancel():
@@ -1583,6 +1584,7 @@ class LaterPlans:
             elif (made := future.result()) is not None:
                 made[1](None)
         self.futures.clear()
+        self._pool.shutdown(wait=True)
 
 
 type Release = Callable[[Planned | None], None]
