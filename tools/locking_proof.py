@@ -176,7 +176,7 @@ def publication(root: Path) -> None:
     """A release's publication lock (`dew._files._publishing`, taken on the descriptor `_publication_lock`
     opens) that another process holds refuses this process's at once and is free once released; publishers of
     one release at once leave it one publisher's whole, never a mix, each other publisher's refused only where
-    the system has no exchange to replace a release with."""
+    the system has no exchange to replace a release with (any but Linux)."""
     from dew._files import _publication_lock, locked, unlocked
 
     directory = root / "publication"
@@ -208,8 +208,10 @@ def publication(root: Path) -> None:
     assert len(owners) == 1, f"a release mixed publishers' files: {owners}"
     for name in parts:
         assert (release / name).read_text() == f"{next(iter(owners))}:{name.removeprefix('part')}\n" * 512
+    # Linux exchanges a release in place (renameat2); macOS and Windows have no such call, so there the other
+    # publishers are refused before anything moves (`dew._files.exchange_directories`).
     refused = sorted(path.name for path in directory.glob("refused*"))
-    assert not refused or sys.platform == "win32", refused
+    assert not refused or sys.platform != "linux", refused
 
 
 def integrity(root: Path) -> None:
