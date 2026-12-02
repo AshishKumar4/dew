@@ -1326,14 +1326,16 @@ def unrecorded_parts(objective: str, dataset: Dataset | Loader | Handed, *, opti
     return reasons
 
 
-def stage_reached(plan: FitPlan, run: FitRun) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
+def stage_reached(plan: FitPlan, run: FitRun, *, opens: bool = True
+                  ) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
     """Where the run's commits reached the tokens of the schedule's stage it stands in
     (`dew.data.phases` on `Tokens`), on every process alike, as the committed tokens are the pool's: its
     stream opened again where the step that reached them left it (`phases_ended`; the prefetcher's place,
     the step's batch's, as nothing reads ahead of a step before its stage ends, `Trainer._between_steps`),
-    the stages that step's commit passed ended there, reading nothing, and the stage it now reads; what the
-    prefetch worker read ahead of the end is dropped untrained. The last stage's tokens, where they end the
-    data, are the run's token budget (`dew.training.budget.run_tokens`). None before a stage's end, which the
+    the stages that step's commit passed ended there, reading nothing, and the stage it now reads, closed
+    where the run ends at that step (`opens`); what the prefetch worker read ahead of the end is dropped
+    untrained. The last stage's tokens, where they end the data, are the run's token budget
+    (`dew.training.budget.run_tokens`). None before a stage's end, which the
     run's clock reads off the devices where its steps may have reached it (`FitPlan.committed`), as a token
     budget's."""
     ends = plan.dataset.token_ends
@@ -1348,7 +1350,10 @@ def stage_reached(plan: FitPlan, run: FitRun) -> tuple[PhasedStream | StepPhases
         return plan.dataset.train(run.partition)
 
     reached = phases_ended(reopened, place, ends, run.clock.read)
-    if reached is not None:
+    if reached is not None and not opens and isinstance(reached[0], Closeable):
+        # The run ends at this step: where its stages ended is its last save's, none of them read.
+        reached[0].close()
+    elif reached is not None:
         run.source = reached[0]
     return reached
 

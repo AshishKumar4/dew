@@ -1509,8 +1509,8 @@ class Trainer(Generic[Loss, Effects]):
                     run.tracing = False
                     assert profiler is not None
                     run.close_window(profiler)
-            stopped, state = self._between_steps(plan, run, interval, state, shardings, position, loss, aux,
-                                                 accepted)
+            stopped, state, position = self._between_steps(plan, run, interval, state, shardings, position,
+                                                           loss, aux, accepted)
             if stopped:
                 break
         return self._wind_down(plan, run, interval, state, shardings, position, profiler)
@@ -1962,12 +1962,12 @@ class Trainer(Generic[Loss, Effects]):
         return DevicePrefetchIterator(source, self.device_mesh, self._shape.prefetch, source_state=position,
                                       reads=reads, prepare=prepare, restore=restore, primed=primed)
 
-    def _scheduled(self, plan: FitPlan, run: FitRun) -> None:
+    def _scheduled(self, plan: FitPlan, run: FitRun, opens: bool = True) -> bytes | None:
         """Open the next stage of a schedule where the run's commits reached the one it stands in, from the
-        step that ended the last (`stage_reached`)."""
-        reached = stage_reached(plan, run)
-        if reached is None:
-            return
+        step that ended the last (`stage_reached`), where the run `opens` it: the position, a save's then."""
+        reached = stage_reached(plan, run, opens=opens)
+        if reached is None or not opens:
+            return None if reached is None else reached[1]
         source, state, stage = reached
         self._display.note(f"Stage {stage} of the schedule begins at step {run.current}, after "
                            f"{run.clock.read} committed tokens")
@@ -1977,18 +1977,18 @@ class Trainer(Generic[Loss, Effects]):
         self._shape = dataclasses.replace(self._shape, stage_starts=self._shape.stage_starts | {run.current})
         run.train = self._prefetched(plan, run, source, state)
         run.source = None  # Lifetime transferred to the prefetch worker.
+        return state
 
     def _between_steps(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                        shardings: Placement[TrainState], position, loss: jax.Array,
-                       aux: dict[str, jax.Array], accepted: jax.Array) -> tuple[bool, TrainState]:
-        """The cadenced work after one step of `fit`: a schedule's next stage where its commit reached it and
-        the run goes on, before anything reads ahead (`_scheduled`; a save keeps the step's `position`), the
-        log, the validation, the checkpoints, the preemption notice. Returns whether the notice stops it."""
+                       aux: dict[str, jax.Array], accepted: jax.Array) -> tuple[bool, TrainState, Position]:
+        """The cadenced work after one step of `fit`: a schedule's stages its commit reached ended, the next
+        opened where the run goes on, before anything reads ahead (`_scheduled`), the log, the validation,
+        the checkpoints, the preemption notice. Returns whether the notice stops the run, and its place."""
         current, checkpoints = run.current, self.checkpoints
         before = run.clock.read
         real = plan.committed(interval, run.clock, state)
-        if not plan.finished(current, real, interval.consumed):
-            self._scheduled(plan, run)
+        position = self._scheduled(plan, run, not plan.finished(current, real, interval.consumed)) or position
         record, aux = taken_record(aux)
         if record is not None:
             self.records.append(record)
@@ -2060,7 +2060,7 @@ class Trainer(Generic[Loss, Effects]):
             with run.held():
                 plan.observe.at(current, state)
         if run.stopped:
-            return True, state
+            return True, state, position
         if stopping:
             self._take(plan, run, interval, state, unlogged=True)
             if checkpoints is not None and interval.resumable != current:
@@ -2072,8 +2072,8 @@ class Trainer(Generic[Loss, Effects]):
                 run.paused = current
             else:
                 run.preempted = current
-            return True, state
-        return False, state
+            return True, state, position
+        return False, state, position
 
     def _cooled(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                 shardings: Placement[TrainState], position: _position.Place,
