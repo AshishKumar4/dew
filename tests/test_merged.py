@@ -741,6 +741,44 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     assert waited(9) == waited(-(-9 // width) * width)
 
 
+@pytest.mark.parametrize("backend", ["mosaic", "triton"])
+def test_a_merges_three_passes_reuse_only_its_resident_slices(backend):
+    """A channel tail, unused padded query rows and scalar stats shared by several channel blocks.
+    Enumerate the distinct input sectors, independently of the cost model. The initial state and final
+    stores still count even though the slice reads can be reused."""
+    batch, slices, pq, heads, queries, width, block = 2, 7, 9, 3, 4, 17, 16
+    padded = jax.ShapeDtypeStruct((batch, slices, pq, heads, 25), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((2, batch, heads, slices, pq), jnp.float32)
+    target = generation.gpu_target("NVIDIA A100-SXM4-40GB")
+    rows = batch * queries * heads
+    cols = width if backend == "mosaic" else 25
+    blocks = 2
+
+    def sectors(addresses):
+        return 32 * len(np.unique(addresses // 32))
+
+    v = np.arange(math.prod(padded.shape)).reshape(padded.shape)[:, :, :queries, :, :cols] * 4
+    s = np.arange(math.prod(stacked.shape)).reshape(stacked.shape)[:, :, :, :, :queries] * 4
+    cold = sectors(v) + sectors(s)
+    issued = 3 * (v.size + blocks * s.size) * 4
+    # Three initial inputs (maximum, total, accumulator) plus one finished bf16 output.
+    extras = (4 * rows, 4 * rows, 4 * rows * width, 2 * rows * width)
+    capacity = cold + sum(32 * -(-size // 32) for size in extras)
+    other = 4 * rows * (width + 2 * blocks) + 2 * rows * width
+
+    def work(cache):
+        part = dataclasses.replace(target, l2_bytes=cache)
+        family = "mma.sync" if backend == "mosaic" else None
+        work, _ = merged._launch_for_block(algebra.units_of(SPECS["fold"]), padded, stacked, queries, width,
+                                           block, part, has_initial=True, out_dtype=jnp.bfloat16,
+                                           out_heads=heads, family=family)
+        return work
+
+    fits, exceeds = work(capacity), work(capacity - 1)
+    assert (fits.device_bytes, fits.l2_bytes) == (cold + other, issued - 4 * (v.size + s.size))
+    assert (exceeds.device_bytes, exceeds.l2_bytes) == (issued + other, 0)
+
+
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
     """`merged.launch_work` prices a native `merged_padded` launch on the common one-window path (rows 8845,
     9795, 10533, 12222): one kernel, span `3 * chunks`, non-zero stated arithmetic work, emitted single-stats
