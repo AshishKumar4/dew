@@ -280,6 +280,50 @@ def row_copies(source, rows, slot, *, swizzle: int) -> None:
                                          mgpu_nvvm.LoadCacheModifierKind.CG)
 
 
+def block_copies(source, slot, *, swizzle: int) -> None:
+    """A warpgroup's cp.async copies of a block: `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes)
+    `source`'s rows (`[height, width]` of a wider operand, its rows strided), each thread its 16-byte pieces
+    in the tiled copy's layout (`tiled_copy_smem_gmem_layout`, as Mosaic GPU's own cp.async copy places
+    them), issued and not awaited, behind no barrier: each thread's address its own base, computed once,
+    plus each piece's constant offset (an immediate of the copy), where the native copy's barrier guarded
+    the slot's reads ahead of every copy (an A100's two-consumer GEMM met at three barriers a step where
+    cuBLAS meets at one, M-NG-104); the walk that refills the slot orders those reads itself
+    (`mosaic_sm80._Walk`)."""
+    i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
+    element = mgpu_ir.MemRefType(source.type).element_type
+    bits = mgpu_utils.bitwidth(element)
+    shape = tuple(mgpu_ir.MemRefType(slot.type).shape)
+    height, width = shape[0] * shape[2], shape[1] * shape[3]
+    layout = mgpu_fragments.tiled_copy_smem_gmem_layout(shape[0], shape[1], swizzle, bits)
+    [row_stride, column_stride], _ = mgpu_ir.MemRefType(source.type).get_strides_and_offset()
+    tiled = [mgpu_arith.constant(i32, stride)
+             for stride in layout.tiling.tile_strides((row_stride, column_stride))[2:]]
+    thread = mgpu_arith.extui(i64, mgpu_arith.addi(mgpu_utils.dyn_dot(layout.lane_indices(), tiled),
+                                                   mgpu_utils.dyn_dot(layout.warp_indices(), tiled)))
+    gep = mgpu_ir.IntegerType.get_signless(8) if bits == 8 else element
+    base = mgpu_llvm.addrspacecast(mgpu_llvm.PointerType.get(address_space=1), mgpu_utils.memref_ptr(source))
+    base = mgpu_utils.getelementptr(base, [thread], gep)
+    width_bytes = layout.vector_length * bits // 8
+    for _, _, base_index, smem_ptr in mgpu_fragments.FragmentedArray.transfer_tiled(
+            slot, swizzle, layout, (height, width), optimized=False):
+        row, column = base_index()
+        mgpu_nvvm.cp_async_shared_global(
+            smem_ptr, mgpu_utils.getelementptr(base, [row * row_stride + column * column_stride], gep),
+            width_bytes, mgpu_nvvm.LoadCacheModifierKind.CG)
+
+
+@dataclasses.dataclass(frozen=True)
+class BlockCopies:
+    """`block_copies` at `swizzle`, its copies committed as one group (`commit_group`), as an inlined body of
+    its own type over `(source, slot)`."""
+
+    swizzle: int
+
+    def __call__(self, ctx, source, slot) -> None:
+        block_copies(source, slot, swizzle=self.swizzle)
+        commit_group(ctx)
+
+
 @dataclasses.dataclass(frozen=True)
 class WaitGroup:
     """The thread's cp.async groups but the latest `pending` landed (`plgpu.inline_mgpu`'s body): what
