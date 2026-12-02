@@ -380,7 +380,9 @@ fitted to them, and a rule set ships only with measured receipts.
   A region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
   identity in the context a kernel is chosen in (`fusion.choice_context`: the state a trace reads,
   `dew.nn.kernels.options.trace_context`, XLA's deterministic-ops flag among it, complete by default: a value it leaves
-  out costs a trace, never a stale program; and the compiles' refused launches), and written into each later lowering holding the region, reporting the
+  out costs a trace, never a stale program; per-launch compile refusals are recorded and re-validated per cached
+  entry through `_cache.holding` and `report.refusals_of`, so a refusal on one launch invalidates only entries
+  that read it), and written into each later lowering holding the region, reporting the
   kernels' routes and launches its trace reported: a step's relowerings and its planner's candidates traced
   every region again, 1,724 traces and 144 seconds of a Qwen3.5-4B decision step's start on a GH200.
   The dense gated MLP also offers a named wide form: the gate and up weights are interleaved, the product's
