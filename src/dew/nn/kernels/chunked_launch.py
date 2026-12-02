@@ -23,6 +23,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 
 from dew.batch import document_firsts
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.aligned import aligned_sum
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
@@ -221,8 +222,18 @@ def entry_write(key, value, weight, *, values_first: bool = False) -> jax.Array:
         width = (value.shape[-2], key.shape[-1]) if values_first else (key.shape[-1], value.shape[-1])
         shape = jnp.broadcast_shapes(jnp.shape(weight), key.shape[:-2] + width)
         return jnp.zeros(shape, jnp.result_type(jnp.float32, weight, key, value))
+    if key.ndim >= 3 and value.ndim == key.ndim and jnp.ndim(weight) == key.ndim:
+        mesh = jax.sharding.get_abstract_mesh()
+        rows = logical_spec(("activation_batch",), (key.shape[0],))[0]
+        auto_rows = tuple(axis for axis in mesh_axes(rows)
+                          if axis in mesh.auto_axes and mesh.shape.get(axis, 1) > 1)
+        if auto_rows and value.shape[0] == key.shape[0] and weight.shape[0] == key.shape[0]:
+            spec = jax.sharding.PartitionSpec(auto_rows, *(None,) * (key.ndim - 1))
+            return jax.shard_map(
+                lambda k_s, v_s, w_s: aligned_sum(entry_terms(k_s, v_s, w_s, values_first=values_first)),
+                in_specs=(spec, spec, spec), out_specs=spec, axis_names=set(auto_rows), check_vma=False,
+            )(key, value, weight)
     return aligned_sum(entry_terms(key, value, weight, values_first=values_first))
-
 
 def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> Sequences:
     """The spans of `cu_seqlens` (`[N + 1]` int32 over the `batch * length` tokens, each row's
