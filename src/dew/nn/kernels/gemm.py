@@ -847,6 +847,8 @@ def _packed_weight_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_ban
         return xla_products.decoded_dot(r, decoded(w, *rest), None if dense else s)
 
     def forward(r: jax.Array, w: jax.Array, s: jax.Array, *rest):
+        if _UNBUILT.get():
+            return portable(r, w, s, *rest), ()
         with xla_products.interpreted_context(interpret):
             return xla_products.dispatched(kernel, portable, interpret, r, w, s, *rest), ()
 
@@ -1196,9 +1198,9 @@ def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, inter
     gathers each row's expert's columns (M-NG-68t4: 735.8 us to 200.4). None elsewhere: a matrix's scale
     (XLA's output conversion takes it free; the epilogue slowed it 0.5-1.6%), a bank's scalar scales (their
     gather unmeasured), a decode's rows, interpreted, a TPU's or a placed scale."""
-    if (dense or not bank.columned or bank.shape[0] < 2 or xla_products.interpreted(interpret_on_cpu)
-            or generation.tpu(generation.gpu_target()) or count <= NVFP4_DECODE_ROWS
-            or not launched_whole(bank.scale)):
+    if (_UNBUILT.get() or dense or not bank.columned or bank.shape[0] < 2
+            or xla_products.interpreted(interpret_on_cpu) or generation.tpu(generation.gpu_target())
+            or count <= NVFP4_DECODE_ROWS or not launched_whole(bank.scale)):
         return None
     raised = round(np.log2(bits.NVFP4_OWED))
     # Its side the experts' column scales as they lie, each tile reading its group's columns.
@@ -1286,6 +1288,9 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
     product's in XLA, its reverse mode the rows' gradient through the decoded values, summed back into the
     rows a gather read (the frozen words, scales, sizes and table taking none). It runs through `launch`
     (`grouped_quantized.MosaicPackedGmm`), whose config a pin or a stored pick may name."""
+
+    if _UNBUILT.get():
+        return _packed_portable(rows, words, scales, sizes, gather, first)
 
     kernel = functools.partial(_packed_launch, launch, dense=dense)
 
