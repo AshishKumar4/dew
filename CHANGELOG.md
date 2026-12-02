@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Muon's symmetric products, `symmetric_gram` and `symmetric_polynomial`, move from
+  `dew.nn.kernels.gemm` to `dew.nn.kernels.symmetric` with their `SYRK` selector.
 - Restricting a grouped epilogue preserves an exact launch-key pin. A whole-program hook keeps its
   original gather and scatter tables instead of retrying on a second, untabled call.
 - A one-tile grouped GEMM builds its expert table from one prefix sum instead of materializing a
