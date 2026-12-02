@@ -52,6 +52,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_views,
     whole_blocks,
 )
+from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.resources import largest_live_set
 
 
@@ -139,7 +140,7 @@ def _key_scores_back(scores, do, corrected, taken, call: Call):
 
 @lowered_once
 def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken, call: Call, *,
-                     scale: float, reads=None):
+                     scale: float, reads=None, turn_loads=None):
     """`(dq, dk, dg [R, HV * Dk], dA [R, HV * C], dbeta [HV, R])` fp32: each chunk and value head's gradients
     from the memory and the weights' part of the WY representation (`algebra.key_memory_block` a key block a
     step, its system's and write gates' terms carried across them and stored on the last; fla_kda's
@@ -174,15 +175,17 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
     def program(at, q_ref, k_ref, *refs, streams, staging, landing):
         reads_ref, refs = (refs[0], refs[1:]) if reading else (None, refs)
         prefix_refs, refs = refs[:len(prefix)], refs[len(prefix):]
-        (do_ref, v_new_ref, dv_ref, h_ref, dh_ref, a_ref, beta_ref, _taken_ref, dq_ref, dk_ref, *rest) = refs
+        (do_ref, v_new_ref, dv_ref, h_ref, dh_ref, a_ref, beta_ref, _taken_ref, *refs) = refs
+        loads_ref, refs = (refs[0], refs[1:]) if turn_loads is not None else (None, refs)
+        dq_ref, dk_ref, *rest = refs
         dr_ref, dg_ref, da_ref, db_ref = rest if reading else (None, *rest)
         weights, scratch = staging
         n, h = at["chunks"], at["heads"]
         row, span, last = n * chunk, pl.ds(n * chunk, chunk), n * chunk + chunk - 1
+        load_scale = turn_load_scale(loads_ref, n)
         views = _key_memory_views(call, n, h, value_steps, (q_ref, k_ref, reads_ref), prefix_refs,
                                   (do_ref, v_new_ref, dv_ref, a_ref, h_ref, dh_ref))
         issue = Issuer(call, {"weights_merge": list(weights)})
-
         def sums(slots, carried) -> tuple:
             """The step's value blocks' memory sums (`algebra.key_memory_sums`), onto the `carried` ones
             (`_carried_summed`)."""
@@ -213,13 +216,9 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
                 tuple(tile.value() for tile in limb_tiles(call, slots)), last_prefix,
                 sums(slots, tuple(carried) if walked else (None,) * 3), stream_tile(slots, "lower", held),
                 betas, d_system, scale, held.dtype, issue, emit=stored, columns=column_sums(call, scratch),
-                read=stream_tile(slots, "reads", given) if reading else None)
+                read=stream_tile(slots, "reads", given) if reading else None, memory_scale=load_scale)
             d_betas = d_betas + beta_terms
-
-            # The weights' terms stored once every key block's are in: the inverse's gradient a key block's
-            # columns at a time through the key block's landing, whose `[C, C]` own landing, held for this
-            # one store a program, took Kimi delta attention's reads past a 99 KB part's shared memory by its
-            # 16 KB (102560 bytes of 101376 at 16 keys and 128 values on sm120, row 12890).
+            # Store the inverse's gradient a key block's columns at a time (row 12890).
             @pl.when(index == steps - 1)
             def _():
                 for start in range(0, chunk, keys):
@@ -255,7 +254,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
                          blocks=_key_memory_streams(call, keys, values, reads=reading),
                          stages=(1, 2), live=chunk_liveness(len(inputs) - 1), steps=steps, model=products,
                          held=_key_memory_held(call, keys, values, reads=reading), staging=staging,
-                         landing=landing)(*inputs)
+                         landing=landing)(*inputs, *(() if turn_loads is None else (turn_loads,)))
 
 
 def _key_memory_views(call: Call, n, h, value_steps: int, keyed_refs: tuple, prefix_refs: tuple,
@@ -824,9 +823,10 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
                                              memory=run.h, table=run.table)
     taken = taken[0] if taken else None
     reads = run.reads
+    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
     dq_m, dk_m, *dr_m, dg_m, d_weights, dbeta_m = _key_memory_back(
         run.q, run.k, prefix, laid_do, run.corrected, dv2, run.h, dh, run.a, run.beta, run.taken,
-        call, scale=run.scale, reads=reads)
+        call, scale=run.scale, reads=reads, turn_loads=turn_loads)
     dv, d_system, dbeta_v = _key_values_back(dv2, run.v, run.a, run.beta, d_weights, run.taken, call)
     pairs = (run.q, run.k, prefix, run.beta, d_scores, d_system, run.taken)
     # The sub-chunks' factored pairs' gradients, then their own pairs', two launches, the latter finishing

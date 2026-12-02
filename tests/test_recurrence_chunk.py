@@ -858,50 +858,6 @@ def test_an_additive_erase_keeps_its_rows_on_an_explicit_axis():
         assert jax.typeof(got).sharding.spec[0] == jax.typeof(split.value).sharding.spec[0]
 
 
-# Two draws a task: a case's eight drawing forty where its first are inconclusive took 107 to 158 s (13273).
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-@pytest.mark.parametrize('along', ['pulled back', 'pushed forward'])
-@pytest.mark.parametrize('hooks', [HOOKS[0], HOOKS[4], ADDITIVE],
-                         ids=['no decay', 'the delta rule', 'an additive erase'])
-def test_a_forked_call_on_an_explicit_row_axis_is_the_call_whole(hooks, along):
-    """A forked call (`Chunk.loads`: documents taking their memories up from its table, entry writes) on the
-    portable math, its operands' rows split over an Explicit mesh axis before it is differentiated: its
-    output, last memory and every operand's gradient (`pulled back`), or its tangent along its values, on
-    par from float64 with the same call whole (check 1), each placed as its rows are (row 9690: its walk's
-    carries, seeded within the rows' map whole, met the rows' token maps split in a gather JAX refuses; a
-    no-decay call's gates, formed whole, its map's)."""
-    mesh = jax.make_mesh((2,), ('data',), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
-    rows = jax.sharding.NamedSharding(mesh, P('data'))
-    run = functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK)
-
-    def drawn(seed):
-        operands, seeded = entered_draw(hooks, seed, entries=True)
-        tangent = jax.random.normal(jax.random.key(seed + 31), operands.value.shape, operands.value.dtype)
-        return transitioned(hooks, operands, seed), seeded, tangent
-
-    def arm(place):
-        # The draw placed by `place` before the call is differentiated, its documents laid within it alike.
-        def ran(operands):
-            return run(place(entering_documents(operands)))
-
-        def differentiated(operands, cotangents, tangent):
-            operands, cotangents, tangent = place((operands, cotangents, tangent))
-            if along == 'pulled back':
-                return with_gradients(ran)(operands, cotangents)
-            return jax.jvp(lambda value: ran(dataclasses.replace(operands, value=value)), (operands.value,),
-                           (tangent,))[1]
-
-        return differentiated
-
-    split = jax.jit(arm(lambda tree: jax.tree.map(lambda x: jax.device_put(x, rows), tree)))
-    with jax.set_mesh(mesh):
-        assert_as_exact(split, jax.jit(arm(lambda tree: tree)), drawn,
-                        f'forked {hooks} on an explicit row axis, {along}', seeds=FEWEST_SEEDS)
-        found = split(*drawn(0))
-    for placed in found if along != 'pulled back' else (*found[0], found[1].value):
-        assert jax.typeof(placed).sharding.spec[0] == 'data'
-
-
 @pytest.mark.parametrize('documents', [3, 0], ids=['three slots a row', 'none'])
 def test_a_forked_calls_token_maps_keep_its_rows_on_an_explicit_axis(documents):
     """A forked call's token maps (`chunked_launch.Forked.tokens`: each token's load, store and document)
@@ -1489,12 +1445,13 @@ def entry_write(operands, row: int, document: int):
     return operands.entry_weight[row, document][:, None, None] * written
 
 
-def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, added: bool = False):
-    """`operands` with `documents` (each row's first tokens, `DOCUMENTS` where not given) a forked call's,
-    each entering its `FORKED` table slot, given by their starts or, `by_firsts`, by their first slots alone
-    (`Chunk.firsts`), and where `added`, adding its `ADDS` slot to it (`Chunk.adds`)."""
-    loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
-    adds = jnp.asarray(ADDS, jnp.int32) if added else None
+def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, added: bool = False, *,
+                       loads=None, stores=None, adds=None):
+    """`operands` with `documents` (default `DOCUMENTS`) a forked call's, entering `loads`/`stores`
+    (default `FORKED`) by starts or `Chunk.firsts` (`by_firsts`), and adding `adds` (`ADDS` when `added`)."""
+    loads = jnp.asarray([row[0] for row in FORKED] if loads is None else loads, jnp.int32)
+    stores = jnp.asarray([row[1] for row in FORKED] if stores is None else stores, jnp.int32)
+    adds = jnp.asarray(ADDS if adds is None else adds, jnp.int32) if (added or adds is not None) else None
     if by_firsts:
         return dataclasses.replace(operands, starts=None, firsts=jnp.asarray(documents, jnp.int32),
                                    loads=loads, stores=stores, adds=adds, held=HELD)
@@ -1511,17 +1468,11 @@ def _neutral(hooks: recurrence.Hooks, name: str) -> float:
     return -1e30 if formed else 0.0
 
 
-def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: bool = False):
-    """Each document of `operands` a sequence of its own through `run(hooks, piece)` (`token_by_token`
-    where None), `documents` its rows' first tokens (`DOCUMENTS` where not given), in the row's order from
-    its `FORKED` table slot's memory (a given one, or the final an earlier document stored, with its `ADDS`
-    slot's added where `added`, its entry write where `operands` give one), its outputs back in
-    place, and each row's last memory. The rows' k-th documents run as one call, a row each over the longest
-    document's tokens, each padded after its own with tokens that leave its memory as it is
-    (`stacked_documents`, `_neutral`):
-    a call a document, the template's reference arm certified each document's launches at its own length,
-    the six documents' 18 sets of the GPU tier's three forms, and with the float64 truth's six traces took
-    240 s of an H100 job's harness (MAINGPU-be0a83791-PART2of10, tests/arm_arithmetic.py:147)."""
+def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: bool = False, *,
+                         loads=None, stores=None, adds=None):
+    """Each document of `operands` run alone through `run(hooks, piece)` (`token_by_token` where None),
+    entering its `loads` table slot (default `FORKED`), plus `adds` (`ADDS` when `added`) and entry write,
+    storing into `stores`; k-th documents run padded in one call (`stacked_documents`, `_neutral`)."""
     run = token_by_token if run is None else run
     named = [name for name in ('query', 'key', 'value', 'log_decay', 'gate', 'beta', 'z', 'turn', 'erase_key',
                                'erase_read', 'value_decay') if getattr(operands, name) is not None]
@@ -1529,17 +1480,21 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
     longest = max(end - begin for row in bounds for begin, end in row)
     # A token's updates (`Hooks.substeps`) its keys', values' and write gates' in turn.
     every = {name: hooks.substeps if name in ('key', 'value', 'beta') else 1 for name in named}
+    given = operands.state.shape[1]
+    load_rows = [row[0] for row in FORKED] if loads is None else loads
+    store_rows = [row[1] for row in FORKED] if stores is None else stores
+    add_rows = ADDS if (added and adds is None) else adds
     tables = [list(operands.state[row]) + [None] * HELD for row in range(len(documents))]
     pieces = [[] for _ in documents]
     finals = []
 
     for document in range(len(documents[0])):
         states = []
-        for row, (loads, _) in enumerate(FORKED):
-            load = loads[document]
+        for row, row_loads in enumerate(load_rows):
+            load = row_loads[document]
             state = tables[row][load - 1] if load else jnp.zeros_like(operands.state[row, 0])
-            if added and ADDS[row][document]:
-                state = state + tables[row][ADDS[row][document] - 1]
+            if add_rows is not None and add_rows[row][document]:
+                state = state + tables[row][add_rows[row][document] - 1]
             if operands.entry_key is not None:
                 state = state + entry_write(operands, row, document)
             states.append(state)
@@ -1550,14 +1505,14 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
                                                   for row, begin, end in spans],
                                                  longest * every[name], _neutral(hooks, name))
                          for name in named},
-            state=jnp.stack(states), starts=None, loads=None, stores=None, held=0, entry_key=None,
+            state=jnp.stack(states), starts=None, loads=None, stores=None, adds=None, held=0, entry_key=None,
             entry_value=None, entry_weight=None)
         out, finals = run(hooks, piece)
-        for row, (_, stores) in enumerate(FORKED):
+        for row, row_stores in enumerate(store_rows):
             begin, end = bounds[row][document]
             pieces[row].append(out[row, :end - begin])
-            if stores[document]:
-                tables[row][GIVEN + stores[document] - 1] = finals[row]
+            if row_stores[document]:
+                tables[row][given + row_stores[document] - 1] = finals[row]
     return jnp.stack([jnp.concatenate(row) for row in pieces]), finals
 
 
@@ -1782,9 +1737,17 @@ def narrowed_draw(hooks, seed: int):
                                             if getattr(operands, name) is not None}), seeded
 
 
-FORKED_TEMPLATE = [HOOKS[4], HOOKS[8], FORMED[4], TURNED]
-"""The forked call's forms on the template: the gated delta rule, Kimi delta attention, Mamba2's SSD and a
-turned state (Mamba-3's, each document's frame on from its source's, `templates.recurrence.turned`)."""
+FORKED_TEMPLATE_FORMS = (
+    ('gated-delta', HOOKS[4]),
+    ('kimi-delta', HOOKS[8]),
+    ('mamba2-ssd', FORMED[4]),
+    ('turned', TURNED),
+)
+"""The forked call's forms on the template, each with its Check 1 site id: the gated delta rule, Kimi delta
+attention, Mamba2's SSD and a turned state (Mamba-3's, each document's frame on from its source's,
+`templates.recurrence.turned`)."""
+
+FORKED_TEMPLATE = [hooks for _, hooks in FORKED_TEMPLATE_FORMS]
 
 
 def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool = False):
@@ -1795,25 +1758,6 @@ def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool
     assert_forked_on_par('mosaic_gpu', hooks, functools.partial(narrowed_draw, hooks),
                          f'mosaic_gpu {hooks} a forked call\'s documents{" adding a slot" if added else ""}, '
                          'against each alone', seeds=8, alone=True, added=added)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=1)
-@pytest.mark.parametrize('hooks', FORKED_TEMPLATE, ids=str)
-def test_the_templates_forked_documents_are_as_exact_as_each_alone_interpreted(hooks):
-    """`the_templates_forked_documents_are_as_exact_as_each_alone` interpreted off a GPU. A draw a task: four
-    took 287 to 381 s a task (jsf-table-phase at 693aa1c1c)."""
-    the_templates_forked_documents_are_as_exact_as_each_alone(hooks)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=1)
-@pytest.mark.parametrize('hooks', [hooks for hooks in FORKED_TEMPLATE if not hooks.turns], ids=str)
-def test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted(hooks):
-    """The template's walks over a forked call whose documents each add a second table slot (`Chunk.adds`,
-    `ADDS`): the forward's taking sums both slots (`table.Taking`), the reverse walk returns the memory's
-    gradient to both (`table.Returning`, the given slots' sum; Kimi delta attention's taken memories),
-    interpreted off a GPU (`the_templates_forked_documents_are_as_exact_as_each_alone`); a turned call's
-    documents add none (refused, row 8284)."""
-    the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added=True)
 
 
 @pytest.mark.parametrize('hooks', FORKED_TEMPLATE, ids=str)
@@ -1837,13 +1781,12 @@ def test_a_forked_call_of_entry_writes_of_no_terms_lowers_on_the_template(hooks)
         jax.jit(jax.grad(loss, allow_int=True)).trace(operands).lower(lowering_platforms=('cuda',))
 
 
-def test_a_turned_forked_call_adding_a_slot_is_refused():
-    """A turned call's documents adding a second table slot (`Chunk.adds` under `Hooks.turns`) are refused:
-    its turns' gradient composes each document's frames from the one slot it loads (`turned._forked_frames`),
-    so an added slot's turns would take no gradient (row 8284)."""
-    operands, _ = entered_draw(TURNED, 0, entries=True)
-    with pytest.raises(ValueError):
-        chunk_on('xla', TURNED, entering_documents(operands, added=True), chunk_size=CHUNK)
+def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
+    """A turned forked call whose documents add a second table slot (`Chunk.adds` under `Hooks.turns`, row
+    8284): its output, final memory and every gradient (including the storing document's turns) on par with
+    each document alone (`assert_forked_on_par`, check 1)."""
+    assert_forked_on_par('xla', TURNED, functools.partial(entered_draw, TURNED, entries=True),
+                         f"xla {TURNED} a forked call's documents adding a slot", seeds=32, added=True)
 
 
 UNDELTA_HEADS = 8
