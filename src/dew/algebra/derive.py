@@ -41,6 +41,7 @@ import numpy as np
 from egglog import (
     DagCostModel,
     EGraph,
+    EggSmolError,
     Schedule,
     String,
     Unit,
@@ -57,7 +58,6 @@ from egglog import (
     var,
     vars_,
 )
-from egglog.bindings import EggSmolError
 from jax.extend import core as jcore
 
 from dew import _cache
@@ -1096,7 +1096,17 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     merged = [(next(held), next(held)) if index in merging else None for index in range(len(reductions))]
     chosen = chosen[:len(roots)]
     if not math.isfinite(after.value):
-        unwritten = next(root for root, form in zip(roots, chosen, strict=True) if not _written(form))
+        root_terms = ([reduction.stepped() for reduction in reductions]
+                      + [moment_anchor(term).stepped() for term in anchors]
+                      + [moment_hi(term).stepped() for term in scales]
+                      + [moment_scale(term).stepped() for term in scales]
+                      + [reduction.merged() for reduction in reductions]
+                      + [moment_anchor(term).merged() for term in anchors]
+                      + [moment_hi(term).merged() for term in scales]
+                      + [moment_scale(term).merged() for term in scales]
+                      + [term.finished() for term, is_along in zip(outputs, along, strict=True)
+                         if term is not None and not is_along])
+        unwritten = next(root for root, form in zip(root_terms, chosen, strict=True) if not _written(form))
         raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
                       "monoid or a decoupled exponent")
     report = program.AlgebraReport(region.equations, tuple(saturated.fired), saturated.fired,

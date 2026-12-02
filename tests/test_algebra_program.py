@@ -2225,3 +2225,63 @@ def test_let_bound_stated_preserves_facts_order_precedence_and_symbols():
         assert terms.integer(graph.extract(algebra.rules.log2_bound(terms.Term.leaf(i64(0))))) == 0
         graph.check(eq(reserved_slot()).to(terms.Term.leaf(i64(0))))
         graph.check(eq(committed_unary(i64(0))).to(terms.Term.leaf(i64(0))))
+
+
+def test_public_binder_avoids_subsequent_shadowing_keeps_extraction_stable_and_hides_nonces():
+    """Public `EGraph.let` binding with private per-binder nonces never shadows later caller `let` bindings,
+    keeps `save_egglog_string=True` transcripts replayable, produces identical extracted terms across fresh
+    graphs, and keeps private nonce names out of extracted terms, compile keys, stored records, and `Refused`
+    messages."""
+    from egglog import EGraph, Vec, bindings as egg_bindings, eq, get_let_name, i64, let
+
+    from dew.algebra import SATURATION, _bind, derive, stored
+
+    def diamond(x):
+        a = x
+        for _ in range(14):
+            a = (a + a) * jnp.float32(0.5)
+        return jnp.sum(a, axis=-1)
+
+    closed = jax.make_jaxpr(diamond)(jax.ShapeDtypeStruct((4, 8), jnp.float32))
+    region = terms.region(closed, ranges={0: 16.0})
+    schedule = cost.fused(cost.target())
+
+    # Two separate graphs draw distinct private nonces yet extract identical constructor terms and keep
+    # subsequent caller `let("_t2", ...)` names free of shadowing.
+    extracted_terms = []
+    for _ in range(2):
+        graph = EGraph(save_egglog_string=True)
+        bundle, roots = program.graphed(region, graph)
+        program.stated(graph, region, let("_t2", i64(7)))
+        graph.check(eq(i64(7)).to(i64(7)))
+        chosen, _ = program.extracted(graph, bundle, cost.model(region, schedule), checked=True)
+        assert len(chosen) == len(roots) == 1
+        extracted_terms.append(chosen[0])
+        # Direct Binder.bind over Vec[Term] bundle and Vec[i64] reduction constructors works via public API.
+        direct = _bind.Binder(graph).bind(terms.Term.bundle(Vec[terms.Term](roots[0])))
+        assert get_let_name(direct) is not None
+        transcript = graph.as_egglog_string
+        egg_bindings.EGraph().parse_and_run_program(transcript)
+
+    assert terms.key(extracted_terms[0]) == terms.key(extracted_terms[1])
+    for sub in terms.subterms(extracted_terms[0]):
+        assert get_let_name(sub) is None
+        assert "_dew_" not in str(sub)
+
+    # Compile keys, body digests, and stored records carry no binder nonce names.
+    assert "_dew_" not in repr(program.structure(closed.jaxpr))
+    body_digest = terms.body_key(closed.jaxpr)
+    assert body_digest is not None and "_dew_" not in repr(body_digest)
+    record = stored.record_of(region, len(region.params), len(region.literals), len(region.shapes),
+                              {"roots": extracted_terms})
+    assert "_dew_" not in repr(record)
+
+    # A `derive.Refused` error prints the deterministic unbound term, never a private binder nonce.
+    def unwalkable(x):
+        return jnp.sum(x * jnp.sin(jnp.max(x, axis=1, keepdims=True)), axis=1)
+
+    decl = derive.Reduction(unwalkable, {"x": ("rows", "keys")}, walked="keys")
+    forms = derive.derive(decl, accurate=False, saturation=SATURATION)
+    with pytest.raises(derive.Refused, match="no rule writes") as excinfo:
+        forms.init({"x": ((4, 8), jnp.float32)})
+    assert "_dew_" not in str(excinfo.value)

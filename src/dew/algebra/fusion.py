@@ -33,8 +33,8 @@ A region's written program is Dew's call traced over the region's inputs' types 
 step's own trace does not hold (the template's launch, Dew's attention or norm), which only a trace of that
 call makes. It is traced once a process for the region's identity (`Written.key`: its structure, the values
 of the constants its call reads, and which call writes it) in the context a kernel is chosen in
-(`choice_context`: the derivation's context and `options.held_context`), and written
-into every later lowering of a program holding it: a step's
+(`choice_context`: the derivation's context and `options.trace_context`, with per-launch refusals
+validated through `_cache.holding`), and written
 relowerings, its planner's candidates and every layer of a stack share one trace, which reports its kernels'
 routes and launches where each program is written as it did when it traced.
 """
@@ -708,8 +708,9 @@ _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.Ord
 
 
 def base_context() -> tuple[Hashable, Hashable]:
-    """The trace-stable prefix of `choice_context()` (`derive.context()`, `options.trace_context()`),
-    computed once per pass or body while `choice_context_of` appends the live `report.refusal_snapshot()`."""
+    """The trace-stable kernel choice context (`derive.context()`, `options.trace_context()`), computed
+    once per pass or body. Per-launch compile refusals are tracked as `_facts.traced_fact` reads
+    (`report.refusals_of`) through `_cache.holding`, not keyed on the global refusal snapshot."""
     from dew.algebra import derive
     from dew.nn.kernels.options import trace_context
 
@@ -728,26 +729,19 @@ written takes (train 1515's P8-F1). Set, it is a context variable every held dec
 (`options.trace_context`)."""
 
 
-def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> tuple:
-    """`choice_context()` reusing a precomputed `base_context()` while reading live `refusal_snapshot()`."""
-    if base is None:
-        return choice_context()
-    from dew.nn.kernels.templates import report
-
-    derive_ctx, trace_ctx = base
-    return derive_ctx, (trace_ctx, report.refusal_snapshot())
+def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
+    """`choice_context()` reusing a precomputed `base_context()`."""
+    return base_context() if base is None else base
 
 
-def choice_context() -> tuple:
+def choice_context() -> tuple[Hashable, Hashable]:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
     the derivation's (`derive.context`: the mesh, the target priced for, the numerics and precision) beside
-    the key a trace kept outside the compile point is held by (`options.held_context`: what a trace reads of
-    this thread's context, XLA's deterministic-ops flag among it, and the compiles' refused launches)."""
-    from dew.algebra import derive
-    from dew.nn.kernels.options import held_context
-
-    return derive.context(), held_context()
+    the thread's trace context (`options.trace_context`). Individual launch refusals are recorded and
+    validated per entry by `_cache.holding` through `report.refusals_of` (`_facts.traced_fact`), so a
+    refusal on one launch invalidates only entries that read that launch's refusals."""
+    return base_context()
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:

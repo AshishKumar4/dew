@@ -26,13 +26,12 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
-from typing import Protocol
+from typing import Protocol, Self
 
 import numpy as np
-from egglog import BaseExpr, DagCostModel, EGraph
-from egglog.egraph import ComparableAdd
+from egglog import BaseExpr, DagCostModel, EGraph, get_callable_fn
 
-from dew.algebra import _bind, terms
+from dew.algebra import terms
 
 
 @dataclasses.dataclass(frozen=True)
@@ -45,11 +44,16 @@ class Level:
     added: float = 0.0
 
 
-class Linear(ComparableAdd, Protocol):
+class Linear(Protocol):
     """A price extraction composes from its nodes' and compares level by level, in order (`levels`): a DAG's
     price at a level is the largest of its nodes' summed pieces and of their peaks, plus their additions
-    (`valued`); egglog's comparable addition (`ComparableAdd`) beside."""
+    (`valued`), with comparable addition as `DagCostModel` requires."""
 
+    def __lt__(self, other: Self) -> bool: ...
+    def __le__(self, other: Self) -> bool: ...
+    def __gt__(self, other: Self) -> bool: ...
+    def __ge__(self, other: Self) -> bool: ...
+    def __add__(self, other: Self) -> Self: ...
     def levels(self) -> tuple[Level, ...]: ...
 
 
@@ -137,15 +141,15 @@ def recorded[Price: Linear, Root: BaseExpr](graph: EGraph, root: Root, model: Da
     # The root first, so its constructors' tables are among those read: on a graph that does not hold it
     # yet, its rows are made by the extraction, after the tables were listed.
     graph.register(root)
-    tables = {ref for function, _ in graph.all_function_sizes()
-              if (ref := _bind.callable_ref(function)) is not None}
+    tables = {function for function, _ in graph.all_function_sizes()}
     nodes: dict[Hashable, Node[Price]] = {}
 
     def marginal(egraph: EGraph, node: BaseExpr) -> Price:
         price = model.marginal_cost(egraph, node)
-        found = egraph.lookup_function_value(node) if terms.made_by(node) in tables else None
+        found = egraph.lookup_function_value(node) if get_callable_fn(node) in tables else None
         key = terms.key(node)
-        nodes[key] = Node(key, key if found is None else terms.key(found), _bind.child_keys(node), price)
+        nodes[key] = Node(key, key if found is None else terms.key(found),
+                          tuple(terms.key(argument) for argument in terms.arguments(node)), price)
         return price
 
     form, greedy = graph.extract(root, include_cost=True, extractor="greedy-dag",

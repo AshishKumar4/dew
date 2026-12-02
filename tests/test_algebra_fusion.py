@@ -1274,3 +1274,82 @@ def test_a_search_weighs_a_mapped_body_in_its_maps_context():
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         found = program.fused_bodies(traced, selected)
     assert found == [((), (), []), (("shard_map",), ("data",), [True])], found
+
+
+def test_unrelated_refusal_reuses_held_route_while_relevant_refusal_recomputes_through_outer_cache(
+    monkeypatch,
+):
+    """Under an initially empty refusal set, refusing an unrelated launch leaves cached body rewrites,
+    region decisions, and written traces reusable (while still replaying the launch's `refusals_of` reads),
+    whereas refusing the launch's own chosen config invalidates and recomputes the route even through an
+    outer cached body hit."""
+    from dew.algebra import fusion, program
+    from dew.nn.kernels import tuning
+
+    def make_outer():
+        def inner(x, w, b):
+            acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+            return acc.astype(jnp.bfloat16) + b + jnp.bfloat16(0.375)
+
+        jitted = jax.jit(inner)
+        return jax.make_jaxpr(lambda x, w, b: jitted(x, w, b))(
+            jax.ShapeDtypeStruct((256, 384), jnp.bfloat16),
+            jax.ShapeDtypeStruct((384, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((256,), jnp.bfloat16),
+        )
+
+    def refusal_answers(reads):
+        return {key: answer for key, (_, answer) in _facts.of(report.refusals_of, reads).items()}
+
+    closed_1, closed_2, closed_3 = make_outer(), make_outer(), make_outer()
+    counts = {"takes": 0, "traced": 0}
+    orig_takes, orig_traced = fusion._takes, fusion._traced
+
+    def counted_takes(*args, **kwargs):
+        counts["takes"] += 1
+        return orig_takes(*args, **kwargs)
+
+    def counted_traced(*args, **kwargs):
+        counts["traced"] += 1
+        return orig_traced(*args, **kwargs)
+
+    monkeypatch.setattr(fusion, "_takes", counted_takes)
+    monkeypatch.setattr(fusion, "_traced", counted_traced)
+
+    with report.refusals(), generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        assert report.refusal_snapshot() == ()
+        with _facts.recording() as cold_reads, tuning.seen() as cold_seen:
+            program.rewritten_program(closed_1)
+        cold_refusals = refusal_answers(cold_reads)
+        assert cold_seen and cold_refusals
+        assert all(answer == frozenset() for answer in cold_refusals.values())
+        chosen_obs = next(obs for obs in cold_seen if obs.config is not None)
+        chosen_config = chosen_obs.config
+        assert counts["takes"] > 0 and counts["traced"] > 0
+
+        # An unrelated refusal changes the global refusal snapshot without invalidating this route.
+        report.refuse([("unrelated_launch_for_isolation_witness", "unrelated_cfg", ("dew_gmm",))])
+        assert len(report.refusal_snapshot()) == 1
+        counts["takes"] = counts["traced"] = 0
+        with _facts.recording() as warm_reads, tuning.seen() as warm_seen:
+            program.rewritten_program(closed_2)
+        assert counts["takes"] == 0 and counts["traced"] == 0
+        assert [obs.config for obs in warm_seen] == [obs.config for obs in cold_seen]
+        assert refusal_answers(warm_reads) == cold_refusals
+
+        # Refusing the launch's own chosen config must invalidate and recompute even through the outer
+        # cached body hit (`closed_2` via `_REWRITTEN`, and `closed_3` via `_STRUCTURAL_CLOSED`).
+        report.refuse_launch(chosen_obs.op, chosen_obs.arguments, chosen_config, {"dew_gmm"})
+        counts["takes"] = counts["traced"] = 0
+        with tuning.seen() as same_body_seen, generation.routes(alone=True) as same_body_routes:
+            program.rewritten_program(closed_2)
+        assert counts["traced"] > 0
+        assert all(obs.config != chosen_config for obs in same_body_seen)
+        assert (any(obs.config != chosen_config for obs in same_body_seen)
+                or any(route.kernel == "xla" for route in same_body_routes))
+
+        with tuning.seen() as structural_seen, generation.routes(alone=True) as structural_routes:
+            program.rewritten_program(closed_3)
+        assert all(obs.config != chosen_config for obs in structural_seen)
+        assert (any(obs.config != chosen_config for obs in structural_seen)
+                or any(route.kernel == "xla" for route in structural_routes))
