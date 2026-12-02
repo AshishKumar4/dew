@@ -300,8 +300,8 @@ def test_aborts():
     os.write(2, f'abort at {found.address:#x} in {found.file.decode()} loaded at {found.base:#x}\\n'.encode())
     os.abort()
 """
-"""A test that aborts, having written a native library's fatal line and where the dynamic loader holds abort (the
-file, its load base, abort's address: dladdr's) to its stderr."""
+"""A test that aborts, having written a native library's fatal line and where the dynamic loader holds abort
+(the file, its load base, abort's address: dladdr's) to its stderr."""
 
 
 def test_a_pytest_a_signal_ends_keeps_its_whole_output_and_its_native_stacks(ci, tmp_path, monkeypatch):
@@ -329,12 +329,12 @@ def test_a_pytest_a_signal_ends_keeps_its_whole_output_and_its_native_stacks(ci,
     # read through /proc while the handler held the process, a native library's fatal message among it (train
     # 1583, 2026-12-01: an XLA worker's abort left faulthandler's stacks alone).
     assert "before the abort" in natives and "F1201 a native library: the reason it aborts" in natives
-    # Every native frame located with its file's GNU build ID, so a frame read as ??? is symbolized after the run
-    # (row 15042): abort's own frame lies in the file the dynamic loader says holds abort, at the base it loaded
-    # that file, its offset within abort's code.
+    # Every native frame located with its file's GNU build ID, so a frame read as ??? is symbolized after the
+    # run (row 15042): abort's own frame lies in the file the dynamic loader says holds abort, at the base it
+    # loaded that file, its offset within abort's code.
     loader = re.search(r"abort at (0x[0-9a-f]+) in (\S+) loaded at (0x[0-9a-f]+)\n", natives)
-    frame = re.search(r"#\d+ (0x[0-9a-f]+) (\S+) base (0x[0-9a-f]+) offset (0x[0-9a-f]+) build-id ([0-9a-f]{16,})  "
-                      r"(?:__GI_)?abort\n", natives)
+    frame = re.search(r"#\d+ (0x[0-9a-f]+) (\S+) base (0x[0-9a-f]+) offset (0x[0-9a-f]+) "
+                      r"build-id ([0-9a-f]{16,})  (?:__GI_)?abort\n", natives)
     assert loader and frame, natives
     entry, loaded, base, offset = (int(text, 16) for text in (loader[1], loader[3], frame[3], frame[4]))
     assert os.path.realpath(frame[2]) == os.path.realpath(loader[2]) and base == loaded
@@ -350,8 +350,8 @@ def test_a_files_gnu_build_id_is_read_from_its_note_segment(ci, tmp_path):
     PT_NOTE segment past a note of another kind; a file with none says none, and one not an ELF says so."""
     def elf(*notes: tuple[int, bytes]) -> bytes:
         segment = b"".join(struct.pack("<III", 4, len(desc), kind) + b"GNU\0" + desc for kind, desc in notes)
-        header = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56,
-                                                                    1, 0, 0, 0)
+        header = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack(
+            "<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
         return header + struct.pack("<IIQQQQQQ", 4, 4, 120, 0, 0, len(segment), len(segment), 4) + segment
 
     build = bytes(range(7, 27))

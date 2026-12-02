@@ -261,18 +261,19 @@ def read(pid: str, spy: Path, began: float) -> tuple[str, bool]:
 
 
 def addresses(pid: str, spy: Path, began: float) -> tuple[str, bool]:
-    """Every native frame's address in the stopped process `pid`, each with the file it lies in, that file's load
-    base, its offset into the file's image and the file's GNU build ID (`located`), so a frame read as `???` is
-    symbolized after the run against that library's own build (row 15042: train 1583's abort left 14 frames of
-    jaxlib read as `in ???`, no address kept). Read by pystack's engine under the task environment's interpreter,
-    beside py-spy (`spy`), within the time the dying process's handler still waits; and whether they were read."""
+    """Every native frame's address in the stopped process `pid`, each with the file it lies in, that file's
+    load base, its offset into the file's image and the file's GNU build ID (`located`), so a frame read as
+    `???` is symbolized after the run against that library's own build (row 15042: train 1583's abort left 14
+    frames of jaxlib read as `in ???`, no address kept). Read by pystack's engine under the task environment's
+    interpreter, beside py-spy (`spy`), within the time the dying process's handler still waits; and whether
+    they were read."""
     left = COLLECT_SECONDS - 5 - (time.monotonic() - began)
     python = spy.with_name("python")
     if left < 1:
         return "no time left to read them", False
     try:
-        done = subprocess.run([str(python), str(Path(__file__).resolve()), "located", pid], capture_output=True,
-                              text=True, timeout=left, check=False)
+        done = subprocess.run([str(python), str(Path(__file__).resolve()), "located", pid],
+                              capture_output=True, text=True, timeout=left, check=False)
     except (subprocess.TimeoutExpired, OSError) as error:
         return f"{python} read none: {error}", False
     if done.returncode == 0 and done.stdout.strip():
@@ -292,8 +293,8 @@ def mapped(pid: int) -> list[tuple[int, int, int, str]]:
 
 
 def build_id(path: str) -> str:
-    """The GNU build ID of the 64-bit little-endian ELF file at `path` (its NT_GNU_BUILD_ID note, from its PT_NOTE
-    segments), "none" where it carries none, or why it was not read."""
+    """The GNU build ID of the 64-bit little-endian ELF file at `path` (its NT_GNU_BUILD_ID note, from its
+    PT_NOTE segments), "none" where it carries none, or why it was not read."""
     try:
         with open(path, "rb") as elf:
             header = elf.read(64)
@@ -320,12 +321,12 @@ def build_id(path: str) -> str:
 
 
 def located(pid: int) -> str:
-    """Each thread's native frames as pystack's engine reads them (`NativeReportingMode.ALL`), in its order (the
-    innermost last), one line a frame: its address (a caller's frame holds its return address), the file it lies
-    in, that file's load base (the least of its mappings' start less file offset: its first mapping's start for a
-    shared library or a PIE), the offset into it (address less base: the address a symbolizer reads,
-    `addr2line -e FILE`, for such files), the file's GNU build ID, and pystack's symbol. Run in the task
-    environment, where pystack is installed."""
+    """Each thread's native frames as pystack's engine reads them (`NativeReportingMode.ALL`), in its order
+    (the innermost last), one line a frame: its address (a caller's frame holds its return address), the file
+    it lies in, that file's load base (the least of its mappings' start less file offset: its first mapping's
+    start for a shared library or a PIE), the offset into it (address less base: the address a symbolizer
+    reads, `addr2line -e FILE`, for such files), the file's GNU build ID, and pystack's symbol. Run in the
+    task environment, where pystack is installed."""
     from pystack.engine import NativeReportingMode, get_process_threads
 
     maps = mapped(pid)
@@ -344,8 +345,8 @@ def located(pid: int) -> str:
             if path not in ids:
                 ids[path] = build_id(path)
             base = bases[path]
-            lines.append(f"  #{depth} {frame.address:#x} {path} base {base:#x} offset {frame.address - base:#x} "
-                         f"build-id {ids[path]}  {frame.symbol}")
+            lines.append(f"  #{depth} {frame.address:#x} {path} base {base:#x} "
+                         f"offset {frame.address - base:#x} build-id {ids[path]}  {frame.symbol}")
     return "\n".join(lines) + "\n"
 
 
@@ -381,8 +382,8 @@ def captured(pid: str) -> str:
 def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
     """The collector: each process that writes `<pid> <signal>` to `pipe` as a signal ends it (`SHIM`) gets
     every thread's stack read (`read`), every native frame's address located (`addresses`) and what its stdout
-    and stderr held where those are files (`captured`), appended to `stacks`, then `done/done.<pid>`, its word that it may die. Opened for reading
-    and writing, so the pipe never reads its end between writers."""
+    and stderr held where those are files (`captured`), appended to `stacks`, then `done/done.<pid>`, its word
+    that it may die. Opened for reading and writing, so the pipe never reads its end between writers."""
     with open(os.open(pipe, os.O_RDWR), encoding="ascii", errors="replace") as said:
         (done / "ready").touch()
         for line in said:
@@ -397,7 +398,8 @@ def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
             with stacks.open("a") as out:
                 at = time.strftime("%H:%M:%SZ", time.gmtime())
                 header = HELD if held else UNREAD
-                out.write(f"== process {pid} ended by signal {signum} ({at}): {header}\n{frames}\n{where}\n{output}")
+                out.write(f"== process {pid} ended by signal {signum} ({at}): {header}\n"
+                          f"{frames}\n{where}\n{output}")
             (done / f"done.{pid}").touch()
 
 
