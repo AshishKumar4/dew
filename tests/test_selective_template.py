@@ -312,8 +312,9 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
 
     reference = jax.jit(with_gradients(functools.partial(portable, chunk_size=selective.CHUNK,
                                                          forked=forked)))
+    suffix = f", {channels} channels" if channels != shaped else ""
     assert_as_exact(jax.jit(with_gradients(template)), reference, draws,
-                    f"the selective template, a forked call, {layout}", seeds=FEWEST_SEEDS,
+                    f"the selective template, a forked call, {layout}{suffix}", seeds=FEWEST_SEEDS,
                     truth_fn=reference)
 
 
@@ -1088,3 +1089,44 @@ def test_a_pick_measured_before_the_selective_scans_revision_names_another_op():
 
     before = dataclasses.replace(SELECTIVE, revision=1)
     assert tuning.encoded(tuning._identity(SELECTIVE)) != tuning.encoded(tuning._identity(before))
+
+
+@COMPILES_ON_CPU
+@lowers("sm90")
+def test_a_forked_calls_narrow_prepare_leaves_its_full_width_store_intact(tmp_path, monkeypatch):
+    """Row 15041: in a GPU-target prepare on an H100, preparing the 128-channel interpreted forked selective
+    call after the 256-channel call into one `compiled_truths` store keeps both sites distinct so neither
+    overwrites the other's compiled truths or arms, and both shapes' saved programs remain intact."""
+    import json
+
+    from arm_store import armed
+    from truths_ahead import PROGRAMS, SITE, CompiledTruths, compiled_truths
+
+    layout = "shared and chained"
+    target = generation.gpu_target("sm90")
+    store_dir = tmp_path / "store"
+    monkeypatch.setattr(f"{__name__}.INTERPRETED", False)
+
+    def saved_programs(store: CompiledTruths, label: str) -> tuple[set[str], bool]:
+        record = json.loads((store.path(label) / SITE).read_text())
+        return set(record["memory"]), (store.path(label) / PROGRAMS).exists()
+
+    with compiled_truths(store_dir, prepare=True, stamp="a", target=target) as full, full.on_its_gpu():
+        the_template_is_as_exact_over_a_forked_call(layout)
+    (full_label,) = {label for label in full.begun if armed(label) in full.begun}
+    store = CompiledTruths(store_dir, prepare=False, stamp="a")
+    before_truth = saved_programs(store, full_label)
+    before_arms = saved_programs(store, armed(full_label))
+    assert before_truth[0] and before_truth[1] and store.at_run(full_label) is None
+    assert before_arms[0] and before_arms[1] and store.at_run(armed(full_label)) is None
+
+    with compiled_truths(store_dir, prepare=True, stamp="a", target=target) as narrow, narrow.on_its_gpu():
+        the_template_is_as_exact_over_a_forked_call(layout, channels=128)
+    assert full.begun.isdisjoint(narrow.begun), (full.begun, narrow.begun)
+    (narrow_label,) = {label for label in narrow.begun if armed(label) in narrow.begun}
+    assert saved_programs(store, full_label) == before_truth and store.at_run(full_label) is None
+    assert saved_programs(store, armed(full_label)) == before_arms and store.at_run(armed(full_label)) is None
+    narrow_truth = saved_programs(store, narrow_label)
+    narrow_arms = saved_programs(store, armed(narrow_label))
+    assert narrow_truth[0] and narrow_truth[1] and store.at_run(narrow_label) is None
+    assert narrow_arms[0] and narrow_arms[1] and store.at_run(armed(narrow_label)) is None
