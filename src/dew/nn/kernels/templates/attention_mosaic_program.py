@@ -317,6 +317,9 @@ class Tiles:
     relaunch_columns: int | None = None
     relaunch_family: str | None = None
     relaunch_q: int | None = None
+    mode: tuple[bool, bool] | None = dataclasses.field(default=None, kw_only=True)
+    """An inference body's resolved (decide scaling in the walk, rewalk in place), as emitted.
+    Not a tuning knob: pins and stored offers resolve it again at their live call and target."""
     natural_form: bool = False
     columns: int | None = None
     narrow: bool = False
@@ -337,7 +340,8 @@ class Tiles:
                                    consumers=self.relaunch_consumers or self.consumers,
                                    family=self.relaunch_family or self.family, relaunch_k=None,
                                    relaunch_consumers=None, relaunch_columns=None, relaunch_family=None,
-                                   relaunch_q=None, natural_form=True, columns=self.relaunch_columns)
+                                   relaunch_q=None, natural_form=True, mode=None,
+                                   columns=self.relaunch_columns)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
