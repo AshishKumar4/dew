@@ -67,7 +67,7 @@ from dew.nn.sharding import (
 
 from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra
 from .chunked_launch import Forked, zero_padded
-from .generation import INHERENT, Choice, triton_runs
+from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
 from .ssd import _chunk_scan, ssd_kernel_platform
@@ -659,10 +659,9 @@ def upstream_precision(dtype) -> bool:
 
 def _port_precision(case) -> bool:
     """Whether the run's declaration admits a port's products for a call of `case.dtype`
-    (`upstream_precision`). Off a GPU (not `triton_runs`) its kernels interpret, their products exact under
-    any declaration (`fla_gdn._dot`'s `exact`: an fp32 product summed in float64 and rounded once)."""
-    return not triton_runs() or upstream_precision(case.dtype)
-
+    (`upstream_precision`). Off a CUDA GPU (`cuda_at_least(8, 0)`) its kernels interpret, their products exact
+    under any declaration (`fla_gdn._dot`'s `exact`: an fp32 product summed in float64 and rounded once)."""
+    return not cuda_at_least(8, 0) or upstream_precision(case.dtype)
 
 _PORT_PRECISION = ("a product precision the run declares that the port's products do not compute: above "
                    "the default for fp32 operands, whose products it takes in TF32, or a dot algorithm that "
@@ -725,9 +724,10 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     Requirement('key_width', lambda case: case.key_width <= case.widest,
                 lambda case: f"keys {case.key_width} wide; the port takes at most {case.widest} in "
                              f"{case.dtype.name}", row=INHERENT),
-    Requirement('triton', lambda case: triton_runs(),
-                "no GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels interpret, "
-                "as the CPU suite runs them where a call names the port", row=INHERENT, kind='measured'),
+    Requirement('triton', lambda case: cuda_at_least(8, 0),
+                "no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
+                "interpret, as the CPU suite runs them where a call names the port", row=INHERENT,
+                kind='measured'),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('forked', lambda case: not case.forked, PORT_FORKED.detail, row=INHERENT),
     Requirement('readout', lambda case: case.readout, READOUT_HANDOFF, row=INHERENT, kind='handoff'),
@@ -1883,7 +1883,7 @@ def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, seg
     spans = None if segments is None else cu_seqlens(starts, B * (segments + 1), firsts)
     port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
     out, final = port(query, key, value, g, beta, state, spans, scale, recurrence.CHUNK_SIZE,
-                      not generation.triton_runs(), not recomputed_memory(), wide)
+                      not cuda_at_least(8, 0), not recomputed_memory(), wide)
     out = out[..., :width].reshape(B, S, Hv, split * width)[..., :Dv]
     final = final[:, :, :Dk, :width]
     final = jnp.moveaxis(final.reshape(B, Hv, split, Dk, width), 2, 3).reshape(B, Hv, Dk, split * width)
@@ -2128,9 +2128,10 @@ SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     Requirement('widths', lambda case: all(width >= 16 and width & (width - 1) == 0 for width in case.widths),
                 lambda case: "head width {}, state {} and chunk {}; the port takes powers of two of at least "
                              "16".format(*case.widths), row=INHERENT),
-    Requirement('triton', lambda case: triton_runs(),
-                "no GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels interpret, "
-                "as the CPU suite runs them where a call names the port", row=INHERENT, kind='measured'),
+    Requirement('triton', lambda case: cuda_at_least(8, 0),
+                "no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
+                "interpret, as the CPU suite runs them where a call names the port", row=INHERENT,
+                kind='measured'),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('forked', lambda case: not case.forked, SSD_PORT_FORKED.detail, row=INHERENT),
 )
@@ -2297,8 +2298,8 @@ def _ssd_ported(x, dt, A, B, C, D, state, chunk_size: int, starts):
     `starts` (mamba_ssm's `seq_idx`). On a mesh it runs per shard
     (`manual_map`): rows where the rules split them, and heads with their
     groups where the head split divides the groups, the time axis whole; off a
-    GPU its kernels interpret, as the CPU suite runs them."""
-    interpret = not triton_runs()
+    CUDA GPU its kernels interpret, as the CPU suite runs them."""
+    interpret = not cuda_at_least(8, 0)
     seq = None if starts is None else jnp.cumsum(starts, axis=1, dtype=jnp.int32)
     rows, heads = grouped_heads(x.shape, B.shape[2])
     four, carried = P(rows, None, heads, None), P(rows, heads, None, None)
