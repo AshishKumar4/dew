@@ -556,7 +556,8 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
         image_groups=grouped("image_groups"), block_groups=grouped("block_groups"),
         admitted=Admitted(slots=admission.slots, cursors=admission.cursors,
                           tables=admission.tables if isinstance(placement, Paged) else None,
-                          continuing=placement.continuing),
+                          continuing=placement.continuing,
+                          keys=rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng))),
         mutable=["cache"],
         method="states_and_logits_at", **progressed(model, progress))
     held = jnp.where(fed[:, None], logits[0, :rows], decoder.logits)
