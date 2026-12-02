@@ -21,6 +21,8 @@ no term to a sum over the classes.
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import optax
@@ -138,8 +140,8 @@ def _second(probability: jax.Array, moving: jax.Array, along: jax.Array) -> jax.
     `p (c_m c_a - sum p c_m c_a / sum p)` of each direction centered on its mean under `p` (`_centered`): the
     derivative in the logits of the tangent `p c_m` (`softmax_tangent`), linear in `along` and its own
     transpose (`generation.linear_map`), so reverse mode runs this same expression on a cotangent. Each
-    direction is taken over its row's largest binade first and both binades are set back last
-    (`binades.largest_binade`, `precision.power2`, exact), so neither the centered directions nor their
+    direction is taken in two parts over their own binades and the binades are set back last
+    (`binades.binade_parts`, `precision.power2`, exact), so neither the centered directions nor their
     product leaves the range where the result does not (row 14098); a row of a zero, an infinite or a NaN
     direction at its own scale, its arithmetic IEEE's. Its own derivatives, a third order's, are JAX's of this
     map in its residuals."""
@@ -152,19 +154,21 @@ def _second(probability: jax.Array, moving: jax.Array, along: jax.Array) -> jax.
 
 def _second_moved(residuals, along: jax.Array) -> jax.Array:
     """`_second`'s map of `along` at its residuals, in at least float32 and returned in `along`'s dtype: each
-    direction's entries at the classes no probability reaches held at zero, which no term reads, so its binade
-    is its reached entries' (a masked class's `2^127` beside a reached `2^-40` flushed the `2^-40`)."""
-    from dew.nn.binades import largest_binade
+    direction's entries at the classes no probability reaches held at zero, which no term reads, and each
+    direction in two parts over their own binades (`binades.binade_parts`), the map bilinear, so a small entry
+    beside a large one keeps its share where the large ones' products cancel or vanish (`[2^-40, 0, 2^127,
+    -2^127]` beside `[1, -1, 0, 0]` at four equal logits is `2^-43` at the first)."""
+    from dew.nn.binades import binade_parts
     from dew.nn.precision import power2
 
     wide = at_least_fp32(jnp.result_type(*residuals, along))
     probability, moving, widened_along = (value.astype(wide) for value in (*residuals, along))
     reached = probability != 0
     moving, widened_along = (jnp.where(reached, value, 0) for value in (moving, widened_along))
-    first, second = largest_binade(moving), largest_binade(widened_along)
-    product = (_centered(probability, power2(moving, -first))
-               * _centered(probability, power2(widened_along, -second)))
-    return power2(_softmax_moved(probability, product), first + second).astype(along.dtype)
+    alongs = [(_centered(probability, part), exponent) for part, exponent in binade_parts(widened_along)]
+    terms = [power2(_softmax_moved(probability, centered * _centered(probability, part)), first + second)
+             for part, first in binade_parts(moving) for centered, second in alongs]
+    return functools.reduce(jnp.add, terms).astype(along.dtype)
 
 
 def _centered(probability: jax.Array, moving: jax.Array) -> jax.Array:
