@@ -682,6 +682,17 @@ def test_an_integer_bank_quantizes_as_its_widened_values(k_major):
         np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
 
+def test_k_major_fp8_codes_do_not_require_a_second_full_bank():
+    """The forward's transposing quantizer stores codes in their consumer layout. A packetization
+    pass intended for the natural-order loop used to allocate another complete E4M3 bank here."""
+    from kernel_compile import lowered_for
+
+    shape = (256, 7168, 2048)
+    args = (jax.ShapeDtypeStruct(shape, jnp.bfloat16),)
+    code = lowered_for(functools.partial(projections.blocks_quantized, k_major=True), args, 'sm90').compile()
+    assert code.memory_analysis().temp_size_in_bytes < np.prod(shape), code.memory_analysis()
+
+
 def fp8_codes_convert_as_the_rounding_does():
     """On a GPU, `fake_quant.fp8_codes`' conversion (XLA's float32 to E4M3FN and back) is its rounding by
     arithmetic (`fake_quant._round_e4m3fn`) bit for bit, at every E4M3 code, each midpoint between two and
