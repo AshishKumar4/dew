@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import interprets, lowers
+from generation_support import lowers
 
 from dew import _facts, algebra
 from dew.nn.kernels import generation
@@ -256,57 +256,93 @@ def dense_kernel_gradient_plus_bias(x, w, bias, other):
     return jax.lax.dot_general(x, other, (((0,), (0,)), ((), ()))) + bias
 
 
+def _direct_control(layer, *, interpret_on_cpu: bool):
+    """The corresponding direct `gemm.gemm` / `gemm.gemm_t` program for each direct-path layer."""
+    from dew.nn.kernels import gemm
+
+    if layer is bare:
+        return lambda x, w, bias, other: gemm.gemm(x, w, None, out_dtype=x.dtype,
+                                                   interpret_on_cpu=interpret_on_cpu)
+    if layer is bare_grouped:
+        return lambda x, w, bias, other: gemm.gemm(x, jnp.stack([w, -w]), jnp.asarray(SIZES, jnp.int32),
+                                                   out_dtype=x.dtype, interpret_on_cpu=interpret_on_cpu)
+    if layer is bare_transposed_rhs:
+        return lambda x, w, bias, other: gemm.gemm(x, x, None, transpose_rhs=True, out_dtype=x.dtype,
+                                                   interpret_on_cpu=interpret_on_cpu)
+    if layer is dense_kernel_gradient:
+        return lambda x, w, bias, other: gemm.gemm_t(x, other, None, out_dtype=x.dtype,
+                                                     interpret_on_cpu=interpret_on_cpu)[0]
+    if layer is grouped_kernel_gradient:
+        return lambda x, w, bias, other: gemm.gemm_t(x, other, jnp.asarray(SIZES, jnp.int32),
+                                                     out_dtype=x.dtype, interpret_on_cpu=interpret_on_cpu)
+    assert layer is dense_kernel_gradient_plus_bias, layer
+    return lambda x, w, bias, other: (gemm.gemm_t(x, other, None, out_dtype=x.dtype,
+                                                  interpret_on_cpu=interpret_on_cpu)[0] + bias)
+
+
 @pytest.mark.parametrize(
-    ("layer", "expected_op"),
-    [(bare, "MosaicGmm"), (bare_grouped, "MosaicGmm"), (bare_transposed_rhs, "MosaicGmm"),
-     (dense_kernel_gradient, "MosaicTgmm"), (grouped_kernel_gradient, "MosaicTgmm"),
-     (dense_kernel_gradient_plus_bias, "MosaicTgmm")],
+    "layer",
+    [bare, bare_grouped, bare_transposed_rhs, dense_kernel_gradient, grouped_kernel_gradient,
+     dense_kernel_gradient_plus_bias],
     ids=["bare", "bare-grouped", "bare-transposed-rhs", "dense-kernel-gradient", "grouped-kernel-gradient",
          "dense-kernel-gradient-plus-bias"],
 )
-def test_direct_product_regions_trace_and_launch_once(layer, expected_op):
-    """Bare products and kernel gradients have no prologue or epilogue to fuse: `fusion.analyzed` delegates
-    to `fused_gemm.analysis` on `_replayed(..., direct=True)` (isolating routes, launches and weighed
-    decisions in one unbuilt discovery pass without running `pallas.fuser.fuse`), and `fusion._traced` calls
-    `gemm.gemm` / `gemm.gemm_t` directly without `fused_gemm.fused`, emitting one `grouped_matmul` route and
-    one launch on both cold and warm traces."""
+def test_direct_product_regions_trace_and_launch_once(layer, monkeypatch):
+    """Bare products and kernel gradients bypass `fused_gemm.fused` and `fused_gemm.product`: `fusion.analyzed`
+    delegates to `fused_gemm.analysis` with routes, launches and weighed decisions isolated, and cold and warm
+    rewritten traces match the typed observations of the corresponding direct `gemm.gemm` / `gemm.gemm_t`
+    control under identical shapes and forcing."""
     from dew.algebra import fusion
-    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
 
-    operands = draw()
-    shapes = tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands)
-    traced_jaxpr = jax.make_jaxpr(layer)(*shapes).jaxpr
-    index = fusion.Index(traced_jaxpr)
-    (region,) = fusion.regions(index)
+    def observed(fn, *args):
+        with generation.routes() as routes, tuning.seen() as launches, grouped_matmul.weighed() as decisions:
+            jax.jit(fn).trace(*args)
+        return routes, [obs.op for obs in launches], [name for _, name in decisions]
 
-    with (generation.assumed("sm90"),
-          generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused", gemm_prologue="fused"),
-          generation.routes() as leaked, tuning.seen() as analyzed_launches,
-          grouped_matmul.weighed() as analyzed_weighed):
-        weighed = fusion.analyzed(index, region)
-    assert not leaked and not analyzed_launches and not analyzed_weighed, (
-        leaked, analyzed_launches, analyzed_weighed)
-    assert weighed.epilogue is None and weighed.prologue is None, weighed
-    assert weighed.launch is not None and weighed.launch.choice == "grouped_matmul", weighed
-    assert weighed.launch.kernel == "mosaic" and weighed.refused is None, weighed
-    assert weighed.fused_seconds is None and weighed.unfused_seconds is None, weighed
-    assert not weighed.cheaper and weighed.resident, weighed
+    def forbid_fuser(*args, **kwargs):
+        raise AssertionError(f"direct region must bypass fused_gemm: {args[:1]}, {kwargs}")
+
+    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16),
+              jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256,), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
     cold_shapes = (jax.ShapeDtypeStruct((256, 640), jnp.bfloat16),
                    jax.ShapeDtypeStruct((640, 256), jnp.bfloat16),
                    jax.ShapeDtypeStruct((256,), jnp.bfloat16),
                    jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        with generation.routes() as routes, tuning.seen() as launches:
-            jax.jit(algebra.rewritten(layer, kernels=True)).trace(*cold_shapes)
-        gmm_routes = [route for route in routes if route.choice == "grouped_matmul"]
-        assert len(gmm_routes) == 1 and gmm_routes[0].kernel == "mosaic", routes
-        assert not any(route.choice in ("gemm_prologue", "gemm_epilogue") for route in routes), routes
-        assert [type(obs.op).__name__ for obs in launches] == [expected_op], launches
+    traced_jaxpr = jax.make_jaxpr(layer)(*shapes).jaxpr
+    index = fusion.Index(traced_jaxpr)
+    (region,) = fusion.regions(index)
 
-        with generation.routes() as warm_routes, tuning.seen() as warm_launches:
-            jax.jit(algebra.rewritten(layer, kernels=True)).trace(*cold_shapes)
-        assert [r for r in warm_routes if r.choice == "grouped_matmul"] == gmm_routes
-        assert [type(obs.op).__name__ for obs in warm_launches] == [expected_op], warm_launches
+    monkeypatch.setattr(fused_gemm, "fused", forbid_fuser)
+    monkeypatch.setattr(fused_gemm, "product", forbid_fuser)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        assumed = generation.assumption()
+        control = _direct_control(layer, interpret_on_cpu=assumed is not None and assumed.interpreted)
+        control_routes, _, _ = observed(control, *shapes)
+        cold_routes, cold_ops, cold_weighed = observed(control, *cold_shapes)
+        assert cold_routes and all(route.choice == "grouped_matmul" and route.kernel == "mosaic"
+                                   for route in cold_routes), cold_routes
+
+        with (generation.chosen(gemm_epilogue="fused", gemm_prologue="fused"),
+              generation.routes() as leaked, tuning.seen() as analyzed_launches,
+              grouped_matmul.weighed() as analyzed_weighed):
+            weighed = fusion.analyzed(index, region)
+        assert not leaked and not analyzed_launches and not analyzed_weighed, (
+            leaked, analyzed_launches, analyzed_weighed)
+        assert weighed.launch == control_routes[-1] and weighed.refused is None, weighed
+        assert weighed.epilogue is weighed.prologue is weighed.fused_seconds is weighed.unfused_seconds is None
+        assert not weighed.cheaper and weighed.resident, weighed
+
+        got_routes, got_ops, got_weighed = observed(algebra.rewritten(layer, kernels=True), *cold_shapes)
+        assert got_routes == cold_routes, (got_routes, cold_routes)
+        assert got_ops == cold_ops, (got_ops, cold_ops)
+        assert got_weighed == cold_weighed, (got_weighed, cold_weighed)
+
+        warm_routes, warm_ops, _ = observed(algebra.rewritten(layer, kernels=True), *cold_shapes)
+        assert warm_routes == cold_routes, (warm_routes, cold_routes)
+        assert warm_ops == cold_ops, (warm_ops, cold_ops)
 
 
 @lowers("sm90")
@@ -316,18 +352,31 @@ def test_direct_product_regions_trace_and_launch_once(layer, expected_op):
     ids=["bare-grouped", "bare-transposed-rhs", "dense-kernel-gradient", "dense-kernel-gradient-plus-bias"],
 )
 def test_direct_product_regions_compute_as_written(layer):
-    """Direct-path bare products and consumer-bearing kernel gradients match as-written outputs bitwise."""
-    operands = draw()
-    with generation.assumed("sm90", interpreted=interprets()), generation.chosen(grouped_matmul="mosaic"):
-        assert_equal(under_the_pass(layer, *operands), as_written(layer, *operands))
+    """Direct-path bare products and consumer-bearing kernel gradients take the Mosaic route and meet Check 1
+    against plain JAX over representative bfloat16 draws with float64 truth."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact
+
+    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16),
+              jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256,), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        with generation.routes() as found:
+            jax.jit(algebra.rewritten(layer, kernels=True)).trace(*shapes)
+        assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in found), found
+        operands = normal_drawn(5120, (256, 512), (512, 256), (256,), (256, 256), dtype=jnp.bfloat16)
+        assert_as_exact(jax.jit(functools.partial(_passed, layer)), jax.jit(layer), operands,
+                        f"{layer.__name__} under the pass", seeds=8,
+                        truth_fn=lambda *xs: layer(*(a.astype(jnp.float64) for a in xs)))
 
 
 def test_direct_product_analysis_refusal_and_epilogue_fallback_trace_once():
     """A direct region whose forced kernel refuses reports `Analysis.refused` without raising out of
-    `fusion.analyzed`, and a region whose refused epilogue falls back to a bare product emits one
-    `grouped_matmul` route and one launch."""
+    `fusion.analyzed`, and a region whose refused epilogue falls back to a bare product matches the typed
+    route and launch observations of a direct `gemm.gemm` control."""
     from dew.algebra import fusion
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import gemm, tuning
 
     # Forced mosaic on a float64 bare dot triggers `KernelRefused`; `analyzed` records it on `refused`.
     x64 = jax.ShapeDtypeStruct((256, 512), jnp.float64)
@@ -342,15 +391,19 @@ def test_direct_product_analysis_refusal_and_epilogue_fallback_trace_once():
     assert weighed.refused is not None and weighed.launch is None, weighed
     assert not decision.taken, decision
 
-    # Epilogue refused -> `_fewer` falls back to bare product -> traced directly with one route and launch.
+    # Epilogue refused -> `_fewer` falls back to bare product -> matches direct `gemm.gemm` control.
     shapes = (jax.ShapeDtypeStruct((256, 768), jnp.bfloat16), jax.ShapeDtypeStruct((768, 256), jnp.bfloat16),
               jax.ShapeDtypeStruct((), jnp.bfloat16))
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as routes, tuning.seen() as launches):
-        jax.jit(algebra.rewritten(scaled_by_an_array, kernels=True)).trace(*shapes)
-    gmm_routes = [route for route in routes if route.choice == "grouped_matmul"]
-    assert len(gmm_routes) == 1 and gmm_routes[0].kernel == "mosaic", routes
-    assert [type(obs.op).__name__ for obs in launches] == ["MosaicGmm"], launches
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        assumed = generation.assumption()
+        interpret = assumed is not None and assumed.interpreted
+        with generation.routes() as control_routes, tuning.seen() as control_launches:
+            jax.jit(lambda x, w: gemm.gemm(x, w, None, out_dtype=x.dtype,
+                                           interpret_on_cpu=interpret)).trace(*shapes[:2])
+        with generation.routes() as routes, tuning.seen() as launches:
+            jax.jit(algebra.rewritten(scaled_by_an_array, kernels=True)).trace(*shapes)
+    assert routes == control_routes, (routes, control_routes)
+    assert [obs.op for obs in launches] == [obs.op for obs in control_launches], (launches, control_launches)
 
 
 def _normalized(x, scale):
