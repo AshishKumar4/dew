@@ -213,7 +213,7 @@ def _rotate_memory(mem, cos_row, sin_row):
     `(1, 0)` on unturned or padded columns)."""
     swapped = _mm(mem, _swap_matrix(mem.shape[1]))
     base = mem * cos_row
-    return jnp.where(sin_row == 0.0, base, base + swapped * sin_row)
+    return jnp.where(jnp.broadcast_to(sin_row, mem.shape) == 0.0, base, base + swapped * sin_row)
 
 
 TURN_LOAD_SCALE = 4.0
@@ -233,6 +233,17 @@ def _chunk_weights(a, *, apart: int, load_scale: float | jax.Array):
             leaving, alpha_raw, alpha_raw * load_scale)
 
 
+def _gate_rows(weights, target):
+    """Zero rows of 2-D `target` `[C, W]` where 1-D `weights` `[C]` is zero, comparing in `target`'s 2-D
+    layout so Mosaic TPU sees no 1-D `i1` reshape or `(C, 1)` `i1` select (`layout.h:253`)."""
+    return jnp.where(jnp.broadcast_to(weights[:, None], target.shape) > 0.0, target, 0.0)
+
+
+def _gate_matrix(weight, target):
+    """Zero 2-D `target` `[P, N]` when scalar `weight` is zero, comparing in `target`'s 2-D layout."""
+    return jnp.where(jnp.broadcast_to(weight, target.shape) > 0.0, target, 0.0)
+
+
 def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax.Array = 1.0):
     """One chunk in fp32: `x` `[C, P]` already scaled by `dt`, `b` and `c`
     `[C, N]`, `a` `[C]` the per-step `A dt`, `state` `[P, N]` entering it.
@@ -240,11 +251,10 @@ def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax
     _, _, active, decay, entered_raw, entered, leaving, alpha_raw, alpha = _chunk_weights(
         a, apart=apart, load_scale=load_scale)
     gram = jnp.where(active, _mm(c, b.T), 0.0)
-    has_entered = (entered_raw > 0.0)[:, None]
-    c_entered = jnp.where(has_entered, c, 0.0)
-    state_read = jnp.where(has_entered, _mm(c_entered, state.T), 0.0)
+    c_entered = _gate_rows(entered_raw, c)
+    state_read = _gate_rows(entered_raw, _mm(c_entered, state.T))
     y = _mm(gram * decay, x) + entered[:, None] * state_read
-    carry_out = jnp.where(alpha_raw > 0.0, alpha * state, 0.0)
+    carry_out = _gate_matrix(alpha_raw, alpha * state)
     return y, carry_out + _mm(x.T, b * leaving[:, None])
 
 
@@ -260,23 +270,20 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     gram = jnp.where(active, _mm(c, b.T), 0.0)
     outer = jnp.where(active, _mm(dy, x.T), 0.0)
     dgram = outer * decay
-    has_leaving = (leaving > 0.0)[:, None]
-    written = jnp.where(has_leaving, _mm(x, dnext), 0.0)
-    has_entered = (entered_raw > 0.0)[:, None]
-    has_alpha = alpha_raw > 0.0
-    c_entered = jnp.where(has_entered, c, 0.0)
-    dy_entered = jnp.where(has_entered, dy, 0.0)
-    state_read = jnp.where(has_entered, _mm(c_entered, state.T), 0.0)
-    dc_carry = jnp.where(has_entered, entered[:, None] * _mm(dy_entered, state), 0.0)
+    written = _gate_rows(leaving, _mm(x, dnext))
+    c_entered = _gate_rows(entered_raw, c)
+    dy_entered = _gate_rows(entered_raw, dy)
+    state_read = _gate_rows(entered_raw, _mm(c_entered, state.T))
+    dc_carry = _gate_rows(entered_raw, entered[:, None] * _mm(dy_entered, state))
     dx = _mm((gram * decay).T, dy) + _mm(b * leaving[:, None], dnext.T)
     db = _mm(dgram.T, c) + written * leaving[:, None]
     dc = _mm(dgram, b) + dc_carry
     # Sum decaying chunk terms smallest-first in 8-row TPU-aligned tiles using unscaled `entered_raw` and
     # `alpha_raw` so dstate matches reverse tokenwise without `lax.rev` (unimplemented in Mosaic TPU
     # lowering) and never overflows `load_scale * dnext` before unscaling forked slots.
-    wdy = jnp.where(has_entered, dy_entered * entered_raw[:, None], 0.0)
+    wdy = _gate_rows(entered_raw, dy_entered * entered_raw[:, None])
     step = 8 if wdy.shape[0] % 8 == 0 else wdy.shape[0]
-    dstate = jnp.where(has_alpha, alpha_raw * dnext, 0.0)
+    dstate = _gate_matrix(alpha_raw, alpha_raw * dnext)
     for k in range(wdy.shape[0] - step, -1, -step):
         dstate = dstate + _mm(wdy[k:k + step].T, c_entered[k:k + step])
 
@@ -287,9 +294,10 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
                                   precision=programs.mosaic_tpu_fp32_precision())
     # Every step of the chunk feeds `acs` and the chunk's total alike, so what
     # reaches those two spreads back over the whole of `a` rather than a step.
-    dspread = dspread + jnp.where(entered_raw > 0.0, jnp.sum(dy_entered * state_read, axis=1) * entered,
-                                  0.0)[:, None]
-    carry_da = jnp.where(has_alpha, jnp.sum(dnext * state) * alpha, 0.0)
+    entered_da = jnp.broadcast_to((jnp.sum(dy_entered * state_read, axis=1) * entered)[:, None],
+                                  dspread.shape)
+    dspread = dspread + _gate_rows(entered_raw, entered_da)
+    carry_da = jnp.sum(_gate_matrix(alpha_raw, dnext * state)) * alpha
     da = jnp.sum(jnp.where(below, dspread, 0.0), axis=0) + carry_da
     return dx, db, dc, da, dstate
 
