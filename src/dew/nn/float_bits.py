@@ -407,7 +407,7 @@ def _bit_length(x: jax.Array) -> jax.Array:
     for width in ((32, 16, 8, 4, 2, 1) if x.dtype == jnp.uint64 else (16, 8, 4, 2, 1)):
         high = (x >> word(width)) != 0
         x = jnp.where(high, x >> word(width), x)
-        length = length + high.astype(jnp.int32)
+        length = length + jnp.where(high, width, 0).astype(jnp.int32)
     return length + (x != 0).astype(jnp.int32)
 
 
