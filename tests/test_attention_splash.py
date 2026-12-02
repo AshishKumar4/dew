@@ -30,6 +30,7 @@ from attention_oracle import (
     reference,
     value_and_grads,
 )
+from generation_support import COMPILES_FOR_TPU, INTERPRETS
 from gpu_flow import cells_of, run_cells
 from reference_error import (
     FEWEST_SEEDS,
@@ -133,6 +134,56 @@ def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dt
     segment_ids = packed_ids((300, 500, 100), (1000,), length=1024)
     structure = {"causal": True, "segment_ids": segment_ids, "live": segment_ids != 0}
     _on_par_on_a_tpu((2, 1024, 4, 128), None, dtype, structure, "the flash fallback", bias=bias.astype(dtype))
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_packed_bf16_template_step_compiles_on_libtpus_v5e():
+    """The 200-token T5-bias call, including dQ/dK/dV and bias gradients. An arbitrary scalar offset
+    into the packed span table cannot be a 4096-bit DMA; lower and compile, rather than interpreting it."""
+    from dew.nn.kernels import generation
+    from dew.training.ahead import compile_only_tpus
+
+    device = compile_only_tpus("v5e:1x1")[0]
+    mesh = jax.sharding.Mesh(np.asarray([device]), ("x",))
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    q = jax.ShapeDtypeStruct((1, 200, 2, 64), jnp.bfloat16, sharding=placed)
+    bias = jax.ShapeDtypeStruct((1, 2, 200, 200), jnp.bfloat16, sharding=placed)
+    ids = packed_ids((60, 90, 50), length=200)
+
+    def attend(q, k, v, bias):
+        return scaled_dot_product_attention(q, k, v, bias=bias, causal=True,
+                                            segment_ids=ids, implementation="template")
+
+    with generation.assumed("v5e"), jax.set_mesh(mesh):
+        jax.jit(with_gradients(attend)).trace(q, q, q, bias, q).lower(lowering_platforms=("tpu",)).compile()
+
+
+@INTERPRETS
+def test_packed_v5e_span_entries_keep_each_rows_document_and_each_heads_values():
+    """Two distinct span-table rows, three heads, a partial final key tile, and zero-padded queries.
+    Equal logits make each expected value the causal mean of this document only."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+
+    tokens, heads, width = 200, 3, 64
+    ids = packed_ids((60, 90, 47), (83, 113), length=tokens)
+    q = jnp.zeros((2, tokens, heads, width), jnp.bfloat16)
+    positions = np.arange(tokens)
+    # Each document, head and row is distinguishable; exact powers of two gate the means elsewhere.
+    rows = (np.arange(2)[:, None, None] * 16 + np.arange(heads)[None, None, :] * 4
+            + ids[:, :, None] + positions[None, :, None] % 2).astype(np.float32)
+    v = jnp.broadcast_to(jnp.asarray(rows[:, :, :, None], jnp.bfloat16), q.shape)
+    spans = template.spans(tokens, tokens, 2, causal=True, segment_ids=jnp.asarray(ids))
+    with generation.assumed("v5e", interpreted=True):
+        out = jax.jit(lambda q, v: attention_mosaic.forward(q, q, v, spans, None, interpret=True))(q, v)
+    expected = np.zeros_like(rows)
+    for b, doc in enumerate(ids):
+        for i in np.flatnonzero(doc):
+            keep = (doc == doc[i]) & (positions <= i)
+            expected[b, i] = rows[b, keep].mean(axis=0, dtype=np.float64)
+    np.testing.assert_array_equal(np.asarray(out)[ids != 0, :, 0],
+                                  np.asarray(jnp.asarray(expected, jnp.bfloat16))[ids != 0])
 
 
 ORACLE_CASES = {
