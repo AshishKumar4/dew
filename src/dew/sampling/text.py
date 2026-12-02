@@ -54,6 +54,8 @@ from dew.interop.weights import decoding_storage
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import program
 from dew.nn.kv_cache import (
+    RegroupedCall,
+    deferred_runs,
     gather_cache_rows,
     offloaded,
     on_device,
@@ -706,25 +708,56 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         return run(state, token[:, None], active[:, None])[0]
 
     def reindex(state: DecoderState, rows: jax.Array) -> DecoderState:
-        # The whole carry moves, the prediction states with it; a leaf left
-        # behind would hand a reparented row another row's history.
-        return dataclasses.replace(
-            jax.tree.map(lambda leaf: jnp.take(leaf, rows, axis=0),
-                         dataclasses.replace(state, cache={})),
-            cache=gather_cache_rows(state.cache, rows))
+        return _reindexed(state, rows)
+
+    regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None)
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
     if blocks is not None:
         made = DecodeOps(advance, reindex, run, record=blocks[0], draft=blocks[1], crosses=crossed,
-                         capacity=capacity)
+                         capacity=capacity, regrouped=regrouped)
     elif not depths or not exposed:
-        made = DecodeOps(advance, reindex, run, crosses=crossed, capacity=capacity)
+        made = DecodeOps(advance, reindex, run, crosses=crossed, capacity=capacity, regrouped=regrouped)
     else:
         made = DecodeOps(advance, reindex, run, *_drafting(model, params, pad_id), depths, crosses=crossed,
-                         capacity=capacity)
+                         capacity=capacity, regrouped=regrouped)
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
+
+
+def _reindexed(state: DecoderState, rows: jax.Array,
+               deferred: frozenset[tuple[str, ...]] = frozenset()) -> DecoderState:
+    """`state`'s rows gathered by `rows` (`DecodeOps.reindex`): the whole carry moves, the prediction states
+    with it, since a leaf left behind would hand a reparented row another row's history; the banks of the
+    scanned runs `deferred` names left for the call after it to gather (`regrouping`)."""
+    return dataclasses.replace(
+        jax.tree.map(lambda leaf: jnp.take(leaf, rows, axis=0), dataclasses.replace(state, cache={})),
+        cache=gather_cache_rows(state.cache, rows, deferred=deferred))
+
+
+def _regrouped(advance: strategies.Advance, state: DecoderState, rows: jax.Array, token: jax.Array,
+               active: jax.Array, *, rebuilding: bool) -> DecoderState:
+    """`DecodeOps.regrouped`: `advance(reindex(state, rows), token, active)`, a scanned run's bank gathered by
+    its layers as they step (`RegroupedCall`), every other leaf before, where the call's own trace shows each
+    such bank gathered so, once, by its run. Elsewhere the two run apart: where the rows change their count
+    (a bank's shape the scan carries), a bank lies in host memory, a row may rebuild its caches from its
+    history (`rebuilding`, which reads the gathered cache), or the stack reads its banks otherwise (its
+    layers unrolled; a loop's passes, which read their banks under other runs' names or the step's entered
+    cache again)."""
+    deferred = deferred_runs(state.cache)
+    if not deferred or rows.shape[0] != state.logits.shape[0] or (rebuilding and state.tokens is not None):
+        return advance(_reindexed(state, rows), token, active)
+    gathered = _reindexed(state, rows, deferred)
+    # Which runs gather their banks in this call, from its abstract trace alone.
+    with RegroupedCall(rows) as probe:
+        jax.eval_shape(lambda gathered: advance(gathered, token, active), gathered)
+    if sorted(probe.taken) != sorted(deferred):
+        return advance(_reindexed(state, rows), token, active)
+    with RegroupedCall(rows) as regroup:
+        stepped = advance(gathered, token, active)
+    assert regroup.taken == probe.taken, (probe.taken, regroup.taken)
+    return stepped
 
 
 type _Answer = jax.Array | tuple[jax.Array, jax.Array]

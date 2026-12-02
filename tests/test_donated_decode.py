@@ -5,6 +5,7 @@ loop), each launch updates its state in place where the program holds it and the
 (row 14174)."""
 
 import functools
+import math
 from typing import Literal, NamedTuple
 
 import jax
@@ -217,8 +218,9 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
     states each call and cut apart after (row 14219), the launch taking its layer's slice as its operand,
     over rows a search regroups (`regrouped`) or not. An unrolled layer steps its state in place where its
     `holder` holds it, or over rows a search regroups, on the rows it gathered, writing its next state apart
-    into the buffer the loop carries. The program copies no such state, but a scanned run's bank a search
-    regroups: its loop copies the whole bank, once a step a run (row 14271, open)."""
+    into the buffer the loop carries. The program copies no such state, a scanned run's bank a search
+    regroups among them: each layer gathers its own slice as it steps (row 14271), so no program value holds
+    a whole bank's rows gathered, which a copy relocated into a gather would."""
     (module,) = executable.runtime_executable().hlo_modules()
     launches, copies = _steps(module, (rows, *STATE[1:]), holder=holder)
     assert len(launches) == steps, (launches, copies)
@@ -226,11 +228,28 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
         assert all(launch.in_place for launch in launches), launches
     elif not regrouped:
         assert all(launch.held for launch in launches), launches
-    banks = [shape for _, shape in copies if len(shape) == len(STATE) + 1]
-    if scanned and regrouped:
-        assert len(copies) == len(banks) == steps, copies
-    else:
-        assert not copies, copies
+    assert not copies, copies
+    if scanned:
+        # Inside the loop's steps (the widening of a prompt's row into its beams, before them, aside), no
+        # gather, alone or a fusion's root, of as many states as the run's bank holds, in any layout.
+        every = list(hlo.instructions(module))
+        roots = {op.computation: op.opcode for op in every if op.root}
+        calls = {op.computation: set() for op in every}
+        for op in every:
+            calls[op.computation].update(op.called)
+        stepping = {called for op in every if op.opcode == 'while' and op.entry for called in op.called}
+        while grown := {inner for outer in stepping for inner in calls.get(outer, ())} - stepping:
+            stepping |= grown
+        bank = max(math.prod(op.proto.shape.dimensions) for op in every
+                   if tuple(op.proto.shape.dimensions)[-len(STATE):] == (rows, *STATE[1:]))
+
+        def gathers(op) -> bool:
+            return op.opcode == 'gather' or (op.opcode == 'fusion'
+                                             and any(roots.get(called) == 'gather' for called in op.called))
+
+        gathered = [op.name for op in every if op.computation in stepping and gathers(op)
+                    and math.prod(op.proto.shape.dimensions) >= bank]
+        assert not gathered, gathered
 
 
 def _decode_module(target: str, delta_decode: str):
@@ -433,9 +452,9 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, st
     state, where a launch writing the next state apart had the loop's carry copy it back, 4 MiB a layer a step
     (row 14174). The loop's start is the state its prefill made, read once a request. A beam's step
     (`Beam`, a prompt's `width` beams each a row: `strategies._beam_search`) steps the rows it gathered from
-    their parents: scanned, on its layer's slice of the run's bank in place, the loop copying the whole bank
-    once a step (row 14271, open); unrolled, each layer's next state written apart into the loop's carry,
-    copying none."""
+    their parents: scanned, each layer gathering its slice of the run's bank and stepping it in place, the
+    loop copying none of it (row 14271); unrolled, each layer's next state written apart into the loop's
+    carry, copying none."""
     model = _hybrid(**PERIOD)
     mesh = _device('sm90')
     whole = NamedSharding(mesh, PartitionSpec())
