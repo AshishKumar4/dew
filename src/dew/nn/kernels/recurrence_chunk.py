@@ -55,9 +55,9 @@ from dew.nn.precision import (
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
     HEADS,
-    explicit_placement,
     grouped_heads,
     manual_map,
+    placed_like,
     rows_like,
     rows_spec,
     shard_shapes,
@@ -491,8 +491,7 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
         read = recurrence_output(out.astype(norm.read_in or work))
         normalized = recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype,
                                        axes=HEADS)
-        placed = explicit_placement(jax.typeof(out))
-        return normalized if placed is None else jax.sharding.reshard(normalized, placed)
+        return placed_like(normalized, out)
 
     # The forward's kernel chosen once, its route reported once, whichever rule traces it.
     forward = kernel_of('forward')
