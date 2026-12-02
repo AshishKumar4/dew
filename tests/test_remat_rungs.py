@@ -13,7 +13,6 @@ rung."""
 import dataclasses
 import functools
 import itertools
-from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -27,10 +26,10 @@ from model_support import attending, float64_twin, floating_gradient, stacked, s
 from reference_error import assert_as_exact, dew_path
 from tool_support import load
 
-from dew.nn import hyper_connections
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dit import TextContext
+from dew.nn.hyper_connections import HyperConnection
 from dew.nn.protocols import Recomputing
 from dew.registry import models
 
@@ -290,8 +289,17 @@ RELEASE_SEEDS = 8
 armada's CPU."""
 
 
+def _exact_combs(next_fun, args, kwargs, context):
+    """Each hyper-connection site's comb (`HyperConnection.comb`) formed past float64 (`_exact_comb`), at its
+    own setting, every other call of a module's as it is (`flax.linen.intercept_methods`)."""
+    if isinstance(context.module, HyperConnection) and context.method_name == "comb":
+        spec = context.module.spec
+        return _exact_comb(*args, spec.hc_sinkhorn_iters, spec.hc_eps)
+    return next_fun(*args, **kwargs)
+
+
 def _exact_comb(logits, iters: int, eps: float):
-    """`hyper_connections.stochastic_comb` of float64 `logits` `[..., H, H]` as real numbers: each row's
+    """`HyperConnection.comb` of float64 `logits` `[..., H, H]` as real numbers: each row's
     softmax plus `eps` and the `iters` alternating normalisations taken in mpmath at COMB_DIGITS on the host,
     its value and its pullback (the unrolled iterations' exact reverse derivative) each rounded to float64
     once (ledger 1864: at the release's setting a layer of copied streams takes its comb logits' gradient
@@ -389,7 +397,7 @@ def test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does():
     variables, top, record, twin, wide = _against_its_twin(source.model, source.variables)
 
     def truth(*drawn):
-        with mock.patch.object(hyper_connections, "stochastic_comb", _exact_comb):
+        with nn.intercept_methods(_exact_combs):
             return _stepped(twin, wide, drawn, method="logits")
 
     assert_as_exact(lambda *drawn: _stepped(top, variables, drawn, method="logits"),

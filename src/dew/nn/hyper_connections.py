@@ -215,12 +215,6 @@ def sinkhorn(comb, iters: int, eps: float):
     return jax.lax.fori_loop(0, iters - 1, normalized, comb)
 
 
-def stochastic_comb(logits, iters: int, eps: float):
-    """A site's comb from its logits `[..., H, H]`: each row's softmax plus `eps`, normalised alternately
-    `iters` times (`sinkhorn`): the module's `comb`."""
-    return sinkhorn(jax.nn.softmax(logits, axis=-1) + eps, iters, eps)
-
-
 def mix_streams(post, comb, output, streams):
     """Write the sublayer's output into every stream over the mixed residual.
 
@@ -290,9 +284,15 @@ class HyperConnection(nn.Module):
         logits = mixes[..., 2 * hc :].reshape(*mixes.shape[:-1], hc, hc) * scale[2] + base[2 * hc :].reshape(
             hc, hc
         )
-        comb = stochastic_comb(logits, spec.hc_sinkhorn_iters, spec.hc_eps)
+        comb = self.comb(logits)
         # SenseNova's mix reads stream k from row k: its transpose is the `[from, to]` mix.
         return pre, post, jnp.swapaxes(comb, -1, -2) if spec.hc_mix_transposed else comb
+
+    def comb(self, logits):
+        """The site's comb from its logits `[..., H, H]`: each row's softmax plus `hc_eps`, normalised
+        alternately `hc_sinkhorn_iters` times (`sinkhorn`), the module's `comb`, a call of its own."""
+        spec = self.spec
+        return sinkhorn(jax.nn.softmax(logits, axis=-1) + spec.hc_eps, spec.hc_sinkhorn_iters, spec.hc_eps)
 
 
 def stream_mixes(streams, fn, norm_eps: float):
