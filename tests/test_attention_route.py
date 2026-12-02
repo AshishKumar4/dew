@@ -1114,7 +1114,9 @@ def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
           generation.routes() as routes):
         jax.make_jaxpr(both)(q, k, k)
         forward, backward = observed
-        assert forward.config == forward.op.completed(forward.arguments, pin)
+        # The pin's completed tiles: the mode `completed` binds at the call (`Tiles.mode`) is no tile
+        # (`tuning_config`), as the launch's observed config holds none.
+        assert forward.config == forward.op.tuning_config(forward.op.completed(forward.arguments, pin))
     assert isinstance(backward.op, attention_mosaic.MosaicBackward)
     assert prepared == [(), ("mosaic",)]
 

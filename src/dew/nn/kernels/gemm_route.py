@@ -134,10 +134,12 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:
-    """Whether `hooked`'s Mosaic launch keeps `plain`'s family, residency, decode orientation/splits,
-    scheduled wave count, and ring depth on multi-wave calls: pulling a multi-side epilogue into a
+    """Whether `hooked`'s Mosaic launch keeps `plain`'s family, decode orientation/splits and scheduled wave
+    count, and on multi-wave calls its residency and ring depth: pulling a multi-side epilogue into a
     compute-bound GEMM collapses Hopper's 128x256 s4 tile to 128x64 or 128x128 s3, multiplying waves and
-    cutting tensor activity to 41-47% (M-NG-48d, M-NG-56b, M-FS-55)."""
+    cutting tensor activity to 41-47% (M-NG-48d, M-NG-56b, M-FS-55). A call of one wave runs every tile at
+    once at either residency, so fewer programs a multiprocessor cost it nothing (an A100's paired input
+    gradient's `_added` epilogue: 64x64x32 s4 at four programs plain, two hooked, a dozen tiles)."""
     from dew.nn.kernels.templates.gemm import tiling
 
     mosaic = grouped_matmul.MOSAIC.name
@@ -156,14 +158,14 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
             return False
     if not (isinstance(p_tile, tiling.Tiles) and isinstance(h_tile, tiling.Tiles)):
         return False
-    if (h_tile.family != p_tile.family or h_tile.programs < p_tile.programs
-            or h_tile.swapped != p_tile.swapped or h_tile.splits < p_tile.splits):
+    if h_tile.family != p_tile.family or h_tile.swapped != p_tile.swapped or h_tile.splits < p_tile.splits:
         return False
     p_waves, p_area = _tile_waves(plain, p_ba, p_tile)
     h_waves, h_area = _tile_waves(hooked, h_ba, h_tile)
     if h_waves > p_waves:
         return False
-    return p_waves <= 1 or h_tile.stages >= p_tile.stages or h_area > p_area
+    return p_waves <= 1 or (h_tile.programs >= p_tile.programs
+                            and (h_tile.stages >= p_tile.stages or h_area > p_area))
 
 
 def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
