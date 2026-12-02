@@ -2138,10 +2138,9 @@ class StepPhases(Forwarding):
         that reads it next (`carried`): held apart a share (`apart`) where the phase's reads are its
         share's alone, its position no other process count's (`dew._position.translates`)."""
         members = self._shared[phase]
-        if members:
-            own = reader.get_state() if isinstance(reader, Checkpointable) else None
-            shared = own is not None and _position.translates(
-                own if isinstance(own, bytes) else json.dumps(own).encode())
+        own = reader.get_state() if members and isinstance(reader, Checkpointable) else None
+        shared = own is not None and _position.translates(
+            own if isinstance(own, bytes) else json.dumps(own).encode())
         for member, corpus in members.items():
             self._carried[corpus] = [frontier.left() for (_, held), frontier in self._trained.items()
                                      if held == member]
