@@ -219,13 +219,16 @@ def test_a_regrouped_step_is_its_reindex_and_advance_exactly(kind):
     traced, depth = [], [0]
 
     def counted(next_fun, args, kwargs, context):
-        if context.module.parent is None and not depth[0]:
+        # The model's own call, its path the root's, outermost (its methods calling each other aside, and
+        # its setup, which every call runs).
+        outer = not context.module.path and context.method_name != "setup"
+        if outer and not depth[0]:
             traced.append(context.method_name)
-        depth[0] += context.module.parent is None
+        depth[0] += outer
         try:
             return next_fun(*args, **kwargs)
         finally:
-            depth[0] -= context.module.parent is None
+            depth[0] -= outer
 
     with flax.linen.intercept_methods(counted):
         jax.make_jaxpr(lambda state: ops.regrouped(state, parents[0], jnp.zeros(4, jnp.int32), actives[0]))(
