@@ -29,10 +29,10 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew import _cache, _facts, communicators
-from dew._code import op_provenance, provenance_code
+from dew._code import op_provenance
 from dew._devices import deterministic_ops_requested, deviceless, xla_flag
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import assemblers, lowerings
+from dew.nn.kernels.templates import lowerings, verdicts
 from dew.nn.kernels.templates.assembled import (
     MOSAIC_TARGET,
     SERIALIZED,
@@ -846,7 +846,7 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             except jax.errors.JaxRuntimeError as error:
                 _uncertified_launch(key, each.op, each.config, error)
                 continue
-            # Its verdict stored by its tree's key and, compiled here, its kernels' (`_lowered_verdict_key`).
+            # Its verdict stored by its tree's key and, compiled here, its kernels' (`verdicts.lowered_key`).
             stored = (each.stored,) if read else (each.stored, lowered)
             spilling = _kept_certification(key, each.op, each.config, each.reverse, kernels, stored,
                                            each.device, read=read).refused
@@ -1019,7 +1019,8 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     a launch Mosaic refuses as it lowers (a block past its shared memory) raises here as its program's
     lowering would. Once a process, by launch (`certifications`), and once a compile target a
     machine: each verdict, an accepted config's and a refused one's, is stored beside the kernel picks
-    (`_verdict_key`, `verdict_target`), so a warm start traces and compiles nothing to certify."""
+    (`verdicts.launch_key`, `verdicts.verdict_target`), so a warm start traces and compiles nothing to
+    certify."""
     device = _certifying_device()
     if device is None or arguments.arguments.get("interpret"):
         return ()
@@ -1038,8 +1039,8 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
             _progressed(key)
         return held.refused
     provenance = op_provenance(op, arguments.arguments)
-    target = verdict_target(device)
-    stored = _verdict_key(key[0], config, reverse, provenance, target)
+    target = verdicts.verdict_target(device)
+    stored = verdicts.launch_key(key[0], config, reverse, provenance, target)
     verdict = None if stored is None else tuning.stored_verdict(target, stored)
     if isinstance(verdict, dict):
         return _kept_certification(key, op, config, reverse, verdict, (), device, read=True).refused
@@ -1061,7 +1062,7 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
         aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         return ()
     def lowered_here() -> tuple[dict, str | None, bool]:
-        # Its verdict where its kernels' was stored however their Dew tree named it (`_lowered_verdict_key`),
+        # Its verdict where its kernels' was stored however their Dew tree named it (`verdicts.lowered_key`),
         # stored by this tree's key too, so its next start reads it tracing nothing.
         lowered, modules, lowered_key = _lowered_launch(op, arguments, config, device, reverse)
         verdict = None if lowered_key is None else tuning.stored_verdict(target, lowered_key)
@@ -1130,7 +1131,7 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
         kernels = judged[1](kernels)
     for each in stored:
         if each is not None:
-            tuning.store_verdict(verdict_target(device), each, kernels)
+            tuning.store_verdict(verdicts.verdict_target(device), each, kernels)
     found = Certification(type(op).__name__, config, reverse, kernels, read, device)
     with _GUARD:
         found = _CERTIFIED.setdefault(key, found)
@@ -1144,91 +1145,6 @@ def _progressed(key: tuple) -> None:
     """A launch certified at a config that holds (`key`): its settle's misses past it stepped."""
     if (settlement := _SETTLING.get()) is not None:
         settlement.certified(key)
-
-
-def verdict_target(device) -> str:
-    """The compile target whose verdicts a certification on `device` stores and reads
-    (`tuning.stored_verdict`): its generation (`generation.device_target`), which names what the assembler
-    builds a launch's kernels for, the verdict's one hardware input. An H100, a GH200 and a compile-only H100
-    share sm90's, so a build certifying for a compile-only GPU stores the verdicts a run on its GPU reads,
-    where by GPU model a GH200's run read none of them (row 6717)."""
-    return generation.device_target(device).generation
-
-
-def _lowered_verdict_key(calls) -> str | None:
-    """What decides a lowered launch's certification on a GPU model, as its stored verdict's key once it has
-    lowered (`tuning.stored_verdict`): each Mosaic GPU and Pallas-Triton kernel it compiles, by its name, its
-    IR's digest and its config, the installed JAX, jaxlib and CUDA plugins, whose compiler assembles them (the
-    Pallas lowering cache's seal), the assemblers of its kernels' kinds (`assemblers.named`: another ptxas's
-    spills and serialized products are another verdict, row 10782), and the environment a
-    kernel's compile reads (that cache's policy); the store's file names the GPU model. Its kernels decide its
-    verdict, not the Dew tree that lowered them: a tree whose own key (`_verdict_key`) finds none, an edit's
-    anywhere outside them, lowers the launch and reads its verdict, compiling nothing (row 8650: 23 of an
-    edited tree's 51 seconds certifying a hybrid decoder's step ahead, FS-8650-SPLIT). None where the
-    installation has no seal, its kernels' IR read and hashed for none (row 12009), or an assembler is
-    unknown."""
-    def stated() -> tuple | None:
-        kernels = sorted((call.kind, call.name, hashlib.sha256(call.ir).hexdigest(), call.config)
-                         for call in calls if call.kind in ("mosaic_gpu", "triton"))
-        if (assembling := assemblers.named({kind for kind, *_ in kernels})) is None:
-            return None
-        return "lowered", assembling, _verdict_fields(), kernels
-
-    return _sealed_key(stated)
-
-
-def stored_key(provenance: frozenset[str] | None, *fields) -> str | None:
-    """What decides a stored launch decision (`attention_mosaic_derivation._choice_key`) for a compile
-    target before it traces: its code (`dew._code.provenance_code`: an edit of it invalidates the stored
-    entry), the installed JAX, jaxlib and CUDA plugins, whose Mosaic GPU and XLA lower and compile it (the
-    Pallas lowering cache's seal of them), caller-specific `fields`, and the environment a kernel's lowering
-    and compile read (that cache's policy). None where the installation has no seal (an edited or a source
-    install of JAX), whose code no key states: decisions are not stored."""
-    return _sealed_key(lambda: (provenance_code(__name__, provenance), *fields))
-
-
-def _sealed_key(stated: Callable[[], tuple | None]) -> str | None:
-    """A stored decision's key in the installation's sealed frame, the one owner of it (`stored_key`'s, a
-    verdict's, row 11653): what `stated()` gives (its head, its code's provenance or what names its kind,
-    then its fields) beside the installed JAX, jaxlib and CUDA plugins (the Pallas lowering cache's seal of
-    them) and the environment a kernel's lowering and compile read (that cache's policy); None where the
-    installation has no seal, `stated` called only where it has one (row 12009), or where `stated` gives
-    None."""
-    from jax._src.pallas.mosaic_gpu.lowering_cache import _keyed_environment
-    from jax._src.pallas.mosaic_gpu.lowering_cache_seal import seal
-
-    installed = seal().digest
-    if installed is None or (state := stated()) is None:
-        return None
-    head, *fields = state
-    keyed = [head, installed.hex(), *fields, _keyed_environment()]
-    return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
-
-
-def _verdict_key(identity: str, config: Hashable, reverse: bool, provenance: frozenset[str] | None,
-                 target: str) -> str | None:
-    """What decides a launch's certification for a compile target (`verdict_target`'s `target`,
-    `tuning.stored_verdict`) before it traces: its code's provenance, as a stored decision's
-    (`stored_key`), what a stored verdict states (`_verdict_fields`), and a CUDA target's assemblers of
-    either kind of kernel its launch may compile (`assemblers.named`); another target's names none, a TPU's
-    read on an install with no Mosaic GPU binding. Each is read only where the installation is sealed; None
-    where it is not or an assembler is unknown."""
-    from dew.nn.kernels.tuning import encoded
-
-    def stated() -> tuple | None:
-        kinds = ("mosaic_gpu", "triton") if generation.capability(target) else ()
-        if (assembling := assemblers.named(kinds)) is None:
-            return None
-        return (provenance_code(__name__, provenance), assembling, _verdict_fields(), identity,
-                encoded(config), reverse)
-
-    return _sealed_key(stated)
-
-
-def _verdict_fields() -> list[str]:
-    """What a stored verdict states of a kernel, its `Binary`'s fields: a field added keys every verdict
-    afresh, where one stored before it decoded without it (row 11796: `Binary.spilled`)."""
-    return [field.name for field in dataclasses.fields(Binary)]
 
 
 def certifications() -> tuple[Certification, ...]:
@@ -1311,7 +1227,7 @@ def _lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable, d
                     ) -> tuple[jax.stages.Lowered, dict, str | None]:
     """`op`'s launch of `arguments` at `config` lowered alone, certified for `device` (as reverse mode runs it
     where `reverse`), beside its kernels' modules (a Triton call's config) by name, and their verdict's key
-    (`_lowered_verdict_key`)."""
+    (`verdicts.lowered_key`)."""
     from dew.nn.kernels.options import owned_program
     from dew.nn.programs import meshless
 
@@ -1371,7 +1287,7 @@ def _certification_name(op: str, identity: str, config: Hashable, reverse: bool)
 
 def _lowered_kernels(lowered: jax.stages.Lowered) -> tuple[dict, str | None]:
     """A certification's lowered launch's Mosaic GPU and Pallas-Triton kernels' modules (a Triton call's
-    config) by name, and their verdict's key (`_lowered_verdict_key`). A Mosaic GPU kernel compiled alone is
+    config) by name, and their verdict's key (`verdicts.lowered_key`). A Mosaic GPU kernel compiled alone is
     the one its program loads (Mosaic compiles a module once a process). A Pallas-Triton kernel compiles again
     with each executable, the same kernel the same binary: read here too, its call's config its identity, so
     its derivation steps a spilling config at trace as a Mosaic launch's does (an H100's float32 attention
@@ -1382,7 +1298,7 @@ def _lowered_kernels(lowered: jax.stages.Lowered) -> tuple[dict, str | None]:
     calls = kernel_calls(lowered, unrun=True)
     modules = kernel_modules(calls) | {name: call.config for name, call in
                                        kernel_bodies(call for call in calls if call.kind == "triton").items()}
-    return modules, _lowered_verdict_key(calls)
+    return modules, verdicts.lowered_key(calls)
 
 
 def awaiting() -> tuple | None:
@@ -2349,10 +2265,10 @@ def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stage
 def _held(found: list, program: jax.stages.Lowered) -> None:
     """Each config `found` refuses (a compile's misses of `program`'s kernels, `_misses_of`'s form: each
     refusal its launch's identity and config, the launch the one its call ran, `called`) stored as that
-    launch's certification verdict (`_verdict_key`, in the mode it traced in), as `certified` stores its own,
-    whatever other config a kernel of one body shares its name with (`named`): the program's compile is the
-    authority, its kernels the bodies that run, so its refusal replaces an alone compile's acceptance, which
-    no later process compiles again to write back (`certified` reads a stored verdict first). A later
+    launch's certification verdict (`verdicts.launch_key`, in the mode it traced in), as `certified` stores
+    its own, whatever other config a kernel of one body shares its name with (`named`): the program's compile
+    is the authority, its kernels the bodies that run, so its refusal replaces an alone compile's acceptance,
+    which no later process compiles again to write back (`certified` reads a stored verdict first). A later
     process's derivation refuses the config at trace, no program compiled and relowered to learn it again (LF-
     PROMO3: a warm start walked the 4B's whole step-down again, 375 of its 577 s)."""
     from dew.nn.kernels import tuning
@@ -2362,17 +2278,17 @@ def _held(found: list, program: jax.stages.Lowered) -> None:
     if device is None:
         return
     modules = kernel_modules(kernel_calls(program, unrun=True))
-    verdicts: dict[tuple[str, Hashable, bool, frozenset[str] | None], dict[str, tuple[str, Binary]]] = {}
+    refusals: dict[tuple[str, Hashable, bool, frozenset[str] | None], dict[str, tuple[str, Binary]]] = {}
     for refusal, binary, launch in found:
         if refusal is None or launch is None:
             continue
         identity, config = refusal
         name = launch_name(binary.kernel, binary.launch)
-        verdicts.setdefault((identity, config, launch.reverse, launch.provenance), {})[name] = (
+        refusals.setdefault((identity, config, launch.reverse, launch.provenance), {})[name] = (
             modules.get(name, ""), binary)
-    target = verdict_target(device)
-    for (identity, config, reverse, provenance), kernels in verdicts.items():
-        if (key := _verdict_key(identity, config, reverse, provenance, target)) is not None:
+    target = verdicts.verdict_target(device)
+    for (identity, config, reverse, provenance), kernels in refusals.items():
+        if (key := verdicts.launch_key(identity, config, reverse, provenance, target)) is not None:
             tuning.store_verdict(target, key, kernels)
 
 

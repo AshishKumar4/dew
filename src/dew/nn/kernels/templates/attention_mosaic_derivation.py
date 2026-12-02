@@ -11,7 +11,7 @@ import tokamax
 
 from dew._code import op_provenance
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import band, cost, mosaic, report, resources, swizzling
+from dew.nn.kernels.templates import band, cost, mosaic, report, resources, swizzling, verdicts
 from dew.nn.kernels.templates.attention import Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
@@ -128,13 +128,13 @@ def _priced(target: generation.GpuTarget) -> generation.GpuTarget:
 def _choice_key(op, ba: tokamax.BoundArguments, candidates: tuple[Tiles, ...] | tuple[BackwardTiles, ...],
                 target: generation.GpuTarget) -> str | None:
     """What decides `op`'s priced choice among `candidates` on `target` (`tuning.stored_choice`: a
-    forward's consumer count, a backward's one launch or two), keyed through `report.stored_key`; None where
+    forward's consumer count, a backward's one launch or two), keyed through `verdicts.stored_key`; None where
     the installation has no seal. Every fact `cost.launch_seconds` reads of `target` keys it: a
     multiprocessor's rates and the whole device's (its memory's among them), and its paths' latencies."""
     rates, device = (cost.rates(target, device=on_device)._asdict() for on_device in (False, True))
     latencies = (target.kernel_step_seconds, target.product_latency, target.barrier_seconds,
                  target.copy_latency)
-    return report.stored_key(
+    return verdicts.stored_key(
         op_provenance(op, ba.arguments), report._identity(op, ba, target), target.generation,
         target.device_kind, target.multiprocessors, target.launch_seconds, rates, device, latencies,
         tuning.encoded(candidates))

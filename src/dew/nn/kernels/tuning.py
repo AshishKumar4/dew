@@ -1692,8 +1692,8 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
 
 def _verdicts_path(target: str) -> str:
     """The store of the certification verdicts of kernels assembled for `target` (a generation,
-    `report.verdict_target`), beside the GPU models' picks (`kernel_picks_path`), or in a directory a block
-    names (`verdicts_kept_in`): verdicts alone, each by what decides its compile (`report._verdict_key`),
+    `verdicts.verdict_target`), beside the GPU models' picks (`kernel_picks_path`), or in a directory a block
+    names (`verdicts_kept_in`): verdicts alone, each by what decides its compile (`verdicts.launch_key`),
     where the picks are measured timings. An H100's, a GH200's and a compile-only H100's alike (row 6717).
     Read and written under deterministic ops too, which keep no picks (`dew._cache.keeps_picks`): a verdict
     is what the assembler said of a compile, the same in every process alike in what its key states, the
