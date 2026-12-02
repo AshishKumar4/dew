@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- The native grouped kernel-gradient certificate checks fp32 promotions at the launch’s actual
+  row boundaries, including Hopper groups that start between 64-row blocks.
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
 - A memory learned at test time a mini-batch at a time is its own chunked form,
