@@ -31,24 +31,22 @@ def suite_maps(checkout: Path, tmp_path: Path) -> list[list[str]]:
     return maps
 
 
-def test_every_map_of_cis_suite_runs_on_the_cpus_its_tasks_are_pinned_to(tmp_path):
-    """CI's suite gate (tools/ci/suite.sh) runs every armada job it sends on the CPUs .armada.json pins its
-    tasks to (task.cpu): its multi-host gangs as its suite does, as a CPU's arithmetic is its own (2026-11-10:
-    tasks of maps that named no CPU landed on AMD 25/1 x86-64-v3 hosts, where a dense sum and a float64 rsqrt
-    round apart from the pinned models'); and a checkout that pins none names none."""
-    cpu = json.loads((ROOT / ".armada.json").read_text())["task"]["cpu"]
-    pinned = ",".join(f"{each['vendor']}/{each['family']}/{each['model']}"
-                      for each in ([cpu] if isinstance(cpu, dict) else cpu))
-    maps = suite_maps(ROOT, tmp_path / "pinned")
-    assert all(f"--cpu={pinned}" in words for words in maps), maps
-    # A checkout of the same tools whose .armada.json pins no CPU.
-    unpinned = tmp_path / "unpinned"
-    shutil.copytree(ROOT / "tools", unpinned / "tools")
-    (unpinned / "tests").mkdir()
-    shutil.copy(ROOT / "tests/test_multihost.py", unpinned / "tests/test_multihost.py")
-    shutil.copy(ROOT / ".python-version", unpinned / ".python-version")
-    config = json.loads((ROOT / ".armada.json").read_text())
-    del config["task"]["cpu"]
-    (unpinned / ".armada.json").write_text(json.dumps(config))
-    maps = suite_maps(unpinned, tmp_path / "unpinned-calls")
+def test_every_map_of_cis_suite_runs_on_the_cpus_a_pin_names_and_dews_names_none(tmp_path):
+    """CI's suite gate (tools/ci/suite.sh) runs every armada job it sends, its multi-host gangs too, on the
+    CPUs a checkout's .armada.json pins its tasks to (task.cpu), where it pins any; Dew's pins none (owner,
+    2026-12-02: a GPU/TPU library's CI is held by no CPU model), so its maps name none."""
+    assert "cpu" not in json.loads((ROOT / ".armada.json").read_text())["task"]
+    maps = suite_maps(ROOT, tmp_path / "dew")
     assert not any(word.startswith("--cpu") for words in maps for word in words), maps
+    # A checkout of the same tools whose .armada.json pins two classes.
+    pinned = tmp_path / "pinned"
+    shutil.copytree(ROOT / "tools", pinned / "tools")
+    (pinned / "tests").mkdir()
+    shutil.copy(ROOT / "tests/test_multihost.py", pinned / "tests/test_multihost.py")
+    shutil.copy(ROOT / ".python-version", pinned / ".python-version")
+    config = json.loads((ROOT / ".armada.json").read_text())
+    config["task"]["cpu"] = [{"vendor": "AuthenticAMD", "family": 25, "model": 17},
+                             {"vendor": "AuthenticAMD", "family": 26, "model": 17}]
+    (pinned / ".armada.json").write_text(json.dumps(config))
+    maps = suite_maps(pinned, tmp_path / "pinned-calls")
+    assert all("--cpu=AuthenticAMD/25/17,AuthenticAMD/26/17" in words for words in maps), maps
