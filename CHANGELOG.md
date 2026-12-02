@@ -21,6 +21,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - Grouped Mosaic GEMM reuses the bound hook’s side-order check across tile candidates and pins.
 - K-major blockwise FP8 bank quantization no longer repacks the already-transposed codes into a
   second full-size buffer.
+- Mosaic attention certification now distinguishes the same forward tile run with different
+  scale-decision or rewalk modes. Identical configured walks still share assembler evidence.
+
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
 - A Blackwell GEMM can stage byte outputs in chunks that fit its 64-column accumulator reads.
