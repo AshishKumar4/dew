@@ -1245,6 +1245,7 @@ def _compiled(
         records,
         batch,
         held_out=held_out,
+        stored=all(source.supports("indexed") for _, source in _leaves(train)),
         counts=counts,
         validation_counts=validation_counts,
         plan=plan,
