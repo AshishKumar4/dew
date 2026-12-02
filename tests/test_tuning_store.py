@@ -214,6 +214,7 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
         assert wide not in measured.keyed.autotuning_configs and wide not in unchunked.admission.programs
         assert measured.admission.programs.keys() == different.admission.programs.keys()
         assert len({tuning._distinct_key(c) for c in (measured, different, unchunked)}) == 1
+        completed = rebuilt.op.completed(rebuilt.arguments, wide)
         signature = measured.admission.programs[wide]
         timing = dataclasses.replace(_timed(1.0), metadata={"program": signature})
         _merged_pick(target.device_kind, measured.keyed, tuning.Timings({wide: timing}))
@@ -221,10 +222,10 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
         assert key == tuning._launch_key(rebuilt.keyed)
         _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved})
         with tuning.reading():
-            assert rebuilt.op.taken(rebuilt.arguments) == wide
-            assert different.op.taken(different.arguments) != wide
+            assert rebuilt.op.taken(rebuilt.arguments) == completed
+            assert different.op.taken(different.arguments) != completed
         assert tuning._settle([measured, rebuilt], measurer=None) == 0
-        assert tuning._effective(rebuilt) == wide
+        assert tuning._effective(rebuilt) == completed
         op = measured.op
         if not isinstance(op, attention_mosaic.MosaicForward):
             raise TypeError(op)
@@ -250,13 +251,13 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
     [(_, (_, saved_b))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
     _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved_b})
     with tuning._placed_in(rebuilt.placed), tuning.reading():
-        assert different.op.taken(different.arguments) == wide
-        assert rebuilt.op.taken(rebuilt.arguments) != wide
+        assert different.op.taken(different.arguments) == completed
+        assert rebuilt.op.taken(rebuilt.arguments) != completed
 
     unverified = tuning.Timings({wide: _timed(1.0)})
     _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: unverified})
     with tuning._placed_in(rebuilt.placed), tuning.reading():
-        assert rebuilt.op.taken(rebuilt.arguments) != wide
+        assert rebuilt.op.taken(rebuilt.arguments) != completed
 
 
 def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():

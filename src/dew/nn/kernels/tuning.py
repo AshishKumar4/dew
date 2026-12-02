@@ -704,7 +704,8 @@ class KernelOp(tokamax.Op):
             if collected is not None and keyed is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
-                collected.found.append(Observed(self, keyed, config, ba, report.launch_digest(),
+                knobs = self.tuning_config(config)
+                collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
             if awaiting is None:
@@ -764,10 +765,12 @@ class KernelOp(tokamax.Op):
             return pin
         pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission) if _READING.get() else None
         # A pick measured at another shape of its key the launch's own shapes cannot take is not taken.
-        if pick is None or not self.pinnable(ba, pick.fastest_config):
-            derived = self.remaining(ba)
-            return None if derived is None else self._certified(ba, derived)
-        return pick.fastest_config
+        if pick is not None:
+            config = self.completed(ba, pick.fastest_config)
+            if self.pinnable(ba, config):
+                return config
+        derived = self.remaining(ba)
+        return None if derived is None else self._certified(ba, derived)
 
     def _certified(self, ba: tokamax.BoundArguments, config: Hashable, *,
                    offered: Callable[[], Hashable | None] | None = None,
@@ -894,8 +897,12 @@ class KernelOp(tokamax.Op):
         derivation, fixed there for the whole family."""
         return (ba.heuristics_config,)
 
+    def tuning_config(self, config: Hashable) -> Hashable:
+        """The knobs a timing names; `completed` binds their execution-only fields at the live call."""
+        return config
+
     def _get_autotuning_configs(self, ba: tokamax.BoundArguments) -> set[Hashable]:
-        return set(self.variants(ba))
+        return {self.tuning_config(config) for config in self.variants(ba)}
 
     def pinned(self, ba: tokamax.BoundArguments) -> Hashable | None:
         """The pin a block holds for this launch (`pinned`): its launch's (the pin at its key in the store,
@@ -2165,7 +2172,7 @@ def _legal(call: Observed, config: Hashable) -> bool:
     if call.admission is not None:
         return config in call.admission.programs
     with _placed_in(call.placed):
-        return call.op.pinnable(call.arguments, config)
+        return call.op.pinnable(call.arguments, call.op.completed(call.arguments, config))
 
 
 def _description(call: Observed) -> dict[str, JSON]:
@@ -2178,14 +2185,15 @@ def _effective(call: Observed) -> Hashable | None:
     """The pick `call` takes at its placement, as `KernelOp.taken` reads one (`_pick`, legal by its own
     arguments); None where it takes its own derivation."""
     with _placed_in(call.placed):
-        if not call.op.candidate_dependent():
+        if call.op.candidate_dependent():
+            stored = call.keyed.cached_autotuning_data
+            pick = _usable(stored, [call]) if isinstance(stored, Timings) else None
+        else:
             pick = _pick(call.op, call.keyed)
-            return None if pick is None or not _legal(call, pick.fastest_config) else pick.fastest_config
-        stored = call.keyed.cached_autotuning_data
-        if not isinstance(stored, Timings):
+        if not pick:
             return None
-        pick = _usable(stored, [call])
-        return pick.fastest_config if pick else None
+        config = call.op.completed(call.arguments, pick.fastest_config)
+        return config if call.op.pinnable(call.arguments, config) else None
 
 
 def _timings_of(observed: Observed) -> Timings | None:

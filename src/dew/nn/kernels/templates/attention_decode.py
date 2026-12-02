@@ -203,6 +203,16 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     the step merges with the initial state (`merged.merged_split`), at a config derived for them; its
     merge priced as the step's launch runs it (`_merge_seconds`: a finished step's, `finished` the call's
     output hook and heads, else to its fp32 state)."""
+    with generation.as_target(target):
+        return _plan(query, key, value, spans, hooks, scale=scale, target=target, table=table, sources=sources,
+                     scales=scales, walk=walk, in_key=in_key, defer_output=defer_output, finished=finished)
+
+
+def _plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
+         scale: float | None, target: generation.GpuTarget, table: jax.Array | None = None,
+         sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
+         walk: str = "plain", in_key: bool = False, defer_output: bool = False,
+         finished: tuple[Hook, int] | None = None) -> Plan | None:
     chosen = WALKS[walk]
     single_hooks = (None if hooks is None else dataclasses.replace(
         hooks, initial=None, output=NO_HOOK)) if defer_output else hooks
