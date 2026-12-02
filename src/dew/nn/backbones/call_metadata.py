@@ -68,6 +68,10 @@ def call_metadata(model: CausalTransformer, tokens, decode: bool, image_groups, 
         if coordinates.segments is None or admitted is not None:
             raise ValueError("forks number a row's documents by its segments, in a call of its own rows; "
                              "give coordinates with segments, outside a serving step's mixed call")
+    if admitted is not None and coordinates is not None and coordinates.segments is not None:
+        # Its rows and pieces apart are each one request's tokens (`dew.nn.kv_cache.AdmittedRows`).
+        raise ValueError("a serving step's mixed call lays its tokens apart by the rows they continue "
+                         "(`Admitted`), and takes no packed documents (`Coordinates.segments`)")
     engram_ids = (None if model.engram is None else model.engram_hashes(tokens, coordinates, decode,
                                                                       media_mask))
     if context is not None and context.segments is not None:

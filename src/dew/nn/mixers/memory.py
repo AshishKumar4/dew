@@ -20,6 +20,11 @@ class InContextMemoryMixer(MixerBase):
 
     memory: InContextMemory
 
+    mixed_step = True
+    """A server's mixed call: each row's count, state and rounding key its own, its rows run apart
+    (`InContextMemory._admitted_read`, `dew.nn.kv_cache.AdmittedRows`), a fresh piece's key its request's
+    (`dew.nn.inputs.Admitted.keys`)."""
+
     reads_forks = True
     """A call's forks, on either path of the memory (`InContextMemory.__call__`): on its shared recurrence
     (`InContextMemory.recurrent`) each document continues the state its parent's tokens leave, through
