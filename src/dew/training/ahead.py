@@ -1270,9 +1270,9 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
         partition = trainer._stream_partition()
     if target.phases:
         if streamed := [phase for phase in target.phases if not readable_ahead(loader, phase)]:
-            raise ValueError(f"data phases {streamed} read a stream, which no step compiled ahead reads "
-                             "before the run does: their steps compile at their boundaries; name phases read "
-                             "in one global order")
+            raise ValueError(f"data phases {streamed} are read as a stream, which no step compiled ahead "
+                             "reads before the run does: their steps compile at their boundaries; name phases "
+                             "read by index or from memory")
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
     else:
@@ -1438,12 +1438,13 @@ def phase_key[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], partition: Dat
 
 
 def readable_ahead(loader: Loader, phase: int) -> bool:
-    """Whether data phase `phase` of `loader` is read in one global order (`Loader.global_order`), so a step
-    planned for it before the run reaches it reads its first batch without waiting on a stream: a phase
-    whose read waits on what a stream hands it (streamed, rejecting, packed online) is never read before the
-    run enters it, as no Dew reader can be stopped inside such a read, and its step compiles at its
-    boundary."""
-    return loader.phases[phase].global_order
+    """Whether data phase `phase` of `loader` reads its records by their place, from memory or a store
+    (`TrainingRead.read`, `indexed` or `memory`), so a step planned for it before the run reaches it reads
+    its first batch off records a store holds: a phase read as a stream (`streamed`: an iterator's, a
+    network's), whose next record waits on what the stream hands it, is never read before the run enters
+    it, as no Dew reader can be stopped inside such a read, and its step compiles at its boundary."""
+    reading = loader.phases[phase].reading
+    return reading is not None and reading.read != "streamed"
 
 
 def _new_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, partition: DataPartition,
@@ -1507,9 +1508,9 @@ class LaterPlans:
                                  state: TrainState) -> LaterPlans | None:
         """The thread planning the later phases of `trainer`'s run of `loader`'s `partition` whose steps
         are other than the step of `batch`, its first, whose key is `key`, over the shapes of `state`, the
-        state its first step returned, each phase read in one global order (`readable_ahead`); None where it
-        plans none, as for a run that reads no share of its own, whose phases differ in neither pass count
-        nor device steps, or whose later phases each wait on a stream."""
+        state its first step returned, each phase read by its records' places (`readable_ahead`); None where
+        it plans none, as for a run that reads no share of its own, whose phases differ in neither pass count
+        nor device steps, or whose later phases are each read as a stream."""
         from dew.batch import PHASE
         from dew.distributed.batches import split_fields
 
