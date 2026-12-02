@@ -256,8 +256,8 @@ def test_packed_tpu_bias_is_widened_on_the_tile_in_both_gradient_walks(shared, n
 
     def mosaic_step(q, k, v, bias, dy):
         spans = template.spans(tokens, tokens, rows, causal=True, segment_ids=segments, sliding_window=64)
-        def score(x, ctx, side):
-            del ctx
+        def score(x, q_pos, k_pos, side):
+            del q_pos, k_pos
             # Squaring at BF16 and widening afterwards would lose the derivative's/integrand's bits.
             return x + jnp.square(side)
         fn = score if nonlinear else template.Biased(None)
