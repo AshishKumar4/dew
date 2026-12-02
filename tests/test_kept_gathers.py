@@ -118,24 +118,23 @@ def test_a_plan_keeping_its_gathered_weights_trains_as_the_plan_gathering_them_a
     assert kept_at == again_at
 
 
-def test_a_jitted_callee_is_traced_again_where_the_step_keeps_its_gathered_weights_otherwise():
-    """A jitted callee a step reaches traces under the step's choice to keep its gathered weights
-    (`keeping_gathered`), which JAX keys its traces on (`dew._cache.GATHERED`): traced once gathering them
-    again, once keeping them, and run again gathering them again from its first trace, where a plain context
-    variable left the callee's first trace serving both (14441's review, P1)."""
+def test_a_jitted_callee_computes_under_the_steps_choice_to_keep_its_gathered_weights():
+    """A jitted callee a step reaches computes under the step's choice to keep its gathered weights
+    (`keeping_gathered`), which JAX keys its traces on (`dew._cache.GATHERED`): a callee whose result reads
+    the choice returns each choice's result, called gathering them again, keeping them, then gathering them
+    again, where a plain context variable left its first trace's result serving every call (14441's review,
+    P1)."""
     from dew.nn.residuals import keeping_gathered, keeps_gathered
-
-    traced = []
 
     @jax.jit
     def callee(x):
-        traced.append(keeps_gathered())
-        return x * 2
+        return x * (2.0 if keeps_gathered() else 3.0)
 
+    results = []
     for kept in (False, True, False):
         with keeping_gathered(kept):
-            callee(jnp.ones(()))
-    assert traced == [False, True]
+            results.append(float(callee(jnp.ones(()))))
+    assert results == [3.0, 2.0, 3.0]
 
 
 @pytest.mark.parametrize("remat", ["dots", "full"])
