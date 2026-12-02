@@ -362,8 +362,7 @@ def _program(hook):
 
 
 _VIEWS = (jax.lax.convert_element_type_p, jax.lax.bitcast_convert_type_p, jax.lax.broadcast_in_dim_p,
-          jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.expand_dims_p, jax.lax.select_n_p,
-          jax.lax.stop_gradient_p)
+          jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.select_n_p)
 """Moves of a value's entries that keep each entry where its tile has it, or repeat it there."""
 
 
