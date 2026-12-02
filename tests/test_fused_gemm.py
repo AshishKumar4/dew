@@ -65,7 +65,7 @@ def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program():
                for seed in (1, 2, 3))
     def region(a, b, w):
         matrix = gemm.gemm_t(a, b, None, out_dtype=a.dtype, interpret_on_cpu=True)
-        return fused_gemm.product(a, matrix, out_dtype=jnp.float32, interpret_on_cpu=True) + w
+        return fused_gemm.product(a, matrix[0], out_dtype=jnp.float32, interpret_on_cpu=True) + w
     def plain(a, b, w):
         x, y, z = (v.astype(jnp.float32) for v in (a, b, w))
         return x @ (x.T @ y).astype(jnp.bfloat16).astype(jnp.float32) + z
