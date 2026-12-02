@@ -145,6 +145,8 @@ class PhasePasses[L, E]:
     which its trace, its inputs' shapes, a host step's forward and the trace's key run."""
     first: int = 0
     """The first phase that runs the step being compiled's device steps (`firsts`, `at`)."""
+    phase: int = 0
+    """The data phase the batch of the step being compiled was read in (`at`)."""
 
     @classmethod
     def of(cls, objective: Objective[L, E], stated: Sequence[int] | None,
@@ -288,7 +290,8 @@ class PhasePasses[L, E]:
         """The count of the phase `batch` was read in (`count`) and its device steps (`steps`), taken as the
         step being compiled's (`current`, `device`): the one place a step's phase is read before it is
         built."""
-        self.current, self.device, self.first = self._selected(_phase(batch))
+        self.phase = _phase(batch)
+        self.current, self.device, self.first = self._selected(self.phase)
         return self.current
 
     def took(self, batch: Batch) -> int | None:
