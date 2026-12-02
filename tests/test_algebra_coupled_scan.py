@@ -89,8 +89,7 @@ def test_a_coupled_pairs_derived_chunks_compute_its_token_scan(packed):
 @pytest.mark.parametrize("coupled", [False, True], ids=["single", "coupled"])
 @pytest.mark.parametrize("weak_first", [False, True], ids=["strong-first", "weak-first"])
 def test_scan_reader_preserves_weak_scalar_promotion(coupled, weak_first):
-    # 2049 is representable in float32 but rounds to 2048 in float16. JAX uses the narrow
-    # reader's dtype beside a weak scalar and promotes it beside a strong float32 scalar.
+    # A weak gain multiplies in the query's bfloat16; a strong float32 gain widens the query first.
     base = declaration(1.0, 1, 1, jnp.float32, reset=False, bound=1.0)
     state = base.state if coupled else base.state[0]
 
@@ -101,29 +100,32 @@ def test_scan_reader_preserves_weak_scalar_promotion(coupled, weak_first):
         return jnp.exp(xs["g"]) * h + xs["k"][:, None] * xs["v"][None, :]
 
     def readout(h, q, gain, **unused):
-        scale = np.asarray(2049, jnp.result_type(q, gain))
-        return scale * (q.astype(jnp.float32) @ (h[0] if coupled else h))
+        return (q * gain).astype(jnp.float32) @ (h[0] if coupled else h)
 
     spec = dataclasses.replace(base, state=state, operands={**base.operands, "gain": ()},
                                update=update, readout=readout)
     forms = scan.derive_scan(spec, saturation=SATURATION)
-    tokens = {"q": jnp.ones((2, 1), jnp.float16), "k": jnp.ones((2, 1)), "v": jnp.ones((2, 1)),
+    tokens = {"q": jnp.full((2, 1), 3, jnp.bfloat16), "k": jnp.ones((2, 1)), "v": jnp.ones((2, 1)),
               "g": jnp.zeros(2), "mu": jnp.zeros(2), "beta": jnp.ones(2), "p": jnp.zeros((2, 1))}
     initial = forms.init({})
     pair = tuple(initial[1]) if coupled else initial[1]
-    with jax.enable_x64(False):
-        weak, strong = jnp.asarray(1.0), jnp.float32(1.0)
-        for gain in ((weak, strong) if weak_first else (strong, weak)):
-            def step(h, token):
-                h = update(h, gain, **token)
-                return h, readout(h, gain=gain, **token)
 
-            _, expected = jax.lax.scan(step, pair, tokens)
-            chunk = {**tokens, "gain": gain}
-            prepared = forms.prepare(chunk)
-            _, kept = forms.step(initial, prepared)
-            np.testing.assert_array_equal(forms.mapped(prepared, initial, kept), expected)
-            np.testing.assert_array_equal(forms.replay(chunk, initial[1])[0], expected)
+    def check(gain):
+        def step(h, token):
+            h = update(h, gain, **token)
+            return h, readout(h, gain=gain, **token)
+
+        _, expected = jax.lax.scan(step, pair, tokens)
+        chunk = {**tokens, "gain": gain}
+        prepared = forms.prepare(chunk)
+        _, kept = forms.step(initial, prepared)
+        np.testing.assert_array_equal(forms.mapped(prepared, initial, kept), expected)
+        np.testing.assert_array_equal(forms.replay(chunk, initial[1])[0], expected)
+
+    with jax.enable_x64(new_val=False):
+        weak, strong = jnp.asarray(0.2), jnp.float32(0.2)
+        for gain in ((weak, strong) if weak_first else (strong, weak)):
+            check(gain)
 
 
 def test_coupled_chunk_checks_its_length_after_a_short_chunk_with_the_same_token_types():
