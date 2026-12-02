@@ -78,6 +78,7 @@ from dew.data.compilation import compiling, within
 from dew.data.dataset import (
     Closeable,
     DataPartition,
+    Ends,
     GlobalReader,
     GlobalStream,
     Loader,
@@ -1248,6 +1249,7 @@ def _compiled(
         counts=counts,
         validation_counts=validation_counts,
         plan=plan,
+        stated=functools.partial(_training_stated, pipeline=train, build=build, plan=plan, host=train_host),
         statistics=statistics,
         batch_tokens=staged.batch_tokens,
         device=device,
@@ -1695,7 +1697,9 @@ def _compile_phases(
             _updates_aligned(source.ends, batches, partition.window, devices)
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
+            stated = [functools.partial(_read_stated, loaded, partition) for loaded, _ in built]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
+                              stated=stated,
                               opened=lambda index: counted(built[index][0]) and None, shared=shared,
                               tokens=source.ends if tokens else None, steps=devices)
 
@@ -1722,12 +1726,20 @@ def _phases_loader(built: Sequence[Loader], training: Reader, reading: Mapping[i
     def statistics() -> Mapping[str, float]:
         return statistics_of(tuple(reading.values()))
 
-    return dataclasses.replace(built[0], train=training, statistics=statistics, tail=built[-1].tail,
-                               order_records=None, reading=_phases_read(built), token_ends=token_ends,
+    return dataclasses.replace(built[0], train=training, stated=None, statistics=statistics,
+                               tail=built[-1].tail, order_records=None, reading=_phases_read(built),
+                               token_ends=token_ends,
                                batches=batches, stages=stages, phases=tuple(built),
                                token_batches=tuple(loaded.batch_tokens for loaded in built),
                                widths=merge_facts(loaded.widths for loaded in built))
 
+
+def _read_stated(loader: Loader, partition: DataPartition) -> tuple[str, Ends]:
+    """What `loader`'s training read of `partition` states before it opens (`Loader.stated`), which every
+    loader a phase compiles to states (`_compiled`)."""
+    if loader.stated is None:
+        raise TypeError("a phase's loader states its training read; this one was not compiled for a phase")
+    return loader.stated(partition)
 
 def _global_reader(loader: Loader, partition: DataPartition) -> GlobalReader:
     """`loader`'s training read of `partition`, a phase's among phases read in one global order, which states
@@ -1849,6 +1861,38 @@ def _training_reader(
     resume: DataResume,
     statistics: _Statistics,
 ) -> Iterator[Batch]:
+    named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
+    opened: Iterator[Batch]
+    if build.global_order:
+        opened = GlobalStream(
+            functools.partial(build.batches, pipeline, partition),
+            build.batch,
+            plan,
+            build.loading,
+            resume=resume,
+            endless=build.lowering.endless,
+            published=statistics.mirrored(),
+        )
+    else:
+        opened = _PerShare(
+            functools.partial(build.batches, pipeline, partition),
+            named,
+            resume,
+            stop_seconds=build.loading.stop_seconds,
+            endless=build.lowering.endless,
+            replicated=build.elastic,
+        )
+        statistics.observe(opened)
+    return _Host(opened, host) if host else opened
+
+
+def _training_plan(
+    partition: DataPartition, *, pipeline: Pipeline, build: _Build, plan: Plan, host: tuple[HostStep, ...]
+) -> Plan:
+    """The plan a training read of `partition` names (`Identified.identity`), refused as that read would be
+    where its share cannot read it: the order's, read in a global order; else with its build's rules and
+    its share's topology, which its positions name. Read as its reader is made (`_training_reader`) and
+    before, where no reader is made (`_training_stated`)."""
     partition.rows(build.batch)
     if plan.volatile and partition.readers > 1:
         raise ValueError("volatile pipeline requires one reader per share until its bytes are persisted")
@@ -1869,47 +1913,39 @@ def _training_reader(
                          "read differently in each; persist its bytes first (`Pipeline.cache`), or read it "
                          "with Loading(workers=0)")
     _one_shape(host, partition)
-    opened: Iterator[Batch]
     if build.global_order:
-        opened = GlobalStream(
-            functools.partial(build.batches, pipeline, partition),
-            build.batch,
-            plan,
-            build.loading,
-            resume=resume,
-            endless=build.lowering.endless,
-            published=statistics.mirrored(),
-        )
-    else:
-        # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position
-        # holds (`GRAIN`).
-        own_plan = dataclasses.replace(
-            plan, rules={**build.rules(pipeline), "grain": GRAIN},
-            # An elastic read's order is one reader's at any count, its position every reader's.
-            topology={"elastic": True} if build.elastic else {
-                "shares": partition.count,
-                "share": partition.index,
-                # A read in its inputs' order in any count of workers (`_Build.in_order`) names none.
-                **({} if build.in_order else {"workers": _workers(pipeline, build.loading)}),
-                "row_multiple": partition.row_multiple,
-                "cycle_lengths": [
-                    stage.cycle_length for stage in _steps(pipeline) if isinstance(stage, Interleave)
-                ],
-                # Where a read that drops records reads in workers of each corpus's own (`pooled`),
-                # each worker's position is that corpus's, saved in that many.
-                **({} if build.pool is None or build.in_order
-                   else {"pools": build.pools(pipeline, partition)}),
-            })
-        opened = _PerShare(
-            functools.partial(build.batches, pipeline, partition),
-            own_plan,
-            resume,
-            stop_seconds=build.loading.stop_seconds,
-            endless=build.lowering.endless,
-            replicated=build.elastic,
-        )
-        statistics.observe(opened)
-    return _Host(opened, host) if host else opened
+        return plan
+    # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position
+    # holds (`GRAIN`).
+    return dataclasses.replace(
+        plan, rules={**build.rules(pipeline), "grain": GRAIN},
+        # An elastic read's order is one reader's at any count, its position every reader's.
+        topology={"elastic": True} if build.elastic else {
+            "shares": partition.count,
+            "share": partition.index,
+            # A read in its inputs' order in any count of workers (`_Build.in_order`) names none.
+            **({} if build.in_order else {"workers": _workers(pipeline, build.loading)}),
+            "row_multiple": partition.row_multiple,
+            "cycle_lengths": [
+                stage.cycle_length for stage in _steps(pipeline) if isinstance(stage, Interleave)
+            ],
+            # Where a read that drops records reads in workers of each corpus's own (`pooled`),
+            # each worker's position is that corpus's, saved in that many.
+            **({} if build.pool is None or build.in_order
+               else {"pools": build.pools(pipeline, partition)}),
+        })
+
+
+def _training_stated(
+    partition: DataPartition, *, pipeline: Pipeline, build: _Build, plan: Plan, host: tuple[HostStep, ...]
+) -> tuple[str, Ends]:
+    """What a training read of `partition` states before its reader is made (`Loader.stated`): its plan's
+    identity (`_training_plan`), and where it ends, as its reader would say: never where its order repeats
+    without end, else together read in one global order (`GlobalStream`), apart where each share cuts its
+    own (`dew.data.readers._PerShare`)."""
+    named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
+    ends: Ends = "never" if build.lowering.endless else "together" if build.global_order else "apart"
+    return named.identity(), ends
 
 
 def _validation_reader(

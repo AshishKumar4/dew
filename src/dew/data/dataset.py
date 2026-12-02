@@ -878,6 +878,11 @@ class Loader:
     counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     validation_counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     plan: Plan | None = None
+    stated: Callable[[DataPartition], tuple[str, Ends]] | None = dataclasses.field(default=None, repr=False)
+    """What its training read of a share states before it opens (`dew.data.compile`): its identity, which a
+    pool agrees (`Identified.identity`), and where it ends (`Identified.ends`), refused as its reader would
+    be, no reader made for it, so a read of phases states a later phase's without opening it
+    (`StepPhases`); None where only the opened read states them (data handed as it is read, phases)."""
     resume: DataResume | None = None
     """How its readers treat a resumed position (`dew.data.plan.DataResume`), the one a run that reads it
     resumes by (`dew.training.Trainer.data_resume`); None for data handed as it is read."""
@@ -2040,9 +2045,11 @@ class StepPhases(Forwarding):
     phase before it ends: a read per share among them, cut per share where its order is (a stream batched
     by its tokens after steps that drop rows), whose records no global count places. Phase `p` reads
     `ends[p] - ends[p - 1]` batches, one a step, its last running on (None); each batch says the phase it
-    was read in (`PHASE`). Each phase's reader is made where the run first asks of it (its identity,
-    where it ends) and read from its phase's first step (`opened`, which a run's statistics count it
-    from); its stop, its stop's budget and its close are the open phase's (`Forwarding`). Its position is
+    was read in (`PHASE`). Each phase's reader is made where the run enters it and read from its first step
+    (`opened`, which a run's statistics count it from), what it reads and where it ends stated before it
+    opens (`stated`, its loader's `Loader.stated`), so the pool agrees every phase's (`identity`) and the
+    run takes where the phases end (`ends`) with no later phase's reader made, nor a finished one's made
+    again; its stop, its stop's budget and its close are the open phase's (`Forwarding`). Its position is
     the phase it stands in, the steps the run has read, and that phase's reader's own position, which
     resumes it as its own; a phase the run completed is refused where this run's ends it elsewhere or
     reads it otherwise. What a phase's reader read ahead of its end is never trained on: the next phase
@@ -2072,16 +2079,20 @@ class StepPhases(Forwarding):
     (`_Frontier`). A plan of 13 reads no such phases (`dew.data.compile`)."""
 
     def __init__(self, readers: Sequence[Callable[[], Iterator[Batch]]], ends: Sequence[int | None], *,
-                 batches: Sequence[int], opened: Callable[[int], None] = lambda phase: None,
+                 batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
+                 opened: Callable[[int], None] = lambda phase: None,
                  shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None,
                  steps: Sequence[Hashable] = ()):
-        if len(readers) != len(ends) or len(batches) != len(ends):
-            raise ValueError(f"phases need one end and one batch each: {len(readers)} phases, {len(ends)} "
-                             f"ends, {len(batches)} batches")
+        if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
+            raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
+                             f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
         if tokens is not None and (len(tokens) != len(ends) or any(end is not None for end in ends)):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
+        self._stated = list(stated)
+        # Each phase's statement, read once where first asked.
+        self._statements: dict[int, tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         steps = (0, *(end for end in self._ends if end is not None))
@@ -2377,10 +2388,17 @@ class StepPhases(Forwarding):
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
             return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
 
+    def _statement(self, phase: int) -> tuple[str, Ends]:
+        """What phase `phase`'s reader reads and where it ends, as its loader states them before it opens
+        (`Loader.stated`), read once."""
+        if phase not in self._statements:
+            self._statements[phase] = self._stated[phase]()
+        return self._statements[phase]
+
     def _identity(self, phase: int) -> str:
-        """What phase `phase`'s reader reads, as the pool agrees it (`stream_identity`): its plan as this
+        """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
         share reads it, its topology among it."""
-        return stream_identity(self._reader(phase))
+        return self._statement(phase)[0]
 
     def identity(self) -> str:
         # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
@@ -2407,7 +2425,7 @@ class StepPhases(Forwarding):
     def ends(self) -> Ends:
         # Any phase's reader may run out before its end, as the last may: the run ends where the first
         # one does, on every share together only where each phase's does.
-        stated = {stream_ends(self._reader(index)) for index in range(len(self._make))}
+        stated = {self._statement(index)[1] for index in range(len(self._make))}
         return "apart" if "apart" in stated else "together" if "together" in stated else "never"
 
     def close(self) -> None:

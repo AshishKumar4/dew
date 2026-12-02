@@ -1338,6 +1338,63 @@ def test_phases_on_the_committed_token_clock_read_per_share_switch_together_in_a
         assert_switched_where_committed(report)
 
 
+def assert_made_where_entered(report: dict) -> None:
+    """A process's runs of `phase_device_worker.lazy_runs`: the run of two steps made the first phase's reader
+    alone; the run of seven, saving every two steps, made each phase's it entered once, in order, the second's
+    among them, none made again after it left it; a pool refused phases another process reads otherwise at
+    its start, having made none of its later phases' readers."""
+    assert report["short"] == {"step": 2, "made": [0]}
+    long = report["long"]
+    assert long["step"] == 7 and long["made"][:2] == [0, 1] and long["made"] == sorted(set(long["made"]))
+    if "refused" in report:
+        assert report["refused"]["error"] is not None and set(report["refused"]["made"]) <= {0}
+
+
+def test_a_run_of_phases_read_per_share_makes_a_phases_reader_where_it_enters_it(tmp_path):
+    """A run of three phases read each on its own stream, each phase's reader its loader's own made through
+    a factory the test lists (`phase_device_worker.made_where_entered`): where the phases end and what they
+    read are their loaders' statements (`Loader.stated`), so a run of two steps makes no later phase's
+    reader, and a run that enters the second makes its reader once there and the first's not again, saving
+    every two steps (`phase_device_worker.lazy_runs`)."""
+    assert_made_where_entered(phase_device_worker.lazy_runs(tmp_path))
+
+
+def test_a_pool_of_phases_read_per_share_agrees_what_each_reads_before_it_makes_their_readers(tmp_path):
+    """`phase_device_worker.lazy_runs` on two processes: the pool agrees what every phase reads off their
+    loaders' statements, with no later phase's reader made, so each process's runs make the readers of the
+    phases it enters alone; and phases whose third reads another corpus on each process are refused at the
+    start, none of their later phases' readers made."""
+    from process_support import run_pool
+
+    script = Path(phase_device_worker.__file__)
+    for report in run_pool("lazy_phase_fit", tmp_path / "pool", 2, script=script):
+        assert "refused" in report
+        assert_made_where_entered(report)
+
+
+def test_a_phases_loader_states_what_its_opened_read_states(tmp_path):
+    """Each phase's loader states, before its reader is made, what that reader states once made
+    (`Loader.stated`): its identity and where it ends, read per share and in one global order, ending and
+    endless, through a host step, on one share and on each of two."""
+    from dew.data.dataset import stream_ends, stream_identity
+
+    records = {"x": np.arange(64.0)}
+    loaders = [*compile(shared_phases(), read="indexed", loading=READ).phases,
+               *compile(committed_phases(), read="streamed", loading=READ).phases,
+               compile(Memory(records, identity="global").batch(8), read="indexed", loading=READ),
+               compile(Memory(records, identity="endless").repeat().batch(8).map(phase_device_worker.handed),
+                       read="indexed", loading=READ)]
+    shares = (DataPartition(), DataPartition(0, 2), DataPartition(1, 2))
+    for loader, share in itertools.product(loaders, shares):
+        assert loader.stated is not None
+        reader = loader.train(share)
+        try:
+            assert loader.stated(share) == (stream_identity(reader), stream_ends(reader)), (loader, share)
+        finally:
+            if isinstance(reader, Closeable):
+                reader.close()
+
+
 def test_phases_read_per_share_around_one_in_one_order_resume_on_their_own_shares_as_read(tmp_path):
     """Two processes reading phases each on its own stream, the first per share and the third continuing the
     corpus they share from each share's own draws, around a second read in one global order: a position
