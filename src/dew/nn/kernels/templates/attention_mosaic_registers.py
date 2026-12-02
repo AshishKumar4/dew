@@ -13,7 +13,7 @@ from jax.core import ShapedArray
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import mosaic, resources, swizzling
-from dew.nn.kernels.templates.attention import Kind
+from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     STATISTICS,
     BackwardTiles,
@@ -22,6 +22,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _products,
     _width,
     bundle_of,
+    dq_shared,
     forward_block_plan,
     powered_in_kernel,
     query_swizzle,
@@ -63,7 +64,8 @@ def _hook_live(family: mosaic.Family, block_q: int, block_k: int, params: tuple,
                      else (family.column_registers, family.row_registers))
     step, vectors = [], 0
     for kind, dtype in params:
-        if kind is Kind.TILE:
+        if kind in TILED:
+            # A band's tile beside its query tile's origin, a scalar (`attention_mosaic_program._param`).
             step.append((block_q, block_k, dtype))
         elif kind is Kind.KEY:
             vectors += keys(block_k, dtype) + (keys(block_k, jnp.float32) if grads == "keys" else 0)
@@ -136,14 +138,23 @@ def _converted(block_k: int, *widths: int) -> list[list[tuple]]:
 
 def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, value_width: int, dtype, *,
                         residuals: bool, plan: BlockPlan | None = None, masked: bool = False) -> int:
-    """Wide (>128) inference epilogue's live registers (chunked, or whole-width finish + masked preserve)."""
+    """Wide (>128) inference epilogue's live registers (chunked, or whole-width finish + masked preserve):
+    beside the sums carried, a chunk's quotient fp32 and, where its 16-bit output settles its overflow
+    midpoint in registers unhooked (`algebra.settled_store`, `midpoint_settled`), the settle's compared
+    operand, its select written over the quotient; the chunk in its output's dtype; and a pointwise output
+    hook's tiles past its input at its chunk (the plan's `tile_dtypes`). A third fp32 tile priced an A100's
+    and an A10's one launch 256 wide 284 where ptxas held it spill-free at 255 under no hook, a causal mask
+    and a softcap alike, at 64 x 16 to 64 x 64 on an A100 and 64 x 32 on an A10 (probe oa6-epi, row 6216)."""
     if residuals or not family.budgets_registers or family.places_on_role or value_width <= 128:
         return 0
     block = plan or BlockPlan(split=False, out_dtype=None, output_hook=False)
     ed = dtype if block.out_dtype is None else block.out_dtype
     w = block.epilogue_chunk(family, value_width, dtype, training=residuals, masked=masked) or value_width
     r, live = family.row_registers(block_q, jnp.float32), resources.live_registers
-    fin = live(family, carried, [(block_q, w, jnp.float32)] * 3 + [(block_q, w, ed)]) + 2 * r
+    hooked = [(block_q, w, jnp.dtype(kept)) for kept in block.tile_dtypes] if block.pointwise else []
+    settles = jnp.dtype(ed).itemsize == 2 and not block.output_hook
+    finished = [(block_q, w, jnp.float32)] * (2 if settles else 1) + [(block_q, w, ed)]
+    fin = live(family, carried, finished + hooked) + 2 * r
     return max(fin, live(family, [], [(block_q, value_width, ed)] * 2) + r) if masked else fin
 
 
@@ -268,7 +279,8 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     products = _products(
         family, dtype,
         resources.Product(block_q, depth, block_k, beside=[logits], transposed=True),
-        resources.Product(block_q, block_k, value_width, beside=[weights], held=True),
+        resources.Product(block_q, block_k, value_width, beside=[weights], held=True,
+                          alone=parts == weight_parts == 1 and not (scaled or scaled_products)),
         narrow=tiles.narrow, lhs_swizzle=query_swizzle(family))
     carried = [] if kept else [(block_q, value_width, jnp.float32)]
     scored = resources.live_registers(family, carried, [logits, *hooked]) + vectors
@@ -394,7 +406,8 @@ class ForwardRegisters:
     """A forward call's facts its launches' consumer registers read (`forward_registers`, `peaks_registers`):
     operand dtype, query/value widths, training split sums (`residuals`), natural logits, score hook
     parameters, fp32 parts, in-kernel scaling, quantized codes, packed positions, initial-state merge/start,
-    dropout/weight parts, query prologue, prescale flags, output dtype, and output-hook presence."""
+    dropout/weight parts, query prologue, prescale flags, output dtype, output-hook presence and its pointwise
+    tiles."""
     dtype: Any
     width: int
     value_width: int
@@ -421,6 +434,11 @@ class ForwardRegisters:
     rewalk_prescaled: bool = False
     out_dtype: Any = None
     has_output_mod: bool = False
+    output: tuple | None = None
+    """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)` (`MosaicForward`'s), whose
+    program at each candidate's own output tile decides and prices its epilogue
+    (`forward_block_plan`'s `tile_dtypes`, as the walk replays it there, `BlockPlan.sliced`); None where it
+    has none."""
 
     def at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool = False,
            columns: int | None = None, masked: bool = False) -> int | None:
@@ -443,8 +461,11 @@ class ForwardRegisters:
             return max(before, peaks_registers(family, tiles, self.dtype, params=self.params, width=width))
         padded_v = _width(self.value_width, family, self.dtype)
         value_width = value_columns(padded_v, columns or tiles.columns)
+        # The forward's one plan (`forward_block_plan`): a hook its launch keeps traced at this candidate's
+        # own output tile alone, as its walk takes it (`BlockPlan.sliced`).
         plan = forward_block_plan(padded_v, columns or tiles.columns, self.out_dtype,
-                                  has_output_mod=self.has_output_mod, training=self.residuals)
+                                  has_output_mod=self.has_output_mod, training=self.residuals,
+                                  output=self.output, rows=tiles.block_q)
         return max(before, forward_registers(
             family, tiles, value_width, self.dtype, self.residuals,
             natural=tiles.natural_form or self.natural, params=self.params, width=width, parts=self.parts,
@@ -557,7 +578,8 @@ def _dq_registers(family: mosaic.Family, config: BackwardTiles, width: int, valu
 def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                         accurate: bool, dq: bool, split: bool = False, params: tuple = (),
                         slopes: int = 0, dropped: bool = False,
-                        hooked: tuple[bool, bool] = (False, False)) -> int:
+                        hooked: tuple[bool, bool] = (False, False), keys: int | None = None,
+                        head: int | None = None) -> int:
     """The registers a backward launch's consumer holds at `config` (`resources.live_registers`): a dQ
     consumer's dQ sums `[bq, D]` fp32 carried (and the accurate form's keyed sums) and its per-query rows,
     beside a step's logits and output cotangents' products fp32, then its score cotangents fp32 and one part
@@ -576,7 +598,9 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     pullback's `slopes` tiles fp32 that vary (`varying_slopes`: its output and its slopes along its
     differentiated inputs) beside its output cotangents' product once the logits' is spent, a phase of their
     own (dQ under a temperature at 128 x 64, width 64, spilled 4316 bytes, its SASS's spills their float
-    chains, FMUL, FADD and FSEL, the products' and dQ's accumulators live beside them)."""
+    chains, FMUL, FADD and FSEL, the products' and dQ's accumulators live beside them). A fused launch's dQ
+    tile its share of the columns where the call of `keys` and of head width `head` (its own, before any
+    padding) admits its consumers sharing it (`dq_shared`)."""
     block_q, block_k = config.block_q, config.block_k
     if family.places_on_role:
         # A compute warpgroup of a walk whose products a role issues (`placed.Tcgen05Walked`): its resident
@@ -617,7 +641,10 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         # Queries first (`attention_mosaic_fused._fused_launch`), on either layout: its statistics row
         # vectors.
         statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
-        dq_tile = [(block_q, width, jnp.float32)]
+        # Its dQ tile, its share of the columns over every consumer's keys where its program's consumers
+        # share it (`dq_shared`).
+        sharers = config.consumers if dq_shared(family, config, width, dtype, head=head, keys=keys) else 1
+        dq_tile = [(block_q, width // sharers, jnp.float32)]
         # Its products' fragments where they read registers (`_products`): the logits' and the output
         # cotangents', then dV's, dK's and dQ's of the weights and score cotangents it stages.
         fragments = _products(
@@ -626,7 +653,7 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
             resources.Product(block_q, value_width, block_k, beside=[logits] * 2, transposed=True),
             resources.Product(block_k, block_q, value_width, beside=[logits]),
             resources.Product(block_k, block_q, width, beside=[logits]),
-            resources.Product(block_q, block_k, width, beside=dq_tile),
+            resources.Product(block_q, sharers * block_k, width // sharers, beside=dq_tile),
             narrow=config.narrow)
         if not family.operands_in_registers:
             # A family reading its operands from shared memory holds the weights narrowed for dV's product
@@ -711,7 +738,8 @@ class BackwardRegisters:
     and value heads' widths, its form (`accurate`), its score hook's parameters' kinds and kept dtypes and
     the tiles its pullback varies in the dQ launch and the dK/dV launch (`slopes`), whether it drops
     entries, whether its config walks queries first (`BackwardTiles.queries_first`), and the places its
-    score hook reads, its queries' and its keys' (`hooked`, `score_places`)."""
+    score hook reads, its queries' and its keys' (`hooked`, `score_places`); and the call's keys where they
+    bound its steps (a full or causal call's: `dq_shared`'s admission), None for a spans call's."""
     dtype: Any
     width: int
     value_width: int
@@ -721,6 +749,7 @@ class BackwardRegisters:
     dropped: bool
     queries_first: bool
     hooked: tuple[bool, bool]
+    keys: int | None
 
     def at(self, tiles: BackwardTiles, *, dq: bool,
            target: generation.GpuTarget | None = None) -> int:
@@ -731,5 +760,5 @@ class BackwardRegisters:
         return backward_registers(family, tiles, width, value_width, self.dtype, accurate=self.accurate,
                                   dq=dq, split=split_queries(family) and not self.queries_first,
                                   params=self.params, slopes=self.slopes[0 if dq else 1],
-                                  dropped=self.dropped, hooked=self.hooked)
+                                  dropped=self.dropped, hooked=self.hooked, keys=self.keys, head=self.width)
 

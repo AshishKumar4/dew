@@ -1,6 +1,7 @@
 """A training step lowered for a CUDA GPU on a host without one (`dew.training._lowering`)."""
 
 import dataclasses
+import functools
 import json
 import logging
 import math
@@ -149,9 +150,11 @@ def test_a_steps_kernel_report_names_its_launches_and_the_flop_count_sizes_them_
     """A grouped GEMM's step lowered for the GPU (row 1895): its kernel report lists the program's
     launches, the template's by kernel name with the FLOPs each states, a Triton launch's stating none,
     and the FLOP count of the same program counts the stated FLOPs and leaves out, as unsized, the
-    launches the report does. Two same-shape layers, whose kernels lower once and run from each layer's
-    call (row 2905), or under a scan whose body runs them once a trip (row 2933), make twice one layer's
-    launches and FLOPs in both."""
+    launches the report does. Each template launch states the hardware's work its walk emits (row 14181:
+    its groups' tiles, each group past the first starting one more where the data puts its boundary in a
+    tile, at least its products' own) and declares the model's apart, its products' exactly. Two
+    same-shape layers, whose kernels lower once and run from each layer's call (row 2905), or under a scan
+    whose body runs them once a trip (row 2933), make twice one layer's launches and FLOPs in both."""
     from dew.telemetry.instrumentation import hlo_flops
 
     layers = 1 if stacked == "one" else 2
@@ -163,13 +166,14 @@ def test_a_steps_kernel_report_names_its_launches_and_the_flop_count_sizes_them_
         assert once and templated_calls(record) == {name: layers * calls for name, calls in once.items()}
     launches = {entry["name"]: entry for entry in record["launches"]}
     templated = [entry for entry in record["launches"] if entry["kind"] == "mosaic_gpu"]
-    assert all(entry["flops"] == entry["calls"] * GMM for entry in templated)
+    assert all(entry["flops"] >= entry["calls"] * GMM for entry in templated)
     assert launches["doubled"]["kind"] == "triton" and launches["doubled"]["flops"] is None
     unstated = sum(entry["calls"] for entry in record["launches"] if entry["flops"] is None)
     assert record["unsized"] == unstated
     flops = hlo_flops(lowered.as_text(dialect="hlo"))
     assert flops is not None
     assert (flops.hardware, flops.unsized) == (sum(entry["flops"] for entry in templated), unstated)
+    assert flops.model == sum(entry["calls"] for entry in templated) * GMM
 
 
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
@@ -215,7 +219,8 @@ def test_a_conditional_launches_its_branch_of_the_most_stated_flops(generation):
     (`tuning.lowered_once`): the kernel report counts the branch of the most stated FLOPs alone, three
     calls of one call's launches, and the FLOP count of the same program counts the same, as a run takes
     one branch of each (the scaled attention forward's kernels beside the common ones,
-    `attention_algebra.may_scale`)."""
+    `attention_algebra.may_scale`); a branch holding a conditional its trace decided is charged that
+    conditional's selected arm, not its largest (row 13714)."""
     from dew.nn.kernels import gemm
     from dew.telemetry.instrumentation import hlo_flops
 
@@ -223,11 +228,13 @@ def test_a_conditional_launches_its_branch_of_the_most_stated_flops(generation):
         return sum(gemm.gemm(x * (index + 1), w, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
                    for index in range(count))
 
-    def step(x, w, sizes, taken, inner):
-        def nested():
-            return jax.lax.cond(inner, lambda: calls(x, w, sizes, 2), lambda: calls(x, w, sizes, 3))
+    def nested(outer: int, first: int, second: int):
+        # A conditional of `outer` calls beside one choosing `first` calls or `second` by its `inner`.
+        def step(x, w, sizes, taken, inner):
+            return jax.lax.cond(taken, lambda: calls(x, w, sizes, outer), lambda: jax.lax.cond(
+                inner, lambda: calls(x, w, sizes, first), lambda: calls(x, w, sizes, second)))
 
-        return jax.lax.cond(taken, lambda: calls(x, w, sizes, 1), nested)
+        return step
 
     x, w = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
     sizes, flag = jax.ShapeDtypeStruct((2,), jnp.int32), jax.ShapeDtypeStruct((), jnp.bool_)
@@ -239,13 +246,18 @@ def test_a_conditional_launches_its_branch_of_the_most_stated_flops(generation):
             lowered = jax.jit(fn).trace(*shapes).lower(lowering_platforms=("cuda",))
         return lowered, kernel_report(found, lowered).record()
 
-    lowered, record = lowered_report(step, x, w, sizes, flag, flag)
+    lowered, record = lowered_report(nested(1, 2, 3), x, w, sizes, flag, flag)
     _, alone = lowered_report(lambda x, w, sizes: calls(x, w, sizes, 1), x, w, sizes)
     once = templated_calls(alone)
     assert once and templated_calls(record) == {name: 3 * count for name, count in once.items()}
     templated = [entry for entry in record["launches"] if entry["kind"] == "mosaic_gpu"]
     flops = hlo_flops(lowered.as_text(dialect="hlo"))
     assert flops is not None and flops.hardware == sum(entry["flops"] for entry in templated) > 0
+    # A conditional its trace decided, both its arms lowered, charged its selected arm alone: beside a branch
+    # of two calls, a branch deciding against five for one is the smaller, so the two are counted.
+    decided = False
+    _, record = lowered_report(functools.partial(nested(2, 5, 1), inner=decided), x, w, sizes, flag)
+    assert templated_calls(record) == {name: 2 * count for name, count in once.items()}
 
 
 @pytest.mark.parametrize(("start", "bound", "step", "bits", "signed", "trips"), [
@@ -322,8 +334,9 @@ def test_a_cutlass_grouped_gemm_is_sized_by_its_shapes_and_an_unknown_call_is_un
 
 def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
     """The grouped GEMM's two launches on a TPU core (the template's, on the MXU's bundle), lowered for a TPU
-    on this CPU, state their products' FLOPs (`templates.cost.estimate`), which the kernel report and the
-    FLOP count both read."""
+    on this CPU, state the work their walks emit (row 14181: 256 rows in two groups at 128-row tiles,
+    three tiles where the data puts the groups' boundary within one, its 1.5x the products'), which the
+    kernel report and the FLOP count both read, and declare the model's apart, its products' exactly."""
     from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
     from dew.telemetry.instrumentation import hlo_flops
 
@@ -344,11 +357,42 @@ def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
         lowered = jax.jit(step).trace(lhs, rhs, sizes).lower(lowering_platforms=("tpu",))
     record = kernel_report((), lowered).record()
     assert {(entry["kind"], entry["name"]): entry["flops"] for entry in record["launches"]} == {
-        ("mosaic_tpu", "dew_gmm"): GMM, ("mosaic_tpu", "dew_tgmm"): GMM}
+        ("mosaic_tpu", "dew_gmm"): 3 * GMM / 2, ("mosaic_tpu", "dew_tgmm"): 3 * GMM / 2}
     assert record["unsized"] == 0
     flops = hlo_flops(lowered.as_text(dialect="hlo"))
     assert flops is not None
-    assert (flops.hardware, flops.unsized) == (2 * GMM, 0)
+    assert (flops.model, flops.hardware, flops.unsized) == (2 * GMM, 3 * GMM, 0)
+
+
+def test_a_tpu_launch_declares_the_models_share_of_its_work():
+    """A launch on a TPU core (the MXU bundle's) declares the model's share of the work its cost states, as a
+    GPU family's does (`mosaic.checked`'s frontend attribute): lowered for a TPU on this CPU, its kernel call
+    and the FLOP count read the model's 123 of its stated 1,000, not its hardware's (a grouped product's
+    padded tiles no model work; row 14181's GEMM launches stating their walks)."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import bundles
+    from dew.telemetry.instrumentation import hlo_flops
+
+    row = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    def step(x):
+        launch = bundles.named("mxu", jnp.bfloat16, None).kernel(
+            lambda x_ref, out_ref: pltpu.sync_copy(x_ref, out_ref), out_type=(row,), grid=(1,),
+            grid_names=("i",), consumers=1, interpret=False,
+            cost=pl.CostEstimate(flops=1000, transcendentals=0, bytes_accessed=8192), model_flops=123)
+        return launch(x)
+
+    device = jax.sharding.AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=1, platform="tpu")
+    mesh = jax.sharding.AbstractMesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Auto,),
+                                     abstract_device=device)
+    with assumed("v5e"), jax.sharding.use_abstract_mesh(mesh):
+        lowered = jax.jit(step).trace(row).lower(lowering_platforms=("tpu",))
+    assert [(call.kind, call.model_flops, call.flops) for call in kernel_calls(lowered)] == [
+        ("mosaic_tpu", 123, 1000)]
+    flops = hlo_flops(lowered.as_text(dialect="hlo"))
+    assert flops is not None and (flops.model, flops.hardware) == (123, 1000)
 
 
 def test_every_pallas_kernel_a_measured_cell_runs_has_a_lowering_probe():
@@ -385,7 +429,7 @@ def test_the_compensated_norm_vjp_lowers_for_both_gpu_generations(generation):
         jax.jit(forward_backward).trace(x, scale, x).lower(lowering_platforms=('cuda',))
 
 
-def _step_lowered(generation: str):
+def _step_lowered(generation: str | GpuTarget):
     """A bf16 Qwen 3.5 hybrid's language-model training step (tests/fixtures/hf/qwen35-tiny: three gated
     delta net layers and one attention layer, its delta nets' heads 32 wide, a power of two as a real
     model's and the short conv's kernels take), lowered for `generation` from abstract state as
@@ -416,6 +460,20 @@ def test_a_hybrid_language_model_step_lowers_for_every_gpu(generation):
     """A Qwen 3.5 hybrid's training step, its gated delta nets, attention, norms and SwiGLU, lowers on this
     CPU for every GPU Dew's sessions take (`GPUS`): its dry run raises the `Lowered` program."""
     _step_lowered(generation)
+
+
+def test_a_step_lowered_for_a_gpus_own_sku_traces_its_launches_for_that_model():
+    """`lower_for` given a GPU's own target (`gpu_target` of a GH200, as tools/kernel_picks.py gives its
+    attached GPU's) lowers the step for that SKU, not its generation's canonical GPU (an H100): the
+    `Lowered` names its generation, and each launch traced for it is that model's (`tuning.seen`'s
+    placements, `tuning._mesh_kind`), so the tuner measures it on that GPU and stores it under its kind."""
+    from dew.nn.kernels import tuning
+
+    gh200 = gpu_target("NVIDIA GH200 480GB")
+    with tuning.seen() as traced:
+        lowered = _step_lowered(gh200)
+    assert lowered.generation == "sm90" and traced
+    assert {tuning._mesh_kind(observed.placed) for observed in traced} == {gh200.device_kind}
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -471,6 +529,7 @@ def test_a_decoders_residual_norms_run_the_fused_kernel_on_a_data_parallel_step(
 
     import dew
     from dew.nn.backbones import CausalTransformer
+    from dew.nn.kernels.templates import assembled
     from dew.objectives.lm import LMObjective
     from dew.training import Trainer
     from dew.training._lowering import Lowered
@@ -482,7 +541,9 @@ def test_a_decoders_residual_norms_run_the_fused_kernel_on_a_data_parallel_step(
     state = jax.eval_shape(trainer.initial_state, trainer.objective.initializer, trainer.key)
     with dew.kernels.use(rms_norm="pallas"), pytest.raises(Lowered) as lowered:
         trainer.compile(state, {"text": jax.ShapeDtypeStruct((jax.device_count(), 129), jnp.int32)})
-    assert {"rms_norm_forward", "rms_norm_backward"} <= set(triton_kernels(lowered.value.lowered))
+    # Each kernel's name less its launch's digest (`report.named`).
+    kernels = {assembled.kernel_of(name)[0] for name in triton_kernels(lowered.value.lowered)}
+    assert {"rms_norm_forward", "rms_norm_backward"} <= kernels
 
 
 def test_a_full_remat_runs_check_lowers_its_step_at_each_modules_whole_recomputation():
@@ -999,15 +1060,18 @@ def _squeezed(shape) -> tuple[int, ...]:
     return tuple(size for size in shape if size != 1)
 
 
-def _template_launches(policy) -> int:
-    """The recurrence template's Mosaic GPU calls in a bf16 gated delta net's forward and gradient,
-    lowered for an assumed H100 (whose training cell the template takes), the loss under the remat rung
-    `policy` (`decoder_block.RematPolicy`; None, none)."""
+GATED_DELTA_NET = (256, 1, 2, 128, 128)
+"""`_gated_delta_net`'s layer: 256 features, one key head and two value heads of 128."""
+
+
+def _gated_delta_net(policy):
+    """A bf16 gated delta net's loss, its variables and its input, the loss under the remat rung `policy`
+    (`decoder_block.RematPolicy`'s `save`; None, none)."""
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.linear import GatedDeltaNet
 
-    layer = GatedDeltaNet(256, 1, 2, 128, 128, dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((1, 128, 256), jnp.bfloat16)
+    layer = GatedDeltaNet(*GATED_DELTA_NET, dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((1, 128, GATED_DELTA_NET[0]), jnp.bfloat16)
     variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
 
     def loss(variables, x):
@@ -1015,11 +1079,18 @@ def _template_launches(policy) -> int:
 
     if policy is not None:
         loss = jax.checkpoint(loss, policy=RematPolicy(save=policy).checkpoint_policy())
+    return loss, variables, x
+
+
+def _template_launches(policy) -> int:
+    """The recurrence template's launches in a bf16 gated delta net's forward and gradient
+    (`_gated_delta_net`), lowered for an assumed H100 (whose training cell the template takes), the loss
+    under the remat rung `policy`."""
+    loss, variables, x = _gated_delta_net(policy)
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
         lowered = jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=("cuda",))
-    return sum(name == "stablehlo.custom_call" and target.startswith("mosaic_gpu")
-               for name, target, *_ in _operations(lowered))
+    return len(_own_launches(lowered, ("recurrence",)))
 
 
 def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_the_templates_forward_once():
@@ -1032,6 +1103,26 @@ def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_the_templates_forwa
 
     unrematted, saved, full = (_template_launches(policy) for policy in (None, DELTA_RULE_RESIDUALS, ()))
     assert unrematted == saved < full, (unrematted, saved, full)
+
+
+def test_a_remat_rung_keeping_a_gated_delta_nets_output_keeps_one_array_of_it():
+    """A gated delta net on the template under the rung that keeps its scan's output and its conv's beside
+    the projections (`minimal_with_scan_and_conv`) keeps one array of its output's size: the output its
+    gated norm reads, named as the recurrence's (`residuals.recurrence_output`), the norm formed again in
+    XLA for the out projection's pullback. With the norm in its training forward's output launch, the rung
+    kept the normed output beside it, and Qwen3.5-4B's two-device step held 3.42 GiB more a GPU (row 14433:
+    temporaries 27,406,687,488 -> 31,079,039,232 bytes, a second such array a layer and each layer's launch
+    output live to the step's peak)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+
+    loss, variables, x = _gated_delta_net(REMAT_POLICIES['minimal_with_scan_and_conv'].save)
+    _, _, heads, _, width = GATED_DELTA_NET
+    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        # The pullback's residuals, its leaves, as the step keeps them for its backward.
+        kept = jax.tree.leaves(jax.eval_shape(lambda *operands: jax.vjp(loss, *operands)[1], variables, x))
+    shapes = [leaf.shape for leaf in kept]
+    assert shapes.count((*x.shape[:2], heads, width)) == 1, shapes
 
 
 def test_a_packed_recurrence_runs_on_each_devices_own_rows():

@@ -22,7 +22,7 @@ from reference_error import (
 )
 from test_reference_error import exact_rows, noised_draw, stacked_arm, stacked_examples
 from test_reference_error_written import _cancelling, _combined
-from truths_ahead import UNPREPARED, compiled_truths
+from truths_ahead import UNPREPARED, NotTheLibrary, compiled_truths
 
 from dew.nn.kernels import gemm, generation, tuning
 from dew.nn.kernels.templates.hooks import Hook
@@ -209,6 +209,98 @@ def test_a_compile_only_gpu_prepare_holds_a_reference_of_its_own_compiler_option
     assert not (tmp_path / "store" / UNPREPARED).exists(), (tmp_path / "store" / UNPREPARED).read_text()
 
 
+def test_a_prepared_library_arm_holds_its_call_for_the_run_that_loads_it(tmp_path, monkeypatch):
+    """A library reference (`generation_support.cublas_compiled`) prepared by a compile-only sm90 GPU-tier
+    part holds the library call its executable must make (`library_call`) beside its program, which the run
+    that loads the executable checks it by (`truths_ahead.library_checked`), so no compile of its own beside
+    the prepared one checks it (row 14096: its check compiled the arm again, natively, on the GPU)."""
+    import generation_support
+    import model_flows
+    import tier_wire
+    from truths_ahead import HELD, prepared
+
+    monkeypatch.setenv(model_flows.TOPOLOGY, str(generation_support.node_topology(tmp_path / "topology.bin",
+                                                                                   gpu="sm90")))
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+
+    def product(rows, matrix):
+        return jnp.dot(rows, matrix, preferred_element_type=jnp.float32)
+
+    draw = normal_drawn(0x14096, (64, 32), (32, 16))
+    truth = as_given(lambda rows, matrix: np.asarray(rows, np.float64) @ np.asarray(matrix, np.float64))
+    reference = generation_support.cublas_compiled(product, "__cublas$lt$matmul")
+    with prepared(tmp_path / "store", stamp="library", target=generation_support.node_target()):
+        assert_as_exact(jax.jit(product), reference, draw, "a library reference", seeds=32, truth_fn=truth)
+    calls = {record.get("library_call") for held in (tmp_path / "store").glob(f"*/{HELD}")
+             for record in pickle.loads(held.read_bytes()).values()}
+    assert ("__cublas$lt$matmul", "gpu") in calls, calls
+
+
+def _lapack_cholesky(matrices):
+    """A Cholesky factor's lower triangle, as LAPACK's `potrf` gives it on a CPU (one custom call)."""
+    return jnp.linalg.cholesky(matrices)
+
+
+def _spd(seed):
+    """A seed's symmetric positive definite matrix, `a a^T + 8 I` of a standard normal `a`."""
+    a = np.random.default_rng(seed).standard_normal((8, 8)).astype(np.float32)
+    return (a @ a.T + 8 * np.eye(8, dtype=np.float32),)
+
+
+def _dot(rows, matrix):
+    """`rows @ matrix`, XLA's own dot on a CPU."""
+    return jnp.dot(rows, matrix)
+
+
+def _widened_dot(rows, matrix):
+    """`rows @ matrix` in float64."""
+    return np.asarray(rows, np.float64) @ np.asarray(matrix, np.float64)
+
+
+LIBRARY_ARMS = {
+    "its call made": (_lapack_cholesky, _spd, "potrf",
+                      as_given(lambda m: np.linalg.cholesky(np.asarray(m, np.float64)))),
+    "its call not made": (_dot, normal_drawn(0x14096, (16, 8), (8, 4)), "__cublas$lt$matmul",
+                          as_given(_widened_dot))}
+"""A library arm on this process's CPU, its program, draw, the call it is marked to make (`potrf` LAPACK's,
+named by jaxlib for float32) and its truth: one whose executable makes the call, one whose does not."""
+
+
+@pytest.mark.skipif(jax.default_backend() != "cpu",
+                    reason="a store prepares on the process's default devices; these arms' marks are a CPU's")
+@pytest.mark.parametrize("reached", [True, False])
+@pytest.mark.parametrize("case", LIBRARY_ARMS)
+def test_a_library_arm_is_held_to_its_call_on_the_executable_its_run_runs(tmp_path, monkeypatch, case,
+                                                                          reached):
+    """A library arm marked for a CPU (`truths_ahead.library_arm`), in a process whose devices are a CPU's,
+    is held to its call on the executable its run runs: the prepared one as its run loads it (`reached`,
+    `CompiledTruths._site`), or, where its prepare stopped past its cap before the site, its run's own
+    compile (`arm_store._library_checked`). An arm whose executable makes its call (LAPACK's Cholesky) runs;
+    one whose does not (XLA's own dot marked as cuBLAS's) is refused (train 1472's review: an arm at a site
+    its prepare did not reach ran unchecked; its check read an executable no run loaded)."""
+    import time
+
+    import tier_wire
+    from jaxlib.lapack import build_lapack_fn_target
+    from truths_ahead import library_arm
+
+    fn, draw, call, truth = LIBRARY_ARMS[case]
+    call = build_lapack_fn_target(f"{call}_ffi", np.float32) if call == "potrf" else call
+    reference = library_arm(jax.jit(fn), call, platform="cpu")
+    label = f"a library arm, {case}"
+    with monkeypatch.context() as capped:
+        if not reached:
+            capped.setenv(tier_wire.PREPARE_BY, repr(time.monotonic() - 1.0))
+        with compiled_truths(tmp_path, prepare=True, stamp="here"):
+            assert_as_exact(jax.jit(fn), reference, draw, label, seeds=8, truth_fn=truth)
+    with compiled_truths(tmp_path, prepare=False, stamp="here"):
+        if case == "its call made":
+            assert_as_exact(jax.jit(fn), reference, draw, label, seeds=8, truth_fn=truth)
+        else:
+            with pytest.raises(NotTheLibrary):
+                assert_as_exact(jax.jit(fn), reference, draw, label, seeds=8, truth_fn=truth)
+
+
 def test_a_written_twin_of_a_cublas_reference_keeps_its_compiler_options():
     """A library reference compiled with its caller's `compiler_options`
     (`generation_support.cublas_compiled`'s `CUBLAS`, Triton GEMMs off) keeps them on its twin as written,
@@ -361,8 +453,8 @@ def test_an_arm_ahead_returns_the_launches_of_the_program_it_ran(tmp_path):
             with compiled_truths(tmp_path, prepare=prepare, stamp="launched"):
                 stored.extend(ahead_arm(arm, f"a stored kernel gradient, {at}", launched=True)(x, dy)[1]
                               for at, arm in enumerate((gradient, without_ynn(gradient))))
-    expected = [type(op) for op, _ in traced]
-    assert expected and all([type(op) for op, _ in launches] == expected
+    expected = [type(observed.op) for observed in traced]
+    assert expected and all([type(observed.op) for observed in launches] == expected
                             for launches in (*(found for _, found in made), *stored))
     np.testing.assert_array_equal(np.asarray(made[0][0]), np.asarray(made[1][0]))
 
@@ -579,3 +671,53 @@ def test_a_draw_on_the_host_chooses_the_hosts_kernels():
     host = generation.device_generation()
     with generation.assumed("sm90"):
         assert drawn_on_the_host(lambda _: generation.device_generation(), 0) == host
+
+
+def test_a_prepares_failure_inside_a_site_is_recorded_by_its_label(tmp_path):
+    """A prepare that fails inside a Check 1 site before it is kept (its draws, its truth's tracing), its
+    failure recorded by the suite's hook (tests/conftest.py's `recorded_unprepared`), names that site by its
+    label, never by its call's opening line, which two of a test's sites may share (train 1498's F2); one that
+    fails outside any site names the text of its innermost line in the test's file."""
+    import json
+
+    import pytest
+    from conftest import recorded_unprepared
+
+    def failing(seed):
+        raise ValueError("a draw that cannot be made")
+
+    test = "tests/test_gate_arms.py::test_a_prepares_failure_inside_a_site_is_recorded_by_its_label"
+    with compiled_truths(tmp_path / "inside", prepare=True, stamp="here"):
+        with pytest.raises(ValueError) as inside:
+            assert_as_exact(_combined, _combined, failing, "a site whose draw fails", seeds=8)
+        recorded_unprepared(tmp_path / "inside", test, inside)
+    with compiled_truths(tmp_path / "outside", prepare=True, stamp="here"):
+        with pytest.raises(ValueError) as outside:
+            failing(0)
+        recorded_unprepared(tmp_path / "outside", test, outside)
+    (inside_reason,) = json.loads((tmp_path / "inside" / UNPREPARED).read_text())["reasons"]
+    (outside_reason,) = json.loads((tmp_path / "outside" / UNPREPARED).read_text())["reasons"]
+    assert inside_reason["check"] == "a site whose draw fails" and "check" not in outside_reason
+    assert outside_reason["site"] == 'raise ValueError("a draw that cannot be made")'
+    # A site's failure caught leaves no label on a later failure outside any site (train 1499's F2).
+    with compiled_truths(tmp_path / "later", prepare=True, stamp="here"):
+        with pytest.raises(ValueError):
+            assert_as_exact(_combined, _combined, failing, "a site whose failure is caught", seeds=8)
+        with pytest.raises(ValueError) as later:
+            failing(1)
+        recorded_unprepared(tmp_path / "later", test, later)
+    (later_reason,) = json.loads((tmp_path / "later" / UNPREPARED).read_text())["reasons"]
+    assert later_reason["site"] == 'raise ValueError("a draw that cannot be made")'
+    assert "check" not in later_reason
+    # A site's error caught and raised again later, outside any site, names no site: the label it took was its
+    # escape's then, not its traceback's now (train 1503).
+    with compiled_truths(tmp_path / "again", prepare=True, stamp="here"):
+        try:
+            assert_as_exact(_combined, _combined, failing, "a site whose error is kept", seeds=8)
+        except ValueError as kept:
+            caught = kept
+        with pytest.raises(ValueError) as again:
+            raise caught.with_traceback(None)
+        recorded_unprepared(tmp_path / "again", test, again)
+    (again_reason,) = json.loads((tmp_path / "again" / UNPREPARED).read_text())["reasons"]
+    assert "check" not in again_reason

@@ -4,6 +4,7 @@ import generation_support
 import jax.numpy as jnp
 import kernel_matrix
 import pytest
+from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
 from contract_support import normal_draw, normal_drawn
 from gpu_flow import cells_of, in_parts, parted, run_cells
 from reference_error import assert_as_exact, with_gradients
@@ -26,9 +27,12 @@ def test_the_gated_mlp_matrix_holds_on_this_gpu(part):
 
 
 @pytest.mark.gpu(reason="the model-width wide and paired products must hold on their native launches")
-@pytest.mark.generations("sm80", "sm90")
-@pytest.mark.parametrize(("target", "form"), [("sm80", "wide"), ("sm90", "wide"), ("sm90", "fused")])
-def test_a_model_width_gated_mlp_holds_native_check_1(target, form):
+@pytest.mark.generations("sm80", "sm90", "sm100")
+@pytest.mark.parametrize(("target", "form", "keep"), [
+    ("sm80", "wide", False), ("sm90", "wide", False), ("sm100", "wide", False),
+    *((target, "fused", keep) for target in ("sm90", "sm100") for keep in (False, True)),
+])
+def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
     if generation_support.here() != target:
         pytest.skip(f"this launch is qualified on {target}")
     hidden, width = DENSE["qwen3.5-4b down"]
@@ -45,10 +49,13 @@ def test_a_model_width_gated_mlp_holds_native_check_1(target, form):
         x, dy = normal_draw([1960, seed], (TOKENS, width), (TOKENS, width), dtype=jnp.bfloat16)
         return parameters(gate, up, down), x, dy
 
+    from dew.nn.residuals import Residual, recomputing
+
     def under(route, call):
         def arm(*args):
             choices = {} if route == "apart" else {"grouped_matmul": "mosaic"}
-            with generation.chosen(gated_mlp=route, **choices), generation.routes() as routes:
+            with (generation.chosen(gated_mlp=route, **choices), generation.routes() as routes,
+                  recomputing(() if keep else (Residual.GATED_PRODUCT,))):
                 result = call(*args)
             assert {entry.kernel for entry in routes if entry.choice == "gated_mlp"} == {route}
             return result
@@ -58,6 +65,35 @@ def test_a_model_width_gated_mlp_holds_native_check_1(target, form):
     truth = with_gradients(layer.clone(dtype=jnp.float64).apply)
     assert_as_exact(under(form, run), under("apart", run), draw, f"{target} {form} Qwen3.5-4B MLP",
                     seeds=SEEDS, truth_fn=truth)
+
+
+@pytest.mark.gpu(reason="the grouped gated products must hold on the native launch")
+@pytest.mark.generations("sm90", "sm100")
+def test_the_native_gated_expert_chain_holds_check_1():
+    from test_moe import _gated_case
+
+    from dew.nn.residuals import recomputing
+
+    with ahead_on_the_host():
+        drawn, gated, apart, (rows, depth, _) = _gated_case()
+
+    def draw(seed):
+        (cotangent,) = normal_draw([1376, seed], (rows, depth), dtype=jnp.bfloat16)
+        return (*drawn_on_the_host(drawn, seed), cotangent)
+
+    def run(*operands):
+        with (generation.chosen(grouped_matmul="mosaic", gated_mlp="fused"),
+              generation.routes() as routes, recomputing(())):
+            out = with_gradients(gated)(*operands)
+        assert {entry.kernel for entry in routes if entry.choice == "gated_mlp"} == {"fused"}
+        assert {entry.kernel for entry in routes if entry.choice == "grouped_matmul"} == {"mosaic"}
+        return out
+
+    def truth(*operands):
+        with generation.chosen(grouped_matmul="xla", gated_mlp="apart"):
+            return with_gradients(apart)(*(arg.astype(jnp.float64) for arg in operands))
+
+    assert_as_exact(run, with_gradients(apart), draw, "native grouped gated MLP", seeds=SEEDS, truth_fn=truth)
 
 
 @pytest.mark.gpu(reason="the fused gated producer and its gradients must hold on the launch's own GPU")

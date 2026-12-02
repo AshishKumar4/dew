@@ -16,7 +16,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import tier_wire
 from generation_support import COMPILES_ON_CPU, here, interprets, lowers
+from map_judge import marked_seeds
 from reference_error import (
     FEWEST_SEEDS,
     ahead_arm,
@@ -36,7 +38,7 @@ from selective_support import (
     selective_xla,
     stepwise,
 )
-from test_recurrence_chunk import ROUTES, on_route
+from test_recurrence_chunk import ROUTES, against_the_portable_math, on_route
 from upstream_support import upstream_arm
 
 from dew.batch import coordinates
@@ -116,24 +118,22 @@ def scanned(fn, starts):
 
 
 def held_to(portable_arm, draws, starts, label: str, template_arm):
-    """A site's reference (check 1): on a GPU mamba_ssm's own selective scan run live (`mamba_selective_side`,
+    """A site's reference (check 1) and the draw its check takes, `(reference, draw)`: on a GPU mamba_ssm's
+    own selective scan run live (`mamba_selective_side`,
     a packed row's documents each a call from a zero state), the upstream the template ports, whose decay is
-    `exp2f` under `--use_fast_math`, as the template's `exp2` lowers to the hardware's `ex2.approx` there
-    (M-JS-79, M-JS-82); its distance from the portable scan reported beside the verdict, never judged. Off a
-    GPU the portable scan: a lane is held to the tightest reference its own arithmetic can meet, and the
-    interpreted template's `exp2` is the portable scan's own."""
+    `exp2f` under `--use_fast_math`, the hardware's `ex2.approx`, as an unforked call's decay lowers there
+    (`selective.Scan.approx_math`, row 14282); the template's distance from float64 against the portable
+    scan's reported beside the verdict, judged by nothing (testing.md, a port held to its upstream), in its
+    run alone, as a GPU tier's prepare runs no program (`against_the_portable_math`). Off a GPU the portable
+    scan: a lane is held to the tightest reference its own arithmetic can meet, and the interpreted
+    template's `exp` is the portable scan's own; there `draws` itself, on a GPU `draws` through the live
+    arm (`upstream_support.upstream_arm`)."""
     if INTERPRETED:
-        return portable_arm
-    distances = []
-    for seed in range(FEWEST_SEEDS):
-        args = draws(seed)
-        exact = jax.tree.map(lambda x: np.asarray(x, np.float64), portable_arm(*args))
-        for arm in (template_arm, portable_arm):
-            found = jax.tree.leaves(arm(*args))
-            distances.append([float(np.mean((np.asarray(a, np.float64) - t) ** 2))
-                              for a, t in zip(found, jax.tree.leaves(exact), strict=True)])
-    print(f"{label}: the template's leaves against the portable scan's (reported, not judged): "
-          f"{np.asarray(distances[0::2]).mean(0)}", flush=True)
+        return portable_arm, draws
+    if not tier_wire.preparing() and (distance := against_the_portable_math(
+            label, template_arm, portable_arm, draws, portable_arm, FEWEST_SEEDS)) is not None:
+        print(f"{label}: its distance from float64 against the portable scan's (reported, not judged): "
+              f"{distance}", flush=True)
     return upstream_arm(lambda drawn: mamba_selective_side(drawn, starts), draws, (1 + REDRAW) * FEWEST_SEEDS,
                         most=8 * MOST_SEEDS, keyed=lambda *args: args[:-1])
 
@@ -152,21 +152,21 @@ def test_a_rate_past_float32s_range_scans_as_the_recurrence_interpreted(case):
                     truth_fn=exact)
 
 
-@pytest.mark.parametrize("case", ("normal step", "zero step", "skip cancelling",
-                                  "subnormal skip cancelling", "subnormal step",
-                                  "decaying skip cancelling"))
-def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(case):
+LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling", "subnormal step",
+                "decaying skip cancelling")
+"""The large-input gates' cases (`large_input_gates_keep_dx_finite`), each its draws' own stream."""
+
+
+def large_input_gates_keep_dx_finite(case: str, seeds: int):
     """Large `B` across four states on a selector-supported shape (`length=32`, `states=4`) through the
     public `recurrence_chunk.selective_scan` route (`mosaic_gpu`) with normal (`2^-4`), zero (`0.0`),
     skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`), subnormal skip-cancelling (`dt = 2^-110`,
     `D = -2^-10`, `B = (2^100, 2^71)`), or subnormal (`dt = 2^-130`, `B = (2^120, 0)`) steps: its output,
     final state and every input's gradient on par from float64 with an independent range-safe reference
-    (check 1; rows 8722, 9072, 9089, base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7 F1)."""
-    cases = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling", "subnormal step",
-             "decaying skip cancelling")
-
+    over `seeds` draws (check 1; rows 8722, 9072, 9089, base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7
+    F1)."""
     def draw(seed):
-        rng = np.random.default_rng([8722, seed, cases.index(case)])
+        rng = np.random.default_rng([8722, seed, LARGE_INPUTS.index(case)])
         length, channels, states = 32, 128, 4
         x = np.zeros((1, length, channels), np.float32)
         a = np.full((channels, states), -3.0 if case == "decaying skip cancelling" else 0.0, np.float32)
@@ -217,7 +217,23 @@ def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(
         return jax.tree.map(lambda arr: arr.astype(jnp.float32), out)
     reference = range_safe if case in ("subnormal skip cancelling", "subnormal step") else exact
     assert_as_exact(jax.jit(with_gradients(routed)), reference, draw,
-                    f"the selective template at large B, {case}", seeds=FEWEST_SEEDS, truth_fn=exact)
+                    f"the selective template at large B, {case}", seeds=seeds, truth_fn=exact)
+
+
+@pytest.mark.parametrize("case", LARGE_INPUTS[:-1])
+def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(case):
+    """`large_input_gates_keep_dx_finite` over check 1's fewest draws."""
+    large_input_gates_keep_dx_finite(case, FEWEST_SEEDS)
+
+
+@pytest.mark.check1_shards(seeds=192, per_task=48)
+def test_a_decaying_skip_cancelling_large_input_keeps_dx_finite_interpreted(request):
+    """`large_input_gates_keep_dx_finite` with `A = -3` decaying the skip-cancelling state, over the draws its
+    mark declares (`map_judge.marked_seeds`): at 40 its ratio's interval was wider than check 1 resolves on a
+    GH200 and an A100 (pooled 1.283 in [0.758, 2.321], the main tiers at 448d44837 sm90 and 638cc3cb2 a100),
+    at 192 green (M-JS-306 on a GH200; rows 10579, 10701), in map tasks of 48 (whole, a CI task's 126 s past
+    its group's 120, row 13748)."""
+    large_input_gates_keep_dx_finite("decaying skip cancelling", marked_seeds(request))
 
 
 def taken_scan(dtype, **options):
@@ -253,8 +269,9 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
     starts = draw(dtype, 0, *shape, packed)[1]
     label = f"the selective template, {case}{', packed' if packed else ''}"
     templated = jax.jit(with_gradients(scanned(template, starts)))
-    reference = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label, templated)
-    assert_as_exact(run_to_run(templated, ATOMIC), reference, draws, label, seeds=FEWEST_SEEDS,
+    reference, drawn = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label,
+                               templated)
+    assert_as_exact(run_to_run(templated, ATOMIC), reference, drawn, label, seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(with_gradients(scanned(portable, starts))))
 
 
@@ -328,15 +345,13 @@ def test_the_template_is_as_exact_as_its_reference_over_packed_documents_interpr
         the_template_is_as_exact_as_its_reference("interpreted", packed=True)
 
 
-@pytest.mark.parametrize("regime", REGIMES)
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_the_template_holds_its_hardest_regimes_interpreted(regime):
-    """The template's output and every input's gradient on par from float64 with the portable scan's in each
-    regime its backward's fixes were measured in (`REGIMES`), over check 1's fewest draws of fp32 operands,
-    whose rounding a bf16 draw's hides, one row of a ragged chunk over two channel blocks: a backward adding
-    B's and C's gradients through one buffer put B's 1.95 times the portable scan's distance with a document
-    at every chunk (`selective.PARTIALS`), which no CPU test held once the regime cases went to the GPU flow
-    alone (row 3133)."""
+def the_template_holds_its_hardest_regime(regime: str):
+    """The template's output and every input's gradient on par from float64 with its reference's (`held_to`:
+    mamba_ssm's run live on a GPU, the portable scan's interpreted) in a regime its backward's fixes were
+    measured in (`REGIMES`), over check 1's fewest draws of fp32 operands, whose rounding a bf16 draw's hides,
+    one row of a ragged chunk over two channel blocks: a backward adding B's and C's gradients through one
+    buffer put B's 1.95 times the portable scan's distance with a document at every chunk
+    (`selective.PARTIALS`, row 3133)."""
     shape = SHAPES["interpreted"]
     template = taken_scan(jnp.float32)
 
@@ -345,10 +360,20 @@ def test_the_template_holds_its_hardest_regimes_interpreted(regime):
         return (*inputs, dy)
 
     starts = regime_draw(regime, jnp.float32, 0, *shape)[1]
-    assert_as_exact(run_to_run(jax.jit(with_gradients(scanned(template, starts))), ATOMIC),
-                    jax.jit(with_gradients(scanned(portable, starts))), draws,
-                    f"the selective template under {regime}", seeds=FEWEST_SEEDS,
+    label = f"the selective template under {regime}"
+    templated = jax.jit(with_gradients(scanned(template, starts)))
+    reference, drawn = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label,
+                               templated)
+    assert_as_exact(run_to_run(templated, ATOMIC), reference, drawn, label, seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(with_gradients(scanned(portable, starts))))
+
+
+@pytest.mark.parametrize("regime", REGIMES)
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_the_template_holds_its_hardest_regimes_interpreted(regime):
+    """`the_template_holds_its_hardest_regime` off a GPU, which no CPU test held once the regime cases went
+    to the GPU flow alone (row 3133)."""
+    the_template_holds_its_hardest_regime(regime)
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
@@ -576,36 +601,42 @@ def test_the_selective_scan_through_its_dispatch_is_as_exact_as_its_reference(fo
     label = (f"the selective scan's dispatch, the template named, under the {forms} forms, C in "
              f"{jnp.dtype(c_dtype).name}")
     templated = jax.jit(with_gradients(dispatched(forms, named=True, c_dtype=c_dtype)))
-    assert_as_exact(run_to_run(templated, ATOMIC),
-                    held_to(jax.jit(with_gradients(reference)), draws, None, label, templated), draws, label,
-                    seeds=FEWEST_SEEDS, truth_fn=jax.jit(with_gradients(reference)))
+    held, drawn = held_to(jax.jit(with_gradients(reference)), draws, None, label, templated)
+    assert_as_exact(run_to_run(templated, ATOMIC), held, drawn, label, seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(with_gradients(reference)))
 
 
-@pytest.mark.parametrize("states", [4, 12])
+@pytest.mark.parametrize("states", [2, 6])
 def test_a_named_template_refuses_a_state_row_no_bulk_copy_takes(states):
-    """fp32 `x` and `B` with a bf16 `C` at `states` states, whose B rows a bulk copy's 16 bytes divide and
-    whose C rows (8 or 24 bytes) they do not: the template's streams copy each unpadded in its own dtype, so a
-    call naming the template is refused for C's rows, typed (row 2975), at the trust boundary of its operands'
-    layout, where the same call with an fp32 C (16 or 48 bytes) is taken (row 4304)."""
+    """`states` states, whose B and C rows as the forward stages them (`selective.STAGED`, fp32: 8 or 24
+    bytes) a bulk copy's 16 bytes do not divide, whatever the call's dtypes: the template's streams copy each
+    unpadded, so a call naming the template is refused for its rows, typed (row 2975), at the trust boundary
+    of its operands' layout; two states more (16 or 32 bytes) are taken with a bf16 C, whose own rows of 8
+    bytes no bulk copy took before the forward staged them in fp32 (rows 4304, 14282)."""
     from dew.nn.kernels.selection import KernelRefused
 
     rows, length, channels = 1, selective.CHUNK, selective.block_scan.THREADS
-    inputs = tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
-        (rows, length, channels), (rows, length, channels), (channels, states), (rows, length, states),
-        (rows, length, states), (channels,)))
-    jax.eval_shape(dispatched("fast", named=True, c_dtype=jnp.float32, target="sm90"), *inputs)
+
+    def inputs(states):
+        return tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
+            (rows, length, channels), (rows, length, channels), (channels, states), (rows, length, states),
+            (rows, length, states), (channels,)))
+
+    jax.eval_shape(dispatched("fast", named=True, c_dtype=jnp.bfloat16, target="sm90"), *inputs(states + 2))
     with pytest.raises(KernelRefused) as refused:
-        jax.eval_shape(dispatched("fast", named=True, c_dtype=jnp.bfloat16, target="sm90"), *inputs)
+        jax.eval_shape(dispatched("fast", named=True, c_dtype=jnp.bfloat16, target="sm90"), *inputs(states))
     assert [refusal.code for refusal in refused.value.refusals] == ["state rows"]
 
 
-@pytest.mark.parametrize("b_dtype, c_dtype", [(jnp.float8_e4m3fn, jnp.float4_e2m1fn),
-                                              (jnp.float4_e2m1fn, jnp.float8_e4m3fn)], ids=["fp8 B", "fp4 B"])
-def test_a_named_template_refuses_either_state_rows_no_bulk_copy_takes(b_dtype, c_dtype):
-    """An fp8 and an fp4 state operand at 16 states, B's or C's: the fp4 rows (8 bytes) no bulk copy's 16
-    divide, so the call naming the template is refused for them in either order, as its streams copy B and C
-    each in its own dtype (the review of toolkit/views-copies 0a632c088: the case read one of the two,
-    chosen by bytes an element, which an fp8 and an fp4 tie at)."""
+@pytest.mark.parametrize("b_dtype, c_dtype",
+                         [(jnp.float8_e4m3fn, jnp.float32), (jnp.bfloat16, jnp.float4_e2m1fn)],
+                         ids=["fp8 B", "fp4 C"])
+def test_a_named_template_refuses_either_state_operand_of_a_dtype_it_takes_none_of(b_dtype, c_dtype):
+    """An fp8 B beside an fp32 C, and an fp4 C beside a bf16 B, at 16 states: the template takes 16-bit and
+    fp32 ones (`recurrence_chunk.TEMPLATE_DTYPES`), its backward loading each in its own, so a call naming the
+    template is refused for the one it does not take, each read apart (the review of toolkit/views-copies
+    0a632c088: the case read one of the two, chosen by bytes an element); their rows, which the forward stages
+    in fp32 (`selective.STAGED`), refuse nothing (row 14282)."""
     from dew.nn.kernels.selection import KernelRefused
 
     rows, length, channels, states = 1, selective.CHUNK, selective.block_scan.THREADS, 16
@@ -616,7 +647,7 @@ def test_a_named_template_refuses_either_state_rows_no_bulk_copy_takes(b_dtype, 
         jax.ShapeDtypeStruct((channels,), jnp.float32))
     with pytest.raises(KernelRefused) as refused:
         jax.eval_shape(dispatched("fast", named=True, c_dtype=c_dtype, target="sm90"), *inputs)
-    assert "state rows" in [refusal.code for refusal in refused.value.refusals]
+    assert [refusal.code for refusal in refused.value.refusals] == ["state dtypes"]
 
 
 @COMPILES_ON_CPU
@@ -1038,7 +1069,7 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
     estimates = _estimates(calls, dumps(str(tmp_path), '.resources.txt'))
     (estimate,) = [found for name, found in estimates.items() if name.startswith('selective_scan__')
                    or name == 'selective_scan']
-    dtypes = (jnp.bfloat16,) * 4
+    dtypes = (jnp.bfloat16,) * 2
     scope = selective.forward_scope(mosaic_sm90.WGMMA, chunk, states, dtypes, packed)
     counted = resources.scratch_bytes(mosaic_sm90.WGMMA, scope)
     assert counted == int(SHARED.search(estimate).group(1)), (counted, estimate)

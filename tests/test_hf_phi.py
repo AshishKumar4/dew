@@ -1,4 +1,4 @@
-"""Phi's parallel biased decoder and affine training head against transformers 5.16.1."""
+"""Phi's parallel biased decoder and Phi's and GPT-J's affine training heads, against transformers 5.16.1."""
 
 import contextlib
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from interop_support import (
     dew_next_token_loss,
     fixture_ids,
@@ -23,32 +24,37 @@ from dew.interop import Pretrained
 ROOT = Path(__file__).parent / 'fixtures' / 'hf'
 DIRECTORY = ROOT / 'phi-tiny'
 
-LIKELIHOOD_SEEDS = 16
-"""The affine head's declared draws of ids against transformers' cross entropy over its logits (check 1),
-sized by `seeds_for` paired with Dew's token scores on the CPU."""
+AFFINE_HEADS = {"phi-tiny": (16, {"head_chunks": 3}), "gptj-tiny": (8, {})}
+"""Each recorded decoder with a biased head (Phi's parallel decoder, GPT-J's interleaved partial rotary in
+the shared rotate-half layout): its declared draws of ids against transformers' cross entropy over its
+logits (check 1, sized by `seeds_for` paired with Dew's token scores on the CPU), and how its objective cuts
+its head beside the tiles every case takes."""
 
 
 @attending("reference")
-def test_phi_affine_head_trains_through_the_public_objective():
-    """The public objective's per-token losses through Phi's biased head, its head cut in chunks and
-    tiles, are on par with the cross entropy of transformers' logits, from its float64 twin's, over drawn
-    ids (check 1); its correct-token marks are the logits' argmax, the head's bias takes a gradient, and a
-    step along it lowers the loss."""
+@pytest.mark.parametrize("fixture", sorted(AFFINE_HEADS))
+def test_an_affine_head_trains_through_the_public_objective(fixture):
+    """The public objective's per-token losses through a decoder's biased head, cut in tiles (and Phi's in
+    chunks too), are on par with the cross entropy of transformers' logits, from its float64 twin's, over
+    drawn ids (check 1); its correct-token marks are the logits' argmax, the head's bias takes a gradient,
+    and a step along it lowers the loss."""
     from dew.objectives.lm import LMObjective
 
-    loaded = Pretrained.load(DIRECTORY, dtype='float32')
-    draw = fixture_ids(DIRECTORY)
+    directory = ROOT / fixture
+    seeds, cut = AFFINE_HEADS[fixture]
+    loaded = Pretrained.load(directory, dtype='float32')
+    draw = fixture_ids(directory)
     ids = jnp.asarray(draw(0)[0])
     objective = LMObjective(loaded.model, seq_len=ids.shape[1] - 1, variables=loaded.variables,
-                            head_chunks=3, head_tile=(3, 17), ema_decay=None)
+                            head_tile=(3, 17), ema_decay=None, **cut)
 
     def loss(params, ids):
         scores = objective.token_scores({'params': params}, ids)
         return scores.losses.mean(), scores
 
-    reference, truth = transformers_arms(transformers_model(DIRECTORY), next_token_losses)
+    reference, truth = transformers_arms(transformers_model(directory), next_token_losses)
     assert_as_exact(lambda ids: loss(loaded.variables['params'], jnp.asarray(ids))[1].losses, reference, draw,
-                    'Phi affine-head likelihoods', seeds=LIKELIHOOD_SEEDS, truth_fn=truth)
+                    f'{fixture} affine-head likelihoods', seeds=seeds, truth_fn=truth)
 
     (value, scores), gradient = jax.value_and_grad(loss, has_aux=True)(loaded.variables['params'], ids)
     logits = loaded.model.apply(loaded.variables, ids[:, :-1])

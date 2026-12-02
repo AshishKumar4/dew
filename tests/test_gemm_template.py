@@ -15,7 +15,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, SUMS_IN_IEEE, generations, lowers, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import AbstractDevice, AbstractMesh, AxisType, Mesh
-from reference_error import as_given, assert_as_exact, with_gradients
+from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
 from dew.nn.kernels import (
@@ -323,16 +323,16 @@ def a_cooperative_tile_holds_check_1_with_its_hooks(case: str, forward: tiling.T
 @pytest.mark.parametrize("forward", [PINGPONG, PINGPONG_PAIRED], ids=["one multiprocessor", "a pair"])
 @pytest.mark.parametrize("case", ["plain", "dense plain"])
 def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
-    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: its two consumers take
-    alternate tiles whole, their products in turn on the tensor cores, each finishing its tile while the
-    other issues the next), interpreted, grouped and dense, a program's tiles more than its consumers: the
-    value and every gradient as exact as the plain program's from float64 truth, the kernel gradient on the
-    cooperative tile (which takes no ping-pong, its consumers each preparing half of a step's rows); on one
-    multiprocessor and on a multicast pair (`PINGPONG_PAIRED`)."""
+    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: two consumers taking
+    alternate tiles whole, each finishing its tile while the other issues the next), interpreted, grouped and
+    dense: as exact as the plain program's from float64 truth; a dense kernel gradient on 64 x 64 ping-pong
+    (its stages read as loaded: four tiles a multiprocessor, two a pair), a grouped one's on the cooperative
+    tile (its consumers preparing halves of a step's rows); on one multiprocessor and on a multicast pair."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
-    pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: COOPERATIVE}
+    gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
+    pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: gradient}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients at {forward}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -343,12 +343,12 @@ def test_a_tile_its_consumers_feed_holds_check_1_with_its_gradients(case):
     """The Hopper launches pinned to a cooperative tile its first consumer feeds (`FED`), interpreted, its
     rings reused across a program's tiles, grouped and dense: the value and every gradient through the
     template's reverse mode, each product (forward, input gradient, kernel gradient) on that tile, as exact
-    as the plain program's from float64 truth, eagerly (the interpreter's ordered callbacks). Its hooked
+    as the plain program's from float64 truth. Its hooked
     forms hold check 1 at `test_a_cooperative_tile_holds_check_1_with_its_hooks`."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
     pinned = {grouped_matmul.MosaicGmm: FED, grouped_matmul.MosaicTgmm: FED}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients at {FED}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -372,15 +372,11 @@ def _gradients(run):
 @pytest.mark.parametrize("case", GRADIENT_CASES)
 def test_the_templates_gradients_hold_check_1(generation_name, case):
     """Every operand's cotangent through the template's own reverse mode, against JAX's derivative of
-    the plain program, from float64 truth. The Mosaic interpreters run ordered callbacks, which a jitted
-    `linear_call` cannot carry, so their gradients run eagerly."""
+    the plain program, from float64 truth, each generation's arm compiled by the gate."""
     spec = CASES[case]
     with generation.assumed(generation_name):
-        dew = _gradients(_dew(spec, interpret_on_cpu=True))
-        # The sm90 interpreter runs eagerly; the gate compiles the other generations' arm itself.
-        dew = as_given(dew) if generation_name == "sm90" else dew
-        assert_as_exact(dew, _gradients(_plain(spec)), _gradient_draw(spec),
-                        f"{case} gradients on {generation_name}", seeds=SEEDS,
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
+                        _gradient_draw(spec), f"{case} gradients on {generation_name}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
 
@@ -425,8 +421,8 @@ def test_every_variant_of_the_mosaic_launches_holds_check_1(generation_name):
         for kernel, dew, plain in calls:
             configs = each_config(kernel, dew, *draw(0))
             assert len(configs) > 1, kernel.__name__
-            for config in configs:
-                with tuning.pinned({kernel: config}):
+            for pin, config in configs:
+                with tuning.pinned({pin: config}):
                     assert_as_exact(dew, jax.jit(plain), draw, f"{kernel.__name__} at {config}", seeds=SEEDS,
                                     truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
@@ -761,7 +757,7 @@ def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs)
 def test_an_amperes_decode_product_splits_its_depth_over_the_wave(rows, transpose_rhs):
     """An A100 decode step's dense product over a 2048 x 2048 matrix (row 483's input gradient), the matrix
     lying either way, derives a legal tile, swapped or not as its walk prices, whose depth splits until its
-    programs fill most of the wave (`pricing.split_count` pricing the matrix's stream): its steps priced
+    programs fill most of the wave (`pricing.best_splits` pricing the matrix's stream): its steps priced
     at their MMA alone, it walked 12 programs on 108 multiprocessors at 2.8-3.0x XLA's time (M-NS-12)."""
     launch = grouped_matmul.MosaicGmm()
     bound = launch.bind(jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16),
@@ -1021,10 +1017,10 @@ def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_on
     row tile's columns are one band and no band walks a group's rows again (M-EM-68: Mixtral's down on a
     GH200 read 7.40 GB at the band of 8 and 6.73 at every column tile, 1.037x and 0.997x CUTLASS's
     forward)."""
-    band = resources.band(132, 128, 128, columns, grouped=grouped, cluster=2)
+    rows = 6
+    band = resources.band(132, 256, 128, columns, row_tiles=rows, grouped=grouped, cluster=2)
     assert 1 <= band <= columns, band
     assert band == columns if grouped else band & (band - 1) == 0, band
-    rows = 6
     walk = jax.vmap(lambda index: tail.planar_snake(index, (rows, columns), 1, band))(
         jnp.arange(rows * columns, dtype=jnp.int32))
     assert sorted(zip(*(np.asarray(side).tolist() for side in walk), strict=True)) == [
@@ -1086,8 +1082,9 @@ def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic()
     cooperative = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, family="wgmma")
     tensor = cost.rates(h100, device=False).tensor
     assert pricing.step_seconds(cooperative, h100, (2, 2), issued=jnp.bfloat16) == 2 * 128 * 256 * 64 / tensor
-    walk = pricing.split_walk(pair, groups=1, rows=24576, depth=9216, width=2560, itemsizes=(2, 2), stored=2,
-                                 multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
+    walk = pricing.gmm_walk(pair, pricing.family_of(pair, jnp.bfloat16), rows=9216, called=9216, width=2560,
+                            depth=24576, groups=None).priced(operand_bytes=0, held=9216, width=2560, stored=2,
+        itemsizes=(2, 2), multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
     assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
 
 
@@ -2131,12 +2128,12 @@ def test_a_cooperative_tiles_gradients_hold_check_1():
     cotangent passes through it 16-bit, so every reverse
     product is a Mosaic launch: the input gradient through the cooperative transposed launch, the kernel
     gradient through the cooperative kernel gradient, each consumer its depth half, against JAX's
-    derivative of the plain program (eagerly: `test_the_templates_gradients_hold_check_1`)."""
+    derivative of the plain program (`test_the_templates_gradients_hold_check_1`)."""
     case = "bias"
     spec = Case(epilogue=biased, epilogue_sides=lambda x, w, ms, nw, b, u, s: (Side(b, ("columns",)),))
     pinned = {grouped_matmul.MosaicGmm: COOPERATIVE, grouped_matmul.MosaicTgmm: COOPERATIVE}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} cooperative gradients", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -2232,8 +2229,7 @@ def test_a_pin_names_only_a_config_the_launchs_kernel_takes():
                 jax.jit(run).trace(*args)
             with tuning.pinned({launch: legal}), tuning.seen() as launches:
                 jax.jit(run).trace(*args)
-        assert legal in {config for (op, _), (config, _) in zip(launches, launches.taken, strict=True)
-                         if isinstance(op, launch)}
+        assert legal in {observed.config for observed in launches if isinstance(observed.op, launch)}
 
 
 @pytest.mark.parametrize("trans_rhs", [False, True], ids=["forward", "input gradient"])

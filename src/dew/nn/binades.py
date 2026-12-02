@@ -28,7 +28,13 @@ def finite_nonzero(value: jax.Array) -> jax.Array:
     """Whether each of an IEEE float's entries is finite and not zero, read from its bits (`float_bits`), so
     a subnormal counts where a flushing CPU's comparisons read it as zero."""
     _, biased, fraction, _, _ = float_bits(value)
-    return (biased != (1 << jnp.finfo(value.dtype).nexp) - 1) & ((biased != 0) | (fraction != 0))
+    return _present(value.dtype, biased, fraction)
+
+
+def _present(dtype: jax.typing.DTypeLike, biased: jax.Array, fraction: jax.Array) -> jax.Array:
+    """Whether a float of `dtype` whose biased exponent and fraction (`float_bits`) these are is finite and
+    not zero (`finite_nonzero`)."""
+    return (biased != (1 << jnp.finfo(dtype).nexp) - 1) & ((biased != 0) | (fraction != 0))
 
 
 def divided_in(numerator: jax.Array, denominator: jax.typing.ArrayLike) -> jax.Array:
@@ -77,7 +83,7 @@ def _scaled_by(value: jax.Array, exponent: jax.Array) -> jax.Array:
 
 
 def balanced(value: jax.Array, multipliers: Sequence[jax.Array],
-             divisors: Sequence[jax.Array]) -> jax.Array:
+             divisors: Sequence[jax.Array], *, held: bool = False) -> jax.Array:
     """`value * prod(multipliers) / prod(divisors)` for finite operands, the divisors nonzero, linear in
     `value`: each operand over its binade's power of two (`over_power`, its significand in [1, 2)), their
     product and quotients taken over the significands, in `[2^-len(divisors), 2^(1 + len(multipliers)))`,
@@ -87,21 +93,42 @@ def balanced(value: jax.Array, multipliers: Sequence[jax.Array],
     constant: kept in the result's range as a map of `value`, rounded once a step (a product, two quotients
     and the rescale: as many roundings as PyTorch's order, so a result within those ulps of the largest
     finite value may round past it); the other operands held constant, no derivative taken in them (row
-    13232). A float64 subnormal is its value only where the backend keeps one."""
+    13232). With `held`, `value` is held constant too, a value no derivative is taken of (a surrogate's own
+    value, `derivatives.surrogate`), its significand read from its bits as the others' are. A float64
+    subnormal is its value only where the backend keeps one."""
     # The other operands held constant: a derivative in them would stage this expression again at every
-    # order, and the callers' are taken by PyTorch's order where it is clean (row 13232).
+    # order, and the callers' are taken by PyTorch's order where it is clean (row 13232). Each one's
+    # significand is read from its bits (`_held_significand`), the value `over_power` divides out, so only
+    # `value`, the operand the result is a map of, divides (row 12769: two correctly rounded divisions an
+    # operand, 110 operations each on a CPU, most of a QKClip giant head's derivative).
     multipliers, divisors = jax.lax.stop_gradient((tuple(multipliers), tuple(divisors)))
-    exponent = _binade(value)
-    significands = over_power(value, exponent)
+    if held:
+        significands, exponent = _held_significand(value)
+    else:
+        exponent = _binade(value)
+        significands = over_power(value, exponent)
     for multiplier in multipliers:
-        binade = _binade(multiplier)
+        significand, binade = _held_significand(multiplier)
         exponent = exponent + binade
-        significands = significands * over_power(multiplier, binade)
+        significands = significands * significand
     for divisor in divisors:
-        binade = _binade(divisor)
+        significand, binade = _held_significand(divisor)
         exponent = exponent - binade
-        significands = divided_in(significands, over_power(divisor, binade))
+        significands = divided_in(significands, significand)
     return _scaled_by(significands, exponent)
+
+
+def _held_significand(value: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """A held operand's significand `over_power(value, _binade(value))` gives, in [1, 2) with its sign, set
+    in its bits (its normalized fraction under the format's own bias, `float_bits`): exactly that quotient, a
+    subnormal's raised by its leading bit, with no division; a zero or a special value as it is. And its
+    binade (`_binade`), both from one read of its bits."""
+    held = jax.lax.stop_gradient(value)
+    sign, biased, fraction, normalized, exponent = float_bits(held)
+    present = _present(held.dtype, biased, fraction)
+    one = jax.lax.bitcast_convert_type(jnp.ones((), held.dtype), sign.dtype)
+    significand = jax.lax.bitcast_convert_type(sign | one | normalized, held.dtype)
+    return jnp.where(present, significand, held), jnp.where(present, exponent, 0).astype(jnp.int32)
 
 
 def _flush_safe(seed: jax.Array, coefficient: jax.Array) -> jax.Array:

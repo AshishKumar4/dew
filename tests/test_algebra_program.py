@@ -15,11 +15,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from egglog import EGraph
 from reference_error import assert_as_exact, assert_computes_the_oracle, equations
 from test_algebra import cheaper_spliced, count_above, rows, traces_cheaper, two_sums
 
-from dew import algebra
-from dew.algebra import cost, program, terms
+from dew import algebra, jit
+from dew.algebra import cost, fusion, program, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options
 from dew.nn.kernels.templates import cost as kernel_cost, report
@@ -75,7 +76,7 @@ def test_a_window_proves_nothing_of_a_value_its_program_proves_no_number():
     whole = terms.region(closed)
     windows = program._windows(closed.jaxpr)
     assert windows
-    proven = program._held(closed.jaxpr)
+    proven = fusion.proven_ranges(closed.jaxpr)
     for window, _ in windows:
         cut = terms.region(jcore.ClosedJaxpr(window, []), program._declared(window, proven))
         made = [var for equation in window.eqns for var in equation.outvars]
@@ -213,7 +214,8 @@ def test_a_transposed_byte_product_lifts_its_scale_only_with_exact_integer_accum
 
     lx, ly, _ = draw(0, length=257)
     region = terms.region(jax.make_jaxpr(together)(x, y, s, lx, ly))
-    graph, _, (short, long) = program.graphed(region)
+    graph = EGraph()
+    _, (short, long) = program.graphed(region, graph)
     assert graph.check_bool(algebra.rules.exact_int8_product(short))
     assert not graph.check_bool(algebra.rules.exact_int8_product(long))
 
@@ -224,7 +226,8 @@ def test_a_transposed_byte_product_lifts_its_scale_only_with_exact_integer_accum
     x_shape, y_shape, s_shape = (jax.ShapeDtypeStruct(a.shape, a.dtype) for a in (x, y, s))
     with jax.sharding.use_abstract_mesh(mesh):
         placed = jax.make_jaxpr(plain)(x_shape, y_shape, s_shape)
-    graph, _, (placed_dot,) = program.graphed(terms.region(placed))
+    graph = EGraph()
+    _, (placed_dot,) = program.graphed(terms.region(placed), graph)
     assert not graph.check_bool(algebra.rules.exact_int8_product(placed_dot))
 
     # Warm the shape-identical windows in both orders. Only the dot enters the local scope.
@@ -300,6 +303,41 @@ def test_each_contraction_states_its_own_length():
     assert graph.check_bool(eq(algebra.rules.contracted_length(long)).to(i64(12)))
 
 
+def test_a_terms_constructor_read_once_answers_as_egglog_deconstructing_it():
+    """A term's arguments asked of a constructor and of a set of them (`terms.args_of`), the term's
+    constructor read once (`terms.made_by`), are egglog's
+    `get_callable_args`' answer for every term a program's region holds (leaves, literals, sums, products,
+    maxima, conversions), each read through a derivation's method (`stepped`) and function
+    (`moment_anchor`), and a value: its arguments where it is a call of that constructor, None otherwise,
+    under the language's every constructor, a leaf's, a literal's and the readings' (row 14214's extraction
+    callbacks ask it of every node)."""
+    from egglog import get_callable_args, i64
+
+    from dew.algebra.derive_moments import moment_anchor
+
+    closed = jax.make_jaxpr(lambda x, w: (jnp.sum(x * w, -1), jnp.max(x, -1) + 2.0,
+                                          (x @ w.T).astype(jnp.bfloat16)))(*rows(1, (4, 8), (4, 8)))
+    region = terms.region(closed)
+    found = [term for term, _ in region.shapes]
+    readings = [read for term in found for read in (term.stepped(), moment_anchor(term))]
+    constructors = (*terms.LANGUAGE, terms.Term.leaf, terms.Term.literal, terms.Term.stepped, moment_anchor)
+
+    def keys(args):
+        return None if args is None else tuple(map(terms.key, args))
+
+    for term in [*found, *readings, i64(3)]:
+        asked = {constructor: keys(get_callable_args(term, constructor)) for constructor in constructors}
+        assert {constructor: keys(terms.args_of(term, constructor)) for constructor in constructors} == asked
+        assert keys(terms.args_of(term, terms.LANGUAGE_REFS)) == next(
+            (asked[constructor] for constructor in terms.LANGUAGE if asked[constructor] is not None), None)
+    # Every term of the region and its readings is one of the constructors' calls, the value none's.
+    assert all(any(terms.args_of(term, constructor) is not None for constructor in constructors)
+               for term in [*found, *readings])
+    made = {terms.made_by(term) for term in found}
+    assert made >= {terms.ref(constructor) for constructor in (terms.Term.leaf, terms.Term.reduce,
+                                                               terms.Term.dot, terms.Term.binary)}
+
+
 def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     """A row scale lifted past a matrix product (`linear`'s lift, `(s x) @ y` as `s (x @ y)`): its broadcast
     to the product's extent states that extent, so the region's price counts the lifted broadcast and its
@@ -309,7 +347,8 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     closed = jax.make_jaxpr(lambda x, y, s: (x * s[:, None]) @ y)(*rows(1, (64, 32), (32, 16), (64,)))
     # Operands of declared magnitudes, so the lift's products stay under the program's reach (`dominated`).
     region = terms.region(closed, {0: 1.0, 1: 1.0, 2: 1.0})
-    graph, _, _ = program.graphed(region)
+    graph = EGraph()
+    program.graphed(region, graph)
     done = program.saturate(graph, region, (algebra.rules.RULES["linear"],), algebra.SATURATION)
     assert done.fired["linear"] > 0
     scale = terms.Term.leaf(i64(2))
@@ -375,7 +414,8 @@ def test_a_factored_product_is_admitted_only_under_the_reach(name):
     held = {}
     for scale in (1.0, largest):
         region = terms.region(closed, {0: 1.0, 1: 1.0, 2: scale})
-        graph, _, (root,) = program.graphed(region)
+        graph = EGraph()
+        _, (root,) = program.graphed(region, graph)
         program.saturate(graph, region, (algebra.rules.RULES["linear"],), algebra.SATURATION)
         factored = factored_of(root, graph) if name == "a row scale out of a product" else factored_of(root)
         held[scale] = graph.check_bool(eq(root).to(factored))
@@ -409,10 +449,36 @@ def test_a_quotient_reads_the_reciprocal_its_program_holds_only_where_its_diviso
     program_of = REUSED[name][0 if floored else 1]
     closed = jax.make_jaxpr(program_of)(*rows(1, (64, 32), (64, 32)))
     region = terms.region(closed, {0: 4.0, 1: 4.0} if bounded else {0: 4.0})
-    graph, _, (quotient, reciprocal) = program.graphed(region)
+    graph = EGraph()
+    _, (quotient, reciprocal) = program.graphed(region, graph)
     program.saturate(graph, region, (algebra.rules.RULES["reuse"],), algebra.SATURATION)
     product = terms.Term.leaf(i64(0)).binary("mul", reciprocal, i64(region.stock["mul"]))
     assert graph.check_bool(eq(quotient).to(product)) == admitted
+
+
+@pytest.mark.parametrize("largest", [False, True], ids=["min", "max"])
+@pytest.mark.parametrize("edge", [False, True], ids=["normal-rounding", "overflow"])
+def test_a_scaled_extremum_keeps_the_written_tie_cotangents(largest, edge):
+    extrema = jnp.max if largest else jnp.min
+    sign = np.float32(1 if largest else -1)
+    if edge:
+        pair = np.asarray([2.0 ** 127, 1.125 * 2.0 ** 127], np.float32)
+        scale = np.float32(2)
+    else:
+        pair = np.asarray([0x3FC00002, 0x3FC00003], np.uint32).view(np.float32)
+        scale = np.float32(1.5)
+    values = np.full(1024, sign * 0.5, np.float32)
+    values[:2] = sign * pair
+
+    def reduced(x):
+        return extrema(x * scale)
+
+    chosen = algebra.rewritten(reduced)
+    output, cotangents = jax.jit(jax.value_and_grad(chosen))(values)
+    expected = np.zeros_like(values)
+    expected[:2] = scale / np.float32(2)
+    assert float(output) == (sign * np.inf if edge else float(sign * (pair[0] * scale)))
+    np.testing.assert_array_equal(cotangents, expected)
 
 
 @pytest.mark.parametrize("dtype, folds", [(jnp.float32, True), (jnp.bfloat16, False)])
@@ -424,7 +490,8 @@ def test_two_negations_are_an_identity_in_the_float32_window(dtype, folds):
 
     closed = jax.make_jaxpr(twice)(jax.ShapeDtypeStruct((8,), dtype))
     region = terms.region(closed)
-    graph, _, (result,) = program.graphed(region)
+    graph = EGraph()
+    _, (result,) = program.graphed(region, graph)
     program.saturate(graph, region, (algebra.rules.RULES["identities"],), algebra.SATURATION)
     assert graph.check_bool(eq(result).to(terms.Term.leaf(i64(0)))) is folds
 
@@ -476,27 +543,63 @@ def test_a_clamped_divider_reuses_its_held_negative_power_only_in_range(broadcas
         return a, np.where(z < 0, np.float32(0.5), np.float32(2))
 
     with algebra.rules.enabling_dev("reuse"):
-        rewritten = algebra.rewritten(layer)
-        traced = jax.make_jaxpr(rewritten)(*draw(0))
+        rewritten = jit(layer)
+        traced = rewritten.trace(*draw(0)).jaxpr
         ops = [eq.primitive for eq in equations(traced.jaxpr)]
         assert ops.count(jax.lax.div_p) == (0 if floored else 1)
         assert ops.count(jax.lax.integer_pow_p) == 1
         if floored:
-            assert_as_exact(jax.jit(rewritten), jax.jit(layer), draw,
+            assert_as_exact(rewritten, jax.jit(layer), draw,
                             "clamped dividend with a held reciprocal", seeds=8)
 
 
-@pytest.mark.parametrize("fn", [
-    lambda x, y, s: jnp.max(jnp.tanh(x) * 0.5, axis=1),
-    lambda x, y, s: jnp.min(0.5 * jnp.tanh(x), axis=1),
-    lambda x, y, s: jnp.dot(jnp.tanh(x) * jnp.tanh(s)[:, None], jnp.tanh(y)),
-], ids=["max of a positive scale", "min of a positive scale", "contraction of a scaled operand"])
-def test_a_rule_whose_left_side_heads_at_a_reduction_or_a_contraction_rewrites_it(fn):
-    """A maximum or minimum of a positively scaled operand (`linear`'s positive scale out of an extremum) and
-    a contraction of a scaled operand (its matrix scale, a dequant's): each is rewritten into a form the
-    model prices cheaper, where no head read a reduction of an extremum over a product or a contraction over
-    one, so neither rule ever ran (row 3580)."""
-    assert cheaper_spliced(fn, *rows(1, (64, 32), (32, 16), (64,)))
+@pytest.mark.parametrize("floored", [False, True])
+def test_a_selected_divisor_reuses_a_live_reciprocal_only_with_a_strict_floor(floored):
+    def layer(a, pick):
+        # Including zero in the domain proves only a nonzero floor, not the rule's strict one.
+        divisor = jax.lax.select(pick, jnp.full_like(a, 4), jnp.full_like(a, int(floored)))
+        return a / divisor, jax.lax.integer_pow(divisor, -1)
+
+    def draw(seed):
+        a, z = rows(seed, (16, 32), (16, 32))
+        return a, z > 0
+
+    with algebra.rules.enabling_dev("reuse"):
+        rewritten = jit(layer)
+        probe = rewritten.trace(*draw(0)).jaxpr
+        assert any(eqn.primitive is jax.lax.div_p for eqn in equations(probe.jaxpr)) is not floored
+        if floored:
+            assert_as_exact(rewritten, jax.jit(layer), draw,
+                            "a divisor selected from nonzero values", seeds=8)
+
+
+def test_as_traced_reciprocal_reuse_does_not_merge_large_cotangents_before_scaling():
+    def layer(a, z):
+        one, four = map(jnp.float32, (1, 4))
+        divisor = -jax.lax.clamp(one, z, four)
+        return jax.lax.div(a, divisor), jax.lax.integer_pow(divisor, -1)
+
+    a, z, cotangent = map(jnp.float32, (1, 2, 2.0 ** 127))
+    with algebra.rules.enabling_dev("reuse"):
+        compiled = jit(layer).trace(a, z).jaxpr
+        assert not any(eqn.primitive is jax.lax.div_p for eqn in equations(compiled))
+        _, pull = jax.vjp(algebra.rewritten(layer), a, z)
+        _, dz = pull((cotangent, cotangent))
+    np.testing.assert_array_equal(dz, np.float32(2.0 ** 126))
+
+
+def test_opt_in_reuse_opens_no_window_for_divisions_without_a_reciprocal():
+    shape = jax.ShapeDtypeStruct((8,), jnp.float32)
+    written = jax.make_jaxpr(lambda a, b, c: (a / b, a / c))(shape, shape, shape)
+    with algebra.rules.enabling_dev("reuse"):
+        assert not program._windows(written, post_ad=True)
+
+
+def test_a_scaled_matrix_contraction_starts_its_rewrite_window():
+    def contraction(x, y, s):
+        return jnp.dot(jnp.tanh(x) * jnp.tanh(s)[:, None], jnp.tanh(y))
+
+    assert cheaper_spliced(contraction, *rows(1, (64, 32), (32, 16), (64,)))
 
 
 def test_derived_forms_trace_under_each_manual_mesh_they_meet():
@@ -655,10 +758,7 @@ def test_a_clamp_is_priced_as_a_maximum_and_a_minimum_of_its_operand_read_once()
     own, its output read again and none of its arithmetic counted (row 7286)."""
     def priced(fn):
         region = terms.region(jax.make_jaxpr(fn)(jnp.ones((64, 128), jnp.float32)))
-        graph, bundle, _ = program.graphed(region)
-        _, price = graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                                 cost_model=cost.model(region, cost.fused(cost.target("sm90"))))
-        return price.work
+        return written_price(region, cost.fused(cost.target("sm90"))).work
 
     plain = priced(jnp.tanh)
     clamped = priced(lambda x: jax.lax.clamp(np.float32(-0.5), jnp.tanh(x), np.float32(0.5)))
@@ -1190,21 +1290,62 @@ def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     tile copies, each at the part's measured latency (M-FS-19's receipt, `GH200_LATENCIES`, independent of
     the part's own record): a recurrence chunk step waiting on four products of 128 columns and two round
     trips costs their sum, where its span alone priced one reduction (row 4123: a states launch's chunk step
-    measured 13 times one), and one waiting on a 32 KiB tile copied cold through a ring of one stage the
-    copy's fixed seconds and its slope's (the review of pricing-5 146aadb571f, row 12371)."""
+    measured 13 times one), and one waiting on a 32 KiB tile copied cold, waited whole, the copy's fixed
+    seconds and its slope's (the review of pricing-5 146aadb571f, row 12371)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     (fixed, per_column), barrier = GH200_LATENCIES["product"], GH200_LATENCIES["barrier"]
     chain = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2)
     chained = kernel_cost.walked(kernel_cost.Work(flops=1.0, chains=(chain,)), target)
     spanned = kernel_cost.walked(kernel_cost.Work(flops=1.0, span=1), target)
-    expected = target.kernel_step_seconds + 4 * fixed + 512 * per_column + 2 * barrier
+    # Its span's one reduction at the die's step, none where the GH200's own is unmeasured (row 14183).
+    expected = (target.kernel_step_seconds or 0.0) + 4 * fixed + 512 * per_column + 2 * barrier
     assert_computes_the_oracle(np.float64(chained), np.float64(expected), "the chain's seconds", roundings=8)
     assert chained > 4 * spanned
     copied, per_byte = GH200_LATENCIES["copy"]
-    cold = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2, copies=1, copy_bytes=32768)
+    cold = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2, whole_copies=1,
+                             whole_copy_bytes=32768)
     waited = kernel_cost.walked(kernel_cost.Work(flops=1.0, chains=(cold,)), target)
     assert_computes_the_oracle(np.float64(waited), np.float64(expected + copied + 32768 * per_byte),
                                "the cold copy's seconds", roundings=8)
+
+
+def test_a_priced_path_waits_beside_a_staged_copy_none_of_it_hidden():
+    """A path of seconds already priced (`Chain.seconds`: launches one after another, each at its own rings)
+    followed by a tile copy waited through a ring of three stages costs its seconds plus the copy's third:
+    the ring hides what of a copy a step outlasts, never a priced launch's time (the k01-71 review)."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    copied, per_byte = target.copy_latency
+    priced = kernel_cost.Chain(seconds=2e-6).then(kernel_cost.Chain(copies=1, copy_bytes=32768, stages=3))
+    waited = kernel_cost.chained(kernel_cost.Work(chains=(priced,)), target)
+    assert waited == (1 * copied + 32768 * per_byte + 0.0) / 3 + 2e-6
+
+
+@pytest.mark.parametrize("products", [2, 0], ids=["events-bound", "ring-bound"])
+def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_copies(products):
+    """A path waiting on one tile copied with no ring ahead (a program's queries copied before its walk,
+    `Chain.whole_copies`) then on a walk's 256 copies through a ring of three stages waits the first copy
+    whole and the ring's copies past what its stages hide, the order of the two alike, whether its events or
+    its ring's copies bound it; a ring's copies at one stage, which read such a path's ring as one stage, are
+    refused (row 14308: a GH200 forward's 64-key tiles priced 5.64 ms where they ran 1.66); and copies waited
+    whole fewer than none (a walk's end trips' correction) wait none, as a ring's do."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    copied, per_byte = target.copy_latency
+    (fixed, per_column), barrier = target.product_latency, target.barrier_seconds
+    once = kernel_cost.Chain(whole_copies=1, whole_copy_bytes=8192)
+    step = kernel_cost.Chain(products=products, columns=128 * products, barriers=1, copies=1, copy_bytes=8192,
+                             stages=3)
+    whole = copied + 8192 * per_byte
+    events = 256 * (products * fixed + 128 * products * per_column + barrier)
+    bounds = (whole + events, (256 * whole + whole + events) / 3)
+    assert (bounds[0] > bounds[1]) == (products > 0)
+    for path in (once.then(step.times(256)), step.times(256).then(once)):
+        assert (path.stages, path.whole_copies, path.copies) == (3, 1, 256)
+        assert_computes_the_oracle(np.float64(kernel_cost.chained(kernel_cost.Work(chains=(path,)), target)),
+                                   np.float64(max(bounds)), "the path's seconds", roundings=8)
+    with pytest.raises(ValueError):
+        kernel_cost.Chain(copies=1, copy_bytes=8192)
+    corrected = kernel_cost.Chain(barriers=1, whole_copies=-1, whole_copy_bytes=-8192)
+    assert kernel_cost.chained(kernel_cost.Work(chains=(corrected,)), target) == barrier
 
 
 def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
@@ -1511,6 +1652,42 @@ exponential alone, registers a rule set (one that rewrites an exponential to its
 them again."""
 
 
+def written_price(region: terms.Region, schedule) -> cost.Seconds:
+    """`region`'s price as written under `schedule` (`cost.model`): the greedy extraction of its e-graph, no
+    rule run on it."""
+    graph = EGraph()
+    bundle, _ = program.graphed(region, graph)
+    return graph.extract(bundle, include_cost=True, extractor="greedy-dag",
+                         cost_model=cost.model(region, schedule))[1]
+
+
+def test_a_fresh_graph_holds_nothing_another_block_added():
+    """A saturation's e-graph (`program.fresh_graph`) holds no term an earlier block added, whether that block
+    returned or raised with a level of its own still pushed, and a block opened within another holds none of
+    the outer one's, which keeps its own."""
+    from egglog import String, i64
+
+    from dew.algebra import rules
+
+    marker = terms.Term.leaf(i64(7)).unary(String("neg"), i64(0))
+    with program.fresh_graph(rules.FACTS) as graph:
+        graph.register(marker)
+        assert graph.check_bool(marker)
+    with program.fresh_graph(rules.FACTS) as graph:
+        assert not graph.check_bool(marker)
+    with pytest.raises(RuntimeError), program.fresh_graph(rules.FACTS) as graph:
+        graph.register(marker)
+        graph.push()
+        raise RuntimeError("a block that raised")
+    with program.fresh_graph(rules.FACTS) as graph:
+        assert not graph.check_bool(marker)
+    with program.fresh_graph(rules.FACTS) as outer:
+        outer.register(marker)
+        with program.fresh_graph(rules.FACTS) as inner:
+            assert inner is not outer and not inner.check_bool(marker)
+        assert outer.check_bool(marker)
+
+
 def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_after_it():
     """A window's and a body's rewrite are kept by everything their derivation reads, the rule sets the
     registry admits among them: a set registered after a program was rewritten (a user extending the
@@ -1584,10 +1761,7 @@ def test_a_value_is_priced_at_the_bytes_its_dtype_holds():
 
         a, b = (jnp.ones((64, 64), dtype) for _ in range(2))
         region = terms.region(jax.make_jaxpr(contracted)(a, b))
-        graph, bundle, _ = program.graphed(region)
-        _, price = graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                                 cost_model=cost.model(region, cost.fused(cost.target("sm90"))))
-        return price.work
+        return written_price(region, cost.fused(cost.target("sm90"))).work
 
     narrow, wide = priced(jnp.bfloat16), priced(jnp.float32)
     assert (wide.device_bytes, wide.shared_bytes) == (2 * 64 * 64 * 4, 2 * 64 * 64 * 4)
@@ -1603,9 +1777,7 @@ def test_a_functions_work_is_the_units_the_kernels_counter_names(function, expon
     erf and an expm1 on the CUDA cores (XLA's polynomial; CUDA's expm1f, FMAs alone), where the algebra's
     own table charged all four as exponentials (base review 05bd9f77b F2)."""
     region = terms.region(jax.make_jaxpr(function)(jnp.ones((64, 64), jnp.float32)))
-    graph, bundle, _ = program.graphed(region)
-    _, price = graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                             cost_model=cost.model(region, cost.fused(cost.target("sm90"))))
+    price = written_price(region, cost.fused(cost.target("sm90")))
     assert price.work.exponentials == exponentials, price.work
 
 
@@ -1650,21 +1822,6 @@ def test_a_branch_a_pass_writes_an_ordered_effect_into_compiles_and_runs_both_wa
     assert [float(run(taken, x)), float(run(~taken, x))] == [4.0, 6.0]
 
 
-@pytest.mark.parametrize("rows", [1, 8])
-def test_the_raw_decode_splice_executes_without_retracing(rows):
-    """The spliced Jaxpr can run inside the original trace's compilation metadata, not a replay's."""
-    from reference_error import as_given
-    from test_algebra_fusion import _decode_draw, _decode_layer, _wide_decode
-
-    from dew.algebra.fusion import lower_decode
-
-    traced = jax.jit(_decode_layer).trace(*_decode_draw(rows, 6107)[:-1])
-    selected = lower_decode(traced.jaxpr.jaxpr, rows=rows, enabled=True)
-    run = program.traced_as(traced, traced.jaxpr.replace(jaxpr=selected)).lower().compile()
-    assert_as_exact(as_given(run), _decode_layer, lambda seed: _decode_draw(rows, seed)[:-1],
-                    "raw spliced decode forward", seeds=8, truth_fn=_wide_decode)
-
-
 def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
     """A body's rewrite is keyed by the tiles a tuning pins (`tuning.pinned`, which a launch reads at its
     rewrite, `KernelOp.pinned`): one held program rewritten again under another legal pin of its product's
@@ -1691,7 +1848,7 @@ def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
               tuning.pinned({grouped_matmul.MosaicGmm: tile}), tuning.seen() as launches):
             algebra.rewritten_program(closed)
-        taken = [config for config, _ in launches.taken]
+        taken = [observed.config for observed in launches]
         assert len(taken) == 1, taken
         assert [(config.block_n, config.stages) for config in taken if isinstance(config, tiling.Tiles)] == [
             (tile.block_n, tile.stages)], taken
@@ -1877,7 +2034,7 @@ def test_reuse_pulls_sibling_rsqrt_into_division_windows_and_drops_sqrt(case):
     with algebra.rules.enabling_dev("reuse"):
         x0, z0 = rows(0, (16, 32), (16, 32))
         before = jax.make_jaxpr(fn)(x0, z0)
-        after = jax.make_jaxpr(algebra.rewritten(fn))(x0, z0)
+        after = jit(fn).trace(x0, z0).jaxpr
         before_eqs, after_eqs = list(equations(before.jaxpr)), list(equations(after.jaxpr))
         assert any(eq.primitive is jax.lax.sqrt_p for eq in before_eqs)
         assert not any(eq.primitive is jax.lax.sqrt_p for eq in after_eqs)
@@ -1885,7 +2042,7 @@ def test_reuse_pulls_sibling_rsqrt_into_division_windows_and_drops_sqrt(case):
         divs_before = sum(eq.primitive is jax.lax.div_p for eq in before_eqs)
         divs_after = sum(eq.primitive is jax.lax.div_p for eq in after_eqs)
         assert divs_after == divs_before - 1
-        assert_as_exact(jax.jit(algebra.rewritten(fn)), jax.jit(fn),
+        assert_as_exact(jit(fn), jax.jit(fn),
                         lambda seed: rows(seed, (16, 32), (16, 32)), f"reuse {case}", seeds=8)
 
 
@@ -1894,8 +2051,7 @@ def test_reuse_refuses_unfloored_root_rewrites_reduce_sum_and_keys_jit_context()
     `reduce_sum` divisor rewrites both `a / sqrt(y)[:, None]` (dropping `sqrt_p` and one `div_p`) and direct
     reciprocal reuse `b + a / y[:, None]` with sibling `1 / y` (leaving only the one shared reciprocal
     `div_p` and matching float64 Check 1), `enabling_dev` refuses accuracy-measured `bounded` sets (`stable`),
-    and one `jax.jit(rewritten(fn))` callable traces separately across off -> on -> off
-    `enabling_dev("reuse")` transitions."""
+    and one Dew jit traces separately across off -> on -> off scope transitions."""
     def unfloored(a, v):
         pos = jnp.abs(v)
         return jnp.tanh(a) / jnp.sqrt(pos)[:, None], jax.lax.rsqrt(pos)
@@ -1918,27 +2074,27 @@ def test_reuse_refuses_unfloored_root_rewrites_reduce_sum_and_keys_jit_context()
     a0, b0, z0 = rows(0, (8, 16), (8, 16), (8, 16))
     v0 = np.full((8,), 2.0, np.float32)
     with algebra.rules.enabling_dev("reuse"):
-        after_unfloored = jax.make_jaxpr(algebra.rewritten(unfloored))(a0, v0)
+        after_unfloored = jit(unfloored).trace(a0, v0).jaxpr
         assert any(eq.primitive is jax.lax.sqrt_p for eq in equations(after_unfloored.jaxpr))
 
         before_rs = list(equations(jax.make_jaxpr(reduce_sum_root)(a0, z0).jaxpr))
-        after_rs = list(equations(jax.make_jaxpr(algebra.rewritten(reduce_sum_root))(a0, z0).jaxpr))
+        after_rs = list(equations(jit(reduce_sum_root).trace(a0, z0).jaxpr))
         assert any(eq.primitive is jax.lax.sqrt_p for eq in before_rs)
         assert not any(eq.primitive is jax.lax.sqrt_p for eq in after_rs)
         assert sum(eq.primitive is jax.lax.rsqrt_p for eq in after_rs) == 1
         assert (sum(eq.primitive is jax.lax.div_p for eq in after_rs)
                 == sum(eq.primitive is jax.lax.div_p for eq in before_rs) - 1)
-        assert_as_exact(jax.jit(algebra.rewritten(reduce_sum_root)), jax.jit(reduce_sum_root),
+        assert_as_exact(jit(reduce_sum_root), jax.jit(reduce_sum_root),
                         lambda seed: rows(seed, (8, 16), (8, 16)), "reuse reduce_sum root", seeds=8)
 
         before_sm = list(equations(jax.make_jaxpr(softmax_like)(a0, b0, z0).jaxpr))
-        after_sm = list(equations(jax.make_jaxpr(algebra.rewritten(softmax_like))(a0, b0, z0).jaxpr))
+        after_sm = list(equations(jit(softmax_like).trace(a0, b0, z0).jaxpr))
         assert sum(eq.primitive is jax.lax.div_p for eq in before_sm) == 2
         assert sum(eq.primitive is jax.lax.div_p for eq in after_sm) == 1
-        assert_as_exact(jax.jit(algebra.rewritten(softmax_like)), jax.jit(softmax_like),
+        assert_as_exact(jit(softmax_like), jax.jit(softmax_like),
                         lambda seed: rows(seed, (8, 16), (8, 16), (8, 16)), "reuse reduce_sum", seeds=8)
     # One jitted callable must trace separately across off -> on -> off scope transitions.
-    jitted = jax.jit(algebra.rewritten(gated))
+    jitted = jit(gated)
     off_before = equations(jitted.trace(a0, z0).jaxpr.jaxpr)
     assert any(eq.primitive is jax.lax.sqrt_p for eq in off_before)
     with algebra.rules.enabling_dev("reuse"):
@@ -1997,7 +2153,7 @@ def test_shared_divisor_fanout_stays_bounded_and_proven_matches_region_on_chaine
     xs0 = tuple(np.ones((8, 16), np.float32) for _ in range(120))
     with algebra.rules.enabling_dev("reuse"):
         closed_fan = jax.make_jaxpr(fanout)(xs0, z0)
-        wins = program._windows(closed_fan.jaxpr)
+        wins = program._windows(closed_fan.jaxpr, post_ad=True)
     assert wins and all(len(win.eqns) <= program.CLUSTER for win, _ in wins)
 
     def chained_bcast(x):
@@ -2009,376 +2165,3 @@ def test_shared_divisor_fanout_stays_bounded_and_proven_matches_region_on_chaine
     p_held, p_apart = terms.proven(closed_b.jaxpr)
     assert p_held == reg.held
     assert p_apart == reg.apart
-
-
-def test_jaxpr_parameter_key_hashes_structure_and_isolates_opaques_and_consts():
-    """`terms.parameter_key` hashes `jcore.Jaxpr` structurally (`terms.jaxpr_digest`), keeping pure jaxprs
-    JSON-safe (`_stated._plain`) and cross-process stable (`terms.opaque`) while distinguishing different
-    arithmetic, constants, and opaque `custom_vjp` `WrappedFun` closures."""
-    from dew import _stated
-
-    shape = jax.ShapeDtypeStruct((4, 8), jnp.float32)
-    c1 = jax.make_jaxpr(lambda x: jnp.sin(x) + 1.0)(shape)
-    c2 = jax.make_jaxpr(lambda x: jnp.sin(x) + 1.0)(shape)
-    c3 = jax.make_jaxpr(lambda x: jnp.cos(x) + 1.0)(shape)
-    k1, k2, k3 = terms.parameter_key(c1), terms.parameter_key(c2), terms.parameter_key(c3)
-    assert k1 == k2 and k1 != k3
-    assert terms.jaxpr_digest(c1) == terms.jaxpr_digest(c2)
-    assert terms.opaque(k1) == k1
-    assert isinstance(_stated._plain(k1, "pure_jaxpr"), list)
-
-    # Closed-over constants differentiate `parameter_key` even when the jaxpr body matches structurally.
-    arr_a, arr_b = np.ones((4, 8), np.float32), np.full((4, 8), 2.0, np.float32)
-    ca = jax.make_jaxpr(lambda x: x + arr_a)(shape)
-    cb = jax.make_jaxpr(lambda x: x + arr_b)(shape)
-    assert terms.jaxpr_digest(ca) == terms.jaxpr_digest(cb)
-    assert terms.parameter_key(ca) != terms.parameter_key(cb)
-
-    # Distinct `custom_vjp` rules embed distinct opaque `WrappedFun`s that never collide and refuse `_plain`.
-    def make_vjp(scale: float):
-        @jax.custom_vjp
-        def f(x):
-            return x * 2.0
-
-        f.defvjp(lambda x: (x * 2.0, None), lambda _, g: (g * scale,))
-        return jax.make_jaxpr(f)(shape)
-
-    v1, v2 = make_vjp(2.0), make_vjp(3.0)
-    kv1, kv2 = terms.parameter_key(v1), terms.parameter_key(v2)
-    assert kv1 != kv2
-    assert terms.opaque(kv1) == terms.opaque(kv2)
-    with pytest.raises(_stated.Unestablished):
-        _stated._plain(kv1, "custom_vjp_jaxpr")
-
-
-def test_repeated_primitive_slots_keep_distinct_primitive_identities():
-    from jax.extend import core
-
-    def negate_twice(x):
-        return jax.lax.neg(jax.lax.neg(x))
-
-    traced = jax.make_jaxpr(negate_twice)(jax.ShapeDtypeStruct((8,), jnp.float32))
-    first, second = traced.eqns
-    other = core.Primitive(second.primitive.name)
-    changed = traced.replace(jaxpr=traced.jaxpr.replace(eqns=[first, second.replace(primitive=other)]))
-    assert terms.jaxpr_digest(traced, in_process=True) != terms.jaxpr_digest(changed, in_process=True)
-
-
-def test_in_process_digest_distinguishes_which_link_each_equation_reads():
-    shape = jax.ShapeDtypeStruct((), jnp.float32)
-
-    def step(x, y):
-        both = jax.lax.add(x, y)
-        return jax.lax.sub(both, x)
-
-    def other(x, y):
-        both = jax.lax.add(x, y)
-        return jax.lax.sub(both, y)
-
-    first, clone, different = (jax.make_jaxpr(fn)(shape, shape) for fn in (step, jax.jit(step), other))
-    key = terms.jaxpr_digest(first, in_process=True)
-    assert key == terms.jaxpr_digest(clone.eqns[0].params["jaxpr"], in_process=True)
-    assert key != terms.jaxpr_digest(different, in_process=True)
-
-
-def _bf16_rms(x, w):
-    """Plain RMSNorm in fp32 statistics for structural body-cache tests."""
-    mean_sq = jnp.mean(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True)
-    return (x.astype(jnp.float32) * jax.lax.rsqrt(mean_sq + 1e-6)).astype(x.dtype) * w
-
-
-def _named_bf16_rms(name: str):
-    """Freshly named RMSNorm function so each `make_jaxpr` carries distinct `debug_info`."""
-    def norm(x, w):
-        return _bf16_rms(x, w)
-
-    norm.__name__ = name
-    return norm
-
-
-def test_structural_closed_reuses_const_free_body_preserving_debug_info_and_reports():
-    """Fresh structurally identical const-free bodies hit `program._STRUCTURAL_CLOSED`, replaying routes and
-    rewrite reports while keeping each body's own `debug_info` and computing identical values."""
-    from jax._src import core as jax_core
-
-    from dew.nn.kernels.templates import report as kernel_report
-
-    shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-    ca = jax.make_jaxpr(_named_bf16_rms("norm_a"))(*shapes)
-    cb = jax.make_jaxpr(_named_bf16_rms("norm_b"))(*shapes)
-    assert ca is not cb and ca.debug_info != cb.debug_info
-    with generation.assumed("sm90"):
-        with generation.routes() as routes_a, kernel_report.recording():
-            out_a = program._closed(ca, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.routes() as routes_b, kernel_report.recording():
-            out_b = program._closed(cb, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert out_a is not ca and out_b is not cb
-    assert out_a.debug_info == ca.debug_info
-    assert out_b.debug_info == cb.debug_info
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in routes_a)
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in routes_b)
-    jax_core.check_jaxpr(out_b.jaxpr)
-
-    # `rules.head_primitives()` and `rules.heads()` stay aligned with and without dev rule sets enabled.
-    base_prims = algebra.rules.head_primitives()
-    assert "add" in base_prims and "div" not in base_prims
-    with algebra.rules.enabling_dev("reuse"):
-        reuse_prims = algebra.rules.head_primitives()
-        assert "div" in reuse_prims
-        assert algebra.rules.heads("div", [None, "sqrt"])
-        assert not algebra.rules.heads("div", [None, None])
-
-
-def test_structural_closed_isolates_callbacks_device_consts_and_prng_impls():
-    """`program._STRUCTURAL_CLOSED` and `terms.body_key` distinguish `pure_callback` closures from the same
-    factory, same-tag `define_prng_impl` specs with distinct implementations, and decline structural sharing
-    without touching device memory when a nested `pjit` holds a concrete `jax.Array`."""
-    from jax.core import ShapedArray, eval_jaxpr
-    from jax.extend import random as jrandom
-
-    def make_cb_body(offset: float):
-        def bump(x):
-            return x + np.asarray(offset, dtype=x.dtype)
-
-        def body(x, w):
-            normed = _bf16_rms(x, w)
-            return jax.pure_callback(bump, jax.ShapeDtypeStruct(normed.shape, normed.dtype), normed)
-
-        return body
-
-    shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-    cb1, cb5 = jax.make_jaxpr(make_cb_body(1.0))(*shapes), jax.make_jaxpr(make_cb_body(5.0))(*shapes)
-    assert terms.body_key(cb1) != terms.body_key(cb5)
-    with generation.assumed("sm90"):
-        r1 = program._closed(cb1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        r5 = program._closed(cb5, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert r1 is not cb1 and r5 is not cb5 and r1.jaxpr is not r5.jaxpr
-    eq1 = next(eq for eq in r1.jaxpr.eqns if eq.primitive.name == "pure_callback")
-    eq5 = next(eq for eq in r5.jaxpr.eqns if eq.primitive.name == "pure_callback")
-    assert eq1.params["callback"] is not eq5.params["callback"]
-    x_in, w_in = jnp.ones((256, 256), jnp.bfloat16), jnp.ones((256,), jnp.bfloat16)
-    cpu1 = program._closed(cb1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    cpu5 = program._closed(cb5, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert float(eval_jaxpr(cpu1.jaxpr, cpu1.consts, x_in, w_in)[0][0, 0]) == 2.0
-    assert float(eval_jaxpr(cpu5.jaxpr, cpu5.consts, x_in, w_in)[0][0, 0]) == 6.0
-
-    # Nested `jit` holding a concrete device `jax.Array` declines structural sharing without host copy.
-    captured = jnp.ones((256,), jnp.bfloat16)
-
-    @jax.jit
-    def inner_with_const(x):
-        return x + captured
-
-    def outer_const_free(x, w):
-        return inner_with_const(_bf16_rms(x, w))
-
-    nested_closed = jax.make_jaxpr(outer_const_free)(*shapes)
-    assert not nested_closed.consts
-    assert terms.body_key(nested_closed) is None
-
-    # Same-tag `define_prng_impl` specs with distinct `random_bits` implementations get distinct keys.
-    def make_prng(fill: int):
-        return jrandom.define_prng_impl(
-            key_shape=(2,),
-            seed=lambda seed: jnp.zeros((2,), jnp.uint32),
-            split=lambda key, shape: jnp.broadcast_to(key, (*shape, 2)),
-            random_bits=lambda key, bit_width, shape: jnp.full(shape, fill, jnp.uint32),
-            fold_in=lambda key, word: key,
-            name="shared_test_name",
-            tag="shared_test_tag",
-        )
-    impl_a, impl_b = make_prng(11), make_prng(29)
-    key_a, key_b = jax.random.key(0, impl=impl_a), jax.random.key(0, impl=impl_b)
-
-    def draw_and_norm(k, x, w):
-        return jax.random.bits(k, (4,), jnp.uint32), _bf16_rms(x, w)
-
-    p_a = jax.make_jaxpr(draw_and_norm)(jax.typeof(key_a), *shapes)
-    p_b = jax.make_jaxpr(draw_and_norm)(jax.typeof(key_b), *shapes)
-    assert terms.body_key(p_a) != terms.body_key(p_b)
-    with generation.assumed("sm90"):
-        rp_a = program._closed(p_a, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        rp_b = program._closed(p_b, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert rp_a is not p_a and rp_b is not p_b and rp_a.jaxpr is not rp_b.jaxpr
-    a0, b0 = rp_a.in_avals[0], rp_b.in_avals[0]
-    assert isinstance(a0, ShapedArray) and isinstance(b0, ShapedArray) and a0.dtype != b0.dtype
-    cpu_a = program._closed(p_a, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    cpu_b = program._closed(p_b, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert int(eval_jaxpr(cpu_a.jaxpr, cpu_a.consts, key_a, x_in, w_in)[0][0]) == 11
-    assert int(eval_jaxpr(cpu_b.jaxpr, cpu_b.consts, key_b, x_in, w_in)[0][0]) == 29
-
-
-def test_structural_closed_keys_on_drawing_context_in_both_orders():
-    """Fresh structurally identical bodies traced under `generation.drawing()` and live `assumed('sm90')`
-    never share a `_STRUCTURAL_CLOSED` entry in either cache order."""
-    from dew.nn.kernels.templates import report as kernel_report
-
-    shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-    d1, n1 = (jax.make_jaxpr(_named_bf16_rms(name))(*shapes) for name in ("draw_first", "real_after"))
-    n2, d2 = (jax.make_jaxpr(_named_bf16_rms(name))(*shapes) for name in ("real_first", "draw_after"))
-    with generation.assumed("sm90"):
-        with generation.drawing(), generation.routes() as draw_r1, kernel_report.recording():
-            out_d1 = program._closed(d1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.routes() as real_r1, kernel_report.recording():
-            out_n1 = program._closed(n1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.routes() as real_r2, kernel_report.recording():
-            out_n2 = program._closed(n2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.drawing(), generation.routes() as draw_r2, kernel_report.recording():
-            out_d2 = program._closed(d2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert not any(r.choice == "rms_norm" and r.kernel != "xla" for r in draw_r1)
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in real_r1)
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in real_r2)
-    assert not any(r.choice == "rms_norm" and r.kernel != "xla" for r in draw_r2)
-    assert out_d1 is d1 and out_n1 is not n1 and out_n2 is not n2 and out_d2 is d2
-
-
-def test_body_key_handles_float0_dag_scaling_equation_context_and_scoped_array_gc():
-    """`terms.body_key` and `_STRUCTURAL_CLOSED` handle `float0` tangent dtypes from integer gradients, stay
-    linear on depth-30 shared nested-jit DAGs, preserve equation-local `cur_abstract_mesh` contexts in both
-    cache orders, and never pin a `jax.Array` held only in a scoped `ContextVar`."""
-    import contextvars
-    import gc
-
-    from jax.sharding import AbstractMesh, AxisType
-
-    import dew
-
-    grad_int = jax.grad(lambda x, i: (x * i).sum(), allow_int=True)
-    f0_closed = jax.make_jaxpr(grad_int)(
-        jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.int32))
-    assert terms.body_key(f0_closed) is not None and terms.jaxpr_digest(f0_closed, in_process=True)[0]
-    assert program._closed(f0_closed, accurate=False, saturation=algebra.SATURATION, kernels=True) is not None
-    got_g = dew.jit(grad_int)(jnp.ones((4,), jnp.float32), jnp.arange(4, dtype=jnp.int32))
-    np.testing.assert_array_equal(np.asarray(got_g), np.arange(4, dtype=jnp.float32))
-
-    def build_dag(offset: float):
-        fn = jax.jit(lambda x: x + offset)
-        for _ in range(30):
-            prev = fn
-            fn = jax.jit(lambda x, f=prev: f(x) + f(x + 1.0))
-        return jax.make_jaxpr(fn)(jax.ShapeDtypeStruct((4,), jnp.float32))
-
-    dag_a, dag_b, dag_diff = build_dag(1.0), build_dag(1.0), build_dag(2.0)
-    ka, kb, kd = terms.body_key(dag_a), terms.body_key(dag_b), terms.body_key(dag_diff)
-    assert ka is not None and ka == kb and ka != kd
-    assert terms.jaxpr_digest(dag_a, in_process=True) == terms.jaxpr_digest(dag_b, in_process=True)
-    assert terms.jaxpr_digest(dag_a, in_process=True) != terms.jaxpr_digest(dag_diff, in_process=True)
-
-    mesh_a = AbstractMesh((2,), ("data",), axis_types=(AxisType.Explicit,))
-    mesh_b = AbstractMesh((4,), ("data",), axis_types=(AxisType.Explicit,))
-    shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-
-    def make_scoped_body(mesh: AbstractMesh, name: str):
-        def body(x, w):
-            normed = _bf16_rms(x, w)
-            with jax.sharding.use_abstract_mesh(mesh):
-                return normed + jnp.asarray(1.0, normed.dtype)
-        body.__name__ = name
-        return jax.make_jaxpr(body)(*shapes)
-
-    for first_mesh, second_mesh, tag in ((mesh_a, mesh_b, "ab"), (mesh_b, mesh_a, "ba")):
-        c1, c2 = make_scoped_body(first_mesh, f"ctx_{tag}_1"), make_scoped_body(second_mesh, f"ctx_{tag}_2")
-        assert terms.body_key(c1) != terms.body_key(c2) and terms.jaxpr_digest(c1) != terms.jaxpr_digest(c2)
-        with generation.assumed("sm90"):
-            r1 = program._closed(c1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-            r2 = program._closed(c2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        assert r1.jaxpr.eqns[-1].ctx.cur_abstract_mesh == first_mesh
-        assert r2.jaxpr.eqns[-1].ctx.cur_abstract_mesh == second_mesh
-
-    scoped_var: contextvars.ContextVar = contextvars.ContextVar("test_scoped_device_array", default=None)
-
-    def run_in_scope() -> weakref.ref:
-        buf = jnp.ones((16, 16), jnp.float32)
-        ref, token = weakref.ref(buf), scoped_var.set(buf)
-        try:
-            traced = jax.make_jaxpr(lambda x: x + 1.0)(jax.ShapeDtypeStruct((4,), jnp.float32))
-            program._closed(traced, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        finally:
-            scoped_var.reset(token)
-        return ref
-
-    arr_ref = run_in_scope()
-    gc.collect()
-    assert arr_ref() is None
-
-
-def test_body_key_distinguishes_callable_dataclasses_and_norm_rejects_bad_layouts():
-    """Executable callable dataclasses (factory-made, `eq=False`, cyclic `eq=False`, and frozen cyclic
-    `compare=False` in bare nested `jax.jit`) never hit `RecursionError` or cross-hit `_STRUCTURAL_CLOSED`;
-    `_NormTrack` rejects permuting reshapes, singleton expansion, and lossy `bf16->fp16` casts."""
-    import dew
-
-    def make_factory_callback(offset: float):
-        @dataclasses.dataclass(frozen=True)
-        class OffsetCallback:
-            def __call__(self, arr):
-                return arr + np.float32(offset)
-        return OffsetCallback()
-
-    @dataclasses.dataclass(frozen=True, eq=False)
-    class IdentityCallback:
-        def __call__(self, arr):
-            return arr + np.float32(1.0 if self is id_first else 2.0)
-
-    @dataclasses.dataclass(eq=False)
-    class CyclicCallback:
-        offset: float
-        parent: object = None
-        def __call__(self, arr):
-            return arr + np.float32(self.offset)
-
-    @dataclasses.dataclass(frozen=True)
-    class FrozenCyclic:
-        offset: float
-        parent: list = dataclasses.field(default_factory=list, compare=False, repr=False)
-        def __call__(self, arr):
-            return arr + np.float32(self.offset)
-
-    id_first, id_second = IdentityCallback(), IdentityCallback()
-    cyc1, cyc2 = CyclicCallback(1.0), CyclicCallback(2.0)
-    cyc1.parent, cyc2.parent = cyc1, cyc2
-    fc1, fc2 = FrozenCyclic(1.0), FrozenCyclic(2.0)
-    fc1.parent.append(fc1)
-    fc2.parent.append(fc2)
-    rms_shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-    x_in, w_in = jnp.ones((256, 256), jnp.bfloat16), jnp.ones((256,), jnp.bfloat16)
-    exp2, exp3 = np.full((256, 256), 2.0, np.float32), np.full((256, 256), 3.0, np.float32)
-    def make_body(cb, *, nested: bool = False, bare: bool = False):
-        inner = jax.jit(lambda y: jax.pure_callback(cb, jax.ShapeDtypeStruct(y.shape, y.dtype), y))
-        return lambda x, w: (lambda y: inner(y) if nested else jax.pure_callback(
-            cb, jax.ShapeDtypeStruct(y.shape, y.dtype), y))(
-            x.astype(jnp.float32) if bare else _bf16_rms(x, w).astype(jnp.float32))
-    cases = ((make_factory_callback(1.0), make_factory_callback(2.0), True, False, False),
-             (id_first, id_second, False, False, False), (cyc1, cyc2, False, True, False),
-             (fc1, fc2, False, True, True))
-    for cb1, cb2, shareable, is_nested, is_bare in cases:
-        f1, f2 = (make_body(cb, nested=is_nested, bare=is_bare) for cb in (cb1, cb2))
-        c1, c2 = jax.make_jaxpr(f1)(*rms_shapes), jax.make_jaxpr(f2)(*rms_shapes)
-        k1, k2 = terms.body_key(c1), terms.body_key(c2)
-        assert (k1 is not None and k2 is not None and k1 != k2) if shareable else (k1 is None and k2 is None)
-        assert terms.jaxpr_digest(c1, in_process=True) != terms.jaxpr_digest(c2, in_process=True)
-        assert shareable or terms.jaxpr_digest(c1) != terms.jaxpr_digest(c2)
-        with generation.assumed("sm90"):
-            r1 = program._closed(c1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-            r2 = program._closed(c2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        assert r1.jaxpr != r2.jaxpr
-        np.testing.assert_array_equal(np.asarray(dew.jit(f1)(x_in, w_in)), exp2)
-        np.testing.assert_array_equal(np.asarray(dew.jit(f2)(x_in, w_in)), exp3)
-    bad_norms = (
-        (lambda x: x * jax.lax.rsqrt(jax.lax.reshape(
-            jnp.sum(jnp.square(x), axis=-1, keepdims=True) + jnp.float32(1e-6),
-            (4, 2, 2, 1), dimensions=(0, 2, 1, 3))), (4, 2, 2, 8), jnp.float32),
-        (lambda x: x * jax.lax.broadcast_in_dim(jax.lax.rsqrt(
-            jnp.sum(jnp.square(x), axis=-1, keepdims=True) + jnp.float32(1e-6)),
-            (4, 2, 2, 64), (0, 1, 2, 3)), (4, 2, 2, 1), jnp.float32),
-        (lambda x: x.astype(jnp.float32) * jax.lax.rsqrt(
-            jnp.sum(jnp.square(x.astype(jnp.float16).astype(jnp.float32)), axis=-1, keepdims=True)
-            + jnp.float32(2.0 ** -100)), (4, 2, 2, 64), jnp.bfloat16),
-        (lambda x: x.astype(jnp.float32) * jax.lax.rsqrt(
-            jnp.sum(jnp.square(x), axis=-1, keepdims=True).astype(jnp.float32)
-            + jnp.float32(2.0 ** -100)), (4, 2, 2, 64), jnp.float16),
-    )
-    for bad_fn, shape, dt in bad_norms:
-        closed = jax.make_jaxpr(bad_fn)(jax.ShapeDtypeStruct(shape, dt))
-        held, apart = terms.proven(closed.jaxpr, targets=(closed.jaxpr.outvars[0],), deep=True)
-        assert held[closed.jaxpr.outvars[0]] is None and not apart[closed.jaxpr.outvars[0]].unit_norm

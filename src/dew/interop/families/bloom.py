@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 
 from dew import _records
-from dew.interop.decoder_config import flag, inert, integer
+from dew.interop.decoder_config import flag, full_heads, inert, integer
 from dew.interop.decoder_parts import (
     DEFAULT_MAX_SEQ_LEN,
     MEGATRON_NAMES,
@@ -17,13 +17,10 @@ from dew.interop.decoder_parts import (
 from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, constant, unread
 
 
-def _bloom_heads(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    used.update(('num_attention_heads', 'n_head'))
-    heads = _records.integer(hf_config.get('num_attention_heads', hf_config.get('n_head', 8)), 'n_head')
-    hidden = _records.integer(record['emb_features'], 'hidden_size')
-    if hidden % heads:
-        refuse('hidden_size/n_head', 'the hidden width must divide into whole attention heads')
-    record.update(num_heads=heads, num_kv_heads=heads, head_dim=hidden // heads, mlp_features=4 * hidden)
+def _bloom_mlp(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
+    """BLOOM's MLP, four times the residual's width, which its config states nowhere."""
+    del hf_config, used
+    record['mlp_features'] = 4 * _records.integer(record['emb_features'], 'hidden_size')
     return record
 
 
@@ -38,7 +35,7 @@ def _exact(hf_config: Mapping[str, object], used: set[str], record: DecoderField
 BLOOM_CONFIG = ConfigLayout(
     integer('vocab_size', 'vocab_size', 250880), integer('n_embed', 'emb_features', 64, 'hidden_size'),
     integer('n_layer', 'num_layers', 2, 'num_hidden_layers'),
-    ConfigPart(_bloom_heads, lambda model: {'n_head': model.num_heads}),
+    full_heads(('num_attention_heads', 'n_head'), 'n_head', 8), ConfigPart(_bloom_mlp, lambda model: {}),
     ConfigField('layer_norm_epsilon', 'norm_eps', 1e-5, parse=_records.number),
     flag('tie_word_embeddings', 'tie_embeddings', default=True),
     ConfigField('hidden_dropout', 'dropout_rate', 0.0, parse=_records.number),

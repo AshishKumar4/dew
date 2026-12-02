@@ -45,6 +45,7 @@ from dew.nn.kv_cache import (
     compute_dtype,
     cursor,
     kept,
+    unpaged,
 )
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import at_least_fp32, capped_logits, float32_dot_general
@@ -147,16 +148,29 @@ class Context(NamedTuple):
 
 class ContextStore(nn.Module):
     """A draft layer's cached context: each row's keys and values in a store of its own (`KVSpec`), its
-    cursor each row's count of context tokens."""
+    cursor each row's count of context tokens. A local layer's (`window`) holds its last `window` places
+    alone, a ring each place written at its place modulo the window (`ring_places`, each slot's place read
+    off the cursor, which every place below it fills): its keys rotated at their places as they are
+    written, it reads no place a window refuses and keeps no store a row's whole capacity long (row
+    13541)."""
 
     kv_cache: KVCache
     capacity: int
     kv_heads: int
     head_dim: int
+    window: int | None = None
+
+    @nn.nowrap
+    def slots(self) -> int:
+        """The slots each row's store holds: its window's where it has one, else the capacity."""
+        return self.capacity if self.window is None else min(self.window, self.capacity)
 
     @nn.nowrap
     def spec(self, rows: int, dtype: jnp.dtype) -> KVSpec:
-        return KVSpec(self.kv_cache, rows, self.capacity, self.kv_heads, self.head_dim, dtype)
+        """Its store: the cache's own layout, a window's ring unpaged (`unpaged`, its format kept), whose
+        length no page size need divide."""
+        layout = self.kv_cache if self.window is None else unpaged(self.kv_cache)
+        return KVSpec(layout, rows, self.slots(), self.kv_heads, self.head_dim, dtype)
 
     @nn.nowrap
     def cache_spec(self, rows: int, dtype: jnp.dtype) -> CacheSpec:
@@ -170,15 +184,32 @@ class ContextStore(nn.Module):
         (`project(mixed, places)`, its keys and values); `mixed` None writes none."""
         store = KVStore.open(self, self.spec(rows, dtype))
         if mixed is not None:
-            slots = cache_positions(self, rows, mixed.shape[1], valid)
-            keys, values = project(mixed, jnp.maximum(slots, 0))
-            store.write(keys, values, slots)
+            places = cache_positions(self, rows, mixed.shape[1], valid)
+            keys, values = project(mixed, jnp.maximum(places, 0))
+            if self.window is None:
+                store.write(keys, values, places)
+            else:
+                # Only the window's last places reach the ring, one write a slot however long the call.
+                size, count = self.slots(), self.get_variable('cache', CURSOR)
+                kept_here = (places >= 0) & (places >= count[:, None] - size)
+                store.write(keys, values, jnp.where(kept_here, places % size, -1))
         else:
             cache_variables(self, cursor(rows))
         keys, values = store.read()
         count = self.get_variable('cache', CURSOR)
-        places = jnp.broadcast_to(jnp.arange(keys.shape[1])[None], (rows, keys.shape[1]))
-        return Context(store.plain(keys), values, places, places < count[:, None], count)
+        if self.window is None:
+            places = jnp.broadcast_to(jnp.arange(keys.shape[1])[None], (rows, keys.shape[1]))
+            return Context(store.plain(keys), values, places, places < count[:, None], count)
+        places = ring_places(count, self.slots())
+        return Context(store.plain(keys), values, places, places >= 0, count)
+
+
+def ring_places(count: jax.Array, size: int) -> jax.Array:
+    """Each slot's place in a ring of `size` slots after `count` `[rows]` places were written into it, each
+    at its place modulo `size`: the latest place below the count a slot holds, negative where the count
+    has reached no place of it, so the slot holds none (`ContextStore`)."""
+    slots = jnp.arange(size)[None]
+    return count[:, None] - 1 - jnp.mod(count[:, None] - 1 - slots, size)
 
 
 class Carried(nn.Module):
@@ -225,7 +256,8 @@ class DraftAttention(nn.Module):
         self.o_proj = dense(self.emb_features)
         norm = functools.partial(RMSNorm, epsilon=spec.norm_eps, dtype=self.dtype)
         self.q_norm, self.k_norm, self.k_norm_ctx = norm(), norm(), norm()
-        self.held_context = ContextStore(self.kv_cache, self.max_seq_len, spec.num_kv_heads, spec.head_dim)
+        self.held_context = ContextStore(self.kv_cache, self.max_seq_len, spec.num_kv_heads, spec.head_dim,
+                                         window=spec.window if self.local else None)
 
     def _heads(self, x, count: int):
         return x.reshape(*x.shape[:-1], count, self.spec.head_dim)
@@ -417,9 +449,13 @@ class BlockDrafter(nn.Module):
         """Each layer's context store for `rows` rows (`ContextStore`), and each row's carried taps
         (`Carried`), each under its holder's name."""
         spec, dtype = self.spec, compute_dtype(self, self.dtype)
-        store = ContextStore(self.kv_cache, self.max_seq_len, spec.num_kv_heads, spec.head_dim, parent=None)
+
+        def store(index: int) -> ContextStore:
+            return ContextStore(self.kv_cache, self.max_seq_len, spec.num_kv_heads, spec.head_dim,
+                                window=spec.window if index in spec.local_layers else None, parent=None)
+
         carried = Carried(self.emb_features, parent=None)
-        return {**{f'layers_{index}': {'self_attn': {'held_context': store.cache_spec(rows, dtype)}}
+        return {**{f'layers_{index}': {'self_attn': {'held_context': store(index).cache_spec(rows, dtype)}}
                    for index in range(spec.layers)},
                 'carried': carried.cache_spec(rows, dtype)}
 

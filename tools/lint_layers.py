@@ -7,7 +7,7 @@ checker's. A contract joins its closure as the bridges its modules' imports cros
 rows). A crossing names its contract, its module, the package it reaches and the chain of imports that
 reaches it. tools/check_gates runs it on every head:
 
-    python tools/lint_layers.py [SOURCE]
+    python -m tools.lint_layers [SOURCE]
 
 SOURCE is the directory that holds the `dew` package (`src`, the default).
 """
@@ -17,8 +17,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lint_scopes as scopes
+from tools import lint_scopes as scopes
 
 FEATURES = ("dew.nn", "dew.data", "dew.inputs", "dew.objectives", "dew.training", "dew.inference",
             "dew.interop", "dew.rl", "dew.decision", "dew._cli", "dew.config", "dew.checkpoints",
@@ -62,7 +61,7 @@ LAYERS: Mapping[str, Contract] = {
     # A run's source is loaded as its record states it, so inference reads the run record's own types
     # (`SourceOptions`, dew.config): the contract allows dew.config (row 4268, Serving & RL).
     "inference imports no trainer or front end": Contract(
-        ("dew.inference",), (), ("dew.training", "dew._cli", "dew.decision", "dew.io")),
+        ("dew.inference",), (), ("dew.training", "dew._cli", "dew.decision", "dew.io"), closure=True),
     "reinforcement learning imports no trainer": Contract(("dew.rl",), (), ("dew.training",)),
     # An environment run's record is the configuration's (`dew.config.env`), not the objectives' (row 4267).
     "objectives import no trainer, configuration or front end": Contract(

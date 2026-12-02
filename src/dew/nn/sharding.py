@@ -49,7 +49,9 @@ import jax.numpy as jnp
 import optax
 from flax import linen as nn
 from flax.typing import Initializer
-from jax._src import config as jax_config, core as jax_core
+from jax._src import ad_util, config as jax_config, core as jax_core
+from jax._src.lax import lax as lax_internal
+from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 
 from dew import _cache
@@ -69,6 +71,8 @@ from dew.mesh import (
     spec_axes,
 )
 from dew.nn.derivatives import formed_together_at
+from dew.nn.nested import staged
+from dew.nn.residuals import GATHERED_WEIGHTS
 
 if TYPE_CHECKING:
     from dew.nn.backbones.decoder_stack import DecoderBank, StackView
@@ -215,6 +219,11 @@ def held_by_stage(sites: Sequence[DecoderBank]) -> Iterator[None]:
         yield
     finally:
         _STAGE_SITES.reset(token)
+
+
+def stage_sites() -> tuple[DecoderBank, ...]:
+    """The stage-local sites in context (`held_by_stage`), empty outside a stage-local run."""
+    return _STAGE_SITES.get()
 
 
 def stacked_layers(path: tuple) -> tuple[tuple[tuple, ...], int] | None:
@@ -522,13 +531,51 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
 
     Off a mesh, and inside a map that already holds every axis manual (the
     sequence exchanges), the arrays are local already, and this is `local`.
+
+    Where every axis it takes manual is Explicit, JAX's map takes an operand
+    only where its type places it as its spec does, so each operand placed
+    otherwise (a replicated query whose rows the spec splits) is resharded to
+    its spec first, as the partitioner places an Auto operand; where any is
+    Auto, JAX leaves its operands' placement to the partitioner, and so does
+    this.
     """
     mesh = jax.sharding.get_abstract_mesh()
     manual = {axis for axis in mesh.axis_names if axis not in mesh.manual_axes}
     if not manual:
         return local
-    return jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
-                         check_vma=False)
+    mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
+                           check_vma=False)
+    # Specs JAX infers from its operands (`Infer`) left to it: none to place them as.
+    if not manual <= set(mesh.explicit_axes) or not (_is_spec(in_specs) or isinstance(in_specs, tuple)):
+        return mapped
+
+    def placed(*operands: Arguments.args, **keywords: Arguments.kwargs) -> Result:
+        specs = (in_specs,) * len(operands) if _is_spec(in_specs) else in_specs
+        return mapped(*jax.tree.map(_placed_as, specs, operands, is_leaf=_is_spec), **keywords)
+
+    return placed
+
+
+def _is_spec(spec) -> bool:
+    return spec is None or isinstance(spec, jax.sharding.PartitionSpec)
+
+
+def _placed_as(spec: jax.sharding.PartitionSpec | None, operands):
+    """`operands` (a `manual_map` operand's leaves under one spec), each an Explicit placement resharded to
+    `spec`, its partitions padded to the operand's rank and its reductions kept, where its type places it
+    otherwise."""
+    def placed(x):
+        held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+        if held is None or spec is None:
+            return x
+        wanted = spec.update(partitions=(*spec.partitions, *(None,) * (x.ndim - len(spec.partitions))))
+        given = held.spec.update(partitions=(*held.spec.partitions,
+                                             *(None,) * (x.ndim - len(held.spec.partitions))))
+        alike = (tuple(map(mesh_axes, given.partitions)) == tuple(map(mesh_axes, wanted.partitions))
+                 and (given.reduced, given.unreduced) == (wanted.reduced, wanted.unreduced))
+        return x if alike else jax.sharding.reshard(x, wanted)
+
+    return jax.tree.map(placed, operands)
 
 
 def shard_shapes(operands: Sequence[jax.Array], specs) -> tuple[jax.ShapeDtypeStruct, ...]:
@@ -587,11 +634,13 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
 
 
 def _gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax.Array:
-    """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits."""
+    """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits, the
+    gathered value named (`GATHERED_WEIGHTS`) for a plan that saves it rather than gather it again."""
+    gathered = operand
     for axis, entry in enumerate(spec):
         if names := mesh_axes(entry):
-            operand = jax.lax.all_gather(operand, names, axis=axis, tiled=True)
-    return operand
+            gathered = jax.lax.all_gather(gathered, names, axis=axis, tiled=True)
+    return operand if gathered is operand else checkpoint_name(gathered, GATHERED_WEIGHTS)
 
 
 def grouped_heads(shape: tuple[int, ...], groups: int) -> tuple[MeshAxes, MeshAxes]:
@@ -742,6 +791,68 @@ def auto_part(spec: jax.sharding.PartitionSpec,
     return kept_axes(spec, auto.__contains__)
 
 
+def concrete_mesh(value) -> jax.sharding.Mesh | None:
+    """The named mesh of devices placing `value` where it is an array this process holds, run eagerly; None
+    for a tracer, None, or an array placed otherwise: the devices an eager allocation beside it is made on,
+    which an abstract mesh (a type's, outside any mesh context) cannot allocate on."""
+    if value is None or isinstance(value, jax_core.Tracer):
+        return None
+    sharding = getattr(value, "sharding", None)
+    held = sharding.mesh if isinstance(sharding, jax.sharding.NamedSharding) else None
+    return held if isinstance(held, jax.sharding.Mesh) else None
+
+
+def placed_zeros(shape: tuple, dtype, sharding: jax.sharding.NamedSharding | None = None, *anchors,
+                 weak_type: bool = False) -> jax.Array:
+    """Zeros of `shape` and `dtype` (a float64 one's outside x64 too; weak where `weak_type`), placed at
+    `sharding`'s Explicit axes (a type's, or None) and made where they are read: Dew's one allocation of a
+    type's zeros (`precision._no_groups`, `factored`'s rescue, `xla_products._block_walk`; train 1490's
+    review K-F2). Within a staging trace (`nested.staged`: a jit's, a scan's, `jax.make_jaxpr`'s), a constant
+    under the placement's own abstract mesh, so it holds outside any mesh context and no mesh is entered
+    while JAX traces (train 1490's K-F1: a jit's closure holds concrete anchors beside its tracers). Run
+    eagerly, under an eager transformation too (`jax.jvp`, `jax.grad`, `jax.vmap`, `jax.disable_jit`), a
+    constant broadcast at the type's placement has no devices: an abstract mesh allocates on none, and an
+    eager `jax.jvp` makes a constant's symbolic zero tangent at that abstract mesh itself (train 1493's
+    K-F1, an empty Explicit bank outside `jax.set_mesh`). So there they are read from `anchors`
+    (`_read_none`): a sum over none of each one's values, there only for its placement and type, which
+    puts the zeros where a product of the anchors would lie (a named mesh's devices, Explicit or Auto; the
+    one device committed anchors lie on, committed there; else JAX's default) and gives them each
+    transformation's zero (a tangent the anchors' moves, a batch). It reads no value, so a NaN or an
+    infinity among them leaves the zeros +0."""
+    leaves = [leaf for leaf in jax.tree.leaves(anchors) if isinstance(leaf, jax.Array | jax_core.Tracer)
+              and not jnp.issubdtype(leaf.dtype, jax.dtypes.extended)]
+    explicit = sharding if sharding is not None and sharding.mesh.explicit_axes else None
+    spec = None if explicit is None else explicit.spec
+    placed = (contextlib.nullcontext() if explicit is None
+              else jax.sharding.use_abstract_mesh(explicit.mesh.abstract_mesh))
+    narrowed = jax.dtypes.canonicalize_dtype(dtype) != jnp.dtype(dtype)
+    from dew.nn.precision import at_least_fp32  # it imports this module
+
+    # Its reads summed in a type every sum takes: no bool (theme 26's review: a product of bools' zeros), no
+    # float narrower than float32 (refused where `jax_allow_f16_reductions` is off: train 1509's K-F1).
+    named = jnp.dtype(dtype)
+    summed = (jnp.dtype(jnp.int32) if named == jnp.bool_
+              else at_least_fp32(named) if jnp.issubdtype(named, jnp.floating) else named)
+    with jax.enable_x64(new_val=True) if narrowed else contextlib.nullcontext():
+        # Made outside the placement's mesh: a constant of no mesh, which no eager call need place.
+        zero = ad_util.zeros_like_aval(ShapedArray((), summed, weak_type=weak_type))
+        with placed:
+            if not staged():
+                for leaf in leaves:
+                    zero = jax.lax.add(zero, _read_none(leaf, zero))
+            if summed != jnp.dtype(dtype):
+                zero = lax_internal._convert_element_type(zero, jnp.dtype(dtype), weak_type=weak_type)
+            return jax.lax.broadcast(zero, tuple(shape), out_sharding=spec)
+
+
+def _read_none(anchor, zero: jax.Array) -> jax.Array:
+    """A sum over none of `anchor`'s values, typed as `zero` is (its dtype and weakness): `anchor` broadcast
+    to no rows and summed, a zero that lies where `anchor` lies and moves as it does (`placed_zeros`)."""
+    typed = lax_internal._convert_element_type(jax.lax.broadcast(anchor, (0,)), zero.dtype,
+                                               weak_type=jax.typeof(zero).weak_type)
+    return jax.lax.reduce_sum(typed, tuple(range(jnp.ndim(anchor) + 1)))
+
+
 def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
     """Where the type `aval` (`jax.typeof`'s) places its value where its mesh has an Explicit axis, None
     otherwise. A value no Explicit axis splits on such a mesh (a replicated one) still has its placement:
@@ -751,6 +862,21 @@ def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
     sharding = aval.sharding
     explicit = isinstance(sharding, jax.sharding.NamedSharding) and sharding.mesh.explicit_axes
     return sharding if explicit else None
+
+
+def leading_row(stacked, index: tuple[int, ...]):
+    """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
+    an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own
+    spec past those axes, as JAX's gather of an Explicit dimension needs stated (`out_sharding`); any other
+    array, a host array or a leaf read as it is read (`quantization.PackedDecode`, `StoredRow`) among them,
+    by its own indexing."""
+    if not index:
+        return stacked
+    placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
+    if placed is None:
+        return stacked[index]
+    past = jax.sharding.PartitionSpec(*tuple(placed.spec)[len(index):])
+    return stacked.at[index].get(out_sharding=jax.sharding.NamedSharding(placed.mesh, past))
 
 
 def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding | None:
@@ -790,12 +916,82 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
                                                              jax.sharding.PartitionSpec(*entries)))
 
 
+def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
+                 broadcast: bool = False) -> list[jax.Array]:
+    """`operands`, of one shape but along the dimensions `whole` names, each placed at one Explicit placement
+    where Explicit axes place them apart, as JAX places an elementwise operation's result from its operands'
+    (`lax.broadcasting_sharding_rule`): each dimension split as every operand splitting it splits it, so a
+    replicated operand beside a split one is cut to each device's share of it without a collective, and
+    whole where they split it apart, or, a dimension of `whole`, where any places it otherwise; a mesh axis
+    on the first such dimension alone. Each reshard's transpose places its cotangent back as its operand
+    was. An operand on another mesh (an Auto mesh's array beside an Explicit mesh's, whose entries read as
+    replicated) is resharded onto the Explicit one at its entries, so the operation meets one mesh. Operands
+    no Explicit axis places, placed alike already, or among them one that holds a sum still to take
+    (`holds_sum`, which JAX's own rules place), as they are. With `broadcast`, first take the common shape
+    only when an Explicit axis splits an operand. Without a split the callers' arithmetic broadcasts at
+    their first shared operation (M-JS-310: broadcasting a decay before its exponential cost most of a
+    log-linear step)."""
+    avals = [jax.typeof(x) for x in operands]
+    placed = [explicit_placement(aval) for aval in avals]
+    if all(each is None for each in placed) or any(_holds_sum(each) for each in placed):
+        return list(operands)
+    if broadcast:
+        if not any(each is not None and not spec_axes(each.spec).isdisjoint(each.mesh.explicit_axes)
+                   for each in placed):
+            return list(operands)
+        shape = jnp.broadcast_shapes(*(x.shape for x in operands))
+        operands = [jnp.broadcast_to(x, shape) for x in operands]
+        avals = [jax.typeof(x) for x in operands]
+        placed = [explicit_placement(aval) for aval in avals]
+    mesh = next(each.mesh for each in placed if each is not None)
+    ndim = operands[0].ndim
+    entries = [((),) * ndim if each is None
+               else tuple(mesh_axes(entry) for entry in (*each.spec, *(None,) * (ndim - len(each.spec))))
+               for each in placed]
+    foreign = [not (own := aval.sharding.mesh).empty and own != mesh for aval in avals]
+    if len(set(entries)) == 1 and not any(foreign):
+        return list(operands)
+    common: list[tuple[str, ...]] = []
+    used: set[str] = set()
+    for dimension, held in enumerate(zip(*entries, strict=True)):
+        splits = {axes for axes in held if axes}
+        alike = len(set(held)) == 1 or (dimension not in whole and len(splits) == 1)
+        axes = next(iter(splits)) if alike and splits else ()
+        common.append(() if used & set(axes) else axes)
+        used |= set(common[-1])
+    target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(
+        *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common)))
+    shared = tuple(common)
+    return [x if entry == shared and not moved else jax.sharding.reshard(x, target)
+            for x, entry, moved in zip(operands, entries, foreign, strict=True)]
+
+
+def concatenated(operands: Sequence[jax.Array], axis: int) -> jax.Array:
+    """`operands` joined along `axis` (`jnp.concatenate`), placed alike first (`placed_alike`, `axis` whole
+    where they place it apart), which JAX's join of operands placed apart refuses (row 14237: a Banded call's
+    batch-split queries beside replicated ones)."""
+    return jnp.concatenate(placed_alike(operands, whole=(axis % operands[0].ndim,)), axis=axis)
+
+
 def holds_sum(x: jax.Array) -> bool:
     """Whether `x`'s Explicit placement carries a sum still to take over a mesh axis (`PartitionSpec`'s
     `reduced` or `unreduced` axes): a value whose spec is no tuple of entries to read (`explicit_spec`),
     which JAX's own rules place."""
-    placed = explicit_placement(jax.typeof(x))
+    return _holds_sum(explicit_placement(jax.typeof(x)))
+
+
+def _holds_sum(placed: jax.sharding.NamedSharding | None) -> bool:
     return placed is not None and bool(placed.spec.reduced or placed.spec.unreduced)
+
+
+def resolved_sum(x: jax.Array) -> jax.Array:
+    """Materialize a partial sum before nonlinear arithmetic, keeping its Explicit dimension partitions."""
+    placed = explicit_placement(jax.typeof(x))
+    if placed is None or not _holds_sum(placed):
+        return x
+    ordinary = placed.spec.update(reduced=frozenset(), unreduced=frozenset(), unreduced_kind=None)
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, ordinary,
+                                                             memory_kind=placed.memory_kind))
 
 
 def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
@@ -924,10 +1120,33 @@ def varied_alike(operands: Sequence) -> list:
     return [None if operand is None else _varying_over(operand, axes) for operand in operands]
 
 
-def excess_axes(value: jax.Array, of: jax.Array) -> tuple[str, ...]:
+def excess_axes(value: jax.Array, of: jax.Array | ShapedArray) -> tuple[str, ...]:
     """The manual axes `value` varies over that `of` does not (a checked `shard_map`'s), sorted: the axes a
-    partial computed per device from operands that vary over them sums over to be typed as `of`."""
-    return tuple(sorted(jax.typeof(value).mat.varying - jax.typeof(of).mat.varying))
+    partial computed per device from operands that vary over them sums over to be typed as `of`, an array or
+    its type (`varying`'s reading: a recorded input's, `generation.linear_map`'s moving operand)."""
+    return tuple(sorted(varying(value) - varying(of)))
+
+
+def broadcast_axes(shape: tuple[int, ...], broadcast: tuple[int, ...]) -> tuple[int, ...]:
+    """The axes of `broadcast` (a shape) that a broadcast of `shape` to it added or widened: its leading
+    axes past `shape`'s rank, and each axis of size one in `shape` that `broadcast` makes wider. A
+    broadcast's transpose sums its cotangent over them (`unbroadcast`; train 1450's review)."""
+    lead = len(broadcast) - len(shape)
+    return (*range(lead), *(lead + axis for axis, size in enumerate(shape)
+                            if size == 1 and broadcast[lead + axis] != 1))
+
+
+def unbroadcast(cotangent, shape: tuple[int, ...]):
+    """`cotangent`, of the shape an operand of `shape` was broadcast to, summed back to `shape`, as JAX pulls
+    a broadcast back: over `broadcast_axes` at once, in the cotangent's dtype (one `reduce_sum`, as JAX's own
+    broadcast transpose: one rounding of each sum), then reshaped to `shape`. Summed from the cotangent
+    itself, so the sum keeps its type (an Explicit placement, a manual axis's variation; train 1437's review:
+    a broadcast's pullback traced from plain zeros refused a split cotangent). The one broadcast transpose:
+    `summed_like` widens and places around it, a division's transpose takes its numerator's by it (train
+    1461's review)."""
+    axes = broadcast_axes(tuple(shape), cotangent.shape)
+    summed = jax.lax.reduce_sum(cotangent, axes) if axes else cotangent
+    return summed.reshape(shape)
 
 
 def summed_to(cotangent, operand):
@@ -936,12 +1155,36 @@ def summed_to(cotangent, operand):
     (`dew.nn.kernels.launches._typed`, row 9808), so its gradient of an operand every device holds the same
     of is each device's partial, which sums to the operand's, as JAX's own transposes give a replicated
     operand's (row 10526: a GEMM template's kernel gradient for a replicated matrix reached `ad.ct_check`
-    varying over the map's axis). `cotangent` as it is (None included) where no axis is in excess, outside a
-    checked map among them."""
+    varying over the map's axis). `operand` an array or its type (`excess_axes`). `cotangent` as it is (None
+    included) where no axis is in excess, outside a checked map among them."""
     if cotangent is None or operand is None:
         return cotangent
     axes = excess_axes(cotangent, operand)
     return jax.lax.psum(cotangent, axes) if axes else cotangent
+
+
+def summed_like(cotangent, like):
+    """`cotangent` as the cotangent of `like`: summed over the axes `like` broadcast across (its missing
+    leading axes, and each of size one where `cotangent`'s is not) in the cotangent's dtype promoted with
+    `like`'s and fp32, never narrowed, so every sum is taken wide; over each manual mesh axis it varies over
+    that `like` does not (`summed_to`: a replicated operand's cotangent each shard's partial of a split one's,
+    which JAX's accumulator refuses unsummed); and placed as `like` is where an Explicit axis places it, as
+    `templates.gemm.factored` places its rows' (a replicated value's cotangent left split as a split
+    exponent's was; train 1398's review). One transpose's reduction for every declared rule that broadcasts
+    an operand (`dew.algebra.scan`'s, `dew.nn.kernels.recurrence_inner`'s; train 1430's review)."""
+    summing = jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32)
+    return placed_like(summed_to(unbroadcast(cotangent.astype(summing), like.shape), like), like)
+
+
+def placed_like(value, like):
+    """`value` placed as `like`, a value or its type (`jax.typeof`'s, a saved one among them), is where an
+    Explicit axis places it (`explicit_placement`), as it is elsewhere: the one restoring of an operand's
+    placement on a value made for it, a cotangent summed to its operand's type (`summed_like`, a tabled step's
+    spread scaled back, `dew.sampling.solvers.common`, an aligned sum's factor's, `dew.nn.aligned`), a
+    direction typed as its probabilities (`dew.nn.categorical`) and a tangent broadcast to its primal's shape
+    (`dew.algebra.scan`)."""
+    placed = explicit_placement(like if isinstance(like, ShapedArray) else jax.typeof(like))
+    return value if placed is None else jax.sharding.reshard(value, placed)
 
 
 def checked() -> bool:
@@ -1136,6 +1379,66 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     if ndim - stacked > len(axes):
         raise ValueError(f"{'/'.join(names)} has the axes {axes}, which cannot name its {ndim} dimensions")
     return (*(None,) * stacked, *axes[len(axes) - (ndim - stacked):])
+
+
+_STORED_AT: contextvars.ContextVar[Suffix] = contextvars.ContextVar("stored_at", default=())
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = contextvars.ContextVar(
+    "scanned_runs", default=())
+
+
+@contextlib.contextmanager
+def stored_at(*names: str) -> Iterator[None]:
+    """Within the block, a module applied apart from the tree it is stored in (a decision model's backbone
+    over its `backbone` subtree, a run's layer applied alone over its row) is stored at `names` under its
+    collections, past where an enclosing block's is: where a parameter it reads by its own scope's path is
+    stored (`stored_path`)."""
+    token = _STORED_AT.set((*_STORED_AT.get(), *names))
+    try:
+        yield
+    finally:
+        _STORED_AT.reset(token)
+
+
+@contextlib.contextmanager
+def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
+    """Within the block, the module at scope `path` is a decoder's scanned run (`dew.nn.backbones.
+    decoder_stack`) whose iterations each run the layers of one repeat of its `period`, its first repeat
+    the stored layers from `first`: a parameter read under it is stored at that layer
+    (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
+    read as one."""
+    token = _SCANNED_RUNS.set((*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period)))
+    try:
+        yield
+    finally:
+        _SCANNED_RUNS.reset(token)
+
+
+def stored_path(path) -> tuple:
+    """The stored path of the parameter a module reads by its own scope's `path` (`('params', *scope,
+    'kernel')`), as a tree's path (`DictKey`s): under the location the module applied apart is stored at
+    (`stored_at`), and inside a decoder's scanned run (`scanned_run`) where the store holds it: in the run's
+    bank, under the run's own name, where the store holds one, else at the stored layer its iteration's
+    position in the run's period names (the run's like layers declare their axes alike); any other path is
+    its own. Read only where a per-shard map takes its weight (`dew.nn.kernels.projections.
+    shard_placement`), whose declared axes are then read at that one stored path, a missing declaration
+    missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
+    another's declaration. Read at the module's own scope, the map asked for each weight on its widest
+    dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
+    from dew.nn.backbones.layer_names import LAYERS, group_layers
+
+    names = parameter_path(path)
+    tail = (*_STORED_AT.get(), *names[1:])
+    held = _BOXED.get() or {}
+    for run, first, period in _SCANNED_RUNS.get():
+        if tail[:len(run)] != run or len(tail) == len(run) or (names[0], *tail) in held:
+            # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
+            continue
+        rest = tail[len(run):]
+        repeat = group_layers(rest[0]) if period > 1 else None
+        position = 0 if repeat is None else repeat.start
+        tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
+        break
+    return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
 
 
 __all__ = ["ADAPTER_RANK", "RESIDUAL", "Link", "Schedule", "layers_of"]

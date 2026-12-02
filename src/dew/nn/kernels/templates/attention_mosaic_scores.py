@@ -37,6 +37,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     bundle,
     head_slice,
     indexed_views,
+    params_read,
     riding,
     score_stream,
     score_views,
@@ -79,6 +80,11 @@ class _Backward:
     not, the fused launch stores them fp32 (`attention_mosaic_fused.stores_typed`)."""
     registered: BackwardRegisters | None = None
     """The call's facts its launches' registers read (`BackwardRegisters`), none where None."""
+    overlapped: bool = True
+    """Whether its step may overlap S's weights with dP's product (`_splits_scores`): not where its launch's
+    consumers share dQ (`attention_mosaic_fused.DqShare`), whose S, dP and weights live at once beside the
+    shared tile's exchange spilled 80 bytes at 240 registers, and unsplit none (compile-only H100, width
+    128, 64 x 64, three stages, two consumers)."""
 
     def registers(self, *, dq: bool) -> int | None:
         """A consumer's registers in its launch at its program's tiles, the dQ launch's (`dq`) or a dK/dV
@@ -151,11 +157,10 @@ def _score_params(family: mosaic.Family, refs, kinds: tuple[Kind, ...], row, hea
     values (`held_params`), those riding its stream (`streamed`, by index: `riding`) the step's `slots`'
     from `at`, every other read from its ref."""
     held = (None,) * len(kinds) if held is None else held
-    laid = zip(refs, kinds, held, strict=True)
-    return tuple(_param(family, ref, kind, row, head, first, like, k_first, keys_first=keys_first, held=kept,
-                        slot=slots[score_stream(index)] if slots is not None and index in streamed else None,
-                        at=at)
-                 for index, (ref, kind, kept) in enumerate(laid))
+    return params_read(refs, kinds, lambda index, ref, kind, origins: _param(
+        family, ref, kind, row, head, first, like, k_first, keys_first=keys_first, held=held[index],
+        slot=slots[score_stream(index)] if slots is not None and index in streamed else None, at=at,
+        origins=origins))
 
 def _read(value):
     """Resolve a deferred reader (`functools.partial`), or return an eager value unchanged."""
@@ -167,15 +172,15 @@ def _splits_scores(walk: _Backward) -> bool:
     `_score_cotangents` (rows 11707, 11715): undropped fast-form walks without score-hook parameters on
     overlapping shared-memory issuers (keeping synchronous issuers on `_scores`)."""
     family = walk.program.family
-    return (family.products_overlap and not family.operands_in_registers and not walk.interpret
-            and not walk.accurate and not walk.dropped and not walk.kinds)
+    return (walk.overlapped and family.products_overlap and not family.operands_in_registers
+            and not walk.interpret and not walk.accurate and not walk.dropped and not walk.kinds)
 
 
 def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                  coords: algebra.Coords | functools.partial[algebra.Coords], whole,
                  shape: tuple[int, int], *, masked: bool | None, whole_operands: bool = False,
-                 on_weights: Callable | None = None, after_weights: Callable | None = None,
-                 lean: bool = False) -> tuple[jax.Array, jax.Array]:
+                 on_weights: Callable | None = None, after_weights: Callable | None = None
+                 ) -> tuple[jax.Array, jax.Array]:
     """A queries-first step's tile of a fast-form call whose score hook, if any, takes no parameters
     (`_fused_step`'s, `_coop_step`'s): its `S` and `dP` products (issued together, `summed_together`,
     overlapping `_score_weights` with `dP` where `_splits_scores` and `masked is not None`), masked where
@@ -184,10 +189,10 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     issues `dV` before computing `dS`. Returns its weights narrowed for dV (`algebra.value_weights`), a
     dropping call's dropped (`algebra.drawn`), and its score cotangents through the hook (`gradient.pulled`),
     one part in the operands' dtype (dK's and dQ's); with `whole_operands` (fp16's, `algebra.running_parts`),
-    both fp32: the normalized weights, dropped, and the scaled cotangents. `lean` (the fused launch's): its
-    bf16 cotangents narrowed saturating by its family (`Family.formed`, a pair an instruction natively);
-    a launch at its registers' edge takes none (the shared-keys dK/dV at width 256 spilled 24 bytes at 255
-    with it)."""
+    both fp32: the normalized weights, dropped, and the scaled cotangents. Its bf16 cotangents are narrowed
+    saturating by its family (`Family.formed`, a pair an instruction natively, the same bits as two clamps
+    an entry to bf16's largest before the narrowing, which the shared-keys launch at width 256 took, 32
+    FMNMX a thread a tile, M-NA-67)."""
     family = walk.program.family
     (q_slot, do_slot), (keys, values) = slots, resident
     held, values_t = keys.transpose((1, 0)), values.transpose((1, 0))
@@ -196,13 +201,19 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                       lambda acc: family.products(acc, do_slot, values_t))
     if not family.operands_in_registers:
         rows = tuple(_read(row) for row in rows)
-        coords = _read(coords)
+        if not walk.scaled:
+            # Read ahead of the products; where its queries' power takes them into registers (`scaled`),
+            # after them: the documents' bounds and ids read ahead were held across S's issue beside its
+            # register operand, and Qwen3.5-4B's packed d256 backward spilled 68 bytes at 255 (row 12844).
+            coords = _read(coords)
     if masked is not None and _splits_scores(walk):
-        tile_coords = _read(coords)
         stages_weights = on_weights is not None or after_weights is not None
+        # Read ahead of the products, or on a scaled walk bound after S's product (below).
+        tile_coords = coords
 
         def prepare_weights(s):
-            exps, w, sl, sn = _score_weights(walk, tile_coords, (), s, rows[0], rows[1], masked=masked)
+            exps, w, sl, sn = _score_weights(walk, _read(tile_coords), (), s, rows[0], rows[1],
+                                             masked=masked)
             if on_weights is not None and not whole_operands:
                 on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
             return w, sl, sn
@@ -212,6 +223,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             # registers hold even at the deepest ring (0 spills at 231.6 KB SMEM), while overlapping dV
             # with dP and `_score_cotangents` via `product_with`, dV's group in flight (rows 5272, 11998).
             s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
+            tile_coords = _read(coords)
             weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
                 _, dp = family.product_with(do_slot, values_t, shape, after_weights)
@@ -229,7 +241,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             if after_weights is not None and not whole_operands:
                 after_weights()
         exponentials = weights
-        cotangents = _score_cotangents(tile_coords, weights, dp, rows[2], rows[3], seen)
+        cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen)
         cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
     else:
         if walk.scaled:
@@ -258,7 +270,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             exponentials, weights, cotangents = scores(is_masked=masked)
     if whole_operands:
         return weights, cotangents * walk.grad_scale
-    if lean and q_slot.dtype == jnp.bfloat16:
+    if q_slot.dtype == jnp.bfloat16:
         # The fast form's one saturating part (`cotangent_parts`'), formed by the family (`Family.formed`:
         # natively a pair a `cvt.rn.satfinite`, the same bits).
         (part,) = family.formed(cotangents * walk.grad_scale, 1, walk.interpret)
@@ -355,7 +367,8 @@ def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], expone
                                     exponent)
 
 
-def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq) -> None:
+def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq, *,
+              columns: tuple[pl.Slice, int] | None = None) -> None:
     """A fused dK/dV consumer's tile `dq` added into dQ at its queries from `q_first` (`place` its row and
     head), through its output stage, free until its dK and dV are stored (None where the family's adds read
     no stage, `Transport.adds_through_shared`); interpreted, into a copy of the consumer's own
@@ -365,9 +378,14 @@ def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, d
     dQ reduce runs off the consumers' path."""
     row, head = place
     rows = dq.shape[0]
+    # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
+    # head's width).
+    share, width = (None, dq.shape[1]) if columns is None else columns
     view = dq_ref.at[index if walk.interpret else 0,
                      *head_slice(walk.program.family, row, head, pl.ds(q_first, rows), dq_ref.dtype,
-                                 width=dq.shape[1])]
+                                 width=width)]
+    if share is not None:
+        view = view.at[:, share]
     if out_smem is None:
         walk.program.family.added(dq, view, walk.interpret, smem=None)
         return
@@ -394,7 +412,8 @@ def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tu
     views = _views_of(family, {"keys": k_ref, "values": v_ref}, row, lax.div(head, heads // kv_heads),
                       heads=kv_heads)
     if riding(family, kinds, "keys"):
-        views |= score_views(family, refs, kinds, "keys", row, head, program.query_tile(queries // pair))
+        views |= score_views(family, refs, kinds, "keys", row, head, program.query_tile(queries // pair),
+                             band=(pair, program.tiles.block_k))
     if spans is not None and spans.walk_count is not None:
         # Each step's key tiles, read through its pair's ranges where its walk is indexed
         # (`_Program.tile_of`).

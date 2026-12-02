@@ -13,7 +13,7 @@ giving the same bits (`gpu_flow.repeats_bit_for_bit`) under the lane's determini
 
 Each cell's programs run on its GPU, its bits its property: no check-1 site, so its part's prepare passes it
 by (`Cell.at_run`). The attention backward's ordered launches and the selective scan's owned backward repeat
-in their own flows (tests/test_gpu_attention.py's shared-bias steps; tests/test_selective_template.py)
+in their own flows (tests/test_gpu_attention_kernels.py's shared-bias steps; tests/test_selective_template.py)
 (row 6132).
 """
 
@@ -95,8 +95,7 @@ def a_split_products_partials_repeat_bit_for_bit(sizes: tuple[int, ...], *, grad
     with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({type(launch): tile}), \
             tuning.seen() as launches:
         repeats_bit_for_bit(jax.jit(step), *operands, runs=RUNS)
-    assert tile in {config for (op, _), (config, _) in zip(launches, launches.taken, strict=True)
-                    if isinstance(op, type(launch))}, tile
+    assert tile in {observed.config for observed in launches if isinstance(observed.op, type(launch))}, tile
 
 
 def a_decode_merge_of_eight_slices_repeats_bit_for_bit() -> None:

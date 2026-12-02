@@ -34,6 +34,7 @@ chunks, the default tile runs the head forward and backward in 250 ms holding
 chunks.
 """
 
+import contextvars
 import functools
 import math
 from collections.abc import Callable
@@ -41,6 +42,7 @@ from typing import NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 from jax.sharding import PartitionSpec as P
 
@@ -59,6 +61,7 @@ from dew.nn.kernels.generation import linear_tangent
 from dew.nn.precision import (
     added_to,
     at_least_fp32,
+    bf16_held_product,
     bf16_product,
     capped_logits,
     compensated_sum,
@@ -75,6 +78,8 @@ from dew.nn.precision import (
     widened_reduction,
 )
 from dew.nn.protocols import (
+    HEAD_SCOPE,
+    WHOLE_LOGITS,
     AffineHead,
     HiddenStates,
     Lacks,
@@ -117,6 +122,51 @@ def _head_product(head: OutputTable, states) -> jax.lax.PrecisionLike:
     else exact fp32 at the head's precision."""
     compute = states.dtype if head.compute is None else head.compute
     return BF16 if rounds_to_bf16(compute, head.precision) else exact_float32(head.precision)
+
+
+def cotangent_operand_bytes(product: jax.lax.PrecisionLike, logits: jnp.dtype) -> int:
+    """The bytes per logit a tiled head holds its `logits`' cotangent in for its backward's products where
+    they take it in bf16 parts: the exact float32 products of the lowering's rule (`gemm_route.part_counts`,
+    three parts at IEEE float32), each part two bytes (`dew.nn.kernels.gemm._in_parts`), and where there are
+    several the leading one read whole beside its finite form (`gemm._bf16_parts`, `_finite`), and its
+    float32 form, which the product the partitioner takes whole reads; none where the head's `product`
+    takes its operands whole (the bf16 algorithm's, a float32 one at the default precision) or its logits
+    are float64, whose cotangent is the logits' own width. `product` is the one a step's trace took
+    (`head_products`), never one read off what the head stores. What a fit search prices a tiled head's
+    call by (`LMObjective.tiled_logits`; #5015, a compile-only H100 at IEEE float32: twelve bytes a logit at
+    each route's peak, four bf16 parts and their leading float32 form)."""
+    from dew.nn.kernels.gemm_route import part_counts
+
+    counts = part_counts(logits, logits, product)
+    return 0 if counts is None else 4 + 2 * (counts[0] + (counts[0] > 1))
+
+
+_HEAD_PRODUCTS: contextvars.ContextVar[list[jax.lax.PrecisionLike | None] | None] = contextvars.ContextVar(
+    "head_products", default=None)
+
+
+def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None]:
+    """`trace()`'s result, and the product the head it scored took (`_head_product` over the states its
+    table reads, where `chunked_cross_entropy` or `fused_head_loss` decides it): None where it scored none
+    through a table (its exact logits, `head_cross_entropy`), scored heads at two products, or traced
+    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed."""
+    observed: list[jax.lax.PrecisionLike | None] = []
+    token = _HEAD_PRODUCTS.set(observed)
+    try:
+        traced = trace()
+    finally:
+        _HEAD_PRODUCTS.reset(token)
+    # A head scored through its exact logits notes None, which leaves no one product either way.
+    taken = set(observed)
+    return traced, next(iter(taken)) if len(taken) == 1 else None
+
+
+def _observed[P: jax.lax.PrecisionLike | None](product: P) -> P:
+    """`product`, which the head being traced takes, noted where a trace observes its head
+    (`head_products`)."""
+    if (held := _HEAD_PRODUCTS.get()) is not None:
+        held.append(product)
+    return product
 
 
 def _logits_cotangent(cotangent, precision: jax.lax.PrecisionLike):
@@ -254,6 +304,34 @@ def _tile_logits(states, matrix, precision: jax.lax.PrecisionLike):
         return bf16_product('td,vd->tv', states, matrix)
     return float32_einsum('td,vd->tv', states, matrix.astype(states.dtype),
                       precision=precision, preferred_element_type=at_least_fp32(states.dtype))
+
+
+def _whole_logits(states, matrix, precision: jax.lax.PrecisionLike) -> jax.Array:
+    """The whole head's `[tokens, vocab]` product as `_tile_logits` forms it, a bf16 head's held as bf16:
+    its values are bf16's (`bf16_product`), so where no device splits its contraction (`_contracted_whole`)
+    a GPU's product writes them as bf16 from its fp32 sums, and the fp32 product is never held beside its
+    rounding (a Qwen3.5-4B step at 8 x 4096 tokens on one H100 held both at its peak, 30.3 and 15.2 GiB).
+    A split contraction sums its shards' partials in fp32 before it rounds, as XLA's partitioner sums them
+    in the product's own type. Its readers widen it where they read it."""
+    if precision is not BF16:
+        return _tile_logits(states, matrix, precision)
+    # The bf16 head's values (`bf16_product`'s), held as bf16 by the one rule (`precision.bf16_held_product`).
+    return bf16_held_product(states, matrix, (((1,), (1,)), ((), ())), whole=_contracted_whole())
+
+
+def _contracted_whole() -> bool:
+    """Whether no device splits a product's contraction as it traces, proved by the mesh in context: every
+    axis of it that is not manual is one device (a step on one GPU, which the trainer traces under its mesh,
+    a `shard_map`'s body over every axis). With none in context nothing proves it: a program's devices are
+    its arguments' shardings', which no trace reads."""
+    mesh = jax.sharding.get_abstract_mesh()
+    return not mesh.empty and all(size == 1 for name, size in mesh.shape.items()
+                                  if name not in mesh.manual_axes)
+
+
+def _widened(raw: jax.Array) -> jax.Array:
+    """Whole logits as their readers compute over them: at least fp32 (`_whole_logits`' bf16 widened)."""
+    return raw.astype(jnp.promote_types(raw.dtype, jnp.float32))
 
 
 def _online_softmax(first, second):
@@ -676,8 +754,13 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
     flat = hidden.reshape(-1, table.shape[1]).astype(operands)
     labels = targets.reshape(-1)
-    raw = _tile_logits(flat, table.astype(operands), precision)
-    logits = _without(capped_logits(columns.logits(raw), softcap, temperature), 0, excluded)
+    # The whole logits under the whole head's name (`HEAD_SCOPE`), the product itself named too
+    # (`WHOLE_LOGITS`): what a tiled head holds a tile of alone, where the table's cast, its per-token
+    # results and its gradients are its own as much as this head's.
+    table = table.astype(operands)
+    with jax.named_scope(HEAD_SCOPE):
+        raw = checkpoint_name(_whole_logits(flat, table, precision), WHOLE_LOGITS)
+        logits = _without(capped_logits(columns.logits(_widened(raw)), softcap, temperature), 0, excluded)
     log_z, top, normalizer = _row_terms(logits, predict, labels)
     # The vocabulary-split head shifts each shard's targets by its first row
     # and sums the picked logit over shards, so only the owner may add one.
@@ -689,8 +772,9 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
 
 def _whole_head(hidden, table, targets, excluded, softcap, chunks: int, precision: jax.lax.PrecisionLike,
                 predict: bool, temperature: float, columns: _Columns, picked: bool, group: tuple[str, ...]):
-    """The whole head's outputs behind a backward that keeps its fp32 logits (`_whole_head_bwd`), which a
-    derivative's own forward forms whole; with nothing to differentiate, the tiled forward over one
+    """The whole head's outputs behind a backward that keeps its logits (`_whole_head_bwd`; a bf16 head's as
+    bf16, `_whole_logits`), which a derivative's own forward forms whole; with nothing to differentiate, the
+    tiled forward over one
     vocabulary tile, a token tile's logits at a time, so an evaluation or a scoring pass holds no whole
     logits, and a tangent is that tiled forward's (`linear_tangent`)."""
     statics = (chunks, precision, predict, temperature, picked, group)
@@ -714,9 +798,8 @@ def _whole_head_fwd(chunks, precision, predict, temperature, picked, group, hidd
     raw, normalizer, outputs = _whole_head_terms(hidden, table, targets, excluded, softcap, precision,
                                                  predict, temperature, columns, picked)
     outputs, normalizer = _shared_partition(outputs, normalizer, group)
-    # The fp32 product before the per-column terms and the cap is kept, so
-    # the backward multiplies nothing it did not have to: the state and head
-    # products alone.
+    # The product before the per-column terms and the cap is kept (a bf16 head's as bf16, `_whole_logits`),
+    # so the backward multiplies nothing it did not have to: the state and head products alone.
     return outputs, (raw, normalizer)
 
 
@@ -724,7 +807,8 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     """The same gradient `_bounded_head_bwd` takes tile by tile, from the kept
     logits: the logits' cotangent as `_logits_cotangent` gives it to both
     products, the head's gradient accumulated in fp32 once, and an fp32 head's
-    state gradient over the tiled head's column tiles (`_state_product`)."""
+    state gradient over the tiled head's column tiles (`_state_product`); the
+    logits and their cotangent under the whole head's name (`HEAD_SCOPE`)."""
     del predict
     raw, (peaks, masses, rests) = saved
     hidden, table, targets, excluded, softcap, columns = operands
@@ -732,12 +816,14 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
     features = table.shape[1]
-    logits, pullback = _capped(raw, softcap, columns, temperature)
+    with jax.named_scope(HEAD_SCOPE):
+        logits, pullback = _capped(_widened(raw), softcap, columns, temperature)
+        d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, targets.reshape(-1),
+                                      loss_cotangent.reshape(-1), partition_cotangent.reshape(-1), picked)
     width = None if precision is BF16 else tile_columns(table.shape[0], chunks, chunked_tile()[1])
     d_states, d_table, d_cap, d_columns = _head_backward(
-        pullback, _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, targets.reshape(-1),
-                                     loss_cotangent.reshape(-1), partition_cotangent.reshape(-1), picked),
-        table.astype(operands), hidden.reshape(-1, features).astype(operands), precision, work, width)
+        pullback, d_logits, table.astype(operands), hidden.reshape(-1, features).astype(operands), precision,
+        work, width)
     d_states, (d_table, d_cap, d_columns) = with_gradients_formed(
         d_states.reshape(hidden.shape).astype(hidden.dtype), (d_table.astype(table.dtype), d_cap, d_columns))
     return d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns
@@ -839,10 +925,14 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     keep what each tile's addition drops (`dew.nn.precision.running_sum`),
     three times their bytes, so they round once as the whole head's products do.
     The default is the measured one (`chunked_tile`); a tile wider than the input is one
-    tile. A `tile` of None keeps the whole fp32 logits for the backward
-    instead of recomputing them, which is faster wherever they fit: on one
-    A100, Qwen3-0.6B's head at 4096 tokens took 33.1 ms with the logits
-    held, at 4.6 GiB, against 60.2 ms tiled (`LMObjective.head_tile`).
+    tile. A `tile` of None keeps the whole logits for the backward (a bf16
+    head's as bf16, its values bf16's) instead of recomputing them; which is
+    faster depends on the workload and the compiler's options: on one A100,
+    Qwen3-0.6B's head at 4096 tokens took 33.1 ms with the logits held, at
+    4.6 GiB, against 60.2 ms tiled, where on
+    an RTX 4080 at 4096 tokens under XLA's Triton GEMM fusions the whole step
+    took 286.0 ms against 114.6 ms at a 4096 x 8192 tile (docs/performance.md;
+    `LMObjective.head_tile`).
     `temperature` divides the capped logits (`OutputTable.logits`), which
     scores the draws of a sampler at that temperature. `excluded` is a
     column the distribution gives no mass, left out of the partition and the
@@ -877,7 +967,7 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     cap = None if head.softcap is None else jnp.asarray(head.softcap, at_least_fp32(hidden.dtype))
     held = head.scored_matrix()
     table = held if vocab_major else held.T
-    product = _head_product(head, hidden)
+    product = _observed(_head_product(head, hidden))
 
     def scored(hidden, table, targets, excluded, cap, columns, *, picked: bool = False,
                group: tuple[str, ...] = ()):
@@ -1066,7 +1156,7 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
     if hidden.shape[:-1] != targets.shape or weights.shape != targets.shape:
         raise ValueError(f"{hidden.shape[:-1]} states, {targets.shape} targets and {weights.shape} weights")
     states = head.states(hidden)
-    precision = _head_product(head, states)
+    precision = _observed(_head_product(head, states))
     held = head.scored_matrix()
     table = held if head.vocab_major else held.T
     columns = _Columns.of(head, at_least_fp32(states.dtype))
@@ -1110,6 +1200,7 @@ def head_cross_entropy(model, variables, read, targets, chunks: int, *, tile: tu
     if table is not None:
         return chunked_cross_entropy(read, table, targets, chunks, tile=tile, predict=predict,
                                      temperature=temperature, excluded=excluded)
+    _observed(None)
     return logits_cross_entropy(model_logits(model, variables, read), targets,
                                 predict=predict, temperature=temperature, excluded=excluded)
 

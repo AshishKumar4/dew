@@ -2,7 +2,7 @@
 consumer issues every ring's loads between its own steps (`Feed`), every consumer walking them."""
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 from jax.experimental import pallas as pl
@@ -78,16 +78,17 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
     takes_pingpong = False  # its first consumer issues every ring's loads, its partner's tiles' too
     cluster = 1
     stages_over_rings = True  # its rings the program's, its consumers their only readers
-
-    def taken_once(self, held: dict, views: dict, wg) -> dict:
-        # Its loads its loading consumer's: a walk's once streams too, before the walk's first step.
-        pl.when(wg == self.loader)(lambda: loaded_once(held, views))
-        return super().taken_once(held, views, wg)
     feeds_itself = True
     gathers_rows = True  # the loading consumer, a whole warpgroup, gathers a step's rows (`gathered.Ring`)
     walks_streamed = True  # every consumer walks each streamed step over its own feed (`walk_own`)
     loader = 0
     """The consumer that issues the loads."""
+
+    def taken_once(self, held: dict, views: Mapping, wg, epoch=0) -> dict:
+        # Its loads its loading consumer's: a walk's once streams too, at its turn (a persistent tile's, a
+        # slot free once every consumer has walked the tile before), before the walk's first step.
+        pl.when(wg == self.loader)(lambda: loaded_once(held, views, epoch))
+        return super().taken_once(held, views, wg, epoch)
 
     def registers(self, consumers: int, programs: int = 1, producer: int | None = None,
                   joined: tuple = ()) -> int:
@@ -130,12 +131,10 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
             raise NotImplementedError(f"{self.name}'s consumers feed their own rings: none is read ahead")
         if not isinstance(streams, Feed):
             raise NotImplementedError(f"{self.name}'s consumers feed their own rings (`fed`)")
-        # The walk reads each step at the ring counter its feed loads it at, both from the feed's `lo`.
+        # The walk reads each step at the ring counter its feed loads it at, both from the feed's `lo`; each
+        # segment's last steps in flight given back at its end (`_walked`'s drain), each refilling the step a
+        # ring ahead (`Feed.refilled`), so a later segment's first steps are loaded before it waits on them.
         first = streams.first
-        if in_flight and len(segments) > 1:
-            # A segment's last step's release waits for the walk's end, which the feed's next segment, its
-            # loads behind that release, would never reach.
-            raise NotImplementedError(f"{self.name}'s fed walk keeps no products in flight across segments")
         walked = self._walked(streams.rings, segments, start, shapes, interpret, first=first,
                               in_flight=in_flight, initial=initial, unrolled=unrolled,
                               freed=streams.refilled if streams.refills else None)
@@ -150,7 +149,9 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
         feed.primed()
         return feed
 
-    def _ended(self, rings: dict[str, Ring], end, wg) -> None:
+    def _ended(self, rings: dict[str, Ring], end, wg, *, held: dict[str, Ring], turned) -> None:
         # The loading consumer has seen every release but the last ring's worth: it waits for those too, so
-        # no slot is reused or freed while another consumer reads it, and every release is seen.
+        # no slot is reused or freed while another consumer reads it, and every release is seen; its once
+        # rings' last turn alike.
         pl.when(wg == self.loader)(lambda: drain(rings.values(), end))
+        pl.when(wg == self.loader)(lambda: drain(held.values(), turned))

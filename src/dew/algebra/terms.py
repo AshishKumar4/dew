@@ -9,6 +9,8 @@ from an equation states its shape (`rules.shape`), which rules read before they 
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import enum
 import functools
@@ -17,7 +19,7 @@ import math
 import threading
 import types
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import Literal, NamedTuple, overload
 
 import jax
@@ -38,13 +40,14 @@ from egglog import (
     method,
 )
 from egglog.declarations import (
+    CallDecl,
     Declarations,
     FunctionSignature,
     HasDeclarations,
     TypeOrVarRef,
     TypeRefWithVars,
 )
-from egglog.runtime import RuntimeExpr
+from egglog.runtime import RuntimeExpr, RuntimeFunction
 from jax._src import ad_util, core as jax_core
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
@@ -53,6 +56,7 @@ from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
 from dew.algebra._proofs import (
+    APART_BOUNDED,
     NOTHING,
     NOWHERE,
     UNIT,
@@ -60,22 +64,28 @@ from dew.algebra._proofs import (
     Apart,
     Magnitude,
     Proven,
+    _apart_bound,
     _apart_of,
     _constant_apart,
     _declared,
     _declared_apart,
     _deep_nonlang,
     _deep_refine,
+    _extremes,
     _held_apart,
     _host_array,
+    _integer_range,
+    _keeps_sign,
     _log2,
     _magnitude,
     _NormTrack,
+    _power_apart,
     _reduced,
     _shape,
     _shared_sign,
     _side_matches,
     _SoftmaxTrack,
+    _transcendental_apart,
     _within,
     dtype_lossless_in as dtype_lossless_in,
     typed_key,
@@ -165,7 +175,27 @@ WRITTEN = {"binary": Written("binary", 2, "symbol"), "comparison": Written("comp
            "product": Written("dot", 2, None)}
 """Each kind of operation (`Operation.kind`) as its term, the one statement of the correspondence: an
 equation is written as a term by it (`_term`, `spoken_as`) and a term's operation read back by it
-(`written_as`, a rule's left side's head)."""
+(`operations_written`: a rule's left side's head, a stored term's parameters)."""
+
+
+def _written_index() -> dict[tuple[str, str | None], tuple[Operation, ...]]:
+    """Each operation of the language (`OPERATIONS`, every one declared above) under the term it is written
+    as (`WRITTEN`): by the term's constructor and the name it holds (the operation's symbol, its reduction's
+    monoid, or None where its kind's terms hold none), an operation two primitives declare (an add and JAX's
+    tangent sum) once."""
+    index: dict[tuple[str, str | None], dict[Operation, None]] = {}
+    for operation in OPERATIONS.values():
+        written = WRITTEN[operation.kind]
+        named = None if written.names is None else (
+            operation.symbol if written.names == "symbol" else operation.monoid)
+        index.setdefault((written.constructor, named), {})[operation] = None
+    return {key: tuple(held) for key, held in index.items()}
+
+
+_WRITTEN_BY = _written_index()
+"""The operations a term writes, by its constructor and the name it holds (`operations_written`)."""
+_HOLDS_NAME = {written.constructor: written.names is not None for written in WRITTEN.values()}
+"""Whether a term of each operation's constructor holds a name (its second argument)."""
 
 
 def _symbols(chosen: Callable[[Operation], bool]) -> frozenset[str]:
@@ -324,19 +354,9 @@ def reduce_of(term: Term | Skeleton) -> tuple[str, Hashable] | None:
     term's or a skeleton's alike."""
     if isinstance(term, Skeleton):
         return (term.form[2], term.form[1]) if term.form[0] == "reduce" else None
-    if (args := get_callable_args(term, Term.reduce)) is None:
+    if (args := args_of(term, Term.reduce)) is None:
         return None
     return text(args[1]), key(args[0])
-
-
-def binary_of(term: Term | Skeleton) -> tuple[str, Hashable, Hashable] | None:
-    """A binary term's operation name and its operands' keys (`key`), None where `term` is no binary: an
-    egglog term's or a skeleton's alike."""
-    if isinstance(term, Skeleton):
-        return (term.form[2], term.form[1], term.form[3]) if term.form[0] == "binary" else None
-    if (args := get_callable_args(term, Term.binary)) is None:
-        return None
-    return text(args[1]), key(args[0]), key(args[2])
 
 
 @dataclasses.dataclass
@@ -446,6 +466,50 @@ def key(term: BaseExpr | Skeleton) -> Hashable:
     return term.__egg_typed_expr__
 
 
+def made_by(term: BaseExpr) -> Hashable | None:
+    """The constructor `term` is a call of, as `ref` names a constructor, None where it is no call (a value):
+    its declaration's callable, read without deconstructing the term. egglog's `get_callable_args(term, f)`
+    builds an expression of each of the term's arguments to answer whether it is a call of `f`, which a
+    node's cost callback asked of a dozen constructors (two thirds of a moments derivation's extractions,
+    row 14214)."""
+    if not isinstance(term, RuntimeExpr):
+        raise TypeError(f"{term!r} is no egglog term")
+    declared = term.__egg_typed_expr__.expr
+    return declared.callable if isinstance(declared, CallDecl) else None
+
+
+def ref(constructor: Callable) -> Hashable:
+    """`constructor`'s reference, the one `made_by` reads off a call of it: a function's or a method's; a
+    class's own constructor (`Vec[i64]`'s) is refused, `get_callable_args` matching those."""
+    if not isinstance(constructor, RuntimeFunction):
+        raise TypeError(f"{constructor!r} is no egglog function or method")
+    return constructor.__egg_ref__
+
+
+def arguments(term: BaseExpr) -> tuple[BaseExpr, ...]:
+    """`term`'s arguments (`get_callable_args`'s), none for a value: the term deconstructed once."""
+    return get_callable_args(term) or ()
+
+
+@overload
+def args_of[Made: BaseExpr, *Read](term: Made,
+                                   constructor: Callable[[*Read], Made]) -> tuple[*Read] | None: ...
+
+
+@overload
+def args_of(term: BaseExpr, constructor: frozenset[Hashable]) -> tuple[BaseExpr, ...] | None: ...
+
+
+def args_of(term: BaseExpr, constructor: Callable | frozenset[Hashable]) -> tuple | None:
+    """`get_callable_args(term, constructor)` (`ref`'s constructors), typed as it types them: `term`'s
+    arguments where it is a call of `constructor`, or of one of a set of them by reference (`ref`), None
+    otherwise, the term's constructor compared once (`made_by`) and the term deconstructed only where it
+    matched (`arguments`), where asking egglog of each constructor in turn deconstructs it at every ask."""
+    if isinstance(constructor, frozenset):
+        return arguments(term) if made_by(term) in constructor else None
+    return arguments(term) if made_by(term) == ref(constructor) else None
+
+
 class Product(NamedTuple):
     """A product's dtypes (`Region.products`): its operands' (None where one is no array), which key its
     mode (`cost.work`), and the one it makes as traced, which its operands' dtypes and parameters fix, kept
@@ -485,16 +549,17 @@ def parameters_key(primitive: jcore.Primitive, values: Mapping) -> tuple[jcore.P
 
 
 @functools.lru_cache(maxsize=1 << 16)
-def _abstract_key(value: ShapedArray) -> Hashable:
+def _abstract_key(value: ShapedArray, sized: bool = True) -> Hashable:
     """An abstract value's key (`parameter_key`'s): its shape, dtype, weak type, placement, memory space,
     layout and manual axes, kept for each abstract value (JAX's own value equality and hash), which every
     window's structure reads of its every equation's outputs: a program's few distinct types, keyed once each,
     where each read built the key anew (2.27 million keys of a Qwen3.5-4B start's 40 passes, row 6782). Its
     placement by its partitions and its mesh's axes and memory, not the kind of device the mesh was made of,
-    which a step compiled ahead for a GPU and the run on that GPU share no name of."""
+    which a step compiled ahead for a GPU and the run on that GPU share no name of; its axes' sizes not where
+    it is not `sized` (`unsized`)."""
     sharding, manual = value.sharding, value.manual_axis_type
     mesh = sharding.mesh
-    placement = (parameter_key(sharding.spec), parameter_key(mesh.axis_sizes),
+    placement = (parameter_key(sharding.spec), parameter_key(mesh.axis_sizes if sized else None),
                  parameter_key(mesh.axis_names), parameter_key(mesh.axis_types),
                  parameter_key(sharding.memory_kind))
     # Its dtype by its name, a PRNG key's extended one's too (`key<fry>`).
@@ -504,14 +569,14 @@ def _abstract_key(value: ShapedArray) -> Hashable:
 
 
 def _cycle_guard(value, kind: type, seen: set[int], *, reject_device: bool,
-                 build: Callable[[], Hashable]) -> Hashable:
+                 build: Callable[[], Hashable], opaques: list[Hashable] | None = None) -> Hashable:
     """Run `build()` with `id(value)` on active ancestor stack `seen`; on a cycle raise `_Unshareable` when
     `reject_device` else key `value` by identity."""
     obj_id = id(value)
     if obj_id in seen:
         if reject_device:
             raise _Unshareable
-        return "object", _named(kind), _Identity(value)
+        return _opaque_parameter(_named(kind), _Identity(value), opaques)
     seen.add(obj_id)
     try:
         return build()
@@ -520,27 +585,68 @@ def _cycle_guard(value, kind: type, seen: set[int], *, reject_device: bool,
 
 
 def _container_param_key(value, kind: type, recurse: Callable, seen: set[int], *,
-                         reject_device: bool) -> Hashable | None:
+                         reject_device: bool, opaques: list[Hashable] | None = None) -> Hashable | None:
     """Cycle-safe structural key for Python containers and `functools.partial`, or None for other types."""
     if isinstance(value, functools.partial):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "partial", recurse(value.func), recurse(value.args), recurse(value.keywords)))
+        return _cycle_guard(value, kind, seen, reject_device=reject_device, opaques=opaques, build=lambda: (
+            "partial", recurse(value.func, opaques), recurse(value.args, opaques),
+            recurse(value.keywords, opaques)))
     if isinstance(value, (tuple, list)) and not isinstance(value, jax.sharding.PartitionSpec):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "sequence", _named(kind), tuple(recurse(part) for part in value)))
+        return _cycle_guard(value, kind, seen, reject_device=reject_device, opaques=opaques, build=lambda: (
+            "sequence", _named(kind), tuple(recurse(part, opaques) for part in value)))
+    # Sort by the keys themselves, before assigning their positions in the opaque table.
     if isinstance(value, (set, frozenset)):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "set", tuple(sorted((recurse(part) for part in value), key=repr))))
-    if isinstance(value, Mapping):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "mapping", tuple(sorted(((recurse(k), recurse(v)) for k, v in value.items()), key=repr))))
-    return None
+        key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
+            "set", tuple(sorted((recurse(part, None) for part in value), key=repr))))
+    elif isinstance(value, Mapping):
+        key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
+            "mapping", tuple(sorted(((recurse(k, None), recurse(v, None)) for k, v in value.items()),
+                                    key=repr))))
+    else:
+        return None
+    return key if opaques is None else _collect_opaque(key, opaques)
 
 
 def parameter_key(value) -> Hashable:
     """Structural parameter key (`parameters_key`, `program.structure`, `tuning.program`): plain data across
     processes; unhashable, cyclic, or identity-equality objects by identity."""
     return _parameter_key(value, None)
+
+
+def plain_key(value) -> Hashable | None:
+    """`value`'s structural key (`parameter_key`) where it is plain data, the same in every process that holds
+    an equal value; None where it holds an object by identity (an unhashable or an identity-equal one)."""
+    opaques: list[Hashable] = []
+    key = _collect_opaque(parameter_key(value), opaques)
+    return None if opaques else key
+
+
+_SIZED: contextvars.ContextVar[bool] = contextvars.ContextVar("sized", default=True)
+"""Whether a structural key (`parameter_key`, `jaxpr_digest`) states a mesh's axes' sizes and devices; not
+within `unsized`."""
+_UNSIZED_DIGESTS: contextvars.ContextVar[dict[jcore.Jaxpr, tuple[str, tuple[Hashable, ...]]] | None] = (
+    contextvars.ContextVar("unsized_digests", default=None))
+"""The programs' digests within one `unsized` block, each program's once (a body two equations share)."""
+
+
+def keys_are_sized() -> bool:
+    """Whether a structural key states numerical mesh sizes in the current scope."""
+    return _SIZED.get()
+
+
+@contextlib.contextmanager
+def unsized() -> Iterator[None]:
+    """Within the block, a structural key (`parameter_key`, `jaxpr_digest`, every program they reach) states a
+    mesh by its axes' names and types alone, no axis's size and no device: what a derivation reads of its
+    placement (`unplaced_equation`, a tangent sum's add: whether an axis is explicit or manual), so a stored
+    derivation's key (`dew.algebra.stored.key`) is one on a mesh of one device and of eight, beside how its
+    region interns its parameters (`dew.algebra.stored._interned`). Each program's digest once within it."""
+    token, held = _SIZED.set(False), _UNSIZED_DIGESTS.set({})
+    try:
+        yield
+    finally:
+        _SIZED.reset(token)
+        _UNSIZED_DIGESTS.reset(held)
 
 
 def _parameter_key(value, seen: set[int] | None) -> Hashable:
@@ -550,7 +656,7 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     if kind is float:
         return "float", value.hex()
     if kind is ShapedArray:
-        return _abstract_key(value)
+        return _abstract_key(value, _SIZED.get())
     if kind in (tuple, list):
         active = set() if seen is None else seen
         return _cycle_guard(value, kind, active, reject_device=False, build=lambda: (
@@ -587,23 +693,27 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
         return "dtype", value.name
     if isinstance(value, enum.Enum):
         return "enum", _named(kind), value.name
+    if isinstance(value, np.ndarray) and value.dtype.hasobject:
+        # Its bytes are its objects' addresses.
+        return "object", _named(kind), _Identity(value)
     if isinstance(value, (np.ndarray, jax.Array)) and not isinstance(value, jax_core.Tracer):
         return _array_key(value, kind)
     if isinstance(value, ShapedArray):
-        return _abstract_key(value)
+        return _abstract_key(value, _SIZED.get())
     if value is Layout.AUTO:
         return "layout", "auto"
     if isinstance(value, Layout):
         return ("layout", _parameter_key(value.major_to_minor, seen), _parameter_key(value.tiling, seen),
                 value.sub_byte_element_size_in_bits)
     if isinstance(value, jax.sharding.Mesh):
-        devices = () if value.empty else value.device_ids
+        devices = () if value.empty or not _SIZED.get() else value.device_ids
         return ("mesh", _parameter_key(devices, seen), _parameter_key(value.axis_names, seen),
                 _parameter_key(value.axis_types, seen))
     if isinstance(value, jax.sharding.AbstractMesh):
-        return ("abstract mesh", _parameter_key(value.axis_sizes, seen),
+        sized = _SIZED.get()
+        return ("abstract mesh", _parameter_key(value.axis_sizes if sized else None, seen),
                 _parameter_key(value.axis_names, seen), _parameter_key(value.axis_types, seen),
-                _parameter_key(value.abstract_device, seen))
+                _parameter_key(value.abstract_device if sized else None, seen))
     if isinstance(value, jax.sharding.NamedSharding):
         _, arguments = value.__reduce__()
         return "named sharding", _parameter_key(arguments, seen)
@@ -613,10 +723,12 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         if kind.__eq__ is object.__eq__:
             return "object", _named(kind), _Identity(value)
+        # A field left unset (`init=False`, never assigned) keyed as such, never read.
         return _cycle_guard(value, kind, seen, reject_device=False, build=lambda: (
-            "record", _named(kind), tuple((f.name, _parameter_key(getattr(value, f.name), seen))
+            "record", _named(kind), tuple((f.name, _parameter_key(getattr(value, f.name), seen)
+                                           if hasattr(value, f.name) else (f.name, "unset"))
                                           for f in dataclasses.fields(value))))
-    if (boxed := _container_param_key(value, kind, lambda part: _parameter_key(part, seen), seen,
+    if (boxed := _container_param_key(value, kind, lambda part, _: _parameter_key(part, seen), seen,
                                       reject_device=False)) is not None:
         return boxed
     if isinstance(value, types.FunctionType):
@@ -710,17 +822,40 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     cached = _BODY_KEYS.get(inner) or _IN_PROCESS_DIGESTS.get(inner)
     if cached is not None:
         return cached
+    from dew.algebra.fusion import fit_body_owner
+
+    owner = fit_body_owner(inner)
+    if owner is not inner and (cached := _BODY_KEYS.get(owner) or _IN_PROCESS_DIGESTS.get(owner)) is not None:
+        return cached
+    inner = owner
     sub = _SubKey(*_body_digest(inner, in_process=True, reject_device=False))
     _IN_PROCESS_DIGESTS[inner] = sub
     return sub
 
 
-def _body_key_of(jaxpr: jcore.Jaxpr) -> _SubKey | None:
+def _plain_descriptor(part) -> bool:
+    """An encoded aval cannot extend the life of an identity-bearing caller object."""
+    kind = type(part)
+    if kind is tuple:
+        return all(map(_plain_descriptor, part))
+    return kind in (str, int, float, bool, bytes, type(None))
+
+
+def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
     if jaxpr.consts or jaxpr.constvars:
         return None
-    inner = jaxpr.jaxpr
+    from dew.algebra.fusion import fit_body_owner
+
+    original = jaxpr.jaxpr
+    inner = fit_body_owner(original)
     if inner in _BODY_KEYS:
         return _BODY_KEYS[inner]
+    if inner is not original and original in _BODY_KEYS:
+        known = _BODY_KEYS[original]
+        _BODY_KEYS[inner] = known
+        return known
+    if cached_only:
+        return None
     try:
         made: _SubKey | None = _SubKey(*_body_digest(inner, in_process=True, reject_device=True))
     except _Unshareable:
@@ -729,7 +864,8 @@ def _body_key_of(jaxpr: jcore.Jaxpr) -> _SubKey | None:
     return made
 
 
-def _dataclass_param_key(value, kind: type, *, reject_device: bool, seen: set[int]) -> Hashable:
+def _dataclass_param_key(value, kind: type, *, reject_device: bool, seen: set[int],
+                         opaques: list[Hashable] | None) -> Hashable:
     """In-process structural key for a dataclass preserving class, identity-eq, extra attrs, and cycles."""
     fields = dataclasses.fields(value)
     names = {field.name for field in fields}
@@ -740,56 +876,75 @@ def _dataclass_param_key(value, kind: type, *, reject_device: bool, seen: set[in
     if kind.__eq__ is object.__eq__ or (inst is not None and not set(inst).issubset(names)) or extra_slots:
         if reject_device:
             raise _Unshareable
-        return "object", _named(kind), _Identity(value)
+        return _opaque_parameter(_named(kind), _Identity(value), opaques)
     return _cycle_guard(
-        value, kind, seen, reject_device=reject_device,
-        build=lambda: ("record", ("object", "class", kind), tuple(
-            (f.name, _in_process_param_key(getattr(value, f.name), reject_device=reject_device, seen=seen))
+        value, kind, seen, reject_device=reject_device, opaques=opaques,
+        build=lambda: ("record", _opaque_parameter("class", kind, opaques), tuple(
+            (f.name, _in_process_param_key(getattr(value, f.name), opaques,
+                                           reject_device=reject_device, seen=seen))
             for f in fields)))
 
 
-def _in_process_param_key(value, *, reject_device: bool, seen: set[int] | None = None) -> Hashable:
-    """In-process structural key for an equation parameter preserving executable callable, primitive, and
-    extended-dtype identities while never copying `jax.Array` device buffers to host."""
+def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_device: bool,
+                          seen: set[int] | None = None) -> Hashable:
+    """In-process structural key retaining executable identities and never copying device buffers. In an
+    ordered tree the opaque entries take their slots as the key is built, not in a second walk of it."""
     kind = type(value)
     if value is None or kind in (bool, str, int):
         return kind.__name__, value
     if kind is float:
         return "float", value.hex()
     if isinstance(value, ShapedArray):
-        return _abstract_key(value), _extended_dtype(value.dtype)
+        key = _abstract_key(value), _extended_dtype(value.dtype)
+        return key if opaques is None else _collect_opaque(key, opaques)
     if isinstance(value, jcore.Jaxpr):
         if reject_device:
             if (child := _body_key_of(value)) is None:
                 raise _Unshareable
-            return "jaxpr", child.digest, ("object", "subkey", child), ()
+            return "jaxpr", child.digest, _opaque_parameter("subkey", child, opaques), ()
         child = _in_process_digest(value)
+        reference = _opaque_parameter("subkey", child, opaques)
         consts = tuple(_nested_const_key(c) for c in value.consts) if value.consts else ()
-        return "jaxpr", child.digest, ("object", "subkey", child), consts
+        if consts and opaques is not None:
+            consts = tuple(_collect_opaque(c, opaques) for c in consts)
+        return "jaxpr", child.digest, reference, consts
     if isinstance(value, jax.Array) and not isinstance(value, jax_core.Tracer):
         if reject_device:
             raise _Unshareable
-        return "object", _named(kind), _Identity(value)
+        return _opaque_parameter(_named(kind), _Identity(value), opaques)
     if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
-        return "object", _named(kind), value
+        return _opaque_parameter(_named(kind), value, opaques)
     active = set() if seen is None else seen
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _dataclass_param_key(value, kind, reject_device=reject_device, seen=active)
+        return _dataclass_param_key(value, kind, reject_device=reject_device, seen=active, opaques=opaques)
     if (boxed := _container_param_key(
-            value, kind, lambda part: _in_process_param_key(part, reject_device=reject_device, seen=active),
-            active, reject_device=reject_device)) is not None:
+            value, kind, lambda part, slots: _in_process_param_key(part, slots, reject_device=reject_device,
+                                                                  seen=active),
+            active, reject_device=reject_device, opaques=opaques)) is not None:
         return boxed
     if callable(value) and not isinstance(value, (type, np.dtype, jax.sharding.Mesh)):
         if reject_device:
             raise _Unshareable
         if kind.__eq__ is object.__eq__:
-            return "object", _named(kind), _Identity(value)
+            return _opaque_parameter(_named(kind), _Identity(value), opaques)
         try:
             hash(value)
         except TypeError:
-            return "object", _named(kind), _Identity(value)
-        return "object", _named(kind), value
-    return _parameter_key_other(value, kind, active)
+            return _opaque_parameter(_named(kind), _Identity(value), opaques)
+        return _opaque_parameter(_named(kind), value, opaques)
+    key = _parameter_key_other(value, kind, active)
+    return key if opaques is None else _collect_opaque(key, opaques)
+
+
+def _opaque_parameter(name: str, value: Hashable, opaques: list[Hashable] | None) -> Hashable:
+    key = ("object", name, value)
+    return key if opaques is None else _object_ref(key, opaques)
+
+
+def _object_ref(key: tuple, opaques: list[Hashable]) -> Hashable:
+    slot = len(opaques)
+    opaques.append(key)
+    return "object_ref", key[1], slot
 
 
 def _collect_opaque(key, opaques: list[Hashable]) -> Hashable:
@@ -798,10 +953,72 @@ def _collect_opaque(key, opaques: list[Hashable]) -> Hashable:
     if not isinstance(key, tuple):
         return key
     if len(key) == 3 and key[0] == "object":
-        slot = len(opaques)
-        opaques.append(key)
-        return "object_ref", key[1], slot
-    return tuple(_collect_opaque(part, opaques) for part in key)
+        return _object_ref(key, opaques)
+    # Most subkeys are plain. Retain their tuples; only copy a path with a hoisted entry.
+    rebuilt = None
+    for index, part in enumerate(key):
+        if isinstance(part, tuple) and (resolved := _collect_opaque(part, opaques)) is not part:
+            if rebuilt is None:
+                rebuilt = list(key)
+            rebuilt[index] = resolved
+    return key if rebuilt is None else tuple(rebuilt)
+
+
+def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
+                       in_process: bool, reject_device: bool) -> Hashable:
+    params = equation.params
+    if not in_process:
+        return _collect_opaque(parameters_key(equation.primitive, params)[1], opaques)
+    parameters_by_name = params.items()
+    ordered = sorted(parameters_by_name) if len(params) > 1 else parameters_by_name
+    return tuple((name, _in_process_param_key(part, opaques, reject_device=reject_device))
+                 for name, part in ordered)
+
+
+def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *, in_process: bool):
+    """Spell each abstract descriptor once per fit and number it in this exact body."""
+    if not in_process:
+        return lambda given: _collect_opaque(parameter_key(given), opaques)
+
+    from dew.algebra.fusion import fit_aval_encodings
+
+    encodings = fit_aval_encodings()
+    plain_types: dict[int, int] = {}
+    descriptors: dict[bytes, int] = {}
+
+    def descriptor(encoded: bytes) -> int:
+        # Ordinals follow the exact encoding, not equality of an arbitrary parameter.
+        ordinal = descriptors.get(encoded)
+        if ordinal is None:
+            ordinal = len(descriptors)
+            descriptors[encoded] = ordinal
+            emit(("abstract_descriptor", encoded))
+        return ordinal
+
+    def aval_key(given) -> Hashable:
+        if not isinstance(given, ShapedArray):
+            return _collect_opaque(parameter_key(given), opaques)
+        # A body's binders hold these avals live; a key with opaque parts gets fresh slots.
+        identity = id(given)
+        if (ready := plain_types.get(identity)) is not None:
+            return ready
+        shape = _abstract_key(given)
+        extended = _extended_dtype(given.dtype)
+        shared = encodings if extended is None else None
+        if shared is not None and (encoded := shared.get(id(shape))) is not None:
+            plain_types[identity] = ordinal = descriptor(encoded[1])
+            return ordinal
+        before = len(opaques)
+        key = _collect_opaque((shape, extended), opaques)
+        if len(opaques) != before:
+            return key
+        spelled = repr(key).encode()
+        if shared is not None and _plain_descriptor(shape):
+            shared[id(shape)] = shape, spelled
+        plain_types[identity] = ordinal = descriptor(spelled)
+        return ordinal
+
+    return aval_key
 
 
 def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
@@ -813,27 +1030,21 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
     hasher = hashlib.blake2b(digest_size=20)
     opaques: list[Hashable] = []
     ctx_keys: dict[int, Hashable] = {}
-    plain_types: dict[int, Hashable] = {}
     primitive_keys: dict[int, Hashable] = {}
-    position: dict[jcore.Var, int] = {}
+    binders: dict[jcore.Var, bytes] = {}
 
     def feed(part: Hashable) -> None:
         hasher.update(repr(part).encode())
         hasher.update(b"\0")
 
-    def aval_key(given) -> Hashable:
-        if not in_process or not isinstance(given, ShapedArray):
-            return _collect_opaque(parameter_key(given), opaques)
-        # A body's binders hold their avals live. Ordinary repeated avals need no second walk through
-        # the nested shape and placement key. A key that appends an opaque still gets fresh slots.
-        identity = id(given)
-        if (ready := plain_types.get(identity)) is not None:
-            return ready
-        before = len(opaques)
-        key = _collect_opaque((_abstract_key(given), _extended_dtype(given.dtype)), opaques)
-        if len(opaques) == before:
-            plain_types[identity] = key
-        return key
+    aval_key = _body_aval_key(feed, opaques, in_process=in_process)
+
+    def bind(variables: Sequence[jcore.Var]) -> None:
+        # Encode each ordinal once. Preserve both the in-process tag and persistent textual format.
+        for var in variables:
+            at = len(binders)
+            binders[var] = (((at << 8) | 1).to_bytes(9, "little") if in_process
+                            else repr(("var", at)).encode() + b"\0")
 
     def feed_atom(atom) -> None:
         if isinstance(atom, jcore.Literal):
@@ -844,25 +1055,21 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
                       aval_key(atom.aval)))
                 return
             dtype, value = held_bits(atom.val)
-            raw = np.ascontiguousarray(value).tobytes()
+            raw = value.tobytes()
             ext = _collect_opaque(_extended_dtype(dtype), opaques) if in_process else None
             feed(("lit", str(dtype), ext, value.shape, len(raw), aval_key(atom.aval)))
             hasher.update(raw)
             hasher.update(b"\0")
-        elif in_process:
-            # A binary tag distinct from the literals' leading tuple marker, followed by a fixed
-            # width binder position. No repr or temporary tuple for the dominant atom kind.
-            hasher.update(((position[atom] << 8) | 1).to_bytes(9, "little"))
         else:
-            feed(("var", position[atom]))
+            hasher.update(binders[atom])
 
     def var_key(var: jcore.Var) -> Hashable:
         return isinstance(var, jcore.DropVar), aval_key(var.aval)
 
     feed(("constvars", tuple(var_key(var) for var in jaxpr.constvars)))
     feed(("invars", tuple(var_key(var) for var in jaxpr.invars)))
-    for var in (*jaxpr.constvars, *jaxpr.invars):
-        position[var] = len(position)
+    bind(jaxpr.constvars)
+    bind(jaxpr.invars)
     feed(("eqns", len(jaxpr.eqns)))
     for equation in jaxpr.eqns:
         ctx = equation.ctx
@@ -877,14 +1084,8 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
                     str(ctx.cur_layout_mode), ctx.remove_size_one_mesh_axis,
                     ctx.no_collectives, ctx.cur_abstract_mesh)), opaques)
             ctx_keys[id(ctx)] = ctx_key
-        params_key: Hashable = ()
-        if equation.params:
-            raw_params = (
-                tuple((name, _in_process_param_key(part, reject_device=reject_device))
-                      for name, part in sorted(equation.params.items()))
-                if in_process else parameters_key(equation.primitive, equation.params)[1]
-            )
-            params_key = _collect_opaque(raw_params, opaques)
+        params_key = (_digest_parameters(equation, opaques, in_process, reject_device)
+                      if equation.params else ())
         effects_key = _collect_opaque(parameter_key(equation.effects), opaques) if equation.effects else ()
         primitive = equation.primitive
         if in_process:
@@ -899,8 +1100,7 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
               tuple(var_key(var) for var in equation.outvars)))
         for atom in equation.invars:
             feed_atom(atom)
-        for var in equation.outvars:
-            position[var] = len(position)
+        bind(equation.outvars)
     feed(("outvars", len(jaxpr.outvars)))
     for atom in jaxpr.outvars:
         feed_atom(atom)
@@ -917,6 +1117,12 @@ def jaxpr_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = False) -> tuple[str, 
         sub = _in_process_digest(jaxpr)
         return sub.digest, (sub,)
     inner = jaxpr.jaxpr
+    if (unsized_digests := _UNSIZED_DIGESTS.get()) is not None and not _SIZED.get():
+        # Its meshes by their axes' names and types (`unsized`): kept apart from the sized digests, each
+        # program's once within the block (a body two equations share).
+        if (cached := unsized_digests.get(inner)) is None:
+            cached = unsized_digests[inner] = _body_digest(inner, in_process=False, reject_device=False)
+        return cached
     if (cached := _JAXPR_DIGESTS.get(inner)) is not None:
         return cached
     digest = _body_digest(inner, in_process=False, reject_device=False)
@@ -924,12 +1130,11 @@ def jaxpr_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = False) -> tuple[str, 
     return digest
 
 
-def body_key(closed: jcore.Jaxpr) -> Hashable | None:
-    """Exact DAG-memoized in-process structural key for whole-body rewrite reuse
-    (`program._STRUCTURAL_CLOSED`), or None when `closed` (or any nested body) holds constants or concrete
-    `jax.Array` buffers: preserves primitive, callback-closure, equation-context, and extended PRNG dtype
-    identities while never copying device buffers to host."""
-    return _body_key_of(closed)
+def body_key(closed: jcore.Jaxpr, *, cached_only: bool = False) -> Hashable | None:
+    """Exact DAG-memoized structural key for whole-body reuse. Bodies holding constants or concrete
+    device buffers (even in a nested call) are not shared. With `cached_only`, read a key already admitted
+    by the owning rewrite; do not digest the body again for recognition."""
+    return _body_key_of(closed, cached_only=cached_only)
 
 
 def _walk_sub_provenance(value, out: list[str], seen: set[int]) -> None:
@@ -977,16 +1182,22 @@ def provenance_key(closed: jcore.Jaxpr) -> str:
         result_paths = (di.result_paths if isinstance(di.result_paths, (type(None), tuple))
                         else repr(di.result_paths))
         feed(("debug_info", di.traced_for, di.func_src_info, di.arg_names, result_paths))
+    source_encodings: dict[tuple[int, int], bytes] = {}
     for equation in inner.eqns:
         si = equation.source_info
-        tb = si.traceback
-        if tb is None:
+        tb, names = si.traceback, si.name_stack.stack
+        # The equations keep both inputs live; the same traceback can have different name stacks.
+        source = id(tb), id(names)
+        if (encoded := source_encodings.get(source)) is None:
             frames = None
-        else:
-            codes, lastis = tb.raw_frames()
-            frames = tuple((code.co_filename, code.co_qualname, code.co_firstlineno, lasti)
-                           for code, lasti in zip(codes, lastis, strict=True))
-        feed(("eqn", si.name_stack.stack, frames))
+            if tb is not None:
+                codes, lastis = tb.raw_frames()
+                frames = tuple((code.co_filename, code.co_qualname, code.co_firstlineno, lasti)
+                               for code, lasti in zip(codes, lastis, strict=True))
+            encoded = repr(("eqn", names, frames)).encode()
+            source_encodings[source] = encoded
+        hasher.update(encoded)
+        hasher.update(b"\0")
         if equation.params:
             nested: list[str] = []
             _walk_sub_provenance(equation.params, nested, set())
@@ -1075,11 +1286,14 @@ def _merge_proven(out_var: jcore.Var, bound: Magnitude | None, proved: Apart,
     ext_apart = _held_apart(_declared_apart(ext), out_var.aval.dtype)
     floors = [f for f in (proved.floor, ext_apart.floor) if f is not None]
     floor = max(floors) if floors else None
+    nonzero = proved.nonzero_floor
+    if (other := ext_apart.nonzero_floor) is not None and (nonzero is None or other > nonzero):
+        nonzero = other
     sign = proved.sign if proved.sign != 0 else ext_apart.sign
     merged = _held_apart(Apart(
         floor, sign, proved.number or ext_apart.number,
         proved.finite or ext_apart.finite, proved.unit_norm or ext_apart.unit_norm,
-        proved.dyadic_scale or ext_apart.dyadic_scale,
+        proved.dyadic_scale or ext_apart.dyadic_scale, nonzero,
     ), out_var.aval.dtype)
     bounds = [b for b in (bound if proved.finite else None,
                           ext_bound if ext_apart.finite else None) if b is not None]
@@ -1459,15 +1673,32 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
     return held, apart
 
 
+def input_proof(value, dtype) -> tuple[Magnitude | None, Apart]:
+    """An explicitly declared interval, in the dtype at which it enters the walk."""
+    return _declared(value), _held_apart(_declared_apart(value), dtype)
+
+
+def normal_or_zero(dtype, bound: Magnitude | None, apart: Apart) -> bool:
+    if not jnp.issubdtype(dtype, jnp.floating):
+        return True
+    floor = apart.floor if apart.floor is not None else apart.nonzero_floor
+    return apart.finite and (bound == NOTHING or (floor is not None and floor >= jnp.finfo(dtype).minexp))
+
+
+def literal_proof(atom: jcore.Literal) -> tuple[Magnitude | None, Apart]:
+    return _magnitude(atom.val), _constant_apart(atom.val)
+
+
 def proven(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None = None,
            targets: Sequence[jcore.Var] | None = None,
-           deep: bool = False) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
+           deep: bool = False, given: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
+           ) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
     """What `jaxpr` proves of each variable (`held` magnitudes and `apart`), without building terms or
     interning parameters (`dew.algebra.program._held`), sharing `_propagate_facts` with `_region` so both
     produce identical facts when `deep=False`. With `deep=True` and optional `consts`/`targets`, walks only
     the dependency slice of `targets` without touching tracers or device arrays, peeling called bodies and
     tracking `concatenate`, slicing, NaN guards, and unit-norm denominators."""
-    return _proven_walk(jaxpr, consts=consts, targets=targets, deep=deep)
+    return _proven_walk(jaxpr, consts=consts, targets=targets, deep=deep, init=given)
 
 
 BOUNDED = _symbols(lambda operation: operation.bounded)
@@ -1476,28 +1707,6 @@ INTEGRAL = _symbols(lambda operation: operation.integral)
 BITWISE = _symbols(lambda operation: operation.bitwise)
 KEEPING_SIGN = _symbols(lambda operation: operation.keeps_sign)
 """The symbols whose operations' values prove each fact of their operand's (`Operation`)."""
-
-
-def _keeps_sign(source, out) -> bool:
-    """Whether a value of `source`'s dtype at most 0 stays at most 0 as `out`'s: a conversion that keeps
-    every nonpositive value's sign (a float's to a float, an integer's to a float, a signed integer's to a
-    signed one at least as wide), or any other equation `KEEPING_SIGN` names. A negative value converted to
-    a boolean is true, to an unsigned integer positive, to a narrower signed one wraps (int32's -200 is int8's
-    56), and a float's to an integer may pass its range."""
-    if not all(isinstance(atom.aval, ShapedArray) for atom in (source, out)):
-        return False
-    given, made = np.dtype(source.aval.dtype), np.dtype(out.aval.dtype)
-    if jnp.issubdtype(made, jnp.floating):
-        return jnp.issubdtype(given, jnp.floating) or jnp.issubdtype(given, jnp.signedinteger)
-    return (jnp.issubdtype(given, jnp.signedinteger) and jnp.issubdtype(made, jnp.signedinteger)
-            and made.itemsize >= given.itemsize)
-
-
-def _integer_range(dtype) -> Magnitude:
-    """The power of two bounding every value of the integer `dtype`: a signed one of `bits` bits
-    `2**(bits - 1)`, an unsigned one `2**bits`."""
-    integers = jnp.iinfo(dtype)
-    return integers.bits - (integers.min < 0)
 
 
 def _apart(equation: jcore.JaxprEqn, name: str, operands: list[Apart], bounds: list[Magnitude | None],
@@ -1568,39 +1777,6 @@ def _apart(equation: jcore.JaxprEqn, name: str, operands: list[Apart], bounds: l
     return _held_apart(made, aval.dtype)
 
 
-def _extremes(name: str, operands: list[Apart], bounds: list[Magnitude | None]) -> Apart:
-    """`_apart` of a maximum, a minimum or a clamp, XLA's: the minimum of its upper bound and the maximum of
-    its operand and its lower bound (`_extreme`), finite between finite bounds whatever its operand."""
-    if name == "clamp":
-        lower, operand, upper = operands
-        lb, ob, ub = bounds
-        clamped = _extreme(-1, [_extreme(1, [operand, lower], [ob, lb]), upper], [None, ub])
-        # Finite where it is a number between finite bounds, whatever its operand: an infinity clamps to one.
-        return clamped._replace(finite=clamped.number and lower.finite and upper.finite)
-    return _extreme(1 if name == "max" else -1, operands, bounds)
-
-
-def _extreme(side: int, operands: list[Apart], bounds: list[Magnitude | None]) -> Apart:
-    """`_apart` of a maximum (`side` 1) or a minimum (-1) of `operands`: on the side of an operand on that
-    side (including exact zero `NOTHING`), else of theirs where they share one; at least the largest floor of
-    an operand on that side, else the least of all their floors (it is one of them); a number, and finite,
-    where they all are."""
-    floors = [held.floor for held in operands]
-    known = [floor for floor in floors if floor is not None]
-    if any(_side_matches(h, b, side) for h, b in zip(operands, bounds, strict=True)):
-        sign = side
-    elif all(_side_matches(h, b, 1) for h, b in zip(operands, bounds, strict=True)):
-        sign = 1
-    elif all(_side_matches(h, b, -1) for h, b in zip(operands, bounds, strict=True)):
-        sign = -1
-    else:
-        sign = 0
-    beyond = [held.floor for held in operands if held.sign == side and held.floor is not None]
-    least = min(known) if len(known) == len(floors) else None
-    return Apart(max(beyond) if beyond else least, sign, all(held.number for held in operands),
-                 all(held.finite for held in operands))
-
-
 def _float_apart(equation: jcore.JaxprEqn, name: str, operands: list[Apart],
                  bounds: list[Magnitude | None], dtype: DTypeLike) -> Apart:
     """`_apart` of a float output of `dtype` before its dtype holds it (`_held_apart`), `finite` before its
@@ -1636,8 +1812,12 @@ def _float_apart(equation: jcore.JaxprEqn, name: str, operands: list[Apart],
     if name == "select_n":
         cases, case_bounds = operands[1:], bounds[1:]
         kept = [held.floor for held in cases if held.floor is not None]
+        nonzero = [held.floor if held.floor is not None else held.nonzero_floor
+                   for held, bound in zip(cases, case_bounds, strict=True) if bound != NOTHING]
+        found = [floor for floor in nonzero if floor is not None]
         return Apart(min(kept) if len(kept) == len(cases) else None, _shared_sign(cases, case_bounds),
-                     all(held.number for held in cases), all(held.finite for held in cases))
+                     all(held.number for held in cases), all(held.finite for held in cases),
+                     nonzero_floor=min(found, default=None) if len(found) == len(nonzero) else None)
     if name == "neg":
         return first._replace(sign=-first.sign)
     if name == "sign":
@@ -1673,106 +1853,6 @@ def _float_apart(equation: jcore.JaxprEqn, name: str, operands: list[Apart],
         return Apart(first.floor if first.sign else None, first.sign, first.number and first.sign != 0,
                      first.finite)
     return NOWHERE
-
-
-def _transcendental_apart(name: str, first: Apart, bound: Magnitude | None) -> Apart:
-    """`Apart` for elementary unary transcendentals and roots (`_float_apart`)."""
-    if name in ("exp", "exp2"):
-        floor = None
-        if first.finite and bound is not None and bound <= 6:
-            floor = -(math.floor(2 ** bound * (math.log2(math.e) if name == "exp" else 1.0)) + 2)
-        return Apart(floor, 1, first.number, first.finite or (first.number and first.sign < 0))
-    if name == "sqrt":
-        real, above = first.number and first.sign > 0, first.above
-        return Apart(None if above is None else above // 2, 1, real, real and first.finite)
-    if name == "rsqrt":
-        real = first.number and first.sign > 0
-        floor = (-bound) // 2 - 1 if real and first.finite and bound not in (None, NOTHING) else None
-        return Apart(floor, 1 if first.positive else 0, real, first.positive)
-    if name == "logistic":
-        return Apart(None, 1, first.number, first.number)
-    if name in ("log", "log2"):
-        return Apart(None, 0, first.number and first.sign > 0, first.positive and first.finite)
-    nonneg = _side_matches(first, bound, 1)
-    return Apart(None, 1 if nonneg else 0, first.number and nonneg, first.finite and nonneg)
-
-
-def _power_apart(equation: jcore.JaxprEqn, operand: Apart, bound: Magnitude | None,
-                 dtype: DTypeLike) -> Apart:
-    """A square's or an integer power's `Apart`, of `dtype`, before its dtype holds it (`_float_apart`)."""
-    power = 2 if equation.primitive is jax.lax.square_p else equation.params["y"]
-    if power == 0:
-        # JAX lowers a zeroth power to ones.
-        return Apart(0, 1, number=True, finite=True)
-    # An even power is at least 0 (a zero's reciprocal squared is positive infinity); an odd one keeps its
-    # operand's sign, a negative odd one only of an operand that is no zero.
-    sign = 1 if power % 2 == 0 else operand.sign if power > 0 or operand.floor is not None else 0
-    if power >= 1:
-        return Apart(None if operand.floor is None else power * operand.floor, sign, operand.number,
-                     operand.finite)
-    # A negative power is the reciprocal of the positive one, which must be a float for its reciprocal to
-    # be above zero; of a number it is a number (an infinity of a zero), finite of one held away from zero.
-    floor, reach = None, int(jnp.finfo(dtype).maxexp)
-    if operand.finite and bound is not None and bound != NOTHING and -power * bound < reach:
-        floor = power * bound
-    return Apart(floor, sign, operand.number, operand.number and operand.floor is not None)
-
-
-def _apart_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | None],
-                 apart: list[Apart], dtype: DTypeLike) -> Magnitude | None:
-    """`_real_bound`'s bound of an equation of a float `dtype` whose result shrinks with an operand or needs
-    one away from zero, each operand's magnitude read only where it is proven finite (`Apart.finite`: an
-    infinite dividend's quotient is infinite whatever bounds it, and a value that overflowed in a narrower
-    dtype reads small in a wider one) and each held where the equation needs it, None otherwise; a divisor, a
-    reciprocal root's operand and a negative power's base are read by their floor alone, which an infinite one
-    holds too, its result a zero:
-    - a quotient `x / y` of a finite `|x| <= 2**a` and `|y| >= 2**l`: at most `2**(a - l)`, a power the
-      rounded quotient is at most (a division by a reciprocal's product rounds under it as well);
-    - `sqrt` of a finite `0 <= x <= 2**a`: at most `2**ceil(a / 2)`; `rsqrt` of `x >= 2**l`: at most
-      `2**-(l // 2)`, and a power more for a native reciprocal root's rounding;
-    - `log`, `log2` of a finite `2**l <= x <= 2**a`: at most `max(|l|, |a|)` in magnitude (a natural
-      logarithm's is smaller), and a power more for the native function's rounding;
-    - a power `x**y` of a finite `2**l <= x <= 2**a` and a finite `|y| <= 2**b <= 64`: `2**(y log2 x)`, at
-      most `2**(2**b max(|l|, |a|))`, and a power more;
-    - an integer power of `y <= -1` of `|x| >= 2**l`: at most `2**(y l)`, where `2**(-y l)` is a float (the
-      reciprocal of a power that underflows to zero is infinite)."""
-    if not jnp.issubdtype(dtype, jnp.floating):
-        return None
-    upper, held = operands[0], apart[0]
-    above = held.above
-    if name == "div":
-        floor = apart[1].floor
-        if upper is None or not held.finite or floor is None:
-            return None
-        return upper if upper == NOTHING else upper - floor
-    if name == "sqrt":
-        if upper is None or not held.finite or held.sign <= 0:
-            return None
-        return upper if upper == NOTHING else -((-upper) // 2)
-    if name == "rsqrt":
-        return None if above is None else -(above // 2) + 1
-    if name in ("log", "log2"):
-        if above is None or not held.finite or upper is None or upper == NOTHING:
-            return None
-        return _log2(max(abs(above), abs(upper), 1)) + 1
-    if name == "pow":
-        exponent = operands[1]
-        if above is None or not (held.finite and apart[1].finite) or upper is None or upper == NOTHING:
-            return None
-        if exponent is None or exponent > 6:
-            return None
-        return math.ceil(2.0 ** max(exponent, -64) * max(abs(above), abs(upper))) + 1
-    # An integer power of a negative exponent.
-    power = equation.params["y"]
-    if power == 0:
-        return UNIT
-    if held.floor is None or -power * held.floor < int(jnp.finfo(dtype).minexp):
-        return None
-    return power * held.floor
-
-
-APART_BOUNDED = frozenset({"div", "sqrt", "rsqrt", "log", "log2", "pow"})
-"""The operations whose bound `_apart_bound` states, a negative integer power's beside them."""
 
 
 def _bounded(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | None],
@@ -1854,6 +1934,11 @@ def _real_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | 
         # its operand is.
         lower, _, upper = operands
         return None if lower is None or upper is None else max(lower, upper)
+    if name == "select_n":
+        # The selector chooses an arm but contributes no value to its bound.
+        cases = operands[1:]
+        known = [bound for bound in cases if bound is not None]
+        return max(known) if len(known) == len(cases) else None
     if any(bound is None for bound in operands):
         return None
     given: list[int] = [bound for bound in operands if bound is not None]
@@ -1867,8 +1952,6 @@ def _real_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | 
         losing = 1 if name == "min" else -1
         within = [given[1 - at] for at in range(len(given)) if len(given) == 2 and apart[at].sign == losing]
         return min([max(given), *within])
-    if name == "select_n":
-        return max(given[1:])
     if name in ("reduce_max", "reduce_min") and _reduced(equation) < 1:
         # A maximum or a minimum of no element is its identity, an infinity.
         return None
@@ -1974,19 +2057,25 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
     return found
 
 
-def written_as(constructor: str, named: str | None = None) -> str | None:
-    """The symbol of the operation a term of `constructor` (a `Term` method's name) writes, `_term`'s writing
-    read back (`WRITTEN`): the name the term holds (`named`) where its kind's terms hold their symbol, the
-    operation of its monoid (`named`) for a reduction, its kind's one operation otherwise; None for a
-    constructor that writes no operation (a leaf, a literal, a state)."""
-    kind = next((kind for kind, written in WRITTEN.items() if written.constructor == constructor), None)
-    if kind is None:
+def operations_written(constructor: str, named: str | None = None) -> tuple[Operation, ...] | None:
+    """The operations a term of `constructor` (a `Term` method's name) holding the name `named` writes,
+    `_term`'s writing read back (`WRITTEN`), once for every reader (a rule's left side's head, `written_as`;
+    a stored term's parameters, `dew.algebra.stored`): of its kind, the one whose symbol it holds where its
+    kind's terms hold their symbol, the reduction over the monoid it holds, each of its kind where its terms
+    hold no name (`named` read past); none where it holds a name no operation has (a variable's, None); None
+    for a constructor that writes no operation (a leaf, a literal, a state). Read from one index
+    (`_WRITTEN_BY`)."""
+    if constructor not in _HOLDS_NAME:
         return None
-    if WRITTEN[kind].names == "symbol":
-        return named
-    chosen = [operation.symbol for operation in OPERATIONS.values()
-              if operation.kind == kind and (WRITTEN[kind].names is None or operation.monoid == named)]
-    return chosen[0] if len(chosen) == 1 else None
+    return _WRITTEN_BY.get((constructor, named if _HOLDS_NAME[constructor] else None), ())
+
+
+def written_as(constructor: str, named: str | None = None) -> str | None:
+    """The symbol of the one operation a term of `constructor` holding `named` writes (`operations_written`);
+    None where it writes none (a leaf, a literal, a state, a name no operation has) or names none of
+    several."""
+    written = operations_written(constructor, named) or ()
+    return written[0].symbol if len(written) == 1 else None
 
 
 def spoken_as(equation: jcore.JaxprEqn) -> str | None:
@@ -2144,30 +2233,30 @@ def value_of(term: Term, value: Callable[[Term], jax.Array], region_: Region, le
     """One term's value, its operands' from `value`, each equation of several operands bound over them aligned
     as the lax function it came from aligns them (`jax_core.auto_insert_reshard`): a literal or a constant
     beside a value a checked `shard_map`'s manual axes vary varies as it does."""
-    if (args := get_callable_args(term, Term.leaf)) is not None:
+    if (args := args_of(term, Term.leaf)) is not None:
         return leaves[integer(args[0])]
-    if (args := get_callable_args(term, Term.literal)) is not None:
+    if (args := args_of(term, Term.literal)) is not None:
         return region_.literals[integer(args[0])]
 
     def bound(left: Term, right: Term, index: i64Like) -> jax.Array:
         primitive, given = region_.params[integer(index)]
         return primitive.bind(*jax_core.auto_insert_reshard(value(left), value(right)), **given)
 
-    if (args := get_callable_args(term, Term.dot)) is not None:
+    if (args := args_of(term, Term.dot)) is not None:
         return bound(args[0], args[1], args[2])
     for constructor in (Term.binary, Term.compare):
-        if (args := get_callable_args(term, constructor)) is not None:
+        if (args := args_of(term, constructor)) is not None:
             # An operation's name stands between its two operands.
             return bound(args[0], args[2], args[3])
-    if (args := get_callable_args(term, Term.select)) is not None:
+    if (args := args_of(term, Term.select)) is not None:
         return jax.lax.select_n_p.bind(*_aligned_explicit(*(value(operand) for operand in args)))
-    if (args := get_callable_args(term, Term.clamp)) is not None:
+    if (args := args_of(term, Term.clamp)) is not None:
         # A clamp binds as itself, its derivative JAX's own (zero at a bound, where a maximum and a
         # minimum would halve it), keeping JAX's placement from its middle operand.
         return jax.lax.clamp_p.bind(*jax_core.auto_insert_reshard(*(value(operand) for operand in args)))
     # Each other constructor's primitive parameters, by index, last after its operand and its other arguments.
     for constructor in (Term.unary, Term.convert, Term.shaped, Term.reduce):
-        if (args := get_callable_args(term, constructor)) is not None:
+        if (args := args_of(term, constructor)) is not None:
             primitive, given = region_.params[integer(args[-1])]
             if primitive is jax.lax.logistic_p:
                 # A logistic, a program's own or Dew's read as it (`normal_form._computed`), computed as Dew's
@@ -2215,32 +2304,55 @@ def _sort(declared: TypeOrVarRef) -> type[BaseExpr]:
     return sort[parameters[0] if len(parameters) == 1 else parameters] if parameters else sort
 
 
-def _arguments(constructor) -> tuple[type[BaseExpr], ...]:
-    """The sorts of the arguments `constructor` takes after the term it is called on, as `Term` declares its
-    method (egglog's signature of it)."""
-    signature = declarations(Term).get_callable_decl(constructor.__egg_ref__).signature
+def sorts_of(owner: type[BaseExpr], constructor) -> tuple[type[BaseExpr], ...]:
+    """The sorts of the arguments `constructor`, one of `owner`'s, takes, a method's the one it is called on
+    first, as `owner` declares it (egglog's signature of it): what a pattern over any sort's constructors is
+    made of (`pattern_of`: the language's, `Term`, and `dew.algebra.linear_scan`'s chunk language)."""
+    signature = declarations(owner).get_callable_decl(constructor.__egg_ref__).signature
     if not isinstance(signature, FunctionSignature):
         raise TypeError(f"{constructor} is declared by {signature!r}, no signature of its arguments")
-    return tuple(map(_sort, signature.arg_types[1:]))
+    return tuple(map(_sort, signature.arg_types))
 
 
-LANGUAGE: Mapping = {constructor: _arguments(constructor)
-                     for constructor in (getattr(Term, written.constructor) for written in WRITTEN.values())}
-"""The language's constructors that read terms (a leaf's and a literal's none: each kind's, `WRITTEN`), each
-by the sorts of the arguments it takes after the term it is called on, as `Term` declares them: the one
-inventory every reader of the language walks (`subterms`, `pattern`)."""
+LANGUAGE = tuple(getattr(Term, written.constructor) for written in WRITTEN.values())
+"""The language's constructors that read terms (a leaf's and a literal's none: each kind's, `WRITTEN`): the
+one inventory every reader of the language walks (`subterms`, `carry`'s state readers by `pattern_of`)."""
+
+LANGUAGE_REFS = frozenset(map(ref, LANGUAGE))
+"""`LANGUAGE` by reference, as `args_of` matches a term's constructor among a set."""
 
 
-def pattern(constructor, name: str) -> tuple[Term, tuple[Term, ...]]:
-    """`constructor` (a `LANGUAGE` entry) over fresh variables named from `name`: the pattern, and the terms
-    it reads, the one it is called on first."""
+def pattern_of[Sort: BaseExpr](owner: type[Sort], constructor, name: str) -> tuple[Sort, tuple[Sort, ...]]:
+    """`constructor`, one of `owner`'s, over fresh variables named from `name`, each of the sort its signature
+    declares (`sorts_of`): the pattern, and the variables of `owner`'s own sort it reads, in order."""
     from egglog import var
 
-    called = var(f"{name}_called", Term)
-    kinds = LANGUAGE[constructor]
-    arguments = [var(f"{name}_{index}", kind) for index, kind in enumerate(kinds)]
-    read = tuple(argument for argument, kind in zip(arguments, kinds, strict=True) if kind is Term)
-    return constructor(called, *arguments), (called, *read)
+    arguments, read = [], []
+    for index, kind in enumerate(sorts_of(owner, constructor)):
+        if kind is owner:
+            own = var(f"{name}_{index}", owner)
+            read.append(own)
+            arguments.append(own)
+        else:
+            arguments.append(var(f"{name}_{index}", kind))
+    return constructor(*arguments), tuple(read)
+
+
+def propagated[Sort: BaseExpr](owner: type[Sort], constructors: Iterable, fact: Callable[[Sort], i64],
+                                name: str) -> list:
+    """The rules that carry a monotone fact of `owner`'s values (`fact`, 1 where it holds: a value reads the
+    state) from each operand to the value: one rule an operand of `owner`'s sort of each of `constructors`
+    (`pattern_of`), its variables named from `name`. A pass seeds the fact and schedules the rules itself
+    (`dew.algebra.carry`'s state readers, `dew.algebra.linear_scan`'s)."""
+    from egglog import eq, rule, set_, var
+
+    made_by = var(f"{name}_made", owner)
+    marked = []
+    for index, constructor in enumerate(constructors):
+        made, operands = pattern_of(owner, constructor, f"{name}{index}")
+        marked += [rule(eq(made_by).to(made), eq(fact(operand)).to(i64(1)))
+                   .then(set_(fact(made_by)).to(i64(1))) for operand in operands]
+    return marked
 
 
 def subterms(form: Term) -> Iterator[Term]:
@@ -2252,6 +2364,4 @@ def subterms(form: Term) -> Iterator[Term]:
             continue
         seen.add(named)
         yield term
-        for constructor in LANGUAGE:
-            if (args := get_callable_args(term, constructor)) is not None:
-                pending.extend(arg for arg in args if isinstance(arg, Term))
+        pending.extend(arg for arg in args_of(term, LANGUAGE_REFS) or () if isinstance(arg, Term))

@@ -147,6 +147,7 @@ def gated(cell: dict, implementation: str) -> tuple:
     """The model's dense SwiGLU layer with a named MLP route, compiled at a production width."""
     from dew.nn.kernels import generation
     from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import recomputing
 
     hidden, width = DENSE[f"{cell['model']} down"]
     rng = np.random.default_rng(0)
@@ -166,7 +167,8 @@ def gated(cell: dict, implementation: str) -> tuple:
         arguments = (*arguments, jnp.asarray(rng.normal(size=x.shape), x.dtype))
     function = trained if cell["kind"] == "train" else layer.apply
     choices = {} if implementation == "apart" else {"grouped_matmul": "mosaic"}
-    with generation.chosen(gated_mlp=implementation, **choices), generation.routes() as routes:
+    with (generation.chosen(gated_mlp=implementation, **choices), generation.routes() as routes,
+          recomputing(())):
         lowered = jax.jit(function).lower(*arguments)
     taken = {route.kernel for route in routes if route.choice == "gated_mlp"}
     if taken != {implementation}:

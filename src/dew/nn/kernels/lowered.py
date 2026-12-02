@@ -21,7 +21,14 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew.nn.kernels.templates import assembled
-from dew.telemetry.instrumentation import MODEL_FLOPS, call_weights, counted_trips, custom_call_kind
+from dew.telemetry.instrumentation import (
+    BOUNDED,
+    LAUNCH,
+    MODEL_FLOPS,
+    call_weights,
+    counted_trips,
+    custom_call_kind,
+)
 
 Typed = tuple[tuple[int, ...], str]
 """An array as a kernel call reads or returns it: its shape and its element type."""
@@ -52,9 +59,13 @@ class KernelCall:
     """The arrays the call reads and those it returns (`typed`), each as its shape and element type, as its
     program reads them: a device's shard's where the call runs per shard (within a `shard_map`), the whole
     array's otherwise; what a device's call is, operand for operand and result for result."""
+    bounded: bool = False
+    """Whether a Pallas kernel declares the work it states the most its data takes, not its count
+    (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
     caller: str | None = None
     """The launch that traced a Mosaic GPU kernel, as its call's caller states it (`report.launch_metadata`),
-    beside its name; None where its call states none."""
+    beside its name, or an FFI kernel, as its call's frontend attribute states it (`instrumentation.LAUNCH`);
+    None where its call states none."""
 
     @property
     def operands(self) -> tuple[tuple[int, ...], ...]:
@@ -80,7 +91,7 @@ class CustomCall:
 
 
 def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None], *,
-             unrun: bool = False) -> list[tuple[T, float]]:
+             unrun: bool = False, every_branch: bool = False) -> list[tuple[T, float]]:
     """What `read` makes of each operation of a lowered program's StableHLO module, each once with the times
     it runs a call of the program, as `hlo_flops` weighs an executable's computations
     (`instrumentation.call_weights`): its function's runs from the entry (a nested jit's, a kernel
@@ -90,7 +101,9 @@ def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | Non
     function's where its first call is (each lowered once, however many calls reach it), so a kernel's
     compile reports printed as it lowered (Mosaic GPU's resource estimates) come in this order. A function
     no run reaches (behind a loop of no trips, or no call at all) runs none and is left out, or with
-    `unrun` given at 0 times, as JAX lowers and compiles it all the same."""
+    `unrun` given at 0 times, as JAX lowers and compiles it all the same. With `every_branch`, each
+    conditional's every branch runs as often as the conditional (a run takes one, which no reading of the
+    program decides): the operations any run may reach, at the times they may run."""
     module = lowered.compiler_ir(dialect="stablehlo")
     assert module is not None, "a lowered program always has its StableHLO module"
     found: list[tuple[T, float]] = []
@@ -102,8 +115,11 @@ def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | Non
         # each function's conditionals' largest branches in program order (`_Branches`).
         branches = _Branches(functions)
         callees: dict[str, dict[str, float]] = {name: {} for name in functions}
+        def chosen(name: str) -> Iterator[int] | None:
+            return None if every_branch else branches.of(name)
+
         for name, function in functions.items():
-            for operation, times in _walked(function, 1.0, branches.of(name)):
+            for operation, times in _walked(function, 1.0, chosen(name)):
                 if operation.name == "func.call":
                     callee = ir.FlatSymbolRefAttr(operation.attributes["callee"]).value
                     callees[name][callee] = callees[name].get(callee, 0.0) + times
@@ -114,7 +130,7 @@ def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | Non
             entered.add(name)
             if not runs.get(name, 0.0) and not unrun:
                 return
-            for operation, times in _walked(functions[name], runs.get(name, 0.0), branches.of(name)):
+            for operation, times in _walked(functions[name], runs.get(name, 0.0), chosen(name)):
                 if (made := read(operation)) is not None:
                     found.append((made, times))
                 if operation.name == "func.call":
@@ -129,7 +145,7 @@ def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | Non
     return found
 
 
-def _walked(operation: ir.Operation, times: float, largest: Iterator[int]
+def _walked(operation: ir.Operation, times: float, largest: Iterator[int] | None
             ) -> Iterator[tuple[ir.Operation, float]]:
     """`operation`, which runs `times`, and every operation its regions hold, in program order, each with
     the times it runs: a `stablehlo.while`'s condition as often as the loop, its body its trips more
@@ -137,9 +153,12 @@ def _walked(operation: ir.Operation, times: float, largest: Iterator[int]
     `stablehlo.case`'s or `stablehlo.if`'s regions) the one `largest` gives next (`_Branches.of`, its
     conditionals' in this order: the branch whose kernels state the most FLOPs) as often as the
     conditional and every other none, as `hlo_flops` counts a conditional's largest branch: it runs one;
-    any other region (a reduction's body) as often as its operation."""
+    with no `largest`, every branch as often as the conditional; a conditional whose selector is a constant
+    (a `lax.cond` its trace decided, whose arms JAX lowers both) its selected branch alone, whatever
+    `largest` gives; any other region (a reduction's body) as often as its operation."""
     yield operation, times
-    chosen = next(largest) if _branched(operation) else None
+    ranked = next(largest) if largest is not None and _branched(operation) else None
+    chosen = selected if _branched(operation) and (selected := _selected(operation)) is not None else ranked
     for index, region in enumerate(operation.regions):
         within = times
         if operation.name == "stablehlo.while" and index == 1:
@@ -157,11 +176,23 @@ def _branched(operation: ir.Operation) -> bool:
     return operation.name in ("stablehlo.case", "stablehlo.if") and len(operation.regions) > 1
 
 
+def _selected(conditional: ir.Operation) -> int | None:
+    """The branch a conditional runs where its selector is a constant: a `stablehlo.case`'s index (one past
+    its branches its last, as the case clamps it), a `stablehlo.if`'s predicate its first branch where true;
+    None where the selector is decided as it runs."""
+    held = _constant(conditional.operands[0])
+    if held is None:
+        return None
+    if conditional.name == "stablehlo.if":
+        return 0 if held else 1
+    return held if 0 <= held < len(conditional.regions) else len(conditional.regions) - 1
+
+
 class _Branches:
     """A module's `functions`' stated FLOPs (`KernelCall.flops`, a library call's none) a run, each
     function's computed once with every function it calls, and each function's conditionals' largest
     branches, in the program order `_walked` meets them: a loop's body counted its trips, a conditional
-    its branch of the most stated FLOPs, a call its callee's own."""
+    its branch of the most stated FLOPs (a constant selector's, its own), a call its callee's own."""
 
     def __init__(self, functions: dict[str, ir.Operation]):
         self.functions = functions
@@ -202,8 +233,10 @@ class _Branches:
         regions = [sum(self._stated(nested.operation, chosen) for block in region.blocks
                        for nested in block.operations) for region in operation.regions]
         if slot is not None:
-            chosen[slot] = regions.index(max(regions))
-            return total + max(regions)
+            # A constant selector's branch runs whatever the others state (`_walked`), and is charged so.
+            taken = _selected(operation)
+            chosen[slot] = regions.index(max(regions)) if taken is None else taken
+            return total + regions[chosen[slot]]
         if operation.name == "stablehlo.while":
             trips = _trips(operation)
             body = 0.0 if not trips or not regions[1] else regions[1] * trips
@@ -216,8 +249,11 @@ def _trips(loop: ir.Operation) -> float:
     constant positive step, while it is below a constant bound: the loop every `scan` and `fori_loop` with
     static bounds lowers to, by the rule an executable's loop is read by (`instrumentation.counted_trips`);
     where that bound is one side of an `and`, at most its trips, a bound as a branch's every side counted is
-    (a loop of at most one trip, `attention_algebra.once`). Infinite for any other loop."""
+    (a loop of at most one trip, `attention_algebra.once`); none where its condition is a constant false (a
+    `while_loop` whose condition its trace decided). Infinite for any other loop."""
     condition, body = (region.blocks[0] for region in loop.regions)
+    if _constant(_terminator(condition).operands[0]) == 0:
+        return 0.0
     root = _result_of(_terminator(condition).operands[0])
     sides = ([_result_of(side) for side in root.operands] if root is not None and root.name == "stablehlo.and"
              else [root])
@@ -275,7 +311,7 @@ def _constant(value: ir.Value) -> int | None:
 
 
 def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operation], T | None], *,
-                   unrun: bool = False) -> list[tuple[T, float]]:
+                   unrun: bool = False, every_branch: bool = False) -> list[tuple[T, float]]:
     """What `read` makes of each custom call a lowered program makes, given its target and its
     operation, in the order JAX lowered them, each once with the times it runs (`_read`, `unrun` its):
     the calls it makes something of."""
@@ -284,7 +320,7 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
             return None
         return read(ir.StringAttr(operation.attributes["call_target_name"]).value, operation)
 
-    return _read(lowered, call, unrun=unrun)
+    return _read(lowered, call, unrun=unrun, every_branch=every_branch)
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
@@ -338,6 +374,13 @@ def kernel_launches(lowered: jax.stages.Lowered, *, unrun: bool = False) -> list
     return _read_calls(lowered, kernel_call, unrun=unrun)
 
 
+def reached_calls(lowered: jax.stages.Lowered) -> list[KernelCall]:
+    """The kernel calls some run of a lowered program may make (`_read` with `every_branch`): each in a
+    function a call reaches, a conditional's every branch alike (a run takes one, which no reading of the
+    program decides), none behind a loop of no trips, which JAX lowers all the same."""
+    return [call for call, times in _read_calls(lowered, kernel_call, every_branch=True) if times > 0]
+
+
 def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
     """The `KernelCall` of a custom call `operation` to `target`, None for one that runs no matmul
     (`instrumentation.custom_call_kind`): `kernel_calls`' each, and each a compile compiles alone
@@ -367,12 +410,14 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
         # A call whose location names no kernel is named by its kernel's hash, apart from every other.
         return KernelCall(kind, named[0] if named else hashed, ir.StringAttr(config["module"]).value_bytes,
                           hashed, stated.get("flops"), named[1] if named else None, _model_flops(attributes),
-                          caller=caller)
+                          bounded=_frontend(attributes).get(BOUNDED) == "1", caller=caller)
     if kind == "mosaic_tpu":
         config = json.loads(ir.StringAttr(attributes["backend_config"]).value)["custom_call_config"]
         return KernelCall(kind, ir.StringAttr(attributes["kernel_name"]).value, config["body"].encode(), "",
-                          config.get("cost_estimate", {}).get("flops"))
-    return KernelCall(kind, target, b"", "", None)
+                          config.get("cost_estimate", {}).get("flops"), None, _model_flops(attributes),
+                          bounded=_frontend(attributes).get(BOUNDED) == "1")
+    # Another's (an FFI kernel's) launch its frontend attribute's (`instrumentation.LAUNCH`).
+    return KernelCall(kind, target, b"", "", None, caller=_frontend(attributes).get(LAUNCH))
 
 
 def _frontend(attributes) -> dict[str, str]:

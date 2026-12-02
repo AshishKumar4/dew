@@ -12,6 +12,7 @@ no model access.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from collections.abc import Callable, Sequence
 from typing import NamedTuple, Protocol
@@ -27,6 +28,7 @@ from dew._distributions import counted, row_draw, wellformed
 from dew.batch import Variables, prefix_sum
 from dew.nn import categorical
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
+from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
 from dew.sampling.decoding import Finish, StepState
@@ -336,7 +338,10 @@ def _sample_rows(state: DecoderState, start: StepState, ops: DecodeOps,
         drew = row_step(step_state, state.logits, transform, stopping,
                         None if grammar is None else (grammar, automaton))
         stopped = active & drew.finished.done
-        following = ops.advance(state, drew.token, active)
+        # The loop's next state replaces the one it hands the step: each recurrent state steps in place
+        # (`donated_state`), where written apart the carry copied it back each step (row 14174).
+        with donated_state():
+            following = ops.advance(state, drew.token, active)
         carry = (following, dataclasses.replace(drew.committed, active=active & ~stopped),
                  terminated | (active & drew.finished.ended), drew.automaton)
         return carry, (drew.token, active, drew.behavior, drew.raw)
@@ -574,7 +579,15 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         worst = jnp.where(done.flag, jnp.min(done.score, axis=1, keepdims=True), DEAD)
         extending = carry.extending & jnp.any(live[:, :1] / jnp.power(reach, penalty) > worst,
                                 axis=-1, keepdims=True)
-        state = ops.advance(state, selected, real)
+        # The reparented rows' state: a scanned run's layers step their slices of its gathered bank in
+        # place (`donated_state`), the loop copying the whole bank into its carry once a step (row 14271,
+        # open); an unrolled stack's layers write their next states apart, into the buffers the loop
+        # carries, which their gather made states of their own, where stepped in place on the gathered rows
+        # the loop copied each back.
+        from dew.nn.backbones.decoder_stages import scanned
+
+        with donated_state() if scanned() else contextlib.nullcontext():
+            state = ops.advance(state, selected, real)
         drawn = gather_positions(grown, forward).reshape(prompts * width, budget)
         scored = gather_positions(traced, forward).reshape(prompts * width, budget)
         # The three are None together, where the search asks for no boundaries.

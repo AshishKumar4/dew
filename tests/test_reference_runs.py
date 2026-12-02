@@ -295,6 +295,21 @@ def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_reference_reads_after_importing_dew_keep_its_fact_types(monkeypatch):
+    """The reference reader loaded in a process that imported Dew, twice: its target table's fact types are
+    Dew's own module, not a second copy (row 14458: a reload replaced `dew.nn.kernels.multiprocessor`, so a
+    target Dew made held a class the canonical import no longer was, and equal facts two identities)."""
+    from dew.nn.kernels import generation, multiprocessor
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
+    target = generation.gpu_target("sm90")
+    for _ in range(2):
+        common = load("reference_runs/common")
+        assert sys.modules["dew.nn.kernels.multiprocessor"] is multiprocessor
+        assert isinstance(target.multiprocessor, multiprocessor.Multiprocessor)
+        assert common.gpu_target("sm90").multiprocessor == target.multiprocessor
+
+
 def test_a_reference_runs_traced_tail_is_a_dew_capture(tmp_path):
     """`TracedWindow` traces a run's last steps through `dew.Profiler`, Dew's one capture path: a Dew
     capture is running for exactly those steps, so a `dew.region` marks them, and it has stopped, its

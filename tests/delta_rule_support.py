@@ -22,6 +22,7 @@ from float64_terms import float64_terms
 from reference_error import widened, with_gradients
 
 from dew.nn.kernels import fla_gdn, recurrence_chunk
+from dew.nn.kernels.recurrence import CHUNK_SIZE
 
 CHUNKED = 64
 """The port's chunk length in tokens: the chunks `fla_decay_parts` sums within and `plain_prefix`
@@ -406,7 +407,7 @@ def math(q, k, v, g, beta, h0, starts=None):
     head `[B, T, H]` or per key dimension `[B, T, H, K]`, a row's packed documents starting at `starts`
     (`[B, T]`), as the port runs them."""
     starts = None if starts is None else jnp.asarray(starts)
-    tiles = recurrence_chunk.Tiles(recurrence_chunk.CHUNK_SIZE)
+    tiles = recurrence_chunk.Tiles(CHUNK_SIZE)
     return recurrence_chunk.xla_mainloop(tiles, q, k, v, g, beta, h0, starts, scale=k.shape[-1] ** -0.5,
                                          delta=True)
 

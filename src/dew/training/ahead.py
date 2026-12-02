@@ -66,7 +66,7 @@ from jax._src import cache_key
 from jax.experimental import serialize_executable
 from jaxlib import xla_client
 
-from dew import communicators
+from dew import _xla_flags, communicators
 from dew._cache import carried, cuda_libraries, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu, device_memory
 from dew._records import JSON, boolean, record
@@ -99,6 +99,7 @@ from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.templates import assembled, report
 from dew.nn.sharding import Link
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
+from dew.training.memory import unlimited
 from dew.training.profiling import pgle_runs
 from dew.training.targets import AheadTarget
 
@@ -286,6 +287,21 @@ def _wheel_targets_registered() -> None:
         wheel.load()()
 
 
+def _fingerprint(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str:
+    """A program compiled ahead's fingerprint (`program_digest`): its program under the XLA options it
+    compiles under, a compile's limit aside (`unlimited`), the limit admission's alone, so a run whose own
+    compile would send XLA another option takes another program (row 13553: one compiled under none of a
+    scoped option the run sends was loaded for it). Refused (`Unestablished`) for a program no file holds,
+    which no step compiled ahead can be; a run's lowering of one is no step compiled ahead (`_lowered_as`)."""
+    return program_digest(lowered, unlimited(options))
+
+
+def _lowered_as(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str | None:
+    """A run's step's fingerprint as `_fingerprint` takes it, None where no file can hold its program
+    (`stated_digest`)."""
+    return stated_digest(lowered, unlimited(options))
+
+
 class NotTheStepCompiledAhead(ValueError):
     """A run handed a step compiled ahead (`AheadOfTime`) lowers its step, or its sampled step, to another
     program than the one compiled: another config, data shape, rung or Dew, which the executable would not
@@ -295,25 +311,27 @@ class NotTheStepCompiledAhead(ValueError):
 @dataclasses.dataclass(frozen=True)
 class AheadProgram:
     """A program compiled ahead beside a step (`AheadOfTime.sampled`): its executable (`Executable`) and the
-    program it was compiled from (`program_digest`), which a run that takes it lowers too (`taken`)."""
+    program it was compiled from under its options (`_fingerprint`), which a run that takes it lowers too
+    (`taken`)."""
 
     program: str
     executable: Executable
 
     @staticmethod
     def of(program: str, compiled: jax.stages.Compiled) -> AheadProgram:
-        """`compiled`, the executable `program` (`program_digest`) compiled to, as a program compiled
-        ahead."""
+        """`compiled`, the executable `program` (`_fingerprint`) compiled to, as a program compiled ahead."""
         return AheadProgram(program, Executable.of(compiled))
 
-    def taken(self, lowered: jax.stages.Lowered, devices: list) -> jax.stages.Compiled:
-        """The executable, loaded onto `devices`, for a run whose program lowered as `lowered`: refused
-        where that is another program than this one, and admitted as a compiled one is
-        (`dew.communicators.admit`)."""
-        if stated_digest(lowered) != self.program:
+    def taken(self, lowered: jax.stages.Lowered, devices: list,
+              options: jax.stages.CompilerOptions | None) -> jax.stages.Compiled:
+        """The executable, loaded onto `devices`, for a run whose program lowered as `lowered` and compiles
+        under `options`: refused where that is another program than this one or compiles under other options
+        (`_fingerprint`), and admitted as a compiled one is (`dew.communicators.admit`)."""
+        if _lowered_as(lowered, options) != self.program:
             raise NotTheStepCompiledAhead(
-                "the sampled step compiled ahead is another program than the one this run compiles: compile "
-                "it ahead from this run's config, with its inspection")
+                "the sampled step compiled ahead is another program than the one this run compiles, or "
+                "compiled under other XLA options: compile it ahead from this run's config and options, with "
+                "its inspection")
         return self.executable.loaded(devices)
 
 
@@ -333,7 +351,8 @@ class AheadOfTime:
     devices: int
     mesh: dict[str, int]
     program: str
-    """The step's program as it lowered (`program_digest`), which a run that loads it lowers too (`taken`)."""
+    """The step's program as it lowered under the XLA options it compiled with (`_fingerprint`), which a run
+    that loads it lowers and compiles under too (`taken`)."""
     executable: Executable
     flops: StepFlops | None
     argument_bytes: int
@@ -465,6 +484,8 @@ class AheadOfTime:
             raise ValueError(f"{path} holds a step compiled ahead before its plan said whether XLA tuned it "
                              "(`autotuned`); compile it ahead again")
         sampled = [] if step.sampled is None else [step.sampled.executable]
+        if step.sampled is not None:
+            _same_fields(path, step.sampled, "a sampled step")
         _current(path, "step", [step.executable, *sampled])
         return step
 
@@ -511,15 +532,17 @@ class AheadOfTime:
                              "for this GPU")
         return self.target
 
-    def taken(self, lowered: jax.stages.Lowered) -> jax.stages.Compiled:
-        """The executable, loaded (`loaded`), for a run whose step lowered as `lowered`: refused where
-        that is another program than the one compiled ahead, a config, a data shape, a rung or a Dew
-        that differs, which the executable would not run as the run's step."""
-        if stated_digest(lowered) != self.program:
+    def taken(self, lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
+              ) -> jax.stages.Compiled:
+        """The executable, loaded (`loaded`), for a run whose step lowered as `lowered` and compiles under
+        `options`: refused where that is another program than the one compiled ahead, a config, a data
+        shape, a rung or a Dew that differs, or other XLA options than it compiled under (`_fingerprint`),
+        which the executable would not run as the run's step."""
+        if _lowered_as(lowered, options) != self.program:
             raise NotTheStepCompiledAhead(
-                "the step compiled ahead is another program than the one this run compiles first: compile it "
-                "ahead from this run's config and data (dew lower, target:ahead), with this Dew, and no plan "
-                "recorded for another rung")
+                "the step compiled ahead is another program than the one this run compiles first, or "
+                "compiled under other XLA options: compile it ahead from this run's config, data and options "
+                "(dew lower, target:ahead), with this Dew, and no plan recorded for another rung")
         return self.loaded()
 
 
@@ -539,9 +562,12 @@ and its run the GPUs it holds, each its host devices (tests/lane_environment.py)
 def computation_flags(flags: str | None = None) -> tuple[str, ...]:
     """The XLA flags, `XLA_FLAGS` by default, that decide what a program computes (Dew's rounding and
     division, dew/__init__.py, among them): every one but a phase's own (`PHASE_FLAGS`) and its host's
-    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value."""
+    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value; text XLA reads past
+    them, which states nothing (a flags file's comment), none of them."""
     given = os.environ.get("XLA_FLAGS", "") if flags is None else flags
-    return tuple(setting for setting in given.split() if not setting.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
+    # Each flag read whole as XLA reads it (`dew._xla_flags`): a quoted dump path naming a flag is no flag.
+    return tuple(span for name, span in _xla_flags.spans(given)
+                 if name and not name.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -648,14 +674,22 @@ class BuildTarget:
         return dataclasses.replace(built, cpu=host_cpu()) if devices[0].platform == "cpu" else built
 
     def differences(self, other: BuildTarget) -> list[str]:
-        """Each field `other` holds otherwise, said as this one's and other's: memory where other's is
-        known and below this one's (a device holding more than a build planned for runs it), a library
-        where this build loaded it and other's version is another (a build that loaded none wrote none of
-        its state), and never the topology, which names the compile and binds no loader."""
+        """Each field `other` holds otherwise, said as this one's and other's: its flags XLA reads (`flags`,
+        named alone); memory where other's is known and below this one's (a device holding more than a
+        build planned for runs it), a library where this build loaded it and other's version is another (a
+        build that loaded none wrote none of its state), and never the topology, which names the compile
+        and binds no loader."""
         named = [field.name for field in dataclasses.fields(self)
-                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind")]
+                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind", "flags")]
         found = [f"{name} {getattr(self, name)!r}, not {getattr(other, name)!r}" for name in named
                  if getattr(self, name) != getattr(other, name)]
+        # The flags that decide what a program computes (`computation_flags`), in their order: text XLA reads
+        # past them (a flags file's comment, its span beginning with no flag's `-`, `_xla_flags.spans`), which
+        # a build an earlier Dew saved holds, decides nothing (row 14299).
+        mine, given = (tuple(span for span in target.flags if span.startswith("-"))
+                       for target in (self, other))
+        if mine != given:
+            found.append(f"flags {mine!r}, not {given!r}")
         theirs = dict(other.libraries)
         found += [f"libraries {name} {version}, not {theirs.get(name)}" for name, version in self.libraries
                   if version is not None and theirs.get(name) != version]
@@ -772,16 +806,24 @@ class AheadPrograms:
 
 def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Saved], what: str) -> Saved:
     """What a `save` of `kind` wrote to `path`, refused where it is not one (`what` it holds), or where it
-    was saved by a Dew whose `kind` held fewer fields than this one's (a pickle restores those it held
-    alone, and a field's class default would stand in for what it never said: rows 8459, 8759)."""
+    was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`)."""
     loaded = pickle.loads(Path(path).read_bytes())
     if not isinstance(loaded, kind):
         raise ValueError(f"{path} holds no {what} compiled ahead of time")
-    missing = [field.name for field in dataclasses.fields(kind) if field.name not in vars(loaded)]
-    if missing:
-        raise ValueError(f"{path} holds {what} compiled ahead by an earlier Dew, before its files held "
-                         f"{', '.join(missing)}: compile it ahead again")
+    _same_fields(path, loaded, what)
     return loaded
+
+
+def _same_fields(path: str | Path, loaded: AheadOfTime | AheadPrograms | AheadProgram, what: str) -> None:
+    """Refuse `loaded`, a dataclass a pickle restored, where the Dew that saved it held other fields than this
+    one's: fewer, as a pickle restores those it held alone and a field's class default would stand in for what
+    it never said (rows 8459, 8759), or more, which this Dew reads otherwise (a step's program fingerprinted
+    apart from its XLA options, `_fingerprint`, which an earlier Dew saved beside it)."""
+    held, known = set(vars(loaded)), {field.name for field in dataclasses.fields(type(loaded))}
+    if held != known:
+        differ = ", ".join(sorted(held ^ known))
+        raise ValueError(f"{path} holds {what} compiled ahead by another Dew, whose files held other fields "
+                         f"({differ}): compile it ahead again")
 
 
 def _current(path: str | Path, what: str, held: Sequence[object]) -> None:
@@ -1098,11 +1140,10 @@ def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
         # it.
         with tempfile.NamedTemporaryFile(dir=root / part, prefix=".written-"):
             pass
-    given = environment.get("XLA_FLAGS", "").split()
-    flags = [setting for setting in given if not setting.startswith(DUMP_FLAGS)]
+    dumping = _xla_flags.appended(environment.get("XLA_FLAGS", ""), f"--xla_dump_to={root / 'xla'}",
+                                  dropping=lambda name: name.startswith(DUMP_FLAGS))
     kept = {name: value for name, value in environment.items() if not name.startswith("MOSAIC_GPU_DUMP")}
-    dumping = [*flags, f"--xla_dump_to={root / 'xla'}"]
-    return {**kept, "XLA_FLAGS": " ".join(dumping), "MOSAIC_GPU_DUMP_TO": str(root / "mosaic")}
+    return {**kept, "XLA_FLAGS": dumping, "MOSAIC_GPU_DUMP_TO": str(root / "mosaic")}
 
 
 def compiled_in(directory: Path) -> list[Path]:
@@ -1260,7 +1301,7 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
                                       examples: int | None = None, resume: Resume = "auto") -> Batch:
     """The batch `trainer`'s first step takes from `loader`, as `fit` would start the run: an input its
     objective names alone declared first (`Trainer._declare_input`), the loader read through its device
-    steps and the run's clock (its `steps`, or the `examples` it is bounded to, `Trainer.reading`), the
+    steps and the run's clock (its `steps`, or the `examples` it is bounded to, `Trainer._reading`), the
     run checked (`Trainer.validate`), and the first batch of the stream of this process's share fit opens
     (`Trainer._stream_partition`, its ramp's stages beginning where updates do) from the position its
     checkpoint left a run resumed under `resume` at (`Checkpoints.position`), under the layout's rules,
@@ -1275,7 +1316,7 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     from dew.training.startup import resumed_step
 
     trainer._declare_input(lambda: first_batch(loader, trainer._stream_partition()))
-    trainer.reading(loader, examples=examples, steps=steps)
+    trainer._reading(loader, examples=examples, steps=steps)
     trainer.validate(steps=steps)
     checkpoints = trainer.checkpoints
     resumed = resumed_step(trainer, resume)
@@ -1472,7 +1513,8 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
 
     phases = trainer.phase_passes.apart(passes)
     compiler = StepCompiler(phases.base, trainer._compiler.links(trainer.device_mesh), None, phases,
-                            trainer.fit_policy.remat, executables=trainer._compiler._executables)
+                            trainer.fit_policy.remat, executables=trainer._compiler._executables,
+                            remat_stated=trainer._compiler.remat_stated)
     stepping = dataclasses.replace(trainer._stepping(phases.base, compiler), shape=trainer._afresh_shape())
     try:
         compiler._plan(stepping, state, batch, None, provisional=True)
@@ -1611,8 +1653,12 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     # before, in a build that sees no GPU, its initializer's launches took the CPU's routes and certified
     # nothing, so the run certified them on its GPU (rows 7322, 8299: five init-shape launches).
     # A host step's start runs on its CPU companion (`Trainer._started`), traced as that run traces it.
-    start = trainer._started() if trainer.host_master else None
-    with assumed(on, portable=portable), certifying:
+    # The trainer's numerics hold over all of it, its start's draw among it, as over a run's (`numbered`).
+    from dew.training.distributed import under_numerics
+
+    with under_numerics(trainer.numerics):
+        start = trainer._started() if trainer.host_master else None
+    with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
         start = trainer._started() if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             # A resumed run's step compiles at the rung its checkpoint records and the split its state was
@@ -1621,7 +1667,7 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
             # resume's.
             from dew.training.compiler import resumed_stepping
 
-            trainer._compiler.resume_rung(trainer.checkpoints.rung(start.resume))
+            trainer._compiler.resume_rung(trainer.checkpoints._rung(start.resume))
             resumed = resumed_stepping(
                 trainer._stepping(), trainer.checkpoints.window_size(start.resume),
                 held=start.abstract.window is not None, pools=start.abstract.window is not None,
@@ -1653,7 +1699,8 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
                 start.placing, start.initializer, shapes_of(start.key),
                 start.abstract, start.shardings, trainer.device_mesh)
             stepped = step_batch(trainer, batch)
-            planned = trainer._compiled_plan(start.abstract, stepped, None, frontier)
+            # Its layers' gathers sized over the variables as placed, as a run's own start sizes them.
+            planned = trainer._compiled_plan(start.abstract, stepped, None, frontier, start.placed_variables)
             with attempting(begun):
                 starts = started(trainer, start, planned, plan)
     except Unlowerable as refused:
@@ -1669,8 +1716,8 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
     need = programs_need(devices[0], [(compiled_memory(executable), held, built)
                                       for executable, held, built in programs])
     return AheadOfTime(
-        generation, len(devices), dict(trainer.device_mesh.shape), program_digest(lowered),
-        Executable.of(compiled),
+        generation, len(devices), dict(trainer.device_mesh.shape),
+        _fingerprint(lowered, planned.options), Executable.of(compiled),
         flops=step_flops(compiled),
         argument_bytes=memory.argument, output_bytes=memory.output, alias_bytes=memory.alias,
         temp_bytes=memory.temp, code_bytes=memory.generated_code, live_bytes=memory.live, plan=trainer.plan,
@@ -1734,7 +1781,7 @@ def _sampled_ahead(planned: Planned) -> AheadProgram | None:
         return None
     if planned.sampled.lowered is None:
         raise ValueError("a sampled step's plan was released before it was compiled ahead")
-    return AheadProgram.of(program_digest(planned.sampled.lowered), planned.sampled.executable)
+    return AheadProgram.of(_fingerprint(planned.sampled.lowered, planned.options), planned.sampled.executable)
 
 
 def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch) -> HostStartup:

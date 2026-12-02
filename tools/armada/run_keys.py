@@ -121,20 +121,36 @@ def cache_key(common: str, name: str, split: str, depends: list[str],
     train re-keyed its split files and reran them cold, row 2000).
     A check-1 site's judge is keyed by its test, its inputs its map tasks' with its own (`site_inputs`): the
     site's key; a map task's, by its seeds besides (`sites`). The inputs as `reading` finds them: the keys of
-    one reading read each input once, however many rows name it."""
+    one reading read each input once, however many rows name it. The parts it hashes are `key_parts`'."""
+    return hashed(common, key_parts(name, split, depends, reading))
+
+
+def hashed(common: str, parts: Sequence[tuple[str, bytes]]) -> str:
+    """The key of a row whose run shares `common` and whose own `parts` are these (`key_parts`)."""
     digest = hashlib.sha256(common.encode())
+    for _, part in parts:
+        digest.update(part)
+    return digest.hexdigest()
+
+
+def key_parts(name: str, split: str, depends: list[str],
+              reading: Reading | None = None) -> list[tuple[str, bytes]]:
+    """What a row's key (`cache_key`) hashes beside what every row's run shares, in its order, each part
+    named: each input by its path (`inputs`, its path and what `reading` finds of it), a test node by `node`,
+    a whole file's run apart by `apart`, a check-1 site by `site`, and a group by `group` (its split, and for
+    a cut group the tests split.py cuts into it and those the record names for the file). The names are what a
+    lookup that misses says changed (`changed_parts`)."""
     reading = Reading() if reading is None else reading
     # A test node's (`file::test`) inputs are its file's, the node named beside them.
-    for path in inputs(grading.owning(name), depends):
-        digest.update(path.encode() + reading.part(path))
+    parts = [(path, path.encode() + reading.part(path)) for path in inputs(grading.owning(name), depends)]
     if "::" in name:
-        digest.update(name.encode())
+        parts.append(("node", name.encode()))
     if not split:
         # A whole file's run is its own process's (ci.py's `task`): a green run beside others, which may
         # have passed on what they left in it, is none of its (row 3924's review).
-        digest.update(APART)
+        parts.append(("apart", APART))
     if session.SITE.fullmatch(split):
-        digest.update(split.encode())
+        parts.append(("site", split.encode()))
     elif split and split != COLLECT:
         # A process variant's (`varied`) by its name beside its cut's tests; a whole file's variant, its name.
         # And every test its record names for the file: one it drops joins a group by the collection alone
@@ -142,8 +158,172 @@ def cache_key(common: str, name: str, split: str, depends: list[str],
         cut = cut_of(split)
         evenly = prepares.prepared_group(split, VARIED)
         held = [members(name, cut, reading, evenly=evenly), reading.named(name)] if cut else []
-        digest.update(split.encode() + (json.dumps(held).encode() if cut else b""))
-    return digest.hexdigest()
+        parts.append(("group", split.encode() + (json.dumps(held).encode() if cut else b"")))
+    return parts
+
+
+def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
+    """Each named part's digest, in its order, as a record keeps them (`record`) and a miss compares them
+    (`changed_parts`)."""
+    return {name: hashlib.sha256(part).hexdigest()[:16] for name, part in parts}
+
+
+FIXTURE_PROBES = f"{followed.PROBED}tests/fixtures/fetched/"
+"""The probes whose answers a record keeps (`probe_answers`): a fetched fixture's, those alone."""
+
+
+def probe_answers(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
+    """Each fetched fixture's probe answer (`FIXTURE_PROBES`), in its order (`digests.probed`: "missing",
+    "directory", or "file" with its size and whether it executes), by its part's name: what a record keeps of
+    those probes beside their digests (`record`), so a later lookup that misses on one alone states what was
+    answered then and now (Main, 2026-12-01: a fixture probe's record answer could not be told from its
+    digest). Never a file's bytes, which a probe reads none of, and no other path's answer."""
+    return {name: part[len(name.encode()):].decode(errors="replace")
+            for name, part in parts if name.startswith(FIXTURE_PROBES)}
+
+
+UNRECORDED = "unrecorded"
+"""What a row's lookup that missed names as changed where its last run kept no parts to compare (`changed_parts`):
+no input, so no part's sole change (ci.py's `reusable`)."""
+
+
+def changed_parts(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> list[str]:
+    """Every part of `now` (parts' digests in their order, `part_digests`) whose digest is not the one a
+    record `kept`, then every part `kept` holds that `now` lacks: what a row's lookup that missed found
+    changed since its last run (ci.py's `green_record`), so the inputs that rerun rows are named from data,
+    each of them (2026-12-01: naming only the first in key order blamed the parts that sort first, `limit:`
+    and `lookup:`, for rows other parts changed too). `["unrecorded"]` where the record kept none."""
+    if kept is None:
+        return [UNRECORDED]
+    return [name for name, found in now.items() if kept.get(name) != found] + [
+        name for name in kept if name not in now]
+
+
+def tally_changes(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[str, str], list[list[str]]],
+                  weights: Mapping[tuple[str, str], float], changed: dict[str, float],
+                  alone: dict[str, float] | None) -> None:
+    """What changed since the last run of each of `rows_` (rows a plan did not keep), by the seconds of the
+    rows it reran (`weights`, one where none is given): every part that changed (`changes`, each row's first
+    class's, `changed_parts`) into `changed`, and the parts that alone changed into `alone`."""
+    for each in rows_:
+        if changes.get(each):
+            parts, weight = changes[each][0], weights.get(each, 1.0)
+            for part in parts:
+                changed[part] = changed.get(part, 0.0) + weight
+            # A change none can name (`UNRECORDED`) is no part's sole one.
+            if alone is not None and len(parts) == 1 and parts[0] != UNRECORDED:
+                alone[parts[0]] = alone.get(parts[0], 0.0) + weight
+
+
+PROBES_SAID = 3
+"""How many probe-only misses a plan states for each Python (`probe_misses`): bounded, a row each."""
+
+
+def probe_miss(changed: list[str], found: Mapping,
+               parts: Sequence[tuple[str, bytes]]) -> dict[str, str] | None:
+    """Where a row's lookup changed only a fetched fixture's probe (`changed`, `changed_parts`,
+    `FIXTURE_PROBES`): its part, the path it probes normalized, what it answers here and what its record
+    (`found`) kept answered (`probe_answers`; "not kept" by a record written before its answers were), and
+    its part's digest here and at the record; else None."""
+    if len(changed) != 1 or not changed[0].startswith(FIXTURE_PROBES):
+        return None
+    part = changed[0]
+    return {"part": part, "path": os.path.normpath(part.removeprefix(followed.PROBED)),
+            "here": probe_answers(parts).get(part, "not probed here"),
+            "then": (found.get("probes") or {}).get(part, "not kept"),
+            "digest here": part_digests(parts).get(part, ""),
+            "digest then": (found.get("parts") or {}).get(part, "")}
+
+
+def probe_misses(python: str, rows_: Sequence[tuple[str, str]],
+                 probes: Mapping[tuple[str, str], list[dict[str, str]]]) -> list[str]:
+    """A plan's statement of the first `PROBES_SAID` of `rows_` a fixture's probe alone reran (`probe_miss`,
+    their first class's), each a line ending its own: the answer behind each digest and the record schema it
+    was read in, so such a miss is attributed from data (Main, 2026-12-01)."""
+    said = [(each, probes[each][0]) for each in rows_ if probes.get(each)][:PROBES_SAID]
+    return [f"plan: {python}: a probe alone changed for {rows.row(python, name, group)}: {miss['part']} "
+            f"(path {miss['path']}) answers {miss['here']!r} here and answered {miss['then']!r} at its "
+            f"record; its part {miss['digest here']} here, {miss['digest then']} recorded "
+            f"({records.CACHE_PREFIX}/{python})\n" for (name, group), miss in said]
+
+
+def kept_token(name: str, group: str, at: str) -> str:
+    """The token of file `name`'s row in `group` ("" for the whole file), kept where `at` says
+    (`session.KEPT_AT`)."""
+    return f"{name}{session.GROUP_AT + group if group else ''}{session.KEPT_AT}{at}"
+
+
+KEPT_BYTES = 64 * 1024
+"""The most bytes of tokens and row names a kept task holds: its entry travels whole as one environment
+string (armada's ARMADA_ITEM) and its tokens as one argument (--tests), each of which Linux starts no process
+with past 131,071 bytes (MAX_ARG_STRLEN); half of that, for the entry's other fields (2026-10-31: main
+de315f9a05's kept rows were one task, whose 149,515-byte argument started none)."""
+
+
+def kept_tasks(python: str, found: Mapping[tuple[str, str], str],
+               target: float) -> list[list[tuple[str, str]]]:
+    """The rows `found` kept (`reusable`), in tasks of at most the target's lookups, a lookup a row in
+    seconds, so no kept task outlasts the rest of the run, and at most `KEPT_BYTES` of their tokens and
+    names."""
+    tasks: list[list[tuple[str, str]]] = []
+    held: list[tuple[str, str]] = []
+    size = 0
+    for name, group in sorted(found):
+        # Its token, its row's name, and the JSON quotes and separators around them.
+        token = kept_token(name, group, found[(name, group)])
+        cost = len(f"{token} {rows.row(python, name, group)}".encode()) + 6
+        if held and (len(held) >= max(int(target), 1) or size + cost > KEPT_BYTES):
+            tasks.append(held)
+            held, size = [], 0
+        held.append((name, group))
+        size += cost
+    return tasks + ([held] if held else [])
+
+
+def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
+    """A task's `tests`, each a file's name, or a kept row's token, its file's name with its group where
+    it has one and where its green run is kept (`session.KEPT_AT`): the files the task runs whole, those
+    kept among them, and each kept row's class and key by its file and group."""
+    names, kept = [], {}
+    for test in tests:
+        # Where its green run is kept follows the last mark: a row's group may hold one of its own (a process
+        # variant's, `varied`).
+        at_row, _, at = test.rpartition(session.KEPT_AT) if session.KEPT_AT in test else (test, "", "")
+        name, _, group = at_row.partition(session.GROUP_AT)
+        if not group:
+            names.append(name)
+        if at:
+            held, _, key = at.partition(":")
+            kept[(name, group)] = (held, key)
+    return names, kept
+
+
+LIMIT_ONLY = "limit-only"
+"""What a plan's lookup candidate's kept token names as its key (`limit_candidates`, `kept_token`): no key,
+as the task's own execution limits are not the planner's; the task recomputes the row's whole key on its own
+reading (ci.py's `reused`), and a candidate it does not find is stale, never run in the lookup task (ci.py's
+`afforded`), so it runs again as a row of its own, at its own size and deadline."""
+
+
+def limit_candidates(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[str, str], list[list[str]]],
+                     held: str) -> dict[tuple[str, str], str]:
+    """Of `rows_` a plan did not keep, those whose last run on these shared inputs on its first class `held`
+    was green on inputs whose only changed parts are execution limits (`followed.LIMITS`: "limit:cpu",
+    "limit:memory"), which the planner reads of its own host and a task of its own (`digests.contents`):
+    each with its kept token's place (`LIMIT_ONLY`), looked up in a kept task rather than run in one of its
+    own. A green run's parts are its provenance whole (a red run keeps none, `changed_parts`'
+    `UNRECORDED`); its row, its group's membership and its isolation are its key's other parts, unchanged;
+    a check-1 site's row is none (its map tasks are never reused)."""
+    limits = set(followed.LIMITS.values())
+    return {each: f"{held}:{LIMIT_ONLY}" for each in rows_
+            if changes.get(each) and changes[each][0] and set(changes[each][0]) <= limits
+            and not session.SITE.fullmatch(each[1])}
+
+
+SHARED_PARTS: dict[str, dict[str, str]] = {}
+"""What every row's run shares (ci.py's `shared`, `lane_inputs`, `prepare_shared`), by its hash: its parts'
+digests (`part_digests`), which a record keeps beside its own (`record`) for a lookup that finds no run on
+these shared inputs to name the part that changed."""
 
 
 def inputs(name: str, depends: list[str]) -> list[str]:
@@ -199,15 +379,51 @@ def head_commit() -> str | None:
     return (found.stdout.strip() or None) if found.returncode == 0 else None
 
 
+BASELINES = "DEW_BASELINES"
+"""The commit a task's run with its records off (`ci.RECORDS`) writes its green dry prepares' baselines
+of (`baselines`), named only by the land queue's stale-row pass (ops queue/land.sh, suspect.sh
+--baselines), which runs on the very commit CI graded the rows CI left unrun, so a train that publishes
+has its baseline whole: its stale rows wrote none (row 13049). A suspect's comparisons name none, and read
+baselines alone: one written between two of their lookups would grade the same omission two ways.
+Written only where it is this checkout's commit, keyed by it; the rows are graded against the mainline as
+ever (`records.MAINLINE`)."""
+
+
+def baselines_asked() -> bool:
+    """Whether this run is told to write its commit's baselines with its records off (`BASELINES`)."""
+    return (given := os.environ.get(BASELINES)) is not None and given == head_commit()
+
+
+def baselines(python: str, rows: list[dict], held: str, until: float | None = None, *,
+              asked: bool = False) -> set[str]:
+    """Each green dry prepare's row of `rows` on class `held` given its baseline at this commit (`baselined`),
+    within `until` where one is given: the rows whose baseline the store did not take, which stand stale
+    (`ci.unbaselined`). Without the store, none where a run's records are its own (they write no baseline
+    either); every one due where its baselines were `asked` of it (`BASELINES`): a pass told to write them
+    that cannot leaves no row green without its baseline."""
+    token = os.environ.get("DEW_XLA_CACHE_TOKEN")
+    if not token or "DEW_XLA_CACHE_URL" not in os.environ:
+        return {row_["name"] for row_ in rows if due(row_)} if asked else set()
+    return {row_["name"] for row_ in rows if not baselined(python, row_["name"], held, token, row_, until)}
+
+
+def due(ran: Mapping) -> bool:
+    """Whether a row owes its commit a baseline: a green dry prepare's (`baselined`)."""
+    return ran.get("exitCode") == 0 and "unprepared" in ran
+
+
 def baselined(python: str, place: str, held: str, token: str, ran: Mapping,
               until: float | None = None) -> bool:
     """Whether a dry prepare's green row (`ran`) on class `held` has this commit's baseline (`baseline_key`)
     written now, tried once within `until` where one is given, or none is due; a green row with none stands
     stale (`unbaselined`)."""
-    if (commit := head_commit()) is None or ran.get("exitCode") != 0 or "unprepared" not in ran:
+    if (commit := head_commit()) is None or not due(ran):
         return True
-    return written(baseline_key(commit, python, place, held), token,
-                   json.dumps({"unprepared": ran["unprepared"]}).encode(), tries=1, until=until)
+    # Its cells by their fields too where the row keeps them (`prepares.cells_of` reads them so).
+    kept = {"unprepared": ran["unprepared"],
+            **({"unprepared_cells": ran["unprepared_cells"]} if "unprepared_cells" in ran else {})}
+    return written(baseline_key(commit, python, place, held), token, json.dumps(kept).encode(), tries=1,
+                   until=until)
 
 
 def named_at_commit(python: str, place: str, held: str, key: str, token: str,
@@ -409,17 +625,16 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         return set()
-    unnamed: set[str] = set()
+    # Each green dry prepare's baseline first, whatever of its admission to reuse below (record, key,
+    # epoch): a row is named the commit's own only once its baseline is written (`named_at_commit`).
+    held = device_class(network)
+    unnamed = baselines(python, rows, held, until)
     # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
     executed = followed.recorded(log)
-    held = device_class(network)
     if opened is not None:
         recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
         opened = opened | native_inputs(opened, recorded)
     for row_ in rows:
-        # A green dry prepare's baseline, whatever of its admission to reuse below (record, key, epoch).
-        if not baselined(python, row_["name"], held, token, row_, until):
-            unnamed.add(row_["name"])
         name = parsed_row(row_["name"])[1]
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
         file = grading.owning(name)
@@ -450,10 +665,14 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
         if row_["exitCode"] == 0 and file not in executed:
             continue
         green = row_["exitCode"] == 0 and ran["depends"] is not None
+        # Its key's parts, kept by their digests, so a later lookup that misses names the part that changed: a
+        # green run's here, a red run's only once its epoch is revoked below, so no input it cannot read stops
+        # the revocation (review: a red's open of an unreadable file raising here left the green standing).
+        split = parsed_row(row_["name"])[2]
+        parts = key_parts(name, split, ran["depends"]) if green else None
         # A group of a file the durations record does not wholly name (`unkeyed`, split.py) keeps no key: the
         # plan, which cuts by the record alone, may cut the file otherwise (`session.cut`).
-        key = (cache_key(common, name, parsed_row(row_["name"])[2], ran["depends"])
-               if green and file not in unkeyed else None)
+        key = hashed(common, parts) if green and file not in unkeyed and parts is not None else None
         # A red run begins the row's next epoch first, so every green run recorded before it stands no
         # more (`epoch`); a green one keeps the epoch it ran in, begun where the row has none, or none where
         # neither was read or written.
@@ -474,9 +693,15 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
             continue
         elif current is None:
             current = begun(python, row_["name"], held, common, token, fresh_only=True, until=until)
+        if parts is None and ran["depends"] is not None:
+            parts = key_parts(name, split, ran["depends"])
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
         body = json.dumps({"key": key, "why": stated,
                            "depends": ran["depends"], "row": row_, "reads": ran["reads"],
+                           "parts": None if parts is None else part_digests(parts),
+                           **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
+                              else {}),
+                           "shared": SHARED_PARTS.get(common),
                            **({"read": read} if ran["depends"] is None and read is not None else {}),
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
                            "epoch": current}).encode()
@@ -486,8 +711,7 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
             written(record_key(python, row_["name"], held), token, body, until=until)
             # The run of exactly these inputs, kept by their key (`green_key`): a green one, or a red one,
             # which replaces a green row of the same inputs so no later run reuses it (a flaky red).
-            ran_on = key if key is not None else None if ran["depends"] is None or green else cache_key(
-                common, name, parsed_row(row_["name"])[2], ran["depends"])
+            ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
             if ran_on is not None:
                 written(green_key(python, row_["name"], held, ran_on), token, body, until=until)
             if key is not None and row_["name"] not in unnamed:

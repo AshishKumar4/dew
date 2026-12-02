@@ -26,10 +26,13 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import functools
 import itertools
+import logging
 import math
+import numbers
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Literal
 
 import jax
@@ -45,7 +48,6 @@ from egglog import (
     Vec,
     eq,
     function,
-    get_callable_args,
     i64,
     rewrite,
     rule,
@@ -57,10 +59,12 @@ from egglog import (
     vars_,
 )
 from egglog.bindings import EggSmolError
+from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
-from dew.algebra import cost, derive_moments, extract, program, rules, terms
+from dew._facts import Facts, Held, recording, replay
+from dew.algebra import cost, derive_moments, extract, program, rules, stored, terms
 from dew.algebra.cost import Work
 from dew.algebra.derive_moments import (
     MOMENT_SSA,
@@ -286,6 +290,13 @@ def floor_of(literal: Term) -> i64: ...
 """The class of a literal's value among the walk's floors (`_floors`): literals of one value one class."""
 
 
+_log = logging.getLogger(__name__)
+
+EXPONENTIALS = {"e": "exp", 2: "exp2"}
+"""The language's exponential of each base a declaration states (`Reduction.exponent`): the exponentials a
+walk's weights scale by (`_exponentials`, `scales`), whose parameters a declaration's own rescale reads."""
+
+
 def _exponentials(scaled: bool = False) -> list:
     """The rules that find what scales as `exp(-k)` of an anchor `k` (`scales`), from its exponential; and
     `scaled`, as `exp(-c k)`, an exponential of a difference times a positive literal `c` (raw logits, the
@@ -300,7 +311,7 @@ def _exponentials(scaled: bool = False) -> list:
     # exponent is held to 0 by a select, `exp(where(x < b, x - b, 0))`, `b` the broadcast of a bound of every
     # `x` (so the two are equal in the reals): attention's accurate form's weights over scaled logits, its
     # largest weighing exactly 1 against a compiler's contraction.
-    for power in ("exp", "exp2"):
+    for power in EXPONENTIALS.values():
         difference = x.binary(String("sub"), base, s)
         held = x.compare(String("lt"), base, d).select(y, difference)
         broadcast = (local(x), eq(base).to(k.shaped(String("broadcast_in_dim"), q)), anchor(k),
@@ -594,7 +605,7 @@ def _decoupled(rescaling: bool = False):
         # A step states its parts as it writes them, whatever form extraction then picks of the step: the
         # factor (`rescaled_by`) and a product's weights and values a mainloop's own accumulator takes, or a
         # reduction's tile sum its own addition takes (`summand`).
-        product = get_callable_args(tile, Term.dot)
+        product = terms.args_of(tile, Term.dot)
         parts = (set_(rescaled_by(stepped)).to(correction(0, k.stepped())),
                  *((set_(summand(stepped)).to(tile), set_(summed_terms(stepped)).to(x.stepped()))
                    if product is None else
@@ -629,10 +640,6 @@ def _plain():
         name="plain walked")
 
 
-EXPONENTIALS = {2: "exp2", "e": "exp"}
-"""The language's exponential of each base a declaration states (`Reduction.exponent`)."""
-
-
 DECOUPLED = rules.Rules("decoupled", "reorders", _decoupled(),
                         receipt="docs/design/algebra.md §6.9; tests/test_algebra_derive.py; measured M-IE-1 "
                                 "(the derived attention forward against the hand forms it replaced, GH200: "
@@ -647,8 +654,9 @@ DECOUPLED_RESCALED = rules.Rules("decoupled rescaled", "reorders", _decoupled(re
 PLAIN = _plain()
 
 
-_READINGS = (Term.stepped, Term.merged, Term.finished, Term.held, moment_anchor, moment_hi, moment_scale,
-             *MOMENT_SSA)
+_READINGS = frozenset(map(terms.ref, (Term.stepped, Term.merged, Term.finished, Term.held, moment_anchor,
+                                       moment_hi, moment_scale, *MOMENT_SSA)))
+"""The derivation's readings by constructor (`terms.made_by`): a form that keeps one is no form."""
 
 
 def _priced(region: terms.Region, schedule) -> DagCostModel[cost.Seconds]:
@@ -659,7 +667,7 @@ def _priced(region: terms.Region, schedule) -> DagCostModel[cost.Seconds]:
     timed = cost.model(region, schedule)
 
     def marginal(graph: EGraph, node) -> cost.Seconds:
-        if any(get_callable_args(node, reading) is not None for reading in _READINGS):
+        if terms.made_by(node) in _READINGS:
             return cost.Seconds(Work(), schedule, math.inf)
         return timed.marginal_cost(graph, node)
 
@@ -707,14 +715,18 @@ def context() -> tuple:
     declaration holds (`derive`'s forms, beside the rule sets its numerics admit, `rules.admitted_names`;
     `scan.derive_scan`'s carry splits): forms traced under one abstract
     mesh hold its avals in their literals (a sharded step's bound under a local one's mesh refused to lower),
-    and are priced for one target (`cost.target`), under one run's numerics and one matmul precision, with
-    the extractor oracle on or off (`Passes.checked`), by every registered rule set but those the pass leaves
-    out (`Passes.without`, a receipt's arm, which shares no derivation or recognition with another arm). Not
-    the whole trace context, whose identity-keyed collections (`dew._cache.KERNEL_ROUTES`, `KERNEL_SEEN`) are
-    new in each lowering: every lowering derived again and the cache grew without end."""
-    return (jax.sharding.get_abstract_mesh(), cost.target(), generation.numerics(),
-            jax.config.jax_default_matmul_precision, ALGEBRA.value.checked, ALGEBRA.value.without,
-            ALGEBRA.value.dev)
+    and are priced for one target's pricing facts (`cost.pricing_key`), under one run's numerics and
+    precision, with 64-bit values on or off, and under each of JAX's promotion modes (rank and dtype): what a
+    declaration's trace may read of JAX's numerics, not the device a trace is assumed for (its capacity
+    priced apart, `cost.pricing_key`).
+    The extractor oracle may be on or off (`Passes.checked`), and the pass may leave out a registered set
+    of rules (`Passes.without`, a receipt's arm, which shares no derivation or recognition with another arm).
+    Identity-keyed collections (`dew._cache.KERNEL_ROUTES`, `KERNEL_SEEN`) are not part of this key:
+    they are new in each lowering, which would derive again and grow the cache without end."""
+    return (jax.sharding.get_abstract_mesh(), cost.pricing_key(cost.target()), generation.numerics(),
+            jax.config.jax_default_matmul_precision, jax.config.jax_enable_x64,
+            jax.config.jax_numpy_rank_promotion, jax.config.jax_numpy_dtype_promotion, ALGEBRA.value.checked,
+            ALGEBRA.value.without, ALGEBRA.value.dev)
 
 FORMS_HELD = 64
 """The derived forms one declaration keeps, its least recently traced dropped past them: a process's distinct
@@ -733,10 +745,11 @@ def derive(declaration: Reduction, *, accurate: bool, saturation: program.Satura
                 (EXPONENTIALS[declaration.exponent], declaration.exponential),
                 "rescale": declaration.rescale}
     held: collections.OrderedDict = collections.OrderedDict()
+    classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
 
     def derived_at(keyed: tuple) -> _Forms:
         shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
-        made = _derived(declaration, names, walked_axes, shapes, accurate, saturation)
+        made = _derived(declaration, names, walked_axes, shapes, accurate, saturation, classes)
         kernel_report.record_rewrite(made.report)
         return made
 
@@ -789,7 +802,8 @@ def derive(declaration: Reduction, *, accurate: bool, saturation: program.Satura
                  tuple(_parts_of(value, accumulated, added)
                        for accumulated, added in zip(made.accumulated, made.added, strict=True)))
         steps = [value(form) if part is None else None for part, form in zip(parts, made.steps, strict=True)]
-        taken = (None,) * len(made.steps) if stepped is None else tuple(stepped(tuple(state), parts))
+        taken = ((None,) * len(made.steps) if stepped is None
+                 else tuple(stepped(tuple(state), parts, tuple(steps))))
         stepped = [own if own is not None else made_step if made_step is not None else value(form)
                    for own, made_step, form in zip(taken, steps, made.steps, strict=True)]
         return tuple(stepped) if not outputs else (tuple(stepped), tuple(along))
@@ -842,7 +856,7 @@ def _role(reduction: Term) -> str:
     """A walked reduction's role in the carried state, as the declaration's reduction is made: a maximum's
     `max`, a sum's `sum`, a product's contracting the walked axis `contraction` (each the constructor that
     made it, `terms.reduce_of`)."""
-    if get_callable_args(reduction, Term.dot) is not None:
+    if terms.args_of(reduction, Term.dot) is not None:
         return "contraction"
     found = terms.reduce_of(reduction)
     if found is None or found[0] not in ("max", "sum"):
@@ -850,28 +864,126 @@ def _role(reduction: Term) -> str:
     return found[0]
 
 
-def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
-             shapes: Mapping, accurate: bool, saturation: program.Saturation) -> _Forms:
-    """The forms at one tile's `shapes` (the module's account)."""
-    began = time.perf_counter()
+def _traced(declaration: Reduction, names: tuple[str, ...], shapes: Mapping) -> tuple:
+    """`declaration` traced at one tile's `shapes` (a model's intercepted quantized products not among it: a
+    declaration is the algebra's statement), and its region (`terms.region`)."""
     def named(*values):
         return declaration.function(**dict(zip(names, values, strict=True)))
 
     avals = [jax.ShapeDtypeStruct(*shapes[name]) for name in names]
-    # The declaration is the algebra's statement, no model's products: traced inside a quantized model's
-    # method, a provider's interception would have quantized it, a form no rule writes (row 4858).
+    ranges = {index: declaration.ranges[name] for index, name in enumerate(names)
+              if name in declaration.ranges}
     with jax.disable_jit():
-        closed = jax.make_jaxpr(unintercepted(inlined(named)))(*avals)
-    # The ranges by input, as the region reads them (its constants apart).
-    region = terms.region(closed, {index: declaration.ranges[name] for index, name in enumerate(names)
-                                   if name in declaration.ranges})
-    graph = EGraph()
-    _register(graph, region, closed, names, walked_axes)
+        closed = jax.make_jaxpr(unintercepted(inlined(named, ranges=ranges)))(*avals)
+    return closed, terms.region(closed, ranges)
+
+
+def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
+             shapes: Mapping, accurate: bool, saturation: program.Saturation,
+             classes: collections.OrderedDict | None = None) -> _Forms:
+    """The forms at one tile's `shapes` (the module's account): its class's (`_classed`: the forms derived at
+    the class's canonical sizes, held in `classes` by the class, bound at these), where a caller holds its
+    classes, else stored or derived afresh (`_held`)."""
+    began = time.perf_counter()
+    with recording() as facts:
+        closed, region = _traced(declaration, names, shapes)
+    admitted = rules.admitted(accurate)
+    tile = _traced_tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began,
+                        facts)
+    classed = None if classes is None else _classed(tile, admitted, classes)
+    return classed if classed is not None else _held(tile, admitted)[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Tile:
+    """A declaration traced at one tile (`_derived`): what derives its forms there, stores them, and binds a
+    record over its region."""
+
+    declaration: Reduction
+    names: tuple[str, ...]
+    walked_axes: Mapping[str, int]
+    shapes: Mapping
+    closed: jcore.Jaxpr
+    region: terms.Region
+    accurate: bool
+    saturation: program.Saturation
+    began: float
+    facts: Facts
+    """The facts the tile's trace read (`_facts.recording`): what a class its own sizes seed holds."""
+    traced: tuple[int, int, int]
+    """The region's tables as traced, before a derivation appends to them: its parameters, literals and
+    shapes (`_traced_tile`)."""
+
+    @property
+    def rescaled(self) -> frozenset[str]:
+        """The exponentials a stored rescale may read (`stored._operated`)."""
+        return frozenset() if self.declaration.rescale is None else frozenset(EXPONENTIALS.values())
+
+    def assembled(self, spent: float = 0.0) -> Callable[..., _Forms]:
+        """The forms a record's decoded terms assemble over the region (`_assembled`), timed from the tile's
+        trace less `spent` (a class's canonical derivation the tile waited on, its own report's)."""
+        return functools.partial(_assembled, region=self.region, closed=self.closed,
+                                 walked_leaves=_walked_leaves(self.closed, self.names, self.walked_axes),
+                                 began=self.began + spent)
+
+
+def _traced_tile(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
+                 shapes: Mapping, closed: jcore.Jaxpr, region: terms.Region, accurate: bool,
+                 saturation: program.Saturation, began: float, facts: Facts) -> _Tile:
+    """A tile of `region` as traced (`_Tile`), its tables counted before any derivation appends to them."""
+    return _Tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began, facts,
+                 (len(region.params), len(region.literals), len(region.shapes)))
+
+
+def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict | None]:
+    """The forms at `tile`, stored or derived afresh and stored, and the record the store read or wrote
+    (none where it reads and writes none): the extractor's oracle derives each afresh and reads and writes no
+    store."""
+    declaration, names, shapes = tile.declaration, tile.names, tile.shapes
+    if ALGEBRA.value.checked:
+        return _derived_afresh(declaration, names, tile.walked_axes, tile.closed, tile.region, admitted,
+                               tile.saturation, tile.began), None
+    # Stored across processes, keyed by everything the forms read (`stored.key`), its sets by their names
+    # where the source registers them all (`rules.sourced`). Both derive from the one live set of rules.
+    sourced = [sets.name for sets in admitted]
+    name = None if not rules.sourced(admitted) else stored.key(tile.closed, tile.region, sourced, (
+        names, tuple(sorted(tile.walked_axes.items())),
+        tuple((n, tuple(shapes[n][0]), np.dtype(shapes[n][1]).name) for n in names), tile.accurate,
+        (tile.saturation.growth, tile.saturation.depth), declaration.walked, declaration.exponent,
+        tuple(sorted(declaration.ranges.items())), declaration.exact, declaration.rescale is None, context()))
+    if name is not None and (
+            read := stored.loaded(name, tile.region, tile.assembled(), rescaled=tile.rescaled)) is not None:
+        return read
+    made = _derived_afresh(declaration, names, tile.walked_axes, tile.closed, tile.region, admitted,
+                           tile.saturation, tile.began)
+    if name is None:
+        kernel_report.record_stored("unstorable")
+        return made, None
+    return made, stored.stored(name, made.region, *tile.traced, _encoded(made))
+
+
+def _derived_afresh(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int], closed,
+                    region: terms.Region, admitted: tuple[rules.Rules, ...], saturation: program.Saturation,
+                    began: float) -> _Forms:
+    """The forms of `region`, `declaration` traced (`closed`) at one tile, derived by saturation and
+    extraction (`_derived`'s, where no store holds them), on a fresh e-graph whose rule sets, the ones its
+    saturations run, are declared once a thread (`program.fresh_graph`)."""
     walking = WALKING if declaration.rescale is None else WALKING_SCALED
+    decoupled = DECOUPLED if declaration.rescale is None else DECOUPLED_RESCALED
+    with program.fresh_graph(walking, PLAIN, rules.FACTS, SHAPES, FLOORED, decoupled.ruleset,
+                             *(sets.ruleset for sets in admitted)) as graph:
+        return _derived_on(graph, declaration, names, walked_axes, closed, region, admitted, saturation,
+                           began, walking, decoupled)
+
+
+def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
+                walked_axes: Mapping[str, int], closed, region: terms.Region,
+                admitted: tuple[rules.Rules, ...], saturation: program.Saturation, began: float,
+                walking: Ruleset, decoupled: rules.Rules) -> _Forms:
+    """`_derived_afresh`'s forms, derived on `graph`."""
+    _register(graph, region, closed, names, walked_axes)
     graph.run(walking.saturate())
-    for term in _opaque_locals(graph, region, walking):
-        graph.register(local(term))
-    graph.run(walking.saturate())
+    _register_local_opaques(graph, region, walking)
     graph.run(PLAIN.saturate())
     found = [term for term, _ in region.shapes if _holds(graph, summed(term)) or _holds(graph, peaked(term))]
     reductions = tuple({terms.key(term): term for term in found}.values())
@@ -900,9 +1012,8 @@ def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappin
     _, before = extract.cheapest(graph, declared, cost.model(region, schedule))
     floors = _floors(graph, region, reductions)
     facts = seq(rules.FACTS.saturate(), SHAPES.saturate(), walking.saturate(), FLOORED.saturate())
-    decoupled = DECOUPLED if declaration.rescale is None else DECOUPLED_RESCALED
     _decoupled_through(graph, region, facts, decoupled)
-    saturated = program.saturate(graph, region, (*rules.admitted(accurate), decoupled),
+    saturated = program.saturate(graph, region, (*admitted, decoupled),
                                  saturation, facts)
     # Each step a rule wrote as a mainloop's accumulator or its own addition takes it, its parts extracted
     # with the forms.
@@ -944,17 +1055,305 @@ def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappin
     steps, merges, finished = chosen[:count], chosen[count:2 * count], iter(chosen[2 * count:])
     finishes = tuple(None if term is None or is_along else next(finished)
                      for term, is_along in zip(outputs, along, strict=True))
-    first = len(closed.consts)
-    walked_leaves = frozenset(first + index for index, name in enumerate(names) if name in walked_axes)
-    for form in finishes:
-        if form is not None and _reads_leaves(form) & walked_leaves:
-            raise Refused("an output reads a walked operand outside every walked reduction")
-    for form in merges:
-        if _reads_leaves(form) & walked_leaves:
-            raise Refused("a merge reads a walked operand: no tile is there to read")
+    walked_leaves = _walked_leaves(closed, names, walked_axes)
+    if (unread := _unread(finishes, merges, walked_leaves)) is not None:
+        raise Refused(unread)
     return _Forms(region, reductions, tuple(steps), tuple(merges), finishes, tuple(along), tuple(outputs),
                   walked_leaves, tuple(closed.consts), report, (*accumulated, *extra_pad),
                   (*added, *extra_pad), (*merged, *extra_pad), floors, anchors, scales)
+
+
+def _walked_leaves(closed, names: tuple[str, ...], walked_axes: Mapping[str, int]) -> frozenset[int]:
+    """The region's leaves the walked operands occupy (`_Forms.walked_leaves`), past its captured
+    constants."""
+    first = len(closed.consts)
+    return frozenset(first + index for index, name in enumerate(names) if name in walked_axes)
+
+
+def _unread(finishes: Sequence[Term | None], merges: Sequence[Term],
+            walked_leaves: frozenset[int]) -> str | None:
+    """Why a finish or a merge reads a walked operand, which no tile holds there; None where none does."""
+    if any(form is not None and _reads_leaves(form) & walked_leaves for form in finishes):
+        return "an output reads a walked operand outside every walked reduction"
+    if any(_reads_leaves(form) & walked_leaves for form in merges):
+        return "a merge reads a walked operand: no tile is there to read"
+    return None
+
+
+_TERMS = ("reductions", "steps", "merges", "anchors", "scales")
+"""The forms' fields of terms (`_Forms`), each a tuple of them."""
+_PARTS = ("accumulated", "added", "merged")
+"""The forms' fields of a reduction's mainloop parts (`_Forms`), each a tuple of a part's terms or None."""
+
+
+def _encoded(made: _Forms) -> Callable[..., Mapping[str, object]]:
+    """`made`'s forms as the store writes them (`stored.stored`), given its codec: each term by `term` (its
+    index in the entry's table), a term or None by `maybe`, a value by `value`; its region traced again on
+    reading."""
+    def encoded(*, term: Callable, maybe: Callable, value: Callable) -> Mapping[str, object]:
+        report = made.report
+        return {**{field: [term(form) for form in getattr(made, field)] for field in _TERMS},
+                "finishes": [maybe(form) for form in made.finishes],
+                **{field: [None if part is None else [maybe(form) for form in part]
+                           for part in getattr(made, field)] for field in _PARTS},
+                "floors": [value(floor) for floor in made.floors],
+                "mapped": list(made.mapped),
+                "report": [report.equations, list(report.admitted),
+                           [list(pair) for pair in sorted(report.fired.items())],
+                           list(report.limits), report.iterations, report.nodes, report.limited,
+                           value(report.before), value(report.after)]}
+    return encoded
+
+
+def _assembled(record: Mapping, *, decoded: stored._Decoded, value: Callable, region: terms.Region, closed,
+               walked_leaves: frozenset[int], began: float) -> _Forms:
+    """The forms a stored `record` holds (`stored.loaded`) over `region`, `closed`'s region (its appended
+    parameters, literals and terms already decoded beside it): each form by its term's index, reading only
+    the states its form reads (`decoded`'s sides: a region's term none, a step's, a step's parts' and a
+    finish's the walk's own, a merge's and its factors' either walk's), each count, part's arity and report's
+    field the forms state, a finish for each output a tile's walk finishes (none for a literal or a mapped
+    one) and no finish or merge reading a walked operand (`_unread`, of `walked_leaves`), as a derivation
+    holds them (`ValueError` otherwise); its report the derivation's as stored, reused
+    (`AlgebraReport.reused`), its seconds the reading's."""
+    count = len(record["reductions"]) + len(record["anchors"]) + 2 * len(record["scales"])
+    outputs = len(region.outputs)
+    counts = (len(record["steps"]), len(record["merges"]), *(len(record[field]) for field in _PARTS))
+    if (counts != (count,) * 5 or (len(record["finishes"]), len(record["mapped"])) != (outputs, outputs)
+            or len(record["floors"]) != len(record["reductions"])
+            or not all(isinstance(mapped, bool) and not (mapped and output is None)
+                       for mapped, output in zip(record["mapped"], region.outputs, strict=True))):
+        raise ValueError("an entry whose forms' counts are not its region's")
+    equations, admitted, fired, limits, iterations, nodes, limited, before, after = record["report"]
+    if not (all(isinstance(held, list) for held in (admitted, fired, limits))
+            and all(stored.integral(number) for number in (equations, iterations, nodes, *limits))
+            and len(limits) == 2 and isinstance(limited, bool)
+            and all(isinstance(name, str) for name in admitted)
+            and all(isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
+                    and stored.integral(pair[1]) for pair in fired)):
+        raise ValueError("an entry whose report is not a derivation's")
+    floors = tuple(map(value, record["floors"]))
+    before, after = value(before), value(after)
+    if not all(number is None or isinstance(number, numbers.Real) for number in (*floors, before, after)):
+        raise ValueError("an entry whose floors or costs are not numbers")
+    report = program.AlgebraReport(equations, tuple(admitted), dict(fired), tuple(limits), iterations, nodes,
+                                   limited, before, after, time.perf_counter() - began, reused=True)
+
+    def parts(field: str, sides: tuple[int, ...], arity: int, optional: frozenset[int]) -> tuple:
+        # Each part of a reduction's, None or `arity` terms, the ones `optional` places may be None.
+        made = []
+        for part in record[field]:
+            if part is not None and len(part) != arity:
+                raise ValueError(f"a {field} part of {len(part)} terms, not {arity}")
+            made.append(None if part is None else tuple(
+                decoded.maybe(form, sides=sides) if at in optional else decoded(form, sides=sides)
+                for at, form in enumerate(part)))
+        return tuple(made)
+
+    held = {field: tuple(decoded(form, sides=()) for form in record[field])
+            for field in ("reductions", "anchors", "scales")}
+    merges = tuple(decoded(form, sides=(0, 1)) for form in record["merges"])
+    finishes = tuple(decoded.maybe(form, sides=(0,)) for form in record["finishes"])
+    if any((form is None) != (output is None or mapped)
+           for form, output, mapped in zip(finishes, region.outputs, record["mapped"], strict=True)):
+        raise ValueError("an entry whose finishes are not its outputs'")
+    if (unread := _unread(finishes, merges, walked_leaves)) is not None:
+        raise ValueError(unread)
+    return _Forms(region, held["reductions"], tuple(decoded(form, sides=(0,)) for form in record["steps"]),
+                  merges, finishes, tuple(record["mapped"]), tuple(region.outputs), walked_leaves,
+                  tuple(closed.consts), report, parts("accumulated", (0,), 3, frozenset({0})),
+                  parts("added", (0,), 3, frozenset()), parts("merged", (0, 1), 2, frozenset()),
+                  floors, held["anchors"], held["scales"])
+
+
+SIZED_PARAMETERS = ("shape", "new_sizes", "slice_sizes")
+"""The parameters an equation states extents by (a broadcast's, a reshape's, a dynamic slice's): symbols in a
+class's key (`_shape_of`), and its canonical sizes' mapped to another size of the class (`_classed`); every
+other parameter's value its own."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Shape:
+    """A traced region's structure as a class of its sizes keys it (`_shape_of`): its key, and the extents
+    past one it holds in the order they are first read (each a symbol in the key)."""
+
+    key: Hashable
+    sizes: tuple[int, ...]
+
+
+class Diverged(AssertionError):
+    """A class's forms bound at sizes of it state tables a derivation afresh there does not (`_checked`): the
+    facts its key reads of the sizes (`_shape_of`) do not hold every fact a derivation states of them."""
+
+
+def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
+    """`region`'s structure (`closed`'s, read beside `parts`, held as they are) with each extent past one a
+    symbol, numbered as first read, and what the facts a derivation states read of its sizes beside them:
+    each symbol's power of two (`rules.log2_of`), the order of their values (a table built in it,
+    `program._products`), each reduction's length's power and whether it counts exactly, and each product's
+    contracted length's power and whether it is at most 256 (`program.reduced`, `program.contracted`, the
+    facts' own); every other value its own.
+    Two regions of one key differ in their sizes alone, and a derivation states of each the same facts but
+    for its extents (an extent of none or one its own in the key), each rule reading an extent only as one
+    (equal to another, ordered, its power): forms derived at one compute the declaration at the other
+    (`_classed`). None where the region holds an equation outside the language (whose parameters state
+    what the key does not read), a captured constant no host holds (an outer trace's), or a part a key
+    holds by identity."""
+    if region.opaque or not all(isinstance(const, (np.ndarray, np.generic, bool, int, float))
+                                for const in closed.consts):
+        return None
+    inventory = stored._inventory(region)
+    if inventory is None:
+        return None
+    sizes: dict[int, int] = {}
+
+    def symbol(size) -> int | tuple[str, int]:
+        size = int(size)
+        return size if size < 2 else ("extent", sizes.setdefault(size, len(sizes)))
+
+    table, outputs, opaque, shaped, params = inventory
+    shaped = [[term, [symbol(size) for size in extent]] for term, extent in shaped]
+    params = [(name, {field: (tuple(symbol(size) for size in value)
+                              if field in SIZED_PARAMETERS and value is not None else value)
+                      for field, value in values.items()}) for name, values in params]
+    coarse = [(program.reduced(region, term), program.contracted(region, term)) for term, _ in region.shapes]
+    held = list(sizes)
+    stated = terms.plain_key((
+        table, outputs, opaque, shaped, params, coarse, [max(size - 1, 0).bit_length() for size in held],
+        sorted(range(len(held)), key=held.__getitem__), region.leaves, region.depth, region.equations,
+        [stored.encoded_value(np.asarray(value)) for value in region.literals],
+        [stored.encoded_value(np.asarray(value)) for value in region.literal_outputs],
+        sorted((repr(key), np.dtype(dtype).name) for key, dtype in region.dtypes.items()),
+        sorted((repr(key), repr(held_bound)) for key, held_bound in region.magnitudes.items()),
+        sorted((repr(key), repr(apart)) for key, apart in region.floors.items()),
+        sorted(map(repr, region.nonnegative)), sorted(map(repr, region.unplaced_full_fp32)),
+        [(terms.key(narrow), terms.key(original)) for narrow, original in region.exact_roundtrips],
+        sorted((index, repr(product)) for index, product in region.products.items()),
+        sorted(region.stock.items()), len(closed.jaxpr.constvars),
+        [stored.encoded_value(np.asarray(const)) for const in closed.consts]))
+    return None if stated is None else _Shape((stated, parts), tuple(held))
+
+
+def _canonical(sizes: tuple[int, ...]) -> tuple[int, ...] | None:
+    """The canonical sizes of a class (`_shape_of`'s, of `sizes`, its extents past one): each extent the top
+    of its power of two's range (`2**p`, `p` its `rules.log2_of`), extents of one power apart below it, the
+    largest highest, so their order holds; None where they are more than its range holds. A function of the
+    class alone: every size of it derives at the same sizes, whichever the process derives first."""
+    powers: dict[int, list[int]] = {}
+    for size in sizes:
+        powers.setdefault((size - 1).bit_length(), []).append(size)
+    canonical: dict[int, int] = {}
+    for power, members in powers.items():
+        for rank, size in enumerate(sorted(members, reverse=True)):
+            if (value := (1 << power) - rank) <= 1 << (power - 1):
+                return None
+            canonical[size] = value
+    return tuple(canonical[size] for size in sizes)
+
+
+def _resized(values: Mapping, sizes: Mapping[int, int]) -> dict:
+    """A parameter's `values` with each extent of its sized fields (`SIZED_PARAMETERS`) its size in `sizes`
+    (one past none its own)."""
+    return {field: (tuple(int(size) if int(size) < 2 else sizes[int(size)] for size in value)
+                    if field in SIZED_PARAMETERS and value is not None else value)
+            for field, value in values.items()}
+
+
+def _classed(tile: _Tile, admitted: tuple[rules.Rules, ...], classes: collections.OrderedDict
+             ) -> _Forms | None:
+    """The forms at `tile` its class's canonical sizes hold (`_canonical`), bound over its region as a stored
+    entry's are (`stored.bound`, each appended parameter's extents mapped to its sizes, `_resized`): the same
+    forms for every size of a class however a process came to them, one derivation a class. A class's record
+    is held in `classes` by the class's key (its traced structure and parts, `_shape_of`, `context` among
+    them: never by the canonical sizes alone, whose trace may read what a shape does not), through
+    `_cache.holding`, with the facts its canonical trace read checked where it is taken; a size of a known
+    class traces nothing more, an unknown one derives its class (`_class_record`). A rebound size is held by
+    the oracle to a derivation afresh there (`_checked`). None where the class has no canonical sizes or
+    record; where a set the source does not register is admitted (a set registered at run time states no
+    class's contract, `rules.sourced`)."""
+    if not rules.sourced(admitted):
+        return None
+    parts = (context(), tuple(sets.name for sets in admitted))
+    shaped = _shape_of(tile.closed, tile.region, parts)
+    sizes = None if shaped is None else _canonical(shaped.sizes)
+    if shaped is None or sizes is None:
+        return None
+    # The canonical sizes asked themselves derive in the making, their own forms taken as they are.
+    own: list[_Forms] = []
+    began = time.perf_counter()
+    record = _cache.holding(classes, shaped.key,
+                            lambda: _class_record(tile, admitted, parts, shaped, sizes, own), FORMS_HELD)
+    if own:
+        return own[0]
+    if record is None:
+        return None
+    spent = time.perf_counter() - began
+    back = dict(zip(sizes, shaped.sizes, strict=True))
+    made = stored.bound(record, tile.region, tile.assembled(spent), rescaled=tile.rescaled,
+                        resized=None if sizes == shaped.sizes else functools.partial(_resized, sizes=back))
+    if ALGEBRA.value.checked:
+        _checked(record, back, tile, admitted)
+    return made
+
+
+def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashable, shaped: _Shape,
+                  sizes: tuple[int, ...], own: list[_Forms]) -> dict | None:
+    """A class's record (`stored.record_of`'s, the one the store read or wrote where it did), its forms
+    derived at its canonical `sizes` (`_held`): `tile`'s own where they are its sizes (its forms put in
+    `own`, the facts its trace read recorded as this making's), else the declaration traced there (a probe of
+    sizes no caller asked for: whatever it raises leaves the class to each size's own derivation), held to
+    the class's key and to those sizes, its report recorded as a derivation's and timed apart. None where it
+    does not hold or the codec states no record."""
+    there = tile
+    if sizes == shaped.sizes:
+        replay(tile.facts)
+    else:
+        to = dict(zip(shaped.sizes, sizes, strict=True))
+        shapes = {name: (tuple(int(size) if int(size) < 2 else to[int(size)] for size in shape), dtype)
+                  for name, (shape, dtype) in tile.shapes.items()}
+        began = time.perf_counter()
+        try:
+            # Within the class's making, whose recording holds what this trace reads.
+            closed, region = _traced(tile.declaration, tile.names, shapes)
+        except Exception as untraced:
+            _log.info("a class's canonical sizes do not trace, derived at its own: %s", untraced)
+            return None
+        traced_there = _shape_of(closed, region, parts)
+        if traced_there is None or traced_there.key != shaped.key or traced_there.sizes != sizes:
+            return None
+        there = _traced_tile(tile.declaration, tile.names, tile.walked_axes, shapes, closed, region,
+                             tile.accurate, tile.saturation, began, {})
+    made, record = _held(there, admitted)
+    if there is tile:
+        own.append(made)
+    else:
+        kernel_report.record_rewrite(made.report)
+    if record is not None:
+        return record
+    try:
+        return stored.record_of(made.region, *there.traced, _encoded(made))
+    except stored.Unstated as unstated:
+        _log.info("a class's forms not bound past its canonical sizes: %s", unstated)
+        return None
+
+
+def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
+             admitted: tuple[rules.Rules, ...]) -> None:
+    """The oracle's hold of a class's `record` bound at `tile` (`_classed`'s, its extents mapped by `back`)
+    to a derivation afresh there: the tables it appends are the ones the class's bound (each fact it states
+    of these sizes the one the class's canonical sizes stated, mapped); `Diverged` otherwise."""
+    closed, region = _traced(tile.declaration, tile.names, tile.shapes)
+    traced = (len(region.params), len(region.literals), len(region.shapes))
+    made = _derived_afresh(tile.declaration, tile.names, tile.walked_axes, closed, region, admitted,
+                           tile.saturation, tile.began)
+    try:
+        fresh = stored.record_of(made.region, *traced, _encoded(made))
+    except stored.Unstated as unstated:
+        _log.info("a class's tables not held to a derivation's: %s", unstated)
+        return
+    bound = [stored.encoded_parameter(primitive, _resized(values, back))
+             for primitive, values in map(stored.parameter, record["params"])]
+    if (fresh["params"], fresh["literals"]) != (bound, record["literals"]):
+        raise Diverged(f"a class's tables at {tile.shapes} are not a derivation's there")
 
 
 def _decoupled_through(graph: EGraph, region: terms.Region, facts: Schedule, decoupled: rules.Rules) -> None:
@@ -1004,40 +1403,40 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
 
 
 def _register_param_moves(graph: EGraph, region: terms.Region) -> None:
-    """Register how each parameter in `region.params` moves, inserts, reduces, or contracts axes."""
-    for index, (primitive, params) in enumerate(list(region.params)):
+    """Batch how each parameter in `region.params` moves, inserts, reduces, or contracts axes."""
+    facts = []
+    for index, (primitive, params) in enumerate(region.params):
+        parameter = i64(index)
         declared = terms.OPERATIONS.get(primitive)
         kind = None if declared is None else declared.kind
         if kind in ("binary", "unary", "comparison", "cast"):
-            graph.register(keeps(i64(index)))
+            facts.append(keeps(parameter))
             if primitive is jax.lax.integer_pow_p and params.get("y") == 2:
-                graph.register(is_square(i64(index)))
+                facts.append(is_square(parameter))
         elif primitive is jax.lax.broadcast_in_dim_p:
             dims = tuple(int(d) for d in params["broadcast_dimensions"])
             after = tuple(int(s) for s in params["shape"])
-            for axis, to in enumerate(dims):
-                graph.register(lays(i64(index), i64(axis), i64(to)))
+            facts.extend(lays(parameter, i64(axis), i64(to)) for axis, to in enumerate(dims))
             if dims == tuple(range(len(after))):
-                graph.register(identity_broadcast(i64(index)))
+                facts.append(identity_broadcast(parameter))
             elif len(dims) == len(after) - 1:
                 missing = [axis for axis in range(len(after)) if axis not in dims]
                 if len(missing) == 1 and dims == tuple(p for p in range(len(after)) if p != missing[0]):
-                    graph.register(inserts_axis(i64(index), i64(missing[0])))
+                    facts.append(inserts_axis(parameter, i64(missing[0])))
         elif primitive is jax.lax.transpose_p:
             permutation = list(params["permutation"])
-            for axis in range(len(permutation)):
-                graph.register(lays(i64(index), i64(axis), i64(permutation.index(axis))))
+            facts.extend(lays(parameter, i64(axis), i64(permutation.index(axis)))
+                         for axis in range(len(permutation)))
         elif primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-            for axis, to in _moved(primitive, params, region, index):
-                graph.register(lays(i64(index), i64(axis), i64(to)))
+            facts.extend(lays(parameter, i64(axis), i64(to))
+                         for axis, to in _moved(primitive, params, region, index))
             if primitive is jax.lax.reshape_p and params.get("dimensions") is None:
-                for axis in _inserted_reshape_axes(region, index):
-                    graph.register(inserts_axis(i64(index), i64(axis)))
+                facts.extend(inserts_axis(parameter, i64(axis))
+                             for axis in _inserted_reshape_axes(region, index))
         elif kind == "reduction":
             reduced = {int(axis) for axis in params["axes"]}
-            for axis in range(_rank_before(region, index, reduced)):
-                if axis not in reduced:
-                    graph.register(reduces(i64(index), i64(axis), i64(axis - sum(r < axis for r in reduced))))
+            facts.extend(reduces(parameter, i64(axis), i64(axis - sum(r < axis for r in reduced)))
+                         for axis in range(_rank_before(region, index, reduced)) if axis not in reduced)
         elif kind == "product":
             (left_contracted, right_contracted), (left_batch, right_batch) = params["dimension_numbers"]
             left_rank, right_rank = _dot_ranks(region, index)
@@ -1046,17 +1445,18 @@ def _register_param_moves(graph: EGraph, region: terms.Region) -> None:
             right_free = [axis for axis in range(right_rank) if axis not in right_contracted and
                           axis not in right_batch]
             for position, (left, right) in enumerate(zip(left_batch, right_batch, strict=True)):
-                graph.register(left_of(i64(index), i64(int(left)), i64(position)),
-                               right_of(i64(index), i64(int(right)), i64(position)))
-            for position, axis in enumerate(left_free):
-                graph.register(left_of(i64(index), i64(axis), i64(len(left_batch) + position)))
-            for position, axis in enumerate(right_free):
-                place = len(left_batch) + len(left_free) + position
-                graph.register(right_of(i64(index), i64(axis), i64(place)))
-            for axis in left_contracted:
-                graph.register(contracts_left(i64(index), i64(int(axis))))
-            for axis in right_contracted:
-                graph.register(contracts_right(i64(index), i64(int(axis))))
+                facts.append(left_of(parameter, i64(int(left)), i64(position)))
+                facts.append(right_of(parameter, i64(int(right)), i64(position)))
+            left_at = len(left_batch)
+            right_at = left_at + len(left_free)
+            facts.extend(left_of(parameter, i64(axis), i64(left_at + position))
+                         for position, axis in enumerate(left_free))
+            facts.extend(right_of(parameter, i64(axis), i64(right_at + position))
+                         for position, axis in enumerate(right_free))
+            facts.extend(contracts_left(parameter, i64(int(axis))) for axis in left_contracted)
+            facts.extend(contracts_right(parameter, i64(int(axis))) for axis in right_contracted)
+    if facts:
+        graph.register(*facts)
 
 
 def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes) -> None:
@@ -1109,6 +1509,7 @@ def _least(graph: EGraph, region: terms.Region) -> None:
     may anchor (its own, or one made from it: a broadcast, a difference), one literal a dtype: maxima of two
     dtypes are each corrected by their own, where one value for the whole program refused them."""
     floors: dict[np.dtype, int] = {}
+    facts = []
     for term, _ in region.shapes:
         dtype = region.dtypes.get(terms.key(term))
         if dtype is None or not jnp.issubdtype(dtype, jnp.floating):
@@ -1118,8 +1519,10 @@ def _least(graph: EGraph, region: terms.Region) -> None:
             floors[dtype] = len(region.literals) - 1
             literal = Term.literal(i64(floors[dtype]))
             region.shaped(literal, ())
-            graph.register(set_(rules.shape(literal)).to(Vec[i64]()))
-        graph.register(set_(least(term)).to(i64(floors[dtype])))
+            facts.append(set_(rules.shape(literal)).to(Vec[i64]()))
+        facts.append(set_(least(term)).to(i64(floors[dtype])))
+    if facts:
+        graph.register(*facts)
 
 
 def _inserted_reshape_axes(region: terms.Region, index: int) -> list[int]:
@@ -1127,7 +1530,7 @@ def _inserted_reshape_axes(region: terms.Region, index: int) -> list[int]:
     keeping every other axis in order."""
     pairs = []
     for term, after in region.shapes:
-        if (args := get_callable_args(term, Term.shaped)) is not None and terms.integer(args[2]) == index:
+        if (args := terms.args_of(term, Term.shaped)) is not None and terms.integer(args[2]) == index:
             pairs.append((region.shape(args[0]), tuple(after)))
     if not pairs:
         return []
@@ -1154,7 +1557,7 @@ def _moved(primitive, params, region: terms.Region, index: int) -> list[tuple[in
 def _operand_and_result_shapes(region: terms.Region, index: int):
     """The shapes of the operand and the result of a single-operand term of parameters `index`."""
     for term, extent in region.shapes:
-        args = get_callable_args(term, Term.shaped) or get_callable_args(term, Term.reduce)
+        args = terms.args_of(term, Term.shaped) or terms.args_of(term, Term.reduce)
         if args is not None and terms.integer(args[-1]) == index:
             return region.extents.get(terms.key(args[0])), extent
     return None, None
@@ -1167,19 +1570,18 @@ def _rank_before(region: terms.Region, index: int, reduced: set[int]) -> int:
 
 def _dot_ranks(region: terms.Region, index: int) -> tuple[int, int]:
     for term, _ in region.shapes:
-        args = get_callable_args(term, Term.dot)
+        args = terms.args_of(term, Term.dot)
         if args is not None and terms.integer(args[-1]) == index:
             return len(region.shape(args[0])), len(region.shape(args[1]))
     return 0, 0
 
 
-def _opaque_locals(graph: EGraph, region: terms.Region, walking: Ruleset) -> list[Term]:
+def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Ruleset) -> None:
     """The outputs of equations outside the language (`terms.Opaque`), each over local, unwalked inputs alone:
     local themselves, in program order, so an equation over an earlier one's outputs reads them as local. An
     equation outside the language over a value the walk reads is refused: over a walked value its axis is
     unknown, and over one a walked reduction gave (a total's `log2`) no form computes it from the walk's
     state, where evaluating it from the operands would read them whole."""
-    found = []
     for opaque in region.opaque:
         inputs = [term for term in opaque.inputs if term is not None]
         name = opaque.equation.primitive.name
@@ -1187,11 +1589,10 @@ def _opaque_locals(graph: EGraph, region: terms.Region, walking: Ruleset) -> lis
             raise Refused(f"{name}: an equation outside the language over a walked value")
         if not all(_holds(graph, local(term)) and _holds(graph, unwalked(term)) for term in inputs):
             raise Refused(f"{name}: an equation outside the language over a value a walked reduction gave")
-        for leaf in opaque.outputs:
-            found.append(Term.leaf(i64(leaf)))
-            graph.register(local(Term.leaf(i64(leaf))), unwalked(Term.leaf(i64(leaf))))
-        graph.run(walking.saturate())
-    return found
+        facts = [fact(Term.leaf(i64(leaf))) for leaf in opaque.outputs for fact in (local, unwalked)]
+        if facts:
+            graph.register(*facts)
+            graph.run(walking.saturate())
 
 
 def _lift(graph: EGraph, region: terms.Region, reductions) -> None:
@@ -1199,8 +1600,10 @@ def _lift(graph: EGraph, region: terms.Region, reductions) -> None:
     anchor's to the sum's shape along no axis, a vector's along each of the sum's axes of its extent, of which
     the rules take the one its anchor's lies along (`anchored`). An anchor of more axes has none: its sum's
     correction is no broadcast of these, and the declaration is refused."""
-    anchors = {extent for term, extent in region.shapes if _holds(graph, anchor(term))}
+    # In the region's order, which no size changes (a set's of their extents a hash's).
+    anchors = dict.fromkeys(extent for term, extent in region.shapes if _holds(graph, anchor(term)))
     lifted = set()
+    facts = []
     for reduction in reductions:
         to = region.extents.get(terms.key(reduction))
         if to is None:
@@ -1216,9 +1619,11 @@ def _lift(graph: EGraph, region: terms.Region, reductions) -> None:
                 dimensions = () if at < 0 else (at,)
                 params = {"shape": tuple(to), "broadcast_dimensions": dimensions, "sharding": None}
                 region.params.append((jax.lax.broadcast_in_dim_p, params))
-                graph.register(set_(lifts(Vec[i64](*(i64(size) for size in given)),
-                                          Vec[i64](*(i64(size) for size in to)), i64(at))).to(
+                facts.append(set_(lifts(Vec[i64](*(i64(size) for size in given)),
+                                        Vec[i64](*(i64(size) for size in to)), i64(at))).to(
                     i64(len(region.params) - 1)))
+    if facts:
+        graph.register(*facts)
 
 
 def _walked(graph: EGraph, term: Term) -> bool:
@@ -1247,26 +1652,24 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
               if term is not None and terms.key(term) in places}
 
     def literal_of(term: Term) -> float | None:
-        if (args := get_callable_args(term, Term.literal)) is None:
+        if (args := terms.args_of(term, Term.literal)) is None:
             return None
         value = np.asarray(region.literals[terms.integer(args[0])])
         return value.item() if value.shape == () and np.isfinite(value) else None
 
     for term, _ in region.shapes:
-        for constructor in terms.LANGUAGE:
-            if (args := get_callable_args(term, constructor)) is None:
+        if (args := terms.args_of(term, terms.LANGUAGE_REFS)) is None:
+            continue
+        for child in (arg for arg in args if isinstance(arg, Term)):
+            if (index := places.get(terms.key(child))) is None:
                 continue
-            children = [arg for arg in args if isinstance(arg, Term)]
-            for child in children:
-                if (index := places.get(terms.key(child))) is None:
-                    continue
-                binary = get_callable_args(term, Term.binary)
-                floor = None
-                if binary is not None and terms.text(binary[1]) == "max":
-                    other = binary[2] if terms.key(binary[0]) == terms.key(child) else binary[0]
-                    floor = literal_of(other)
-                if floor is None or floors.setdefault(index, floor) != floor:
-                    barred.add(index)
+            binary = terms.args_of(term, Term.binary)
+            floor = None
+            if binary is not None and terms.text(binary[1]) == "max":
+                other = binary[2] if terms.key(binary[0]) == terms.key(child) else binary[0]
+                floor = literal_of(other)
+            if floor is None or floors.setdefault(index, floor) != floor:
+                barred.add(index)
     held = {index: floor for index, floor in floors.items() if index not in barred}
     classes = {floor: number for number, floor in enumerate(dict.fromkeys(held.values()))}
     for literal, value in enumerate(region.literals):
@@ -1290,10 +1693,9 @@ def _identity(reduction: Term, dtype) -> float:
 def _reads_leaves(form: Term) -> set[int]:
     """The region's leaves `form` reads."""
     return {terms.integer(args[0]) for term in terms.subterms(form)
-            if (args := get_callable_args(term, Term.leaf)) is not None}
+            if (args := terms.args_of(term, Term.leaf)) is not None}
 
 
 def _written(form: Term) -> bool:
     """Whether `form` keeps none of the derivation's readings: a form in the language."""
-    return not any(get_callable_args(term, reading) is not None for term in terms.subterms(form)
-                   for reading in _READINGS)
+    return not any(terms.made_by(term) in _READINGS for term in terms.subterms(form))

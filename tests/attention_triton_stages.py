@@ -13,7 +13,7 @@ atomically).
 import jax
 import jax.numpy as jnp
 import pytest
-from attention_oracle import attention_terms, kept
+from attention_oracle import kept, traced_attention_terms
 from gpu_flow import repeats_bit_for_bit
 from reference_error import assert_as_exact
 from test_attention_mosaic import ON_HOPPER
@@ -85,7 +85,8 @@ def a_prescaled_tritons_backward_is_on_par_and_repeats_on_an_h100(name: str) -> 
     keep = kept(LENGTH, LENGTH, causal=True)
 
     def terms(query, key, value, dout):
-        return tuple(attention_terms(query, key, value, dout, keep, softcap=softcap)[:4])
+        # A program (`traced_attention_terms`), which a GPU tier's prepare compiles ahead.
+        return tuple(traced_attention_terms(query, key, value, dout, keep, softcap=softcap)[:4])
 
     ours = jax.jit(_step(name, implementation))
     assert_as_exact(ours, jax.jit(_step(name, "reference")), _drawn(name), name, seeds=SEEDS, terms=terms)

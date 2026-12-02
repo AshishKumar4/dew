@@ -68,7 +68,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
 from dew.nn import derivatives
-from dew.nn.kernels.templates import across, after_walk, gathered
+from dew.nn.kernels.templates import across, after_walk, gathered, mosaic
 from dew.nn.programs import called
 
 THREAD_AXIS = "wg"
@@ -100,6 +100,10 @@ class Event:
     kind: str
     at: tuple = ()
     argument: object = None
+    covers: "tuple | frozenset[tuple] | None" = dataclasses.field(default=None, compare=False)
+    """The memory a copy writes or a read reads exactly (`_extent`), where `at`, the location its aliasing is
+    read by, states more (`_located` widens a slot's partial slice to the slot): a copy stating none covers
+    nothing (`cp_async_violations`); None where `at` is exact."""
 
 
 class _Interpreter:
@@ -200,11 +204,8 @@ class _Interpreter:
     def scanned(self, params, values) -> list:
         # The scan's operands in its three groups (`ft_in`: consts, carry, stacked), each group's count its
         # leaves'.
-        num_consts, num_carry, _ = (len(jax.tree.leaves(group, is_leaf=lambda leaf: leaf is None))
-                                    for group in params["ft_in"].elts)
-        consts = values[:num_consts]
-        carry = values[num_consts:num_consts + num_carry]
-        stacked = values[num_consts + num_carry:]
+        consts, carry, stacked = map(list, params["ft_in"].update(values).unpack())
+        num_carry = len(carry)
         body = params["jaxpr"]
         for index in range(params["length"]):
             sliced = [None if value is None else value[index] for value in stacked]
@@ -239,14 +240,21 @@ class _Interpreter:
         transforms = jax.tree.unflatten(params["pytree_ref_transforms"], values[count:])
         located = [_located(value, transform) if isinstance(value, Ref) else value
                    for value, transform in zip(values[:count], transforms, strict=True)]
-        # Each operand's abstract value (a ref's shape and dtype as the body takes it), and where it is.
-        read(self, body, [variable.aval for variable in equation.invars[:count]], located)
+
+        def extent_of(index: int) -> "tuple | frozenset[tuple] | None":
+            # The memory ref operand `index`'s view takes exactly (a body writing through it writes no more).
+            return _extent(values[index], transforms[index])
+
+        # Each operand's abstract value (a ref's shape and dtype as the body takes it), where it is, and the
+        # exact extent of the one a reader asks for.
+        read(self, body, [variable.aval for variable in equation.invars[:count]], located, extent_of)
         return [None] * len(equation.outvars)
 
     def scoped(self, params, values) -> list:
+        # Its body's leading inputs its operands (`pallas.run_scoped`), the rest the refs it allocates.
         jaxpr = params["jaxpr"]
         allocated = []
-        for var in jaxpr.invars:
+        for var in jaxpr.invars[len(values):]:
             aval = var.aval
             inner = aval.inner_aval
             barrier = hasattr(inner.dtype, "num_arrivals")
@@ -255,10 +263,15 @@ class _Interpreter:
                                  num_arrivals=inner.dtype.num_arrivals if barrier else 0,
                                  shape=tuple(inner.shape)))
         self.allocated += allocated
-        return self.run(jaxpr, values, allocated)
+        before = len(self.events)
+        found = self.run(jaxpr, [], [*values, *allocated])
+        if any(event.kind.startswith("cp_") for event in self.events[before:]):
+            # A scope its cp.async copies wrote into ends: its allocations' memory no longer its own.
+            self.emit("cp_scope_end", (), frozenset(ref.name for ref in allocated))
+        return found
 
-    def emit(self, kind: str, at: tuple = (), argument=None) -> list:
-        self.events.append(Event(kind, at, argument))
+    def emit(self, kind: str, at: tuple = (), argument=None, covers=None) -> list:
+        self.events.append(Event(kind, at, argument, covers))
         return []
 
 
@@ -269,6 +282,78 @@ def _slot(ref, treedef, leaves) -> "tuple | frozenset[tuple]":
     if treedef is None or (not treedef.num_leaves and not leaves):
         return (ref.name, None)
     return _located(ref, jax.tree_util.tree_unflatten(treedef, list(leaves)))
+
+
+def _slot_extent(ref, treedef, leaves) -> "tuple | frozenset[tuple] | None":
+    """A transformed ref's exact extent (`_extent`), its transforms flattened (`treedef`, `leaves`)."""
+    if ref is None:
+        return None
+    if treedef is None or (not treedef.num_leaves and not leaves):
+        return (ref.name,)
+    return _extent(ref, jax.tree_util.tree_unflatten(treedef, list(leaves)))
+
+
+def _extent(ref, transforms) -> "tuple | frozenset[tuple] | None":
+    """The memory an access through `transforms` touches exactly, where one such tuple states it: the ref,
+    each leading index that is one value, then at most one contiguous range of the next axis,
+    `(start, stop)`, the axes past it whole (a slot's first rows); nothing where it selects none. Each
+    indexer's indices are its view's, composed onto the ref's axes (a view of a slot's first rows, then
+    its third row: the slot's row 2). None where none states it: a gather, a strided or open slice, an
+    index past an axis that moved, or the composed axes no such prefix (an index past a range or past an
+    axis whole); the alias location (`_located`), which widens a partial slice to its prefix, states more."""
+    transforms = list(transforms or ())
+    if any(_selects_none(transform) for transform in transforms):
+        return frozenset()
+    if any(_gathering(transform) for transform in transforms):
+        return None
+    taken: dict[int, int | tuple[int, int]] = {}  # each indexed axis of the ref: one entry, or a range
+    view: list[int] | None = None  # the ref's axes the view's are, in order
+    rank, moved = 0, False
+    for transform in transforms:
+        indices = getattr(transform, "indices", None)
+        if indices is None:
+            moved = moved or _moves_axes(transform)
+            continue
+        shape = getattr(transform, "shape", None)
+        if shape is None:
+            return None
+        if view is None:
+            rank, view = len(shape), list(range(len(shape)))
+        if all(hasattr(index, "start") and index.start is not None and getattr(index, "stride", 1) == 1
+               and int(np.asarray(index.start)) == 0 and index.size == extent
+               for index, extent in zip(indices, shape, strict=True)):
+            # The view taken whole, whatever its rank (a reshaped view read whole): no index of the ref's.
+            continue
+        if len(indices) != len(view):
+            # Indices of another rank than the view's (a transform between reshaped it): unmapped.
+            return None
+        kept = []
+        for axis, index, extent in zip(view, indices, shape, strict=True):
+            sliced = hasattr(index, "start")
+            if index is None or (sliced and (index.start is None or getattr(index, "stride", 1) != 1)):
+                return None
+            start = int(np.asarray(index.start if sliced else index))
+            if sliced and start == 0 and index.size == extent:
+                kept.append(axis)
+                continue
+            if moved:
+                return None
+            offset = taken[axis][0] if isinstance(taken.get(axis), tuple) else 0
+            if sliced:
+                taken[axis] = (offset + start, offset + start + index.size)
+                kept.append(axis)
+            else:
+                taken[axis] = offset + start
+        view = kept
+    found: list = []
+    for axis in range(rank):
+        if axis not in taken:
+            break
+        found.append(taken[axis])
+        if isinstance(taken[axis], tuple):
+            break
+    # An axis indexed past the prefix (past a range, or past one whole): no such tuple states it.
+    return None if len(taken) > len(found) else (ref.name, *found)
 
 
 def _located(ref, transforms) -> "tuple | frozenset[tuple]":
@@ -437,7 +522,13 @@ def _load(self: _Interpreter, equation, values) -> list:
                                                                           "a load's predicate"))):
         return []
     destination = _slot(refs[1], trees[1], leaves[split[1]:split[2]])
-    barrier = _slot(refs[2], trees[2], leaves[split[2]:split[3]]) if refs[2] is not None else ()
+    if refs[2] is None:
+        # A pre-Hopper load's cp.async copy, committed as a group of its own (`LaunchContext.async_copy`),
+        # writing its extent alone (none stated, nothing).
+        written = _slot_extent(refs[1], trees[1], leaves[split[1]:split[2]])
+        self.emit("cp_copy", destination, covers=frozenset() if written is None else written)
+        return self.emit("cp_commit")
+    barrier = _slot(refs[2], trees[2], leaves[split[2]:split[3]])
     return self.emit("load", destination, barrier)
 
 
@@ -464,6 +555,12 @@ def _commit(self: _Interpreter, equation, values) -> list:
     return self.emit("commit")
 
 
+def _cp_wait(self: _Interpreter, equation, values) -> list:
+    """A wait for the thread's cp.async groups (`wait_gmem_to_smem`), its argument the latest committed
+    groups it leaves in flight."""
+    return self.emit("cp_wait", (), equation.params["n"])
+
+
 def _access(kind: str, indexed: int) -> Callable:
     """A ref's access, an event of `kind` at the slot its indexers name, the equation's values from `indexed`
     on: a get's after its ref, a swap's after its ref and the value it writes."""
@@ -474,9 +571,10 @@ def _access(kind: str, indexed: int) -> Callable:
             if tree is None:
                 tree = equation.params["transforms_treedef"]
             at = _slot(ref, tree, values[indexed:])
-            # An empty gather touches nothing: no access.
+            # An empty gather touches nothing: no access. A read states what it reads exactly.
             if at != frozenset():
-                self.emit(kind, at)
+                covers = _slot_extent(ref, tree, values[indexed:]) if kind == "read" else None
+                self.emit(kind, at, covers=covers)
             if kind == "read" and ref.value is not None:
                 # A known operand's read, through its transforms as JAX's state discharge reads one.
                 transforms = jax.tree_util.tree_unflatten(tree, values[indexed:])
@@ -598,24 +696,26 @@ SYNC: dict[str, Callable] = {
     "async_copy_smem_to_tmem": _tmem_copy, "async_store_tmem": _tmem_store, "async_load": _tmem_load,
     "wait_load_tmem": _tmem_load_wait, "commit_tmem": _tmem_commit, "copy_gmem_to_smem": _load,
     "copy_smem_to_gmem": _store, "commit_group": _store_group, "wait_smem_to_gmem": _store_wait,
-    "commit_smem": _commit,
+    "commit_smem": _commit, "wait_gmem_to_smem": _cp_wait,
     "get": _access("read", 1), "load": _access("read", 1), "swap": _access("write", 2),
     "wgmma": _product, "wgmma_ref": _wgmma_product, "wgmma_wait": _product_wait,
 }
 """Each primitive of the toolkit's synchronization and shared memory, as an `Event`."""
 
 
-def _initialized(self: _Interpreter, body: gathered.Initialized, values, located) -> None:
+def _initialized(self: _Interpreter, body: gathered.Initialized, values, located, extent_of) -> None:
+    del extent_of
     (barriers,) = located
     self.initialized[barriers[0]] = body.arrivals
 
 
-def _waited(self: _Interpreter, body: gathered.Waited, values, located) -> None:
+def _waited(self: _Interpreter, body: gathered.Waited, values, located, extent_of) -> None:
+    del extent_of
     barrier, rotation = located
     self.emit("wait", barrier, int(np.asarray(_governing(rotation, "a wait's phase"))))
 
 
-def _gathers(self: _Interpreter, body: gathered.Gathers, values, located) -> None:
+def _gathers(self: _Interpreter, body: gathered.Gathers, values, located, extent_of) -> None:
     """A load warp's gathers of a step (`gathered.Gathers`): the first warp's arrival expecting every tile's
     copy, and a copy of each tile the warp issues into its part of the slot, each completing its bytes at
     the slot's barrier; read a step ahead (`body.ahead`), its tiles' entries read where its lowered loads
@@ -623,6 +723,7 @@ def _gathers(self: _Interpreter, body: gathered.Gathers, values, located) -> Non
     the load's next body (`_filled`).
     The warp's lanes are its one program: the body's warp syncs, which make a lane's fill seen by the
     others, are its own statement, not an event."""
+    del extent_of
     _, _, slot, barrier, _, *ahead = located
     # The slot's tiles: its leading axis as its allocation stages it (`swizzling.swizzle_transforms`'
     # `TILE_ROWS`-row tiles), the memref's the body reads.
@@ -837,12 +938,13 @@ def _derives(value, memory) -> bool:
     return False
 
 
-def _started(self: _Interpreter, body: gathered.Started, values, located) -> None:
+def _started(self: _Interpreter, body: gathered.Started, values, located, extent_of) -> None:
     """A load warp's start of its step's entries (`gathered.Started`, every ring's before its one drain and
     any ring's gathers), its events its lowered ops' (`_lowered`): a tile's first step its own fill of them,
     one asynchronous write of the half its copies' addresses take. Each start is the warp's next logical
     step over the entries (`entry_steps`), which its fills and reads carry (base review 571a5ee10 F2: a read
     of a parity a stale step filled passed)."""
+    del extent_of
     entries, _, parity, held = located
     parity, held = (int(np.asarray(_governing(value, "an entry's parity"))) for value in (parity, held))
     key = (entries[0], body.share[0])
@@ -853,32 +955,34 @@ def _started(self: _Interpreter, body: gathered.Started, values, located) -> Non
     _entry_events(self, _lowered(body, values, {2: parity, 3: held}), entries[0], body.share[0], step)
 
 
-def _drain(self: _Interpreter, body: gathered.Drained, values, located) -> None:
+def _drain(self: _Interpreter, body: gathered.Drained, values, located, extent_of) -> None:
     """A load warp's one drain of its entries' fills for a step (`gathered.Drained`), its wait its lowered
     op's, with the groups it leaves in flight (`fill_wait`), where its `needed` takes its branch."""
+    del extent_of
     (needed,) = located
     needed = int(np.asarray(_governing(needed, "a drain's need")))
     for kind, argument in _lowered(body, values, {0: needed}):
         self.emit(kind, (), argument)
 
 
-def _unsynchronized(self: _Interpreter, body, values, located) -> None:
+def _unsynchronized(self: _Interpreter, body, values, located, extent_of) -> None:
     """A body of no synchronization: a register's move between lanes (`across.LaneZero`, a shuffle)."""
-    del self, body, values, located
+    del self, body, values, located, extent_of
 
 
-def _scale_smem(self: _Interpreter, body: across.ScaleSmem, values, located) -> None:
+def _scale_smem(self: _Interpreter, body: across.ScaleSmem, values, located, extent_of) -> None:
     """In-place SMEM query scaling (`across.ScaleSmem`): reads and overwrites the query stage."""
-    del body, values
+    del body, values, extent_of
     (slot,) = located
     self.emit("read", slot)
     self.emit("write", slot)
 
 
-def _filled(self: _Interpreter, body: gathered.Filled, values, located) -> None:
+def _filled(self: _Interpreter, body: gathered.Filled, values, located, extent_of) -> None:
     """A load warp's fill of its next step's entries (`gathered.Filled`, where the walk has a next step), its
     events its lowered ops' (`_lowered`): one asynchronous write of the parity it fills, its tiles' all, a
     cp.async group the next step awaits, tagged with that step (`entry_steps`)."""
+    del extent_of
     entries, _, parity = located
     parity = int(np.asarray(_governing(parity, "an entry's parity")))
     events = _lowered(body, values, {2: parity})
@@ -898,10 +1002,27 @@ def _entry_events(self: _Interpreter, events: list, entries, warp: int, step: in
             self.emit(kind, (entries, argument, warp), ("filled", step))
 
 
+def _row_copies(self: _Interpreter, body: gathered.RowCopies, values, located, extent_of) -> None:
+    """A warpgroup's cp.async copies of a slot's rows (`gathered.RowCopies`): copies into its slot, every row
+    of the view it takes (its extent, nothing where none states it), in the thread's open group."""
+    del body, values
+    written = extent_of(2)
+    self.emit("cp_copy", located[2], covers=frozenset() if written is None else written)
+
+
+def _commit_group(self: _Interpreter, body: gathered.CommitGroup, values, located, extent_of) -> None:
+    """A commit of the thread's open cp.async group (`gathered.CommitGroup`), empty where no copy is open."""
+    del body, values, located, extent_of
+    self.emit("cp_commit")
+
+
 INLINED: dict[type, Callable] = {gathered.Initialized: _initialized, gathered.Waited: _waited,
                                  gathered.Gathers: _gathers, gathered.Started: _started,
                                  gathered.Drained: _drain, gathered.Filled: _filled,
-                                 across.LaneZero: _unsynchronized, across.ScaleSmem: _scale_smem}
+                                 across.LaneZero: _unsynchronized, across.ScaleSmem: _scale_smem,
+                                 gathered.RowCopies: _row_copies, gathered.CommitGroup: _commit_group,
+                                 # One program a warpgroup orders its own threads already.
+                                 mosaic.WarpgroupBarrier: _unsynchronized}
 """Each inlined body a checked kernel takes (`plgpu.inline_mgpu`'s function, by its type), as the `Event`s
 its fields and its operands state: the arrivals a phase of the barriers a gathered ring initializes, its
 parity waits at a turn's rotation, and its load warps' gathers. A body of no synchronization (a fence, a
@@ -934,6 +1055,50 @@ def programs(kernel: Callable, *operands, threads: int, launch: int = 0, rare: b
         arrivals.update({ref.name: ref.num_arrivals for ref in interpreter.allocated if ref.barrier})
         arrivals.update(interpreter.initialized)
     return found, arrivals
+
+
+def cp_async_violations(program: list[Event]) -> list[str]:
+    """One warpgroup's program's violations of cp.async's semantics (PTX ISA, `cp.async.commit_group`,
+    `cp.async.wait_group`): a copy pending in the thread's open group until a commit closes it, a wait
+    retiring every committed group but its latest `n`, its copies' bytes landed then. Each in program order:
+    a copy into memory another pending copy writes (either's bytes may land last); a read or write of memory
+    a pending copy writes (its bytes may land after); a read of a copied ring's memory the landed copies do
+    not write whole (a slot never filled, or one part of it: each block it reads, exactly where its extent
+    is known, within one landed copy's extent, `_holds`, so a read the parts' copies cover only together is
+    refused, as no walk reads); and a scope's end with a copy pending into its allocations (its memory
+    another's next). Coverage is read by extents (`Event.covers`), a pending copy's hazards by extents where
+    both events state theirs, else by alias locations (`Event.at`, `_shares`): a copy of a slot's first rows
+    shares its slot's location but writes those rows alone, and one of its last rows beside it no clash."""
+    copied = {block[0] for event in program if event.kind == "cp_copy" for block in _each(event.at)}
+    open_copies: list[Event] = []
+    groups: list[list[Event]] = []
+    landed: list = []
+    found = []
+    for index, event in enumerate(program):
+        pending = [copy for group in groups for copy in group] + open_copies
+        if event.kind == "cp_copy":
+            if clashing := [copy.at for copy in pending if _shares(copy, event)]:
+                found.append(f"event {index}: a copy into {event.at} while copies into {clashing} are "
+                             "pending")
+            open_copies.append(event)
+        elif event.kind == "cp_commit":
+            groups.append(open_copies)
+            open_copies = []
+        elif event.kind == "cp_wait":
+            retired = max(0, len(groups) - int(event.argument))
+            landed += [_touched(copy) for group in groups[:retired] for copy in group]
+            del groups[:retired]
+        elif event.kind in ("read", "write") and any(_shares(copy, event) for copy in pending):
+            found.append(f"event {index}: a {event.kind} of {event.at} while a copy into it is pending")
+        elif (event.kind == "read" and {block[0] for block in _each(event.at)} & copied
+              and not all(any(_holds(written, block) for written in landed)
+                          for block in _each(_touched(event)))):
+            found.append(f"event {index}: a read of {event.at}, which no landed copy wrote whole")
+        elif event.kind == "cp_scope_end":
+            if left := [copy.at for copy in pending
+                        if {block[0] for block in _each(copy.at)} & event.argument]:
+                found.append(f"event {index}: its scope ends with copies pending into {left}")
+    return found
 
 
 def _bodies(jaxpr: jcore.Jaxpr) -> Iterator[jcore.ClosedJaxpr]:
@@ -1546,6 +1711,49 @@ def _overlaps(one: "tuple | frozenset[tuple]", other: "tuple | frozenset[tuple]"
     return bool(one) and bool(other) and one[0] == other[0] and all(
         mine is None or theirs is None or mine == theirs
         for mine, theirs in itertools.zip_longest(one[1:], other[1:]))
+
+
+def _span(item: "int | tuple[int, int]") -> tuple[int, int]:
+    """An extent's item (`_extent`) as the entries it spans: an index one, a range its own."""
+    return item if isinstance(item, tuple) else (item, item + 1)
+
+
+def _holds(outer: "tuple | frozenset[tuple]", inner: tuple) -> bool:
+    """Whether the extent `outer` (`_extent`) holds all of the block `inner`, an extent too: one of its
+    blocks the same ref, each of its items spanning `inner`'s on that axis, none past them (the rest
+    whole)."""
+    def within(block: tuple) -> bool:
+        return (block[0] == inner[0] and len(block) <= len(inner)
+                and all(_span(mine)[0] <= _span(theirs)[0] and _span(theirs)[1] <= _span(mine)[1]
+                        for mine, theirs in zip(block[1:], inner[1:], strict=False)))
+
+    return any(within(block) for block in _each(outer))
+
+
+def _shares(copy: Event, event: Event) -> bool:
+    """Whether a pending `copy` and `event` (a copy, a read or a write) may touch one entry
+    (`cp_async_violations`): by the extents both state exactly (`Event.covers`), their spans meeting on every
+    axis both index (a slot's rows 0:8 and 8:16 apart); by their alias locations (`_overlaps`) where either
+    states none, a copy's empty one (none stated) among them."""
+    mine, theirs = copy.covers, event.covers
+    if not mine or not theirs:
+        return _overlaps(copy.at, event.at)
+    return any(one[0] == other[0] and all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
+                                          for a, b in zip(one[1:], other[1:], strict=False))
+               for one in _each(mine) for other in _each(theirs))
+
+
+def _touched(event: Event) -> "tuple | frozenset[tuple]":
+    """The extent `event` touches: its own where it states one (`Event.covers`), else its location's
+    (`_exact`)."""
+    return _exact(event.at) if event.covers is None else event.covers
+
+
+def _exact(location: "tuple | frozenset[tuple]") -> "tuple | frozenset[tuple]":
+    """A location (`_located`) as an extent (`_extent`): a ref's whole, `(ref, None)`, its ref alone."""
+    if isinstance(location, frozenset):
+        return frozenset(_exact(block) for block in location)
+    return location[:1] if location[1:] == (None,) else location
 
 
 def _each(location: "tuple | frozenset[tuple]") -> "tuple | frozenset[tuple]":

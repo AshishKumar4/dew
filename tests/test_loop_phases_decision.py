@@ -6,6 +6,7 @@ block [1, 3) run once in the first and twice in the second (`DecoderRunConfig.pa
 
 import csv
 import dataclasses
+import functools
 import itertools
 import json
 from pathlib import Path
@@ -21,6 +22,7 @@ from dew.config import ModelConfig
 from dew.data import Files, Loading, Phase, Steps, phases
 from dew.decision import Decide, decisions
 from dew.decision.config import DecisionRunConfig, RowBudgets
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 
 QWEN35 = Path(__file__).parent / "fixtures" / "hf" / "qwen35-native-tiny"
@@ -65,7 +67,8 @@ LOOP = Loop(STEPS[-1], step_norm=False, layers=(1, 3), implicit=True)
 def run(root: Path, steps, data, loop: Loop = LOOP) -> DecisionRunConfig:
     del root
     return DecisionRunConfig(pretrained=str(QWEN35),
-                             model=ModelConfig("causal_transformer", {"dtype": "float32"}),
+                             model=ModelConfig(
+                                 functools.partial(CausalTransformer, dtype="float32")),
                              rows=RowBudgets(max_len=MAX_LEN),
                              data=data, validation=None, loop=loop, passes=steps)
 
@@ -149,6 +152,63 @@ def test_a_decision_run_whose_passes_grow_by_phase_resumes_as_one(tmp_path):
     loaded = Decide.from_run(str(tmp_path / "runs" / "stopped"))
     assert loaded.model.backbone.loop.steps == STEPS[-1]
 
+
+@pytest.mark.parametrize("predating", [False, True], ids=["recorded", "predating"])
+def test_a_configured_run_resumed_with_a_phase_appended_goes_on(tmp_path, predating):
+    """A configured run's record holds its passes over the phases its checkpoint trained alone (its
+    training record, `RunConfig.check_resume`): stopped inside its first phase and resumed onto data with a
+    phase appended, the phases after the first counted otherwise, it goes on; one changing the first
+    phase's count is refused, its record left as it was (train 1504's F3: the whole tuple compared, an append
+    refused; its review: refused after the record was replaced). A checkpoint whose training record holds
+    no passes of its phases (`predating`: one a Dew wrote before it recorded them) holds the run to its
+    record's count of each phase it named, the appended phase free: one changing the second phase's count
+    is refused, its record left as it was, and so is one of the checkpoint its resume writes (train 1519's
+    P-F2: it went on, its record replaced; its review: the resume's own checkpoint recorded the first phase
+    alone)."""
+    trained(run(tmp_path, STEPS, phased(tmp_path)), tmp_path, "stopped",
+            trainer={"steps": 1, "checkpoint_every": 1})
+    if predating:
+        for written in (tmp_path / "runs" / "stopped").rglob("_CHECKPOINT_METADATA"):
+            metadata = json.loads(written.read_text())
+            del metadata["custom_metadata"]["training"]["phase_passes"]
+            written.write_text(json.dumps(metadata))
+    appended = phases(Phase(asked(tickets(tmp_path, "first", "billing")), Steps(PHASE)),
+                      Phase(asked(tickets(tmp_path, "second", "sales")), Steps(4)),
+                      Phase(asked(tickets(tmp_path, "third", "technical"))))
+    (record,) = (tmp_path / "runs").rglob("run.json")
+    saved = record.read_text()
+    refused, counted = ((1, 1, 2), (1, 2, 2)) if predating else ((2, 2, 2), (1, 1, 2))
+    with pytest.raises(ValueError):
+        trained(run(tmp_path, refused, appended), tmp_path, "stopped",
+                trainer={"steps": 2, "checkpoint_every": 1})
+    # Refused before the run's record is replaced: the record resumes its checkpoint still (its review).
+    assert record.read_text() == saved
+    resumed, _ = trained(run(tmp_path, counted, appended), tmp_path, "stopped",
+                         trainer={"steps": 2, "checkpoint_every": 1})
+    assert int(resumed.step) == 2
+    if predating:
+        with pytest.raises(ValueError):
+            trained(run(tmp_path, refused, appended), tmp_path, "stopped",
+                    trainer={"steps": 3, "checkpoint_every": 1})
+
+
+
+def test_a_configured_run_saved_before_its_first_step_resumes_under_other_counts(tmp_path):
+    """A configured run saved before its first step (`steps` 0, its final checkpoint) trained no phase: its
+    checkpoint, one a Dew wrote before checkpoints recorded their phases' passes, binds no count, so a resume
+    under other counts goes on (train 1529's P-F2: its run's counts were read as the phases it trained, and
+    the resume was refused)."""
+    trained(run(tmp_path, STEPS, phased(tmp_path)), tmp_path, "unstepped",
+            trainer={"steps": 0, "checkpoint_final": True})
+    saved = list((tmp_path / "runs" / "unstepped").rglob("_CHECKPOINT_METADATA"))
+    assert saved, "the run saved no checkpoint of its step 0"
+    for written in saved:
+        metadata = json.loads(written.read_text())
+        del metadata["custom_metadata"]["training"]["phase_passes"]
+        written.write_text(json.dumps(metadata))
+    resumed, _ = trained(run(tmp_path, (2, 2), phased(tmp_path)), tmp_path, "unstepped",
+                         trainer={"steps": 1, "checkpoint_every": 1})
+    assert int(resumed.step) == 1
 
 def test_a_phased_run_with_a_theta_per_pass_keeps_its_rows_through_its_phases_and_resumes(tmp_path):
     """The phased run with a θ per later pass (`Loop.theta_passes`, rows for its largest count): its θ
@@ -269,7 +329,7 @@ def test_each_phases_step_of_the_decision_run_is_a_fixed_count_runs_step_and_cou
         readied, loader, _, _, _ = prepared.run.readied(prepared.objective, prepared.dataset, None, (), name)
         trainer = readied.built(prepared.objective, readied.trainer.mesh, None)
         # Its optimizer built over the run's length, as `fit` builds it.
-        trainer.scheduled(settings.horizon.steps)
+        trainer._horizon(settings.horizon.steps)
         return trainer, loader
 
     stepping, loader = built(STEPS, phased(tmp_path), "phased")

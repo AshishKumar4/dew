@@ -28,6 +28,7 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_portable,
     attention_triton,
+    band,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.parity import FEWEST_SEEDS
@@ -294,12 +295,21 @@ def test_a_query_that_sees_no_key_reads_zero_and_a_sink_keeps_its_share():
 SCORE_HOOKS = {"none": (), "softcap": ("softcap",), "sinks": ("sinks",), "alibi": ("alibi",),
                "temperature": ("temperature",), "key-bias": ("key",), "tile-bias": ("tile",),
                "resumed": ("resumed",), "custom-vjp": ("custom",), "row-indexed": ("indexed",),
-               "softcap-sinks-alibi": ("softcap", "sinks", "alibi")}
+               "softcap-sinks-alibi": ("softcap", "sinks", "alibi"), "band-bias": ("band",)}
 """The score hooks the backward differentiates, each kind of parameter among them: ALiBi's slopes a
 head's, a query's temperature (divided by, so padding's zeros would be infinite slopes), a per-key bias,
 a dense bias, a softcap through a `jax.custom_vjp` (which forward-mode differentiation refuses), a bias
-indexed off the query's coordinates' column (which reads them at their tile rank); and the softmax's
-initial state as sinks or as a resumed partial."""
+indexed off the query's coordinates' column (which reads them at their tile rank), a band of keys about each
+query (`template.Kind.BAND`: a row's every key within its band, another's past it, `BAND_ORIGINS`); and the
+softmax's initial state as sinks or as a resumed partial."""
+
+BAND_EXTENT = 1
+"""A band side's extent in the hooks' draws: its band `band.band_width(1)`, 1024 columns, every key of a
+call of the hooks' geometry within it at an origin of -256."""
+
+BAND_ORIGINS = (-256, -1024)
+"""Each row's band origin in the hooks' draws (the key its column 0 is, a whole `band.BAND_ALIGN`): the first
+row's band holds every key, the second's none, so the step reads and writes it at its column and past it."""
 
 
 @jax.custom_vjp
@@ -340,6 +350,9 @@ def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *,
                                      ("query", template.Kind.QUERY), ("key", template.Kind.KEY),
                                      ("tile", template.Kind.TILE))
              if name in names]
+    if "band" in names:
+        # Its values, then its origins, the QUERY side after it (`template.Kind.BAND`).
+        kinds += [template.Kind.BAND, template.Kind.QUERY]
 
     def base_score_mod(s, q_pos, k_pos, *values):
         values = list(values)
@@ -352,6 +365,8 @@ def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *,
         if "temperature" in names:
             s = s / values.pop(0).astype(s.dtype)
         for _ in range(("query" in names) + ("key" in names) + ("tile" in names)):
+            s = s + values.pop(0).astype(s.dtype)
+        if "band" in names:
             s = s + values.pop(0).astype(s.dtype)
         return s
 
@@ -374,6 +389,11 @@ def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *,
             params.append(jax.random.normal(streams[1], (rows, heads, keys)))
         if "tile" in names:
             params.append(jax.random.normal(streams[2], (rows, heads, queries, keys)))
+        if "band" in names:
+            params.append(jax.random.normal(jax.random.fold_in(streams[2], 1),
+                                            (rows, heads, queries, band.band_width(BAND_EXTENT))))
+            origins = jnp.asarray([BAND_ORIGINS[row % len(BAND_ORIGINS)] for row in range(rows)], jnp.int32)
+            params.append(jnp.broadcast_to(origins[:, None, None], (rows, 1, queries)))
         initial = None
         if "sinks" in names:
             initial = template.sinks(jnp.asarray(SINKS[:heads], jnp.float32), rows, queries, value_width)
@@ -383,9 +403,16 @@ def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *,
             initial = template.Initial(jax.random.normal(streams[5], (rows, heads, queries)), total, acc)
         return tuple(params), initial
 
-    scored = {"softcap", "custom", "indexed", "alibi", "temperature", "query", "key", "tile"}
+    scored = {"softcap", "custom", "indexed", "alibi", "temperature", "query", "key", "tile", "band"}
     scoring = bool(scored & set(names))
     return (score_mod if scoring else None), tuple(kinds), draw
+
+
+def floating(grads: tuple, params: tuple) -> tuple:
+    """`grads` of the hook parameters `params` that are floating, the ones a gradient is taken along: an
+    integer parameter's (a band's origins, `template.Kind.BAND`) is none, `float0` to `jax.vjp`."""
+    return tuple(grad for grad, param in zip(grads, params, strict=True)
+                 if jnp.issubdtype(param.dtype, jnp.floating))
 
 
 def joint(config: attention_triton.Tiles, dkv_config: attention_triton.Tiles | None = None):
@@ -434,7 +461,7 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
             with tuning.pinned({attention_triton.TritonBackward: joint(config, dkv_config)}):
                 grads = attention_triton.backward(query, key, value, spans, hooked(params, initial), dout,
                                                   natural=natural, accurate=accurate, interpret=not ON_GPU)
-        return grads.query, grads.key, grads.value, grads.score_params, grads.initial
+        return grads.query, grads.key, grads.value, floating(grads.score_params, params), grads.initial
 
     def ours(*inputs):
         spans = template.spans(queries, keys, ROWS, **arguments(case))
@@ -447,7 +474,8 @@ def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int 
             return template.reference(query, key, value, spans, hooked(params, initial))
 
         _, pull = jax.vjp(attend, query, key, value, params, initial)
-        return dict.fromkeys(map(str, configs), pull(dout.astype(query.dtype)))
+        dq, dk, dv, dparams, dinitial = pull(dout.astype(query.dtype))
+        return dict.fromkeys(map(str, configs), (dq, dk, dv, floating(dparams, params), dinitial))
     assert_as_exact(jax.jit(ours), jax.jit(xla), draw,
                     f"{mainloop} backward {case} {names} {jnp.dtype(dtype).name} {list(configs)} "
                     f"{width}/{value_width} natural {natural} accurate {accurate}",
@@ -609,13 +637,14 @@ def test_an_output_hook_of_the_call_s_own_width_keys_and_runs():
                     seeds=SEEDS)
 
 
-def _check_zero_qkv_dv(draw, label: str, *, tokens: int, chunk: int | None = None) -> None:
-    """Check Triton backward's `dV` over equal zero Q/K/V against `template.reference`."""
+def _check_zero_qkv_dv(draw, label: str, *, tokens: int, chunk: int | None = None,
+                       interpret: bool = not ON_GPU) -> None:
+    """Check Triton backward's `dV` over equal zero Q/K/V against `template.reference`, interpreted or not."""
     def ours(zeros, dout):
         spans = template.spans(tokens, tokens, 1, chunk=chunk)
         with tuning.pinned({attention_triton.TritonBackward: joint(PINNED[0])}):
             return attention_triton.backward(zeros, zeros, zeros, spans, None, dout, scale=1.0,
-                                             interpret=not ON_GPU).value
+                                             interpret=interpret).value
 
     def theirs(zeros, dout):
         spans = template.spans(tokens, tokens, 1, chunk=chunk)
@@ -625,14 +654,17 @@ def _check_zero_qkv_dv(draw, label: str, *, tokens: int, chunk: int | None = Non
     assert_as_exact(jax.jit(ours), jax.jit(theirs), draw, label, seeds=8)
 
 
-def test_many_fp16_cotangents_too_small_once_normalized_still_sum_into_dv():
+@pytest.mark.parametrize("interpret", [
+    pytest.param(True, marks=pytest.mark.cpu(reason="interpreted on the CPU lane"), id="interpreted"),
+    pytest.param(False, marks=pytest.mark.gpu(reason="native on a GPU"), id="native")])
+def test_many_fp16_cotangents_too_small_once_normalized_still_sum_into_dv(interpret):
     """fp16, 32 queries over 32 equal keys, every output cotangent 2^-24: each query's share 2^-29 of
     every value is below fp16's least subnormal, yet their 32 sum to dV = 2^-24, as the reference's
-    derivative gives."""
+    derivative gives; interpreted on the CPU lane and natively on a GPU (its fp16 arithmetic the device's)."""
     def draw(_seed: int):
         return np.zeros((1, 32, 1, 1), np.float16), np.full((1, 32, 1, 1), 2.0 ** -24, np.float16)
 
-    _check_zero_qkv_dv(draw, "many small fp16 cotangents", tokens=32)
+    _check_zero_qkv_dv(draw, "many small fp16 cotangents", tokens=32, interpret=interpret)
 
 @pytest.mark.parametrize("dtype", attention_triton.DTYPES, ids=DTYPE_IDS)
 def test_cotangents_that_cancel_across_a_key_cancel_within_the_sums_bound(dtype):
@@ -768,11 +800,12 @@ def test_the_backward_is_on_par_at_head_widths_padded_to_powers_of_two(width, va
 @pytest.mark.parametrize("case", IRREGULAR)
 def test_the_backward_walks_many_key_tiles(case):
     """The irregular calls (`IRREGULAR`) at 32-key tiles, a softcap, sinks and ALiBi, fp32: the first
-    pass's maximum and anchor move across key tiles. Interpreted on CPU at 32-key tiles, `(97, 129)` walks
-    4 irregular query tiles over 5 irregular key tiles (full, diagonal, skipped, and 1-element remainder
-    tiles) across all 64 draws within the train CI wall budget (row 10133); on GPU, the full `IRREGULAR`
-    shape runs."""
-    call = IRREGULAR[case] if ON_GPU else {**IRREGULAR[case], "shape": (97, 129)}
+    pass's maximum and anchor move across key tiles. At `(97, 129)` it walks 4 irregular query tiles over 5
+    irregular key tiles (full, diagonal, skipped, and 1-element remainder tiles), interpreted on a CPU
+    across all 64 draws within the train CI wall budget (row 10133), and on a GPU too: an A100 tier's
+    prepare compiling it at the full `IRREGULAR` shape stalled past its 6770 s deadline inside XLA's compile
+    (rows 13581-13583)."""
+    call = {**IRREGULAR[case], "shape": (97, 129)}
     check_backward(call, SCORE_HOOKS["softcap-sinks-alibi"], jnp.float32, PINNED[0])
 
 
@@ -1399,8 +1432,12 @@ def test_common_triton_forward_lowering_isolates_scaled_op():
 
 
 @pytest.mark.compiles_at_run(reason="runs the Triton forward on its GPU, judged bit for bit, no check-1 site")
-def test_triton_forward_settles_interior_and_overflow_midpoints():
-    """`attention_triton.forward` retains full single-rounding (`narrowing_settled`) on 16-bit outputs:
+@pytest.mark.parametrize("interpret", [
+    pytest.param(True, marks=pytest.mark.cpu(reason="interpreted on the CPU lane"), id="interpreted"),
+    pytest.param(False, marks=pytest.mark.gpu(reason="native on a GPU"), id="native")])
+def test_triton_forward_settles_interior_and_overflow_midpoints(interpret):
+    """`attention_triton.forward` retains full single-rounding (`narrowing_settled`) on 16-bit outputs,
+    interpreted on the CPU lane and natively on a GPU (its BF16/FP16 conversions the device's own):
     settling both finite interior BF16 midpoints (`denom = 1 + 2^-23`, `acc = 1 + 3/256 + 2^-23` ->
     `1 + 1/128`, not double-rounded `1 + 2/128`) and BF16/FP16 overflow midpoints whose fp32 quotient lands
     on the midpoint while the exact quotient lies below it (`max`, not `inf`)."""
@@ -1434,7 +1471,7 @@ def test_triton_forward_settles_interior_and_overflow_midpoints():
                                    jnp.full((1, 1, 1, 16), acc_scalar, jnp.float32))
         hooks = template.Hooks(initial=initial)
         with tuning.pinned({attention_triton.TritonForward: PINNED[0]}):
-            got = attention_triton.forward(zeros, zeros, zeros, spans, hooks, interpret=not ON_GPU)
+            got = attention_triton.forward(zeros, zeros, zeros, spans, hooks, interpret=interpret)
         ref = template.reference(zeros, zeros, zeros, spans, hooks)
         np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
         assert float(np.asarray(got, np.float32)[0, 0, 0, 0]) == float(expected), (dtype, got)

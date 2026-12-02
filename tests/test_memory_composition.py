@@ -376,17 +376,19 @@ def explicit_rows_run(module: InContextMemory):
 
 
 MESHED = {"titans": layer("titans"), "titans committed": layer("titans").clone(commit="chunk"),
+          "ttt_linear": layer("ttt_linear"), "titans_linear": layer("titans_linear"),
           "gated_linear_attention": layer("gated_linear_attention"),
           "cms": layer("cms").clone(normalize=True, learning_rate=Gate(scale=STEP))}
 """The memories the mesh check splits: Titans' each token reading its own step or its chunk's start,
-a linear memory on the recurrence, and a continuum-memory level, an existing gated MLP over the stream
-committing per chunk, its keys and queries normalized as the papers' and at their step (over the raw
-stream, at the level's own hundredth or the papers' step, its weights' gradients do not resolve within
-512 seeds)."""
+TTT-Linear's linear memory and Titans' on their mini-batched forms, a linear memory on the
+recurrence, and a continuum-memory level, an existing gated MLP over the stream committing per chunk,
+its keys and queries normalized as the papers' and at their step (over the raw stream, at the level's
+own hundredth or the papers' step, its weights' gradients do not resolve within 512 seeds)."""
 
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("name", "axis"), [("titans", "Explicit"), ("titans committed", "Explicit"),
+                                            ("ttt_linear", "Explicit"), ("titans_linear", "Explicit"),
                                             ("gated_linear_attention", "Explicit"), ("cms", "Explicit"),
                                             ("cms", "Auto")])
 def test_a_memory_runs_its_rows_split_over_a_data_axis(name, axis):
@@ -737,7 +739,7 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     its chunk scan's carry under an input quantization of its first head, which takes it off the
     recurrence; its ladder takes the rung recomputing the rule's memory alone. Titans' memory marks its
     carry and its chunks' own values (row 6577), and its ladder has no such rung: it climbs through
-    `save_dot_except_mlp`, which keeps the chunks, to `full`, the one rung that recomputes them."""
+    `save_dot_except_mlpwi`, which keeps the chunks, to `full`, the one rung that recomputes them."""
     from jax.ad_checkpoint import print_saved_residuals
     from model_support import TINY_DECODER
 
@@ -782,9 +784,10 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     assert set(DELTA_RESIDUALS) <= delta and "all_but_delta_memory" in delta_rungs
     assert CARRY in quantized
     assert {CARRY, CHUNK} <= titans and "all_but_delta_memory" not in titans_rungs
-    # Every rung that changes what its layers keep, in order: `save_dot_except_mlp` keeps the chunks (and the
-    # MLP's names no more), `full` alone recomputes them (train 933 F2: kept alike, the climb skipped one).
-    assert titans_rungs == [None, "minimal", "save_dot_except_mlp", "full"]
+    # Every rung that changes what its layers keep, in order: `save_dot_except_mlpwi` keeps the chunks (and
+    # the MLP's names no more but its down projection's), `full` alone recomputes them (train 933 F2: kept
+    # alike, the climb skipped one).
+    assert titans_rungs == [None, "minimal", "save_dot_except_mlpwi", "full"]
 
 
 def test_muon_steps_each_memory_heads_matrices_on_their_own():

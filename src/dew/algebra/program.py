@@ -11,7 +11,9 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
+import threading
 import time
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
@@ -20,7 +22,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import DagCostModel, EGraph, Schedule, String, Vec, get_callable_args, i64, set_
+from egglog import DagCostModel, EGraph, Schedule, String, Vec, i64, seq, set_
 from jax._src import ad_util, api_util, config as jax_config
 from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray, eval_jaxpr
@@ -34,7 +36,17 @@ from dew.algebra.extract import Linear
 from dew.nn.derivatives import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report as kernel_report
-from dew.nn.programs import called, control_flow, inlined, live, with_bodies, with_bodies_of, with_equations
+from dew.nn.programs import (
+    called,
+    control_flow,
+    inlined,
+    is_inlined_call,
+    live,
+    platform_branch,
+    with_bodies,
+    with_bodies_of,
+    with_equations,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -162,16 +174,26 @@ def rewritten_program(closed: jcore.Jaxpr, *, saturation: Saturation) -> jcore.J
     compile). The pass's whole seconds are recorded (`_passed`)."""
     if not ALGEBRA.value.on:
         return closed
-    return _passed(closed, generation.numerics().forms == "accurate", saturation, kernels=True)
+    # Lowered as rewritten: no transformation differentiates past it (`fusion.LOWERED_AS_REWRITTEN`).
+    token = fusion.LOWERED_AS_REWRITTEN.set(True)
+    try:
+        return _passed(closed, generation.numerics().forms == "accurate", saturation, kernels=True)
+    finally:
+        fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
-class _Scope(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class _Scope:
     """Pass-scoped keys computed once outside `shard_map` contexts (`_passed`, `_within`)."""
 
     deriving: Hashable
     kernels_key: Hashable
     fusion_base: tuple[Hashable, Hashable] | None
-    structural_safe: bool
+
+    @functools.cached_property
+    def structural_safe(self) -> bool:
+        """Walk the context only if a body actually tries cross-trace reuse."""
+        return not _holds_retained_object(self.fusion_base)
 
 
 def _holds_retained_object(value) -> bool:
@@ -207,14 +229,17 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     """Compute derivation and kernel-choice keys once for the current trace and mesh context."""
     deriving = _deriving(accurate, saturation)
     if not kernels:
-        return _Scope(deriving, None, None, structural_safe=True)
-    from dew._cache import KERNEL_CHOICES, KERNEL_PINS
+        return _Scope(deriving, None, None)
+    from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
     from dew._devices import deterministic_ops_requested
 
     base = fusion.base_context()
+    # Whether a reverse-only kernel may take a recognized call (`recognize._traced_taken`) is a kernel choice:
+    # a body rewritten at the compile point or under forward-mode attention is no as-traced body's.
     kernels_key = (base[0], generation.backend(), generation.assumption(), KERNEL_CHOICES.value,
-                   KERNEL_PINS.value, generation.draws(), deterministic_ops_requested())
-    return _Scope(deriving, kernels_key, base, structural_safe=not _holds_retained_object(base))
+                   KERNEL_PINS.value, generation.draws(), deterministic_ops_requested(),
+                   fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value)
+    return _Scope(deriving, kernels_key, base)
 
 
 def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels: bool) -> jcore.Jaxpr:
@@ -225,7 +250,10 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels
     made = closed
     if closed.eqns:
         scope = _scope_for(accurate, saturation, kernels)
-        made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
+        from dew.nn.kernels.tuning import storing_choices
+
+        with storing_choices() if kernels else contextlib.nullcontext():
+            made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
     kernel_report.record_pass(time.perf_counter() - began)
     return made
 
@@ -255,7 +283,7 @@ def replaying(closed: jcore.Jaxpr, structure, numbers: Iterable[int],
 def _saturating(accurate: bool) -> bool:
     """Whether the pass saturates a program's math: the run's numerics admitting a set past saturation aids
     (`Rules.aid`: the accurate forms' commutativity), where saturation would leave its math as it is."""
-    return not all(sets.aid for sets in rules.admitted(accurate))
+    return not all(sets.aid for sets in rules.admitted(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
 def _statics(args: tuple, numbers: Iterable[int]) -> set[int]:
@@ -278,8 +306,13 @@ def rewrite(closed: jcore.Jaxpr, arguments: list, *, accurate: bool, saturation:
     """The outputs of `closed` (a jaxpr and its constants) over `arguments` (flattened), its bodies rewritten
     in place first (`_within`), then its own math (`_windowed`), then, with `kernels`, its regions written as
     Dew's kernels (`fusion.fused_program`)."""
-    rewritten = _passed(closed, accurate, saturation, kernels)
-    return eval_jaxpr(rewritten, rewritten.consts, *arguments)
+    # Even inside a final program rewrite, a hook traced here can still be differentiated by its kernel.
+    token = fusion.LOWERED_AS_REWRITTEN.set(False)
+    try:
+        rewritten = _passed(closed, accurate, saturation, kernels)
+        return eval_jaxpr(rewritten, rewritten.consts, *arguments)
+    finally:
+        fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
 WINDOW = 3
@@ -305,10 +338,10 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: Saturation,
     kept in `spliced`, by the id of the equation each replaces, where given (`_reclosed` reads them)."""
     made_by = {var: equation for equation in jaxpr.eqns for var in equation.outvars}
     spliced = {} if spliced is None else spliced
-    windows = _window_clusters(jaxpr)
+    windows = _window_clusters(jaxpr, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
     deriving = ((_deriving(accurate, saturation) if _deriving_key is None else _deriving_key)
                 if windows else None)
-    held = _held(jaxpr) if windows else None
+    held = fusion.proven_ranges(jaxpr) if windows else None
     for window, yielded, origins in windows:
         began = time.perf_counter()
         done, reused = _derived(window, accurate, saturation, deriving, _declared(window, held, origins))
@@ -336,7 +369,7 @@ read first."""
 
 
 def structure_of(invars: Sequence[jcore.Var], eqns: Sequence[jcore.JaxprEqn],
-                 outvars: Sequence) -> Hashable:
+                 outvars: Sequence) -> tuple:
     """Structural key over `(invars, eqns, outvars)` without allocating a synthetic `Jaxpr`."""
     position = {var: index for index, var in enumerate(invars)}
 
@@ -382,14 +415,9 @@ def _deriving(accurate: bool, saturation: Saturation) -> Hashable:
     of none stated is priced at (`product.product_mode`) and the rule sets the registry admits for those
     numerics (`rules.admitted`, by name), so a target assumed, a precision set or a set registered later
     derives afresh."""
-    return (accurate, saturation, cost.target(), str(jax.config.jax_default_matmul_precision),
-            rules.admitted_names(accurate))
-
-
-def _held(jaxpr: jcore.Jaxpr) -> tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]:
-    """What `jaxpr` proves of each value (`terms.proven`: its magnitudes and `Apart`), its constants taken as
-    inputs: what its windows read of the values they take from outside them."""
-    return terms.proven(jaxpr)
+    return (accurate, saturation, cost.pricing_key(cost.target()),
+            str(jax.config.jax_default_matmul_precision),
+            rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
 def _declared(
@@ -397,10 +425,9 @@ def _declared(
     proven: tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]] | None,
     eq_origins: Sequence[jcore.Var] = (),
 ) -> dict[int, terms.Proven]:
-    """What `window`'s inputs and internal equations hold (`terms.Proven`, inputs at `0..len(invars)-1` and
-    proven internal equation outputs at `len(invars) + eq_idx`): each as the enclosing program proves it
-    (`_held`), so multi-hop proofs whose origin lies outside `WINDOW` (e.g. `_SoftmaxTrack` across
-    `reduce_max -> sub -> exp -> reduce_sum`) stay proven inside the window."""
+    """What the window's inputs and internal equations hold: input positions, then equation positions.
+    The enclosing program's range proofs survive even when their origin is outside this window (e.g.
+    a softmax's reduce_max -> sub -> exp -> reduce_sum)."""
     declared: dict[int, terms.Proven] = {}
     if proven is None:
         return declared
@@ -531,23 +558,27 @@ def _placed(window: jcore.Jaxpr, traced: jcore.Jaxpr, kept: list) -> dict[int, l
     return {**spliced, **aliases}
 
 
-def _windows(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.Jaxpr, list[jcore.Var]]]:
+def _windows(jaxpr: jcore.Jaxpr, *, post_ad: bool = False) -> list[tuple[jcore.Jaxpr, list[jcore.Var]]]:
     """`jaxpr`'s windows, each cluster a jaxpr of its own and its yielded variables (`_window_clusters`)."""
-    return [(window, yielded) for window, yielded, _ in _window_clusters(jaxpr)]
+    return [(window, yielded) for window, yielded, _ in _window_clusters(jaxpr, post_ad=post_ad)]
 
 
-def _window_clusters(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.Jaxpr, list[jcore.Var], list[jcore.Var]]]:
+def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
+                     ) -> list[tuple[jcore.Jaxpr, list[jcore.Var], list[jcore.Var]]]:
     """`jaxpr`'s windows, each cluster a jaxpr of its own: each head a rule may lower the price at
     (`rules.heads`) with the equations of the language that make its operands, `WINDOW` deep, windows that
     share an equation joined up to `CLUSTER` equations; its inputs each value it reads from outside it, its
     outputs each value it makes that the program reads outside it (the values the rewrite may compute anew),
     in program order; those values as `jaxpr` names them; and each internal equation's original output var."""
-    active = rules.head_primitives()
+    active = rules.head_primitives(post_ad=post_ad)
     candidates = [(equation, name) for equation in jaxpr.eqns
-                  if (name := terms.spoken_as(equation)) is not None and name in active]
+                  if (name := terms.spoken_as(equation)) is not None
+                  and (name in active or equation.primitive is jax.lax.convert_element_type_p)]
     if not candidates:
         return []
     made = {var: equation for equation in jaxpr.eqns for var in equation.outvars}
+    divisions = [eqn for eqn, name in candidates if name == "div"] if "div" in active else ()
+    rsqrts, reciprocals, fma_readers = _reuse_siblings(jaxpr, divisions)
 
     def maker(atom) -> jcore.JaxprEqn | None:
         equation = None if isinstance(atom, jcore.Literal) else made.get(atom)
@@ -558,11 +589,19 @@ def _window_clusters(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.Jaxpr, list[jcore.V
         operand = maker(atom)
         return None if operand is None else terms.spoken_as(operand)
 
-    heads = [equation for equation, name in candidates
-             if rules.heads(name, [made_as(atom) for atom in equation.invars])]
+    def starts(equation, name):
+        if equation.primitive is not jax.lax.convert_element_type_p:
+            held = (equation.primitive is jax.lax.div_p and bool(reciprocals)
+                    and any(var in reciprocals for var, _ in _laid_sources(equation.invars[1], maker)))
+            return rules.heads(name, [made_as(atom) for atom in equation.invars], post_ad=post_ad,
+                               held_reciprocal=held)
+        wide = maker(equation.invars[0])
+        return (wide is not None and terms.cast_roundtrip_source(equation, wide) is not None
+                and terms.unplaced_equation(wide) and terms.unplaced_equation(equation))
+
+    heads = [equation for equation, name in candidates if starts(equation, name)]
     if not heads:
         return []
-    rsqrts, reciprocals, fma_readers = _reuse_siblings(jaxpr, heads)
     order = {id(equation): index for index, equation in enumerate(jaxpr.eqns)}
     live_clusters: list[dict[int, jcore.JaxprEqn] | None] = []
     owners: dict[int, set[int]] = {}
@@ -721,7 +760,15 @@ def _reuse_siblings(
     return rsqrts, reciprocals, fma_readers
 
 
-_REUSE_MAKERS = (jax.lax.max_p, jax.lax.add_p, jax.lax.reduce_sum_p, jax.lax.clamp_p)
+def _laid_sources(atom, maker: Callable) -> Iterator[tuple[jcore.Var, tuple[jcore.JaxprEqn, ...]]]:
+    """The value and its sources through broadcasts, with the equations connecting each source to it."""
+    chain = ()
+    while isinstance(atom, jcore.Var):
+        yield atom, chain
+        made = maker(atom)
+        if made is None or made.primitive is not jax.lax.broadcast_in_dim_p:
+            break
+        atom, chain = made.invars[0], (*chain, made)
 
 
 def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
@@ -732,28 +779,11 @@ def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
     """Pull sibling `rsqrt(v)` and `1 / y` equations sharing a division head's radicand or divisor (directly
     or through chained `broadcast_in_dim`s), connecting chain equations beyond `WINDOW`, and any immediate
     FMA-eligible `add`/`sub` consumer of a matched division head into `window` up to `CLUSTER`."""
-    divisor = head.invars[1]
-    if not isinstance(divisor, jcore.Var):
+    div_chain = list(_laid_sources(head.invars[1], maker))
+    if not div_chain:
         return
-    chain: list[jcore.JaxprEqn] = []
-    div_chain: list[tuple[jcore.Var, list[jcore.JaxprEqn]]] = [(divisor, [])]
-    rad_chain: list[tuple[jcore.Var, list[jcore.JaxprEqn]]] = []
-    eq_d = maker(divisor)
-    while (eq_d is not None and eq_d.primitive is jax.lax.broadcast_in_dim_p
-           and isinstance(eq_d.invars[0], jcore.Var)):
-        chain.append(eq_d)
-        div_chain.append((eq_d.invars[0], list(chain)))
-        eq_d = maker(eq_d.invars[0])
-    if eq_d is not None and eq_d.primitive is jax.lax.sqrt_p and isinstance(eq_d.invars[0], jcore.Var):
-        sqrt_chain = [*chain, eq_d]
-        rad = eq_d.invars[0]
-        rad_chain.append((rad, list(sqrt_chain)))
-        eq_r = maker(rad)
-        while (eq_r is not None and eq_r.primitive is jax.lax.broadcast_in_dim_p
-               and isinstance(eq_r.invars[0], jcore.Var)):
-            sqrt_chain.append(eq_r)
-            rad_chain.append((eq_r.invars[0], list(sqrt_chain)))
-            eq_r = maker(eq_r.invars[0])
+    divisor, chain = div_chain[-1]
+    root = maker(divisor)
 
     def _add(eqs: Iterable[jcore.JaxprEqn]) -> None:
         for eq_item in eqs:
@@ -761,18 +791,16 @@ def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
                 window[id(eq_item)] = eq_item
 
     matched = False
-    for rad, needed in rad_chain:
-        siblings = rsqrts.get(rad, ())
-        if siblings:
-            matched = True
-            _add((*needed, *siblings))
+    if root is not None and root.primitive is jax.lax.sqrt_p:
+        for rad, needed in _laid_sources(root.invars[0], maker):
+            if siblings := rsqrts.get(rad):
+                matched = True
+                _add((*chain, root, *needed, *siblings))
     for div_var, needed in div_chain:
         siblings = reciprocals.get(div_var, ())
         if siblings:
             matched = True
-            div_maker = maker(div_var)
-            extra = (div_maker,) if div_maker is not None and div_maker.primitive in _REUSE_MAKERS else ()
-            _add((*needed, *extra, *siblings))
+            _add((*needed, *siblings))
     if matched:
         _add(fma_readers.get(head.outvars[0], ()))
 
@@ -787,7 +815,7 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: Saturation,
     extracted too, from the graph as it stood (egglog's `push`, `pop`): a region whose forms are its roots'
     (commutativity's alone) takes one extraction."""
     began = time.perf_counter()
-    admitted = rules.admitted(accurate)
+    admitted = rules.admitted(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
     # A window's structure decides first, its egglog terms built only where a rule may fire.
     skeleton = terms.region(closed, ranges, forms=terms.Skeleton)
     firing = rules.firing(admitted, skeleton)
@@ -799,18 +827,20 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: Saturation,
         return Rewrite(skeleton, {}, report)
     region = terms.region(closed, ranges)
     priced = cost.model(region, cost.fused(cost.target()))
-    graph, bundle, roots = graphed(region)
-    graph.push()
-    saturated = saturate(graph, region, firing, saturation)
-    nodes = node_count(graph)
-    # Cross-root sharing (`reuse`: `a / sqrt(v)` sharing a sibling `rsqrt(v)`) ties greedy per-class
-    # extraction (`sqrt` and `rsqrt` price alike per class); exact DAG extraction sees the shared node.
-    forms, after = extracted(graph, bundle, priced, exact=saturated.fired.get("reuse", 0) > 0)
-    changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms, strict=True))
-    graph.pop()
-    before = after
-    if changed:
-        _, before = extract.cheapest(graph, bundle, priced)
+    # Every admitted set declared, the ones that may fire run: one prepared graph a numerics' windows.
+    with fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
+        bundle, roots = graphed(region, graph)
+        graph.push()
+        saturated = saturate(graph, region, firing, saturation, facts_settled=True)
+        nodes = node_count(graph)
+        # Cross-root sharing (`reuse`: `a / sqrt(v)` sharing a sibling `rsqrt(v)`) ties greedy per-class
+        # extraction (`sqrt` and `rsqrt` price alike per class); exact DAG extraction sees the shared node.
+        forms, after = extracted(graph, bundle, priced, exact=saturated.fired.get("reuse", 0) > 0)
+        changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms, strict=True))
+        graph.pop()
+        before = after
+        if changed:
+            _, before = extract.cheapest(graph, bundle, priced)
     picked = ({terms.key(root): form for root, form in zip(roots, forms, strict=True)}
               if changed and cost.cheaper(after, before) else {})
     # Every admitted set is reported, one that could not fire here (`rules.firing`) at no match.
@@ -820,16 +850,79 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: Saturation,
     return Rewrite(region, picked, report)
 
 
-def graphed(region: terms.Region) -> tuple[EGraph, terms.Term, list[terms.Term]]:
-    """An e-graph of `region`'s terms with the facts its rules read (each term's shape, which arithmetic
-    computes in its operands' dtype, which broadcasts lay along one axis, which literals are powers of two or
-    one, the primitives a stable rule writes), its roots bundled, the facts saturated."""
-    graph = EGraph()
+BLOCKS_HELD = 64
+"""The blocks a prepared e-graph serves (`fresh_graph`) before another is prepared in its place: egglog's pop
+keeps every run's report on the graph it returns to (its overall run report, which each push copies), so a
+graph serving blocks without end would hold every saturation's report and copy them all at each push."""
+IDLE_HELD = 8
+"""The prepared e-graphs a thread keeps between blocks (`fresh_graph`), its least recently returned dropped
+past them: rule sets registered at run time, or another numerics' admitted sets, key graphs no block may ask
+for again."""
+
+
+@dataclasses.dataclass
+class _Lease:
+    """A prepared e-graph (`fresh_graph`), the rule sets declared on it, held so no other object takes one's
+    id while it keys the graph, and the blocks it has served."""
+
+    graph: EGraph
+    sets: tuple[Schedule, ...]
+    served: int = 0
+
+
+class _Idle(threading.local):
+    """A thread's prepared e-graphs between blocks (`fresh_graph`), by the rule sets declared on each, the
+    most recently returned last."""
+
+    def __init__(self):
+        self.leases: collections.OrderedDict[tuple[int, ...], _Lease] = collections.OrderedDict()
+
+
+_IDLE = _Idle()
+
+
+@contextlib.contextmanager
+def fresh_graph(*sets: Schedule) -> Iterator[EGraph]:
+    """An e-graph holding no term and no fact for one saturation (a derivation's, a window's, a carry's, a
+    price's, a recognition's, a scan's token or chunk), its rule sets `sets` (a set or sets combined), the
+    ones the block runs, declared: an e-graph of this
+    thread's prepared with them, taken for the block (a block within it that asks for the same sets prepares
+    its own), pushed and popped after it, so nothing a block adds reaches another. An e-graph made afresh
+    for each saturation declared every rule of every set again, the most of a cold derivation's egglog
+    seconds (PF03). A prepared graph serves `BLOCKS_HELD` blocks and waits between them among the thread's
+    `IDLE_HELD` latest; a block that raises drops it (a level of the block's may stand on it). A set the
+    block runs that `sets` does not name is declared within it and dropped with it. A block that pushes
+    pops what it pushed, and nothing holds the graph past the block."""
+    idle = _IDLE.leases
+    key = tuple(id(ruleset) for ruleset in sets)
+    lease = idle.pop(key, None)
+    if lease is None:
+        graph = EGraph()
+        if sets:
+            # Their rules declared, none run (a schedule's rule sets are declared as it is read).
+            graph.run(seq(*sets) * 0)
+        lease = _Lease(graph, sets)
+    lease.graph.push()
+    # A block that raises never returns it: the block's own state may stand on it still.
+    yield lease.graph
+    lease.graph.pop()
+    lease.served += 1
+    if lease.served < BLOCKS_HELD:
+        idle[key] = lease
+        while len(idle) > IDLE_HELD:
+            idle.popitem(last=False)
+
+
+def graphed(region: terms.Region, graph: EGraph) -> tuple[terms.Term, list[terms.Term]]:
+    """`region`'s terms in `graph` (a saturation's own, `fresh_graph`) with the facts its rules read (each
+    term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along one axis, which
+    literals are powers of two or one, the primitives a stable rule writes): its roots bundled and the roots,
+    the facts saturated."""
     roots = region.roots()
     bundle = terms.Term.bundle(Vec[terms.Term](*roots))
     stated(graph, region, bundle)
     graph.run(rules.FACTS.saturate())
-    return graph, bundle, roots
+    return bundle, roots
 
 
 def dtype_parameter(region: terms.Region, index: int, primitive, params):
@@ -887,7 +980,7 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> None:
         seen_terms.add(named)
         bound = region.magnitudes.get(named)
         dtype = region.dtypes.get(named)
-        cast = get_callable_args(term, terms.Term.convert) if dtype == jnp.float32 else None
+        cast = terms.args_of(term, terms.Term.convert) if dtype == jnp.float32 else None
         if cast is not None and region.dtypes.get(terms.key(cast[0])) in (jnp.int8, jnp.uint8):
             facts.append(rules.int8_values(term))
             bound = 8 if bound is None else min(8, bound)
@@ -905,12 +998,10 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> None:
                 facts.append(set_(rules.dtype(term)).to(String(np.dtype(dtype).name)))
             if (back := widened.get(dtype)) is not None:
                 facts.append(set_(rules.narrowed(term)).to(i64(region.stock[back])))
-        if (args := get_callable_args(term, terms.Term.reduce)) is not None:
-            primitive, params = region.params[terms.integer(args[3])]
-            extent = region.shape(args[0])
-            length = math.prod(extent[axis] for axis in params["axes"])
-            facts.append(set_(rules.sum_length(term)).to(i64(max(length - 1, 0).bit_length())))
-            if primitive is jax.lax.reduce_sum_p and _counts_exactly(region, args[0], dtype, length):
+        if (summed := reduced(region, term)) is not None:
+            power, counting = summed
+            facts.append(set_(rules.sum_length(term)).to(i64(power)))
+            if counting:
                 facts.append(rules.counting_sum(term))
     # holds where the program's values are: a new intermediate under the narrowest float's largest power of
     # two is finite wherever the program is. A bound over an unbounded operand would bound nothing: the
@@ -928,11 +1019,37 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> None:
         graph.register(*facts)
 
 
-def _counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int) -> bool:
+def reduced(region: terms.Region, term: terms.Term) -> tuple[int, bool] | None:
+    """What a reduction states of its length (`stated`): its power (`rules.sum_length`) and whether a sum of
+    it counts exactly (`rules.counting_sum`, `counts_exactly`); None for any other term. The one place each
+    is computed, which a class of sizes reads too (`dew.algebra.derive._shape_of`)."""
+    if (args := terms.args_of(term, terms.Term.reduce)) is None:
+        return None
+    primitive, params = region.params[terms.integer(args[3])]
+    length = math.prod(region.shape(args[0])[axis] for axis in params["axes"])
+    return max(length - 1, 0).bit_length(), (
+        primitive is jax.lax.reduce_sum_p
+        and counts_exactly(region, args[0], region.dtypes.get(terms.key(term)), length))
+
+
+def contracted(region: terms.Region, term: terms.Term) -> tuple[int, bool] | None:
+    """What a product states of its contracted length (`_products`): its power (`rules.contracted_length`'s,
+    its mode's slack beside it) and whether it is at most 256, an exact int8 product's (`|byte| < 256`: its
+    integer partial sums below `2**24`); None for any other term. The one place each is computed, which a
+    class of sizes reads too (`dew.algebra.derive._shape_of`)."""
+    if (args := terms.args_of(term, terms.Term.dot)) is None:
+        return None
+    _, params = region.params[terms.integer(args[2])]
+    (contracting, _), _ = params["dimension_numbers"]
+    length = math.prod(region.shape(args[0])[axis] for axis in contracting)
+    return max(length - 1, 0).bit_length(), 0 < length <= 256
+
+
+def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int) -> bool:
     """Two counts of predicate elements fit the unit-spaced integer range of the accumulator."""
     if dtype is None or not jnp.issubdtype(dtype, jnp.floating):
         return False
-    cast = get_callable_args(operand, terms.Term.convert)
+    cast = terms.args_of(operand, terms.Term.convert)
     if cast is None or region.dtypes.get(terms.key(cast[0])) != jnp.bool_:
         return False
     limits = jnp.finfo(dtype)
@@ -950,7 +1067,7 @@ def _products(region: terms.Region) -> list:
     for term, extent in region.shapes:
         if len(extent) == 2:
             facts.append(rules.matrix(term))
-        if (args := get_callable_args(term, terms.Term.dot)) is None:
+        if (args := terms.args_of(term, terms.Term.dot)) is None:
             continue
         index = terms.integer(args[2])
         _, params = region.params[index]
@@ -964,9 +1081,8 @@ def _products(region: terms.Region) -> list:
         # Its contracted length's power, the elements each output sums, and its mode's beside it
         # (`rules.contracted_length`): what a product a rule makes in its place, in its mode, adds to its
         # operands' bounds (a split-precision product's one power more, as its own traced bound takes).
-        (contracting, _), _ = params["dimension_numbers"]
-        length = math.prod(region.shape(args[0])[axis] for axis in contracting)
-        facts.append(set_(rules.contracted_length(term)).to(i64(max(length - 1, 0).bit_length() + slack)))
+        power, small = contracted(region, term) or (0, False)
+        facts.append(set_(rules.contracted_length(term)).to(i64(power + slack)))
         wanted = params.get("preferred_element_type")
         operands = {left, right}
         # Plain only of one dtype: a product of two makes neither's (`terms.Product.made`), no plain one a
@@ -978,7 +1094,7 @@ def _products(region: terms.Region) -> list:
                 if left_axes == (1,) and right_axes in ((0,), (1,)) and batches == ((), ()):
                     facts.append(set_(rules.matrix_product(i64(index))).to(i64(1 - right_axes[0])))
                     # Each |byte| < 256: K <= 256 keeps arbitrary integer partial sums below 2**24.
-                    if (right_axes == (1,) and 0 < length <= 256 and operands == {np.dtype(jnp.float32)}
+                    if (right_axes == (1,) and small and operands == {np.dtype(jnp.float32)}
                             and terms.key(term) in region.unplaced_full_fp32):
                         facts.append(rules.exact_int8_product(term))
     matrices = {extent for _, extent in region.shapes if len(extent) == 2}
@@ -1015,11 +1131,14 @@ class Saturated:
 
 
 def saturate(graph: EGraph, region: terms.Region, admitted: tuple[rules.Rules, ...],
-             saturation: Saturation, facts: Schedule | None = None) -> Saturated:
-    """`graph` run under the `admitted` rule sets to their fixpoint or `region`'s limits (`Saturation`), its
-    facts saturated after each set: the engine's (`rules.FACTS`), or `facts` where a caller's rules read
-    facts of their own (the derivation's, `dew.algebra.derive`)."""
-    facts = rules.FACTS.saturate() if facts is None else facts
+             saturation: Saturation, facts: Schedule | None = None, *,
+             facts_settled: bool = False) -> Saturated:
+    """Run the rule sets to their fixpoint or limits. Reuse the regular fact closure from `graphed` or
+    from a preceding run that changed nothing. A derivation's composite schedules keep their original
+    call order: a later schedule can feed facts back into an earlier one."""
+    regular = facts is None
+    if facts is None:
+        facts = rules.FACTS.saturate()
     fired = dict.fromkeys((admitted_rules.name for admitted_rules in admitted), 0)
     nodes, steps = saturation.limits(region)
     iterations, limited = 0, False
@@ -1029,14 +1148,17 @@ def saturate(graph: EGraph, region: terms.Region, admitted: tuple[rules.Rules, .
             break
         updated = False
         for admitted_rules in admitted:
-            graph.run(facts)
+            if not regular or not facts_settled:
+                graph.run(facts)
             ran = graph.run(admitted_rules.ruleset)
             fired[admitted_rules.name] += sum(ran.num_matches_per_rule.values())
             updated = updated or ran.updated
+            facts_settled = not ran.updated
         iterations += 1
         if not updated:
             break
-    graph.run(facts)
+    if not regular or not facts_settled:
+        graph.run(facts)
     return Saturated(fired, (nodes, steps), iterations, limited)
 
 
@@ -1056,13 +1178,14 @@ def run_within(graph: EGraph, ruleset, limits: tuple[int, int], name: str) -> Sa
 
 
 def reported(graph: EGraph, sized: int, saturated: Saturated, began: float,
-             after: float | None = None) -> AlgebraReport:
+             after: float | None = None, *, nodes: int | None = None) -> AlgebraReport:
     """A derivation's own saturation (`run_within`: a scan's token programs', its chunk's) as the report a
     region's rewrite makes, recorded with the kernels' (`kernel_report.record_rewrite`): its size as
-    registered, its limits, its iterations and rows, whether a limit stopped it, and its form's price."""
+    registered, its limits, its iterations and rows (`nodes`, where facts added after it are not its own;
+    `graph`'s now else), whether a limit stopped it, and its form's price."""
     return AlgebraReport(sized, tuple(saturated.fired), saturated.fired, saturated.limits,
-                         saturated.iterations, node_count(graph), saturated.limited, None, after,
-                         time.perf_counter() - began)
+                         saturated.iterations, node_count(graph) if nodes is None else nodes,
+                         saturated.limited, None, after, time.perf_counter() - began)
 
 
 def extracted[Price: Linear](graph: EGraph, bundle: terms.Term, model: DagCostModel[Price], *,
@@ -1070,7 +1193,7 @@ def extracted[Price: Linear](graph: EGraph, bundle: terms.Term, model: DagCostMo
     """The roots' forms `model` prices cheapest together, each shared value once, and their price (the
     model's cost: `cost.Seconds` for the program's), extracted as `extract.cheapest` extracts them."""
     chosen, price = extract.cheapest(graph, bundle, model, exact=exact, checked=checked)
-    forms = get_callable_args(chosen, terms.Term.bundle)
+    forms = terms.args_of(chosen, terms.Term.bundle)
     if forms is None:
         raise ValueError(f"extraction chose no bundle of the program's roots: {chosen}")
     return list(forms[0].value), price
@@ -1102,14 +1225,114 @@ def _manual(params: Mapping) -> Iterator[None]:
 
 def _holds_regions(equation: jcore.JaxprEqn) -> bool:
     """Whether the pass rewrites `equation`'s bodies in place, each a region of its own (§1.2): a call's
-    program (`Primitive.inlined_call`, `dew.nn.programs.called`'s: a nested program, a checkpoint, a custom
+    program (`dew.nn.programs.is_inlined_call`, `called`'s: a nested program, a checkpoint, a custom
     derivative's or batching rule's primal call, its rules kept) and control flow's
     (`dew.nn.programs.control_flow`: a scan's, a loop's predicate and body, a conditional's branches; nothing
     moves across a body's boundary or a loop's carry). A marked span is read by its kind (`WITHIN`); a manual
     mesh's body in its own context (`_mapped`); any other holder of a program (a native kernel's) is an opaque
     leaf."""
     primitive = equation.primitive
-    return (primitive.inlined_call and primitive is not marked_call_p) or control_flow(primitive)
+    return (is_inlined_call(primitive) and primitive is not marked_call_p) or control_flow(primitive)
+
+
+def _entry(equation: jcore.JaxprEqn) -> str | None:
+    """How the pass enters `equation`'s bodies (`_within`): each a region of its own ("region": a call's,
+    control flow's, a marked span's of `WITHIN`, an Algebra span's it does not open; "mapped": a manual
+    mesh's, in the map's context), or only its body's own bodies ("opened": an Algebra span opened into the
+    region around it, `_opening`); None for an opaque leaf (a protected span's, a native kernel's, any
+    other's)."""
+    if _mapped(equation):
+        return "mapped"
+    if _holds_regions(equation) or _marked(equation, WITHIN) or (
+            _marked(equation, (Algebra,)) and _opening(equation) is None):
+        return "region"
+    return "opened" if _opening(equation) is not None else None
+
+
+def _entered(equation: jcore.JaxprEqn, region: Callable[[jcore.Jaxpr, int, bool, bool], jcore.Jaxpr],
+             opened: Callable[[jcore.Jaxpr, int], jcore.Jaxpr]) -> dict:
+    """`equation`'s parameters with each body the pass enters (`_entry`) rebuilt, in the context it enters
+    them in (`_entering`), one slot at a time in the order `with_bodies` reads them, each by its slot's
+    number among them (one body two slots hold, two numbers): one the pass rewrites as a region of its own by
+    `region(body, number, cleaned, mapped)` (`cleaned`: its caller's dead-code elimination entered it,
+    `_read`; `mapped`: a manual mesh's, its scope its own), where the pass rewrites it at all (`_rewritable`,
+    else kept as it is); an opened Algebra span's by `opened(body, number)`, its math left to the region it
+    opens into (`_opened`). The parameters themselves for an opaque leaf. The one dispatch the pass's rewrite
+    (`_within`) and a search's walk of its bodies (`fused_bodies`) enter bodies by."""
+    entry = _entry(equation)
+    if entry is None:
+        return equation.params
+    cleaned = equation.primitive in partial_eval.dce_rules
+    slots = itertools.count()
+
+    def entered(body: jcore.Jaxpr) -> jcore.Jaxpr:
+        number = next(slots)
+        if entry == "opened":
+            return opened(body, number)
+        return region(body, number, cleaned, entry == "mapped") if _rewritable(body) else body
+
+    with _entering(equation, entry):
+        return with_bodies(equation.params, entered)
+
+
+def fused_bodies[Weighed](jaxpr: jcore.Jaxpr,
+                          weigh: Callable[[tuple[tuple[str, int, int], ...], jcore.Jaxpr], Weighed], *,
+                          platform: str | None = None) -> list[Weighed]:
+    """`weigh` of each body the pass with kernels weighs product regions in (`fusion.fused_program`,
+    `_rewritten`), each called in the context the pass weighs it in (a manual mesh's body and those within it
+    in the map's): `jaxpr` where it holds equations (`_passed`), and each body within it the pass rewrites as
+    a region of its own, entered as the pass enters it (`_entered`), each by its path from `jaxpr` (each step
+    its equation's primitive's name, its place and the body's number among its equation's bodies) and as the
+    pass reads it (`_read`: its unread work dropped, which the places a path names are of). An Algebra span
+    opened into its caller weighs no body of its own, its bodies' own walked; nor does an opaque leaf, nor a
+    body the pass keeps as it is. Windows are not derived: an Algebra span a window's form lands across stays
+    open in its caller, its products weighed there, which this walk does not see. With `platform` (a
+    lowering's, `programs.lowering_platform`), a platform choice's branches but the one a program lowered for
+    it runs (`programs.platform_branch`) are passed by: the pass weighs every branch, a launch runs one."""
+    weighed: list[Weighed] = []
+
+    def walk(body: jcore.Jaxpr, path: tuple, *, cleaned: bool, own: bool) -> None:
+        read = body if cleaned or not own else _read(body)
+        if own:
+            weighed.append(weigh(path, read))
+        for place, equation in enumerate(read.eqns):
+            if _entry(equation) is not None:
+                enter(equation, path, place)
+
+    def enter(equation: jcore.JaxprEqn, path: tuple, place: int) -> None:
+        # A platform choice's branch a lowering for `platform` runs, by its slot (its branches' own), the
+        # others passed by.
+        platforms = (equation.params.get("branches_platforms") if equation.primitive is jax.lax.cond_p
+                     else None)
+        runs = None if platform is None or platforms is None else platform_branch(platforms, platform)
+
+        def region(inner: jcore.Jaxpr, number: int, cleaned: bool, _mapped: bool) -> jcore.Jaxpr:
+            if runs is None or number == runs:
+                walk(inner, (*path, (equation.primitive.name, place, number)), cleaned=cleaned, own=True)
+            return inner
+
+        def opened(inner: jcore.Jaxpr, number: int) -> jcore.Jaxpr:
+            walk(inner, (*path, (equation.primitive.name, place, number)), cleaned=True, own=False)
+            return inner
+
+        _entered(equation, region, opened)
+
+    if jaxpr.eqns:
+        walk(jaxpr, (), cleaned=False, own=True)
+    return weighed
+
+
+@contextlib.contextmanager
+def _entering(equation: jcore.JaxprEqn, entry: str) -> Iterator[None]:
+    """The context the pass enters `equation`'s bodies in (`_entered`, its `entry`): a manual mesh's within
+    the context the equation was recorded in (its abstract mesh among it: a map staged on a mesh of its own
+    beside the caller's, JAX's replay of an equation, `JaxprEqn.ctx`) and the map's own (`_manual`); any
+    other's in the caller's."""
+    if entry != "mapped":
+        yield
+        return
+    with equation.ctx.manager, _manual(equation.params):
+        yield
 
 
 def _within(jaxpr: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels: bool, *,
@@ -1122,28 +1345,17 @@ def _within(jaxpr: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels:
     an H100, nothing rewritten)."""
     changed = False
     equations = []
+    # A region's body rewritten in place (a manual mesh's in its own scope, `_entered`), an opened Algebra
+    # span's own bodies rewritten, its math left to the region it opens into (`_opened`).
+    def region(body: jcore.Jaxpr, _number: int, cleaned: bool, mapped: bool) -> jcore.Jaxpr:
+        scope = None if mapped else _scope
+        return _closed(body, accurate, saturation, kernels, _cleaned=cleaned, _scope=scope)
+
+    def opened(body: jcore.Jaxpr, _number: int) -> jcore.Jaxpr:
+        return _within(body, accurate, saturation, kernels, _scope=_scope)
+
     for equation in jaxpr.eqns:
-        cleaned = equation.primitive in partial_eval.dce_rules
-        if _mapped(equation):
-            # A manual mesh's body, each device's program, rewritten in its own context (`_manual`), within
-            # the context the equation was recorded in (its abstract mesh among it: a map staged on a mesh of
-            # its own beside the caller's, JAX's replay of an equation, `JaxprEqn.ctx`).
-            with equation.ctx.manager, _manual(equation.params):
-                params = with_bodies(
-                    equation.params,
-                    lambda body, c=cleaned: _closed(body, accurate, saturation, kernels, _cleaned=c))
-        elif _holds_regions(equation) or _marked(equation, WITHIN) or (
-                _marked(equation, (Algebra,)) and _opening(equation) is None):
-            params = with_bodies(
-                equation.params,
-                lambda body, c=cleaned: _closed(body, accurate, saturation, kernels, _cleaned=c,
-                                                _scope=_scope))
-        elif _opening(equation) is not None:
-            # Its body's own bodies rewritten, its math left to the region it opens into (`_opened`).
-            params = with_bodies(equation.params,
-                                 lambda body: _within(body, accurate, saturation, kernels, _scope=_scope))
-        else:
-            params = equation.params
+        params = _entered(equation, region, opened)
         if any(params[name] is not value for name, value in equation.params.items()):
             equation = with_bodies_of(equation, params)
             changed = True
@@ -1250,7 +1462,11 @@ def _read(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     own equations alone keeps whole (row 6783: lm-moe's start certified and built two grouped launches of
     its forward, 7.9 s of its compile, which XLA then dropped)."""
     kept, _ = partial_eval.dce_jaxpr(jaxpr, used_outputs=True, instantiate=True)
-    return jaxpr.replace(eqns=kept.eqns)
+    # JAX reboxes even an unchanged body. Preserve its admitted key and equation provenance in that case.
+    before, after = jaxpr.eqns, kept.eqns
+    if len(before) == len(after) and all(old is new for old, new in zip(before, after, strict=True)):
+        return jaxpr
+    return jaxpr.replace(eqns=after)
 
 
 class _Span(NamedTuple):
@@ -1314,16 +1530,18 @@ so identical bodies freshly traced across layers or search candidates reuse rewr
 _STRUCTURAL_CLOSED: collections.OrderedDict[Hashable, Held[_Body]] = collections.OrderedDict()
 
 
+def _rewritable(closed: jcore.Jaxpr) -> bool:
+    """Whether the pass rewrites a region's body `closed` (`_entered`, `_closed`): not a body whose constants
+    another holds (an open jaxpr) or that reads a value of no shape, which it keeps as it is."""
+    return (len(closed.consts) == len(closed.constvars)
+            and all(isinstance(aval, ShapedArray) for aval in closed.in_avals))
+
+
 def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels: bool,
             *, _cleaned: bool = False, _scope: _Scope | None = None) -> jcore.Jaxpr:
     """A body's program rewritten, over the same inputs, weak types included, and the same outputs, the same
     object for every call site and retrace of one body (`_REWRITTEN`), the body itself where nothing
-    changes; a body whose constants another holds (an open jaxpr), or that reads a value of no shape, as it
-    is."""
-    if len(closed.consts) != len(closed.constvars):
-        return closed
-    if not all(isinstance(aval, ShapedArray) for aval in closed.in_avals):
-        return closed
+    changes: one the pass rewrites (`_rewritable`, which `_entered` reads before it calls here)."""
     scope = _scope_for(accurate, saturation, kernels) if _scope is None else _scope
     rewrites = _REWRITTEN.setdefault(closed, collections.OrderedDict())
     # With kernels, the context the substitutions are decided in too (the derivation's: the mesh, the target
@@ -1388,9 +1606,10 @@ def priced(closed: jcore.Jaxpr, target: generation.GpuTarget) -> cost.Seconds:
     gives an XLA program it does not rewrite (a fused GEMM's prologue sides, `fused_gemm.priced`); its
     `Seconds`, whose work no rate of `target` prices its schedule tells (`Schedule.unpriced`)."""
     region = terms.region(_read(closed))
-    graph, bundle, _ = graphed(region)
     schedule = cost.fused(target)
-    found = extract.cheapest(graph, bundle, cost.model(region, schedule))[1]
+    with fresh_graph(rules.FACTS) as graph:
+        bundle, _ = graphed(region, graph)
+        found = extract.cheapest(graph, bundle, cost.model(region, schedule))[1]
     launched = cost.Work(kernels=max(0.0, 1.0 - found.work.kernels))  # its outputs' fusion, at least one
     return found + cost.Seconds(launched, schedule)
 

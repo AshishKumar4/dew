@@ -44,6 +44,7 @@ from reference_error import (
     with_gradients,
 )
 
+from dew.nn import norms
 from dew.nn.kernels import (
     chunked_launch,
     generation,
@@ -76,14 +77,14 @@ FORMED = [
     recurrence.Hooks(decay='scalar', gates=recurrence.Gates(), l2norm=True),
     recurrence.Hooks(decay='scalar', gates=recurrence.Gates(write='step', limit=(0.0, 0.5)), delta=False,
                      skip=True),
-    recurrence.Hooks(decay='vector', l2norm=True, output=recurrence.OutputNorm(1e-6), write_bound=1.0),
+    recurrence.Hooks(decay='vector', l2norm=True, output=norms.OutputNorm(1e-6), write_bound=1.0),
     recurrence.Hooks(decay='scalar', scale=KEY_WIDTH ** -0.5,
-                     output=recurrence.OutputNorm(1e-5, 'sigmoid'), write_bound=1.0),
+                     output=norms.OutputNorm(1e-5, 'sigmoid'), write_bound=1.0),
     recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True),
-    recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, output=recurrence.OutputNorm(1e-5)),
+    recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, output=norms.OutputNorm(1e-5)),
     recurrence.Hooks(decay='scalar', rated=True, l2norm=True),
     recurrence.Hooks(decay='vector', delta=False, write_gate=True, skip=True,
-                     output=recurrence.OutputNorm(1e-6, 'sigmoid')),
+                     output=norms.OutputNorm(1e-6, 'sigmoid')),
     recurrence.Hooks(decay='scalar', delta=False),
     recurrence.Hooks(decay='vector', delta=False, reads='before', own_weight=True),
     recurrence.Hooks(decay='scalar', reads='before', scale=KEY_WIDTH ** -0.5, write_bound=1.0),
@@ -145,8 +146,7 @@ def on_route(route: str | None):
 
 def routed(check, routes: tuple = ROUTES) -> Callable:
     """The decorator making `check` the test it decorates, run on each of `routes` (every one of `ROUTES`
-    where none are given, `on_route`): its name and documentation the test's, its one parameter the
-    route."""
+    where none are given, `on_route`): its name and documentation the test's, its one parameter the route."""
     def run(route):
         with on_route(route):
             check()
@@ -226,27 +226,28 @@ def unit(x):
     return x / np.sqrt(np.sum(x * x, axis=-1, keepdims=True))
 
 
-def cotangents(operands: Chunk, seed: int) -> tuple[jax.Array, jax.Array]:
+def cotangents(operands: Chunk, seed: int, *, normal: Callable | None = None) -> tuple[jax.Array, jax.Array]:
     """Cotangents of `operands`' output `[B, S, Hv, Dv]`, in their values' dtype, and of their final memory
-    `[B, Hv, Dk, Dv]`, fp32: normals of the seed's own stream (`hosted`)."""
-    normal = np.random.default_rng([seed, 101]).standard_normal
+    `[B, Hv, Dk, Dv]`, fp32: normals of the seed's own stream (`hosted`), or `normal(shape)`'s where given (a
+    recorded site's, the same on every host, `recorded_inputs.normals`)."""
+    normal = normal or np.random.default_rng([seed, 101]).standard_normal
     batch, length, heads, width = operands.value.shape
     return (hosted(normal((batch, length, heads, width)), operands.value.dtype),
             hosted(normal((batch, heads, operands.key.shape[-1], width))))
 
 
-def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENGTH,
+def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENGTH, rows: int = ROWS,
          value_heads: int = VALUE_HEADS, value_width: int | None = None, key_heads: int = KEY_HEADS,
-         key_width: int = KEY_WIDTH) -> tuple[Chunk]:
+         key_width: int = KEY_WIDTH, normal: Callable | None = None) -> tuple[Chunk]:
     """A sequence's operands for `hooks` from `seed` (`hosted`), its keys' and values' dimensions each
     permuted by an order the seed draws (an exact symmetry of every head's recurrence): fresh queries (of unit
     norm where the hooks declare them), keys and values (`NORMED_WIDTH` wide under the norm), a log decay a
     head or a key dimension in (-1, 0), a gate in (0, 1), a skip, a memory entering, `length` tokens over
     `value_heads` value heads and `key_heads` key heads `key_width` wide, the values `value_width` wide where
     given, and with `packed` documents starting at tokens 0, 23 and 40 of the first row and 9 and 48 of the
-    second, 48 a chunk's first token."""
+    second, 48 a chunk's first token; its normals `normal(shape)`'s where given (`cotangents`), or NumPy's."""
     rng = np.random.default_rng(seed)
-    normal = np.random.default_rng([seed, 1]).standard_normal
+    normal = normal or np.random.default_rng([seed, 1]).standard_normal
     width = value_width or (VALUE_WIDTH if hooks.output is None else NORMED_WIDTH)
     key_order, value_order = rng.permutation(key_width), rng.permutation(width)
     turned = {}
@@ -256,25 +257,25 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
         pairs = rng.permutation(hooks.turns)
         key_order = np.concatenate([np.stack([2 * pairs, 2 * pairs + 1], axis=-1).reshape(-1),
                                     2 * hooks.turns + rng.permutation(key_width - 2 * hooks.turns)])
-        turn = rng.uniform(-3.0, 3.0, (ROWS, length, value_heads, hooks.turns))
+        turn = rng.uniform(-3.0, 3.0, (rows, length, value_heads, hooks.turns))
         turned = {'turn': hosted(turn[..., pairs])}
-    query = normal((ROWS, length, key_heads, key_width))
+    query = normal((rows, length, key_heads, key_width))
     # Unit queries where the hooks declare them (`recurrence.Hooks.unit_queries`, Kimi Linear's l2-normed).
     query = (unit(query) if hooks.unit_queries else query)[..., key_order]
-    key = unit(normal((ROWS, length, key_heads, key_width)))[..., key_order]
-    value = normal((ROWS, length, value_heads, width))[..., value_order]
+    key = unit(normal((rows, length, key_heads, key_width)))[..., key_order]
+    value = normal((rows, length, value_heads, width))[..., value_order]
     vector = hooks.decay == 'vector'
-    log_decay = -softplus(normal((ROWS, length, value_heads) + ((key_width,) if vector else ())) - 1.0)
+    log_decay = -softplus(normal((rows, length, value_heads) + ((key_width,) if vector else ())) - 1.0)
     if vector:
         log_decay = log_decay[..., key_order]
-    written = normal((ROWS, length, value_heads))
+    written = normal((rows, length, value_heads))
     beta = sigmoid(written)
     skip = normal((value_heads,))
-    state = (0.3 * normal((ROWS, value_heads, key_width, width)))[:, :, key_order][..., value_order]
+    state = (0.3 * normal((rows, value_heads, key_width, width)))[:, :, key_order][..., value_order]
     gates = {}
     if hooks.gates is not None:
         # Pre-activations: the gate and beta raw, `log_a` and `bias` a head's.
-        gates = {'gate': hosted(normal((ROWS, length, value_heads))),
+        gates = {'gate': hosted(normal((rows, length, value_heads))),
                  'log_a': hosted(0.5 * normal((value_heads,))), 'bias': hosted(normal((value_heads,)))}
         beta = written
     if hooks.rated:
@@ -283,9 +284,9 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
         gates = {'rate': hosted(-np.exp(0.5 * normal((value_heads,))))}
     epilogue = {}
     if hooks.output is not None:
-        epilogue = {'z': hosted(normal((ROWS, length, value_heads, width))[..., value_order]),
+        epilogue = {'z': hosted(normal((rows, length, value_heads, width))[..., value_order]),
                     'weight': hosted((1.0 + 0.1 * normal((width,)))[value_order])}
-    starts = jnp.asarray(marked(PACKED_DOCUMENTS, length)) if packed else None
+    starts = jnp.asarray(marked(PACKED_DOCUMENTS, length))[:rows] if packed else None
     own = {'own': hosted(0.5 * normal((value_heads, key_width))[..., key_order])} if hooks.own_weight else {}
     reads_beta = hooks.gated_write if hooks.gates is None else hooks.gates.write == 'sigmoid'
     plain = hooks.decay != 'none' and hooks.gates is None and not hooks.rated
@@ -744,8 +745,7 @@ def transitioned(hooks: recurrence.Hooks, operands, seed: int):
 def test_a_transitions_chunks_are_as_exact_as_its_tokens(hooks, packed):
     """Each transition (`TRANSITIONS`) through the chunked op, which the portable math takes (its forms the
     token update's derived, `scan.derive_scan`), against the decode step's reference a token at a time
-    (`token_by_token`): output, final memory and every operand's gradient from float64 (check 1, row
-    9029)."""
+    (`token_by_token`): output, final memory and every operand's gradient from float64 (check 1, row 9029)."""
     def ours(operands, starts=None):
         return chunk(hooks, dataclasses.replace(operands, starts=starts), chunk_size=CHUNK)
 
@@ -858,6 +858,8 @@ def test_an_additive_erase_keeps_its_rows_on_an_explicit_axis():
         assert jax.typeof(got).sharding.spec[0] == jax.typeof(split.value).sharding.spec[0]
 
 
+# Two draws a task: a case's eight drawing forty where its first are inconclusive took 107 to 158 s (13273).
+@pytest.mark.check1_shards(seeds=8, per_task=2)
 @pytest.mark.parametrize('along', ['pulled back', 'pushed forward'])
 @pytest.mark.parametrize('hooks', [HOOKS[0], HOOKS[4], ADDITIVE],
                          ids=['no decay', 'the delta rule', 'an additive erase'])
@@ -867,7 +869,7 @@ def test_a_forked_call_on_an_explicit_row_axis_is_the_call_whole(hooks, along):
     output, last memory and every operand's gradient (`pulled back`), or its tangent along its values, on
     par from float64 with the same call whole (check 1), each placed as its rows are (row 9690: its walk's
     carries, seeded within the rows' map whole, met the rows' token maps split in a gather JAX refuses; a
-    no-decay call's gates, formed whole, its map's). Both directions in one case took 151 to 186 s (12802)."""
+    no-decay call's gates, formed whole, its map's)."""
     mesh = jax.make_mesh((2,), ('data',), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
     rows = jax.sharding.NamedSharding(mesh, P('data'))
     run = functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK)
@@ -1560,7 +1562,7 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=8)
-@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], FORMED[9]], ids=str)
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
 def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
     """80 draws, 8 a task: at 40 a skip's and a gated decay's bias's gradients, two entries a head, were
     inconclusive (intervals 1.58 and 1.56 wide, pooled 1.09 and 0.95; jsf-1506b); the gate holds a draw's
@@ -1569,9 +1571,9 @@ def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hoo
     The portable math's walk over a forked call, each document laid from a chunk's edge and its table slot's
     memory taken up there, the stored finals kept in the walk's table (`xla_mainloop`, `_walk`), against
     each document a sequence of its own the recurrence a token at a time (`assert_forked_on_par`): a slot
-    entered twice sums both documents' gradients. RWKV6's readout of the memory entering its token
-    (`Hooks.reads`) among them: a window refused it, its document's memory entering mid-chunk (base review
-    80b5b68ad F1)."""
+    entered twice sums both documents' gradients. The readouts reaching a document's entering memory at its
+    first token among them (RWKV6's, the delta rule's read before its update, a write gate's own write
+    weighed): a window refused RWKV6's, its memory entering mid-chunk (base review 80b5b68ad F1)."""
     assert_forked_on_par('xla', hooks, functools.partial(entered_draw, hooks),
                          f'xla {hooks} a forked call\'s documents', seeds=80)
 
@@ -1720,7 +1722,6 @@ def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(rows, tok
 @pytest.mark.parametrize(('rows', 'tokens', 'packed', 'heads', 'width', 'chunk_size', 'keys', 'output',
                           'declared'), [
     (1, 4096, False, 96, 80, 256, jnp.bfloat16, jnp.float32, True),
-    (1, 4096, False, 64, 64, 128, jnp.bfloat16, jnp.float32, True),
     (1, 4096, False, 96, 80, 256, jnp.bfloat16, jnp.bfloat16, False),
     (1, 4096, False, 64, 64, 128, jnp.bfloat16, jnp.bfloat16, False),
     (1, 4096, False, 96, 80, 256, jnp.float32, jnp.float32, False),
@@ -1730,19 +1731,19 @@ def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(rows, tok
     (1, 4096, False, 96, 96, 256, jnp.bfloat16, jnp.float32, False),
     (1, 4096, False, 32, 64, 128, jnp.bfloat16, jnp.float32, False),
     (1, 4096, False, 64, 64, 256, jnp.bfloat16, jnp.float32, False)],
-    ids=['4B', '30B', '4B of a bf16 output', '30B of a bf16 output', '4B of float32 keys', '4B of two rows',
+    ids=['4B', '4B of a bf16 output', '30B of a bf16 output', '4B of float32 keys', '4B of two rows',
          '4B shorter', '4B packed', 'heads padded to 4B\'s', 'another head count', 'another chunk'])
 def test_an_a100s_ssd_port_cells_override_only_the_geometries_their_receipt_timed(rows, tokens, packed, heads,
                                                                                 width, chunk_size, keys,
                                                                                 output, declared):
     """An SSD's bf16 training on an A100, whose receipt timed mamba_ssm's port faster than the template on
-    Nemotron-H 4B's (96 heads of 80 and chunks of 256) and 30B's (64 heads of 64 and chunks of 128), each
-    eight groups of 128-wide states, at one unpacked row of 4096 tokens (`recurrence_chunk.SCAN_CELLS`): the
-    rated scan's selector runs the port by that receipt on those calls alone, and on another row count,
-    length, chunk or head count, packed documents, heads only padded to the port's width as 4B's are (96
-    wide), float32 keys, whose call the scan launches in float32, or an output in the operands' bf16, which
-    the receipt timed none of (`ScanCell.wide`, row 11812), no receipt overrides its kernels' order, where
-    every mma.sync training geometry took the port (row 8991)."""
+    Nemotron-H 4B's (96 heads of 80, chunks of 256, eight groups of 128-wide states) at one unpacked row of
+    4096 tokens (`recurrence_chunk.SCAN_CELLS`; 30B's, 64 heads of 64 at chunks of 128, the template's since
+    M-JS-271b-a100 timed it the faster, tests/test_recurrence_cells.py's to hold): the rated scan's selector
+    runs the port by that receipt on those calls alone, and on another row count, length, chunk or head
+    count, packed documents, heads only padded to the port's width as 4B's are (96 wide), float32 keys, whose
+    call the scan launches in float32, or an output in the operands' bf16, which the receipt timed none of
+    (`ScanCell.wide`, row 11812), no receipt overrides its kernels' order (row 8991)."""
     def loss(x, B, C, dt, A, D, *starts):
         operands = Chunk(C, B, x, beta=dt, rate=A, skip=D, starts=starts[0] if starts else None)
         out, _ = chunk(FORMED[4], operands, chunk_size=chunk_size, dtype=output)
@@ -1932,7 +1933,7 @@ def test_a_memory_read_through_a_decay_past_fp32s_normals_is_as_exact_as_the_rec
 
 ROUNDED_ONCE = [recurrence.Hooks(decay='none', delta=False, write_gate=True, skip=True),
                 recurrence.Hooks(decay='scalar', scale=0.1, skip=True),
-                recurrence.Hooks(decay='scalar', scale=0.1, skip=True, output=recurrence.OutputNorm(1e-6))]
+                recurrence.Hooks(decay='scalar', scale=0.1, skip=True, output=norms.OutputNorm(1e-6))]
 """The rounding sites' hooks: a write gate without a decay, which only the portable math takes, and the delta
 rule with a decay, with and without the norm, which the port takes too."""
 

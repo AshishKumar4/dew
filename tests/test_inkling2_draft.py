@@ -6,6 +6,7 @@ and records both there (recorded_draft.npz)."""
 
 import dataclasses
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import numpy as np
 import pytest
 from model_support import attending
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
+from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
 
 from dew.batch import coordinates as laid_out
 from dew.interop import Pretrained
@@ -133,6 +135,72 @@ def test_a_cached_draft_after_a_partly_accepted_block_is_on_par_with_its_whole_c
                     lambda seed: (variables, draw(seed)), 'Inkling 2 cached draft', seeds=8, truth_fn=truth)
 
 
+@attending('reference')
+@pytest.mark.check1_shards(seeds=8, per_task=2)
+def test_a_replayed_block_drafts_as_a_prefill_of_its_history(source):
+    """A speculative block's verified stretch replayed into the cache saved before it and recorded into the
+    Markov drafter's windows, its rows keeping four tokens and fewer, drafts its next block as a fresh
+    prefill of each row's history does (row 13317; `speculative_support`). Its 8 seeds took 149 s whole on
+    armada, about 17 s each past its 15 s of setup: CI draws them in map tasks of 2 (row 14377)."""
+    walk = greedy_walk(source.model, source.variables)
+
+    def drawn(seed):
+        return block_draw(walk, draw(seed)['input_ids'], 20, 4, np.random.default_rng([0x1331, seed]))
+
+    assert_replay_drafts_as_a_prefill(source.model, source.variables, drawn,
+                                      "Inkling 2's replayed block's draft", seeds=8)
+
+
+def test_a_windows_ring_holds_each_slots_latest_place_below_its_count():
+    """A local draft layer's ring of `window` slots (`block_draft.ring_places`) holds at each slot the latest
+    place below its row's count that lands there, read off the count alone, and no place where the count
+    reached none of the slot's: a row of none, one, a window and a half and two windows of a ring of 4."""
+    from dew.nn.block_draft import ring_places
+
+    held = ring_places(jnp.asarray([0, 1, 6, 8], jnp.int32), 4)
+    np.testing.assert_array_equal(np.asarray(held) >= 0, [[False] * 4, [True, False, False, False],
+                                                           [True] * 4, [True] * 4])
+    np.testing.assert_array_equal(np.asarray(held)[1:], [[0, -3, -2, -1], [4, 5, 2, 3], [4, 5, 6, 7]])
+
+
+def test_a_local_draft_layer_caches_its_window_alone(source):
+    """A local draft layer's cached context holds its window's places alone (row 13541): its stores are
+    `window` slots long where a global layer's hold the decoder's capacity, as the cached draft after a
+    context longer than its window matches the uncached one (`cached`, 40 places over a window of 16)."""
+    model, variables = source.model, source.variables
+    _, opened = model.apply(variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
+    drafter = opened['cache']['block_drafter']
+    spec = RELEASE['mtp_config']
+    for index in range(spec['num_hidden_layers']):
+        held = drafter[f'layers_{index}']['self_attn']['held_context']
+        lengths = {held[name].shape[1] for name in ('cached_key', 'cached_value')}
+        expected = spec['sliding_window_size'] if index in spec['local_layer_ids'] else model.max_seq_len
+        assert lengths == {expected}, (index, {name: leaf.shape for name, leaf in held.items()})
+
+
+def test_a_local_draft_layers_window_is_its_own_under_a_paged_target(source):
+    """A target whose cache is paged (pages of 64 slots) opens its draft's cache as the pages it names for
+    its global layers and a window's ring unpaged for its local ones, of 16 slots no page divides (row
+    13541): the cached draft is opened and drafts."""
+    import dataclasses
+
+    from dew.nn.kv_cache import KVCache
+
+    model = source.model.clone(kv_cache=dataclasses.replace(source.model.kv_cache or KVCache(), page_size=64))
+    _, opened = model.apply(source.variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
+    spec = RELEASE['mtp_config']
+    for index in spec['local_layer_ids']:
+        held = opened['cache']['block_drafter'][f'layers_{index}']['self_attn']['held_context']
+        assert held['cached_key'].shape[1] == spec['sliding_window_size']
+    inputs = draw(0)
+    context = context_of(model, source.variables, inputs['input_ids'])
+    _, written = model.apply({**source.variables, 'cache': opened['cache']}, context, None, method='draft',
+                             mutable=['cache'])
+    drafted = model.apply({**source.variables, 'cache': written['cache']}, None, inputs['anchor'],
+                          method='draft', mutable=['cache'])[0]
+    assert np.all(np.isfinite(np.asarray(drafted.logits)))
+
+
 def test_a_count_of_passes_is_refused_where_the_taps_are_recorded(source):
     """A forward recording the draft's taps over fewer passes than the loop's (`loop_passes`) is refused:
     its taps name visits in the loop's order, which a skipped pass would leave zeros in place of."""
@@ -152,6 +220,229 @@ def test_a_load_keeping_no_prediction_depths_reads_no_draft(tmp_path):
 
 
 @attending('reference')
+def test_the_markov_heads_packed_projection_writes_its_live_kernels(source):
+    """The Markov head's `rnn_proj` an export writes packs its step's and its context's live kernels back
+    (`Packed`, row 13538): one weight of each changed, the written tensor is the release's with exactly those
+    two entries changed, at the step's columns (the first 2r) and the context's (after them), its bias the
+    context's."""
+    from safetensors.numpy import load_file
+
+    # The loader's own layouts of the packed tensors (`decoder_bindings`), which an export writes.
+    layouts = {layout.name: layout for layout in source.weight_layouts}
+    head = source.variables['params']['block_drafter']['markov_head']
+    rank = RELEASE['mtp_config']['markov_rank']
+    step = {'kernel': head['rnn_step']['kernel'].at[1, 2].add(1.0)}
+    context = {**head['rnn_context'], 'kernel': head['rnn_context']['kernel'].at[3, 4].add(1.0)}
+    drafter = {**source.variables['params']['block_drafter'],
+               'markov_head': {**head, 'rnn_step': step, 'rnn_context': context}}
+    changed = {**source.variables, 'params': {**source.variables['params'], 'block_drafter': drafter}}
+    given = load_file(TINY / 'mtp.safetensors')
+    expected = np.asarray(given['markov_head.rnn_proj.weight'], np.float32).copy()
+    expected[2, 1] += 1.0
+    expected[4, 2 * rank + 3] += 1.0
+    weight, bias = (layouts[f'mtp.markov_head.rnn_proj.{leaf}'] for leaf in ('weight', 'bias'))
+    np.testing.assert_array_equal(np.asarray(weight.export(changed), np.float32), expected)
+    np.testing.assert_array_equal(np.asarray(bias.export(changed), np.float32),
+                                  np.asarray(given['markov_head.rnn_proj.bias'], np.float32))
+
+
+def test_a_release_writes_each_sidecars_tensors_to_its_own_file(tmp_path):
+    """A release whose family keeps more of its tensors beside its weights (`Placed.sidecars`, Inkling 2's
+    `mtp.safetensors`) writes each sidecar's tensors to its own file under their own names, the prefix
+    off, none of them in the root's shards, as a load reads them back (`sources.with_sidecars`) (row
+    13538); the rest in the shards as before."""
+    from safetensors.numpy import load_file
+
+    from dew.interop.releases import Placed, ReleasePlan
+
+    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
+    tensors = {'model.weight': trunk, 'mtp.fuse_weight': head}
+    plan = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)}, sidecars={'mtp.safetensors': 'mtp.'}))
+    plan.write(tmp_path)
+    side = load_file(tmp_path / 'mtp.safetensors')
+    assert list(side) == ['fuse_weight']
+    np.testing.assert_array_equal(side['fuse_weight'], head)
+    shards = {name: tensor for path in tmp_path.glob('model*.safetensors') for name, tensor in
+              load_file(path).items()}
+    assert list(shards) == ['model.weight']
+    np.testing.assert_array_equal(shards['model.weight'], trunk)
+
+
+def test_a_release_whose_trunk_fails_to_write_leaves_its_draft_as_it_was(tmp_path):
+    """A save over a release that fails while it writes the trunk's shards leaves the release it would
+    replace whole, its sidecar the earlier draft beside the earlier trunk, none of the failed save's
+    files beside them (train 1349's review F3; row 13538)."""
+    from safetensors.numpy import load_file
+
+    from dew.interop.releases import Placed, ReleasePlan
+    from dew.interop.safetensors_io import LazyTensors, tensor_specs
+
+    def plan(tensors):
+        return ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)},
+                                  sidecars={'mtp.safetensors': 'mtp.'}))
+
+    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
+    plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(tmp_path)
+    before = sorted(path.name for path in tmp_path.iterdir())
+    changed = {'model.weight': trunk + 1, 'mtp.fuse_weight': head + 1}
+
+    def read(name):
+        if name == 'model.weight':
+            raise OSError("the trunk's storage went away")
+        return changed[name]
+
+    with pytest.raises(OSError):
+        plan(LazyTensors(tensor_specs(changed), read)).write(tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+    np.testing.assert_array_equal(load_file(tmp_path / 'mtp.safetensors')['fuse_weight'], head)
+    np.testing.assert_array_equal(load_file(tmp_path / 'model.safetensors')['model.weight'], trunk)
+
+
+def test_a_release_replaces_only_entries_of_the_kind_it_writes(tmp_path):
+    """A release replaces an earlier tree's entries only as the same kind of entry (train 1399's review):
+    an empty folder named as a file it writes, or as a shard of its weights, is refused, kept; a FIFO where
+    the earlier config was is a special entry, refused, never opened; and the draft an earlier Inkling 2
+    release's config declared is the export's own to drop."""
+    from dew.interop.releases import Placed, ReleasePlan
+
+    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
+    parted = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, {'model.weight': trunk})}))
+    # An empty folder named as a file the export writes, or as a shard of its weights, is no file of its
+    # own: refused, kept (train 1399's review).
+    for name in ('config.json', 'model.safetensors'):
+        target = tmp_path / f'with-folder-{name}'
+        parted.write(target)
+        (target / name).unlink()
+        (target / name).mkdir()
+        with pytest.raises(FileExistsError):
+            parted.write(target)
+        assert (target / name).is_dir()
+    # Its read waited on a writer under the publication's lock.
+    target = tmp_path / 'with-fifo'
+    parted.write(target)
+    (target / 'config.json').unlink()
+    os.mkfifo(target / 'config.json')
+    (target / 'stale.safetensors').write_bytes(b'')
+    with pytest.raises(FileExistsError):
+        parted.write(target)
+    # A release whose config declared Inkling 2's draft, replaced by one without it: the draft the earlier
+    # release's config declared is the export's own to drop (train 1399's review).
+    drafted_config = {'model_type': 'inkling2_loop', 'mtp_config': {'num_nextn_predict_layers': 1}}
+    drafted = tmp_path / 'drafted'
+    ReleasePlan(Placed({'': (drafted_config, {'model.weight': trunk, 'mtp.fuse_weight': head})},
+                       sidecars={'mtp.safetensors': 'mtp.'})).write(drafted)
+    assert (drafted / 'mtp.safetensors').is_file()
+    ReleasePlan(Placed({'': ({'model_type': 'inkling2_loop'}, {'model.weight': trunk})})).write(drafted)
+    assert not (drafted / 'mtp.safetensors').exists()
+
+
+def test_a_release_is_one_generation_whatever_file_its_save_fails_at(tmp_path):
+    """A release's save builds the whole release apart and puts it in place at once (row 13730): one
+    that fails at its sidecar, as one that fails at its trunk, leaves the earlier release whole, byte for
+    byte, and nothing of its own beside it; one into a directory not yet made, or emptied, is put in
+    place whole; and a directory holding an entry no export writes, at its top or deeper (a file in a
+    folder the export writes, weights in a folder it writes none of or of a stem it writes none of there, a
+    link to a folder, an empty folder), or that is a file or a link itself, is refused, the release beside
+    it as it was; an earlier export's release record, which a release stating none drops, is not."""
+    from dew.interop.release_record import RELEASE_FILE
+    from dew.interop.releases import Placed, ReleasePlan
+    from dew.interop.safetensors_io import LazyTensors, tensor_specs
+
+    def plan(tensors):
+        return ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)},
+                                  sidecars={'mtp.safetensors': 'mtp.'}))
+
+    def snapshot(directory):
+        return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
+    release = tmp_path / 'release'
+    plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(release)
+    before, around = snapshot(release), sorted(path.name for path in tmp_path.iterdir())
+    changed = {'model.weight': trunk + 1, 'mtp.fuse_weight': head + 1}
+    for failing in changed:
+        def read(name, failing=failing):
+            if name == failing:
+                raise OSError(f"{failing}'s storage went away")
+            return changed[name]
+
+        with pytest.raises(OSError):
+            plan(LazyTensors(tensor_specs(changed), read)).write(release)
+        assert snapshot(release) == before, failing
+        assert sorted(path.name for path in tmp_path.iterdir()) == around, failing
+    fresh = tmp_path / 'fresh' / 'release'
+    plan(changed).write(fresh)
+    plan(changed).write(release)
+    assert snapshot(fresh) == snapshot(release) != before
+    (release / 'notes.txt').write_text('mine')
+    after = snapshot(release)
+    with pytest.raises(FileExistsError):
+        plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(release)
+    assert snapshot(release) == after
+    # Deeper entries of its own: a file in a folder the next export writes too, weights in a folder it
+    # writes none of, and a link to a folder, none followed: each refused, kept.
+    vocabulary = tmp_path / 'vocab.txt'
+    vocabulary.write_text('a b')
+    parted = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, {'model.weight': trunk}),
+                                 'transformer': ({'model_type': 'tiny'}, {'model.weight': trunk})},
+                                files={'transformer/tokenizer/vocab.txt': vocabulary}))
+    for entry in ('transformer/notes.txt', 'backup/model.safetensors', 'linked',
+                  'transformer/tokenizer/model.safetensors',
+                  'transformer/diffusion_pytorch_model.safetensors'):
+        target = tmp_path / entry.replace('/', '-')
+        target.mkdir()
+        parted.write(target)
+        if entry == 'linked':
+            (target / entry).symlink_to(tmp_path / 'fresh', target_is_directory=True)
+        else:
+            (target / entry).parent.mkdir(exist_ok=True)
+            (target / entry).write_text('mine')
+        with pytest.raises(FileExistsError):
+            parted.write(target)
+        assert (target / entry).exists(), entry
+    # An empty folder no export writes is an entry of its own, refused, kept (train 1383's review: one was
+    # dropped unlisted); the release record an earlier export wrote is the writer's own, dropped by a
+    # release that states none (`Release.write`).
+    target = tmp_path / 'with-backup'
+    parted.write(target)
+    (target / 'backup').mkdir()
+    with pytest.raises(FileExistsError):
+        parted.write(target)
+    assert (target / 'backup').is_dir()
+    (target / 'backup').rmdir()
+    (target / RELEASE_FILE).write_text('{"step": 3}')
+    parted.write(target)
+    assert not (target / RELEASE_FILE).exists()
+    # A destination that is a file of its own, or a link to a release: refused, kept as it was.
+    (tmp_path / 'a-file').write_text('mine')
+    (tmp_path / 'a-link').symlink_to(fresh, target_is_directory=True)
+    for name in ('a-file', 'a-link'):
+        with pytest.raises(FileExistsError):
+            parted.write(tmp_path / name)
+    assert (tmp_path / 'a-file').read_text() == 'mine' and (tmp_path / 'a-link').resolve() == fresh
+
+
+
+def test_a_release_written_by_a_rank_that_publishes_none_leaves_its_sidecar_as_it_was(tmp_path):
+    """A pool's rank that reads its share of a release and writes none of it (`reading_home(writes=False)`,
+    beside the one that publishes) leaves the release's sidecar as the publisher wrote it: no file of its
+    own is staged or published over it (train 1360's review of theme 61)."""
+    from safetensors.numpy import load_file
+
+    from dew._coordination import reading_home
+    from dew.interop.releases import Placed, ReleasePlan
+
+    def plan(tensors):
+        return ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)},
+                                  sidecars={'mtp.safetensors': 'mtp.'}))
+
+    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
+    plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(tmp_path)
+    with reading_home("a rank beside the publisher", writes=False):
+        plan({'model.weight': trunk + 1, 'mtp.fuse_weight': head + 1}).write(tmp_path)
+    np.testing.assert_array_equal(load_file(tmp_path / 'mtp.safetensors')['fuse_weight'], head)
+
+
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     """At zero temperature every rejected draft is replaced by the target's own token, so Speculative
     decoding with the draft's blocks emits the greedy walk, a left-padded row included."""
@@ -286,3 +577,131 @@ def test_taps_past_the_targets_visits_are_refused(taps):
     built(RELEASE['mtp_config']['target_layer_ids'])
     with pytest.raises(ValueError):
         built(taps)
+
+
+def test_a_resharded_release_keeps_its_weights_private(tmp_path):
+    """A release whose weights a user made private (`0600`), re-exported in shards: each shard takes the
+    access the weights it replaces allowed, the earlier single file's (train 1407's review: the shards
+    took the umask's, readable by others)."""
+    import stat
+
+    from dew.interop.releases import Placed, ReleasePlan
+
+    weight = np.arange(4096, dtype=np.float32).reshape(64, 64)
+    plan = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, {'model.a': weight, 'model.b': weight + 1})}))
+    target = tmp_path / 'release'
+    plan.write(target)
+    (target / 'model.safetensors').chmod(0o600)
+    plan.write(target, max_shard_size=20000)
+    shards = sorted(target.glob('model-*.safetensors'))
+    assert len(shards) > 1
+    for shard in shards:
+        assert stat.S_IMODE(shard.stat().st_mode) == 0o600, shard
+
+
+def test_a_resharded_release_keeps_its_index_and_its_weights_access_apart(tmp_path):
+    """A sharded release whose index is readable by others (`0644`) and whose shards are private (`0600`),
+    saved again in shards: the index keeps its access and the shards theirs (train 1414's review: the index
+    and the shards took the access both allowed, the index made private)."""
+    import stat
+
+    from dew.interop.releases import Placed, ReleasePlan
+
+    weight = np.arange(4096, dtype=np.float32).reshape(64, 64)
+    plan = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, {'model.a': weight, 'model.b': weight + 1})}))
+    target = tmp_path / 'release'
+    plan.write(target, max_shard_size=20000)
+    index = target / 'model.safetensors.index.json'
+    index.chmod(0o644)
+    for shard in target.glob('model-*.safetensors'):
+        shard.chmod(0o600)
+    plan.write(target, max_shard_size=20000)
+    assert stat.S_IMODE(index.stat().st_mode) == 0o644
+    shards = sorted(target.glob('model-*.safetensors'))
+    assert len(shards) > 1
+    for shard in shards:
+        assert stat.S_IMODE(shard.stat().st_mode) == 0o600, shard
+
+
+def _scaled(scale):
+    """A tiny release of two 64 x 64 weights, both moved by `scale`."""
+    from dew.interop.releases import Placed, ReleasePlan
+
+    weight = np.arange(4096, dtype=np.float32).reshape(64, 64)
+    return ReleasePlan(Placed({'': ({'model_type': 'tiny'}, {'model.a': weight * scale,
+                                                             'model.b': weight + scale})}))
+
+
+def test_two_first_saves_written_together_publish_one_under_its_names(tmp_path):
+    """Two saves to a destination not yet made, written together, both name their shards as their library
+    does: the one that publishes first keeps them, and the other is refused rather than put in its place
+    under the same names a reader holding the first's index opens (train 1411's review)."""
+    import os
+
+    from dew._files import swapped
+    from dew.interop.releases import ConcurrentRelease, refused_entries
+
+    target = tmp_path / 'release'
+    with pytest.raises(ConcurrentRelease), swapped(target, refused_entries) as staging:
+        # The same release's files, named while the destination holds nothing (its staging written in
+        # place), then the other save publishes, then this one commits.
+        _scaled(2).write(staging, max_shard_size=20000, fresh=True)
+        _scaled(1).write(target, max_shard_size=20000)
+    assert not os.path.lexists(staging)
+    shards = sorted(path.name for path in target.glob('model-*.safetensors'))
+    assert len(shards) > 1 and all(name.startswith('model-0') for name in shards), shards
+
+
+def test_a_first_save_a_third_replaced_between_is_refused_its_names(tmp_path):
+    """A save begun while the destination held nothing, which names its shards as a first save does, is
+    refused where another save published there and a third replaced that one while it was written: a reader
+    holding the first published save's index opens none of its shards under the names it reads, but finds
+    them gone, the third save's values published (train 1414's review: the shards were compared with the
+    third save's names alone, and the reader silently read this save's)."""
+    import json
+    import os
+
+    from safetensors.numpy import load_file
+
+    from dew._files import swapped
+    from dew.interop.releases import ConcurrentRelease, refused_entries
+
+    weight = np.arange(4096, dtype=np.float32).reshape(64, 64)
+    target = tmp_path / 'release'
+
+    with pytest.raises(ConcurrentRelease), swapped(target, refused_entries) as staging:
+        _scaled(3).write(staging, max_shard_size=20000, fresh=True)
+        _scaled(1).write(target, max_shard_size=20000)
+        # A reader opens the first published save's index, then a third save replaces that save.
+        first = json.loads((target / 'model.safetensors.index.json').read_text())['weight_map']
+        _scaled(2).write(target, max_shard_size=20000)
+    assert not os.path.lexists(staging)
+    assert not any((target / name).exists() for name in set(first.values()))
+    index = json.loads((target / 'model.safetensors.index.json').read_text())['weight_map']
+    published = {name: value for file in set(index.values())
+                 for name, value in load_file(target / file).items()}
+    np.testing.assert_array_equal(published['model.a'], weight * 2)
+    np.testing.assert_array_equal(published['model.b'], weight + 2)
+
+
+def test_a_release_whose_index_alone_is_left_saves_again_in_shards(tmp_path):
+    """A release whose shards are gone but whose index is left saves again in shards, named apart from what
+    that index names, rather than refused as another save's on every attempt (train 1414's review: an
+    index alone was weights to the commit but none to the naming)."""
+    import json
+
+    from safetensors.numpy import load_file
+
+    weight = np.arange(4096, dtype=np.float32).reshape(64, 64)
+    target = tmp_path / 'release'
+
+    _scaled(1).write(target, max_shard_size=20000)
+    named = set(json.loads((target / 'model.safetensors.index.json').read_text())['weight_map'].values())
+    for name in named:
+        (target / name).unlink()
+    _scaled(2).write(target, max_shard_size=20000)
+    index = json.loads((target / 'model.safetensors.index.json').read_text())['weight_map']
+    assert not named & set(index.values())
+    published = {name: value for file in set(index.values())
+                 for name, value in load_file(target / file).items()}
+    np.testing.assert_array_equal(published['model.a'], weight * 2)

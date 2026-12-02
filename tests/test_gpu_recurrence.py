@@ -5,8 +5,12 @@ cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its
   (test_recurrence_template_stability).
 - The portable backward as a GPU compiles it, and the SSD port's forward and gradient, finite and on par
   under every regime (test_recurrence_stability).
+- An A100's Nemotron-H 30B SSD training on the template, natively as exact as interpreted at its production
+  widths, forward and every gradient: its cutover's check (BIBLE section 7; test_mamba_ssd).
 - A Mamba layer under the template's selective scan, packed and from a held state, as exact as under the
-  portable scan, on an H100 (test_selective_template).
+  portable scan, on an H100; the template against mamba_ssm run live, one sequence, packed documents and its
+  backward's hardest regimes, and over a forked call against the portable scan, on an H100 and an A100
+  (test_selective_template).
 - A two-role walk's training on an H100, its two consumers a launch no flow's widths reach
   (test_recurrence_mosaic_gradient).
 - The template over a forked call, its walks taking each document's memory from the call's table and storing
@@ -69,7 +73,8 @@ from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.linear import GatedDeltaNet, decode_gated_delta_rule
+from dew.nn.kernels.templates.recurrence.step import donated_state
+from dew.nn.linear import GatedDeltaNet, decode_gated_delta_rule, recurrent_gated_delta_rule
 from dew.training import MeshSpec
 
 pytestmark = pytest.mark.gpu(reason="each recurrence route's native kernel no model flow reaches: the ports, "
@@ -160,20 +165,58 @@ def repeats_bit_for_bit(make, kernel: str):
     gpu_flow.repeats_bit_for_bit(step, params, x)
 
 
+IDLE_ROWS = np.asarray([True, False, True, True, False, False, True, False])
+"""The decode step's drawing rows beside idle ones (`the_decode_kernel_leaves_an_idle_row_alone`)."""
+
+
+def _drawing_rows(step):
+    """`step`'s output and state at the drawing rows (`IDLE_ROWS`) alone."""
+    def rows(*operands):
+        out, final = step(*operands)
+        return out[IDLE_ROWS], final[IDLE_ROWS]
+    return rows
+
+
+def _idle_draw(seed: int) -> tuple:
+    """A decode token's operands at Qwen3.5-0.8B's 16 heads 128 wide (`decode_operands`) and the rows that
+    draw (`IDLE_ROWS`), the mask an operand: the masked program reads it at run time."""
+    drawn = decode_operands(np.random.default_rng(1 + seed), IDLE_ROWS.size, 16, 128)
+    return (*drawn, jnp.asarray(IDLE_ROWS))
+
+
 def the_decode_kernel_leaves_an_idle_row_alone():
     """A serving step holds every slot, drawing or not: a row the step kernel (`decode_gated_delta_rule`)
     marks idle, at Qwen3.5-0.8B's 16 heads 128 wide, keeps its state bit for bit, unread and unwritten, and
-    outputs zeros; the drawing rows step to the bits they take with every row active."""
-    query, key, value, g, beta, state = decode_operands(np.random.default_rng(1), 8, 16, 128)
-    held = np.asarray(state)
-    active = jnp.asarray([True, False, True, True, False, False, True, False])
-    every, every_state = jax.jit(decode_gated_delta_rule)(query, key, value, g, beta, state)
-    got, got_state = jax.jit(decode_gated_delta_rule)(query, key, value, g, beta, state, active)
-    drawing = np.asarray(active)
-    np.testing.assert_array_equal(np.asarray(got)[drawing], np.asarray(every)[drawing])
-    np.testing.assert_array_equal(np.asarray(got_state)[drawing], np.asarray(every_state)[drawing])
-    np.testing.assert_array_equal(np.asarray(got)[~drawing], 0)
-    np.testing.assert_array_equal(np.asarray(got_state)[~drawing], held[~drawing])
+    outputs zeros."""
+    *operands, active = _idle_draw(0)
+    got, got_state = jax.jit(decode_gated_delta_rule)(*operands, active)
+    np.testing.assert_array_equal(np.asarray(got)[~IDLE_ROWS], 0)
+    np.testing.assert_array_equal(np.asarray(got_state)[~IDLE_ROWS], np.asarray(operands[-1])[~IDLE_ROWS])
+
+
+def the_donated_decode_kernel_steps_in_place_as_apart():
+    """The step kernel (`decode_gated_delta_rule`) in a program that donates its state (`donated_state`: its
+    launch reads and writes the state in place), at Qwen3.5-0.8B's 16 heads 128 wide with idle rows beside
+    drawing ones, gives the output and state bits of the same step whose next state is an output of its own:
+    an idle row's state untouched, a drawing row's stepped alike (row 14174)."""
+    *operands, active = _idle_draw(0)
+    apart = jax.tree.map(np.asarray, jax.jit(decode_gated_delta_rule)(*operands, active))
+    with donated_state():
+        stepped = jax.jit(decode_gated_delta_rule, donate_argnums=(5,))
+        in_place = jax.tree.map(np.asarray, stepped(*operands[:5], jnp.array(operands[5]), active))
+    for got, want in zip(in_place, apart, strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+def the_decode_kernels_drawing_rows_step_beside_idle_ones_as_with_none():
+    """The step kernel's (`decode_gated_delta_rule`) drawing rows beside idle ones, at Qwen3.5-0.8B's 16
+    heads 128 wide, on par (check 1) with the same step's every row active, the recurrence in float64 the
+    truth: a runtime mask's program and the unmasked one's, whose arithmetic need not round alike, so no
+    bits are compared (row 13548)."""
+    masked = jax.jit(decode_gated_delta_rule)
+    assert_as_exact(_drawing_rows(masked), _drawing_rows(lambda *given: masked(*given[:-1])), _idle_draw,
+                    "the decode step's drawing rows beside idle ones", seeds=FEWEST_SEEDS,
+                    truth_fn=_drawing_rows(lambda *given: recurrent_gated_delta_rule(*given[:-1])))
 
 
 def the_fused_decode_step_gives_the_same_bits_however_its_launches_are_timed():
@@ -291,6 +334,12 @@ def ssd_port_cells() -> list[Cell]:
           for regime in stability.REGIMES),
         Cell("the SSD on the template under the fast forms is as exact as mamba_ssm",
              mamba_ssd.the_template_is_as_exact_as_mamba_ssm, native={"launch": "ssd template"}),
+        Cell("the SSD's training on the template at Nemotron-H 30B's widths is as exact natively as "
+             "interpreted on an A100",
+             mamba_ssd.the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_on_an_a100,
+             "sm80", mosaic=True, native={"launch": "ssd template"},
+             fault="an A100's Nemotron-H 30B SSD training cut over to the template (BIBLE section 7, "
+                   "row 13995)"),
         *(Cell(f"the SSD port's gradient is as exact as the recurrence's: {regime}",
                functools.partial(stability.the_ssd_ports_gradient_is_as_exact_as_the_recurrences, regime),
                fault=STRESS)
@@ -307,11 +356,29 @@ def selective_cells() -> list[Cell]:
                "sm90", native={"documents": "packed" if packed else "one", "state": str(held)})
           for packed, held in ((False, None), (True, None), (False, "through the template"))),
         # A forked call: its documents' states taken from and stored to its table across a program's chunks,
-        # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`).
-        *(Cell(f"the selective template is as exact over a forked call: {layout}",
+        # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`), held to the
+        # portable scan, as no upstream forks a call; its decays libdevice's expf
+        # (`selective.Scan.approx_math`: the hardware's ex2.approx put its gradients 2.5-2.8x the portable
+        # scan's distance on both, M-JS-332, row 14282). Kept by name on an H100 and an A100, as no
+        # covering's axis holds a fork.
+        *(Cell(f"the selective template is as exact over a forked call on an {target}: {layout}",
                functools.partial(selective_template.the_template_is_as_exact_over_a_forked_call, layout),
-               "sm90")
-          for layout in selective_template.FORKED),
+               target, mosaic=True, fault=FORKED)
+          for target in ("sm90", "sm80") for layout in selective_template.FORKED),
+        # An unforked call natively, its decays mamba_ssm's own ex2.approx, held to mamba_ssm run live
+        # (`selective_template.held_to`, a packed row's documents each a call from a zero state): one
+        # sequence, packed documents and the backward's hardest regimes in fp32, on an H100 and an A100
+        # (row 14282).
+        *(Cell(f"the selective template is as exact as mamba_ssm on an {target}: "
+               f"{'packed documents' if packed else 'one sequence'}",
+               functools.partial(selective_template.the_template_is_as_exact_as_its_reference, "interpreted",
+                                 packed),
+               target, mosaic=True, fault=NATIVE_ROUNDING)
+          for target in ("sm90", "sm80") for packed in (False, True)),
+        *(Cell(f"the selective template holds its hardest regime as mamba_ssm does on an {target}: {regime}",
+               functools.partial(selective_template.the_template_holds_its_hardest_regime, regime),
+               target, mosaic=True, fault=NATIVE_ROUNDING)
+          for target in ("sm90", "sm80") for regime in selective_template.REGIMES),
     ]
 
 
@@ -393,8 +460,16 @@ def walk_cells() -> list[Cell]:
 def decode_cells() -> list[Cell]:
     """The decode launches as a server runs them."""
     return [
+        # Each its rows' check, so the covering keeps both (`gpu_flow.covering`: a cell no native value
+        # distinguishes is dropped).
         Cell("the decode kernel leaves an idle row alone", the_decode_kernel_leaves_an_idle_row_alone,
-             native={"launch": "decode step"}, at_run=BITWISE),
+             native={"launch": "decode step", "rows": "idle"}, at_run=BITWISE),
+        Cell("the donated decode kernel steps in place as apart",
+             the_donated_decode_kernel_steps_in_place_as_apart,
+             native={"launch": "decode step", "rows": "donated"}, at_run=BITWISE),
+        Cell("the decode kernel's drawing rows step beside idle ones as with none",
+             the_decode_kernels_drawing_rows_step_beside_idle_ones_as_with_none,
+             native={"launch": "decode step", "rows": "drawing"}),
         Cell("the fused decode step gives the same bits however its launches are timed",
              the_fused_decode_step_gives_the_same_bits_however_its_launches_are_timed, fault=RACES,
              at_run=BITWISE),
@@ -496,16 +571,18 @@ def test_the_recurrence_matrix_holds_on_this_gpu():
 def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    from dew.algebra import component_cases, component_cases_derived
+    from dew.algebra import recurrence_cases, recurrence_cases_derived
     from dew.nn.kernels.templates import bundles
 
-    form = component_cases.SCORES
-    family = bundles.of("sm90", jnp.bfloat16)
-    assert family is not None
+    form = recurrence_cases.SCORES
+    assert bundles.of("sm90", jnp.bfloat16) is not None
     shape = (64, 64)
 
     def call(component):
         def scores(products, decays, scales, out, product_tile, decay_tile, column, staged, ready):
+            # The family taken where the kernel is traced: a bundle instance has no statement, and an arm
+            # closing over one runs unprepared (M-AL-4's native run compiled all three arms on its GPU).
+            family = bundles.of("sm90", jnp.bfloat16)
             for source, tile in ((products, product_tile), (decays, decay_tile), (scales, column)):
                 plgpu.copy_gmem_to_smem(source, tile, ready)
             plgpu.barrier_wait(ready)
@@ -525,7 +602,7 @@ def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
         rng = np.random.default_rng(seed)
         return tuple(rng.uniform(-0.5, 0.5, dims).astype(np.float32) for dims in (shape, shape, (64,)))
 
-    assert_as_exact(call(component_cases_derived.scores), call(form.function), draw,
+    assert_as_exact(call(recurrence_cases_derived.scores), call(form.function), draw,
                     "Mosaic recurrence scores, generated or traced", seeds=8, truth_fn=jax.jit(form.truth))
 
 

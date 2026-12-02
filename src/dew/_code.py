@@ -72,6 +72,10 @@ REVIEWED = {
     "dew.registry:module_from_file:<loader>": "a user's file a run names, the user's code",
     "dew.clusters:tpu_chips:<loader>":
         "JAX's hardware_utils, read by its file to count TPU chips: JAX's code",
+    "dew.telemetry.benchmark:_lexer:<loader>":
+        "dew/_xla_flags.py beside the instrument, read by its file as the instrument loads into an arm's "
+        "process whose Dew may state none: Dew's own module, a closure of Dew's GPU code holding it through "
+        "dew._devices",
     "dew.data.sources.codec:_dataclass_decoded:module":
         "a dataclass a stored artifact names, rebuilt as data from its fields, as "
         "`dew.registry:imported:module`",
@@ -96,7 +100,7 @@ REVIEWED = {
         "dew._stated:_walked:sys.modules", "dew._stated:_wrapping:sys.modules",
         "dew.data.pipeline:_main_importable:sys.modules", "dew.nn.dense:providing:sys.modules",
         "dew.quantization:_quantized_array:sys.modules",
-        "dew.data.sources.memory:_table_records:sys.modules"),
+        "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules"),
         "a module this process already imported, a library's, the user's or the one defining a value it "
         "holds, read by its variables or the name that value states: it imports none of Dew's"),
 }
@@ -191,9 +195,10 @@ def provenance(values: Sequence[object]) -> frozenset[str] | None:
     user's own, whose release or source states it. None, the whole package, where any is a callable no class
     of Dew's states (`stated_class`): a function (a hook, a prepared one), a bound method, a library's
     wrapper (a `functools.partial`) or an instance of a class made in a function. A kernel's identity traces
-    a hook at one tile alone (`attention.hook_program`), and no value names the code a wrapper calls (row
-    10743). A callable instance of a class of Dew's at its module's top level (a Flax module, a template's
-    hook such as `Capped`) is its class's code, as any other instance is, its fields walked as theirs are."""
+    a hook at one tile alone (`attention_launch.hook_program`), and no value names the code a wrapper calls
+    (row 10743). A callable instance of a class of Dew's at its module's top level (a Flax module, a
+    template's hook such as `Capped`) is its class's code, as any other instance is, its fields walked as
+    theirs are."""
     parts = [part for value in values for part in _held(value)]
     if any(callable(part) and not isinstance(part, type) and not stated_class(type(part)) for part in parts):
         return None

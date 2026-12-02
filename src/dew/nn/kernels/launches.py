@@ -6,7 +6,8 @@ operands an automatic mesh axis splits, where every device would run the whole b
 import contextlib
 import contextvars
 import functools
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -52,21 +53,33 @@ def _register_mosaic_gpu(prim: jax_core.Primitive, value: Callable) -> None:
     _MOSAIC_GPU_REGISTERED.add(prim)
 
 
+_MOSAIC_GPU_REGISTERING = threading.Lock()
+
+
 def _register_mosaic_gpu_lowerings() -> None:
-    """Register Dew's primitive owners' Pallas Mosaic GPU lowerings on first `kernel` (rows 9795, 12330)."""
+    """Register Dew's primitive owners' Pallas Mosaic GPU lowerings on first `kernel` (rows 9795, 12330),
+    every one before any caller goes on to lower: the Pallas Mosaic GPU lowering cache keys a lowering by the
+    rules it reaches, by identity, and discards one whose rules changed as it lowered, so a kernel launched
+    on one thread while another installed a rule would read another registry (row 13752)."""
     from dew.algebra import scaled
     from dew.nn import division
 
-    _register_mosaic_gpu(division.correctly_rounded_divide_p, division.software_divide)
-    for made, (value, _) in scaled.MADE.items():
-        _register_mosaic_gpu(made, value)
+    with _MOSAIC_GPU_REGISTERING:
+        _register_mosaic_gpu(division.correctly_rounded_divide_p, division.software_divide)
+        for made, (value, _) in scaled.made().items():
+            _register_mosaic_gpu(made, value)
 
 
 def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
     """`jax.experimental.pallas.pallas_call(kernel, name=name, **params)` held per shard (`_held`), named by
-    its `name`, which its profile names it by, its body traced as a launch's (`_traced`), its outputs typed
-    as its operands make them (`_typed`); an `out_shape` stating its outputs as its operands' axes
-    (`outputs.Output`) its shapes, its call declaring their dimensions (`outputs.declared`)."""
+    its `name` and the launch tracing it (`report.named`: its digest beside, which its profile names it by
+    and a tuning run reads its launch back by, `tuning._reached`), its body traced as a launch's
+    (`_traced`), its outputs typed as its operands make them (`_typed`); an `out_shape` stating its outputs
+    as its operands' axes (`outputs.Output`) its shapes, its call declaring their dimensions
+    (`outputs.declared`)."""
+    from dew.nn.kernels.templates import report
+
+    name = report.named(name)
     _register_triton_lowerings()
     out_shape = params.get("out_shape")
     traced = _traced(kernel, params.get("interpret"))
@@ -84,11 +97,34 @@ def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
 
 def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
     """`jax.experimental.pallas.mosaic_gpu.kernel(entry, out_type=out_type, **params)` held per shard
-    (`_held`), named by `name`, its body traced as a launch's (`_traced`), its outputs typed as its operands
-    make them (`_typed`)."""
+    (`_held`), named by `name`, its body traced as a launch's (`_traced`), its scratch refs noted with their
+    staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`)."""
     _register_mosaic_gpu_lowerings()
-    traced = _traced(entry, params.get("interpret"))
+    traced = _traced(_scratch_noted(entry, params.get("scratch_types", ())), params.get("interpret"))
     return _typed(lambda typed: plgpu.kernel(traced, out_type=typed, **params), out_type, name)
+
+
+def _scratch_noted(entry: Callable, scratch) -> Callable:
+    """`entry` with the scratch refs `scratch` allocates for it (its trailing arguments, or its keyword
+    arguments for a mapping, as Mosaic GPU's `kernel` hands them) noted with their staging while it traces
+    (`swizzling.noting`), as `swizzling.run_scoped` notes its own: one seam for every allocation a body
+    reads its staging of (`swizzling.staging_of`)."""
+    from dew.nn.kernels.templates import swizzling
+
+    if not scratch:
+        return entry
+
+    @functools.wraps(entry)
+    def noted(*refs, **kw_refs):
+        if isinstance(scratch, Mapping):
+            pairs = [pair for name, kind in scratch.items()
+                     for pair in swizzling.allocated(kw_refs[name], kind)]
+        else:
+            pairs = swizzling.allocated(refs[len(refs) - len(scratch):], tuple(scratch))
+        with swizzling.noting(pairs):
+            return entry(*refs, **kw_refs)
+
+    return noted
 
 
 def _typed(made: Callable, out, name: str) -> Callable:

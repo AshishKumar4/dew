@@ -9,14 +9,34 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import recurrence_witness as rw
-from interval_certificates import point, staged, within
-from op_certificates import FLOAT32, exp2_rounded
+from interval_certificates import cast, point, saturated, staged, within
+from op_certificates import BFLOAT16, FLOAT32, exp2_rounded
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product
 
 TARGETS = ("sm80", "sm90")
 """The native cells' bundles: mma.sync's (an A100's) and warpgroup MMA's (an H100's)."""
+
+
+def test_the_forward_witness_reads_a_flushed_operand_as_the_guard_does():
+    """The anchored forward's witness (`rw._undecided`) reads an operand's band as the kernel's guard does
+    (`recurrence_algebra.own_out_of_band`, given nonzero): a sub-chunk's query of 2^-110 at a token whose
+    prefix is 50 powers of two below its anchor's scales to 2^-160, zero in fp32, and its tile, otherwise
+    in band (unit writes and keys, the keys scaled to 2^50), may take either arithmetic, so the witness
+    encloses both; read from the scaled zero it took the anchored alone (a review of 9aec30a9f)."""
+    size, width = rw.SUB, 2
+    exact = np.zeros((size, width))
+    exact[0] = -50.0
+    exponents = rw.Exponents(exact=exact, bound=np.zeros((size, width)))
+    queries = np.ones((size, width))
+    queries[0] = 2.0 ** -110
+    keys = np.ones((size, width))
+    assert rw._undecided((point(np.ones((size, width))), point(queries)), keys, exponents,
+                         rw.interpreted_lane())
+    queries[0] = 1.0
+    assert not rw._undecided((point(np.ones((size, width))), point(queries)), keys, exponents,
+                             rw.interpreted_lane())
 
 
 def test_a_decay_encloses_every_fraction_the_algebra_raises():
@@ -45,6 +65,14 @@ def test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures(target, d
         held = rw.back_witnessed(back, rw.interpreted_lane())
     for name, inside in held.items():
         assert np.all(inside), (name, float(np.mean(inside)))
+
+
+def test_a_key_decays_forward_on_an_a100s_bundle_is_witnessed_its_read_out_past_its_walk():
+    """Kimi delta attention's bf16 forward on mma.sync's bundle (an A100's), whose walks scope their rings
+    apart, the intra walk's read-out tiles in a scope of their own past its walk (`intra._read_out_staged`,
+    row 13507): every record inside its step's enclosure (`rw.assert_key_decays_witnessed`)."""
+    with generation.assumed("sm80", interpreted=True):
+        rw.assert_key_decays_witnessed(rw.interpreted_lane(), heads=2)
 
 
 def test_an_fp32_forward_the_template_does_not_train_is_witnessed_as_its_inference_forward():
@@ -128,3 +156,15 @@ def test_the_decay_prefix_sums_its_terms_by_the_one_compensated_reduction():
 
     for got, wanted in zip(jax.jit(prefix)(g), jax.jit(fenced_each_step)(g), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
+
+
+def test_a_saturating_cast_encloses_a_part_stored_past_bf16s_overflow_midpoint():
+    """fp32's largest finite value, past bf16's overflow midpoint, as a store forms its leading bf16 part
+    (`product.bf16_parts`, clipped then rounded): bf16's largest, which `saturated` encloses (the step
+    witness's leading limbs, `rw.enclosed`'s `read`) and a plain cast, which rounds it to infinity, does
+    not."""
+    largest = np.finfo(np.float32).max
+    [part] = product.bf16_parts(jnp.asarray([largest], jnp.float32), 1, saturating=1)
+    stored, given = np.asarray(part, np.float64), point(np.asarray([largest], np.float64))
+    assert within(stored, saturated(given, BFLOAT16)).all()
+    assert not within(stored, cast(given, BFLOAT16)).any()

@@ -4,6 +4,7 @@ devices, held to the contracts its flow touches (tests/scenario_contract.py) on 
 contracts a run of their own shows are held once a flow of a scenario, on its first cell (`Scenario.firsts`):
 its run resumed and its sampling rerun; and its first step under other rows, once a scenario (`first`)."""
 
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -21,6 +22,7 @@ import scenario_called
 from flax import linen as nn
 from interop_support import extract_fixture
 from placement_parity import layouts_agree
+from process_support import Primed
 from run_kinds import blockwise, cli_settings, lm, saved_record, scalars, settled
 from scenario_called import CODECS, DIFFUSION_RL, GGUF, STEPS, quantized_loaded
 from scenario_contract import (
@@ -32,11 +34,13 @@ from scenario_contract import (
     assert_steps_finite,
     covering,
     first_steps,
+    sampling_process,
 )
 from selection_margins import MARGIN, NARROW_MARGIN, clearing, top_margin
 from test_mixers import KIND_FIELDS
 
 import dew
+from dew import registry
 from dew.checkpoints import Checkpoints
 from dew.config import ObjectiveConfig, RunConfig
 from dew.config.lm import LMRunConfig
@@ -275,7 +279,8 @@ def masked_trained(cell: Mapping, root: Path) -> Recorded:
     """A masked diffusion LM over the shared LM data path, its documents packed or padded, a bidirectional
     decoder masking at the vocabulary's last id."""
     config = dataclasses.replace(lm_run(cell, root),
-                                 objective=ObjectiveConfig("masked_diffusion", {"ema_decay": None}))
+                                 objective=ObjectiveConfig(functools.partial(
+                                     registry.objectives["masked_diffusion"], ema_decay=None)))
     return Recorded(saved_record(config, root, "cell"),
                     settings(cell, root, {**EVALUATED, "max_new_tokens": "0", "model.causal": "False",
                                           "model.mask_token_id": str(MASK)}), cell["devices"])
@@ -287,7 +292,9 @@ def block_trained(cell: Mapping, root: Path) -> Recorded:
     more than a run's steps read, its model's dtype left for the run's precision to derive."""
     config = blockwise(root, drawn=False, tokens=5 * 8 * 12)
     fields = {name: value for name, value in config.model.fields.items() if name != "dtype"}
-    config = dataclasses.replace(config, model=dataclasses.replace(config.model, fields=fields))
+    config = dataclasses.replace(
+        config, model=dataclasses.replace(
+            config.model, bound=functools.partial(config.model.member, **fields)))
     return Recorded(saved_record(config, root, "cell"), settings(cell, root), cell["devices"])
 
 
@@ -470,7 +477,9 @@ def online_rl_trained(cell: Mapping, root: Path) -> Recorded | Called:
         return called("diffusion_rl_trained")(cell, root)
     config = rl_support.recorded_grpo_config(root, "--rollout.method", cell["method"])
     fields = {name: value for name, value in config.model.fields.items() if name != "dtype"}
-    config = dataclasses.replace(config, model=dataclasses.replace(config.model, fields=fields))
+    config = dataclasses.replace(
+        config, model=dataclasses.replace(
+            config.model, bound=functools.partial(config.model.member, **fields)))
     return Recorded(saved_record(config, root, "cell"), settings(cell, root), cell["devices"],
                     trust=(rl_support.__name__,))
 
@@ -751,19 +760,24 @@ def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled
     contracts), once a flow of a scenario on its first cell (`assert_resumes_onto_its_uninterrupted_run`); and
     where the scenario samples its trained run, a repeated run reuses its compiled programs, sampling
     (`samples_from_its_cached_programs`), over that uninterrupted run, where a test of its own trained the
-    run again first (row 10137's cut)."""
+    run again first (row 10137's cut). The sampling's first process starts beside the runs, its imports run
+    while they train (`sampling_process`)."""
     scenario = SCENARIOS[name]
-    whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path)
-    if scenario.sampled is not None and scenario.sampled_from == "run":
-        samples_from_its_cached_programs(name, cell, whole, tmp_path)
+    samples = scenario.sampled is not None and scenario.sampled_from == "run"
+    with sampling_process(MODULE) if samples else contextlib.nullcontext() as sampling:
+        whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path)
+        if sampling is not None:
+            samples_from_its_cached_programs(name, cell, whole, tmp_path, first=sampling)
 
 
-def samples_from_its_cached_programs(name: str, cell: Mapping, source: Path, root: Path) -> None:
+def samples_from_its_cached_programs(name: str, cell: Mapping, source: Path, root: Path,
+                                     first: Primed | None = None) -> None:
     """A repeated run reuses its compiled programs, sampling (testing.md's contracts), once a flow of a
     scenario on its first cell: its sampling of `source`, the cell's trained run or its root, where it samples
-    what it writes there itself, twice in fresh processes over one persistent cache under `root`
-    (`assert_samples_from_its_cached_programs`)."""
-    assert_samples_from_its_cached_programs(MODULE, SCENARIOS[name].sampled, cell, str(source), root=root)
+    what it writes there itself, twice in fresh processes over one persistent cache under `root`, the first
+    in `first` where it was started ahead (`assert_samples_from_its_cached_programs`)."""
+    assert_samples_from_its_cached_programs(MODULE, SCENARIOS[name].sampled, cell, str(source), root=root,
+                                            first=first)
 
 
 @pytest.mark.parametrize(("name", "cell"), first_cells(

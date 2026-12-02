@@ -69,7 +69,7 @@ import math
 import threading
 from collections.abc import Callable, Mapping, Sequence, Set
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -85,7 +85,10 @@ from dew._coordination import agreed, broadcast_from_process_zero, from_every_pr
 from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share, text
 from dew.batch import PARAMETER_ROOTS, Variables, under_roots
+from dew.checkpoints import _host
 from dew.checkpoints._integrity import _digest
+from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid
+from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
     MODEL,
@@ -127,6 +130,7 @@ from dew.checkpoints._state_trees import (
     _with,
     _with_ema_deltas,
     ahead_done,
+    parameter_storage,
 )
 from dew.checkpoints._step_records import counted_processes, gather_positions, read_position, step_record
 from dew.checkpoints.averaging import (
@@ -137,6 +141,7 @@ from dew.checkpoints.averaging import (
 from dew.checkpoints.submesh import SubmeshArrays, save_args
 from dew.mesh import LogicalAxes
 from dew.nn import sharding
+from dew.nn.finite import refuse_non_finite
 from dew.nn.precision import at_least_fp32
 from dew.registry import from_record, to_record
 from dew.telemetry.profile import region
@@ -147,6 +152,8 @@ if TYPE_CHECKING:
 
     from dew.data.dataset import DataPartition
     from dew.data.text import Tokenizer
+    from dew.distributed.host import HostPlacement
+    from dew.interop.weights import Storage
     from dew.state import Accumulation, TrainState
 
 # One field of the train state as a checkpoint holds it: a scalar array, a
@@ -255,40 +262,6 @@ def _grids_recorded(written: Mapping[str, JSON]) -> JSON:
     if "grids" in written:
         return written["grids"]
     return None if written.get("grid") is None else [written["grid"]]
-
-
-@dataclasses.dataclass(frozen=True)
-class _Laid:
-    """How a run's trainer laid out the state a checkpoint holds, which a resume of it reads back and no
-    other caller of `Checkpoints.save` states (`dew.training.Trainer`'s alone, row 11935): the rung its
-    plan trained on, what its objective's loss computes (`training`), the axes its model boxed on its own
-    parameters, and whether the state holds a pipeline's rows each on its own stage's devices
-    (`dew.training.stages.StageLocal.saved`), which each tier writes by the processes holding them
-    (`submesh.HeldApart`)."""
-
-    rung: JSON = None
-    training: JSON = None
-    boxed: Mapping[tuple[str, ...], LogicalAxes] | None = None
-    held_apart: bool = False
-
-
-NOT_LAID = _Laid()
-"""A state saved by a caller other than a run's trainer, laid out as nothing records."""
-
-
-class Envelope(TypedDict):
-    """What a checkpoint of a run's state holds on every tier, as `Checkpoints.save` and `save_local` each
-    take it, their own metadata beside it: the state as saved, its data position (`saved`), the partition
-    it was read by, the stop control, the artifact, the rollout's tree and how the trainer laid it out
-    (`_laid`; `dew.training.Trainer`'s one envelope, row 4126)."""
-
-    state: TrainState
-    saved: bytes | None
-    share: DataPartition | None
-    control: dict | None
-    artifact: JSON
-    rollout: Mapping[str, object] | None
-    _laid: _Laid
 
 
 @dataclasses.dataclass(frozen=True)
@@ -538,32 +511,6 @@ def _refuse_reshaped(template, stored, where: str) -> None:
         raise ValueError(f"The checkpoint at {where} holds {', '.join(wrong[:6])}"
                          f"{f' and {len(wrong) - 6} more' if len(wrong) > 6 else ''}: restore it into "
                          f"the shapes it was written with.")
-
-
-def _packed_checked(tree) -> None:
-    """Refuse a restored tree holding a packed matrix (`formats.PACKED_FORMATS`) whose form
-    version or scale fails `.checked`, gathering forms in one collective (rows 8958, 12161, 5387, 13340)."""
-    from dew._coordination import agreed, collective_host
-    from dew.nn.kernels.formats import PACKED_FORMATS
-
-    packed = [(jax.tree_util.keystr(path, simple=True, separator="/"), leaf)
-              for path, leaf in jax.tree_util.tree_flatten_with_path(
-                  tree, is_leaf=lambda node: isinstance(node, PACKED_FORMATS))[0]
-              if isinstance(leaf, PACKED_FORMATS)]
-    if not packed:
-        return
-    forms = collective_host([leaf.form for _, leaf in packed], phase="packed forms")
-
-    def checked() -> None:
-        for (name, leaf), form in zip(packed, forms, strict=True):
-            try:
-                leaf.checked(form)
-            except ValueError as error:
-                raise ValueError(f"{name}: {error}") from error
-
-    # A restore is pool-wide: each rank checks its own shards (a gathered form's `checked`), and one agreement
-    # refuses every leaf on every rank where a rank refuses one.
-    agreed("packed checks", checked)
 
 
 def _paths(tree) -> set[str]:
@@ -1401,8 +1348,8 @@ class Checkpoints:
         if resume == "require" and latest is None:
             raise ValueError(f"resume='require' continues a run, and {self.directory} holds no checkpoint "
                              "to continue")
-        held = latest if latest is not None else self._newest(None)
-        if held is not None and resume == "never":
+        held = None if resume != "never" else latest if latest is not None else self._newest(None)
+        if held is not None:
             raise ValueError(f"resume={resume!r} starts a run afresh here, and {self.directory} holds a step "
                              f"at {held}{'' if latest is not None else ' that no run resumes'}; give the new "
                              "run a directory of its own")
@@ -1502,20 +1449,20 @@ class Checkpoints:
                              "split, rung, artifact, training record or rollout, which a train state's save "
                              "records")
         if not mapping:
-            # No tier writes a non-finite state, before any write or retention (`refuse_non_finite`).
-            from dew.training.transaction import refuse_non_finite
+            # No tier writes a non-finite state, before any write or retention (`refuse_non_finite`): the
+            # state checked whole, then the part its checkpoint holds staged (`_Laid.held`).
             refuse_non_finite(state, step, lambda: self.latest)
         persistent = self._open()
         self._project()
         if mapping:
-            profiles, state_tree, frozen, deltas = None, dict(state), {}, {}
+            profiles, state_tree, frozen, deltas = None, _stored(dict(state)), {}, {}
             payloads = {ONE_ITEM: state_tree}
         else:
             self._identify_run()
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
             profiles, state_tree, frozen, deltas, payloads = self._state_items(state, saved, share, rollout,
-                                                                               weights_only, _laid.held_apart)
+                                                                               weights_only, _laid)
         profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
                                                           'at': _named(profiles[0])}
         self._metadata = None
@@ -1683,10 +1630,11 @@ class Checkpoints:
         return kept_tree, digests
 
     def _with_frozen(self, restored: dict, frozen: Mapping[str, Mapping[str, str]],
-                     held: Mapping[str, Mapping] | None) -> dict:
+                     held: Mapping[str, Mapping] | None, *, on_host: bool = False) -> dict:
         """`restored` with each collection the step records in the store read
         back into its tree, onto `held`'s templates (`_held_apart`) or, with
-        none, as host arrays."""
+        none, as host arrays; `on_host`, the parts `held`'s templates name, as
+        host arrays in their stored dtypes."""
         for tree, names in frozen.items():
             path = tuple(tree.split('/'))
             templates = None if held is None else held.get(tree, {})
@@ -1695,13 +1643,16 @@ class Checkpoints:
                 collections = {}
             if isinstance(collections, Mapping):
                 wanted = names if templates is None else {name: names[name] for name in templates}
-                restored = _with(restored, path, {**collections, **self._frozen_values(wanted, templates)})
+                restored = _with(restored, path, {**collections, **self._frozen_values(wanted, templates,
+                                                                                       on_host=on_host)})
         return restored
 
-    def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None) -> dict[str, Variables]:
+    def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None, *,
+                       on_host: bool = False) -> dict[str, Variables]:
         """Read each collection a step records from the store, onto its
-        template's placement and dtype or as host arrays, refusing one whose
-        content no longer has the digest the step recorded."""
+        template's placement and dtype, or as host arrays in its stored dtypes
+        (no template, or `on_host`: the part its template names), refusing one
+        whose content no longer has the digest the step recorded."""
         values = {}
         # The store read as it was written (`_handler`): a stage's rows of a collection on its own devices.
         with ocp.Checkpointer(_handler()) as checkpointer:
@@ -1712,7 +1663,9 @@ class Checkpoints:
                         f"{path} is gone: the step records its {name} collection there, so the run "
                         f"directory was copied or published without its {FROZEN_STORE}/ directory")
                 stored = dict(_item_metadata(checkpointer.metadata(path)))
-                template = None if templates is None else templates.get(name)
+                # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
+                template = (None if templates is None or name not in templates
+                            else _stored_template(templates[name], stored))
                 # A template may ask for part of the collection, as a bank reader does
                 # one layer of a frozen base; the part is read through the same partial
                 # restore a step's own leaves take, and only a whole read can check the
@@ -1731,7 +1684,7 @@ class Checkpoints:
                     # the metadata lists.
                     stored = ocp.tree.from_flat_dict(ocp.tree.to_flat_dict(stored), target=template)
                 restore_args = (
-                    jax.tree.map(lambda meta: _read(None, meta.dtype), stored) if template is None
+                    jax.tree.map(lambda meta: _read(None, meta.dtype), stored) if template is None or on_host
                     else jax.tree.map(lambda meta, want: _read(want, meta.dtype), stored, template))
                 tree = checkpointer.restore(path, args=ocp.args.PyTreeRestore(
                     item=stored, restore_args=restore_args, partial_restore=not whole))
@@ -1740,7 +1693,7 @@ class Checkpoints:
                     if found != digest:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")
-                if template is not None:
+                if template is not None and not on_host:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
                 values[name] = tree
@@ -1836,16 +1789,17 @@ class Checkpoints:
         return jax.tree.map(lambda leaf, dtype: leaf.astype(dtype), total, dtypes)
 
     def _state_items(self, state: TrainState, saved: bytes | None, share: DataPartition | None,
-                     rollout: Mapping[str, object] | None, weights_only: bool, held_apart: bool) -> tuple:
-        """`state`'s items as `save` writes them: its profiles where it records them, its tree less its
-        frozen trees and its EMA as deltas (`_with_ema_deltas`), those frozen trees, the deltas and the
-        payloads its items make (`_in_payloads`), its model alone where `weights_only`."""
+                     rollout: Mapping[str, object] | None, weights_only: bool, laid: _Laid) -> tuple:
+        """`state`'s items as `save` writes them, the part its checkpoint holds staged as `laid` lays it out
+        (`_Laid.held`): its profiles where it records them, its tree less its frozen trees and its EMA as
+        deltas (`_with_ema_deltas`), those frozen trees, the deltas and the payloads its items make
+        (`_in_payloads`), its model alone where `weights_only`."""
         if weights_only and rollout is not None:
             raise ValueError("a weights-only snapshot resumes nothing, so it holds no rollout's state")
-        state_tree = self._item(state, saved, share, rollout)
-        if weights_only:
-            from dew.state import MODEL_STATE
-            state_tree = {name: state_tree[name] for name in MODEL_STATE}
+        state, held_apart = laid.held(state, weights_only=weights_only), laid.held_apart
+        # A weights-only snapshot holds no data position, so gathers none.
+        state_tree = self._item(state, None if weights_only else saved, share, rollout,
+                                weights_only=weights_only)
         profiles = None if weights_only else _profiles_at(state_tree)
         state_tree, frozen = self._frozen(state_tree, held_apart)
         state_tree, deltas = _with_ema_deltas(state_tree)
@@ -1873,8 +1827,8 @@ class Checkpoints:
         placement is saved with the state, which a pool's resume is held to
         (`_check_placement`). A non-finite state is refused before the previous local step is touched
         (`refuse_non_finite`): a local copy is the one a restarted node reads first."""
-        from dew.training.transaction import refuse_non_finite
         refuse_non_finite(state, step, lambda: self.latest)
+        state = _laid.held(state, weights_only=False)
         state_tree = self._item(state, saved, share, rollout)
         written = placement(state_tree)
         grids = Grid.each({name: leaf for name, leaf in state_tree.items() if name != 'position'})
@@ -1909,12 +1863,12 @@ class Checkpoints:
 
     @staticmethod
     def _item(state: TrainState, saved: bytes | None, share: DataPartition | None,
-              rollout: Mapping[str, object] | None = None) -> dict[str, StateLeaf]:
-        from dew.state import CHECKPOINTED, without_empty_window
-        state = without_empty_window(state)
-        state_tree = {name: getattr(state, name) for name in CHECKPOINTED}
+              rollout: Mapping[str, object] | None = None, *,
+              weights_only: bool = False) -> dict[str, StateLeaf]:
+        from dew.state import held_fields
+        state_tree = {name: _stored(getattr(state, name)) for name in held_fields(weights_only=weights_only)}
         if rollout is not None:
-            state_tree['rollout'] = dict(rollout)
+            state_tree['rollout'] = _stored(dict(rollout))
         if saved is not None:
             if share is None:
                 raise ValueError(
@@ -1930,7 +1884,7 @@ class Checkpoints:
         held = (snapshot.custom_metadata or {}).get("environment")
         return None if held is None else record(held, "a step's environment")
 
-    def rung(self, step: int) -> JSON:
+    def _rung(self, step: int) -> JSON:
         """Return the rung of `fit`'s ladder that the state at `step` trained on.
 
         The value is what `save` recorded, read from the directory `restore`
@@ -1940,7 +1894,7 @@ class Checkpoints:
         snapshot = self._step_metadata(step, local=step == self._local_latest())
         return json_value((snapshot.custom_metadata or {}).get('rung'), 'rung')
 
-    def boxed(self, step: int | str | None = None) -> dict[tuple[str, ...], LogicalAxes]:
+    def _boxed(self, step: int | str | None = None) -> dict[tuple[str, ...], LogicalAxes]:
         """The axes the model at `step` boxed on its own parameters, as `save`
         recorded them; a checkpoint saved without them has none."""
         resolved = self.pinned(step)
@@ -1960,13 +1914,15 @@ class Checkpoints:
         return table
 
     def variables(self, *, step: int | str | None = None, ema: bool | None = None,
-                  mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | None = None,
+                  mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
                   unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables:
         """Read the selected step's live or averaged variables onto the requested layout, or with
-        `on_host` into host arrays, restored onto this process's CPU device and fetched, no accelerator
-        holding them on the way (no `mesh` or `layout` beside it); a pool's local step, each process
-        holding its own shards of it, is refused it (`_check_placement`).
+        `on_host` into NumPy arrays (no `mesh` or `layout` beside it): a persistent step's straight from
+        its files, no JAX device holding them on the way (`_host.host_variables`), so a process that opened
+        no CPU backend reads them too; a local step, which holds device arrays alone, restored onto this
+        process's CPU device and fetched. A pool's local step, each process holding its own shards of it, is
+        refused it (`_check_placement`).
 
         Parameter storage conversion applies only to the owner's parameter
         roots; other collections retain their recorded dtypes and placement.
@@ -1997,6 +1953,9 @@ class Checkpoints:
             raise ValueError(f"step {step} is held locally, each process holding its own shards of it, so no "
                              "process reads it whole onto its host; read a persistent step, or read this one "
                              "without on_host, placed as it was written")
+        if on_host and step != self._local_latest():
+            return _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
+                                       parameter_roots=parameter_roots)
         # On the host, restored onto this process's CPU device, every collection as a placed read restores
         # it, then fetched as host arrays: no accelerator holds them on the way.
         device_mesh = resolve_mesh(DefaultMesh().build(_host_devices()) if on_host
@@ -2007,7 +1966,7 @@ class Checkpoints:
         frozen = template["variables"].get(FROZEN)
         rows = template if frozen is None else {
             **template, "variables": {**template["variables"], FROZEN: spread(frozen, shape_rows)}}
-        with sharding.boxed(self.boxed(step)):
+        with sharding.boxed(self._boxed(step)):
             placement = {name: chosen_layout.shardings(device_mesh, tree) for name, tree in rows.items()}
             chosen_layout.check(rows["variables"], placement["variables"], device_mesh)
         if frozen is not None:
@@ -2019,34 +1978,44 @@ class Checkpoints:
             params = {**params, FROZEN: spread(params[FROZEN], placed_rows)}
         return jax.device_get(params) if on_host else params
 
+    def placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
+               param_dtype: jax.typing.DTypeLike | Storage | None = None,
+               parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
+        """`tree`, host arrays of `step`'s variables (`variables(on_host=True)`'s), placed onto `layout`
+        over `mesh` as `variables` places a read of them, under the run's boxed axes, each floating leaf
+        under `parameter_roots` cast to `param_dtype` on the host where one is given (`_host.placed`)."""
+        return _host.placed(self, step, tree, mesh=mesh, layout=layout, param_dtype=param_dtype,
+                            parameter_roots=parameter_roots)
+
+    def placement(self, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement:
+        """Where `placed` places `step`'s variables, read off the step once (`_host.placement`): a load
+        that holds its weights on the host places them again by it after the step is gone."""
+        return _host.placement(self, step, mesh=mesh, layout=layout)
+
     def materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *,
-                     step: int, param_dtype: jax.typing.DTypeLike | None = None,
+                     step: int, param_dtype: jax.typing.DTypeLike | Storage | None = None,
                      parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
         """The variables at `step` whose leaves `template` names (`stored`'s, under `"variables"`, and
         under `"ema"` the averaged ones, merged over them), restored onto `placement`'s shardings, no
-        other leaf read; the floating leaves under `parameter_roots` read as `param_dtype` where one is
-        given, the rest in their stored dtypes. Every load of a run's variables restores through it: a
-        whole run's onto its layout (`variables`) and a bank's rows onto theirs
-        (`dew.inference.banks.CheckpointBanks`)."""
+        other leaf read; the floating leaves under `parameter_roots` read in the storage `param_dtype`
+        names where one is given (`dew.interop.weights.Storage`: a dtype by `checkpoint_dtype`'s rule, a
+        head's bias kept fp32 at least as a source's load keeps it, or a task's decoding storage), the rest
+        in their stored dtypes. Every load of a run's variables restores through it: a whole run's onto its
+        layout (`variables`) and a bank's rows onto theirs (`dew.inference.banks.CheckpointBanks`)."""
         from dew.batch import merge
-        from dew.registry import resolve_dtype
+        storage = parameter_storage(param_dtype)
 
-        target = resolve_dtype(param_dtype)
-        selected = set()
-        if target is not None:
-            if jax.dtypes.canonicalize_dtype(target) != np.dtype(target):
-                raise ValueError(f"param_dtype {np.dtype(target).name} is wider than this process holds "
-                                 f"(jax_enable_x64 is off, so it restores as "
-                                 f"{jax.dtypes.canonicalize_dtype(target).name}): enable x64 or ask for that")
-            selected = {path for path, leaf in jax.tree_util.tree_flatten_with_path(template["variables"])[0]
-                        if jnp.issubdtype(leaf.dtype, jnp.floating) and under_roots(path, parameter_roots)}
-        # Each leaf in the dtype it is asked in, or else in the dtype this process holds its stored one in: a
-        # stored float64 a float32 where x64 is off.
-        typed = jax.tree_util.tree_map_with_path(
-            lambda path, leaf, sharding: jax.ShapeDtypeStruct(
-                leaf.shape, target if path[1:] in selected else jax.dtypes.canonicalize_dtype(
-                    leaf.dtype, allow_extended_dtype=True), sharding=sharding),
-            dict(template), dict(placement))
+        def stored_as(path: tuple, leaf: jax.ShapeDtypeStruct, sharding) -> jax.ShapeDtypeStruct:
+            # Each leaf in the dtype its storage holds it in, or else in the dtype this process holds its
+            # stored one in: a stored float64 a float32 where x64 is off.
+            if storage is None or not (jnp.issubdtype(leaf.dtype, jnp.floating)
+                                       and under_roots(path[1:], parameter_roots)):
+                return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(
+                    leaf.dtype, allow_extended_dtype=True), sharding=sharding)
+            return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(
+                storage.leaf(path[1:], np.dtype(leaf.dtype))), sharding=sharding)
+
+        typed = jax.tree_util.tree_map_with_path(stored_as, dict(template), dict(placement))
         values, _ = self.restore(typed, step=step)
         params = values.pop("variables")
         return merge(params, values["ema"]) if "ema" in values else params
@@ -2149,11 +2118,12 @@ class Checkpoints:
             return None
         # A step saved before the rollout held a key holds the rest, which the rollout reads without it.
         held = metadata['rollout']
-        wanted = {'rollout': {key: value for key, value in template.items() if key in held}}
+        typed = {key: value for key, value in template.items() if key in held}
+        wanted = _stored_template({'rollout': typed}, metadata)
         _refuse_reshaped(wanted, metadata, self.source(step))
         restored = self._restored(step, wanted, jax.tree.map(lambda want: _read(want, want.dtype), wanted),
                                   local=from_local)
-        return _placed(dict(restored['rollout']), wanted['rollout'], _keys(snapshot))
+        return _unstored(_placed(dict(restored['rollout']), wanted['rollout'], _keys(snapshot)), typed)
 
     @overload
     def restore[StateT](self, template: StateT, step: int | str | None = None, *,
@@ -2206,6 +2176,8 @@ class Checkpoints:
         _check_template(template, metadata, stored, mapping=mapping)
         placed = template
         template = _clip_pooled_unsaved(_occupancy_unsaved(template, metadata), metadata)
+        # Read as the checkpoint holds it, each packed matrix its record, rebuilt once the read is whole.
+        typed, template = template, None if template is None else _stored_template(template, metadata)
         frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
         held: dict[str, dict] | None = None
         if template is None:
@@ -2266,18 +2238,23 @@ class Checkpoints:
         restored = self._with_frozen(dict(restored), frozen, held)
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
+        if typed is not None:
+            named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
+            restored = _unstored(restored, {name: named[name] for name in restored})
         restored = _filled(placed, restored, step)
-        _packed_checked(restored)
         return restored, saved
 
-    def _host_restored(self, step: int, snapshot, metadata, *, local: bool) -> dict:
-        """Every leaf `step` holds as a host array (`restore` with no template), each EMA stored as its
-        planes' differences from the weights read back into the average it holds (`_from_delta_planes`)."""
+    def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
+        """Every leaf `step` holds as a host array (`restore` with no template), or those `asked` names (its
+        files' leaves' shapes, an average's byte planes as planes), each EMA read stored as its planes'
+        differences from the weights read back into the average it holds (`_from_delta_planes`)."""
         untyped = _host_read(from_local=local)
-        restored = self._restored(step, None, jax.tree.map(lambda _: untyped, dict(metadata)), local=local,
-                                  partial=False)
+        read = jax.tree.map(lambda _: untyped, dict(metadata) if asked is None else asked)
+        restored = self._restored(step, asked, read, local=local, partial=asked is not None)
         restored = dict(jax.tree.map(np.asarray, restored) if local else restored)
         for path, deltas in _ema_deltas(snapshot).items():
+            if _at(restored, path) is None:
+                continue
             weights = _by_path(_at(restored, _averaged(path)))
             restored = _with(restored, path, jax.tree_util.tree_map_with_path(
                 lambda keys, leaf, deltas=deltas, weights=weights: _from_delta_planes(leaf, weights[keys])

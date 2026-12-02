@@ -29,6 +29,8 @@ this yet: a checkpoint holding them loads its text decoder alone.
 
 from __future__ import annotations
 
+import re
+import string
 from collections.abc import Mapping
 from types import MappingProxyType
 
@@ -43,9 +45,16 @@ from dew.interop.decoder_parts import (
     SERIALIZED_TEXT_FIELDS,
     DecoderFamily,
     DecoderFields,
+    Inverted,
     KindFields,
     Leaves,
     MixtureFields,
+    Packed,
+    Restacked,
+    Reversed,
+    Split,
+    Stacked,
+    Transposed,
     WrapperFields,
     context_lengths,
     record_float,
@@ -55,7 +64,6 @@ from dew.interop.decoder_parts import (
 )
 from dew.interop.layouts import Config, Renames, Route, Slot, Table
 from dew.interop.towers.inkling import translate_inkling_projector_config, translate_inkling_vision_config
-from dew.interop.unread import Stored
 from dew.nn.activations import Situ
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.attention_terms import QKClip, RelativeBias
@@ -291,7 +299,11 @@ def _draft(mtp: Mapping[str, object], text: Mapping[str, object]) -> NativeField
 
 
 _SITES = {'q': 'attn', 'k': 'k', 'v': 'v', 'mlp': 'mlp'}
-"""Each cross-pass site of Dew's (`cross_pass_<site>`) by the release's name of its controller."""
+"""Each cross-pass site of Dew's (`cross_pass_<site>`) by the release's name of its controller and of its
+depth query (`<site>_query`)."""
+
+_RESIDUALS = {'q': 'attention_res', 'k': 'attention_res_k', 'v': 'attention_res_v', 'mlp': 'mlp_res'}
+"""Each site's depth query in the shared decoder (`_LAYER_LEAVES`), by Dew's name of the site (`_SITES`)."""
 
 _NAMES: Renames = (
     ('model.llm.unembed', 'lm_head'), ('model.llm.embed', 'model.embed_tokens'),
@@ -314,8 +326,7 @@ decoder under `model.llm.`) onto the shared decoder's and this family's own (`_L
 transformers' conversion reads them (conversion_mapping.py `inkling2_text`, `inkling2_loop_text`)."""
 
 _LAYER_LEAVES: Leaves = {
-    'attn_query': ('attention_res', 'kernel'), 'k_query': ('attention_res_k', 'kernel'),
-    'v_query': ('attention_res_v', 'kernel'), 'mlp_query': ('mlp_res', 'kernel'),
+    **{f'{theirs}_query': (_RESIDUALS[site], 'kernel') for site, theirs in _SITES.items()},
     'input_layernorm_k.weight': ('input_layernorm_k', 'scale'),
     'input_layernorm_v.weight': ('input_layernorm_v', 'scale'),
     'attn_conv.weight': ('attn_conv', 'conv', 'weight'), 'mlp_conv.weight': ('mlp_conv', 'conv', 'weight'),
@@ -332,7 +343,7 @@ _LAYER_LEAVES: Leaves = {
 }
 """The tensors below a layer the shared decoder has no place for, as `_NAMES` spell them: its depth
 queries, convolutions, attention terms and cross-pass controllers, those the release stores otherwise as
-`_inkling2_prepare` reads them."""
+`_RESTACKED` reads them."""
 
 DRAFT = 'mtp.'
 """The prefix the draft's tensors (the release's `mtp.safetensors`) are read under
@@ -348,7 +359,7 @@ _DRAFT_LEAVES: Leaves = {
     'markov_head.rnn_context.weight': ('markov_head', 'rnn_context', 'kernel'),
     'markov_head.rnn_context.bias': ('markov_head', 'rnn_context', 'bias'),
 }
-"""The draft's tensors outside its layers, as `_inkling2_prepare` reads them (its `rnn_proj` split), onto
+"""The draft's tensors outside its layers, as `_RESTACKED` reads them (its `rnn_proj` split), onto
 the block drafter's leaves (`dew.nn.block_draft.BlockDrafter`)."""
 
 _DRAFT_LAYER_LEAVES: Leaves = {
@@ -370,6 +381,24 @@ def _draft_kept(config: Mapping[str, object], kept: int) -> dict:
     return {'mtp_config': None} if kept == 0 and config.get('mtp_config') else {}
 
 
+def _rnn_widths(config: Mapping[str, object]) -> tuple[int, int]:
+    """The Markov head's `rnn_proj` columns: its step's (the state and the token before's embedding, 2r)
+    then its context's (a place's states and the carried taps, 2D), as vLLM's head splits them."""
+    draft = _records.record(config['block_draft'], 'block_draft')
+    rank = _records.integer(draft['markov_rank'], 'markov_rank')
+    return 2 * rank, 2 * _records.integer(config['emb_features'], 'emb_features')
+
+
+_PACKED = (
+    Packed('markov_head.rnn_proj.weight', ('markov_head.rnn_step.weight', 'markov_head.rnn_context.weight'),
+           -1, widths=_rnn_widths),
+    Packed('markov_head.rnn_proj.bias', ('markov_head.rnn_context.bias',), 0),
+)
+"""The draft's packed tensors (its `mtp.safetensors`), split as a load reads them and packed back as an
+export writes them (row 13538): the Markov head's `rnn_proj` `[3r, 2r + 2D]` its step's and its
+context's columns, its bias the context's alone."""
+
+
 def _drafting(config: Config, slots: Mapping[str, str]) -> bool:
     """Whether the record carries the block drafter the draft's tensors fill."""
     return isinstance(config.get('block_draft'), Mapping)
@@ -388,111 +417,163 @@ _ROUTES = Table(
 tower."""
 
 
-def _query(value: Stored, name: str, width: int) -> Stored:
-    """A depth query `[width]` as the `[1, width]` projection its leaf reads (a kernel, `[out, in]`)."""
-    if value.shape != (width,):
-        raise ValueError(f"{name} holds {value.shape}, not a [{width}] query")
-    return value.reshape(1, width)
+def _dynamic_taps(record: Mapping[str, object]) -> int | None:
+    """The taps of a kind's dynamic short convolutions (`ShortConvs.dynamic`), wherever its record nests
+    them, None where it holds none."""
+    convs = record.get('short_convs')
+    fields = convs.get('fields', convs) if isinstance(convs, Mapping) else None
+    if fields is not None and _records.record(fields, 'short_convs').get('dynamic'):
+        return _records.integer(fields['kernel'], 'short_convs.kernel')
+    return next((taps for value in record.values()
+                 if isinstance(value, Mapping) and (taps := _dynamic_taps(value)) is not None), None)
 
 
-def _inkling2_prepare(tensors: Mapping[str, Stored],
-                      config: Mapping[str, object] | None = None) -> Mapping[str, Stored]:
-    """The release's tensors as `_ROUTES` read them, in its own names (modeling_inkling2_loop.py, its
-    conversion in conversion_mapping.py and core_model_loading.py at transformers 3a96649):
+_STACK_NAMES = MappingProxyType({
+    'output_query': 'model.llm.attn_res.output_query',
+    'output': 'model.llm.output_query',
+    'attn_queries': 'model.llm.attn_res.attn_queries.{index}',
+    'mlp_queries': 'model.llm.attn_res.mlp_queries.{layer}',
+    'query': 'model.llm.layers.{layer}.{site}_query',
+    'static_taps': 'model.llm.layers.{layer}.attn.{conv}_sconv.static_w',
+    'taps': 'model.llm.layers.{layer}.attn.{conv}_sconv.weight',
+    'projection': 'model.llm.layers.{layer}.attn.{conv}_sconv.weight_proj',
+    'bank': 'model.llm.layers.{layer}.mlp.experts.{bank}_weight',
+    'expert': 'model.llm.layers.{layer}.mlp.experts.{expert}.{part}.weight',
+    'controller': 'model.llm.layers.{layer}.controllers.{site}.{leaf}',
+    'messages': 'model.llm.middle_cycle_cross_pass_{stack}',
+})
+"""The names of the release's stacked tensors and of their parts (`_stacks`, `_unstored`), each a template of
+the fields `_FIELDS` declares: the one spelling `_stacks` names them by and `_RESERVED` recognizes them by."""
+
+_FIELDS = MappingProxyType({
+    'index': r'\d+', 'layer': r'\d+', 'expert': r'\d+', 'site': tuple(_SITES.values()), 'conv': ('k', 'v'),
+    'bank': ('w13', 'w2'), 'part': ('gate_proj', 'up_proj', 'down_proj'),
+    'leaf': ('down_weight', 'forget_weight', 'gain_weight', 'input_down', 'message_down', 'forget', 'gain',
+             'query'),
+    'stack': ('queries', 'kv_queries'),
+})
+"""Each field of `_STACK_NAMES`' templates: a number, or the words it takes."""
+
+
+def _named(name: str, **fields: str | int) -> str:
+    """The tensor name `_STACK_NAMES[name]` spells with `fields`, each one `_FIELDS` declares."""
+    for field, value in fields.items():
+        domain = _FIELDS[field]
+        if not (str(value).isdigit() if isinstance(domain, str) else value in domain):
+            raise ValueError(f"{field}={value!r} is no {name} field: {domain}")
+    return _STACK_NAMES[name].format(**fields)
+
+
+def _pattern(template: str) -> str:
+    """`template`'s names as a regular expression, each field its declared domain (`_FIELDS`)."""
+    pieces = []
+    for literal, field, _, _ in string.Formatter().parse(template):
+        pieces.append(re.escape(literal))
+        if field is not None:
+            domain = _FIELDS[field]
+            pieces.append(domain if isinstance(domain, str) else f"(?:{'|'.join(map(re.escape, domain))})")
+    return ''.join(pieces)
+
+
+def _query(name: str, parts: tuple[str, ...], width: int) -> Stacked:
+    """A depth query `[D]`, or a global layer's sites' `[3, D]`, as the `[1, D]` projection each leaf
+    reads (a kernel, `[out, in]`), `D` the decoder's `width`."""
+    if len(parts) == 1:
+        return Stacked(name, parts, (Split(0),), grid=(), shape=(1, width))
+    return Stacked(name, parts, (Split(1),), shape=(1, width))
+
+
+def _sites(kind: Mapping[str, object]) -> tuple[str, ...]:
+    """A layer's attention query sites: a global layer's query, key and value, a local one's one."""
+    return tuple(_SITES[site] for site in (('q', 'k', 'v') if kind.get('depth_sites') else ('q',)))
+
+
+def _stacks(config: Mapping[str, object]) -> list[Stacked]:
+    """The release's tensors the decoder's record (`config`) reads otherwise than stored, each as its
+    `Stacked` view of those `_ROUTES` read, in its own names (modeling_inkling2_loop.py, its conversion in
+    conversion_mapping.py and core_model_loading.py at transformers 3a96649):
     - `attn_res.attn_queries.{i}` is layer `i + 1`'s attention query, a global layer's `[3, D]` its query,
-      key and value sites'; layer 0 reads none (its attention's input precedes every block), so its leaves,
-      which no read reaches, hold transformers' initial zeros; `mlp_queries.{i}` is layer `i`'s, and
-      `output_query` the final read's;
+      key and value sites'; layer 0 reads none (its attention's input precedes every block, `_unstored`);
+      `mlp_queries.{i}` is layer `i`'s, and `output_query` the final read's;
     - `middle_cycle_cross_pass_queries` `[2L, D]` holds each loop layer's query and MLP message queries,
-      `middle_cycle_cross_pass_kv_queries` its key and value ones; each controller's `down_weight`
-      `[rank, 2D]` reads `[input; message]`, and its `forget_weight`, `gain_weight` `[D, rank]` are the
-      leaves' transposes;
-    - a global layer's dynamic convolution holds its static taps `static_w` `[K, C]` and the rows of its
-      taps' projection `weight_proj` `[heads * K, D]` by lag, the first the token itself, where Dew's run in
-      convolution order (`ShortConvSite`);
-    - each layer's experts are one `w13_weight` `[E, 2I, D]`, gate and up rows interleaved, and one
-      `w2_weight` `[E, D, I]`, read as each expert's projections."""
-    if config is None:
-        raise ValueError("Inkling 2's queries and loop messages are placed by the decoder's geometry")
+      layer-major, `middle_cycle_cross_pass_kv_queries` its key and value ones
+      (`Inkling2LoopMergeMessageQueries`); each controller's `down_weight` `[rank, 2D]` reads
+      `[input; message]`, and its `forget_weight`, `gain_weight` `[D, rank]` are the leaves' transposes;
+    - a global layer's dynamic convolution holds its static taps `static_w` `[K, C]`, the `[C, 1, K]`
+      `weight` a static one stores reversed, and the rows of its taps' projection `weight_proj`
+      `[heads * K, D]` by lag, the first the token itself, where Dew's run in convolution order
+      (`ShortConvSite`);
+    - each routed layer's experts are one `w13_weight` `[E, 2I, D]`, gate and up rows interleaved, and one
+      `w2_weight` `[E, D, I]`, each expert's projections stacked."""
     width = _records.integer(config['emb_features'], 'emb_features')
-    prepared: dict[str, Stored] = {}
-    for name, value in tensors.items():
-        stem, _, leaf = name.rpartition('.')
-        if stem == 'model.llm.attn_res.attn_queries':
-            layer = f'model.llm.layers.{int(leaf) + 1}'
-            if value.ndim == 2 and value.shape[0] == 3:
-                for index, site in enumerate(('attn', 'k', 'v')):
-                    prepared[f'{layer}.{site}_query'] = _query(value[index], name, width)
-            else:
-                prepared[f'{layer}.attn_query'] = _query(value, name, width)
-        elif stem == 'model.llm.attn_res.mlp_queries':
-            prepared[f'model.llm.layers.{leaf}.mlp_query'] = _query(value, name, width)
-        elif name == 'model.llm.attn_res.output_query':
-            prepared['model.llm.output_query'] = _query(value, name, width)
-        elif name == 'model.llm.middle_cycle_cross_pass_queries':
-            prepared.update(_message_queries(value, tensors, config, width))
-        elif name == 'model.llm.middle_cycle_cross_pass_kv_queries':
-            continue
-        elif '.controllers.' in name and leaf == 'down_weight':
-            if value.shape[1] != 2 * width:
-                raise ValueError(f"{name} holds {value.shape}, not [rank, {2 * width}]")
-            prepared[f'{stem}.input_down'] = value[:, :width].T
-            prepared[f'{stem}.message_down'] = value[:, width:].T
-        elif '.controllers.' in name and leaf in ('forget_weight', 'gain_weight'):
-            prepared[f"{stem}.{leaf.removesuffix('_weight')}"] = value.T
-        elif name.endswith(('.k_sconv.static_w', '.v_sconv.static_w')):
-            prepared[f'{stem}.weight'] = value[::-1].T[:, None, :]
-        elif name.endswith(('.k_sconv.weight_proj', '.v_sconv.weight_proj')):
-            static = tensors.get(f'{stem}.static_w')
-            if static is None:
-                raise ValueError(f"{name} projects a dynamic convolution's taps beside its static_w")
-            taps = static.shape[0]
-            heads = value.shape[0] // taps
-            prepared[name] = value.reshape(heads, taps, value.shape[1])[:, ::-1].reshape(heads * taps, -1)
-        elif name.endswith('.mlp.experts.w13_weight'):
-            for expert in range(value.shape[0]):
-                prepared[f'{stem}.{expert}.gate_proj.weight'] = value[expert, 0::2]
-                prepared[f'{stem}.{expert}.up_proj.weight'] = value[expert, 1::2]
-        elif name == f'{DRAFT}markov_head.rnn_proj.weight':
-            # `[3r, 2r + 2D]`: the step's columns (the state and the token before's embedding), then the
-            # context's (a place's states and the carried taps), as vLLM's head splits them.
-            rank = value.shape[0] // 3
-            prepared[f'{DRAFT}markov_head.rnn_step.weight'] = value[:, :2 * rank]
-            prepared[f'{DRAFT}markov_head.rnn_context.weight'] = value[:, 2 * rank:]
-        elif name == f'{DRAFT}markov_head.rnn_proj.bias':
-            prepared[f'{DRAFT}markov_head.rnn_context.bias'] = value
-        elif name.endswith('.mlp.experts.w2_weight'):
-            for expert in range(value.shape[0]):
-                prepared[f'{stem}.{expert}.down_proj.weight'] = value[expert]
-        else:
-            prepared[name] = value
+    kinds = _records.record(config['kinds'], 'kinds')
+    types = _records.strings(config['layer_types'], 'layer_types')
+    stated = config.get('mixture')
+    mixture = None if stated is None else _records.record(stated, 'mixture')
+    routed = () if mixture is None else _records.integers(mixture['layers'], 'layers')
+    experts = 0 if mixture is None else _records.integer(mixture['experts'], 'experts')
+    stacks = [_query(_named('output_query'), (_named('output'),), width)]
+    for layer, kind in enumerate(_records.record(kinds[kind], 'kinds') for kind in types):
+        if layer:
+            sites = tuple(_named('query', layer=layer, site=site) for site in _sites(kind))
+            stacks.append(_query(_named('attn_queries', index=layer - 1), sites, width))
+        stacks.append(_query(_named('mlp_queries', layer=layer),
+                             (_named('query', layer=layer, site=_SITES['mlp']),), width))
+        if (taps := _dynamic_taps(kind)) is not None:
+            for conv in ('k', 'v'):
+                projection = _named('projection', layer=layer, conv=conv)
+                stacks += [Stacked(_named('static_taps', layer=layer, conv=conv),
+                                   (_named('taps', layer=layer, conv=conv),),
+                                   (Reversed(0), Transposed((1, 0)), Split(1)), grid=()),
+                           Stacked(projection, (projection,),
+                                   (Split(0, taps), Reversed(1), Inverted(Split(0, taps))), grid=())]
+        if layer in routed:
+            stacks += [Stacked(_named('bank', layer=layer, bank='w13'),
+                               tuple(_named('expert', layer=layer, expert=expert, part=part)
+                                     for expert in range(experts) for part in ('gate_proj', 'up_proj')),
+                               (Split(1, 2), Transposed((0, 2, 1, 3))), grid=(experts, 2)),
+                       Stacked(_named('bank', layer=layer, bank='w2'),
+                               tuple(_named('expert', layer=layer, expert=expert, part='down_proj')
+                                     for expert in range(experts)))]
+    loop = config.get('loop')
+    if not isinstance(loop, Mapping):
+        return stacks
+    span = range(*_records.integers(loop['layers'], 'loop.layers'))
+    for layer in span:
+        for site in _SITES.values():
+            def leaf(name: str, layer=layer, site=site) -> str:
+                return _named('controller', layer=layer, site=site, leaf=name)
+
+            stacks += [Stacked(leaf('down_weight'), (leaf('input_down'), leaf('message_down')),
+                               (Transposed((1, 0)), Split(0, width))),
+                       *(Stacked(leaf(f'{held}_weight'), (leaf(held),), (Transposed((1, 0)),), grid=())
+                         for held in ('forget', 'gain'))]
+    if loop.get('messages') is not None:
+        stacks += [Stacked(_named('messages', stack=stack),
+                           tuple(_named('controller', layer=layer, site=site, leaf='query')
+                                 for layer in span for site in sites), (Split(1),), shape=(1, width))
+                   for stack, sites in (('queries', (_SITES['q'], _SITES['mlp'])),
+                                        ('kv_queries', (_SITES['k'], _SITES['v'])))]
+    return stacks
+
+
+def _unstored(config: Mapping[str, object]) -> dict[str, np.ndarray]:
+    """Layer 0's attention queries, which the release stores none of: no read reaches them (its attention's
+    input precedes every block), so their leaves hold transformers' initial zeros."""
+    width = _records.integer(config['emb_features'], 'emb_features')
     kinds = _records.record(config['kinds'], 'kinds')
     first = _records.record(kinds[_records.strings(config['layer_types'], 'layer_types')[0]], 'kinds')
-    for site in ('attn', 'k', 'v') if first.get('depth_sites') else ('attn',):
-        prepared[f'model.llm.layers.0.{site}_query'] = np.zeros((1, width), np.float32)
-    return prepared
+    return {_named('query', layer=0, site=site): np.zeros((1, width), np.float32) for site in _sites(first)}
 
 
-def _message_queries(queries: Stored, tensors: Mapping[str, Stored], config: Mapping[str, object],
-                     width: int) -> dict[str, Stored]:
-    """Each loop layer's four message queries from the release's two `[2L, D]` stacks, layer-major:
-    `[query, mlp]` and `[key, value]` (core_model_loading.py `Inkling2LoopMergeMessageQueries`)."""
-    keys = tensors.get('model.llm.middle_cycle_cross_pass_kv_queries')
-    loop = config.get('loop')
-    if keys is None or not isinstance(loop, Mapping):
-        raise ValueError("middle_cycle_cross_pass_queries are a loop's, beside its kv_queries")
-    start, end = loop['layers']
-    count = 2 * (end - start)
-    for name, held in (('queries', queries), ('kv_queries', keys)):
-        if held.shape != (count, width):
-            raise ValueError(f"middle_cycle_cross_pass_{name} holds {held.shape}, not [{count}, {width}]")
-    placed: dict[str, Stored] = {}
-    for layer in range(end - start):
-        for stack, sites in ((queries, ('attn', 'mlp')), (keys, ('k', 'v'))):
-            for offset, site in enumerate(sites):
-                row = 2 * layer + offset
-                placed[f'model.llm.layers.{start + layer}.controllers.{site}.query'] = stack[row:row + 1]
-    return placed
+_RESERVED = re.compile('|'.join(_pattern(template) for name, template in _STACK_NAMES.items()
+                               if name != 'taps'))
+"""The names only `_stacks` and their parts, or `_unstored`, take, whatever the decoder's record, read off
+their one spelling (`_STACK_NAMES`): all but a static convolution's taps, which the release stores as they
+are where its convolution is not dynamic."""
+
+_RESTACKED = Restacked(_stacks, _unstored, _RESERVED)
+"""Inkling 2's release as `_ROUTES` read it and back, one declaration both ways."""
 
 
 def _inkling2_wrapper(hf_config: Mapping[str, object], used: set[str]) -> WrapperFields:
@@ -526,11 +607,14 @@ INKLING2 = DecoderFamily(
     'inkling2_loop',
     'Inkling2LoopForConditionalGeneration',
     routes=_ROUTES,
-    prepare=_inkling2_prepare,
+    prepare=_RESTACKED.prepare,
+    unprepare=_RESTACKED.unprepare,
+    holds_extensions=True,
+    packed=_PACKED,
     sidecars=lambda config: {'mtp.safetensors': DRAFT} if config.get('mtp_config') else {},
     whole_drafter=_draft_kept,
     preserve_source_layout=True,
-    wrapper=_inkling2_wrapper,
+    wrapper=_inkling2_wrapper, wrapper_placeholders=('image_token_id',),
 )
 """Inkling 2 (`inkling2_loop`): the release's text decoder, its wrapper's or alone, and the wrapper's
 vision tower and merger (`_inkling2_wrapper`)."""

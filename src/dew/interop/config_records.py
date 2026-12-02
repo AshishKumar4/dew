@@ -40,7 +40,7 @@ def native_fields[**Fields, Value](constructor: Callable[Fields, Value]
     def recorded(*args: Fields.args, **kwargs: Fields.kwargs) -> NativeFields[Value]:
         if args:
             raise TypeError("a constructor record states its fields by name")
-        return NativeFields(constructor, {name: configured(value) for name, value in kwargs.items()})
+        return NativeFields(constructor, kwargs)
 
     return recorded
 

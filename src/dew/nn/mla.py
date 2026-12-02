@@ -17,7 +17,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -90,6 +90,9 @@ from dew.nn.sparse_selection import (
 )
 from dew.quantization import LinearProducts
 
+if TYPE_CHECKING:
+    from dew.nn.protocols import IndexedMixer
+
 INDEX_KEYS = "cached_index"
 """A sparse latent attention's cached indexer keys, one compact row a token beside its keys."""
 
@@ -129,13 +132,14 @@ agreements before their relu (`SparseIndexer.scores`), DeepSeek V4's each select
 def sow_selection(module: nn.Module, scores, agreements, visible, budget: int, **pooled: int) -> None:
     """Sow a top-`budget` selection under SELECTIONS as `selection`, for a caller that opens the
     collection: the `scores` `[B, S, T]` it ranks, its heads' `agreements` `[B, S, H, T]` before their
-    relu (`index_agreements`), the keys each query may take, `visible` (broadcast to the scores), and
-    the budget; with `pooled`, the candidate pool's `blocks` and `block_size` the scores rank their
-    blocks by too (`candidate_pool`). Never at initialization."""
+    relu (`index_agreements`; None for a selection ranking its scores as they are, MoBA's and MSA's), the
+    keys each query may take, `visible` (broadcast to the scores), and the budget; with `pooled`, the
+    candidate pool's `blocks` and `block_size` the scores rank their blocks by too (`candidate_pool`).
+    Never at initialization."""
     if module.is_initializing():
         return
-    record = {"scores": scores, "agreements": agreements,
-              "visible": jnp.broadcast_to(visible, scores.shape), "budget": jnp.asarray(budget)}
+    record = {"scores": scores, "visible": jnp.broadcast_to(visible, scores.shape),
+              "budget": jnp.asarray(budget), **({} if agreements is None else {"agreements": agreements})}
     module.sow(SELECTIONS, "selection",
                {**record, **{name: jnp.asarray(value) for name, value in pooled.items()}})
 
@@ -145,43 +149,101 @@ INDEXER_EPS = 1e-8
 logarithms of the KL."""
 
 
+def indexer_log_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
+    """The log of the indexer's teacher's unnormalized mass per key, `[B, S, T]` at least fp32 (float64 for
+    float64 inputs): the main attention's softmaxes over the keys `keep` allows, summed over its heads,
+    detached as the references detach it (arXiv 2512.02556 eq. 3; MSA's, arXiv 2606.13392 eq. 9); -inf at a
+    key `keep` hides, and over a row that allows none each head's softmax uniform over every key, as the
+    references' masked softmax gives it. `query` `[B, S, H, D]` and `key` `[B, T, H, D]` are the main
+    heads, `scale` the kernel's logit scale. Each head's softmax is its logits less their log-sum-exp over
+    the allowed keys alone, a hidden key no logit at all: given the least finite logit, it tied an allowed
+    key at it and took its share (logits of the least finite twice and of 0 and -128 over one hidden key
+    summed to 0.8 and 0.2 where they are 0.75 and 0.25, train 1345's F1). The heads' masses are summed in
+    one pass, each head's logits and log-softmax formed once (where a pass for the keys' largest took them
+    twice, audit 2026-11-27 K04, row 13996), at each key's running largest log-mass, its sums taken to a
+    raised one, one head at a time to keep the footprint at `[B, S, T]`, compensated (`compensated_add`:
+    plain sums biased the KL upward, 1.67 times MaxText's error from float64), so a key whose every head
+    weighs it below fp32's least normal keeps its mass in its logarithm (a mass of e^-110 rounded to 0
+    before its product with a student's gap of 2^126, 1.44e-10, train 1345's F2). It sums in `dtype` where
+    given (at least fp32), its operands' otherwise. Each head's logits are `scores(q, k, allowed)`
+    `[B, S, T]` of its query and keys as given (`allowed` the keys each row weighs, `[B, S, T]`, so a
+    teacher anchoring its logits reads none it hides), where the attention it trains toward forms its own
+    otherwise than MaxText's (MSA's: `block_sparse.msa_scores`, the route's own); else MaxText's, the query
+    widened and scaled first, at `precision` (the layer's: under an ambient fp16 preset a layer's fp32
+    logits 4096 and 4097 became 4096 and 4096 in the teacher, row 13706)."""
+    wide = at_least_fp32(jnp.result_type(query, key) if dtype is None else dtype)
+    batch, length, total = query.shape[0], query.shape[1], key.shape[1]
+    keep = jnp.broadcast_to(keep, (batch, length, total))
+    seen = jnp.any(keep, axis=-1, keepdims=True)
+    allowed = keep | ~seen
+    query = jnp.moveaxis(jax.lax.stop_gradient(query), 2, 0)
+    key = jnp.moveaxis(jax.lax.stop_gradient(key), 2, 0)
+
+    def products(q, k):
+        if scores is not None:
+            return scores(q, k, allowed).astype(wide)
+        return float32_einsum('bsd,btd->bst', q.astype(wide) * scale, k.astype(wide), precision=precision)
+
+    def masses(q, k):
+        # A head's log-softmax over the allowed keys, -inf at the others; over a row that allows none, uniform
+        # over every key, as MaxText's and the paper's masked softmax gives it (`allowed`).
+        logits = jnp.where(allowed, jnp.where(seen, products(q, k), 0), -jnp.inf)
+        peak = jnp.max(logits, axis=-1, keepdims=True)
+        spread = jnp.log(jnp.sum(jnp.exp(logits - peak), axis=-1, keepdims=True))
+        return logits - peak - spread
+
+    def head(summed, projections):
+        # One pass a head: its masses' exponentials at each key's running largest log-mass `M`, the sums
+        # taken to a raised `M` by `e^(M_old - M)`, each term `e^(m - M)` at most 1, so a key whose every head
+        # weighs it below fp32's least normal keeps its mass, and a finite log-mass however far below 0
+        # (`-fp32.max` beside 0) its own.
+        high, low, largest = summed
+        mass = masses(*projections)
+        raised = jnp.maximum(largest, mass)
+        held = jnp.where(jnp.isfinite(raised), raised, 0)
+        kept = jnp.exp(jnp.where(jnp.isfinite(largest), largest - held, -jnp.inf))
+        return (*compensated_add((high * kept, low * kept), (jnp.exp(mass - held), jnp.zeros_like(mass))),
+                raised), None
+
+    zeros = jnp.zeros((batch, length, total), wide)
+    (high, low, largest), _ = jax.lax.scan(head, (zeros, zeros, jnp.full_like(zeros, -jnp.inf)),
+                                           (query, key))
+    held = jnp.where(jnp.isfinite(largest), largest, 0)
+    # An allowed key's mass however its heads' logits gave it, a NaN's too (an invalid logit surfaces, never
+    # read as a hidden key's none).
+    return jnp.where(allowed, held + jnp.log(high + low), -jnp.inf)
+
+
+def indexer_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
+    """The indexer's teacher's unnormalized mass per key, `[B, S, T]` (`indexer_log_target`'s, taken out of
+    its logarithm): 0 at a key `keep` hides."""
+    return jnp.exp(indexer_log_target(query, key, keep, scale, dtype=dtype, precision=precision,
+                                      scores=scores))
+
+
 def indexer_kl(scores, query, key, keep, scale: float):
     """Per query, KL of the indexer's softmax from the attention: `[B, S]`, at least fp32 (float64
     for float64 inputs, so a float64 truth computes it in float64).
 
     The indexer's objective (arXiv 2512.02556, eq. 3 and 4; MaxText
     `calculate_indexer_loss`): the target is the main attention's distribution
-    summed over heads and L1-normalised, the indexer's the softmax of its
-    `[B, S, T]` `scores`, both over the keys `keep` allows (the causal mask in
-    the dense warm-up, the top-k selection in sparse training). `query` and
-    `key` are the main heads, `scale` the kernel's logit scale. The target is
-    detached as the reference detaches it, and heads are summed one at a time
-    to keep the footprint at `[B, S, T]`. MaxText's `EPS` (1e-8) guards the
-    L1 normalisation and both logarithms, as the reference adds it: a key the
-    target gives no mass contributes zero, and the gradient is the
-    reference's, which the epsilon moves beyond float32 rounding.
+    summed over heads and L1-normalised (`indexer_target`), the indexer's the
+    softmax of its `[B, S, T]` `scores`, both over the keys `keep` allows (the
+    causal mask in the dense warm-up, the top-k selection in sparse training).
+    MaxText's `EPS` (1e-8) guards the L1 normalisation and both logarithms, as
+    the reference adds it: a key the target gives no mass contributes zero,
+    and the gradient is the reference's, which the epsilon moves beyond
+    float32 rounding.
     """
     wide = at_least_fp32(jnp.result_type(scores, query, key))
-    masked = jnp.finfo(wide).min
-    batch, length, total = scores.shape
-    keep = jnp.broadcast_to(keep, (batch, length, total))
-    query = jax.lax.stop_gradient(query).astype(wide) * scale
-    key = jax.lax.stop_gradient(key).astype(wide)
-
-    def head(summed, projections):
-        q, k = projections
-        product = float32_einsum('bsd,btd->bst', q, k)
-        probabilities = jax.nn.softmax(jnp.where(keep, product, masked), axis=-1)
-        return compensated_add(summed, (probabilities, jnp.zeros_like(probabilities))), None
-
-    # The heads, the target's normalization over the keys and each query's KL over them all sum
-    # rounded once (`compensated_add`, `compensated_sum`): plain sums biased the KL upward, 1.67
-    # times MaxText's error from float64, which sums its heads at once at H times this footprint.
-    zeros = jnp.zeros((batch, length, total), wide)
-    (high, low), _ = jax.lax.scan(head, (zeros, zeros), (jnp.moveaxis(query, 2, 0), jnp.moveaxis(key, 2, 0)))
-    summed = high + low
+    summed = indexer_target(query, key, keep, scale, dtype=wide)
+    keep = jnp.broadcast_to(keep, summed.shape)
     target = summed / (compensated_sum(summed, (summed.ndim - 1,))[..., None] + INDEXER_EPS)
-    indexer = jax.nn.softmax(jnp.where(keep, scores.astype(wide), masked), axis=-1)
+    # The indexer's softmax over the allowed keys alone, a hidden key no score at all (the least finite score
+    # tied an allowed key's there and took its share, train 1345's F1); a row that allows none uniform over
+    # every key, as the teacher's (`indexer_log_target`) and the reference's.
+    seen = jnp.any(keep, axis=-1, keepdims=True)
+    indexer = jax.nn.softmax(jnp.where(seen, jnp.where(keep, scores.astype(wide), -jnp.inf), 0), axis=-1)
     divergence = target * (jnp.log(target + INDEXER_EPS) - jnp.log(indexer + INDEXER_EPS))
     return compensated_sum(divergence, (divergence.ndim - 1,))
 
@@ -1175,7 +1237,7 @@ class MLAMixer(MixerBase):
         return self.index_n_heads is not None
 
     @property
-    def indexed_mixers(self) -> tuple["MLAMixer", ...]:
+    def indexed_mixers(self) -> tuple["IndexedMixer", ...]:
         return (self,) if self.indexed else ()
 
     @property

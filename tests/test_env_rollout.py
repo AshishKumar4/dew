@@ -4,6 +4,7 @@ float64 transcription of the arithmetic, apart from Dew's code."""
 
 import contextlib
 import copy
+import functools
 import itertools
 
 import jax
@@ -13,8 +14,9 @@ import optax
 import pytest
 from flax import struct
 from recording import bits
-from reference_error import assert_as_exact, assert_computes_the_oracle, chain_roundings
+from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, chain_roundings, dew_path
 
+from dew import registry
 from dew.objectives.base import Ratio, Shown
 from dew.objectives.rl.control import (
     ActorCritic,
@@ -24,6 +26,7 @@ from dew.objectives.rl.control import (
     tanh_normal_log_prob,
 )
 from dew.rl.env import Batched, TimeLimit, TimeStep, env_rollout, start
+from dew.rl.flight import FlightEnv
 from dew.rl.replay import ReplayBuffer
 from dew.rl.simulator import STACKED
 from dew.training import TrainerAdvanced
@@ -245,7 +248,7 @@ def test_ppo_split_step_preserves_whitening_draws_and_mid_window_resume(tmp_path
     one-step sequences of advantages [1, 3] do not collapse to [0, 0] in singleton microbatches), draws
     identical per-example entropy noise, adds no forward-to-backward residuals to a microbatch's loss over
     the same rows unsplit, and resumes mid-window from its stored `batch_statistics`."""
-    from jax._src.ad_checkpoint import saved_residuals
+    from model_support import saved_past_arguments
     from rl_split_support import assert_mid_window_resume, recorded_step_tapes
 
     from dew.distributed.placement import MeshSpec
@@ -294,9 +297,8 @@ def test_ppo_split_step_preserves_whitening_draws_and_mid_window_resume(tmp_path
                         checkpoints=None, tracker=None).initial_state()
         loss, (variables, *rest) = traced_loss(objective, state, split, split)
         rows = jax.tree.map(lambda leaf: leaf[:2], batch_a)
-        saved = saved_residuals(lambda held: loss(held, rows, *rest)[0], variables)
-        return sorted((tuple(aval.shape), str(aval.dtype)) for aval, source in saved
-                      if not source.startswith("from the argument"))
+        saved = saved_past_arguments(lambda held: loss(held, rows, *rest)[0], variables)
+        return sorted((tuple(aval.shape), str(aval.dtype)) for aval in saved)
 
     assert residuals(2) == residuals(1)
 
@@ -406,7 +408,7 @@ def test_ppo_filled_and_split_step_updates_as_the_real_minibatch_whole():
     microbatches through `Trainer` updates every parameter as `split=1` on the 6 real sequences does,
     held to the float64 update by check 1."""
     from float64_replay import float64_replay
-    from rl_split_support import prepare_split_whole_steps
+    from rl_split_support import SplitAndWhole
 
     from dew.data.dataset import FilledBatch
     from dew.objectives.base import Step
@@ -416,8 +418,7 @@ def test_ppo_filled_and_split_step_updates_as_the_real_minibatch_whole():
                                     entropy_cost=0.05)
     template = control_sequences(6, 0, length=6, obs_size=3)
     template["raw_action"] = np.random.default_rng(1).normal(size=(6, 6, 2)).astype(np.float32)
-    split_start, whole_start, split_step, whole_step, update_key = prepare_split_whole_steps(
-        objective, rate, jax.random.key(21), template, FilledBatch(8).map(template))
+    steps = SplitAndWhole(objective, rate, jax.random.key(21), template, FilledBatch(8).map(template))
     init_fn = jax.jit(objective.init)
 
     def batch_for(seed: int) -> dict[str, np.ndarray]:
@@ -427,25 +428,29 @@ def test_ppo_filled_and_split_step_updates_as_the_real_minibatch_whole():
         return seq
 
     def draw(seed: int):
-        params = init_fn(jax.random.key(seed))["params"]
-        real_batch = batch_for(seed)
-        filled_batch = FilledBatch(8).map(real_batch)
-        s_state = jax.tree.map(jnp.copy, split_start.replace(variables={"params": params}))
-        w_state = jax.tree.map(jnp.copy, whole_start.replace(variables={"params": params}))
-        moved_split = split_step(s_state, filled_batch)[0].variables["params"]
-        moved_whole = whole_step(w_state, real_batch)[0].variables["params"]
-        return params, real_batch, moved_split, moved_whole
+        return init_fn(jax.random.key(seed))["params"], batch_for(seed)
 
-    def whole_update(params, real_batch, _ms, _mw):
-        step_info = Step(jnp.zeros((), jnp.int32), jax.random.fold_in(whole_start.key, 0), None,
-                         committed=jnp.zeros((), jnp.int32), example_key=update_key,
+    # Each step compiled on the host and run as given (`as_given`), the check's arithmetic its compile's.
+    @as_given
+    def moved_split(params, real_batch):
+        moved = steps.stepped(2, FilledBatch(8).map(real_batch), variables={"params": params})
+        return moved.variables["params"]
+
+    # The whole step Dew's own path, under the rewrite its split runs under (`dew_path`): the claim is the
+    # split's invariance.
+    @dew_path
+    @as_given
+    def moved_whole(params, real_batch):
+        return steps.stepped(1, real_batch, variables={"params": params}).variables["params"]
+
+    def whole_update(params, real_batch):
+        step_info = Step(jnp.zeros((), jnp.int32), jax.random.fold_in(steps.whole_start.key, 0), None,
+                         committed=jnp.zeros((), jnp.int32), example_key=steps.update_key,
                          example_index=jnp.arange(6, dtype=jnp.int32), example_count=6)
         grads = jax.grad(lambda p: objective.scalar_loss({"params": p}, real_batch, step_info)[0])(params)
         return jax.tree.map(lambda leaf, grad: leaf - rate * grad, params, grads)
 
-    assert_as_exact(lambda _p, _b, moved_split, _mw: moved_split,
-                    lambda _p, _b, _ms, moved_whole: moved_whole, draw,
-                    "control PPO filled and split update", seeds=8,
+    assert_as_exact(moved_split, moved_whole, draw, "control PPO filled and split update", seeds=8,
                     truth_fn=float64_replay(whole_update, compiled=True))
 
 
@@ -1145,24 +1150,28 @@ def test_control_rollout_fuses_collection_without_warm_recompiles_and_resumes_en
     actor_critic = "dew.objectives.rl.control:ActorCritic"
     control_ppo = "dew.objectives.rl.control:ControlPPOObjective"
     phase1 = EnvRunConfig(
-        env=EnvConfig("flight", {"racing": racing_fields, "views": ["state", "teacher"]}, count=8),
-        model=ModelConfig(actor_critic, {"policy_layers": [8], "value_layers": [8]}),
-        objective=ObjectiveConfig(control_ppo, {"discount": 0.95, "entropy_cost": 0.05,
-                                                "reads": ["teacher"]}),
-        rollout=RolloutConfig("control", {"unroll_length": 2, "epochs": 1, "minibatches": 1}),
+        env=EnvConfig(
+            functools.partial(FlightEnv, racing=racing_fields, views=["state", "teacher"]),
+            count=8),
+        model=ModelConfig(functools.partial(registry.models[actor_critic], policy_layers=[8],
+                                            value_layers=[8])),
+        objective=ObjectiveConfig(functools.partial(registry.objectives[control_ppo], discount=0.95,
+                                                    entropy_cost=0.05, reads=["teacher"])),
+        rollout=RolloutConfig(functools.partial(ControlRollout, unroll_length=2, epochs=1,
+                                                minibatches=1)),
         optim=OptimConfig(Adam(), lr=1e-3),
         trainer=TrainerConfig(checkpoint_dir=str(tmp_path), steps=1, checkpoint_every=1,
                               log_every=1, eval_every=None, multi_host=False))
     phase1.prepare().train("control_phase")
     phase2 = dataclasses.replace(
-        phase1, objective=ObjectiveConfig(control_ppo, {"discount": 0.95, "entropy_cost": 0.0,
-                                                        "reads": ["teacher"]}),
+        phase1, objective=ObjectiveConfig(functools.partial(registry.objectives[control_ppo], discount=0.95,
+                                                            entropy_cost=0.0, reads=["teacher"])),
         trainer=dataclasses.replace(phase1.trainer, steps=2))
     resumed = phase2.prepare().train("control_phase")
     assert int(resumed.updates) == 2
     bad_phase = dataclasses.replace(
-        phase2, objective=ObjectiveConfig(control_ppo, {"discount": 0.8, "entropy_cost": 0.0,
-                                                        "reads": ["teacher"]}),
+        phase2, objective=ObjectiveConfig(functools.partial(registry.objectives[control_ppo], discount=0.8,
+                                                            entropy_cost=0.0, reads=["teacher"])),
         trainer=dataclasses.replace(phase1.trainer, steps=3))
     with pytest.raises(ValueError):
         bad_phase.prepare().train("control_phase")

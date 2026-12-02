@@ -36,6 +36,65 @@ def test_the_report_fails_on_a_broken_row_and_not_on_an_ungated_one(gate, tmp_pa
     assert gate.main() == code
 
 
+def test_a_base_whose_probe_failed_owes_its_comparison_and_fails_the_report(gate, tmp_path, monkeypatch):
+    """A base whose probe ran and exited other than 0 every round is "base failed", which fails a report run
+    alone, where a base too old to run a row (no lock of it, `not run:`) is "not compared"; a run's
+    probe that exits so writes its rows `failed:` (audit 2026-11-26, row 13545)."""
+    from types import SimpleNamespace
+
+    row = gate.Row("gated", "ms", "")
+    assert gate.verdict(row, ["not run: no lock"] * 6, samples(10.0), [None] * 6)[0] == "not compared"
+    standing_in(gate, monkeypatch, passed=True)
+    stood_in = gate.subprocess.run
+    probe = next(probe for probe in gate.PROBES if probe.tool == "benchmark_step.py")
+
+    def failing(command, **kwargs):
+        if Path(command[1]).name == probe.tool:
+            return subprocess.CompletedProcess(command, 3, "", "out of memory")
+        return stood_in(command, **kwargs)
+
+    monkeypatch.setattr(gate.subprocess, "run", failing)
+    args = SimpleNamespace(only=[probe.rows[0].name], claim=False, model="unused", flowers="unused",
+                           torch_python="torch", out=tmp_path / "run.json")
+    sample = gate.measure(ROOT, Path(sys.executable), args, ROOT / "tools", is_head=False)
+    # The receipt a base whose probe exited so writes, reported: each of its rows "base failed", the report
+    # failing on them.
+    measured = {row.name: 10.0 for row in probe.rows}
+    receipt = {"base": "main", "head": "head", "alone": "main~aa",
+               "rows": [row.__dict__ for row in probe.rows], "rounds": 6,
+               "samples": {"base": [sample] * 6, "alone": [measured] * 6, "head": [measured] * 6}}
+    (tmp_path / "failed.json").write_text(json.dumps(receipt))
+    monkeypatch.setattr(sys, "argv", ["perf_gate.py", "report", str(tmp_path / "failed.json"),
+                                      "--verdicts", str(tmp_path / "verdicts.json")])
+    assert gate.main() == 1
+    verdicts = json.loads((tmp_path / "verdicts.json").read_text())
+    assert {name: row["state"] for name, row in verdicts["rows"].items()} == {
+        row.name: "base failed" for row in probe.rows}
+    assert verdicts["failed"] == [f"{row.name} (base failed)" for row in probe.rows]
+
+
+def test_a_selection_of_no_row_is_refused_before_setup_and_an_empty_receipt_fails(
+        gate, tmp_path, monkeypatch):
+    """`--only` naming no row's word is refused before any environment is built, in a run and in a compile,
+    and a receipt holding no rows fails its report: an empty selection measured nothing (row 13552)."""
+    def built(*args, **kwargs):
+        raise AssertionError("an environment was built for a selection of nothing")
+
+    monkeypatch.setattr(gate, "environments", built)
+    for argv in (["run", "--base", "a=.", "--head", "b=.", "--model", "m", "--flowers", "f", "--out",
+                  str(tmp_path / "run.json"), "--only", "step", "nothing-named-so"],
+                 ["compile", "--base", "a=.", "--head", "b=.", "--kind", sorted(gate.COMPILE_TARGETS)[0],
+                  "--lock", "cuda12", "--out", str(tmp_path / "compile.json"), "--only", "nothing-named-so"]):
+        monkeypatch.setattr(sys, "argv", ["perf_gate.py", *argv])
+        with pytest.raises(SystemExit):
+            gate.main()
+    results = {"base": "main", "head": "head", "alone": "main~aa", "rows": [], "rounds": 6,
+               "samples": {"base": [{}] * 6, "alone": [{}] * 6, "head": [{}] * 6}}
+    (tmp_path / "empty.json").write_text(json.dumps(results))
+    monkeypatch.setattr(sys, "argv", ["perf_gate.py", "report", str(tmp_path / "empty.json")])
+    assert gate.main() == 1
+
+
 def samples(*values) -> list[float]:
     """Six rounds' samples, `values` cycled: literals a binary float holds exactly."""
     return [float(values[index % len(values)]) for index in range(6)]
@@ -800,6 +859,67 @@ def test_a_runs_step_rows_read_the_steps_their_trees_prepare_compiled_ahead(gate
     for tree, command in stepped:
         handed = command[command.index("--ahead") + 1] if "--ahead" in command else None
         assert handed == (str(tmp_path / "ahead" / "head") if tree == "head" else None), (tree, command)
+
+
+@pytest.mark.parametrize(("base", "head"), [("main", "head"), ("a", "./a")], ids=["named", "path-alike"])
+def test_each_role_compiles_and_reads_its_own_steps_ahead_whatever_its_trees_are_named(
+        gate, tmp_path, monkeypatch, base, head):
+    """The base and the head compile their steps ahead each into its role's directory (base, head), and the
+    base's run and its A/A read the base's, the head's the head's: two checkouts of one directory name
+    (old/dew, new/dew), or two names one path (`a`, `./a`), keyed by either, wrote and read one directory
+    for both (rows 14123, P-F5)."""
+    from types import SimpleNamespace
+
+    standing_in_environments(gate, monkeypatch)
+    battery = gate.subprocess.run
+    trees = {base: locked_tree(tmp_path / "old" / "dew"), head: locked_tree(tmp_path / "new" / "dew")}
+    into = {}
+
+    def child(command, **kwargs):
+        if len(command) < 2 or Path(command[1]).name != "benchmark_step.py":
+            return battery(command, **kwargs)
+        if command[2:] == ["--help"]:
+            return subprocess.CompletedProcess(command, 0, "usage: [--compile-ahead DIR]", "")
+        into[Path(kwargs["cwd"]).parent.name] = command[command.index("--compile-ahead") + 1]
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(gate.subprocess, "run", child)
+    ahead = tmp_path / "ahead"
+    args = SimpleNamespace(base=f"{base}={trees[base]}", head=f"{head}={trees[head]}", kind="a100",
+                           lock="cpu", environments=str(tmp_path / "environments"), out=str(ahead),
+                           only=["step lm-dense 4x1024"])
+    assert gate.ahead_battery(args) == 0
+    assert into == {"old": str(ahead / "base"), "new": str(ahead / "head")}
+    monkeypatch.setattr(gate.subprocess, "run", battery)
+    _, rows = standing_in_environments(gate, monkeypatch)
+    (ahead / "base").mkdir(parents=True)
+    (ahead / "head").mkdir()
+    run = SimpleNamespace(base=args.base, head=args.head, rounds=1, only=["step lm-dense 4x1024"],
+                          claim=False, model="unused", flowers="unused", torch_python="",
+                          out=str(tmp_path / "gate.json"), environments=str(tmp_path / "environments"),
+                          ahead=str(ahead))
+    assert gate.run(run) == 0
+    # The base, the head and the A/A, each by its own compile cache (`run`'s per arm): each arm's step rows
+    # handed its role's directory, every round.
+    stepped = [(command, env) for _, command, env in rows
+               if len(command) > 1 and Path(command[1]).name == "benchmark_step.py"]
+    handed = {(Path(env["JAX_COMPILATION_CACHE_DIR"]).name, command[command.index("--ahead") + 1])
+              for command, env in stepped}
+    base_dir, head_dir = str(ahead / "base"), str(ahead / "head")
+    assert handed == {("base", base_dir), ("head", head_dir), ("alone", base_dir)}
+
+
+def test_a_base_and_head_of_one_name_are_refused(gate, tmp_path):
+    """A base and a head given one name are refused before anything runs: the run's environments, samples and
+    results, keyed by it, would read one tree's as both."""
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(base=f"a={tmp_path / 'old'}", head=f"a={tmp_path / 'new'}", kind="a100",
+                           lock="cpu", environments=str(tmp_path / "environments"),
+                           out=str(tmp_path / "ahead"), only=[])
+    with pytest.raises(SystemExit):
+        gate.ahead_battery(args)
+    assert not (tmp_path / "environments").exists()
 
 
 def test_a_filter_chooses_the_same_step_probes_to_compile_ahead_as_to_run(gate):

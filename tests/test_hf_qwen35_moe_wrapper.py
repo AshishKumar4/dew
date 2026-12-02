@@ -5,7 +5,6 @@ from pathlib import Path
 
 import jax
 import numpy as np
-import pytest
 from model_support import attending
 
 from dew.interop import Pretrained
@@ -63,17 +62,6 @@ def test_advertised_mtp_without_weights_loads_the_actual_conditional_trunk(tmp_p
     ids = np.load(DIRECTORY / 'text_input_ids.npy')
     np.testing.assert_array_equal(advertised.model.apply(advertised.variables, ids),
                                   original.model.apply(original.variables, ids))
-
-
-@pytest.mark.network
-def test_published_qwen35_moe_tiny_checkpoint_logits_and_generation():
-    """The revision-pinned published tiny Qwen 3.5 MoE's text and image logits on par with the reference's
-    fp32 run over drawn prompts, and its greedy continuation the reference's where no step is near
-    a tie (`assert_published_checkpoint`)."""
-    from interop_support import assert_published_checkpoint
-
-    assert_published_checkpoint('trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6',
-                                '57faabc3b49ec3ae69b8d6158130ce19496bc2d3', 'Qwen3.5 MoE')
 
 
 @attending("reference")

@@ -84,6 +84,7 @@ from dew.training.runtime import PreemptionNotice
 from dew.training.selection import Best, HeldBest
 
 if TYPE_CHECKING:
+    from dew.nn.kernels.options import Compiling
     from dew.objectives.base import Objective
     from dew.training._candidates import RunShape
     from dew.training.distributed import StartBuild
@@ -94,9 +95,10 @@ _log = logging.getLogger(__name__)
 
 
 def validation_suites(dataset: Loader, validation: Mapping[str, Split | EvalSuite] | None,
-                      metrics: Sequence[Metric], eval_every: Cadence) -> dict[str, EvalSuite]:
+                      metrics: Sequence[Metric], eval_every: Cadence | str) -> dict[str, EvalSuite]:
     """Every split `fit` validates, by name, with its metrics and cadence
-    resolved: `dataset.val` alone is the one suite `val`."""
+    resolved (a share of the run's length, `str`, as a suite's `every` takes it): `dataset.val` alone is
+    the one suite `val`."""
     if validation is None:
         if metrics and dataset.val is None:
             # Else the metrics would never be scored, and the run would not say so.
@@ -466,7 +468,7 @@ class FitRun:
     """The steps a stopped profile window traced, the step it stopped at, its directory and the program its
     last step ran (`program`), whose export the run's cleanup waits for before it reports the window
     (`Trainer._exported_profile`)."""
-    primed: tuple[DataPartition, Iterator[Batch], Batch, object, bytes | None] | None = None
+    primed: tuple[DataPartition, Iterator[Batch], Batch, Position | None, bytes | None] | None = None
     """The stream the start read its first batch from to declare its input (`Trainer._primed_first`): the
     share it reads, the stream, the batch, the stream's position after it and the saved position it was
     restored to (None for its beginning), which the run's prefetcher takes over where it reads from that
@@ -475,14 +477,19 @@ class FitRun:
     """The checkpoint step a fresh fit resumes and its data position, read once for its start
     (`Trainer._resumed`)."""
     stages: tuple[tuple[Stage, ...], tuple[Stage, ...]] = ((), ())
+    """The stages that stream reads in and those of them a ramp's (`stages_of`), read as it opened, its
+    first batch read or none: what the layout choice plans its first step over (`staged`)."""
     searched: Hashable | None = None
     """What the run's first step was searched over before its state was placed
     (`StepCompiler.planned_unplaced`: its batch's signature and the run's shape), its plan held or none
     found: the start searches it again over nothing else (row 8959: a run whose layout choice found neither
     the devices' plan nor the streamed step searched the devices' again in its start). A fit's own, so a
     later fit of the trainer searches afresh."""
-    """The stages that stream reads in and those of them a ramp's (`stages_of`), read as it opened, its
-    first batch read or none: what the layout choice plans its first step over (`staged`)."""
+    start_compiling: tuple[Start, Compiling | None] | None = None
+    """A fresh start's program compiling beside the run's planning of its first step, and the start it is
+    of (`Trainer._start_compiling`; None where its executable is held): begun by the layout choice as it
+    plans (`streaming.laid_start`), let go where it streams, taken as the start is placed
+    (`Trainer._compiled_fresh`)."""
     signatures: dict[Hashable, str] = dataclasses.field(default_factory=dict)
     """Each batch signature's digest the run compiled a step for (`dew.training.trainer.signature_digest`),
     computed as it compiled."""
@@ -584,7 +591,8 @@ class FitRun:
         end), not closed before it ran out."""
         return self.ahead is not None and self.ahead[0] is None
 
-    def closing(self, interval: Interval, batch: Batch, examples: int | None) -> tuple[Batch, bytes | None]:
+    def closing(self, interval: Interval, batch: Batch, examples: int | None
+                ) -> tuple[Batch, _position.Place]:
         """`batch` marked where it is the last of a run on the examples clock (`examples`, its bound;
         `CLOSES_WINDOW`), so the update it ends commits with the microbatches its window holds, known by
         reading ahead (`ends_here`), every batch of the run marked so the step keeps one program; and
@@ -593,7 +601,7 @@ class FitRun:
         batch counted (`drained`). A run on another clock's batch is as read."""
         if examples is None:
             return batch, None
-        position = None if self.train is None else self.train.source_state
+        position = None if self.train is None else self.train.place
         # Its last where its stream runs out, or where the run's count reaches its bound with it (a stream
         # started again holds the bound's examples whole: `data_resumed`), its rows all trained.
         last = self.ends_here(interval) or interval.consumed + counted(batch).examples >= examples
@@ -946,7 +954,7 @@ def read_batch[LossT, EffectsT](run: FitRun, interval: Interval, state: TrainSta
                                 mesh: Mesh, marked, examples: int | None, *, agree: bool,
                                 phase: str = "training read", branch: bool = False,
                                 objective: Callable[[Batch], Objective[LossT, EffectsT]] | None = None
-                                ) -> tuple[Batch, Batch, bytes | None] | None:
+                                ) -> tuple[Batch, Batch, _position.Place] | None:
     """The one way a training loop's next batch becomes its step's input, the run's and a cooldown
     branch's alike (row 4125): read (`waited_read`), drawn past the rollout (`rolled_out`) and its device
     fields apart (`split_fields`), a run on the examples clock closing its update window where its batch
@@ -1105,9 +1113,7 @@ def _opened_at(loader: Loader, partition: DataPartition, position: bytes | None)
     stream = loader.train(partition)
     try:
         if position is not None:
-            if not isinstance(stream, Checkpointable):
-                raise TypeError("the training stream keeps no position a resume reads its batch from")
-            restore_position(stream, position)
+            restore_position(_positioned(stream), position)
         yield stream
     finally:
         if isinstance(stream, Closeable):
@@ -1318,12 +1324,14 @@ def stage_reached(plan: FitPlan, run: FitRun) -> tuple[PhasedStream, bytes, int]
     budget (`dew.training.budget.run_tokens`). None before a stage's end, which the run's clock reads
     off the devices where its steps may have reached it (`FitPlan.committed`), as a token budget's."""
     ends = plan.dataset.token_ends
-    state = None if run.train is None else run.train.source_state
+    state = None if run.train is None else run.train.place
     if ends is None or state is None:
         return None
-    stage = len(_position.read(state).completed)
+    place = _position.global_of(state)
+    stage = len(place.completed)
     if stage >= len(ends) - 1 or (committed := run.clock.read) < (end := ends[stage] or 0):
         return None
+    state = _position.encode(place)
     assert run.train is not None and run.partition is not None
     run.train.close()
     run.train = None
@@ -1342,11 +1350,22 @@ class Resumed:
     listed the checkpoints and read the position again): the step every process agrees it continues
     (`dew.training.startup.resumed_step`), None for a fresh run, and the saved data position this process's
     share reads on from, None where it saved none or its plan changed under a relaxed resume, which starts
-    the data again (`differs`, what changed)."""
+    the data again (`differs`, what changed). A configured run hands its fit (`Trainer._fit`) the step it
+    chose and admitted before it replaced its record, its data's position read and its numerics compared
+    among what it admitted (`numerics_admitted`; `RunConfig.train`, row 13708), which its start then neither
+    chooses, reads nor checks again."""
 
     step: int | None
     position: bytes | None = None
     differs: tuple[str, ...] = ()
+    numerics_admitted: bool = False
+    read: bool = True
+    """Whether its data's position was read (`position`, `differs`); where not (a configured run holding no
+    record of the run it resumes reads none before its fit), its fit reads it (`Trainer._resumed`)."""
+    training: JSON = None
+    """The training record its run admitted the step by (`RunConfig._trained_record`: a checkpoint's own,
+    the passes of a checkpoint's phases that records none its run's), which its restore takes the phases
+    it trained from (`PhasePasses.resumed`); None for the checkpoint's own, read at its restore."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1371,6 +1390,12 @@ class Start:
     kept: bool = False
     """Whether its build is the one its process keeps for the trainer's refits (`traced_draw`'s, under the
     trainer's step key): only such a build's program a refit reads again (`start_build`)."""
+    numerics_admitted: bool = False
+    """Whether its run admitted the numerics of the step it resumes already (`Resumed.numerics_admitted`),
+    which its placing then holds to the rest of the computation alone (`refuse_other_computation`)."""
+    training: JSON = None
+    """The training record its run admitted the step it resumes by (`Resumed.training`), None for the
+    checkpoint's own."""
 
     @property
     def placed_variables(self) -> Variables:

@@ -52,6 +52,7 @@ from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
 from dew.interop.safetensors_io import read_file, write_file
 from dew.lora import Adapter, AdapterBase, LoRA, Target
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.sharding import ADAPTER_RANK, boxed, boxed_axes, declared_axes, drawn_axes, parameter_path
 from dew.objectives.base import Step
@@ -589,6 +590,44 @@ def test_muon_steps_an_adapted_head_whose_factors_it_splits_between_its_optimize
 
 
 @attending("reference")
+def test_an_adapter_over_a_loaded_tasks_store_binds_each_layers_kernel(decoder, reference, tmp_path):
+    """A LoRA applied to a loaded task's weights (`dew.pipeline`), whose store stacks each run its decode
+    scans by stage and packs its projection groups (`projections.staged_owned`, `packed_owned`), binds each
+    layer's own projection, a packed group's member among them, as it binds the source's own tree (train
+    1536's review, F1: the call found no two-axis kernel and refused): with each layer's factors drawn, the
+    adapter computes the logits the source's own adapter computes over the same factors, its save writes
+    them, and a load of that save over the task's weights computes them again."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    import dew
+    from dew.inference.tasks import TextGeneration
+
+    task = dew.pipeline(str(LLAMA), dtype="float32")
+    assert isinstance(task, TextGeneration)
+    spec = LoRA(rank=2, modules=("up_proj", "down_proj"))
+    adapter, own = (spec.apply(model, variables, key=0) for model, variables in (
+        (task.model, task.variables), (decoder.model, decoder.variables)))
+    assert set(adapter.targets) == set(own.targets) == {("params", f"layers_{layer}", "mlp", projection)
+                                                        for layer in (0, 1) for projection in spec.modules}
+    # Every factor drawn, a layer's apart from the others', the same over both bases.
+    rng = np.random.default_rng(14329)
+    drawn = {path: jnp.asarray(rng.standard_normal(np.shape(leaf)), jnp.asarray(leaf).dtype)
+             for path, leaf in flatten_dict(dict(own.variables["params"])).items()
+             if path[-1] in lora.FACTORS}
+
+    def factored(held):
+        return {**held.variables, "params": unflatten_dict({**flatten_dict(dict(held.variables["params"])),
+                                                            **drawn})}
+
+    tokens = jnp.asarray(reference["input_ids"])
+    logits = np.asarray(compiled_apply(adapter.model, factored(adapter), tokens))
+    np.testing.assert_array_equal(logits, np.asarray(compiled_apply(own.model, factored(own), tokens)))
+    adapter.save(factored(adapter), tmp_path)
+    loaded = LoRA.load(task.model, task.variables, tmp_path)
+    np.testing.assert_array_equal(np.asarray(compiled_apply(loaded.model, loaded.variables, tokens)), logits)
+
+
+@attending("reference")
 def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, reference):
     """PEFT's target_modules: a suffix names every projection under it; B
     starts at zero so the adapted forward is the base forward; A is drawn
@@ -1115,8 +1154,8 @@ def _registry_decoder():
     no published checkpoint, so no weight layouts to resolve names through."""
     from dew.registry import ModelConfig
 
-    config = ModelConfig("causal_transformer", {**REGISTRY_FIELDS,
-                                              "dtype": "float32"})
+    config = ModelConfig(functools.partial(CausalTransformer, **{**REGISTRY_FIELDS,
+                                              "dtype": "float32"}))
     model = config.build()
     return config, model, nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
 
@@ -1762,16 +1801,18 @@ def test_an_imported_adapter_binds_to_its_bundle_as_a_fresh_one_does(decoder, tm
 
 
 TRAIN_IMPORTED = """
+import functools
 import sys
 from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.sources.tokens import TokenFiles
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 
 tokens, root, name = sys.argv[1:4]
 chain = TokenFiles(tokens).pipe(presets.lm, None, seq_len=8, batch=8, pack=None).loading(Loading(workers=0))
-model = ModelConfig("causal_transformer",
-                    {"emb_features": 16, "num_layers": 1, "num_heads": 2, "dtype": "float32"})
+model = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1,
+                                      num_heads=2, dtype="float32"))
 LMRunConfig.cli([*sys.argv[4:], "--trainer.name", name, "--trainer.checkpoint-dir", root,
                  "--trainer.steps", "1",
                  "--trainer.compilation-cache-dir", "None", "--trainer.multi-host", "False",

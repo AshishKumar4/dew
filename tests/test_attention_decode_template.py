@@ -8,14 +8,17 @@ covering each row's keys.
 """
 
 import dataclasses
+import functools
 import itertools
+import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from attention_oracle import qkv
 from generation_support import COMPILES_ON_CPU, INTERPRETS
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, equations
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
@@ -29,9 +32,10 @@ from dew.nn.kernels.templates import (
     bundles,
     cost,
     emission,
+    merged,
     report,
 )
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 KEYS = 256
 SEEDS = 8
@@ -71,16 +75,29 @@ def _drawn(positions: int, heads: int, kv_heads: int, dtype, width: int = 64, va
     return draw
 
 
+def _pooled(cache: jax.Array, table: jax.Array, page: int) -> jax.Array:
+    """`[B, K, KV, ...]` keys (or their per-key bounds, `[B, K, KV]`) as pools `[KV, P, page, ...]` holding
+    each row's at the pages its `table` names, a dense permutation of the pages."""
+    rows, keys = cache.shape[:2]
+    pages = jnp.moveaxis(cache.reshape(rows * keys // page, page, *cache.shape[2:]), 2, 0)
+    return pages[:, jnp.argsort(table.reshape(-1))]
+
+
+def _one_query_draws(rows: int, heads: int, keys: int, kv_heads: int, dtype):
+    """A draw of `rows` rows' one query of `heads` heads 64 wide, and their keys and values over `keys`."""
+    return functools.partial(_normals, (rows, 1, heads, 64), (rows, keys, kv_heads, 64), dtype)
+
+
+def _normals(query_shape: tuple[int, ...], kv_shape: tuple[int, ...], dtype, seed: int) -> tuple:
+    """A seed's queries of `query_shape` and keys and values (or their pools) of `kv_shape`
+    (`attention_oracle.qkv`)."""
+    return qkv(query_shape, dtype, seed, kv_shape)
+
+
 def _operands(query_shape: tuple[int, ...], keys: int):
     """A draw of bf16 queries `query_shape` `[rows, T, 8, 64]` and two rows' keys and values over `keys`, two
     heads 64 wide."""
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        query = jax.random.normal(streams[0], query_shape, jnp.bfloat16)
-        key, value = (jax.random.normal(stream, (2, keys, 2, 64), jnp.bfloat16) for stream in streams[1:])
-        return query, key, value
-
-    return draw
+    return functools.partial(_normals, query_shape, (2, keys, 2, 64), jnp.bfloat16)
 
 
 @INTERPRETS
@@ -164,6 +181,66 @@ def test_a_decode_step_through_the_template_is_on_par_interpreted(call, hook, dt
 
 
 @INTERPRETS
+def test_a_decode_steps_start_of_its_first_key_reads_as_no_start_interpreted():
+    """A decode step through the template as an H100 runs it from each row's first key (`starts` 0, a row
+    holding one document, `AttentionMixer._attended`'s own start) reads bit for bit as the step of no start:
+    a step whose kernel takes a start runs the start as given, no branch on whether it narrows (row 6107; a
+    start past 0, `STARTS`, on par in `test_a_decode_step_through_the_template_is_on_par_interpreted`)."""
+    lengths = jnp.asarray(LENGTHS, jnp.int32)
+    query, key, value, _ = _drawn(1, 8, 2, jnp.bfloat16)(0)
+
+    def attend(starts):
+        with generation.assumed("sm90"):
+            return attention_decode.attend(query, key, value, template.spans(1, KEYS, 2, lengths=lengths,
+                                                                             starts=starts), interpret=True)
+
+    np.testing.assert_array_equal(np.asarray(attend(jnp.zeros(2, jnp.int32)), np.float32),
+                                  np.asarray(attend(None), np.float32))
+
+
+@INTERPRETS
+def test_a_split_steps_fused_output_hook_reads_a_row_of_no_mass_nan_interpreted():
+    """A decode step on an H100 of two rows over 4096 keys, its keys cut into slices (`plan`) whose merge
+    fuses its output hook (`merged.merged_finished`), the second row reading no key, under spans that hide
+    none (`KeySpans.excluded` False: a row of no mass reads NaN, as jax.nn's softmax reads it): the hook
+    reads the empty row's NaN as the reference path's does, where the merge's finish read it zero before the
+    hook (row 14204), and the route takes the step on the work list (`serves`)."""
+    keys = 4096
+    spans = dataclasses.replace(template.spans(1, keys, 2, lengths=jnp.asarray([keys, 0], jnp.int32)),
+                                excluded=False)
+    hooks = template.Hooks(output=Hook(lambda o: jnp.where(jnp.isnan(o), 7.0, o)))
+    query, key, value = _operands((2, 1, 8, 64), keys)(0)
+    with generation.assumed("sm90"):
+        assert attention_decode.serves(query, key, hooks, natural=False, target=generation.gpu_target())
+        out = attention_decode.attend(query, key, value, spans, hooks, interpret=True)
+    expected = template.reference(query, key, value, spans, hooks)
+    np.testing.assert_array_equal(np.asarray(out[1], np.float32), np.asarray(expected[1], np.float32))
+
+
+def test_a_decode_plan_prices_a_row_of_no_mass_as_its_merge_reads_it():
+    """A hooked decode step on an H100 over a cache's lengths (two rows over 4096 keys, the second reading
+    none), its spans hiding no key (`KeySpans.excluded` False), split in two: the merge its plan prices over
+    every key a row holds (`priced_spans`) is the merge its step launches, reading a row of no mass NaN
+    before its hook, where the spans of every key priced its finish unmarked (row 14204's review)."""
+    keys, heads = 4096, 8
+    spans = dataclasses.replace(template.spans(1, keys, 2, lengths=jnp.asarray([keys, 0], jnp.int32)),
+                                excluded=False)
+    hooks = template.Hooks(output=Hook(lambda o: jnp.where(jnp.isnan(o), 7.0, o)))
+    query, key, value = _operands((2, 1, heads, 64), keys)(0)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family="wgmma")
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        _, rows, row_spans, whole = attention_decode.planned(query, key, value, spans, hooks)
+
+        def merge(spans):
+            return attention_decode.merge_launch_for(rows, key, spans, whole, tiles, 2, staged=rows.dtype,
+                                                     scale=None, target=target, initial=None,
+                                                     finished=(hooks.output, heads), deferred=False)
+
+        assert merge(attention_decode.priced_spans(rows, row_spans)) == merge(row_spans)
+
+
+@INTERPRETS
 def test_an_absorbed_mla_decode_step_of_576_wide_keys_and_512_wide_values_is_on_par_interpreted():
     """An absorbed MLA decode step (DeepSeek's: 16 query heads over one latent key head, its key the latent
     512 and rotary 64, its value the latent 512; kernel-templates.md §A row 25) through the template as an
@@ -206,6 +283,78 @@ def test_an_absorbed_mla_decode_step_whose_values_are_its_keys_leading_columns_i
     draw = _drawn(positions, heads, kv_heads, jnp.bfloat16, 576)
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "template decode absorbed MLA in key",
                     seeds=SEEDS)
+
+
+@INTERPRETS
+def test_an_absorbed_mla_window_over_a_paged_latent_cache_returns_its_partial_for_the_merge_interpreted():
+    """MLA over a sliding window of a paged latent cache returning its partial accumulators
+    (kernel-templates.md §A row 63, tokamax's `mla_swa`): an absorbed step (`in_key`, the values its
+    latents' leading 512 columns) over each row's last 64 keys read from 16-key pages through a shuffled
+    table, `finished=False` (its state, an `Initial`), merged by the step over the rest of its keys (the
+    sparse part's, here its earlier keys whole, a dense cache) as its initial state: on par with the
+    reference path over every key (check 1), as an H100 runs it under the interpreter."""
+    page, window, latent, heads = 16, 64, 576, 4
+    lengths = jnp.asarray([KEYS - 56, KEYS // 3 * 2], jnp.int32)
+    starts = lengths - window
+    windowed = template.spans(1, KEYS, 2, lengths=lengths, starts=starts)
+    rest = template.spans(1, KEYS, 2, lengths=starts)
+    whole = template.spans(1, KEYS, 2, lengths=lengths)
+    table = jnp.asarray(np.random.default_rng(page).permutation(2 * KEYS // page).reshape(2, KEYS // page),
+                        jnp.int32)
+
+    def pooled(cache):
+        return _pooled(cache, table, page)
+
+    def draw(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 2)
+        return (jax.random.normal(streams[0], (2, 1, heads, latent), jnp.bfloat16),
+                jax.random.normal(streams[1], (2, KEYS, 1, latent), jnp.bfloat16))
+
+    def ours(query, key):
+        with generation.assumed("sm90"):
+            pool = pooled(key)
+            state = attention_decode.attend(query, pool, pool[..., :512], windowed, interpret=True,
+                                            table=table, in_key=True, finished=False)
+            return attention_decode.attend(query, key, key[..., :512], rest, template.Hooks(initial=state),
+                                           interpret=True, in_key=True)
+
+    def reference(query, key):
+        return template.reference(query, key, key[..., :512], whole)
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+                    "template decode absorbed MLA paged window merged", seeds=SEEDS)
+
+
+@INTERPRETS
+def test_a_page_selected_decode_step_over_a_paged_cache_is_on_par_interpreted():
+    """MiniMax M3's sparse decode (kernel-templates.md §A row 37a): a decode step over a paged cache of
+    128-token pages reading only the pages its selection names (the first, its own, and one between, as
+    `msa_selection`'s M3 forcing and top take them), as the indexed form's key runs (`runs`), each row's
+    pages at shuffled places of the pool through its table, as an H100 runs it under the interpreter: on par
+    with the reference path over the same runs of the dense keys (check 1)."""
+    page, keys, heads, kv_heads = 128, 512, 8, 2
+    lengths = jnp.asarray([keys - 40, keys - 200], jnp.int32)
+    # Each row's one query: its first page, one between and its own up to its last key.
+    runs = np.zeros((2, 1, 3, 2), np.int32)
+    for row, (end, between) in enumerate(zip(np.asarray(lengths), (2, 1), strict=True)):
+        own = (end - 1) // page
+        runs[row, 0] = [(0, page), (between * page, (between + 1) * page), (own * page, end)]
+    spans = template.spans(1, keys, 2, lengths=lengths, runs=jnp.asarray(runs))
+    per_row = keys // page
+    table = jnp.asarray(np.random.default_rng(37).permutation(2 * per_row).reshape(2, per_row), jnp.int32)
+
+    def pooled(rows):
+        return _pooled(rows, table, page)
+
+    draw = _one_query_draws(2, heads, keys, kv_heads, jnp.bfloat16)
+
+    def ours(query, key, value):
+        with generation.assumed("sm90"):
+            return attention_decode.attend(query, pooled(key), pooled(value), spans, interpret=True,
+                                           table=table)
+
+    assert_as_exact(jax.jit(ours), jax.jit(lambda *operands: template.reference(*operands, spans)), draw,
+                    "template decode page-selected paged", seeds=SEEDS)
 
 
 @INTERPRETS
@@ -293,9 +442,7 @@ def test_a_decode_rows_logits_past_the_folds_reach_walk_again_natural_interprete
         np.random.default_rng(page).permutation(2 * KEYS // page).reshape(2, KEYS // page), jnp.int32)
 
     def pooled(cache):
-        # [B, K, KV, D] as pools [KV, P, page, D] holding each row's keys at the pages its table names.
-        pages = jnp.moveaxis(cache.reshape(2 * KEYS // page, page, *cache.shape[2:]), 2, 0)
-        return pages[:, jnp.argsort(table.reshape(-1))]
+        return _pooled(cache, table, page)
 
     def draw(seed: int):
         query, key, value, _ = drawn(seed)
@@ -593,18 +740,19 @@ def test_a_verify_blocks_drafts_read_their_prefix_causally_interpreted(drafts):
 
 
 def a_verify_block_through_the_route_is_on_par(drafts: int) -> None:
-    """A GPU cell (tests/test_gpu_attention.py): a speculative verify block as the layer's cached call states
-    it (`CrossDocuments` of its drafts over each row's held keys, causal), through the attention template's
-    route, which runs a memory-bound inference call as the decode's work list (`attention_decode.serves`), 32
-    query heads over 8 key heads, rows of their own lengths over 4096 keys: on par with the reference path
-    over the same documents (check 1)."""
+    """A GPU cell (tests/test_gpu_attention_kernels.py): a speculative verify block as the layer's cached call
+    states it (`CrossDocuments` of its drafts over each row's held keys, causal), through the attention
+    template's route, which runs a memory-bound inference call as the decode's work list
+    (`attention_decode.serves`), 32 query heads over 8 key heads, rows of their own lengths over 4096 keys: on
+    par with the reference path over the same documents (check 1)."""
     from dew.nn.attention import scaled_dot_product_attention
     from dew.nn.documents import CrossDocuments
 
     rows, keys = 2, 4096
-    held = jnp.asarray([keys - drafts, 1000], jnp.int32)
-    documents = CrossDocuments(jnp.ones((rows, drafts), jnp.int32),
-                               (jnp.arange(keys)[None] < (held + drafts)[:, None]).astype(jnp.int32))
+    # Host constants, so its GPU tier part's prepare computes nothing before its site (row 8074).
+    held = np.asarray([keys - drafts, 1000], np.int32)
+    documents = CrossDocuments(np.ones((rows, drafts), np.int32),
+                               (np.arange(keys)[None] < (held + drafts)[:, None]).astype(np.int32))
 
     def attended(implementation):
         def attend(query, key, value):
@@ -612,11 +760,7 @@ def a_verify_block_through_the_route_is_on_par(drafts: int) -> None:
                                                 implementation=implementation)
         return attend
 
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        query = jax.random.normal(streams[0], (rows, drafts, 32, 128), jnp.bfloat16)
-        key, value = (jax.random.normal(stream, (rows, keys, 8, 128), jnp.bfloat16) for stream in streams[1:])
-        return query, key, value
+    draw = functools.partial(_normals, (rows, drafts, 32, 128), (rows, keys, 8, 128), jnp.bfloat16)
 
     assert_as_exact(jax.jit(attended("template")), jax.jit(attended("reference")), draw,
                     f"verify block of {drafts} through the route", seeds=SEEDS)
@@ -631,31 +775,30 @@ def served_small_pages() -> tuple[int, ...]:
 
 
 def a_paged_decode_step_of_small_pages_is_on_par(page: int) -> None:
-    """A GPU cell (tests/test_gpu_attention.py): a decode step over a paged pool of `page` keys a page, fewer
-    than its key tile holds, compiled on this GPU, its tiles' rows gathered through the table by the loading
-    warpgroup's cp.async copies (`gathered.Ring`, row 4772), 32 query heads over 8 key heads over 4096 keys
-    in a shuffled table: on par with the reference path over the pool gathered dense (check 1)."""
+    """A GPU cell (tests/test_gpu_attention_kernels.py): a decode step over a paged pool of `page` keys a
+    page, fewer than its key tile holds, compiled on this GPU, its tiles' rows gathered through the table by
+    the loading warpgroup's cp.async copies (`gathered.Ring`, row 4772), 32 query heads over 8 key heads over
+    4096 keys in a shuffled table: on par with the reference path over the pool gathered dense (check 1)."""
     keys, kv_heads = 4096, 8
-    spans = template.spans(1, keys, 2, lengths=jnp.asarray([keys, keys - 77], jnp.int32))
     per_row = keys // page
-    table = jnp.asarray(np.random.default_rng(page).permutation(2 * per_row).reshape(2, per_row), jnp.int32)
+    # Host constants and spans formed where its programs trace, so its GPU tier part's prepare computes
+    # nothing before its site (row 8074).
+    lengths = np.asarray([keys, keys - 77], np.int32)
+    table = np.random.default_rng(page).permutation(2 * per_row).reshape(2, per_row).astype(np.int32)
 
     def gathered(pool):
         rows = pool[:, table]
         return jnp.transpose(rows, (1, 2, 3, 0, 4)).reshape(2, keys, kv_heads, pool.shape[-1])
 
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        query = jax.random.normal(streams[0], (2, 1, 32, 128), jnp.bfloat16)
-        pools = (jax.random.normal(stream, (kv_heads, 2 * per_row, page, 128), jnp.bfloat16)
-                 for stream in streams[1:])
-        return (query, *pools)
+    draw = functools.partial(_normals, (2, 1, 32, 128), (kv_heads, 2 * per_row, page, 128), jnp.bfloat16)
 
     def ours(query, key_pool, value_pool):
-        return attention_decode.attend(query, key_pool, value_pool, spans, table=table)
+        spans = template.spans(1, keys, 2, lengths=lengths)
+        return attention_decode.attend(query, key_pool, value_pool, spans, table=jnp.asarray(table))
 
     def reference(query, key_pool, value_pool):
-        return template.reference(query, gathered(key_pool), gathered(value_pool), spans)
+        return template.reference(query, gathered(key_pool), gathered(value_pool),
+                                  template.spans(1, keys, 2, lengths=lengths))
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"paged decode of {page}-key pages on a GPU",
                     seeds=SEEDS)
@@ -666,17 +809,21 @@ PAGE = 128
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("device", "page"),
-                         [("sm90", PAGE), ("sm90", 16), ("sm90", 1), ("sm80", 16), ("sm80", 4), ("sm80", 1)])
+@pytest.mark.parametrize(("device", "page", "width"),
+                         [("sm90", PAGE, 64), ("sm90", 16, 64), ("sm90", 1, 64), ("sm90", 16, 128),
+                          ("sm80", 16, 64), ("sm80", 4, 64), ("sm80", 1, 64)])
 @pytest.mark.parametrize("call", ["one-query", "verify-four"])
-def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, page, device):
+def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, page, width, device):
     """A decode step over a paged cache (pools `[KV, P, page, D]` and their page table, each row's pages in an
     order of its own, some the other row's neighbours), read by the template where its table maps each key
     tile, on par with the reference path over the cache gathered dense (check 1): pages of whole key tiles,
     and pages of 16, 4 and 1 keys, the docs' (docs/concepts/inference.md), several to a key tile, its rows
     gathered through the table a key at a time (`attention_mosaic_forward.paged_reads`, row 4772): an
     H100's by its loading warpgroup's ring, an A100's by its one warpgroup's cp.async copies in its
-    pipeline's groups (`mosaic_sm80._gathered_walk`)."""
+    pipeline's groups (`mosaic_sm80._Gathered`). Heads 64 wide, and an H100's 128 wide over 16-key
+    pages, whose interpreted ring copies a key's row whole into its slot staged where layout inference lays
+    it out, its load barrier awaiting those copies (`rings.piece_copies`; counted at a 128-byte swizzle's two
+    a row, it awaited arrivals no copy made, row 13656)."""
     positions, heads, kv_heads = CALLS[call]
     spans = _spans(positions)
     per_row = KEYS // page
@@ -696,13 +843,13 @@ def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, pa
 
     def draw(seed: int):
         streams = jax.random.split(jax.random.key(seed), 3)
-        query = jax.random.normal(streams[0], (len(LENGTHS), positions, heads, 64), jnp.bfloat16)
-        pools = (jax.random.normal(stream, (kv_heads, 2 * per_row, page, 64), jnp.bfloat16)
+        query = jax.random.normal(streams[0], (len(LENGTHS), positions, heads, width), jnp.bfloat16)
+        pools = (jax.random.normal(stream, (kv_heads, 2 * per_row, page, width), jnp.bfloat16)
                  for stream in streams[1:])
         return query, *pools
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"template paged decode {call} {page} {device}",
-                    seeds=SEEDS)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+                    f"template paged decode {call} {page} {width} {device}", seeds=SEEDS)
 
 
 
@@ -733,10 +880,7 @@ def test_a_decode_step_over_a_quantized_cache_is_on_par_interpreted(device, page
     table = jnp.asarray(np.random.default_rng(7).permutation(2 * per_row).reshape(2, per_row), jnp.int32)
 
     def pooled(rows):
-        # `[B, K, KV, ...]` as a pool `[KV, P, page, ...]` holding row `b`'s page `j` at `table[b, j]`.
-        held = jnp.moveaxis(rows.reshape(len(LENGTHS), per_row, page, *rows.shape[2:]), 3, 0)
-        pool = jnp.zeros((kv_heads, 2 * per_row, page, *rows.shape[3:]), rows.dtype)
-        return pool.at[:, table].set(held)
+        return _pooled(rows, table, page)
 
     def ours(query, k_codes, k_scale, v_codes, v_scale):
         scales = tuple(jnp.swapaxes(scale, 1, 2) for scale in (k_scale, v_scale))
@@ -991,12 +1135,9 @@ def test_a_decode_step_given_its_caches_value_bounds_walks_as_one_given_none_int
     page = 4
     table = jnp.asarray(np.random.default_rng(page).permutation(2 * KEYS // page).reshape(2, KEYS // page),
                         jnp.int32)
-    order = jnp.argsort(table.reshape(-1))
 
     def pooled(cache):
-        # [B, K, ...] as pools [KV, P, page, ...] holding each row's keys at the pages its table names.
-        pages = jnp.moveaxis(cache.reshape(2 * KEYS // page, page, *cache.shape[2:]), 2, 0)
-        return pages[:, order]
+        return _pooled(cache, table, page)
 
     def attended(bounds):
         with generation.assumed("sm90"):
@@ -1021,10 +1162,14 @@ def test_a_walk_its_compile_refused_plans_a_config_its_launch_pins(dtype):
     """A decode step's walk whose launch a compile refused (its kernel spilled, `report.refuse_launch`) plans
     that walk again at a config its own launch pins: each walk's plan is its launched op's (`WALKS`), so the
     refusal of the scaled walk's launch steps it down, never pinning it to the config refused (row 5420)."""
-    query = jnp.zeros((8, 1, 16, 64), dtype)
-    key = value = jnp.zeros((8, KEYS, 8, 64), dtype)
-    spans = template.spans(1, KEYS, 8, lengths=jnp.full((8,), KEYS, jnp.int32))
-    with generation.assumed("sm90"):
+    # 24 rows of 8 key heads, a step's 192 programs (each a key head's packed query rows), past an H100's
+    # 132: one slice whatever its dtype.
+    query = jnp.zeros((24, 1, 16, 64), dtype)
+    key = value = jnp.zeros((24, KEYS, 8, 64), dtype)
+    spans = template.spans(1, KEYS, 24, lengths=jnp.full((24,), KEYS, jnp.int32))
+    # An fp32 walk's parts are the default precision's alone (`MosaicForward.refusal`); the suite runs at
+    # HIGHEST.
+    with generation.assumed("sm90"), jax.default_matmul_precision("default"):
         work, rows, row_spans, whole = attention_decode.planned(query, key, value, spans, template.Hooks())
         walk = "scaled" if "scaled" in work else "plain"
         assert work[walk].slices == 1
@@ -1203,6 +1348,50 @@ def test_a_walk_on_a_gpu_of_no_issue_interval_has_no_issued_price():
         assert op.price_config(ba, tiles, target) is not None
 
 
+@pytest.mark.parametrize("rows, keys, width", [(1, 32768, 128), (8, 4096, 64)])
+def test_an_a100s_decode_walk_prices_its_larger_key_tile_at_or_below_its_smaller(rows, keys, width):
+    """A decode step on an A100, bf16, 32 heads over 8, a cache full to its length, as the planner prices it
+    (`attention_decode.plan`): its query packed over the key heads (`packed`), priced over every key, at each
+    slice count the plan weighs (powers of two to its bound: four programs a multiprocessor, two of its
+    ring's stages a slice), its walk's issued price (`MosaicForward.price_config`) at each key tile it
+    streams at; the larger tile at or below the smaller at every such count. The smaller tile's programs are
+    two a multiprocessor, priced at one program's issue interval on an A100
+    (`Multiprocessor.programs_hide_issue`): priced over both programs' warps, the smaller tile ranked below
+    and walked slower at these cells (M-NA-27c-a100: +20.5% and +40.5%, row 5274)."""
+    target = generation.gpu_target("sm80")
+    query = jnp.zeros((rows, 1, 32, width), jnp.bfloat16)
+    key = jnp.zeros((rows, keys, 8, width), jnp.bfloat16)
+    spans = attention_decode.key_spans(1, keys, rows)
+    compared = 0
+    with generation.assumed(target):
+        packed, packed_spans, _ = attention_decode.packed(query, spans, 8)
+        every = (packed_spans if packed_spans.form == "full"
+                 else attention_decode.key_spans(packed.shape[1], packed_spans.keys, packed.shape[0]))
+        walk = attention_decode.WALKS["plain"]
+        single_op, single_ba = attention_decode._stream_op(packed, key, key, every, None, scale=None,
+                                                           table=None, sources=None, scales=None,
+                                                           out_dtype=None, chosen=walk, in_key=False)
+        single = single_op.streaming(single_ba, single_op.remaining(single_ba), target)
+        programs = attention_decode.launch_programs(packed, single)
+        longest = math.ceil(keys / single.block_k) // (2 * min(single.stages, 2))
+        most = min(longest, max(2, 4 * target.multiprocessors // programs))
+        for count in (1 << power for power in range(1, most.bit_length()) if 1 << power <= most):
+            op, ba = attention_decode._bound(packed, key, key, every, None, scale=None, table=None,
+                                             sources=None, scales=None, splits=count, chosen=walk,
+                                             in_key=False)
+            derived = op.derived(ba, target)
+            if derived is None:
+                continue
+            prices = {tile.block_k: op.price_config(ba, tile, target, issued=True)
+                      for tile in op.streamings(ba, derived, target)}
+            if len(prices) < 2:
+                continue
+            ranked = [prices[block] for block in sorted(prices)]
+            assert None not in ranked and ranked[-1] <= ranked[0], (count, prices)
+            compared += 1
+    assert compared, "no slice count the plan weighs streams at two key tiles"
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [128, 256])
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm100", "sm120"])
@@ -1228,17 +1417,20 @@ def test_an_inference_forward_compiles_spill_free_whether_or_not_it_decides(gene
 
 
 @COMPILES_ON_CPU
-def test_a_split_decode_steps_price_includes_the_native_merges_bytes_and_span():
-    """A split decode step on an H100 (`attention_decode.priced_step`: 1 row, 1 query, 8 heads over 2 key
-    heads 128 wide over 8192 keys) prices its native `merged_padded` launch independently of
+@pytest.mark.parametrize("part", ["sm90", "NVIDIA GH200 480GB"])
+def test_a_split_decode_steps_price_includes_the_native_merges_bytes_and_span(part):
+    """A split decode step on an H100 or a GH200 (`attention_decode.priced_step`: 1 row, 1 query, 8 heads over
+    2 key heads 128 wide over 8192 keys) prices its native `merged_padded` launch independently of
     `merged.launch_work` (rows 8845, 10533): its kernel count, span (`3 * chunks`) and device bytes equal the
-    split walk's plus the emitted `get`/`swap` traffic of `merged._launch`'s traced Pallas body."""
+    split walk's plus the emitted `get`/`swap` traffic of `merged._launch`'s traced Pallas body; and its
+    dependent path is its launches' paths one after another, in seconds, whether or not the part measured an
+    in-kernel step (row 14183: a GH200's, unmeasured, priced its merge's wait in parallel with its walk)."""
     from test_merged import _traced_merge_bytes
 
     from dew.algebra import windows
     from dew.nn.kernels.templates import merged
 
-    target = generation.gpu_target("sm90")
+    target = generation.gpu_target(part)
     priced = attention_decode.priced_step(target, rows=1, queries=1, keys=8192, heads=8, kv_heads=2,
                                           width=128, dtype=jnp.bfloat16)
     assert priced is not None and priced.kernels >= 2.0
@@ -1267,6 +1459,15 @@ def test_a_split_decode_steps_price_includes_the_native_merges_bytes_and_span():
     assert priced.kernels == len(walk_launches) + 1.0
     assert priced.span == sum(w.span for w in walk_launches) + merge_span
     assert priced.device_bytes == sum(w.device_bytes for w in walk_launches) + emitted_bytes
+    params = merge_eq.params
+    merge = merged.launch_work(params["units"], padded_s, stacked_s, queries, width, target,
+                               has_initial=len(merge_eq.invars) > 2, raw_scale=params.get("raw_scale"),
+                               out_dtype=out_dtype, out_heads=out_heads,
+                               normalized=params.get("normalized", False), traced=True,
+                               merge=params.get("merge"))
+    paths = [cost.path(launch, target) for launch in (*walk_launches, merge)]
+    assert min(paths) > 0.0
+    assert cost.chained(priced, target) == sum(paths)
 
 
 @INTERPRETS
@@ -1322,15 +1523,45 @@ def test_one_row_decode_split_k_keeps_sm_utilization_and_per_slice_stage_depth()
         assert work8 is not None and work8["plain"].config.stages > plan1.config.stages, (work8, plan1)
 
 
-def test_a_decode_plan_takes_the_larger_key_tile_among_plans_priced_alike():
-    """Row 5274: among plans priced alike, a decode step takes the fewer slices, then the larger key tile
-    (`attention_decode.least_plan`), and a cheaper plan whatever its tile: a GH200's B8 over 4096 keys at
-    width 64 on 4 slices walked 30.9 us at K128 and 37.2 at K64 (M-NA-27c-gh200), which its walk prices
-    alike."""
-    small, large = (attention_mosaic.Tiles(16, block_k, 3, 1, family="mma.sync.fed") for block_k in (64, 128))
-    assert attention_decode.least_plan({(4, small): 1.0, (4, large): 1.0, (8, large): 1.0}) == (4, large)
-    assert attention_decode.least_plan({(4, small): 1.0, (4, large): 1.0 + 2.0**-20}) == (4, small)
-    assert attention_decode.least_plan({(2, small): 1.0, (4, large): 1.0}) == (2, small)
+@INTERPRETS
+def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par_interpreted():
+    """An fp32 decode step of 8 rows of 16 query heads over 8 key heads and 1024 keys on an H100: at an
+    explicit tile its planner's programs a slice (`attention_decode.launch_programs`, a row's key head's
+    packed query rows each, its parts stacked within their rows) times its slices are its walk's launch
+    grid, 64 a slice, short of the device's 132, where counted with its parts the step filled it on paper
+    (2026-11-26 audit); and the step as it plans itself is on par with the reference path (check 1)."""
+    keys, heads, kv_heads = 1024, 16, 8
+    spans = template.spans(1, keys, 8, lengths=jnp.full((8,), keys, jnp.int32))
+    query = jnp.zeros((8, 1, heads, 64), jnp.float32)
+    key = jnp.zeros((8, keys, kv_heads, 64), jnp.float32)
+    # The walk's columns its launch splits the value's 64 into (an fp32 step's parts' launch's).
+    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family="wgmma", columns=32)
+    # Its parts' walk is the default precision's alone (`MosaicForward.refusal`); the suite runs at HIGHEST.
+    with (generation.assumed("sm90"), tuning.pinned({attention_mosaic.MosaicForward: tiles}),
+          jax.default_matmul_precision("default")):
+        work, rows, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
+        traced = jax.make_jaxpr(lambda q, k, v: attention_decode.attend(q, k, v, spans, interpret=True))(
+            query, key, key).jaxpr
+    # Each walk launch's programs, its mesh's grid (a Mosaic GPU launch's `mpmd_map`, `mesh.shape`'s grid
+    # axes, its threads apart).
+    walks = [math.prod(size for axis, size in equation.params["meshes"][0].shape.items()
+                       if axis not in ("wg", "warp", "lane"))
+             for equation in equations(traced) if "attention_forward" in str(equation.params.get("name"))]
+    # One launch a column block of the values (`Tiles.columns`), each the same grid.
+    assert walks and set(walks) == {attention_decode.launch_programs(rows, tiles) * work["plain"].slices}, (
+        walks, work)
+    assert attention_decode.launch_programs(rows, tiles) == 64
+
+    draw = _one_query_draws(8, heads, keys, kv_heads, jnp.float32)
+
+    def ours(query, key, value):
+        with generation.assumed("sm90"), jax.default_matmul_precision("default"):
+            return attention_decode.attend(query, key, value, spans, interpret=True)
+
+    def reference(query, key, value):
+        return template.reference(query, key, value, spans)
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "template fp32 decode of 1024 keys", seeds=SEEDS)
 
 
 def _query_gated(o, q_p):
@@ -1602,3 +1833,101 @@ def test_softcap_and_windowed_decode_compile_spill_free(generation_name, case):
     with generation.assumed(generation_name):
         found = compile_mosaic_kernels([KernelCase(case, lambda: (call, operands))], generation_name)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "state"])
+def test_a_decode_plan_prices_the_merge_its_walk_launches(finished, dtype):
+    """An H100's step of four query heads over two key heads and 4096 keys, finished under an output gate (a
+    parameter of its output's layout) or unfinished and unhooked, its walk pinned to a WGMMA tile and two
+    slices, its values 32 wide: its priced merge (`merge_launch_for`, the launch `_merge_seconds` prices) the
+    one its walk's own outputs make (`merged.merge_launch` of the types its pinned launch writes, as
+    `attend` runs it): their operands' shapes, its columns its family's column unit's past `head_width`'s,
+    which alone priced fewer than it writes, its walk's units at the call's scale, the rows and columns it
+    keeps, the dtype and heads it writes and its output hook alike (train 1402's K-F3 review); in bf16 and in
+    fp32, whose walk stages its operands' bf16 parts and pads their 32 columns to 64, where its query's
+    dtype priced 32 (`merge_launch_for`'s `staged`, the bound walk's, train 1407's and 1412's K-F3
+    reviews)."""
+    width, slices = 32, 2
+    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family="wgmma")
+    query = jnp.zeros((1, 1, 4, width), dtype)
+    # Keys as arrays: an fp32 step's operands enter as their bf16 parts (`product.stacked`).
+    key = jnp.zeros((1, 4096, 2, width), dtype)
+    spans = template.spans(1, 4096, 1, causal=False)
+    gate = jnp.ones((1, 1, 4, width), dtype)
+    hooks = (template.Hooks(output=Hook(lambda out, gate: out * gate, (Side(gate, template.Kind.OUTPUT),)))
+             if finished else template.Hooks())
+    descriptor = (hooks.output, 4) if finished else None
+    # An fp32 walk's parts are the default precision's alone (`MosaicForward.refusal`); the suite runs at
+    # HIGHEST.
+    with generation.assumed("sm90"), jax.default_matmul_precision("default"):
+        target = generation.gpu_target()
+        _, rows, row_spans, whole = attention_decode.planned(query, key, key, spans, hooks, finished=finished)
+        stateless = dataclasses.replace(whole, initial=None, output=NO_HOOK)
+        # The dtype the split walk stages its operands at, its bound op's query's.
+        _, bound = attention_mosaic._forward_call(rows, key, key, row_spans, stateless, scale=None,
+                                                  natural=False, out_dtype=jnp.float32, masked=True,
+                                                  splits=slices, subtracted=True)
+        priced = attention_decode.merge_launch_for(rows, key, row_spans, whole, tiles, slices,
+                                                   staged=bound[0].dtype, scale=None, target=target,
+                                                   initial=None, finished=descriptor, deferred=False)
+        with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
+            walked = jax.eval_shape(lambda rows, key: attention_mosaic.forward(
+                rows, key, key, row_spans, stateless, residuals=template.Kept.OUTPUT, out_dtype=jnp.float32,
+                splits=slices, natural=False, subtracted=True, masked=True), rows, key)
+        emitted = merged.merge_launch(attention_decode.merge_spec(rows, row_spans, whole, scale=None),
+                                      walked.padded, walked.stacked, queries=rows.shape[1], width=width,
+                                      out_dtype=query.dtype if finished else None,
+                                      out_heads=4 if finished else None, output=hooks.output)
+    assert priced is not None
+    assert priced._replace(output=NO_HOOK) == emitted._replace(output=NO_HOOK)
+    assert priced.output is emitted.output
+    assert emitted.padded.shape[-1] > attention_mosaic_forward.head_width(width)
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "state"])
+def test_a_packed_decode_steps_score_hook_reads_each_rows_own_query_place(finished):
+    """One decode position, two query heads over one key head (packed into two rows, `attention_decode.
+    packed`), zero products over keys 0 and 1 of values 0 and 1, a score hook adding `q_pos · k_pos` on any
+    tile but an 8-by-8 one: each head's row reads its own query's place, 0 (`unpacked_places`), so both
+    weigh their keys alike and read 0.5, where a probe of the hook at 8 by 8 packed it and the second head
+    read its packed row's place 1 and 0.73 (train 1379's K-F4); finished in its launch, and as an unfinished
+    step's state (`finished=False`: its stateless walk and merge, whose hooks dropped the remapping)."""
+    def placed(s, q_pos, k_pos):
+        return s if s.shape == (8, 8) else s + (q_pos * k_pos).astype(s.dtype)
+
+    spans = template.spans(1, 2, 1)
+    query = jnp.zeros((1, 1, 2, 64), jnp.bfloat16)
+    key = jnp.zeros((1, 2, 1, 64), jnp.bfloat16)
+    value = jnp.broadcast_to(jnp.asarray([0.0, 1.0], jnp.bfloat16)[None, :, None, None], (1, 2, 1, 64))
+    with generation.assumed("sm90"):
+        out = attention_decode.attend(query, key, value, spans, template.Hooks(score=Hook(placed, ())),
+                                      interpret=True, finished=finished)
+    # A state's output its normalized `[B, H, T, Dv]` (`Initial.acc`), a finished step's `[B, T, H, Dv]`.
+    read = (np.asarray(out, np.float32)[0, 0, :, 0] if finished
+            else np.asarray(out.acc, np.float32)[0, :, 0, 0])
+    np.testing.assert_array_equal(read, [0.5, 0.5])
+
+
+@INTERPRETS
+def test_a_closure_hooked_decode_step_is_the_hooked_reference():
+    """A bf16 decode step (`attention_decode.attend`) under a closure output hook (none held past its call),
+    interpreted as an H100 runs it, its planning, pricing and launches reading the hook within one kernel
+    call (`tuning.one_call` at the decode's entry, train 1472's review): its output the hooked reference's
+    (check 1)."""
+    positions, heads, kv_heads = CALLS["one-query"]
+    spans = _spans(positions)
+
+    hooks = template.Hooks(output=Hook(lambda o: o * 2.0))
+
+    def ours(query, key, value, sinks):
+        del sinks
+        with generation.assumed("sm90", interpreted=True):
+            return attention_decode.attend(query, key, value, spans, hooks, interpret=True)
+
+    def reference(query, key, value, sinks):
+        del sinks
+        return template.reference(query, key, value, spans, hooks)
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), _drawn(positions, heads, kv_heads, jnp.bfloat16),
+                    "template decode under a closure output hook", seeds=SEEDS)

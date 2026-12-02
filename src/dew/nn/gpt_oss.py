@@ -19,6 +19,7 @@ from dew.mesh import LogicalAxes
 from dew.nn.activations import quick_gelu, swiglu_clamped
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.flops import MissingFlopsCount, projection_flops
+from dew.nn.gated_mlp import named_gated_product
 from dew.nn.kernels import projections
 from dew.nn.kernels.formats import NvFp4
 from dew.nn.moe import (
@@ -133,7 +134,7 @@ class GptOssExperts(nn.Module):
         # (mlp.py), so one remat policy covers every MLP (residuals.RESIDUALS).
         projected = checkpoint_name(checkpoint_name(projected, Residual.GATE_PROJ), Residual.UP_PROJ)
         gate, up = swiglu_clamped(projected[..., ::2], projected[..., 1::2], 7.0)
-        activated = (up + 1) * quick_gelu(gate)
+        activated = named_gated_product((up + 1) * quick_gelu(gate))
         output = jnp.asarray(expert_projection(
             activated, down, sizes, dtype, self.implementation, self.precision, bias=down_bias,
             tensor_scale=down_scale))

@@ -118,12 +118,12 @@ def _layer_rows(path, leaf: jax.Array, shape: tuple[int, ...]) -> list[jax.Array
 
 
 def _stacked_rows(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Array:
-    """`decoder_stack.stacked_rows`, imported where a run is stacked: a run with no stage axis reads none of
-    the decoder stack, as before stage-local storage (the axis registry its modules fill on import declares
-    a parameter of another model by its name alone, ledger 1153)."""
-    from dew.nn.backbones.decoder_stack import stacked_rows
+    """`layer_names.stacked_rows` on the devices, imported where a run is stacked: a run with no stage axis
+    reads none of the decoder stack, as before stage-local storage (the axis registry its modules fill on
+    import declares a parameter of another model by its name alone, ledger 1153)."""
+    from dew.nn.backbones.layer_names import stacked_rows
 
-    return stacked_rows(rows, shape)
+    return jnp.asarray(stacked_rows(rows, shape))
 
 
 def _sharded(sharding: NamedSharding, mesh: Mesh, spec: Sequence) -> NamedSharding:
@@ -168,10 +168,11 @@ class StageLocal:
                           stages)
             return cls((), mesh)
         # A run a collection holds in part (a stack frozen by layer index) stays on its stored layers in
-        # every collection, which the pipeline restacks as it would any stored layers.
+        # every collection, which the pipeline restacks as it would any stored layers; so does a looped
+        # block whose passes read it gathered by layer (`DecoderBank.gathered`).
         from dew.inference.banks import in_namespace
 
-        staged = cls(tuple(site for site in declared if not any(
+        staged = cls(tuple(site for site in declared if not site.gathered and not any(
             site.view.splits(tree) for tree in in_namespace(shapes, site.namespace).values())), mesh)
         whole = whole_reading(optimizer, shapes, staged)
         if whole and stages == 1:

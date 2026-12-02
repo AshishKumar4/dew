@@ -7,6 +7,51 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
+  A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
+- A memory learned at test time a mini-batch at a time is its own chunked form,
+  `recurrence_inner.chunk(form, recurrence_inner.MiniBatch(...))`, its form TTT-Linear's (`recurrence_inner.TTT`)
+  or Titans' linear memory's (`recurrence_inner.Titans`), each state's two leaves apart; `recurrence.Hooks.inner`,
+  `recurrence.TTT` and `dew.nn.kernels.titans` are gone. Under the default route an in-context Titans linear
+  memory's call of one document runs on its form where the form computes it (its views' widths, dtype and
+  heads as the form reads them, no wrapper around its heads), its steps walked as the memory's general path
+  walks them, and a TTT-Linear memory whose values are unprojected takes its form too.
+  `Kernels(memory_form=...)` (`chosen(memory_form=...)`) names the route: "derived" (the default), "form"
+  (a call the form does not take raises `KernelRefused`) or "general".
+- A correctly rounded fp32 division compiles on a CPU through float64, in a fraction of its software form's
+  operations and its correctly rounded results unchanged, and runs eagerly as one program rather than one
+  an operation.
+- On Linux, Dew's build of egglog is 14.0.0.post2 from Dew's package index: a repeated run of the e-graph costs
+  what is new to it (a wholly added ruleset returned at once, declarations' hashes kept), Dew's attention
+  derivations 4.069 s to 3.599 s of CPU a round.
+- A template's trace-time derivations are stored in Dew's cache across processes: a cold process reads a
+  fixed tile's forms back instead of saturating them again (a cold attention step 25 s to 15 s on armada).
+- Generated components share one helper module across declaring modules, so each family's components are
+  declared on their own (`dew.algebra.attention_cases`, `format_cases`, `recurrence_cases`). Add checked
+  NVFP4 block decode and the recurrence skip's pullback; production dispatch is unchanged.
+- Add checked portable E4M3/E5M2 decoding and the selective scan readout; keep production dispatch
+  unchanged. Split the slowest moment derivative checks by the derivative and draw they already held.
+
+- Generate checked attention walk factors and finish, FP4/FP8 storage encoders, and quantization and
+  guidance surrogates without changing production dispatch.
+
+- Add checked MX scale-exponent reads, the MXFP8 block decode's portable scale application to FP32 and
+  BF16, and the selective scan's token update, backward step lift and per-state tangent; production
+  dispatch is unchanged. The dev-time chooser measures each distinct candidate program once.
+
+- A generated surrogate now uses its written value and derivative when an unhashable static argument
+  cannot select a generated case.
+
+- Process-local algebra digests write each distinct abstract type once, using its exact encoding.
+  Parameter encoding and persistent digest bytes are unchanged.
+
+- Algebra encodes each binder and repeated source site once per digest and reuses the settled fact closure
+  when nothing changes. Derivations batch floors and broadcasts, and no longer register twice that an
+  opaque output is local. Persistent fingerprints and provenance are preserved.
+
+- Algebra derivation registers axis movement facts in one batch and avoids rebuilding plain structural
+  key tuples; literal bytes, opaque identities and rewrite cache admission are unchanged.
+
 - A run's surface names its everyday settings plainly and once (API03). `Trainer(objective, Muon(), lr=3e-4)`
   takes an optimizer's spec with its rate, its schedule (`schedule=`, whose peak is `lr` where it names none)
   and its clip beside it, and `accumulation`, `update_tokens`, `split`, `remat` and `microbatches` as its own

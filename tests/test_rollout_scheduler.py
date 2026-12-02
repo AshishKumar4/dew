@@ -442,13 +442,12 @@ def test_a_shared_cache_stating_a_prefix_cache_or_host_pages_serves_paged_below_
 
 def test_a_server_whose_requests_repeat_prompts_shares_their_pages():
     """A server whose caller says its requests repeat prompts (`Server.from_task`'s `PagedKV(shared=True)`),
-    as a served rollout's group of samples does, pages its cache wherever a server over pages keeps a prefix
-    cache and its rows are at least the measured crossover's (`SHARED_PAGES_FROM`), so a group's samples of
-    one prompt prefill it once (row 5375); rows below it stay whole, where pages lost (M-IG-11: 3% at
-    512-token prompts, row 7420); one that names no layout keeps the model's own whole rows, which serve
-    prompts no two of which share faster (M-IG-12); a model whose LongRoPE rebuilds a crossing request, one
-    whose loop shares a cache its later passes rewrite, which shares no prompt over pages, and one whose
-    max_seq_len holds no row in whole pages keep each row's cache whole."""
+    as a served rollout's group of samples does, pages its cache where a server over pages keeps a prefix
+    cache and pages pay (`SHARED_PAGES_FROM`'s crossover, the serving benchmark's to hold), so a group's
+    samples of one prompt prefill it once (row 5375); one that names no layout keeps the model's own whole
+    rows, which serve prompts no two of which share faster (M-IG-12); a model whose LongRoPE rebuilds a
+    crossing request, one whose loop shares a cache its later passes rewrite, which shares no prompt over
+    pages, and one whose max_seq_len holds no row in whole pages keep each row's cache whole."""
     from model_support import serving_task
 
     from dew.inference.serving import PAGE_SIZE, SHARED_PAGES_FROM, PagedRows, served_layout
@@ -458,10 +457,6 @@ def test_a_server_whose_requests_repeat_prompts_shares_their_pages():
     capacity = SHARED_PAGES_FROM
     task = serving_task(capacity=capacity)
     assert not isinstance(Server.from_task(task, slots=2, capacity=capacity).rows, PagedRows)
-    below = Server.from_task(task, slots=2, capacity=capacity - PAGE_SIZE, cache=PagedKV(shared=True))
-    assert not isinstance(below.rows, PagedRows) and not below.reuses_prefixes
-    assert served_layout(task, capacity - PAGE_SIZE, PagedKV(shared=True)) is None
-    assert served_layout(task, capacity, PagedKV(shared=True)) is not None
     # Pages a cache names itself are kept below the crossover, as the server lays them.
     named = PagedKV(shared=True, layout=KVCache(page_size=PAGE_SIZE))
     assert served_layout(task, capacity - PAGE_SIZE, named) is not None

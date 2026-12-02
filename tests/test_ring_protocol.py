@@ -16,10 +16,12 @@ import numpy as np
 import pytest
 import ring_protocol
 from gathered_walks import gathered_kernel, tile_value
+from generation_support import COMPILES_ON_CPU
 from ring_protocol import Event, Violation, _Splat, explore, programs
+from test_mosaic_toolkit import _multiplying
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import mosaic_sm90, rings
+from dew.nn.kernels.templates import assembled, mosaic_sm90, rings, swizzling
 
 BLOCK = (64, 64)
 
@@ -54,50 +56,72 @@ SEGMENT_CASES = [
 @functools.cache
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
-           among: bool = False):
+           among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
+           products: bool = False):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
     walk none), its streams one barrier pair between them where `joined` (`rings.joined`), each step's
-    source chosen between two arrays by its tile where `among` (`rings.Among`): each warpgroup's program and
-    the barriers' arrivals (`ring_protocol.programs`)."""
-    family = mosaic_sm90.WGMMA
+    source chosen between two arrays by its tile where `among` (`rings.Among`), each active tile holding a
+    block of its own of a once stream where `once` (`Scheduled.once`, one deep, every step reading it), its
+    first consumer loading every ring where `fed` (`mosaic_sm90.FED`: no producer), each tile's steps two
+    adjacent segments cut at `split` where given (`PersistentWalk`'s segments, their bounds traced), each
+    step a warpgroup product of its first two streams' slots into its accumulator where `products` (its
+    reads the product's, asynchronous until a wait retires it): each warpgroup's program and the barriers'
+    arrivals (`ring_protocol.programs`)."""
+    family = mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
 
     def body(x_gmem, out_gmem):
         def scope(*, streams):
+            walked_streams, held_streams = (streams["walked"], streams["once"]) if once else (streams, None)
+
             def schedule(index):
                 tile = index[0]
                 steps = tile_value(tile, tiles)
                 view = (x_gmem, lambda step: (tile_value(tile, starts) + step, 0))
                 source = rings.Among(lambda step: tile % 2, (view, view)) if among else view
                 views = dict.fromkeys(names, source)
-                return (steps > 0) | empty_active, steps, views, tile
+                held = {"o": (x_gmem, lambda step: (tile, 0))} if once else {}
+                return (steps > 0) | empty_active, steps, views, tile, held
 
             def issue(wg, tile, walk, *, active):
+                held = walk.once()
+
                 def step(index, slots, carry, accumulators):
                     for name in names:
                         slots[name][0, 0]
+                    for slot in held.values():
+                        slot[0, 0]
                     return carry, accumulators
 
-                walk(step, None, ())
+                stepped = _multiplying(family, *names[:2], interpret=False) if products else step
+                shapes = (BLOCK,) if products else ()
+                if split is None:
+                    walk(stepped, None, shapes)
+                    return
+                steps = tile_value(tile, tiles)
+                cut = jnp.minimum(split, steps)
+                walk(((stepped, 0, cut), (stepped, cut, steps)), None, shapes)
 
             def finish(*_, **__):
                 pass
 
-            family.persist(streams, (len(tiles),), schedule, issue, finish, consumers=consumers,
+            family.persist(walked_streams, (len(tiles),), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=(), interpret=False, in_flight=in_flight,
-                           unrolled=unrolled, pingpong=pingpong)
+                           unrolled=unrolled, pingpong=pingpong, once=held_streams)
 
-        family.scoped(scope, streams=family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
-                                                    1 if pingpong else consumers,
-                                                    joined=streams if joined else ()))
+        ringed = family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
+                                1 if pingpong else consumers, joined=streams if joined else ())
+        family.scoped(scope, streams={"walked": ringed,
+                                      "once": family.streams({"o": (BLOCK, jnp.bfloat16)}, 1, consumers)}
+                      if once else ringed)
 
     kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
                            grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
     rows = max(sum(tiles), 1) * BLOCK[0]
-    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + 1)
+    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + (not fed))
 
 
 @pytest.mark.parametrize("case", CASES, ids=[
@@ -201,6 +225,61 @@ def test_segments_of_one_walk_release_their_slots_before_the_producer_reuses_the
     for consumer in threads[:-1]:
         assert sum(event.kind == "read" for event in consumer) == total
         assert sum(event.kind == "arrive" for event in consumer) == total
+    assert explore(threads, arrivals) > 0
+
+
+FED_SEGMENT_CASES = [{**case, "streams": STREAMS} for case in ring_protocol.configurations(
+    stages=(2, 3), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1, 2),
+    unrolled=BOUNDS["unrolled"], split=(0, 1)) if case["in_flight"] < case["stages"]]
+"""A consumer-fed persistent walk's tiles in two segments, each step a product of its two streams' slots:
+its loading consumer alone and beside a peer, products in flight past none, one or two steps, a first
+segment empty or of one step, an inactive tile between two."""
+
+
+@pytest.mark.parametrize("case", FED_SEGMENT_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
+    f"-split{c['split']}-{'unrolled' if c['unrolled'] else 'stepped'}" for c in FED_SEGMENT_CASES])
+def test_a_consumer_fed_tiles_segments_keep_products_in_flight_across_them(case):
+    """A consumer-fed bundle's persistent tiles (`mosaic_sm90.FED`: its first consumer loads every ring) each
+    walked in two adjacent segments, each step a product reading its slots until a wait retires it, kept in
+    flight past its step or not: each segment's last steps in flight given back at its end once their
+    products are done (`_walked`'s drain), each refilling the step a ring ahead (`Feed.refilled`), so the
+    loader loads every step's slots once, each consumer issues each step's product, and every interleaving
+    holds each property, no slot refilled while a product still reads it (Train 1530's review F5: refused on
+    the premise that a segment's last release waits for the walk's end)."""
+    threads, arrivals = walked(**case, fed=True, products=True)
+    total = sum(case["tiles"])
+    assert sum(event.kind == "load" for event in threads[0]) == len(STREAMS) * total
+    for consumer in threads:
+        assert sum(event.kind == "product" for event in consumer) == total
+    assert explore(threads, arrivals) > 0
+
+
+ONCE_CASES = [case for case in ring_protocol.configurations(
+    stages=(1, 2), consumers=(1, 2), tiles=((3,), (2, 0, 3), (0, 2)), in_flight=(0, 1),
+    unrolled=BOUNDS["unrolled"], empty_active=(False, True))
+    if case["in_flight"] < case["stages"]]
+"""A persistent walk's once stream (row 14188): one active tile, an inactive one between two, a first tile
+inactive, each with its tiles of no steps inactive or active (a once block loaded and released, no step
+walked)."""
+
+
+@pytest.mark.parametrize("case", ONCE_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
+    f"-{'unrolled' if c['unrolled'] else 'stepped'}{'-empty-active' if c['empty_active'] else ''}"
+    for c in ONCE_CASES])
+def test_a_persistent_tiles_once_stream_holds_every_property_in_every_interleaving(case):
+    """The ring family's persistent walk with each active tile's once block (`Scheduled.once`) loaded into
+    its one-deep ring at the tile's turn before the tile's steps and released by every consumer after its
+    walk (row 14188): the producer loads each active tile's block once beside every step's, each consumer
+    reads it at each of its steps, and every interleaving holds each property (no deadlock, no aliased
+    parity, no early arrival, no read before its write lands, no overwrite before its read)."""
+    threads, arrivals = walked(**case, once=True)
+    active = sum(1 for count in case["tiles"] if count or case["empty_active"])
+    total = sum(case["tiles"])
+    assert sum(event.kind == "load" for event in threads[-1]) == total + active
+    for consumer in threads[:-1]:
+        assert sum(event.kind == "read" for event in consumer) == 2 * total
     assert explore(threads, arrivals) > 0
 
 
@@ -866,3 +945,249 @@ def test_an_asynchronous_landing_aliasing_an_implicit_wait_is_caught():
     with pytest.raises(Violation) as found:
         explore([program], {"B": 1})
     assert found.value.kind == "aliased"
+
+
+def test_a_read_past_the_part_of_a_slot_its_landed_copy_wrote_is_refused():
+    """cp.async's checker (`cp_async_violations`) holds a read of a copied ring to the copies that landed:
+    one into part 0 of slot 1, committed and waited for, writes that part alone, so a read of the whole
+    slot, or of its part 1, is refused, and a read of part 0, or of the whole slot after a copy of it whole,
+    held."""
+    def violations(copied: tuple, read: tuple) -> list[str]:
+        return ring_protocol.cp_async_violations([Event("cp_copy", copied), Event("cp_commit"),
+                                                  Event("cp_wait", (), 0), Event("read", read)])
+
+    assert violations(("ring", 1, 0), ("ring", 1, 0)) == []
+    assert violations(("ring", 1), ("ring", 1)) == []
+    for read in (("ring", 1), ("ring", 1, 1), ("ring", None)):
+        assert len(violations(("ring", 1, 0), read)) == 1, read
+
+
+@pytest.mark.parametrize(("rows", "refused"),
+                         [((2, 3), False), ((0, 8), False), ((8, 9), True), ((0, 16), True)],
+                         ids=["a-copied-row", "the-copied-rows", "the-next-row", "the-slot-whole"])
+def test_an_emitted_copy_of_a_slots_first_rows_holds_their_reads_alone(rows, refused):
+    """A kernel's cp.async copy of a 16-row slot's first 8 rows (`plgpu.copy_gmem_to_smem` with no barrier),
+    committed and waited for, interpreted (`programs`): a read of rows within them held, a read of row 8 or
+    of the slot whole refused (`cp_async_violations`), though every one of them shares the copy's alias
+    location, the slot (`_located` widens a partial slice to it)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    def body(source_gmem, out_gmem):
+        def scoped(ring):
+            plgpu.copy_gmem_to_smem(source_gmem.at[0:8], ring.at[0, 0:8], None)
+            plgpu.wait_gmem_to_smem(0)
+            out_gmem[0] = ring[0, rows[0]:rows[1]][0, 0].astype(jnp.float32)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((2, 16, 64), jnp.bfloat16))
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
+    (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), threads=1)
+    copied = [event.kind for event in events if event.kind.startswith("cp_")][:3]
+    assert copied == ["cp_copy", "cp_commit", "cp_wait"]
+    assert bool(ring_protocol.cp_async_violations(events)) == refused
+
+
+@pytest.mark.parametrize(("second", "refused"), [((8, 16), False), ((4, 12), True)],
+                         ids=["the-slots-last-rows", "rows-the-first-copy-writes"])
+def test_a_copy_beside_a_pending_one_clashes_only_where_their_rows_meet(second, refused):
+    """Two cp.async copies into one slot, the first pending as the second issues (each its own group, none
+    waited for), interpreted (`programs`): rows 0:8 and 8:16 are apart, no clash, and once both land a read
+    of a row of each is held; rows 0:8 and 4:12 meet and clash (`cp_async_violations`), though every pair
+    shares one alias location, the slot (`_shares`)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    def body(source_gmem, out_gmem):
+        def scoped(ring):
+            plgpu.copy_gmem_to_smem(source_gmem.at[0:8], ring.at[0, 0:8], None)
+            plgpu.copy_gmem_to_smem(source_gmem.at[second[0]:second[1]], ring.at[0, second[0]:second[1]],
+                                    None)
+            plgpu.wait_gmem_to_smem(0)
+            out_gmem[0] = (ring[0, 2][0] + ring[0, 9][0]).astype(jnp.float32)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((2, 16, 64), jnp.bfloat16))
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
+    (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), threads=1)
+    # The clash alone: each read lies within one landed copy.
+    assert len(ring_protocol.cp_async_violations(events)) == int(refused)
+
+
+@pytest.mark.parametrize(("rows", "refused"), [((0, 8), False), ((8, 16), True)],
+                         ids=["the-copied-rows", "the-rows-past-them"])
+def test_a_reshaped_view_read_whole_is_held_at_the_rows_it_views(rows, refused):
+    """A cp.async copy of a 16-row slot's first 8 rows, committed and waited for (`programs`), then a read of
+    a view of 8 of its rows reshaped flat and taken whole (`ring.at[0, lo:hi].reshape(512)[0:512]`): held
+    where the view's rows are the copied ones and refused where they are not, the whole view's indexer no
+    index of the slot's (`_extent`), never the slot's whole alias in their place."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    def body(source_gmem, out_gmem):
+        def scoped(ring):
+            plgpu.copy_gmem_to_smem(source_gmem.at[0:8], ring.at[0, 0:8], None)
+            plgpu.wait_gmem_to_smem(0)
+            out_gmem[0] = ring.at[0, rows[0]:rows[1]].reshape(512)[0:512][0].astype(jnp.float32)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((2, 16, 64), jnp.bfloat16))
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
+    (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), threads=1)
+    assert bool(ring_protocol.cp_async_violations(events)) == refused
+
+
+@pytest.mark.parametrize(("view", "within", "refused"),
+                         [((0, 8), 2, False), ((0, 8), (2, 6), False), ((8, 16), 1, True),
+                          ((4, 12), 3, False), ((4, 12), 4, True)],
+                         ids=["a-row-of-the-copied-view", "rows-of-the-copied-view", "a-row-of-the-next-view",
+                              "the-last-copied-row-of-an-offset-view", "the-next-row-of-an-offset-view"])
+def test_a_read_through_a_nested_view_is_held_at_the_rows_it_reads(view, within, refused):
+    """A cp.async copy of a 16-row slot's first 8 rows, committed and waited for (`programs`), then a read
+    through a view of the slot's rows and an index within it (`ring.at[0, lo:hi][i]`): held where the rows it
+    reads, the view's offset composed onto the slot's, are copied (row 2, rows 2:6, row 7 of a view from 4)
+    and refused where they are not (row 9 of a view from 8, row 8 of a view from 4), though every one of
+    them shares the copy's alias location, the slot (`cp_async_violations`, `_extent`)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    def body(source_gmem, out_gmem):
+        def scoped(ring):
+            plgpu.copy_gmem_to_smem(source_gmem.at[0:8], ring.at[0, 0:8], None)
+            plgpu.wait_gmem_to_smem(0)
+            viewed = ring.at[0, view[0]:view[1]]
+            read = viewed[within] if isinstance(within, int) else viewed[within[0]:within[1]][0]
+            out_gmem[0] = read[0].astype(jnp.float32)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((2, 16, 64), jnp.bfloat16))
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
+    (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), threads=1)
+    assert bool(ring_protocol.cp_async_violations(events)) == refused
+
+
+@pytest.mark.parametrize(("rows", "refused"),
+                         [((2, 3), False), ((0, 8), False), ((8, 9), True), ((0, 16), True)],
+                         ids=["a-copied-row", "the-copied-rows", "the-next-row", "the-slot-whole"])
+def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows, refused):
+    """A warpgroup's inlined cp.async row copies (`gathered.RowCopies`, an A100 gathered walk's) into a view
+    of a 16-row slot's first 8 rows, committed (`gathered.CommitGroup`) and waited for, interpreted
+    (`programs`): they write that view alone (its extent), so a read of rows within it is held and one of
+    row 8 or of the slot whole refused (`cp_async_violations`)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn.kernels.templates import gathered as gathered_rows
+
+    transforms = swizzling.swizzle_transforms(jnp.bfloat16, 128)
+
+    def body(source_gmem, table_gmem, out_gmem):
+        def scoped(ring):
+            refs = (plgpu.RefType(), plgpu.RefType(), plgpu.RefType(transforms))
+            plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(128))(source_gmem, table_gmem,
+                                                                           ring.at[0, 0:8])
+            plgpu.inline_mgpu()(gathered_rows.CommitGroup())()
+            plgpu.wait_gmem_to_smem(0)
+            out_gmem[0] = ring[0, rows[0]:rows[1]][0, 0].astype(jnp.float32)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((2, 16, 64), jnp.bfloat16, transforms=transforms))
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
+    (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), jnp.zeros((16,), jnp.int32), threads=1)
+    assert [event.kind for event in events if event.kind.startswith("cp_")][:2] == ["cp_copy", "cp_commit"]
+    assert bool(ring_protocol.cp_async_violations(events)) == refused
+
+
+@pytest.mark.parametrize("gathered", [True, False], ids=["gathered", "contiguous"])
+@pytest.mark.parametrize(("stages", "trips"), [(3, 1), (3, 2), (1, 2)],
+                         ids=["deep-short", "deep-two", "one-slot"])
+def test_a_cp_async_walk_copies_its_live_trips_and_reads_each_landed(gathered, stages, trips):
+    """An A100's cp.async walk (`mosaic_sm80._streamed`) of `trips` steps known only as it runs (its length
+    read from global memory), `stages` slots deep (fewer trips than slots, or one slot), its rows gathered
+    through a table (`_Gathered`, a group committed every step) or its blocks whole (`_Contiguous`),
+    interpreted as one warpgroup's program (`programs`): it copies each live trip's tile once and nothing
+    for a fill past its last trip, reads each slot only once its copy has landed, and ends its scope with no
+    copy pending into it (`cp_async_violations`)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn.kernels.templates import mosaic_sm80
+
+    height, width = 16, 64
+
+    def body(count_gmem, source_gmem, table_gmem, out_gmem):
+        pipeline = mosaic_sm80.Pipeline({"a": ((height, width), jnp.bfloat16)}, stages,
+                                        gathered=("a",) if gathered else ())
+        if gathered:
+            rows = {"a": (source_gmem, lambda step: rings.Rows(table_gmem, step * height, (0,), 1))}
+            copier = mosaic_sm80._Gathered(rows, lambda trip: trip)
+        else:
+            copier = mosaic_sm80._Contiguous({"a": (source_gmem, lambda trip: (trip, 0))})
+
+        def step(trip, slots, carried):
+            del trip
+            return carried + slots["a"][0, 0].astype(jnp.float32)
+
+        out_gmem[0] = mosaic_sm80._streamed(pipeline, copier, count_gmem[0], step, jnp.float32(0),
+                                            interpret=False)
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
+    (events,), _ = programs(kernel, jnp.zeros((1,), jnp.int32), jnp.zeros((4 * height, width), jnp.bfloat16),
+                            jnp.zeros((4 * height,), jnp.int32), threads=1,
+                            known=lambda index, aval: np.asarray([trips], np.int32) if index == 0 else None)
+    assert len([event for event in events if event.kind == "cp_copy"]) == trips
+    assert ring_protocol.cp_async_violations(events) == []
+
+
+@COMPILES_ON_CPU
+def test_a_tile_whose_columns_are_no_whole_widest_swizzles_stages_and_compiles():
+    """A 128 x 160 sm90 GEMM tile (nvjet's n=2560 forward: two whole waves where 128 x 256 runs one and 14
+    tiles, M-NG-88): its 160-column block, 320 bytes a row and no whole 128-byte swizzle, staged at the
+    widest its columns take (64 bytes, `ring_family._staged_swizzle`) and legal at that narrower width
+    (`Family.staged_column_unit`): its kernel compiles for an H100, spilling nothing and serializing none of
+    its warpgroup MMAs, where its width was refused before."""
+    import kernel_compile
+    from fla_gdn_support import KernelCase
+
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm.tiling import Tiles
+    from dew.nn.kernels.templates.resources import Producers
+
+    tile = Tiles(block_m=128, block_n=160, block_k=64, stages=4, grid_block_n=8, warpgroups=2, cluster=2,
+                 family="wgmma", programs=1, splits=1, swapped=False, pingpong=False,
+                 producers=Producers(caps=()), staging=None)
+    operands = (jax.ShapeDtypeStruct((2048, 4096), jnp.bfloat16),
+                jax.ShapeDtypeStruct((4096, 2560), jnp.bfloat16))
+    call = functools.partial(gemm.gemm, out_dtype=jnp.bfloat16)
+    with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+        [record] = kernel_compile.compile_mosaic_kernels([KernelCase("n160", lambda: (call, operands))],
+                                                         "sm90")
+    assert record.get("binaries"), record.get("error")
+    assert all(not binary["spilled"] for binary in record["binaries"]), record["binaries"]
+    serialized = [(kernel["kernel"], code) for kernel in record["kernels"] for code in kernel["losses"]
+                  if code in assembled.SERIALIZED]
+    assert serialized == [], serialized
+
+
+def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaited():
+    """A side tile's TMA copy issued by `Family.loading` before a walk and awaited where the caller awaits
+    it (an epilogue's): the kernel's copy precedes the work between them, its barrier's wait follows it, so
+    the load's latency runs under that work (M-NG-48d: a GH200's gated down dX spent 65% of its samples
+    awaiting side loads issued after its walk)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs as program_walk
+
+    family = mosaic_sm90.FED
+    side = jnp.arange(64 * 128, dtype=jnp.float32).reshape(64, 128)
+
+    def body(side_gmem, out_gmem):
+        def scoped(staged, barrier, scratch):
+            awaited = family.loading([(side_gmem, staged, barrier.at[0])])
+            scratch[...] = jnp.zeros(scratch.shape, scratch.dtype) + 1.0
+            awaited()
+            out_gmem[...] = plgpu.load(staged, optimized=False) + plgpu.load(scratch, optimized=False)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
+                             plgpu.SMEM((64, 128), jnp.float32))
+
+    out = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    launch = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg")
+    traced = jax.make_jaxpr(launch)(side).jaxpr
+    order = [equation.primitive.name for equation in program_walk.equations(traced)
+             if equation.primitive.name in ("copy_gmem_to_smem", "swap", "barrier_wait")]
+    assert order.index("copy_gmem_to_smem") < order.index("swap") < order.index("barrier_wait"), order

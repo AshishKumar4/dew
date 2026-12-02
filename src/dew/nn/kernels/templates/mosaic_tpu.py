@@ -1,12 +1,14 @@
 """The template toolkit's TPU bundle (`MXU`): the shared mainloops on a TPU's TensorCore, through Pallas TPU.
 
-A TPU core has no warps, warpgroups or registers a kernel budgets: its products are the MXU's, read from and
-accumulated into values Mosaic TPU keeps in vregs or spills to VMEM, and its operand blocks arrive in VMEM by
-DMA. So its issuer (`MxuIssuer`) multiplies a step's VMEM blocks into an fp32 value, and its transport
-(`VmemRings`) streams each step's blocks into a ring of VMEM slots by asynchronous copies a step ahead (two
-slots, double buffered, each awaited at its DMA semaphore), stores an output tile's rows as one whole window
-of them from VMEM, read back first and its rows past the tile's own kept (its DMAs start at whole tiles of
-the layout, `copies_tiled_rows`), and runs a persistent launch's tiles round-robin over the launch's
+A TPU core has no warps, warpgroups or registers a kernel budgets: its products are the MXU's, read from VMEM
+blocks into fp32 values, and its operand blocks arrive in VMEM by DMA. So its issuer (`MxuIssuer`) multiplies
+a step's VMEM blocks into an fp32 value, and its transport (`VmemRings`) holds the accumulators a persistent
+launch states in scoped VMEM, each step's products added onto them in place (a walk over others, an exact
+sum's or a launch's own, carries its values), streams each step's blocks into a ring of VMEM slots by
+asynchronous copies a step ahead (two slots, double buffered, each awaited at its DMA semaphore), stores an
+output tile's rows as one whole window of them from VMEM (a tile storing every row of its window as it
+stands; another's window read back first and its rows past the tile's own kept: its DMAs start at whole
+tiles of the layout, `copies_tiled_rows`), and runs a persistent launch's tiles round-robin over the launch's
 programs, one a core. A program is one role: no producer runs beside it, and nothing is multicast."""
 
 import contextvars
@@ -19,6 +21,7 @@ from jax import lax
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import programs
 from dew.nn.kernels import generation, launches
@@ -31,6 +34,8 @@ from dew.nn.kernels.templates import (
     persistent,
     product,
     rings,
+    stores,
+    swizzling,
 )
 from dew.nn.kernels.templates.cost import Stated
 
@@ -39,8 +44,15 @@ STAGES = 2
 TPU's own pipeline's double buffering)."""
 
 VALUES = 2
-"""The fp32 values of a tile's shape Mosaic TPU holds in VMEM beside a program's allocations: its accumulator
-and a step's product (`MxuIssuer.value_scratch`)."""
+"""The fp32 values of a tile's shape Mosaic TPU holds in VMEM beside a program's allocations for an
+accumulator a walk carries as a loop's value: it and a step's product (`MxuIssuer.value_scratch`'s
+`outputs`). One a persistent launch holds in VMEM in place is held once (`value_scratch`'s `held`;
+`VmemRings.persist`, `walk`'s `held`), Mosaic TPU fusing each step's add into the MXU's accumulation as the
+canonical Pallas TPU matmul's `acc_ref[...] += dot` does, its finish storing it with no tile-sized value
+beside it (`persist`'s `store`, `_merged`): a compile-only v6e's Qwen3.5-4B up projection at 1024 x 1024 x
+512 held 15.97 MiB of scoped VMEM carried, 12.00 held, its buffers exactly, as the canonical matmul's 12.29
+at the same tile; the down projection at 1152 x 1280 x 512, its last row tile partial, 21.59 and 16.00
+(v5e: 16.52 and 12.84, 22.23 and 16.96; rows 10152, 14318, probe/gemm-40-v0 and v4)."""
 
 _GRID_NAMES: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("tpu_grid_names", default=())
 """The launch grid's axis names while its entry traces (`VmemRings.kernel`), which `program_index` reads."""
@@ -112,14 +124,26 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         _one(consumers)
         return generation.shared_budget(generation.gpu_target()) // (VALUES * 4)
 
-    def value_scratch(self, blocks: dict, outputs: tuple) -> tuple:
-        """VMEM scratch stand-ins for operand `blocks` and fp32 `outputs` tiles (each live tile `VALUES`
-        copies): a v5e refused 20.33 and 20.95 MiB at a 1024 x 512 x 2048 product and kernel gradient,
-        16.12 at a 256 x 512 x 4096 gradient, whose buffers alone counted 16.00, 16.00 and 13.0."""
+    def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:
+        """VMEM scratch stand-ins for the operand `blocks` a product holds once more beside its rings (a left
+        operand read as its block's transpose, which the MXU contracts over its columns alone, and a product's
+        left block, which a v5e's matmul lowering holds 0.32 to 0.85 of at four tiles, a v6e's none:
+        `gemm.allocations.Allocations.copied`; every other block its rings' double buffer holds as loaded),
+        fp32 `outputs` tiles a walk carries as values (each `VALUES` copies), and fp32 accumulators a
+        persistent launch holds in VMEM in place (`held`, each once). An output a launch sums its products
+        into in place (`summed`: a kernel gradient's fp32 tile, `tgmm`) holds one fp32 tile more. A
+        compile-only TPU's scoped VMEM, bisected over its limit with its accumulators held, held a product's
+        buffers and accumulator exactly on a v6e, and at most a left block more on a v5e (four tiles of
+        Qwen3.5-4B's up and down projections, 3.00 to 16.96 MiB); a dense kernel gradient's within its
+        statement (five tiles, 5.33 to 22.66 MiB); a grouped one's, whose walk rewrites its stages, one fp32
+        tile more at every tile, which its statement counts in `summed` (`gemm.allocations.Allocations.apart`;
+        rows 10152, 14266, 14318, 14327; probe/gemm-40-v4, gemm-41g). Every other caller passes none, its
+        scratch unchanged."""
         operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in blocks.values())
         values = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
                        for shape, _ in outputs for _ in range(VALUES))
-        return operands + values
+        held_once = (*summed, *held)
+        return operands + values + tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape, _ in held_once)
     # A tile, a row and a column are values: the members the GPU's issuers lay out are plain reads.
     def zeros(self, shape: tuple[int, ...]) -> jax.Array:
         return jnp.zeros(shape, jnp.float32)
@@ -131,8 +155,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         # No lane decides a column: the index is its own offset.
         return jnp.zeros((), jnp.int32), self.iota(shape, 1)
 
-    # A launch's operands stay in HBM (`VmemRings.kernel`), which a core reads only through a copy: each read
-    # copies its ref into a scoped buffer first (a VMEM ref's own copy is VMEM to VMEM).
+    # A launch's operands stay in HBM (`VmemRings.kernel`), which a core reads only through a copy; a VMEM ref
+    # (a stage's slot, a staged side tile) is read where it lies (`_read`).
     def rows_of(self, ref) -> jax.Array:
         return _read(ref)
 
@@ -144,8 +168,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
 
     def scalar_of(self, ref) -> jax.Array:
         # A scalar a core's scalar unit reads: its first entry copied into SMEM.
-        return pl.run_scoped(lambda held: (pltpu.sync_copy(ref.at[pl.ds(0, 1)], held), held[0])[1],
-                             pltpu.SMEM((1,), ref.dtype))
+        return swizzling.run_scoped(lambda held: (pltpu.sync_copy(ref.at[pl.ds(0, 1)], held), held[0])[1],
+                                    pltpu.SMEM((1,), ref.dtype))
 
     def keys_read(self, tile) -> tuple[jax.Array, int]:
         # A core's tile as it lies, its columns along its second axis.
@@ -254,7 +278,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # A program a core, its operands and outputs left in HBM for its walks' copies; no cluster, and no
         # view prefetched ahead of a wait (a GPU's dependent launch); its compiler holds its values, no
         # register budget (`budgets_registers`).
-        del reducing_warpgroups, resident, model_flops, registers, producer, shared, tmem, moves
+        del reducing_warpgroups, resident, registers, producer, shared, tmem, moves
         del reduces
         if prefetched is not None:
             raise NotImplementedError("a TPU program is launched after the last; nothing is prefetched ahead")
@@ -303,7 +327,16 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 operands[at][...] = added
             return jax.tree.unflatten(structure, written[:len(outputs)])
 
-        return emission.costed(launched, cost)
+        costed = emission.costed(launched, cost)
+        if not (declared := mosaic.model_declared(model_flops)):
+            return costed
+
+        def declaring(*operands):
+            # Its call declares the model's share of its work, as a GPU family's does (`mosaic.checked`).
+            with set_xla_metadata(**declared):
+                return costed(*operands)
+
+        return declaring
 
     def program_index(self, name: str, *, fresh: bool = False) -> jax.Array:
         # Pallas TPU numbers a grid's axes: `name`'s place among the launch's (`kernel`'s `grid_names`), a
@@ -312,7 +345,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         return pl.program_id(_GRID_NAMES.get().index(name))
 
     def program_scoped(self, body, *allocations, streams):
-        return pl.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations, **streams)
+        return swizzling.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations,
+                                    **streams)
 
     def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
         _one(consumers)
@@ -340,11 +374,14 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         del steps
         return tuple(ring['slots'] for ring in streams.values()), ()
 
-    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None) -> list:
-        # Each output's tile staged in VMEM twice its rows: a store's window shifted back to the output's
-        # last rows holds the tile at the shift (`persist`'s `store`), whole, in no chunks.
+    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
+                       whole: bool = False) -> list:
+        # Each output's tile staged in VMEM, whole, in no chunks: at its rows where every store of the launch
+        # is a whole tile from its window's first row (`whole`), else twice them, a store's window shifted
+        # back to the output's last rows holding the tile at the shift beside the window read back
+        # (`persist`'s `store`): 2 MiB of a 1024 x 1024 bf16 forward's 12 (row 14327).
         _one(consumers)
-        return [pltpu.VMEM((2 * shape[0], *shape[1:]), dtype)
+        return [pltpu.VMEM(((1 if whole else 2) * shape[0], *shape[1:]), dtype)
                 for shape, dtype in mosaic.refuse_staging(self, chunks, outputs)]
 
     def opened(self, allocated, views: dict | None = None):
@@ -362,19 +399,27 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
-                pingpong: bool = False, chunks: tuple[int, int] | None = None) -> None:
+                pingpong: bool = False, chunks: tuple[int, int] | None = None,
+                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
         # A launch's tiles round-robin over its programs, each tile's outputs staged in VMEM and copied out
-        # before the next tile's walk.
-        del in_flight, unrolled, accumulators
+        # before the next tile's walk, its once streams folded into its walked ones as its plain walk folds
+        # them (`walked_once`), each step's block the tile's one block. The fp32 accumulators it states
+        # (`accumulators`) held in VMEM for the program, each tile's walk summing into them in place and its
+        # finish reading them where they lie (`walk`'s `held`).
+        del in_flight, unrolled
         _one(consumers)
         program, programs = self.program_index(axis), pl.num_programs(_GRID_NAMES.get().index(axis))
         total = 1
         for extent in tiles:
             total *= extent
 
-        def run(*staging):
+        staging_of = self.output_staging(outputs, consumers, chunks, whole=whole)
+
+        def run(*allocated):
+            staging, homes = allocated[:len(staging_of)], allocated[len(staging_of):]
+
             def store(output, value, ref, place, within=None):
                 del within  # each tile stored whole, its stores no chunks' (`stores_chunks` off)
                 # A DMA's HBM rows start at whole tiles of the layout (`copies_tiled_rows`): a tile's rows of
@@ -384,27 +429,54 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 # `gemm.mosaic_gpu._walked_rows`).
                 row_start, first, stored, column, *_ = place
                 staged = staging[output]
-                rows, unit = staged.shape[0] // 2, 8 * 4 // staged.dtype.itemsize
+                rows, unit = staged.shape[0] // (1 if whole else 2), self.tiled_rows(staged.dtype)
+                if ref.shape[0] % unit:
+                    # A window shifted back to the output's end would start off its layout's tiles, and
+                    # a launch's outputs are whole tiles of it (`gemm.row_tiles.output_rows`, `_aligned`).
+                    raise ValueError(f"a TPU core stores whole {unit}-row tiles of a {staged.dtype} output, "
+                                     f"not {ref.shape[0]} rows")
+                if _static(first, 0) and _static(stored, rows):
+                    # A tile storing every row of its window (a dense call's whole tile) stages and copies it
+                    # whole, nothing read back, its value written as computed: where a read-back ran first,
+                    # the value waited for it beside it in VMEM, its tile once more (probe/gemm-39tail2).
+                    into = ref.at[pl.ds(pl.multiple_of(row_start, unit), rows),
+                                  pl.ds(column, staged.shape[1])]
+                    staged[:rows] = value.astype(staged.dtype)
+                    pltpu.sync_copy(staged.at[:rows], into)
+                    return
                 start = pl.multiple_of(jnp.minimum(row_start, ref.shape[0] - rows), unit)
                 shift = pl.multiple_of(row_start - start, unit)
-                window, held = ref.at[pl.ds(start, rows), pl.ds(column, staged.shape[1])], staged.at[:rows]
-                pltpu.sync_copy(window, held)
-                kept = held[...]
-                staged[pl.ds(shift, rows)] = value.astype(staged.dtype)
-                tile_row = lax.broadcasted_iota(jnp.int32, kept.shape, 0) - shift
-                held[...] = jnp.where((tile_row >= first) & (tile_row < first + stored), held[...], kept)
-                pltpu.sync_copy(held, window)
+                window = ref.at[pl.ds(start, rows), pl.ds(column, staged.shape[1])]
+                tile, back = staged.at[:rows], staged.at[rows:]
+                tile[...] = value.astype(staged.dtype)
+                pltpu.sync_copy(window, back)
+                _merged(tile, back, shift, first, stored, unit)
+                pltpu.sync_copy(back, window)
 
             def visit(turn, carry):
                 index = _unravel(program + turn * programs, tiles)
-                active, steps, views, tile = schedule(index)
+                active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
+                opened, _, _ = self.walked_once(streams, views, once, once_views)
 
-                def walk(step, start, shapes, *, initial=None):
-                    return self.walk(self.opened(streams, views), ((step, 0, steps),), start, shapes,
-                                     interpret, initial=initial)
+                held_walks = []
+
+                def walked(step, start, shapes, *, initial=None):
+                    # A walk over the accumulators the launch states sums into the ones the program holds,
+                    # once a tile: a second would start over them before the tile's finish reads them. One
+                    # over others (an exact sum's running sums, its launch stating none:
+                    # `gemm.mosaic_gpu._summed`) carries its values.
+                    stated = bool(accumulators) and tuple(shapes) == tuple(accumulators)
+                    if stated:
+                        if held_walks:
+                            raise ValueError("a tile walks the accumulators its launch holds once, not twice")
+                        held_walks.append(step)
+                    return self.walk(opened, persistent.segmented(step, steps), start, shapes, interpret,
+                                     initial=initial, held=homes if stated else None)
+
+                walk = persistent.PersistentWalk(walked)
 
                 def run_tile(walk, *, active: bool):
-                    finish(0, tile, issue(0, tile, walk, active=active), store, active=active)
+                    finish(0, tile, issue(0, tile, walk, active=active), stores.Stores(store), active=active)
 
                 pl.when(active)(lambda: run_tile(walk, active=True))
                 pl.when(~active)(lambda: run_tile(persistent.unwalked(self), active=False))
@@ -412,27 +484,35 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
 
             lax.fori_loop(0, (total - program + programs - 1) // programs, visit, 0)
 
-        pl.run_scoped(run, *self.output_staging(outputs, consumers, chunks))
+        swizzling.run_scoped(run, *staging_of, *(pltpu.VMEM(shape, jnp.float32) for shape in accumulators))
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = ()
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), held: tuple | None = None
                 ) -> tuple[C, tuple[jax.Array, ...]]:
         # Each step's blocks awaited before it and the next step's copied while it multiplies; a segment
-        # of no steps copies nothing. Its products are synchronous: no stage outlives its step.
+        # of no steps copies nothing. Its products are synchronous: no stage outlives its step. Its
+        # accumulators, where `held` (VMEM refs of `shapes`, a persistent launch's, `persist`), each step's
+        # read and written back in place, so the products it adds onto them accumulate there, Mosaic TPU
+        # fusing the add into the MXU's accumulation as the canonical Pallas matmul's `acc_ref[...] += dot`
+        # (`VALUES`); else carried as the loop's values, each step's product held beside them.
         if mosaic.ahead_streams(products):
             raise NotImplementedError(f"{self.name}'s walk reads no stream ahead")
         del first, in_flight, unrolled, interpret
         segments = mosaic.stepped(segments)
         names = tuple(streams.views)
-        carry = (start, self.started(shapes, initial))
+        started = self.started(shapes, initial)
+        if held is not None:
+            for ref, value in zip(held, started, strict=True):
+                ref[...] = value.astype(ref.dtype)
+        both = (start, () if held is not None else started)
         for step, lo, hi in segments:
             @pl.when(hi > lo)
             def _(lo=lo):
                 for name in names:
                     streams.copy(name, lo, 0).start()
 
-            def body(index, carry, step=step, lo=lo, hi=hi):
+            def body(index, both, step=step, lo=lo, hi=hi):
                 slot = (index - lo) % STAGES
 
                 @pl.when(index + 1 < hi)
@@ -443,10 +523,17 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 for name in names:
                     streams.copy(name, index, slot).wait()
                 slots = rings.WholeSlots({name: streams.rings[name]['slots'].at[slot] for name in names})
-                return step(index, slots, *carry)
+                carry, accumulators = both
+                if held is None:
+                    return step(index, slots, carry, accumulators)
+                carry, summed = step(index, slots, carry, tuple(ref[...] for ref in held))
+                for ref, value in zip(held, summed, strict=True):
+                    ref[...] = value.astype(ref.dtype)
+                return carry, ()
 
-            carry = lax.fori_loop(lo, hi, body, carry)
-        return carry
+            both = lax.fori_loop(lo, hi, body, both)
+        carry, accumulators = both
+        return carry, accumulators if held is None else tuple(ref[...] for ref in held)
 
     def walk_own[R](self, streams, views: dict, own: tuple, streamed: tuple, wg,
                     walk: Callable[..., R], *, between=None, counted=0, common: bool = False) -> R:
@@ -462,10 +549,27 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             raise NotImplementedError("a TPU walk passes no steps between others")
 
     def loaded(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None) -> None:
-        # Each copied whole into its VMEM ref, at its semaphore, and awaited.
+        self.loading(copies, issued=issued, axes=axes)()
+
+    def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
+                ) -> Callable[[], None]:
+        # Each copied whole into its VMEM ref: started at its semaphore here and awaited where the caller
+        # awaits (`Family.loading`), one without a semaphore copied at once.
         del issued, axes
+        started = []
         for view, ref, semaphore in copies:
-            pltpu.sync_copy(view, ref) if semaphore is None else _awaited(view, ref, semaphore)
+            if semaphore is None:
+                pltpu.sync_copy(view, ref)
+            else:
+                copy = pltpu.make_async_copy(view, ref, semaphore)
+                copy.start()
+                started.append(copy)
+
+        def awaited() -> None:
+            for copy in started:
+                copy.wait()
+
+        return awaited
 
     def load_barriers(self, count: int):
         return pltpu.SemaphoreType.DMA((count,))
@@ -493,7 +597,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         del wait
         for part, view in zip(parts, views, strict=True):
-            if isinstance(part, mosaic.StagedWriter):
+            if isinstance(part, stores.StagedWriter):
                 part.write(smem)
             else:
                 smem[...] = part.astype(smem.dtype)
@@ -509,7 +613,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             held[...] = held[...] + value.astype(held.dtype)
             pltpu.sync_copy(held, view)
 
-        pl.run_scoped(add, pltpu.VMEM(view.shape, view.dtype))
+        swizzling.run_scoped(add, pltpu.VMEM(view.shape, view.dtype))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -522,9 +626,50 @@ MXU = Mxu()
 
 
 def _read(ref) -> jax.Array:
-    """`ref`'s whole value through a scoped VMEM buffer of its shape (`pltpu.sync_copy`)."""
-    return pl.run_scoped(lambda held: (pltpu.sync_copy(ref, held), held[...])[1],
-                         pltpu.VMEM(ref.shape, ref.dtype))
+    """`ref`'s whole value: loaded where it lies in VMEM (a ring's slot, read after its copy's wait in its
+    walk; a scoped buffer, after the writes before it in program order), else through a scoped VMEM buffer of
+    its shape it is copied into (`pltpu.sync_copy`: an operand left in HBM). A VMEM ref read through a copy of
+    its own was a DMA within VMEM a read: a grouped kernel gradient's zeroing copied its two stages' column
+    shares at each boundary step, 16 buffers of 256 KiB at 512 x 512 x 1024 (probe/gemm-39b's dumps)."""
+    if _in_vmem(ref):
+        return ref[...]
+    return swizzling.run_scoped(lambda held: (pltpu.sync_copy(ref, held), held[...])[1],
+                                pltpu.VMEM(ref.shape, ref.dtype))
+
+
+def _in_vmem(ref) -> bool:
+    """Whether `ref` lies in a core's VMEM, its memory space its type's (`AbstractRef.memory_space`), a view's
+    its underlying ref's."""
+    space = ref.memory_space if isinstance(ref, state_types.TransformedRef) else jax.typeof(ref).memory_space
+    return space == pltpu.VMEM
+
+
+def _merged(tile, back, shift, first, stored, unit: int) -> None:
+    """A stored tile's rows `first` to `first + stored` (`tile`'s) merged into the window of the output read
+    back (`back`), the tile at row `shift` of the window: a slab of `unit` rows at a time (its layout's whole
+    tiles), over the slabs those rows reach, each slab's rows outside them kept as read. Selected over the
+    whole tile, its row indices, mask and kept rows were tile-sized values Mosaic TPU held in VMEM beside the
+    staging: a v6e's 1152 x 1280 x 512 product held 2.6 MiB more with its accumulator in VMEM than carried
+    (probe/gemm-40-v3)."""
+    rows = tile.shape[0]
+
+    def slab(index, carry):
+        at = pl.multiple_of(index * unit, unit)
+        # The slab's rows of the tile, its read clamped within it where the slab holds none of them.
+        tile_at = at - shift
+        rows_of = lax.broadcasted_iota(jnp.int32, (unit, tile.shape[1]), 0) + tile_at
+        held = (rows_of >= first) & (rows_of < first + stored)
+        read = pl.multiple_of(jnp.clip(tile_at, 0, rows - unit), unit)
+        back[pl.ds(at, unit)] = jnp.where(held, tile[pl.ds(read, unit)], back[pl.ds(at, unit)])
+        return carry
+
+    lax.fori_loop((shift + first) // unit, (shift + first + stored + unit - 1) // unit, slab, 0)
+
+
+def _static(value, expected: int) -> bool:
+    """Whether `value` is the Python int `expected`, known as the kernel traces (a store's first row and its
+    rows)."""
+    return isinstance(value, int) and value == expected
 
 
 def _one(consumers: int, *, clustered: bool = False) -> None:
@@ -568,10 +713,3 @@ def _unravel(flat, extents: tuple[int, ...]) -> tuple:
         index.append(flat % extent)
         flat = flat // extent
     return tuple(reversed(index))
-
-
-def _awaited(view, ref, semaphore) -> None:
-    """`view` copied into `ref` at `semaphore`, and awaited."""
-    copy = pltpu.make_async_copy(view, ref, semaphore)
-    copy.start()
-    copy.wait()

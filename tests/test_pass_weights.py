@@ -3,6 +3,7 @@ grown phase by phase (`Trainer`'s `phase_passes`): each loss and gradient is the
 their weights, on par from float64 (check 1), and a phased run steps each phase at its own count."""
 
 import dataclasses
+import functools
 import itertools
 
 import jax
@@ -599,7 +600,120 @@ class Flops:
         pass
 
 
+def phased_fit(directory, phases: tuple[int, ...] | None, steps: int, **options):
+    """A phased run (`phased_trainer`) fitted to `steps` over `phased_loader`'s draw, checkpointed at every
+    step in `directory`."""
+    from dew.training import Checkpoints
+
+    tokens, _ = phased_draw(0)
+    return phased_trainer(looped(), 0, phases, checkpoints=Checkpoints(str(directory), keep=8)).fit(
+        phased_loader(tokens), steps=steps, log_every=100, checkpoint_every=1, **options)
+
+
 @attending("xla")
+def test_a_phased_run_resumed_under_other_phase_passes_is_refused(tmp_path):
+    """A phased run's checkpoint records the passes each phase ran (`PhasePasses.training_record`): a resume
+    whose phases run other counts, the first phase's 1 now 2, or none, the loop's own count throughout,
+    computes another step and is refused, where a resume under its own counts goes on (row 14126: resumed
+    without detection)."""
+    fitted = functools.partial(phased_fit, tmp_path)
+    fitted((1, STEPS), 2)
+    # Other counts, or none: the same model at its loop's own count throughout (review).
+    for phases in ((2, STEPS), None):
+        with pytest.raises(ValueError):
+            fitted(phases, 3, resume="require")
+    assert int(fitted((1, STEPS), 3, resume="require").step) == 3
+@attending("xla")
+def test_a_phased_run_resumed_with_its_unread_phases_changed_goes_on(tmp_path):
+    """A phased run's checkpoint records the passes of the phases its run trained (`PhasePasses.trained`): a
+    resume whose data appends a phase, under counts that change a phase its run has not reached and count
+    the appended one, goes on into it, as its data's position allows, where one that changes a phase its
+    run trained is refused (train 1490's P-F3: the whole list compared, a phase appended refused)."""
+    from dew.data import phases
+
+    exact_fit(tmp_path, phases(DataPhase(corpus(1), Steps(2)), DataPhase(corpus(2))), (1, STEPS), 2)
+    # Step 2 read phase 0 alone: phase 1 now ends at step 4 at 2 passes, a third phase after it read at 5.
+    appended = phases(DataPhase(corpus(1), Steps(2)), DataPhase(corpus(2), Steps(4)), DataPhase(corpus(3)))
+    assert int(exact_fit(tmp_path, appended, (1, 2, STEPS), 5, resume="require").step) == 5
+    # Phase 1 read at 2 passes: another count there is refused, its own goes on.
+    with pytest.raises(ValueError):
+        exact_fit(tmp_path, appended, (1, STEPS, STEPS), 6, resume="require")
+    assert int(exact_fit(tmp_path, appended, (1, 2, STEPS), 6, resume="require").step) == 6
+
+
+@attending("xla")
+def test_a_phase_a_token_clock_step_crossed_unread_resumes_under_any_count(tmp_path):
+    """A phased run on the token clock whose first step's commits (eight rows of 16 targets, 128) pass two
+    phases' ends at once steps next in the third: its checkpoint records the passes of the phases it trained,
+    the first and the third, and none of the second (`PhasePasses.trained`), so a resume that changes the
+    second's count goes on, and one that changes the first's or the third's is refused (train 1504's F4;
+    its review: held by the record's own test alone)."""
+    from dew.data import Tokens, phases
+
+    data = phases(DataPhase(corpus(1), Tokens(64)), DataPhase(corpus(2), Tokens(96)), DataPhase(corpus(3)))
+    exact_fit(tmp_path / "run", data, (1, 2, STEPS), 2)
+    for counts in ((2, 2, STEPS), (1, 2, 2)):
+        # Each a run of its own counts (a fresh one trains under them), refused by the checkpoint alone.
+        assert int(exact_fit(tmp_path / "-".join(map(str, counts)), data, counts, 1).step) == 1
+        with pytest.raises(ValueError):
+            exact_fit(tmp_path / "run", data, counts, 3, resume="require")
+    assert int(exact_fit(tmp_path / "run", data, (1, STEPS, STEPS), 3, resume="require").step) == 3
+
+
+def exact_fit(directory, data, counts: tuple[int, ...], steps: int, **options):
+    """A run of `looped` over `data`, its phases' passes `counts` (its loop's own the last's), fitted to
+    `steps` and checkpointed at every step in `directory`: its data restored exactly where it stopped, or the
+    resume refused, none restarting it."""
+    from test_data_mixtures import READ
+
+    from dew.data.compile import compile
+    from dew.training import Checkpoints, Layout, Trainer
+
+    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), phase_passes=counts,
+                               data_resume="exact")
+    trainer = Trainer(LMObjective(looped(steps=counts[-1]), 16), optax.sgd(0.1), key=jax.random.key(0),
+                      advanced=advanced, checkpoints=Checkpoints(str(directory), keep=8))
+    return trainer.fit(compile(data, read="indexed", loading=READ, resume="exact"), steps=steps,
+                       log_every=100, checkpoint_every=1, **options)
+
+
+def test_a_runs_trained_phases_are_those_it_stepped_or_resumed():
+    """The phases whose passes a checkpoint records (`PhasePasses.trained`): none for a fresh state before
+    its first step, so a checkpoint of no step records none and binds no count, its record an empty list,
+    which no checkpoint written before they were recorded holds (train 1519's P-F2); every one for a state
+    the fit was handed; then each its main loop's batches were read in (`took`) and those the checkpoint it
+    resumed recorded (an older one's full list each of its phases), so a resume that moves its data back a
+    phase forgets none it trained, while a batch it only compiles or a cooldown reads (`at`) adds none, and
+    a phase a step crossed into the next of is recorded null; a resume's counts compare at the trained
+    phases alone (`trained_counts`) (reviews of train 1490's P-F3, train 1504's F4)."""
+    from dew.training.phase_passes import PhasePasses, trained_counts
+    from dew.training.startup import training_differs
+
+    objective = LMObjective(looped(), 16)
+    passes = PhasePasses.of(objective, (1, 2, STEPS))
+
+    def recorded() -> list | None:
+        return passes.training_record(objective, trained=passes.trained).get("phase_passes")
+
+    passes.began(handed=False)
+    assert recorded() == []
+    # It binds no count: a run that states none, or other counts, resumes it.
+    for now in ({}, {"phase_passes": [2, 2, STEPS]}):
+        assert training_differs({"phase_passes": recorded()}, now) == []
+    passes.at({PHASE: Phase(1)})
+    passes.took({PHASE: Phase(0)})
+    passes.took({PHASE: Phase(2)})
+    assert recorded() == [1, None, STEPS]
+    assert trained_counts([1, None, STEPS], [1, 5, STEPS, 4]) == [1, None, STEPS]
+    assert trained_counts([1, None, STEPS], [2, 2, STEPS]) != [1, None, STEPS]
+    passes.began(handed=False)
+    passes.resumed({"phase_passes": [1, 2]})
+    passes.took({PHASE: Phase(0)})
+    assert recorded() == [1, 2]
+    passes.began(handed=True)
+    assert recorded() == [1, 2, STEPS]
+
+
 def test_a_phased_runs_work_counts_each_step_at_its_phases_pass_count():
     """A fit over two phases, its loop one pass in the first and three in the second (`phase_passes`),
     counts each step's work (`train/flops`, which train/mfu divides) as a run of its phase's pass count

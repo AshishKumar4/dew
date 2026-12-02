@@ -25,12 +25,25 @@ MEMORY_SEEDS = 8
 configuration, its token-by-token, decoded, packed, cached and recurrence paths included, at 8 over the
 drawn weights, but the sites a check module's `SEEDS` names."""
 
+GRADIENT_SEEDS = {"ttt_linear": 128, "titans_linear": 256}
+"""The linear memories' gradients' declared seeds over calls of one document where `seeds_for` on armada,
+each reference compared with itself, sizes them past `MEMORY_SEEDS`, their gates' biases the last to
+resolve, paired: TTT-Linear's and Titans' linear memory's."""
+
+PADDED = ((np.arange(LENGTH)[None] >= np.asarray([0, 1, 3, 0, 5, 2, 0, 7])[:, None])
+          & (np.arange(LENGTH)[None] < np.asarray([12, 12, 12, 10, 12, 12, 8, 12])[:, None]))
+"""Each row's real tokens: rows left-padded by 1 to 7 tokens, two right-padded by 2 and 4, three whole."""
+
 
 CONFIGURATIONS = {
     # TTT-Linear (Sec 2.7): f(x) = x + LN(W x), the L2 reconstruction (Eq 4), eta(x) = eta_base sigmoid(.).
     # Its inner loop updates W and b alone; the layer norm's scale and bias are outer-loop parameters
     # (the authors' ttt.py, `TTTCache.ttt_param_names`).
     "ttt_linear": {"network": ResidualMemory(hidden=None, norm=True), "slow": ("norm",)},
+    # Titans' linear memory with its layer norm (fla's `chunk_titans_linear_ref`): f(x) = x + LN(x M), no
+    # bias, with momentum and forgetting (Eq 12-14), the norm outer-loop only.
+    "titans_linear": {"network": ResidualMemory(hidden=None, norm=True, bias=False), "slow": ("norm",),
+                      "momentum": Gate(), "retention": Gate(bias=-2.0)},
     # TTT-MLP: a 4x GELU MLP inside the residual and norm, the norm outer-loop only.
     "ttt_mlp": {"network": ResidualMemory(hidden=4 * FEATURES, activation="gelu"), "slow": ("norm",)},
     # Titans' deep memory with momentum and forgetting (Eq 12-14).
@@ -205,6 +218,18 @@ def drawn(module: InContextMemory):
         x = np.random.default_rng([1645, seed]).standard_normal((ROWS, LENGTH, WIDTH)).astype(np.float32)
         return x, jax.tree.map(np.asarray, init(jax.random.key(seed)))
     return draw
+
+
+def with_cotangent(draw, key: int, real: np.ndarray | None = None):
+    """`draw`'s seed's stream and weights (`drawn`'s), then a cotangent of the layer's output `[ROWS, LENGTH,
+    WIDTH]` drawn from `key` and the seed, zero but at the `real` tokens `[ROWS, LENGTH]` if given: a
+    differentiated call's inputs (`with_gradients`)."""
+    def draw_with_cotangent(seed: int):
+        cotangent = np.random.default_rng([key, seed]).standard_normal((ROWS, LENGTH, WIDTH))
+        if real is not None:
+            cotangent = np.where(real[..., None], cotangent, 0)
+        return *draw(seed), cotangent.astype(np.float32)
+    return draw_with_cotangent
 
 
 def applied(module: InContextMemory, call: MixerCall = PLAIN_CALL):

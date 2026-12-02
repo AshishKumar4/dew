@@ -63,10 +63,9 @@ from dew.batch import (
     unboxed,
 )
 from dew.distributed.placement import Layout, RefinesLayout
-from dew.nn.dense import NVFP4_AMAX
+from dew.nn.dense import NVFP4_AMAX, QUANTIZATION
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.inspection import INSPECTED, QK, Watched, watching
-from dew.nn.kernels.generation import drawing
 from dew.nn.kernels.options import Option, compiler_options, owned_program
 from dew.nn.precision import (
     ROUNDING_STREAM,
@@ -826,9 +825,19 @@ class EMASpec:
 
     @classmethod
     def constant(cls, decay: float | None) -> EMASpec | None:
-        """Follow what moves at a constant `decay`, never the frozen collection; None keeps no EMA."""
-        return None if decay is None else cls(optax.constant_schedule(decay), lambda path: path[0] != FROZEN,
+        """Follow what moves at a constant `decay`, never a collection that holds still (`UNFOLLOWED`); None
+        keeps no EMA."""
+        return None if decay is None else cls(optax.constant_schedule(decay),
+                                              lambda path: path[0] not in UNFOLLOWED,
                                               stated=("constant", decay, "moving"))
+
+
+UNFOLLOWED = frozenset({FROZEN, QUANTIZATION})
+"""The collections no EMA of `EMASpec.constant`'s follows, which hold still: the frozen base and its packed
+form (`LoRA.fp8_base`'s FP8 codes and scales, which an average promoted past their own type and refused to
+compile: row 14086). An amax history (`NVFP4_HISTORY`) and what waits to roll (`NVFP4_PENDING`) the trainer
+keeps apart from any spec (`Trainer._fresh_state`): averaged by none, a frozen reference's its start's (row
+12993)."""
 
 
 class SavedTask(Protocol):
@@ -1370,13 +1379,15 @@ class Objective(ABC, Generic[Loss, Effects]):
         return Partial(self._drawn) if held is None else Partial(self._drawn, variables=held)
 
     def _drawn(self, key: jax.Array, variables: Variables | None = None) -> Variables:
-        """`init` within `generation.drawing`: its forward runs for the variables its modules make, none of
-        its values reaching them, so every selector takes its op's generic program and no launch is derived,
-        traced or certified at the draw's shapes (row 11803). The one way a draw runs (`initializer`,
-        `drawn.traced_draw`, `parameter_axes`, row 12090), so every objective's passes through it once, its
-        own `init` whole: a critic's, an encoder and predictor's, a feature probe's (Train 1205's review
-        F2)."""
-        with drawing():
+        """`init` within a fresh draw (`dew.objectives.drawn.fresh_draw`): its forward runs for the variables
+        its modules make, none of its values reaching them, so every selector takes its op's generic program
+        and no launch is derived, traced or certified at the draw's shapes, and no body of it is rewritten
+        (row 11803). The one way a draw runs (`initializer`, `drawn.traced_draw`, `parameter_axes`, row
+        12090), so every objective's passes through it once, its own `init` whole: a critic's, an encoder and
+        predictor's, a feature probe's (Train 1205's review F2)."""
+        from dew.objectives.drawn import fresh_draw
+
+        with fresh_draw():
             # An override may take its variables by keyword alone, as the base names them.
             return self.init(key) if variables is None else self.init(key, variables=variables)
 
@@ -2136,6 +2147,12 @@ class Objective(ABC, Generic[Loss, Effects]):
         `build_task` builds the task, with `processor` in place of the objective's own.
         """
         return self.build_task(self._pipeline_weights(state, ema), processor=processor)
+
+    def preview_refusal(self) -> str | None:
+        """Why this objective's `preview` cannot sample (a model that refuses generation), None where it can:
+        a preview a run asks for is refused before its first step, one it takes by default is skipped,
+        saying why (`dew.config.RunConfig.train`)."""
+        return None
 
     def preview(self, params: Variables, batch: Batch, step: Step, *,
                 scored: Artifacts | None = None) -> Artifacts | None:

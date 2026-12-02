@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import tokamax
+from jax._src import mesh as mesh_lib
 from reference_error import assert_computes_the_oracle
 from tuned import recorded
 
@@ -60,6 +61,44 @@ def test_a_steps_launches_and_their_timings_round_trip_through_dews_json():
                                norm_swiglu.SwigluBackward))
 
 
+@pytest.mark.parametrize("packed", ["window", "nvfp4", "ternary"])
+def test_a_packed_launchs_matrix_and_its_timings_round_trip_through_dews_json(packed):
+    """A packed matrix's launch on an H100 (a bfloat16 window's and a ternary one's named, an NVFP4 matrix's
+    on its declared route), its matrix's form digest a static field of its bound argument (row 13700):
+    written as the picks store writes it (`dumps_picks`: the digest as hex) and read back, the same op at the
+    same key, its config's timing kept, the digest the same bytes (train 1393's review: bytes had no JSON
+    form, and storing any packed launch's timings raised)."""
+    from dew.nn.kernels import formats, gemm
+
+    rng = np.random.default_rng(13700)
+    weights = jnp.asarray(rng.normal(size=(512, 128)) / 8, jnp.bfloat16)
+    rows = jnp.asarray(rng.normal(size=(16, 512)), jnp.bfloat16)
+    matrix = {"window": formats.Bf16Window.of, "nvfp4": formats.NvFp4.quantized,
+              "ternary": formats.TernaryWeights.of}[packed](weights)
+    product = {"window": gemm.window_product, "nvfp4": gemm.nvfp4_product,
+               "ternary": gemm.ternary_weight_product}[packed]
+    # A word-packed matrix's template launch is named (its unforced route refuses it unmeasured).
+    named = {} if packed == "nvfp4" else {"grouped_matmul": "mosaic"}
+
+    def traced(rows):
+        return product(rows, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"), generation.chosen(**named):
+        # The launches whose bound matrix carries the form digest (a static field of its type).
+        keyed = [ba for ba in recorded(traced, rows)
+                 if any(getattr(value, "form", None) == matrix.form for value in ba.arguments.values())]
+        assert keyed, packed
+        timing = _timed(3.0)
+        configs = {(tuning._identity(ba.op), ba.autotuning_cache_key): ba.heuristics_config for ba in keyed}
+        picks = [(ba, tuning.Timings({ba.heuristics_config: timing})) for ba in keyed]
+        entries = json.loads(tuning.dumps_picks(jax.devices()[0].device_kind, picks))["data"]
+    read = tuning._keyed([(tuning._launch(entry), tuning._timings(entry["timings"])) for entry in entries])
+    assert set(read) == set(configs)
+    for key, (ba, timings) in read.items():
+        assert timings[configs[key]] == timing
+        assert any(getattr(value, "form", None) == matrix.form for value in ba.arguments.values()), ba
+
+
 def _norm_launch_and_two_configs():
     """A norm launch of `test_tuning`'s step, its derived config and another of its space."""
     from test_tuning import operands, step
@@ -74,6 +113,11 @@ def _timed(ms):
                                  metadata={})
 
 
+def _merged_pick(kind: str, ba, timings: tuning.Timings) -> None:
+    """`ba` measured at `timings` merged into the store of GPUs of `kind`, its entry as `tune` makes it."""
+    tuning._store(kind, {tuning._launch_key(ba): (tuning._described(ba), timings)})
+
+
 def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
     """Picks persist per device, shape and JAX version (bible §6): Pallas lowers a kernel in jax itself,
     which a release moves without jaxlib, so a launch measured under another jax is read by none here,
@@ -86,15 +130,144 @@ def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
     ba, derived, other = _norm_launch_and_two_configs()
     with monkeypatch.context() as patched:
         patched.setattr(jax, "__version__", "0.0.0.other")
-        tuning._store("gpu", [(ba, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}))])
+        _merged_pick("gpu", ba, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}))
         theirs = _cache.kernel_picks_path("gpu")
     assert tuning._read(_cache.kernel_picks_path("gpu")) == ({}, [])
-    tuning._store("gpu", [(ba, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}))])
+    _merged_pick("gpu", ba, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}))
     read, foreign = tuning._read(_cache.kernel_picks_path("gpu"))
     assert len(read) == 1 and foreign == []
     with monkeypatch.context() as patched:
         patched.setattr(jax, "__version__", "0.0.0.other")
         assert len(tuning._read(theirs)[0]) == 1
+
+
+@pytest.mark.parametrize(("readable", "listed"), [(False, False), (True, False), (True, True)],
+                         ids=["another-checkouts-timings", "readable-timings", "unhashable-argument"])
+def test_a_stored_entry_of_another_checkouts_arguments_is_kept_beside_a_readable_one(tmp_path, monkeypatch,
+                                                                                    readable, listed):
+    """A store holding a readable launch beside an entry whose arguments are no launch a key reads here (a
+    rank-zero row operand, or a list where its epsilon was), its timings another checkout's or readable, its
+    derived config its fastest: the readable launch read and the other kept as it is (`_read`), never keyed
+    past its refusal, and no gap read of it (`gaps`)."""
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    ba, derived, _ = _norm_launch_and_two_configs()
+    [entry] = json.loads(tuning.dumps_picks("gpu", [(ba, tuning.Timings({derived: _timed(1.0)}))]))["data"]
+    row = next(name for name in entry["arguments"] if name in ba.op.ROWS)
+    changed = {"epsilon": [1e-6]} if listed else {row: tuning.encoded(jax.ShapeDtypeStruct((), jnp.float32))}
+    other = {**entry, "arguments": {**entry["arguments"], **changed}}
+    if not readable:
+        other["timings"] = "another checkout's"
+    path = tmp_path / "gpu.json"
+    path.write_text(json.dumps({"device_kind": "gpu", "data": [entry, other]}))
+    read, foreign = tuning._read(str(path))
+    assert list(read) == [tuning._launch_key(tuning._launch(entry))] and foreign == [other]
+    assert tuning.gaps("gpu") == []
+
+
+def _held_picks(monkeypatch, tmp_path, ba, picks: dict) -> None:
+    """`picks`, each GPU model's timings, the ones tokamax's cache holds for `ba` (`get_autotuning_cache`)
+    for this test alone, every other model none, and no store read (each at `tmp_path`, empty)."""
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    for kind in {jax.devices("cpu")[0].device_kind, *picks}:
+        cache = ba.op.get_autotuning_cache(kind)
+        if kind in picks:
+            monkeypatch.setitem(cache, ba.autotuning_cache_key, picks[kind])
+        else:
+            monkeypatch.delitem(cache, ba.autotuning_cache_key, raising=False)
+
+
+def _abstractly(mesh: jax.sharding.AbstractMesh) -> tuning.Placement:
+    """A launch's placement traced under the abstract `mesh` alone (`tuning.Placement`), no concrete one."""
+    return tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)
+
+
+def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch):
+    """A launch's pick read once its trace has ended, under the mesh it traced in (`tuning._placed_in`,
+    `Observed.placed`), as tokamax reads it: the A100's pick under an abstract A100's mesh, where this
+    process's default device (its CPU, whatever GPU the host holds) holds none."""
+    ba, derived, other = _norm_launch_and_two_configs()
+    a100 = generation.gpu_target("sm80").device_kind
+    _held_picks(monkeypatch, tmp_path, ba, {a100: tuning.Timings({derived: _timed(2.0), other: _timed(1.0)})})
+    placed = _abstractly(generation.gpu_mesh(
+        jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)), "sm80"))
+    with jax.default_device(jax.devices("cpu")[0]):
+        with tuning._placed_in(placed):
+            assert tuning._pick(ba).fastest_config == other
+        assert tuning._pick(ba) is None
+
+
+@pytest.mark.parametrize("caller", ["abstract-of-another-size", "concrete-cpu"])
+def test_a_pick_is_read_under_its_launchs_mesh_whatever_its_callers_mesh(tmp_path, monkeypatch, caller):
+    """A launch traced under a one-device A100 mesh has its pick read and its target taken under it
+    (`tuning._placed_in`) whatever mesh its caller holds: one of another size (`tune` within a two-device
+    `jax.set_mesh`, lowering for one), which JAX refuses to swap a mesh for, or a concrete CPU mesh, whose
+    devices `generation.placed_device` would read first: the A100 its device and its pick read."""
+    ba, derived, other = _norm_launch_and_two_configs()
+    a100 = generation.gpu_target("sm80").device_kind
+    _held_picks(monkeypatch, tmp_path, ba, {a100: tuning.Timings({derived: _timed(2.0), other: _timed(1.0)})})
+    placed = _abstractly(generation.gpu_mesh(
+        jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)), "sm80"))
+    if caller == "concrete-cpu":
+        held = jax.set_mesh(jax.make_mesh((1,), ("data",), devices=jax.devices("cpu")[:1],
+                                          axis_types=(jax.sharding.AxisType.Explicit,)))
+    else:
+        held = jax.sharding.use_abstract_mesh(
+            jax.sharding.AbstractMesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)))
+    with held, tuning._placed_in(placed):
+        assert generation.placed_device().device_kind == a100
+        assert tuning._pick(ba).fastest_config == other
+
+
+def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_callers(tmp_path,
+                                                                                       monkeypatch):
+    """A launch traced under no mesh (its recorded mesh empty) has its pick read for the default device
+    (`tuning._placed_in`), though its caller holds an A100's mesh: the default device's pick (this
+    process's CPU, apart from the A100's whatever GPU the host holds), not the A100's."""
+    ba, derived, other = _norm_launch_and_two_configs()
+    host = jax.devices("cpu")[0]
+    _held_picks(monkeypatch, tmp_path, ba, {
+        generation.gpu_target("sm80").device_kind: tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}),
+        host.device_kind: tuning.Timings({derived: _timed(1.0), other: _timed(2.0)})})
+    a100 = generation.gpu_mesh(jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)),
+                               "sm80")
+    empty = _abstractly(jax.sharding.AbstractMesh((), ()))
+    with jax.default_device(host), jax.sharding.use_abstract_mesh(a100), tuning._placed_in(empty):
+        assert tuning._mesh_kind(tuning.Placement.current()) == host.device_kind
+        assert tuning._pick(ba).fastest_config == derived
+
+
+def test_a_launch_traced_on_a_concrete_mesh_is_settled_on_its_devices():
+    """A launch traced under a concrete mesh (`jax.set_mesh`: a run on its own GPUs) is settled at it
+    (`tuning._placed_in`): its devices the ones the target's facts are read from
+    (`generation.placed_devices`), as its derivation read them (an RTX 4080's 76 multiprocessors, where its
+    catalog model states 58), not its abstract mesh's alone, whatever mesh its caller holds; its model their
+    kind (`tuning._mesh_kind`)."""
+    devices = jax.devices("cpu")[:1]
+    mesh = jax.make_mesh((1,), ("data",), devices=devices, axis_types=(jax.sharding.AxisType.Explicit,))
+    with jax.set_mesh(mesh):
+        placed = tuning.Placement.current()
+    a100 = generation.gpu_mesh(jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)),
+                               "sm80")
+    with jax.sharding.use_abstract_mesh(a100), tuning._placed_in(placed):
+        assert generation.placed_devices() == devices
+        current = tuning.Placement.current()
+        assert tuning._mesh_kind(current) == devices[0].device_kind == tuning._mesh_kind(placed)
+
+
+def test_a_steps_launches_are_one_gpus_where_their_meshes_name_one_model():
+    """The GPU model a lowering's reached launches key their picks by (`tuning._one_kind` of their
+    placements): two meshes of one GPU model, its axes typed otherwise (a region making them explicit), are
+    that model's; an A100's beside an H100's are refused, and none is none."""
+    def placed(name, axis_type):
+        return _abstractly(generation.gpu_mesh(jax.make_mesh((1,), ("data",), axis_types=(axis_type,)), name))
+
+    explicit = placed("sm80", jax.sharding.AxisType.Explicit)
+    auto = placed("sm80", jax.sharding.AxisType.Auto)
+    assert explicit != auto
+    assert tuning._one_kind([explicit, auto]) == generation.gpu_target("sm80").device_kind
+    assert tuning._one_kind([]) is None
+    with pytest.raises(ValueError):
+        tuning._one_kind([explicit, placed("sm90", jax.sharding.AxisType.Explicit)])
 
 
 def test_a_launch_whose_derived_config_lost_names_its_gap(tmp_path, monkeypatch):
@@ -103,11 +276,11 @@ def test_a_launch_whose_derived_config_lost_names_its_gap(tmp_path, monkeypatch)
     whose derived config won names none."""
     monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
     ba, derived, other = _norm_launch_and_two_configs()
-    tuning._store("gpu", [(ba, tuning.Timings({derived: _timed(3.0), other: _timed(2.0)}))])
+    _merged_pick("gpu", ba, tuning.Timings({derived: _timed(3.0), other: _timed(2.0)}))
     [gap] = tuning.gaps("gpu")
     assert (gap.derived, gap.picked, gap.derived_ms, gap.picked_ms) == (derived, other, 3.0, 2.0)
     assert gap.gain == 1.5 and gap.key == str(dict(ba.autotuning_cache_key))
-    tuning._store("gpu", [(ba, tuning.Timings({derived: _timed(1.0), other: _timed(2.0)}))])
+    _merged_pick("gpu", ba, tuning.Timings({derived: _timed(1.0), other: _timed(2.0)}))
     assert tuning.gaps("gpu") == []
 
 
@@ -142,7 +315,7 @@ def test_a_launch_of_numpy_descriptors_keys_and_round_trips_as_jaxs():
                                                                     interpret=True))(q, q, v, g, beta, h0)
     # The rule's launches as `KernelOp.keyed` gives them from the NumPy descriptors (`fla_gdn.sequences`),
     # which JSON has no form for unless they key as shapes.
-    keyed = [ba for _, ba in found]
+    keyed = [observed.keyed for observed in found]
     assert keyed
     again = stored(keyed)
     assert [(ba.op, ba.autotuning_cache_key) for ba in again] == [
@@ -266,6 +439,62 @@ class _Times:
         return tile + self.scale if self.added else tile * self.scale
 
 
+@dataclasses.dataclass(frozen=True)
+class _DerivedFromHooks(_HookedKernel):
+    """A hooked launch whose derivation reads its hooks, as a GEMM's reads their prologue
+    (`grouped_matmul._takes`), and whose hooks key as one string, as a GEMM's do
+    (`grouped_launch.GroupedLaunch.traced`)."""
+
+    name = "derived_from_hooks"
+
+    def _get_heuristics_config(self, ba):
+        return 2 if ba.arguments["hooks"].axes else 1
+
+    def traced(self, name, value):
+        if name == "hooks" and isinstance(value, _Hooks):
+            return f"{self.traced('prologue', value.epilogue)} over {value.axes}"
+        return super().traced(name, value)
+
+
+def test_a_stored_hooked_launch_is_kept_as_written_and_takes_its_newer_timings(tmp_path, monkeypatch):
+    """A stored launch's hooks are their traced keys, which no derivation takes: storing another launch
+    keeps its entry as it was written, its derived config the one measured beside its timings (M-FS-106: a
+    stored GEMM's derivation re-run on its prologue's key crashed the tuner), and its own newer timings
+    merge into it, each config measured again replaced, one entry a launch."""
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    path = _cache.kernel_picks_path("gpu")
+    op = _DerivedFromHooks(prologue=_scaled_hook)
+    first, other = (op.keyed(op.bind(TILE, _Hooks(_scaled_hook, axes))) for axes in ((0,), ()))
+    _merged_pick("gpu", first, tuning.Timings({1: _timed(2.0), 2: _timed(1.0)}))
+    [written] = tuning._stored(path)
+    _merged_pick("gpu", other, tuning.Timings({1: _timed(1.0)}))
+    assert written in tuning._stored(path) and len(tuning._stored(path)) == 2
+    _merged_pick("gpu", first, tuning.Timings({2: _timed(0.5)}))
+    read, _ = tuning._read(path)
+    assert len(tuning._stored(path)) == 2
+    assert {key: {config: timing.median_evaluation_time_ms for config, timing in timings.items()}
+            for (_, key), (_, timings) in read.items()} == {
+        first.autotuning_cache_key: {1: 2.0, 2: 0.5}, other.autotuning_cache_key: {1: 1.0}}
+
+
+def test_a_writer_that_measured_a_narrower_space_keeps_what_another_stored_since_it_read(tmp_path,
+                                                                                         monkeypatch):
+    """Two writers of one launch's timings (`tuning._store`): one read config 1 at 2 ms, the other then
+    stored 1 at 1 ms and 3, and the first stores what it measured since, 2, and 3 failing; the store holds
+    all three at the newer times, 3's kept, where writing the first's whole view would restore 1's older time
+    and drop 3, and a failure merged would erase it (Train 1444's review)."""
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    op = _DerivedFromHooks(prologue=_scaled_hook)
+    launch = op.keyed(op.bind(TILE, _Hooks(_scaled_hook, (0,))))
+    _merged_pick("gpu", launch, tuning.Timings({1: _timed(2.0)}))
+    _merged_pick("gpu", launch, tuning.Timings({1: _timed(1.0), 3: _timed(3.0)}))
+    _merged_pick("gpu", launch, tuning.Timings({2: _timed(1.5), 3: RuntimeError("it failed again")}))
+    read, _ = tuning._read(_cache.kernel_picks_path("gpu"))
+    [(_, timings)] = read.values()
+    assert {config: timing.median_evaluation_time_ms for config, timing in timings.items()} == {
+        1: 1.0, 2: 1.5, 3: 3.0}
+
+
 def _hooks() -> list:
     """Hooks of every kind a launch holds: module-level functions, dataclasses of one and partials of them
     over numbers, arrays, lists and tuples and in either keyword order, closures over each, callable objects
@@ -376,6 +605,13 @@ def test_a_hook_is_traced_once_while_it_lives_under_one_configuration():
     whole = report._identity(hooked, hooked.bind(TILE, _Hooks(shared, (0,))), target)
     assert whole == report._identity(hooked, hooked.bind(TILE, _Hooks(shared, (0,))), target)
     assert whole != report._identity(hooked, hooked.bind(TILE, _Hooks(scaling(4.0), (0,))), target)
+    # A tuning run reads the same identities, traced no more: the op its picks name it by, its launch's
+    # pick key and stored entry, each hook argument among them (row 14185: each retraced every reached
+    # launch's hooks).
+    launch = hooked.keyed(hooked.bind(TILE, _Hooks(shared, (0,))))
+    with compiles.Compiles(None) as again:
+        read = (tuning._identity(hooked), launch.autotuning_cache_key, tuning._launch_json(launch))
+    assert _traced(again) == 0 and read[0] == tuning._identity(hooked)
 
     def drawing(tile):
         return tile + jax.random.bits(jax.random.key(0), tile.shape).astype(tile.dtype)
@@ -580,6 +816,27 @@ def test_a_stored_config_reads_a_field_its_checkout_added_with_a_default_as_that
         tuning.decoded({"dataclass": f"{__name__}:{_Required.__qualname__}", "fields": {"block": 64}})
     with pytest.raises(tuning.Unreadable):
         tuning.decoded({"dataclass": name, "fields": {"block": 64, "gone": 1}})
+
+
+def test_a_stored_route_choice_keeps_its_string_enum_type():
+    from dew.nn.kernels.generation import Choice
+
+    choice = Choice.GROUPED_MATMUL
+    assert tuning.decoded(json.loads(json.dumps(tuning.encoded(choice)))) is choice
+
+
+def test_nested_choice_writes_share_one_store_batch(tmp_path):
+    path = tmp_path / "certified sm90.json"
+    with tuning.verdicts_kept_in(tmp_path):
+        with tuning.storing_choices():
+            tuning.store_choice("sm90", "first", (32, 64))
+            with tuning.storing_choices():
+                tuning.store_choice("sm90", "second", (64, 64))
+            assert tuning.stored_choice("sm90", "first") == (32, 64)
+            assert not path.exists()
+        assert tuning.stored_choice("sm90", "second") == (64, 64)
+    entries = json.loads(path.read_text())["data"]
+    assert {entry["priced"] for entry in entries} == {"first", "second"}
 
 
 def test_a_module_level_hook_round_trips_and_any_other_callable_is_refused():

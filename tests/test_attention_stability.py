@@ -32,7 +32,7 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from arm_arithmetic import Truth
+from arm_arithmetic import Truth, ahead_on_the_host
 from attention_oracle import anchored_softmax, exact_attention
 from generation_support import here, interprets
 from reference_error import (
@@ -45,7 +45,7 @@ from reference_error import (
 )
 
 from dew.nn.documents import CrossDocuments
-from dew.nn.kernels import decode_attention, generation, tuning
+from dew.nn.kernels import decode_attention, decode_launch, generation, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
@@ -57,6 +57,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm90,
 )
 from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.narrowing import narrowing_settled
 
 PINS = {attention_triton.TritonForward: attention_triton.Tiles(32, 32, 4, 2),
         attention_triton.TritonBackward: attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2)}
@@ -116,8 +117,10 @@ def _normal_drawn(seed, shapes: tuple) -> list:
 
 def _normal(seed: int, *shapes) -> list[np.ndarray]:
     """Standard-normal fp32 arrays of `shapes`, one stream each: one compiled program a set of shapes,
-    where op by op the draws took a third of a family's test (ledger 3902)."""
-    return [np.array(drawn, np.float32) for drawn in _normal_drawn(seed, tuple(map(tuple, shapes)))]
+    where op by op the draws took a third of a family's test (ledger 3902), on the host (a GPU tier
+    prepare's compile-only GPU computes nothing, `arm_arithmetic.ahead_on_the_host`)."""
+    with ahead_on_the_host(wherever=True):
+        return [np.array(drawn, np.float32) for drawn in _normal_drawn(seed, tuple(map(tuple, shapes)))]
 
 
 @functools.partial(jax.jit, static_argnums=3)
@@ -126,8 +129,10 @@ def _uniform_drawn(seed, low, high, shape: tuple):
 
 
 def _uniform(seed: int, low: float, high: float, shape=()) -> np.ndarray:
-    """fp32 draws uniform in `[low, high)`, compiled as `_normal`'s."""
-    return np.asarray(_uniform_drawn(seed, low, high, (shape,) if isinstance(shape, int) else tuple(shape)))
+    """fp32 draws uniform in `[low, high)`, compiled and drawn as `_normal`'s."""
+    shape = (shape,) if isinstance(shape, int) else tuple(shape)
+    with ahead_on_the_host(wherever=True):
+        return np.asarray(_uniform_drawn(seed, low, high, shape))
 
 
 ROWS = 32
@@ -939,12 +944,14 @@ def _hooks(query, extra) -> template.Hooks | None:
 
 
 def _cast(family: Family, draw: Callable[[int], tuple]) -> Callable[[int], tuple]:
-    """`draw` with its operands rounded to the family's dtype, the sinks fp32."""
+    """`draw` with its operands rounded to the family's dtype, the sinks fp32, on the host as its draws are
+    (`_normal`: a GPU tier prepare's compile-only GPU computes nothing)."""
     def cast(seed: int):
         query, key, value, extra, dout = draw(seed)
-        operands = (jnp.asarray(x, jnp.dtype(family.dtype)) for x in (query, key, value, dout))
-        query, key, value, dout = operands
-        return query, key, value, jax.tree.map(jnp.asarray, extra), dout
+        with ahead_on_the_host(wherever=True):
+            dtype = jnp.dtype(family.dtype)
+            query, key, value, dout = (jnp.asarray(x, dtype) for x in (query, key, value, dout))
+            return query, key, value, jax.tree.map(jnp.asarray, extra), dout
 
     return cast
 
@@ -1240,8 +1247,8 @@ GPU_ONLY = {
     "decode": {("a decode step's weight at the exponent's edge on a large value, float32", "default")}}
 """The cases whose Pallas-Triton kernel interpreted on a CPU passes the suite's 120 s target (118 to 325 s on
 armada, train 281's and 283's CI, rows 2117, 2193, 2204), by test: each runs compiled on a GPU in its flow
-(tests/test_gpu_attention.py), which proves the kernel the route runs, in seconds, where the interpreter
-proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
+(tests/test_gpu_attention_kernels.py), which proves the kernel the route runs, in seconds, where the
+interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
 
 
 ACCURATE_ARMS = [(family, name) for family in TEMPLATE_FAMILIES
@@ -1311,30 +1318,37 @@ def test_the_default_form_is_finite_where_the_truth_is_at_fp32s_edges(family):
     default_is_finite(family, "portable")
 
 
-@pytest.mark.skipif(not (INTERPRETED or ON_HOPPER),
-                    reason="runs interpreted as Hopper on CPU or compiled on Hopper (row 6881)")
+@pytest.mark.parametrize("interpreted", [
+    pytest.param(True, marks=pytest.mark.cpu(reason="interpreted on the CPU lane"), id="interpreted"),
+    pytest.param(False, marks=pytest.mark.gpu(reason="native on a GPU"), id="native")])
 @pytest.mark.parametrize("family", ["values at fp32's largest over 2 equal keys",
                                     "values at fp32's largest over 256 equal keys"])
-def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_reference_interpreted(family):
-    """The Mosaic forward in fp32, routed through `attention_route.attend` (interpreted on a CPU as an H100
-    runs it, or compiled natively on Hopper; rows 6842, 6869, 6881), over values at fp32's limit: check 1
-    over the family's draws, where it summed its operands' bf16 parts and its products' pairs largest first
-    and passed fp32's largest before the smaller terms took it back (inf over 2 keys already)."""
+def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_reference_interpreted(family,
+                                                                                               interpreted):
+    """The Mosaic forward in fp32, routed through `attention_route.attend` (interpreted on the CPU lane as an
+    H100 runs it, or compiled natively on Hopper, gpu-marked; rows 6842, 6869, 6881), over values at fp32's
+    limit: check 1 over the family's draws, where it summed its operands' bf16 parts and its products' pairs
+    largest first and passed fp32's largest before the smaller terms took it back (inf over 2 keys
+    already)."""
+    if not interpreted and not ON_HOPPER:
+        pytest.skip("compiled natively on Hopper (row 6881)")
     seeds, family = SEEDS[family], FAMILIES[family]
 
     def forward(query, key, value, extra):
         spans = _spans(family, query, key)
-        if INTERPRETED:
-            with generation.assumed("sm90"):
+        # An fp32 call's Mosaic parts are the default precision's alone (`MosaicForward.refusal`); the suite
+        # runs at HIGHEST.
+        if interpreted:
+            with generation.assumed("sm90"), jax.default_matmul_precision("default"):
                 return attention_mosaic.forward(query, key, value, spans, None, interpret=True)
-        with generation.chosen(attention_mainloop="mosaic"):
+        with generation.chosen(attention_mainloop="mosaic"), jax.default_matmul_precision("default"):
             return attention_route.attend(query, key, value, spans, None)
 
     with generation.routes() as routes:
         assert_as_exact(jax.jit(forward), as_given(jax.jit(_reference(family, anchored=False))),
                         lambda seed: _cast(family, family.draw)(seed)[:4], "mosaic forward at fp32's limit",
                         seeds=seeds, truth_fn=_reference(family, anchored=True))
-    if not INTERPRETED:
+    if not interpreted:
         assert any(found.choice == "attention_mainloop" and found.kernel == "mosaic"
                    for found in routes), routes
 
@@ -1424,7 +1438,7 @@ negative one; bf16's overflow midpoint, normal ties of either sign and one at it
 def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does(dtype):
     """Sums over a divisor whose fp32 quotient rounds onto a 16-bit tie (`NARROWING_TIES`), and the sums an
     fp32 ulp either side of the tie's product with the divisor and on it where exact: the settled quotient
-    (`algebra.narrowing_settled`) narrows to `dtype` as the exact quotient rounds once, to the tie's nearer
+    (`narrowing.narrowing_settled`) narrows to `dtype` as the exact quotient rounds once, to the tie's nearer
     neighbour where it is not the tie and to the even one where it is, where the fp32 quotient's second
     rounding took a quotient below fp16's overflow midpoint to inf (row 9544), and so at the overflow
     midpoint does a register epilogue's settle of it alone (`algebra.midpoint_settled`); a held quotient,
@@ -1447,7 +1461,7 @@ def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does(dtype):
     finite = np.isfinite(centre) & np.isfinite(acc) & (np.abs(acc) >= np.finfo(np.float32).tiny)
     acc, divisor, tie = acc[finite], divisor[finite], tie[finite]
     rounded = np.asarray(jnp.asarray(acc) / jnp.asarray(divisor))
-    settled = algebra.narrowing_settled(jnp.asarray(rounded), jnp.asarray(acc), jnp.asarray(divisor), narrow)
+    settled = narrowing_settled(jnp.asarray(rounded), jnp.asarray(acc), jnp.asarray(divisor), narrow)
     found = np.asarray(settled.astype(narrow).astype(jnp.float32), np.float64)
     exact = acc.astype(np.float64) / divisor.astype(np.float64)
 
@@ -1464,11 +1478,11 @@ def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does(dtype):
     alone = algebra.midpoint_settled(jnp.asarray(rounded), jnp.asarray(acc), jnp.asarray(divisor), narrow)
     found = np.asarray(alone.astype(narrow).astype(jnp.float32), np.float64)
     np.testing.assert_array_equal(found[midpoint], expected[midpoint])
-    held = algebra.narrowing_settled(jnp.float32(jnp.finfo(narrow).max), jnp.float32(65522.0),
+    held = narrowing_settled(jnp.float32(jnp.finfo(narrow).max), jnp.float32(65522.0),
                                      jnp.float32(1.0), narrow)
     assert held == jnp.finfo(narrow).max
     if narrow == jnp.bfloat16:
-        settle_jit = jax.jit(lambda q, a, d: algebra.narrowing_settled(q, a, d, jnp.bfloat16))
+        settle_jit = jax.jit(lambda q, a, d: narrowing_settled(q, a, d, jnp.bfloat16))
         # Subnormal accumulator at exact BF16 tie (`divisor=2^-126`, `q=511/512`, `acc=511*2^-135`):
         # bit-based scaling keeps the remainder zero (even tie -> 1.0) rather than flushing `acc` to 0.
         sub_div = jnp.asarray([2.0 ** -126] * 3, jnp.float32)
@@ -1596,7 +1610,7 @@ def test_a_share_in_bf16s_subnormal_band_is_on_par_with_every_references_form(fa
 @functools.cache
 def mosaic_families() -> tuple[str, ...]:
     """The template's families the Mosaic mainloop takes (`_mosaic_takes`), read where a GPU's run builds its
-    cells (tests/test_gpu_attention.py), so no CPU collection draws them."""
+    cells (tests/test_gpu_attention_kernels.py), so no CPU collection draws them."""
     return tuple(family for family in TEMPLATE_FAMILIES
                  if _mosaic_takes(FAMILIES[family], _drawn_first(family)))
 
@@ -1616,8 +1630,8 @@ GPU_TRITON_FAMILIES = ("a small weight on a large value, bfloat16",
                        "a resumed state beside an overflowing column",
                        "a resumed state of a large denominator")
 """The families whose Pallas-Triton default-form check runs on a GPU alone, compiled as its route runs it
-(tests/test_gpu_attention.py): their draws interpreted take past the CPU suite's 120 s target (123 to 257
-s, rows 1849, 2193, 4344, 5533; `GPU_ONLY`)."""
+(tests/test_gpu_attention_kernels.py): their draws interpreted take past the CPU suite's 120 s target (123
+to 257 s, rows 1849, 2193, 4344, 5533; `GPU_ONLY`)."""
 
 
 @pytest.mark.parametrize("family", [family for family in TEMPLATE_FAMILIES
@@ -1761,7 +1775,7 @@ DECODED = [(family, form) for family, form in FAMILY_RUNS
            and not (form == "natural" and jnp.dtype(FAMILIES[family].dtype) == jnp.float32)]
 """The families a decode step is: one query a row, a head width the decode kernel takes (16 to 256),
 sinks or none (a resumed state is the template's); fp32 operands in the default form alone, which resolves
-to natural logits for them (`decode_attention._spec`, ledger 2151), so the resolution a caller gets is the
+to natural logits for them (`decode_launch._spec`, ledger 2151), so the resolution a caller gets is the
 one checked."""
 
 
@@ -1776,7 +1790,7 @@ def _decode_attend(query: jax.Array, key: jax.Array, value: jax.Array, lengths, 
                    sinks: jax.Array | None = None, **form) -> jax.Array:
     """`decode_attention.attend` over `key` and `value` padded to whole decode blocks (`_cache`), with
     `splits` slices pinned (as an A100's launch on a CPU, where `INTERPRETED` holds)."""
-    pin = {decode_attention.DecodeAttention: decode_attention.Split(splits)}
+    pin = {decode_launch.DecodeAttention: decode_attention.Split(splits)}
     target = generation.assumed("sm80") if INTERPRETED else contextlib.nullcontext()
     with target, tuning.pinned(pin):
         return decode_attention.attend(query, _cache(key), _cache(value), jnp.asarray(lengths, jnp.int32),
@@ -1841,7 +1855,8 @@ def test_the_template_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_ed
         hooks = (None if sinks is None
                  else template.Hooks(initial=template.sinks(sinks, query.shape[0], 1, value.shape[-1])))
         target = generation.assumed("sm90") if INTERPRETED else contextlib.nullcontext()
-        with target:
+        # An fp32 step's Mosaic parts are the default precision's alone (`MosaicForward.refusal`).
+        with target, jax.default_matmul_precision("default"):
             return attention_decode.attend(query, key, value, spans, hooks, interpret=INTERPRETED)
 
     def forward(seed):
@@ -1875,7 +1890,7 @@ def test_a_decode_steps_logits_past_the_folds_reach_weigh_as_the_references():
     truth[:2] = weights
     for splits in (1, 2):
         target = generation.assumed("sm80") if INTERPRETED else contextlib.nullcontext()
-        with target, tuning.pinned({decode_attention.DecodeAttention: decode_attention.Split(splits)}):
+        with target, tuning.pinned({decode_launch.DecodeAttention: decode_attention.Split(splits)}):
             out = decode_attention.attend(query, _cache(key), _cache(value), jnp.asarray([2], jnp.int32),
                                           interpret=INTERPRETED)
         np.testing.assert_array_equal(np.asarray(out[0, 0, 0]), np.asarray(truth.astype(jnp.bfloat16)),
@@ -1983,3 +1998,463 @@ def test_stability_families_with_identical_structure_share_jitted_programs():
     spanned = next(FAMILIES[name] for name in TEMPLATE_FAMILIES
                    if _spans_key(FAMILIES[name].spans) != _spans_key(first_fam.spans))
     assert _mainloops(first_fam, {})["portable"] is not _mainloops(spanned, {})["portable"]
+
+
+@pytest.mark.gpu(reason="the ambient fp16 preset a GPU's product takes")
+def test_a_bf16_call_of_wide_logits_scaled_after_keeps_its_bf16_product():
+    """The reference path's bf16 call with wide logits scaled after (`wide_logits`, `scale_logits`) under an
+    ambient F16_F16_F32 preset: its logits' product takes jax.nn's bf16 preset for its own bf16 operands
+    (`attention.unscaled_scores`' `dtype`), so a query and key of 2^20 give finite logits and a finite
+    output, where read off the widened operands it took the ambient fp16 product, whose operands overflow.
+    An arm of no site (`ahead_arm`), its operands host arrays: compiled in a GPU part's prepare and run as
+    that executable in its run (bible section 8: no dense math on the node's CPU, whose default device there
+    is a compile-only GPU)."""
+    from reference_error import ahead_arm
+
+    from dew.nn.attention import reference_attention
+
+    query = np.zeros((1, 2, 1, 8), jnp.bfloat16)
+    query[..., 0] = 2.0 ** 20
+    key = (query.astype(np.float32) * 2.0 ** -40).astype(jnp.bfloat16)
+    value = np.ones((1, 2, 1, 8), jnp.bfloat16)
+
+    def attended(query, key, value):
+        with jax.default_matmul_precision("F16_F16_F32"):
+            return reference_attention(query, key, value, dtype=jnp.bfloat16, wide_logits=True,
+                                       scale_logits=True)
+
+    out = ahead_arm(jax.jit(attended), "bf16 wide logits scaled after")(query, key, value)
+    assert np.isfinite(np.asarray(out, np.float32)).all()
+
+
+def test_a_reference_call_weighs_a_hidden_key_nothing_beside_a_visible_one_at_fp32s_least():
+    """The reference path's default fill (`mask_fill` None, `excluded`) over a causal row whose one visible
+    key's logit is fp32's least (a query of 1 against a key of fp32's least, width 1): that key takes the
+    whole weight and the hidden one none, its output the visible key's value, where a hidden key filled at
+    fp32's least tied it and took half; a visible key whose score is NaN reads NaN, not an empty row's zero;
+    a row whose one visible key's bias is -inf has no mass and reads exactly zero, as the template's guarded
+    reduction weighs it; and a row that sees no key (an invalid first key) reads exactly zero, its gradients
+    finite, alone and over two query heads sharing a key head in jax.nn's form (its grouped product) (train
+    1368's F2)."""
+    from dew.nn.attention import scaled_dot_product_attention
+
+    least = float(np.finfo(np.float32).min)
+    query = jnp.ones((1, 2, 1, 1), jnp.float32)
+    key = jnp.asarray([[[[least]], [[0.0]]]], jnp.float32)
+    value = jnp.asarray([[[[3.0]], [[5.0]]]], jnp.float32)
+    out = scaled_dot_product_attention(query, key, value, causal=True, implementation="reference")
+    np.testing.assert_array_equal(np.asarray(out)[0, 0], [[3.0]])
+
+    unknown = key.at[0, 0].set(np.nan)
+    out = scaled_dot_product_attention(query, unknown, value, causal=True, implementation="reference")
+    assert np.isnan(np.asarray(out)[0, 0]).all()
+
+    massless = jnp.asarray([[[[-np.inf, 0.0], [0.0, 0.0]]]], jnp.float32)
+    out = scaled_dot_product_attention(query, key * 0, value, bias=massless, causal=True,
+                                       implementation="reference")
+    np.testing.assert_array_equal(np.asarray(out)[0, :, 0], [[0.0], [4.0]])
+
+    valid = jnp.asarray([[False, True]])
+    for heads, scale_logits in ((1, False), (2, True)):
+        def attended(query, scale_logits=scale_logits):
+            return scaled_dot_product_attention(query, key * 0, value, causal=True, key_valid=valid,
+                                                implementation="reference", scale_logits=scale_logits)
+
+        out, pull = jax.vjp(attended, jnp.ones((1, 2, heads, 1), jnp.float32))
+        np.testing.assert_array_equal(np.asarray(out)[0, 0], [[0.0]] * heads)
+        np.testing.assert_array_equal(np.asarray(out)[0, 1], [[5.0]] * heads)
+        assert np.isfinite(np.asarray(pull(jnp.ones_like(out))[0])).all()
+
+
+@pytest.mark.parametrize(("implementation", "wide"), [("reference", False), ("reference", True),
+                                                     ("template", False)],
+                         ids=["reference", "reference-wide", "template"])
+def test_jax_nns_form_keeps_a_scaled_logit_whose_raw_product_overflows(implementation, wide):
+    """jax.nn's form (`scale_logits`: the logits' products, then the scale) at width 16 on MSA's routes
+    (`sparse_selection.indexed_route`'s preference), a call asking its logits range-safe as MSA's does
+    (`range_safe`): a first query of 2^127 against its one visible key of -4 has the finite logit -2^127,
+    whose raw product, -2^129, passes fp32's largest; the reference path (the query taken by its scale's
+    power of two before its products as the template takes it, `attention.range_safe`), its operands
+    widened first too (`wide_logits`), and the template read that
+    key's value whole, where the raw product's -inf read the row as empty or NaN; and MSA's teacher forms
+    that logit (`block_sparse.msa_scores`, train 1373's F2)."""
+    from dew.nn import block_sparse
+    from dew.nn.attention import scaled_dot_product_attention
+
+    width = 16
+    query = jnp.zeros((1, 2, 1, width), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 127)
+    key = jnp.zeros((1, 2, 1, width), jnp.float32).at[0, 0, 0, 0].set(-4.0)
+    value = jnp.asarray([[[[3.0] * width], [[5.0] * width]]], jnp.float32)
+    out = scaled_dot_product_attention(query, key, value, causal=True, implementation=implementation,
+                                       scale_logits=True, wide_logits=wide, range_safe=True)
+    np.testing.assert_array_equal(np.asarray(out)[0, 0, 0], 3.0)
+    logits = block_sparse.msa_scores(jnp.float32, None, wide_logits=wide)(
+        query[:, :, 0], key[:, :, 0], jnp.ones((1, query.shape[1], key.shape[1]), bool))
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0], -(2.0 ** 127))
+
+
+@pytest.mark.parametrize("row", [None, 0, 1], ids=["alone", "beside-a-large-row", "in-a-large-row"])
+@pytest.mark.parametrize(("implementation", "range_safe"), [("reference", False), ("reference", True),
+                                                           ("xla", False)],
+                         ids=["reference", "reference-range-safe", "xla"])
+def test_jax_nns_form_keeps_a_query_cotangent_the_scale_keeps_finite(implementation, range_safe, row):
+    """jax.nn's form's derivative at width 16: a second query of 0 over keys of 2^127 and 0 (their first
+    entries) and values of 8 and 0, a unit cotangent on its output's first entry: its weights a half each,
+    their logits' cotangents 2 and -2, its query's cotangent `2 x 2^127 / 4 = 2^126`, the scale taken on the
+    cotangent before its product with the keys, finite, as jax.nn's own derivative takes it, a range-safe
+    call's too (the reference path's declared tangent, `attention.range_safe`), its query alone or an 8
+    where the keys hold 0 in its own row or the first's, where the query's power taken after the product
+    overflowed it."""
+    from dew.nn.attention import scaled_dot_product_attention
+
+    width = 16
+    key = jnp.zeros((1, 2, 1, width), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 127)
+    value = jnp.zeros((1, 2, 1, width), jnp.float32).at[0, 0, 0, 0].set(8.0)
+    cotangent = jnp.zeros((1, 2, 1, width), jnp.float32).at[0, 1, 0, 0].set(1.0)
+    query = jnp.zeros((1, 2, 1, width), jnp.float32)
+    if row is not None:
+        query = query.at[0, row, 0, 1].set(8.0)
+
+    def attended(query):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation=implementation,
+                                            scale_logits=True, range_safe=range_safe)
+
+    _, pull = jax.vjp(attended, query)
+    (found,) = pull(cotangent)
+    expected = np.zeros((1, 2, 1, width), np.float32)
+    expected[0, 1, 0, 0] = 2.0 ** 126
+    np.testing.assert_array_equal(np.asarray(found), expected)
+
+
+def test_jax_nns_form_takes_each_head_alone_beside_a_large_one():
+    """Two bf16 query heads over one key head at width 16 in jax.nn's form: head 0's fifteen entries of
+    `(1 + 2^-7) 2^-126` against a key's 2^126 in those entries, beside head 1's 8 in the last entry: head 0's
+    logits in the teacher's form (`attention.reference_scores`) and its range-safe attention's output (the
+    reference path's) are the call of head 0 alone's to the bit, one policy a call's every head and route
+    takes (`attention.range_safe`, the template's), whatever its neighbour holds."""
+    from dew.nn.attention import reference_scores, scaled_dot_product_attention
+
+    width = 16
+    tiny = (1.0 + 2.0 ** -7) * 2.0 ** -126
+    query = jnp.zeros((1, 1, 2, width), jnp.bfloat16).at[0, 0, 0, :15].set(tiny).at[0, 0, 1, 15].set(8.0)
+    key = jnp.zeros((1, 2, 1, width), jnp.bfloat16).at[0, 0, 0, :15].set(2.0 ** 126)
+    value = jnp.asarray([[[[3.0] * width], [[5.0] * width]]], jnp.bfloat16)
+
+    def teacher(query):
+        heads = query.shape[2]
+        return reference_scores(query, jnp.repeat(key, heads, axis=2), '...qhd,...khd->...hqk',
+                                scale_logits=True)
+
+    np.testing.assert_array_equal(np.asarray(teacher(query))[:, :1], np.asarray(teacher(query[:, :, :1])))
+    both = scaled_dot_product_attention(query, key, value, implementation="reference", scale_logits=True,
+                                        range_safe=True)
+    alone = scaled_dot_product_attention(query[:, :, :1], key, value, implementation="reference",
+                                         scale_logits=True, range_safe=True)
+    np.testing.assert_array_equal(np.asarray(both[:, :, :1], np.float32), np.asarray(alone, np.float32))
+
+
+def test_jax_nns_form_keeps_a_query_tangent_the_scale_keeps_finite():
+    """jax.nn's form's forward-mode derivative at width 16 (`attention.range_safe`): a query of 2^127 against
+    a key of -4 in one entry, moving along itself with the key held, has the logit -2^127 and the tangent
+    -2^127, its direction taken by the scale's power of two before its product, where a tangent of the raw
+    products first, -2^129, read -inf."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(2.0 ** 127)
+    key = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(-4.0)
+
+    def scores(query):
+        return reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True)
+
+    value, tangent = jax.jvp(scores, (query,), (query,))
+    np.testing.assert_array_equal(np.asarray(value)[0, 0, 0], -(2.0 ** 127))
+    np.testing.assert_array_equal(np.asarray(tangent)[0, 0, 0], -(2.0 ** 127))
+
+
+def test_jax_nns_form_differentiates_its_scaled_pullback_at_every_order():
+    """jax.nn's form's mixed derivative at width 16 (`attention.range_safe`): zero queries and keys, a score
+    cotangent of 2, the query's cotangent `2 k / 4` moved along a key of `2^127` in one entry reads `2^126`,
+    every order differentiating the pullback that takes the scale before its products (`traced`), where the
+    primal's pullback formed `2^128` before the query's quarter."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    zeros = jnp.zeros((1, 1, width), jnp.float32)
+
+    def query_cotangent(key):
+        def scores(query):
+            return reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True)
+
+        _, pull = jax.vjp(scores, zeros)
+        return pull(jnp.full((1, 1, 1), 2.0, jnp.float32))[0]
+
+    _, moved = jax.jvp(query_cotangent, (zeros,), (zeros.at[0, 0, 0].set(2.0 ** 127),))
+    np.testing.assert_array_equal(np.asarray(moved)[0, 0, 0], 2.0 ** 126)
+
+
+def test_jax_nns_form_keeps_a_small_querys_bits_against_a_large_key():
+    """jax.nn's form at width 16 in bf16 on the reference path: a query entry of `(1 + 2^-7) 2^-126` against a
+    key's `2^126` has the logit `(1 + 2^-7) / 4`, which no product of them can overflow, so its row is
+    jax.nn's own arithmetic (`attention.range_safe`), its low bit kept, where its query taken by the scale's
+    power of two first, `2^-128` in bf16, lost it."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.bfloat16).at[0, 0, 0].set((1.0 + 2.0 ** -7) * 2.0 ** -126)
+    key = jnp.zeros((1, 1, width), jnp.bfloat16).at[0, 0, 0].set(2.0 ** 126)
+    logits = reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0], np.float32((1.0 + 2.0 ** -7) / 4))
+
+
+@pytest.mark.parametrize("hidden", ["nan", "infinite column"])
+def test_a_hidden_non_finite_key_leaves_a_visible_logits_range_guard_on(hidden):
+    """jax.nn's form at width 16 on the reference path of a range-safe call (`range_safe`, MSA's), causal: a
+    first query of 2^127 against its one visible key of -4 (the finite logit -2^127) beside a future key of
+    NaNs, or of zeros and `+inf` in the last entry, where the query's 0 meets it, finite values: the row
+    reads its visible key's value whole, each logit its raw product's or, where that is not finite, the
+    prescaled one's (`attention.range_safe`), where a bound of the row's magnitudes read a NaN maximum or
+    `0 · inf` and left the visible product overflowing; a visible NaN score is the product's own and
+    propagates."""
+    from dew.nn.attention import scaled_dot_product_attention
+
+    width = 16
+    future = (jnp.full((width,), np.nan, jnp.float32) if hidden == "nan"
+              else jnp.zeros((width,), jnp.float32).at[-1].set(np.inf))
+    query = jnp.zeros((1, 2, 1, width), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 127)
+    key = jnp.zeros((1, 2, 1, width), jnp.float32).at[0, 0, 0, 0].set(-4.0).at[0, 1, 0].set(future)
+    value = jnp.asarray([[[[3.0] * width], [[5.0] * width]]], jnp.float32)
+    out = scaled_dot_product_attention(query, key, value, causal=True, implementation="reference",
+                                       scale_logits=True, range_safe=True)
+    np.testing.assert_array_equal(np.asarray(out)[0, 0, 0], 3.0)
+
+
+def test_jax_nns_range_guard_keeps_fp32_under_a_narrowing_ambient_preset():
+    """jax.nn's form at width 16 in fp32 with `precision='highest'` on a CPU under the ambient preset
+    `F16_F16_F32`: Q 2^127 against K -4 reads the logit -2^127, its range guard reading its products alone
+    (`attention.range_safe`), where a bound's dot took the ambient float16 algorithm, which XLA's CPU
+    compiler has no kernel for."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(2.0 ** 127)
+    key = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(-4.0)
+    with jax.default_matmul_precision("F16_F16_F32"):
+        logits = reference_scores(query, key, "bqd,bkd->bqk", precision=jax.lax.Precision.HIGHEST,
+                                  scale_logits=True)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0], -(2.0 ** 127))
+
+
+def test_a_small_querys_bits_survive_a_large_entry_meeting_a_small_key_column():
+    """jax.nn's form at width 16 in bf16 on the reference path: a query of `(1 + 2^-7) 2^-126` in its first
+    entry and 8 in its last, against a key of `2^126` in its first and 0 in its last: its logit
+    `(1 + 2^-7) / 4`, its raw product finite, so jax.nn's own (`attention.range_safe`), where a bound of
+    unrelated entries' maxima took its query by a quarter first and lost its low bit."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    tiny = (1.0 + 2.0 ** -7) * 2.0 ** -126
+    query = jnp.zeros((1, 1, width), jnp.bfloat16).at[0, 0, 0].set(tiny).at[0, 0, -1].set(8.0)
+    key = jnp.zeros((1, 1, width), jnp.bfloat16).at[0, 0, 0].set(2.0 ** 126)
+    logits = reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0], np.float32((1.0 + 2.0 ** -7) / 4))
+
+
+def test_a_small_querys_bits_survive_another_key_heads_large_column():
+    """jax.nn's form at width 16 in bf16 over two heads as the reference path pairs them
+    (`'...qhd,...khd->...hqk'`): head 0's query `(1 + 2^-7) 2^-126` in its first entry and 8 in its last
+    against its key's `2^126` and 0, head 1's key `2^126` in its last entry: head 0's logit
+    `(1 + 2^-7) / 4`, its raw product finite (`attention.range_safe`), where a bound over every head's
+    keys took head 1's last column and prescaled head 0, losing its low bit."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    tiny = (1.0 + 2.0 ** -7) * 2.0 ** -126
+    query = jnp.zeros((1, 1, 2, width), jnp.bfloat16).at[0, 0, 0, 0].set(tiny).at[0, 0, 0, -1].set(8.0)
+    key = jnp.zeros((1, 1, 2, width), jnp.bfloat16).at[0, 0, 0, 0].set(2.0 ** 126).at[0, 0, 1, -1].set(
+        2.0 ** 126)
+    logits = reference_scores(query, key, "...qhd,...khd->...hqk", scale_logits=True)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0, 0], np.float32((1.0 + 2.0 ** -7) / 4))
+
+
+def test_a_small_logit_keeps_its_bits_beside_a_large_finite_one():
+    """jax.nn's form at width 16 in bf16: a query of `(1 + 2^-7) 2^-126` and `2^127` in its first two
+    entries against keys `[2^126, 0]` and `[0, 1.5]`: both raw products finite, so its logits
+    `(1 + 2^-7) / 4` and `1.5 · 2^125` are jax.nn's own (`attention.range_safe`), where a row's bound of
+    three quarters of fp32's largest prescaled the row and lost the first's low bit (train 1368's
+    review)."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.bfloat16).at[0, 0, 0].set((1.0 + 2.0 ** -7) * 2.0 ** -126).at[
+        0, 0, 1].set(2.0 ** 127)
+    key = jnp.zeros((1, 2, width), jnp.bfloat16).at[0, 0, 0].set(2.0 ** 126).at[0, 1, 1].set(1.5)
+    logits = reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0], np.float32([(1.0 + 2.0 ** -7) / 4,
+                                                                        1.5 * 2.0 ** 125]))
+
+
+def _fp16_narrowed(query, key, subscripts: str = "bqd,bkd->bqk"):
+    """`subscripts`' product of fp32 operands narrowed to fp16 first, as an `F16_F16_F32` preset's dot takes
+    them on a GPU (XLA's CPU compiler has no float16 dot)."""
+    return jnp.einsum(subscripts, query.astype(jnp.float16).astype(jnp.float32),
+                      key.astype(jnp.float16).astype(jnp.float32), precision=jax.lax.Precision.HIGHEST)
+
+
+def test_a_logit_its_narrowed_operands_overflow_takes_the_prescaled_product():
+    """jax.nn's form at width 16 in fp32 over a product whose dot narrows its operands to fp16 (as an
+    `F16_F16_F32` preset's dot takes them on a GPU): a query of 65536 against a key of -1, the logit
+    -16384, its raw product -inf (65536 past fp16's largest), so the query taken by its scale's quarter
+    first (`attention.range_safe`), 16384 within fp16, where a bound of the fp32 products left it raw and
+    the logit read -inf; and its cotangents pulled back through that prescaled query (train 1368's
+    review)."""
+    from dew.nn.attention import range_safe
+
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(65536.0)
+    key = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(-1.0)
+    logits, pull = jax.vjp(lambda query, key: range_safe(_fp16_narrowed, query, key,
+                                                         jnp.float32, None), query, key)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0], -16384.0)
+    # Its cotangents through the prescaled query too: the key's `1/4 · 65536`, where the raw query's
+    # pullback read `1/4 · float16(65536) = inf`.
+    dquery, dkey = pull(jnp.ones_like(logits))
+    np.testing.assert_array_equal(np.asarray(dkey)[0, 0], np.eye(1, width)[0] * 16384.0)
+    np.testing.assert_array_equal(np.asarray(dquery)[0, 0], np.eye(1, width)[0] * -0.25)
+
+
+def test_a_raw_logits_key_cotangent_keeps_a_small_querys_bits_beside_a_recovered_one():
+    """jax.nn's form at width 16 in fp32: a query of `(1 + 2^-23) 2^-126` and 8 against keys `[2^126, 0]`
+    and `[0, -2^126]`, the first logit raw and the second recovered (-2^127, its raw product overflowing),
+    under logit cotangents `[2^126, 0]`: the first key's cotangent `(1 + 2^-23) / 4` in its first entry,
+    the raw product's pullback where it is finite (`attention.range_safe`), where pulling the whole row
+    back through the prescaled query rounded its tiny entry and read 1/4 (train 1368's review)."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set((1.0 + 2.0 ** -23) * 2.0 ** -126).at[
+        0, 0, 1].set(8.0)
+    key = jnp.zeros((1, 2, width), jnp.float32).at[0, 0, 0].set(2.0 ** 126).at[0, 1, 1].set(-(2.0 ** 126))
+    logits, pull = jax.vjp(lambda key: reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True), key)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 1], -(2.0 ** 127))
+    (dkey,) = pull(jnp.zeros_like(logits).at[0, 0, 0].set(2.0 ** 126))
+    np.testing.assert_array_equal(np.asarray(dkey)[0, 0, 0], np.float32((1.0 + 2.0 ** -23) / 4))
+
+
+def test_a_logit_its_narrowed_key_overflows_takes_the_prescaled_key():
+    """The same narrowing product with its operands' roles swapped: a query of -1 against a key of 65536,
+    the logit -16384 and its cotangents the query's `1/4 · 65536` and the key's `-1/4`, the key taken by
+    the scale's quarter first where the prescaled query's product still overflows (`attention.range_safe`),
+    where only the query was prescaled and the logit and the query's cotangent read infinite (train 1461's
+    review)."""
+    from dew.nn.attention import range_safe
+
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(-1.0)
+    key = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(65536.0)
+    logits, pull = jax.vjp(lambda query, key: range_safe(_fp16_narrowed, query, key, jnp.float32, None),
+                           query, key)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0], -16384.0)
+    dquery, dkey = pull(jnp.ones_like(logits))
+    np.testing.assert_array_equal(np.asarray(dquery)[0, 0], np.eye(1, width)[0] * 16384.0)
+    np.testing.assert_array_equal(np.asarray(dkey)[0, 0], np.eye(1, width)[0] * -0.25)
+
+
+@pytest.mark.parametrize(("width", "magnitudes", "cotangents"),
+                         [(16, (65536.0, 65536.0), (16384.0, 16384.0)),
+                          (64, (65536.0, 131072.0), (16384.0, 8192.0))], ids=["even", "uneven"])
+def test_a_logit_both_narrowed_operands_overflow_splits_the_prescale(width, magnitudes, cotangents):
+    """The same narrowing product with a query and a key both past fp16's largest: the logit `2^30` and
+    the operands' cotangents the scale times the other's, the prescale split between them by their headroom
+    (`attention._prescale_split`: at width 64 and 1/8, a half on the query of 65536 and a quarter on the
+    key of 131072, both 32768), where either one-sided prescale, or fixed splits of it, left an operand
+    narrowed to infinity and read +inf (train 1461's reviews)."""
+    from dew.nn.attention import range_safe
+
+    query = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(magnitudes[0])
+    key = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(magnitudes[1])
+    logits, pull = jax.vjp(lambda query, key: range_safe(_fp16_narrowed, query, key, jnp.float32, None),
+                           query, key)
+    np.testing.assert_array_equal(np.asarray(logits)[0, 0, 0], 2.0 ** 30)
+    dquery, dkey = pull(jnp.ones_like(logits))
+    np.testing.assert_array_equal(np.asarray(dquery)[0, 0], np.eye(1, width)[0] * cotangents[0])
+    np.testing.assert_array_equal(np.asarray(dkey)[0, 0], np.eye(1, width)[0] * cotangents[1])
+
+
+@pytest.mark.parametrize(("width", "queries", "keys", "logits", "cotangents"), [
+    (16, (-1.0, -131072.0), (65536.0, 1.0), (-16384.0, -32768.0), ((16384.0, 0.25), (-0.25, -32768.0))),
+    (64, (131072.0, 262144.0), (65536.0, 1.0), (2.0 ** 30, 32768.0), ((8192.0, 0.125), (16384.0, 32768.0))),
+], ids=["one-sided", "uneven"])
+def test_each_batchs_narrowed_logit_takes_its_own_prescale(width, queries, keys, logits, cotangents):
+    """The same narrowing product over two batch items whose operands need different splits of the
+    prescale: each item's logit and cotangents its own, a logit the whole call's headroom split leaves
+    infinite taken by the split of the power's exponent that holds it (`attention._prescale_splits`: at
+    width 64 and 1/8, a quarter on the first item's query of 131072 and a half on its key of 65536), where
+    the call's one split, or a few fixed ones, left an item's operand narrowed to infinity (train 1461's
+    reviews)."""
+    from dew.nn.attention import range_safe
+
+    query = jnp.zeros((2, 1, width), jnp.float32).at[:, 0, 0].set(jnp.asarray(queries))
+    key = jnp.zeros((2, 1, width), jnp.float32).at[:, 0, 0].set(jnp.asarray(keys))
+    found, pull = jax.vjp(lambda query, key: range_safe(_fp16_narrowed, query, key, jnp.float32, None),
+                          query, key)
+    np.testing.assert_array_equal(np.asarray(found)[:, 0, 0], logits)
+    dquery, dkey = pull(jnp.ones_like(found))
+    np.testing.assert_array_equal(np.asarray(dquery)[:, 0, 0], cotangents[0])
+    np.testing.assert_array_equal(np.asarray(dkey)[:, 0, 0], cotangents[1])
+
+
+def test_a_raw_rows_key_cotangent_keeps_its_bits_beside_a_narrowed_row():
+    """jax.nn's form at width 16 in fp32 over a product whose dot narrows its operands to fp16: queries of
+    65536 (narrowed to infinity, its logit recovered) and `(1 + 2^-10) 2^-14` (raw) against one key of -1,
+    under logit cotangents `2^-16` and `-2^14`: the key's cotangent `1/4 - (1 + 2^-10) / 4 = -2^-12`, each
+    query row pulled back through its own arm (`attention.range_safe`), where the prescaled pullback of
+    both rows quartered the raw row's query below fp16's normals and read 0 (train 1368's review)."""
+    from dew.nn.attention import range_safe
+
+    width = 16
+    query = jnp.zeros((1, 2, width), jnp.float32).at[0, 0, 0].set(65536.0).at[0, 1, 0].set(
+        (1.0 + 2.0 ** -10) * 2.0 ** -14)
+    key = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(-1.0)
+    _, pull = jax.vjp(lambda key: range_safe(_fp16_narrowed, query, key, jnp.float32, None),
+                      key)
+    (dkey,) = pull(jnp.asarray([[[2.0 ** -16], [-(2.0 ** 14)]]], jnp.float32))
+    np.testing.assert_array_equal(np.asarray(dkey)[0, 0, 0], -(2.0 ** -12))
+
+
+def test_a_key_cotangent_past_fp32_in_its_split_sum_takes_the_common_power():
+    """jax.nn's form at width 16 in fp32 under the explicit `BF16_BF16_F32` preset: queries of `2^127` (raw)
+    and fp32's largest (narrowed to bf16's infinity, its logit recovered) against one key of -1, under
+    logit cotangents 8 and -2: the key's cotangent `2^127`, its entry taken through the prescaled query at
+    the common power (`attention.range_safe`), where the split's raw row alone formed `2 · 2^127` and read
+    inf before the recovered row's `-2^127` met it (train 1368's review)."""
+    from dew.nn.attention import reference_scores
+
+    width = 16
+    query = jnp.zeros((1, 2, width), jnp.float32).at[0, 0, 0].set(2.0 ** 127).at[0, 1, 0].set(
+        np.finfo(np.float32).max)
+    key = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(-1.0)
+    _, pull = jax.vjp(lambda key: reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True,
+                                                   precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32), key)
+    (dkey,) = pull(jnp.asarray([[[8.0], [-2.0]]], jnp.float32))
+    np.testing.assert_array_equal(np.asarray(dkey)[0, 0, 0], 2.0 ** 127)
+
+
+def test_a_broadcast_querys_recovered_cotangent_keeps_its_shape():
+    """jax.nn's form at width 16 over `'...qd,...kd->...qk'` with a query `[1, 1, 16]` of 65536 (narrowed to
+    fp16's infinity, its logits recovered) against keys `[2, 1, 16]` of -1: its cotangents under unit logit
+    cotangents the query's shape, `2 · (-1/4)`, and each key's 16384 (`attention.range_safe`'s split
+    pullback, its rows any of their broadcast copies), where the split broadcast the query to two rows and
+    its pullback's branches disagreed in shape (train 1416's review)."""
+    from dew.nn.attention import range_safe
+
+    subscripts = "...qd,...kd->...qk"
+    width = 16
+    query = jnp.zeros((1, 1, width), jnp.float32).at[0, 0, 0].set(65536.0)
+    key = jnp.zeros((2, 1, width), jnp.float32).at[:, 0, 0].set(-1.0)
+    logits, pull = jax.vjp(lambda query, key: range_safe(
+        lambda q, k: _fp16_narrowed(q, k, subscripts), query, key, jnp.float32, None), query, key)
+    dquery, dkey = pull(jnp.ones_like(logits))
+    assert dquery.shape == query.shape
+    np.testing.assert_array_equal(np.asarray(dquery)[0, 0], np.eye(1, width)[0] * -0.5)
+    np.testing.assert_array_equal(np.asarray(dkey)[:, 0, 0], [16384.0, 16384.0])

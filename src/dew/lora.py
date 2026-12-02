@@ -84,6 +84,7 @@ from dew.nn.flops import (
 )
 from dew.nn.kernels import low_rank, selection
 from dew.nn.precision import EXACT_FLOAT32, accumulated, at_least_fp32, biased, float32_dot_general
+from dew.nn.projections import model_tree
 from dew.nn.protocols import (
     Adapted,
     Counted,
@@ -242,8 +243,9 @@ class LoRA:
         from dew.nn.inputs import request_key
 
         _refuse_unadaptable(model)
-        # A draw boxes the parameters its modules declare the axes of; the adapter reads their values.
-        variables = unboxed(variables)
+        # A draw boxes the parameters its modules declare the axes of; the adapter reads their values, each
+        # layer's own (`model_tree`).
+        variables = model_tree(model, unboxed(variables))
         if fp8_base is not None:
             model = fp8_base.joined(model)
         scaling = 2.0 * self.rank if self.alpha is None else float(self.alpha)
@@ -275,7 +277,8 @@ class LoRA:
 
         adapter = LoRA.load(model, variables, _adapter_files(pinned_source(source), self.weight_name),
                             layouts=layouts, base=base)
-        wanted = set(_named(bound_layouts(model, thaw(variables), layouts or {}), self.modules))
+        wanted = set(_named(bound_layouts(model, thaw(model_tree(model, variables)), layouts or {}),
+                            self.modules))
         stated = {"targets": sorted(wanted), "rank": self.rank, "alpha": scaling, "rslora": self.rslora,
                   "dropout": self.dropout}
         targets = adapter.targets.values()
@@ -313,10 +316,11 @@ class LoRA:
         measurement holds the GPU; a run records its result, so a rerun
         reproduces the choice without measuring.
         """
-        bound = _named(bound_layouts(model, thaw(variables), layouts or {}),
+        layered = thaw(model_tree(model, variables))
+        bound = _named(bound_layouts(model, layered, layouts or {}),
                        self.modules if modules is None else tuple(modules))
         sites = tuple("/".join(layout.paths[0][1:-1]) for layout in bound.values())
-        return measured_fp8_sites(thaw(variables), sites, tokens)
+        return measured_fp8_sites(layered, sites, tokens)
 
     @staticmethod
     def load(model: nn.Module, variables: Variables, path: str | FilePath, *,
@@ -332,6 +336,7 @@ class LoRA:
         `apply`'s does.
         """
         _refuse_unadaptable(model)
+        variables = model_tree(model, variables)
         bound = bound_layouts(model, thaw(variables), layouts or {})
         path = FilePath(path)
         if (path / PEFT_WEIGHTS).is_file():
@@ -658,7 +663,7 @@ class AdapterSet:
             if held.keys() != kept.keys() or not all(_same(held[path], kept[path]) for path in kept):
                 raise ValueError(f"adapter {name!r} is bound over other weights than {names[0]!r}'s, and an "
                                  f"adapter set runs every adapter over one base's")
-        weights = unboxed(thaw(first.variables))
+        weights = unboxed(thaw(model_tree(base, first.variables)))
         factors = {name: leaves_by_path(adapter.variables["params"]) for name, adapter in adapters.items()}
         paths = sorted({path for adapter in adapters.values() for path in adapter.targets})
         stacked, scales, targets = {}, {}, {}

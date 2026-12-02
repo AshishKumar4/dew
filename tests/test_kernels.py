@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import tier_wire
-from arm_arithmetic import drawn_on_the_host
+from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
 from attention_oracle import (
     ATTENTION_SEEDS,
     attention_and_grads,
@@ -142,7 +142,9 @@ def cudnn_runs_a_calls_packed_documents_on_par(width, lengths, without_determini
     if named is None or named < (9, 0):
         pytest.skip("cuDNN's packed sequences run from sm90")
     tokens = sum(lengths[0])
-    own = {"segment_ids": jnp.asarray(documents(lengths)), "max_segments": 2}
+    # Made on the host: a GPU tier prepare's compile-only GPU computes nothing (its arms close over it).
+    with ahead_on_the_host(wherever=True):
+        own = {"segment_ids": jnp.asarray(documents(lengths)), "max_segments": 2}
 
     def attend(implementation):
         return lambda q, k, v: scaled_dot_product_attention(q, k, v, implementation=implementation,
@@ -439,11 +441,12 @@ def queries_packed_against_keys_of_their_own_lengths_attend_their_own_documents(
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("axis, split", [("data", (0,)), ("tensor", (2,))])
-def flash_keeps_the_kernel_contract_on_a_mesh(axis, split, without_deterministic_ops):
+def flash_keeps_the_kernel_contract_on_a_mesh(axis, split):
     """FlashAttention-2 over rows split two ways, or query heads split two ways with the key heads
     they read, runs per shard (`sharded.assert_runs_per_shard`): the output and the three input
     gradients on par with one device's over the site's draws, no operand moved between devices and
-    no copy or transpose at the kernel's edge."""
+    no copy or transpose at the kernel's edge. Its schedule is a user's process's (`users_process`: no
+    deterministic ops nor the suite's matmul precision), as its flow runs it."""
     from jax.sharding import Mesh, PartitionSpec
     from sharded import assert_runs_per_shard
 

@@ -3,12 +3,14 @@
 built around it."""
 
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from arm_arithmetic import ahead_on_the_host
 from float64_replay import float64_replay
-from model_support import attending
+from model_support import attending, under_kernels
 from reference_error import as_given, assert_as_exact, widened
 
 from dew.diffusion import presets
@@ -91,19 +93,15 @@ def test_a_run_config_trains_meanflow_and_its_saved_task_samples_in_one_step(tmp
     from dew.registry import ModelConfig
 
     config = DiffusionRunConfig(
-        model=ModelConfig(
-            "simple_dit",
-            {"patch_size": 2, "emb_features": 16, "num_layers": 1, "num_heads": 2,
-             "dtype": "float32"},
-        ),
+        model=ModelConfig(functools.partial(SimpleDiT, patch_size=2, emb_features=16,
+                                            num_layers=1, num_heads=2, dtype="float32")),
         data=images_of("tfds://oxford_flowers102", 4),
         preset=presets.MeanFlow(),
         val_metrics=(),
         trainer=TrainerConfig(checkpoint_dir=str(tmp_path)),
         text=TextCondition(encoder="char_table", checkpoint="char_table"),
-        objective=ObjectiveConfig("mean_flow",
-                                  {"omega": 2.0, "kappa": 0.5, "solver": Euler(), "steps": 2,
-                                   "ema_decay": None}),
+        objective=ObjectiveConfig(functools.partial(MeanFlowObjective, omega=2.0, kappa=0.5,
+                                                    solver=Euler(), steps=2, ema_decay=None)),
     )
     run = tmp_path / "run"
     task, state, _ = saved_after_one_step(config, lambda task: batch_for(task, 4), run, 1e-2)
@@ -123,9 +121,9 @@ Triton's kernel and for cuDNN's on an A100 and a GH200 alike (node receipts UB-M
 
 def meanflow_case(kernel: str):
     """The site of a MeanFlow step through the fused attention `kernel`: `(dew, reference, truth, draw)`,
-    the step through `kernel` and through xla, both in bf16, and the xla step's program replayed in float64
-    (`float64_replay`), each the step's loss and every parameter's gradient as a function of a draw's
-    weights, images and the step's raw key, which draws the step's times and noise.
+    the step through `kernel` and through xla, both in bf16, and the xla step's program, its products XLA's
+    dots, replayed in float64 (`float64_replay`), each the step's loss and every parameter's gradient as a
+    function of a draw's weights, images and the step's raw key, which draws the step's times and noise.
 
     A draw's weights are the model's own initializers' at the draw's key, each matrix that initializes to
     zero drawn as a lecun-normal matrix of its shape: adaLN-Zero's modulation and output start at zero,
@@ -139,20 +137,28 @@ def meanflow_case(kernel: str):
                       dtype="bfloat16")
     # Each a program of its own (row 6857): run op by op, the model's initializer, and check 1's one call
     # of each arm on a draw holding NumPy arrays (`reference_error._refuse_numpy_arms`), compiled over a
-    # thousand small programs on the GPU a cell holds. Its inputs' table and its initial weights on the
-    # host, before its site, as a GPU tier part's prepare runs it (row 8028).
+    # thousand small programs on the GPU a cell holds.
+    # Its table drawn on the host, before its site, as a GPU tier part's prepare runs it (row 8028), and
+    # NumPy's, so an arm states it alike wherever its prepare and its run place it (row 13298).
     with ahead_on_the_host():
-        inputs = InputSpec(Field("image", (16, 16, 3)),
-                           {"textcontext": Condition(CharTable.from_pretrained("char_table"))})
-        xla = MeanFlowObjective(model, presets.MeanFlow()(), inputs, ema_decay=None)
-        template = attending("xla")(jax.jit(xla.init))(jax.random.PRNGKey(0))
-    tokens = xla.inputs.tokenize(["a", "b", "c", "d"] * 4)
+        table = jax.device_get(CharTable.from_pretrained("char_table").params)
+    inputs = InputSpec(Field("image", (16, 16, 3)),
+                       {"textcontext": Condition(CharTable.from_pretrained("char_table", params=table))})
+
+    def objective():
+        # The objective made where it is used, from the parts an identity states: an objective, and its
+        # process's schedule, holds no form a statement reads, so an arm closing over one ran unprepared on
+        # every tier (row 13298).
+        return MeanFlowObjective(model, presets.MeanFlow()(), inputs, ema_decay=None)
+
+    tokens = objective().inputs.tokenize(["a", "b", "c", "d"] * 4)
 
     @attending("xla")
     @jax.jit
     def draw(seed):
         keys = jax.random.split(jax.random.PRNGKey(seed), 4)
-        leaves, tree = jax.tree.flatten(xla.init(keys[2])["params"])
+        variables = objective().init(keys[2])
+        leaves, tree = jax.tree.flatten(variables["params"])
         zeroed = jax.random.split(keys[3], len(leaves))
         params = jax.tree.unflatten(tree, [
             jnp.where(jnp.any(leaf != 0), leaf, (jax.random.normal(key, leaf.shape, leaf.dtype)
@@ -160,21 +166,25 @@ def meanflow_case(kernel: str):
             if leaf.ndim >= 2 else leaf
             for key, leaf in zip(zeroed, leaves, strict=True)])
         pixels = jax.random.randint(keys[0], (16, 16, 16, 3), 0, 256).astype(jnp.uint8)
-        return params, pixels, keys[1]
+        # The variables whole, drawn on the draw's device, which an arm takes as its argument rather than
+        # closing over a template placed where its prepare or its run places it.
+        return {**variables, "params": params}, pixels, keys[1]
 
-    def stepped(task):
-        def run(params, pixels, key):
-            batch = {"image": pixels, **tokens}
-            step = Step(step=jnp.asarray(0), key=jnp.asarray(key), ema=None)
+    def stepped(variables, pixels, key):
+        batch = {"image": pixels, **tokens}
+        step = Step(step=jnp.asarray(0), key=jnp.asarray(key), ema=None)
+        task = objective()
 
-            def loss_of(tree):
-                return task.scalar_loss({**template, "params": tree}, batch, step)[0]
+        def loss_of(tree):
+            return task.scalar_loss({**variables, "params": tree}, batch, step)[0]
 
-            return jax.value_and_grad(loss_of)(params)
-        return run
+        return jax.value_and_grad(loss_of)(variables["params"])
 
-    return (attending(kernel)(stepped(xla)), attending("xla")(stepped(xla)),
-            attending("xla")(float64_replay(stepped(xla), compiled=True)), draw)
+    # The truth's products XLA's dots: a GPU's template GEMM (an sm90's grouped product's Mosaic launch, as
+    # its Dense layers' backward reaches it) is a launch whose body the replay does not open (row 13298).
+    return (attending(kernel)(stepped), attending("xla")(stepped),
+            under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)),
+            draw)
 
 
 def agrees_with_xla(kernel: str) -> None:
