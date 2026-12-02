@@ -284,7 +284,7 @@ def swapped(directory: Path, foreign: Callable[[Entries, Entries, Path], set[Pat
         # it: a folder not setgid given another group than its maker's is `grpid`'s, whatever no probe read
         # (row 14088: no folder made at the commit).
         initial = staging.lstat()
-        if grpid is None and not initial.st_mode & stat.S_ISGID and initial.st_gid != os.getegid():
+        if grpid is None and not initial.st_mode & stat.S_ISGID and initial.st_gid != _effective_group():
             grpid = True
         if before is not None:
             # The group and setgid inheritance of the tree it replaces, before anything is written in it.
@@ -561,7 +561,7 @@ def _granted(staging: Path, directory: Path, held_at: os.stat_result | None, mad
         group = next(iter(groups))
         allowed = functools.reduce(operator.and_, (stat.S_IMODE(each.st_mode) for each in found))
         earlier.update((entry, (group, allowed)) for entry in entries)
-    egid = os.getegid()
+    egid = _effective_group()
     if held_at is None:
         # The group and setgid bit a folder made in the parent takes now: the parent's where it is setgid or
         # the filesystem gives its folder's (`grpid`), the publisher's otherwise, the least it gives where no
@@ -611,12 +611,21 @@ def _grouped(path: Path, group: int | None) -> None:
         os.chown(path, -1, group, follow_symlinks=False)
 
 
+def _effective_group() -> int:
+    """This process's effective group; 0 on Windows, whose files carry none (their st_gid is 0), so a
+    release's group there is never another and none is given (`_grouped`)."""
+    return os.getegid() if sys.platform != "win32" else 0
+
+
 def _keeps_folder_group(parent: Path) -> bool | None:
     """Whether the filesystem at `parent` gives an entry made in a folder that is not setgid that folder's
     group (`grpid`, BSD's rule) rather than its maker's: read off a probe folder made there and removed, its
     setgid bit cleared and, where it is in the maker's group, given another group the maker may give (one
     of its own, or any where it is root), and a folder made in it. None where no other group is the
-    maker's to give, whose answer no probe reads (`_granted` then gives the publisher's group)."""
+    maker's to give, whose answer no probe reads (`_granted` then gives the publisher's group). False on
+    Windows, whose files carry no group."""
+    if sys.platform == "win32":
+        return False
     egid = os.getegid()
     others = sorted(set(os.getgroups()) - {egid}) or ([egid + 1] if os.geteuid() == 0 else [])
     probe = _beside(parent / "probe", ".group")
