@@ -37,8 +37,9 @@ def test_the_native_gradient_step_witness_follows_the_unaligned_groups_promotion
     from dew.nn.kernels import grouped_matmul
 
     sizes = jnp.asarray(cert.SIZES, jnp.int32)
-    def gradient(x, dy):
-        return gemm.gemm_t(x, dy, sizes, precision='highest', out_dtype=jnp.float32, interpret_on_cpu=True)
+    def gradient(x, dy, *, interpret_on_cpu=False):
+        return gemm.gemm_t(x, dy, sizes, precision='highest', out_dtype=jnp.float32,
+                           interpret_on_cpu=interpret_on_cpu)
 
     x = np.zeros((cert.ROWS, cert.DEPTH), dtype=jnp.bfloat16)
     dy = jnp.ones((cert.ROWS, cert.WIDTH), jnp.bfloat16)
@@ -47,7 +48,7 @@ def test_the_native_gradient_step_witness_follows_the_unaligned_groups_promotion
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
         geometry = cert.depth_step(grouped_matmul.MosaicTgmm, gradient, x, dy)
         steps = cert.steps_of(cert.SIZES, *geometry)
-        run = jax.jit(gradient)
+        run = jax.jit(lambda rows, dy: gradient(rows, dy, interpret_on_cpu=True))
         states = cert.states_of(lambda rows: np.array(run(rows, dy))[:, :1, :1], x, steps)
     products = cert.stepped_products(x[:, :1], np.ones((cert.ROWS, 1), np.float64))
     assert all(bool(held.item()) for held in cert.witnessed(states, steps, products)[4])
