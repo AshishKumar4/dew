@@ -24,6 +24,7 @@ from model_support import Digits, attending, compiled_apply, decoder, serving_ta
 from reference_error import as_given, assert_as_exact, dew_path
 from serving_support import (
     Served,
+    admitted_counts,
     assert_same_draws,
     assert_same_generation,
     assert_served_as_exact,
@@ -918,22 +919,23 @@ def hybrid_task(stack=hybrid_model):
 
 
 @pytest.mark.parametrize("stack", [hybrid_model, parallel_hybrid_model], ids=["layered", "parallel"])
-@pytest.mark.parametrize("options", [
-    {}, {"cache": PagedKV(page_size=4, pages=64)},
-    {"cache": PagedKV(page_size=4, pages=64), "chunk": 3},
-], ids=["dense", "paged", "paged-chunked"])
+@pytest.mark.parametrize("options", [{}, {"chunk": 3}, {"cache": PagedKV(page_size=4, pages=64)},
+                                     {"cache": PagedKV(page_size=4, pages=64), "chunk": 3}],
+                         ids=["dense", "dense-chunked", "paged", "paged-chunked"])
 def test_a_hybrid_stack_serves_each_rows_own_state_beside_its_pages(options, stack):
-    """A paged server keeps the attention layer's keys in its pool and each row's recurrent state
-    in the row's slot: a row starts from a fresh state, wherever a former occupant left its own,
-    and a prompt prefilled three tokens a step continues the state its earlier pieces left. Every
-    row is the lone task call's. A parallel hybrid's layers (Falcon-H1's, `parallel_hybrid_model`)
-    hold both in each layer, beside each other."""
+    """A paged server keeps the attention layer's keys in its pool and each row's recurrent state in its
+    slot: a row starts from a fresh state, a former occupant's left aside, and a prompt prefilled three
+    tokens a step (over a dense cache in the mixed step alone, row 5321: seven tokens counted 3, 6, 7)
+    continues its earlier pieces' state. Every row is the lone call's, a parallel hybrid's too."""
     bound = hybrid_task(stack)
     alone = [bound(prompt, budget, key=index)
              for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
-    _, tickets = served_alongside(bound, **options)
+    server, tickets = served_alongside(bound, **options)
+    assert server.mixed_refusal is None
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
+    if "chunk" in options and "cache" not in options:
+        assert admitted_counts(bound, PROMPTS[2], steps=3, **options) == [3, 6, 7]
 
 
 HYBRID_CACHE = PagedKV(page_size=4, pages=40, prefix_cache=True)
