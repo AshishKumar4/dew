@@ -279,6 +279,9 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
     decays' prefix `G` as a double float (`precision.compensated_difference` its pairs') and `beta` `[...,
     C]`, `ids` and `teams` `[..., C]` broadcast against them."""
     length = query.shape[-2]
+    total = jnp.zeros((*query.shape[:-1], query.shape[-1] // 2), query.dtype)
+    if length <= group:
+        return total
     doc, team = (jnp.broadcast_to(t, beta.shape) for t in (ids, teams))
     # One pair-score pass per chunk (row 7672): mask cross-document and same/earlier-group pairs before any
     # product so inf * 0 never appears across documents or groups (row 8566).
@@ -291,7 +294,6 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
     sq, inv_q_all = _rotated_scale(query)
     sk, inv_k_all = _rotated_scale(key)
     q_scaled, k_scaled = query * sq, key * sk
-    total = jnp.zeros((*query.shape[:-1], query.shape[-1] // 2), query.dtype)
     limit = np.float32(2.0 ** 125)
     size = length
     while size > group:
