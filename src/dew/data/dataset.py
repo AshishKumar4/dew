@@ -875,11 +875,6 @@ class Loader:
     batch: int
     ramp: Ramp | None = None
     held_out: int = 0
-    stored: bool = False
-    """Whether every source its training read draws from holds its records, in memory or a store (files, a
-    hub's, a map-style dataset), however it is read: none of them a producer's iterator that hands its
-    records as it is asked (`from_iter`, a Grain `IterDataset`, a streamed Hugging Face `IterableDataset`),
-    whose next record waits on what the producer hands."""
     counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     validation_counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     plan: Plan | None = None
