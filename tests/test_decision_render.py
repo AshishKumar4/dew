@@ -591,7 +591,7 @@ def _normalized_added(directory: Path) -> str:
     backend.normalizer = normalizers.NFC()
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     backend.post_processor = processors.ByteLevel(trim_offsets=False)
-    backend.add_tokens([AddedToken("\u212a" * 60 + "Z", normalized=True)])
+    backend.add_tokens([AddedToken("\u212a" * 600 + "Z", normalized=True)])
     backend.save(str(directory / "tokenizer.json"))
     config = {"tokenizer_class": "PreTrainedTokenizerFast"}
     (directory / "tokenizer_config.json").write_text(json.dumps(config))
