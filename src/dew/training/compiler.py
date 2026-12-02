@@ -1350,8 +1350,9 @@ class StepCompiler[L, E]:
 
     def loss_shaped(self, stepping: Stepping, schedule: Schedule) -> Stepping:
         """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is made once for what decides
-        it: the window and split, the objective's rung, the trace's context (`options.trace_context`) and
-        the state's and batch's types; read again by the run's fit check and its plan's candidates (a
+        it: the window and split, the objective's rung, the device steps its batch runs (`Stepping.device`,
+        by their objects), the trace's context (`options.trace_context`) and the state's and batch's types;
+        read again by the run's fit check and its plan's candidates (a
         candidate lowered again past a spilled kernel, `Relowered`, or at its narrow copies). Kept until the
         next plan is made (`_planned`). Row 6320: nine identical traces, 61.6 s, of a 4B decision step's
         start (LF-PROMO3); the fit check's and the plan's were two of a CPU start's. Each trace is kept with
@@ -1362,8 +1363,8 @@ class StepCompiler[L, E]:
 
         def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
             rung = rung_record(self.objective, xla_defaults=False, narrow=True)
-            key = (window, split, json.dumps(rung, sort_keys=True), trace_context(), _shaped(view),
-                   _shaped(rows))
+            key = (window, split, json.dumps(rung, sort_keys=True), tuple(map(id, stepping.device)),
+                   trace_context(), _shaped(view), _shaped(rows))
             if key not in traced:
                 before, schedule.pipelined = schedule.pipelined, False
                 shapes = held(view, rows, window, split)
