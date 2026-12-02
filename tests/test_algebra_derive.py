@@ -972,6 +972,78 @@ def test_scalar_weights_broadcast_before_subnormal_moment_dispatch(mode):
         np.testing.assert_array_equal(gradient, np.full(x.shape, 0.25, np.float32))
 
 
+@pytest.mark.parametrize("mode", ["direct", "walk", "merge"])
+def test_weighted_moments_keep_subnormal_variance_nonnegative_and_exact_cotangent_bits(mode):
+    """Subnormal-weight rows keep a single-live-sample variance zero (never negative) and preserve
+    stored subnormal cotangents through reverse-over-forward variance centering on FTZ backends."""
+    from dew.algebra import moments
+
+    weighted = (moments.weighted_moments if mode == "direct"
+                else functools.partial(moments.chunked_moments, tile=1, mode=mode))
+    t = np.float32(2.0 ** -23)
+    single_x = np.asarray([[np.float32((1.0 + 3.0 * t) * 2.0 ** 60), 0.0]], np.float32)
+    single_w = np.asarray([[np.float32((1.0 + 16.0 * t) * 2.0 ** -127), 0.0]], np.float32)
+    mean, variance = jax.jit(weighted)(single_x, single_w)
+    np.testing.assert_array_equal(mean, [single_x[0, 0]])
+    np.testing.assert_array_equal(variance, [0.0])
+
+    x = np.asarray([[0.0, 0.0]], np.float32)
+    w = np.asarray([[2.0 ** -128, 1.0]], np.float32)
+    dx = np.asarray([[1.0, 0.0]], np.float32)
+
+    def jvp_var(xv):
+        return jax.jvp(lambda a: weighted(a, w)[1].sum(), (xv,), (dx,))[1]
+
+    mixed = jax.jit(jax.grad(jvp_var))(x)
+    expected = np.asarray([[2.0 ** -127, -(2.0 ** -127)]], np.float32)
+    np.testing.assert_array_equal(np.asarray(mixed).view(np.uint32), expected.view(np.uint32))
+
+    # Subnormal narrow weights must be classified before widening so large-mean centering does not
+    # round small x values onto one binade before differentiating the mean.
+    mx = np.asarray([1.0, 0.0, 2.0 ** 30], np.float32)
+    mw = np.asarray([0.0, 0.0, 2.0 ** -24], np.float16)
+    mdw = np.asarray([1.0, -1.0, 0.0], np.float16)
+    _, dm = jax.jit(lambda xv, wv, dwv: jax.jvp(lambda w_: weighted(xv, w_)[0], (wv,), (dwv,)))(mx, mw, mdw)
+    np.testing.assert_array_equal(dm, np.float32(2.0 ** 24))
+
+
+@pytest.mark.parametrize("argnum", [0, 1], ids=["value", "weight"])
+@pytest.mark.parametrize("mode", ["direct", "walk", "merge"])
+def test_weighted_moments_keep_subnormal_mass_through_second_order_variance_derivatives(mode, argnum):
+    """Subnormal-weight rows stay accurate through 1st and 2nd derivatives of variance per gradient
+    leaf (including mixed subnormal/normal/zero-weight batches and singleton-weight direct calls)."""
+    from dew.algebra import moments
+
+    weighted = (moments.weighted_moments if mode == "direct"
+                else functools.partial(moments.chunked_moments, tile=1, mode=mode))
+    x = np.asarray([[2.0 ** 30, 0.0], [1.0, 2.0], [1.0, 3.0], [1.0, 3.0]], np.float32)
+    w = np.asarray([[2.0 ** -128, 1.0], [2.0 ** -128, 2.0 ** -128], [1.0, 1.0], [0.0, 0.0]], np.float32)
+    dx = np.asarray([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]], np.float32)
+    dw = np.asarray([[1.0, 0.0], [2.0 ** -128, 0.0], [1.0, 0.0], [1.0, 0.0]], np.float32)
+
+    def leaf_orders(fn, xv, wv, dxv, dwv):
+        grad_leaf = jax.grad(lambda a, b: fn(a, b)[1].sum(), argnums=argnum)
+        return jax.jvp(grad_leaf, (xv, wv), (dxv, dwv))
+
+    got = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(weighted, xv, wv, dxv, dwv))(x, w, dx, dw)
+    with jax.enable_x64(new_val=True):
+        truth = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(moments.weighted_moments, xv, wv, dxv, dwv))(
+            x.astype(np.float64), w.astype(np.float64), dx.astype(np.float64), dw.astype(np.float64))
+    for leaf, ref in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
+        np.testing.assert_array_equal(np.asarray(leaf, np.float32), np.asarray(ref, np.float32))
+    if mode == "direct":
+        sx = np.asarray([[1.0, 3.0], [2.0, 4.0]], np.float32)
+        sw = np.asarray([[2.0 ** -128], [1.0]], np.float32)
+        sdx = np.asarray([[1.0, 0.0], [1.0, 0.0]], np.float32)
+        sdw = np.asarray([[2.0 ** -128], [1.0]], np.float32)
+        got_s = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(weighted, xv, wv, dxv, dwv))(sx, sw, sdx, sdw)
+        with jax.enable_x64(new_val=True):
+            ref_s = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(moments.weighted_moments, xv, wv, dxv, dwv))(
+                sx.astype(np.float64), sw.astype(np.float64), sdx.astype(np.float64), sdw.astype(np.float64))
+        for leaf, ref in zip(jax.tree.leaves(got_s), jax.tree.leaves(ref_s), strict=True):
+            np.testing.assert_array_equal(np.asarray(leaf, np.float32), np.asarray(ref, np.float32))
+
+
 @pytest.mark.parametrize("mode", ["walk", "merge"])
 def test_a_zero_leading_extent_masked_moment_retains_its_shapes_and_pullback(mode):
     from dew.algebra import moments
