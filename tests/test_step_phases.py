@@ -1346,3 +1346,25 @@ def test_phases_on_the_token_clock_saved_at_a_boundary_resume_on_another_process
     for report in reports:
         assert report["own"]
         assert report["one process"] == ([2, 2] if elastic else ["topology"])
+
+
+def test_a_boundary_rewound_on_a_stream_that_read_past_it_keeps_its_own_process_count():
+    """A phase read per share, then one read in one global order, on the committed-token clock, ended after
+    three steps: the boundary's position, holding no reader's, is its share's (`dew._position.translates`),
+    as the per-share phase it left was; rewound to it on the stream that read a batch of the global phase,
+    and saved again before any read, it is the same position, its share's still, not the global reader's it
+    retired."""
+    from dew._position import translates
+
+    middle = Pipeline(Memory(Indexed(7, 64)), name="middle").repeat().batch(8)
+    loader = compile(phases(DataPhase(source(1), Committed(10**6)), DataPhase(middle)), read="indexed",
+                     loading=READ)
+    with own_streams(loader, DataPartition()) as stream:
+        read(loader, 3, stream)
+        place = stream.get_state()
+    with own_streams(loader, DataPartition()) as stream:
+        boundary = stream.ending(place)
+        read(loader, 1, stream)
+        stream.set_state(boundary)
+        resaved = stream.get_state()
+    assert json.loads(resaved) == json.loads(boundary) and not translates(resaved)
