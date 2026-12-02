@@ -52,7 +52,7 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     """Both fused gated MLP forms (`fused_products` paired and Formulation (C) `wide_products`) on the
     template's launches, interpreted as `generation_name`: output and all four gradients (rows, gate, up,
     down) hold check 1 against the three products apart from float64 truth, recording mosaic routes."""
-    from dew.nn.residuals import recomputing
+    from dew.nn.residuals import Residual, recomputing
 
     runner = wide_products if form == "wide" else fused_products
 
@@ -62,7 +62,7 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     label = f"{form} {activation} MLP, limit {limit}, on {generation_name}"
     apart, truth = (with_gradients(_apart(activation, limit, truth=truth)) for truth in (False, True))
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as routes, recomputing(())):
+          generation.routes() as routes, recomputing((), retained=(Residual.GATED_PRODUCT,))):
         assert_as_exact(with_gradients(run_form), jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 
@@ -279,15 +279,19 @@ def test_the_gated_mlp_retains_the_named_down_input(products):
     assert shapes == [(rows.shape[0], gate.shape[-1])]
 
 
-def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint():
+@pytest.mark.parametrize("decoder_scope", [False, True], ids=["plain", "decoder-without-local-remat"])
+def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint(decoder_scope):
     from jax._src.ad_checkpoint import saved_residuals
+
+    from dew.nn.residuals import recomputing
 
     rows, gate, up, down, _ = _draw(0)
     names = ("first_projection", "second_projection", "output_projection")
 
     def block(rows, gate, up, down):
-        return fused_products(jax.lax.stop_gradient(rows), (jax.lax.stop_gradient(gate),
-                              jax.lax.stop_gradient(up), down), "swiglu", names=names)
+        frozen = tuple(map(jax.lax.stop_gradient, (rows, gate, up)))
+        with recomputing(() if decoder_scope else None):
+            return fused_products(frozen[0], (*frozen[1:], down), "swiglu", names=names)
 
     pinned = jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(*names[:2]))
     with generation.chosen(grouped_matmul="xla"):
@@ -781,7 +785,7 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.kernels.templates.gemm import tiling
     from dew.nn.mlp import GatedMLP
-    from dew.nn.residuals import recomputing
+    from dew.nn.residuals import Residual, recomputing
     from tools.timing_cases import DENSE, TOKENS
 
     hidden, depth = DENSE["qwen3.5-4b down"]
@@ -793,7 +797,7 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
 
     # Compile first so Mosaic dumps fresh PTX before in-process module caching.
     def retained_step(params, rows, dy):
-        with recomputing(()):
+        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
             val, pull = jax.vjp(layer.apply, params, rows)
             return val, pull(dy)
 
@@ -815,10 +819,12 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
     plain_down_tile = plain_dx_tile((TOKENS, depth), (hidden, depth))
     plain_gate_tile = plain_dx_tile((TOKENS, hidden), (depth, hidden))
 
-    for minimal in (False, True):
+    for rung in ("minimal", "ordinary", "retained"):
+        minimal = rung == "minimal"
         policy = REMAT_POLICIES["minimal"] if minimal else None
-        recomp = recomputed_inside(policy) if minimal else ()
-        retained = (*policy.save, *policy.offload) if minimal else ()
+        recomp = recomputed_inside(policy)
+        retained = (Residual.GATED_PRODUCT,) if rung == "retained" else (
+            (*policy.save, *policy.offload) if policy is not None else ())
 
         def forward(params, rows, _recomp=recomp, _ret=retained):
             with recomputing(_recomp, retained=_ret):
@@ -832,7 +838,7 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
 
         with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
             launches = kernel_launches(lowered_for(pullback, (params, x, x), "sm90"))
-        if not minimal:
+        if rung == "retained":
             # The paired producer exposes just the hidden rows to down. Only differentiation needs
             # the gate and up rows, saved by the same launch rather than recomputed for their VJP.
             paired_weights = (1, depth, hidden)

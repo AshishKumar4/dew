@@ -251,7 +251,7 @@ def test_retaining_the_formed_activation_removes_down_pull_side_tiles():
         policy = RematPolicy(save=(*names, Residual.GATED_PRODUCT) if keep_hidden else names)
 
         def loss(x, gate, up, down):
-            with recomputing(recomputed_inside(policy)):
+            with recomputing(recomputed_inside(policy), retained=policy.save):
                 return jnp.sum(_composed(x, gate, up, down, names=names).astype(jnp.float32))
 
         rested = jax.checkpoint(loss, policy=policy.checkpoint_policy())

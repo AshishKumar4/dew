@@ -179,8 +179,9 @@ class _RetainedPair:
 
 def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool) -> tuple[Callable, tuple]:
     rounded = activations.rounded_gated(hook, dtype)
-    # Without a Dew rung a caller's ordinary JAX checkpoint may save gate and up, but not hidden.
-    retained = dense and kept_gated_product() is not None and not _recomputes_gate_up()
+    # Even a decoder with no local remat installs an empty recompute list. Only an explicit save
+    # distinguishes its hidden operand from a caller's checkpoint retaining just gate and up.
+    retained = dense and kept_gated_product(explicit=True) is not None and not _recomputes_gate_up()
     return (_RetainedPair(rounded) if retained else rounded), (dtype, dtype, dtype)
 
 
