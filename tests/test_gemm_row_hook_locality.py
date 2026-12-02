@@ -305,8 +305,8 @@ def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(v
 def test_a_prologue_reading_its_rows_positions_keeps_its_whole_pullback():
     """A prologue dividing a shared scale by each row plus its position (an iota over the rows): a row
     substituted for an unrouted one would keep its own position's divisor (the routed row's -1 plus the
-    unrouted row's position 1: a 0 / 0 in the shared scale's cotangent), so its pullback is the whole program's, the unrouted row's cotangent zero and the
-    shared scale's every routed row's (row 13734)."""
+    unrouted row's position 1: a 0 / 0 in the shared scale's cotangent), so its pullback is the whole
+    program's, the unrouted row's cotangent zero and the shared scale's every routed row's (row 13734)."""
     x = jnp.asarray([[-1., -1., -1., -1.], [1., 1., 1., 1.]], jnp.float32)
     s = jnp.asarray([1., 2., 4., 8.], jnp.float32)
     w = jnp.eye(4, dtype=jnp.float32)[None]
