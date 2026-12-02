@@ -49,7 +49,6 @@ import jax.numpy as jnp
 from dew.nn.decode_geometry import grouped_query
 from dew.nn.precision import FP32_PRODUCTS, precision_names
 
-from . import generation
 from .generation import INHERENT, triton_runs
 from .selection import Requirement
 
@@ -113,7 +112,9 @@ _Need = Requirement["AttentionCase"]
 
 def fast_form() -> bool:
     """Whether a direct cache or selection walk may use its fast-only arithmetic on this call."""
-    return generation.numerics().forms == "fast"
+    from .generation import numerics
+
+    return numerics().forms == "fast"
 
 
 FAST_FORM = Requirement[object]('form', lambda case: fast_form(), "the decode kernel has no accurate form",

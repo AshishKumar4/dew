@@ -1029,8 +1029,9 @@ class KVStore:
         qualified on. An accurate mixed call reads its decoding rows and its admitted prompt separately."""
         from dew.nn.kernels.templates import attention_mosaic_program
 
-        if (not decode_attention.fast_form() or backend() != "gpu"
-                or query.dtype not in (jnp.bfloat16, jnp.float16)):
+        if backend() != "gpu" or query.dtype not in (jnp.bfloat16, jnp.float16):
+            return False
+        if not decode_attention.fast_form():
             return False
         pool = self._get(self.payloads[0][0])
         if (pool.dtype != query.dtype if self.layout.quantized is None

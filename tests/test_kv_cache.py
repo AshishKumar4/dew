@@ -307,21 +307,23 @@ def test_a_quantized_caches_scales_and_codes_are_its_formats_quotients(quantized
 
 
 
-def _two_key_window(layout, tokens):
+def _two_key_window(layout, tokens, *, sinks=False):
     """A cached layer with Q=(x0,x0), K=(x1,x2), V=x3 and one observable output channel."""
     from dew.nn.inputs import MixerCall
     from dew.nn.mixer_base import MixerContext
     from dew.nn.mixers.attention import CausalSelfAttention
 
-    layer = CausalSelfAttention(MixerContext(emb_features=4, num_heads=1, num_kv_heads=1, head_dim=128,
-                                             max_seq_len=64, sliding_window=2, kv_cache=layout,
-                                             dtype=jnp.bfloat16, qk_norm=False), nope=True)
+    context = MixerContext(emb_features=4, num_heads=1, num_kv_heads=1, head_dim=128, max_seq_len=64,
+                           sliding_window=2, kv_cache=layout, dtype=jnp.bfloat16, qk_norm=False,
+                           attention_sinks=sinks)
+    layer = CausalSelfAttention(context, nope=True)
     variables = layer.init(jax.random.key(4), tokens[:, :1], MixerCall(decode=True))
     for name, rows, cols in (("q_proj", [0, 0], [0, 1]), ("k_proj", [1, 2], [0, 1]),
                              ("v_proj", [3], [0]), ("o_proj", [0], [0])):
         kernel = variables["params"][name]["kernel"]
+        indices = jnp.asarray(rows), jnp.asarray(cols)
         variables["params"][name]["kernel"] = jax.tree.map(
-            lambda w: jnp.zeros_like(w).at[jnp.asarray(rows), jnp.asarray(cols)].set(1), kernel)
+            lambda w, at=indices: jnp.zeros_like(w).at[at].set(1), kernel)
     with generation.chosen(attention="reference"):
         _, mutable = layer.apply(variables, tokens, MixerCall(decode=True), mutable=["cache"])
     return layer, {**variables, **mutable}
@@ -335,9 +337,9 @@ def test_an_accurate_paged_step_gathers_its_window_instead_of_the_fold():
 
     layout = KVCache(page_size=16)
     prefix = jnp.zeros((1, 17, 4), jnp.bfloat16).at[:, 15:].set(
-        jnp.asarray([[1, 2**19, 0, 256], [1, 2**18, 0, 1]], jnp.bfloat16))
-    layer, variables = _two_key_window(layout, prefix)
-    token = jnp.asarray([[[1, 2**18, 0.125, -1]]], jnp.bfloat16)
+        jnp.asarray([[1, 2**28, 0, 256], [1, 2**27, 0, 1]], jnp.bfloat16))
+    layer, variables = _two_key_window(layout, prefix, sinks=True)
+    token = jnp.asarray([[[1, 2**27, 16, -1]]], jnp.bfloat16)
 
     def step():
         out, cache = layer.apply(variables, token, MixerCall(decode=True), mutable=["cache"])
@@ -351,11 +353,18 @@ def test_an_accurate_paged_step_gathers_its_window_instead_of_the_fold():
         with generation.run_precision(Numerics(forms="accurate")), generation.routes() as routes:
             accurate = step()
             assert [r.kernel for r in routes if r.choice == "paged_decode"] == ["gathered"]
-            with generation.chosen(paged_decode="gathered"):
-                np.testing.assert_array_equal(accurate, step())
-            assert fast != accurate
-            for named in ("template", "triton"):
-                with generation.chosen(paged_decode=named), pytest.raises(KernelRefused) as refused:
+            # With a sink the natural walk scales the logits before subtraction. They are one apart
+            # in fp32; the fast raw fold subtracts first, then scales the difference 16 / sqrt(128).
+            def context(delta):
+                weight = np.exp(-np.float32(delta))
+                numerator = np.float32(jnp.bfloat16(weight)) - 1
+                return jnp.bfloat16(numerator / (1 + weight))
+
+            np.testing.assert_array_equal(accurate, context(1))
+            np.testing.assert_array_equal(fast, context(16 / np.sqrt(128)))
+            for device, named in (("sm90", "template"), ("sm90", "triton"), ("v5e", "tpu")):
+                with (generation.assumed(device), generation.chosen(paged_decode=named),
+                      pytest.raises(KernelRefused) as refused):
                     step()
                 assert refused.value.first.code == "form"
 
