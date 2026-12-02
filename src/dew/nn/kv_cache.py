@@ -1112,13 +1112,15 @@ class KVStore:
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
-        """Whether `attend_rows` reads this cache for `query`: its rows' keys of the query's 16-bit dtype,
+        """Whether the fast mixed work list reads this cache for `query`: its rows' keys of the query's dtype,
         or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
         whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
         qualified on."""
         from dew.nn.kernels.templates import attention_mosaic_program
 
         if backend() != "gpu" or query.dtype not in (jnp.bfloat16, jnp.float16):
+            return False
+        if not decode_attention.fast_form():
             return False
         pool = self._get(self.payloads[0][0])
         if (pool.dtype != query.dtype if self.layout.quantized is None
@@ -1363,6 +1365,7 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
     ungrouped, keys and values of one width, a mesh's query-head split within the pool's key heads,
     and arithmetic other than the reference path's."""
     return (
+        decode_attention.FAST_FORM,
         _OWNED,
         Requirement('pages', lambda case: case.page_size is not None, "the cache keeps no pages",
                     row=INHERENT),
@@ -1445,6 +1448,7 @@ def _converts(stored: KVDtype) -> bool:
 
 
 TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
+    decode_attention.FAST_FORM,
     _OWNED,
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
@@ -1520,7 +1524,9 @@ PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
 decode where its requirements hold (`TEMPLATE_PAGED_SUPPORTS`, `_paged_preferred`'s receipt), else Dew's
 Pallas kernel where its requirements hold (`TRITON_PAGED_SUPPORTS`), on a TPU through jax's paged kernel
 (`TPU_PAGED_SUPPORTS`), else the gathered rows through the layer's attention
-(`CausalSelfAttention._decode_attention`)."""
+(`CausalSelfAttention._decode_attention`). The direct paged kernels implement only the fast form. An
+accurate step gathers the visible rows' full key and value capacities (dequantized for a coded pool)
+and applies its lengths, window and sinks in the layer, rather than reading only the live pages."""
 
 
 def _head_shards(query: jax.Array) -> int:
