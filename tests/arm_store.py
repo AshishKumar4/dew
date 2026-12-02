@@ -32,7 +32,7 @@ from arm_forms import (
 from check1_wire import QUALIFY
 from float64_terms import POWER, evaluated, evaluated_on, static, traced
 from reference_error import _of_float64, _site, _SiteTerms, _sizing_seeds, _truth_program
-from store_wire import COMPILED
+from store_wire import AT_RUN_CELL, COMPILED
 from tier_wire import stop_past_cap
 from truths_ahead import AT_RUN, CompiledTruths, arm_role, library_call, named
 
@@ -539,7 +539,8 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
 def stored_call(fn: Callable, label: str, inputs, *, host: bool, unprepared: Callable):
     """`reference_error.ahead_arm`'s call of `fn` at `inputs` within a store (`store_wire.COMPILED`): in a
     prepare traced and compiled as a site's arms are and its zeros given, in a run its stored executable, one
-    no statement holds or its prepare did not reach `unprepared(*inputs)`, recorded."""
+    no statement holds or its prepare did not reach `unprepared(*inputs)`, recorded: unprepared, or, within a
+    flow's cell that compiles at its run (`store_wire.AT_RUN_CELL`), compiled at run as declared."""
     store = COMPILED.get()
     role = arm_role("dew", fn, label)
     if role is None:
@@ -563,6 +564,11 @@ def stored_call(fn: Callable, label: str, inputs, *, host: bool, unprepared: Cal
         store.arms[armed(label)] = (name, shapes, held[name]["launches"])
         return store.arm_again(armed(label), name)
     if not store.holds(armed(label)):
-        store.unprepared(f"{label}: its prepare did not reach this arm", site=f"{label} [{role}]")
+        if (at_run := AT_RUN_CELL.get()) is not None:
+            # A flow's cell its prepare passed by, compiling at its run (`gpu_flow.Cell.at_run`): its arm
+            # compiled on its GPU as its prepare declared (`truths_ahead.AT_RUN`), nothing unprepared.
+            store.unprepared(f"{label}: its {role} arm: {at_run}", AT_RUN, site=f"{label} [{role}]")
+        else:
+            store.unprepared(f"{label}: its prepare did not reach this arm", site=f"{label} [{role}]")
         return unprepared(*inputs)
     return store.ran(armed(label), role, inputs)
