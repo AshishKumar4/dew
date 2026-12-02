@@ -1112,8 +1112,8 @@ def test_a_signed_attention_mean_rounds_only_the_weights_numerator_pull(dtype):
     value_pull = np.array([205 / 512, -205 / 256] if dtype == jnp.bfloat16 else [2 / 5, -4 / 5])
     want = (value_pull + 3 / 25) * [1, 1 / 2]
     np.testing.assert_array_max_ulp(np.asarray(scores).ravel(), np.float32(want), maxulp=1)
-    np.testing.assert_array_max_ulp(np.asarray([out, total.item(), acc.item()]),
-                                    np.float32([-3 / 10, 3 / 25, 2 / 5]), maxulp=1)
+    state_pull = np.stack([out, total.reshape(()), acc.reshape(())])
+    np.testing.assert_array_max_ulp(state_pull, np.float32([-3 / 10, 3 / 25, 2 / 5]), maxulp=1)
 
 
 def test_the_references_mean_past_the_format_differentiates_beside_any_state():
