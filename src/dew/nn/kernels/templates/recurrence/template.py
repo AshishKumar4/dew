@@ -582,7 +582,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
                         decay_bound=arguments.get("decay_bound"),
                         reads=None if reads is None else jax.ShapeDtypeStruct(reads.shape, reads.dtype),
                         normed=normed, decayed=arguments.get("decayed", True),
-                        readout_stride=arguments.get("readout_stride", 1), scale=arguments.get('scale'), **sides)
+                        readout_stride=arguments.get("readout_stride", 1),
+                        scale=arguments.get('scale'), **sides)
 
 
     def registers(self, ba: tokamax.BoundArguments, config: mainloop.Tiles) -> int | None:

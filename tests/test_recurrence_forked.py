@@ -152,6 +152,34 @@ def test_read_before_preserves_tiny_components_beside_an_overflowing_dot():
     np.testing.assert_array_equal(dh[0, 0], (1. + np.outer(q64, dy64 * 0.375)).astype(np.float32))
 
 
+def test_before_read_rounds_the_score_once_before_its_value_product():
+    # Along two key features the score is exactly halfway between 1 and the next BF16.
+    base = jnp.zeros((1, 3, 1, 64), jnp.bfloat16)
+    q = base.at[0, 2, 0, :2].set(jnp.array([1., 2. ** -7], jnp.bfloat16))
+    k = base.at[0, 0, 0, :2].set(jnp.array([1., .5], jnp.bfloat16))
+    g = jnp.zeros(base.shape[:-1], jnp.float32)
+    hooks = recurrence.Hooks(decay='scalar', reads='before', scale=.75)
+    y, _ = chunk_on('mosaic_gpu', hooks, Chunk(q, k, base.at[0, 0, 0, 0].set(1),
+                                              log_decay=g, beta=jnp.ones_like(g)))
+    np.testing.assert_array_equal(y[0, 2, 0, 0], .75)
+
+
+def test_before_read_recovers_a_score_and_its_cotangent_below_binary32():
+    base = jnp.zeros((1, 3, 1, 64), jnp.bfloat16)
+    q = base.at[0, 2, 0, :2].set(jnp.array([2. ** -60, 1.], jnp.bfloat16))
+    k = base.at[0, 0, 0, 0].set(2. ** -80).at[0, 1, 0, 1].set(2. ** 60)
+    v = base.at[0, 0, 0, 0].set(2. ** 120).at[0, 1, 0, 1].set(2. ** -70)
+    g = jnp.zeros(base.shape[:-1], jnp.float32)
+    hooks = recurrence.Hooks(decay='scalar', reads='before', scale=2. ** -16)
+    def forward(q):
+        return chunk_on('mosaic_gpu', hooks, Chunk(q, k, v, log_decay=g, beta=jnp.ones_like(g)))[0]
+
+    y, pull = jax.vjp(forward, q)
+    dq, = pull(base.at[0, 2, 0, 1].set(2. ** -70))
+    np.testing.assert_array_equal(y[0, 2, 0, 0], 2. ** -36)
+    np.testing.assert_array_equal(dq[0, 2, 0, 1], 2. ** -96)
+
+
 def test_before_read_keeps_the_scale_across_local_write_products():
     """A small score regains range through its value; a large score must not overflow the transpose."""
     def run(q0, k0, v0, scale, *, delta):
