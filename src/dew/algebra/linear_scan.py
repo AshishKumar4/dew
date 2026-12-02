@@ -307,6 +307,14 @@ def _token_rule_list() -> list:
     return found
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _TokenSource:
+    traced: Program
+    atom: jcore.Var | jcore.Literal
+    index: tuple[int | slice, ...] | None
+    narrow_power: bool
+
+
 @dataclasses.dataclass(frozen=True)
 class Parts:
     """A token's update and readout as the affine map the rules reach (`parts`): the decay `exp(exponent)`
@@ -315,12 +323,12 @@ class Parts:
     the state the token enters), None where none corrects; the decay along the values
     `exp(across)` (`exp2` where `base2`), `D h E`, None where none decays them; the readout
     `reader_scale reader^T h + free`, or where `values_read` `reader_scale h reader + free` (the state read
-    along its values, Oja's rule on its transposed state). Each a term free of the state over the traced
-    programs' values `atoms` (each its program and its atom, at `Token.value`'s place)."""
+    along its values, Oja's rule on its transposed state). Each source in `atoms` names the traced value
+    of a token factor and its projection where a row or column was broadcast before it rounded."""
 
     update: Program
     readout: Program
-    atoms: tuple
+    atoms: tuple[_TokenSource, ...]
     base2: bool
     per_key: bool
     exponent: Token
@@ -424,7 +432,7 @@ class Coupled:
 
     update: Program
     readout: Program
-    atoms: tuple
+    atoms: tuple[_TokenSource, ...]
     base2: bool
     first: Token
     second: Token
@@ -479,7 +487,7 @@ def _reader_scale(reader: Token, atoms: list, dtype: np.dtype) -> tuple[Token, f
                     return None, literal_value
             leaf = terms.args_of(scalar[0], Token.value)
             if leaf is not None:
-                _, atom = atoms[terms.integer(leaf[0])]
+                atom = atoms[terms.integer(leaf[0])].atom
                 if isinstance(atom, jcore.Literal):
                     literal_value = np.asarray(atom.val).dtype.type(atom.val)
                     if isinstance(literal_value, np.floating) and abs(literal_value) <= 1.0:
@@ -513,32 +521,31 @@ def _translated(traced: Program, atoms: list, *, pair: bool = False, outputs: in
     held: dict = dict(zip(states, (Token.state(), Token.second()), strict=False))
     reads = set(states)
 
-    def leaf(atom, shape: tuple) -> Token:
-        atoms.append((traced, atom))
-        value = Token.value(len(atoms) - 1)
-        return Token.scalar(value) if shape == () else value
+    def leaf(atom, index=None, *, narrow_power: bool = False) -> Token:
+        atoms.append(_TokenSource(traced, atom, index, narrow_power))
+        return Token.value(len(atoms) - 1)
 
     def term(atom) -> Token:
         # A literal is a leaf of its own at each use, read at its dtype (`Parts.atoms`): a float64 1e100 is no
         # float32's.
-        if isinstance(atom, jcore.Literal):
-            return leaf(atom, np.shape(atom.val))
-        if atom not in held:
-            held[atom] = leaf(atom, aval(atom).shape)
-        return held[atom]
+        if isinstance(atom, jcore.Var) and atom in held:
+            return held[atom]
+        value = leaf(atom)
+        if aval(atom).ndim == 0:
+            value = Token.scalar(value)
+        if isinstance(atom, jcore.Var):
+            held[atom] = value
+        return value
 
     for equation in jaxpr.eqns:
         reading = any(isinstance(atom, jcore.Var) and atom in reads for atom in equation.invars)
-        if not reading and len(equation.outvars) == 1:
-            result = aval(equation.outvars[0])
-            # Scalars and vectors are token factors, not rank-one state writes. Their arithmetic
-            # rounds at the declared dtype before the chunk widens them. Keep that source value,
-            # rather than rebuilding its product or sum from individually widened leaves.
-            if (result.ndim <= 1 and result.dtype.itemsize < 4 and equation.primitive in
-                    (jax.lax.mul_p, jax.lax.add_p, jax.lax.sub_p, jax.lax.dot_general_p)):
-                continue
-        made = (_algebra(equation, [term(atom) for atom in equation.invars])
-                if len(equation.outvars) == 1 else None)
+        made = None
+        if len(equation.outvars) == 1:
+            operands = [term(atom) for atom in equation.invars]
+            if not reading:
+                made = _rounded_factor(equation, operands, leaf)
+            if made is None:
+                made = _algebra(equation, operands)
         if made is None and reading:
             raise Refused(f"the state read through {equation.primitive.name}, which no chunk form here holds")
         if made is not None:
@@ -548,6 +555,42 @@ def _translated(traced: Program, atoms: list, *, pair: bool = False, outputs: in
     if outputs == 2:
         return Token.pair(term(jaxpr.outvars[0]), term(jaxpr.outvars[1]))
     return term(jaxpr.outvars[0])
+
+
+def _rounded_factor(equation, operands: list[Token], leaf) -> Token | None:
+    """Keep a narrow factor's written arithmetic without opening its rounding in the affine rules.
+
+    A laid row or column stays that factor even if broadcast over the matrix. A column times a row is
+    the rank-one write itself, not one factor; keep its structure, including for a singleton state.
+    """
+    if equation.primitive not in (jax.lax.mul_p, jax.lax.add_p, jax.lax.sub_p, jax.lax.neg_p,
+                                  jax.lax.dot_general_p, jax.lax.exp_p, jax.lax.exp2_p):
+        return None
+    (atom,) = equation.outvars
+    typed = aval(atom)
+    if typed.dtype.itemsize >= 4:
+        return None
+    def source(index=None):
+        # A decay needs its exponent visible to the affine rules. When this power is a numeric factor
+        # instead, apply it at the input precision, then widen the completed factor (scan.token_terms).
+        if equation.primitive in (jax.lax.exp_p, jax.lax.exp2_p):
+            power = Token.exp if equation.primitive is jax.lax.exp_p else Token.exp2
+            return power(leaf(equation.invars[0], index, narrow_power=True))
+        return leaf(atom, index)
+
+    if typed.ndim == 0:
+        return Token.scalar(source())
+    if typed.ndim == 1:
+        return source()
+    if typed.ndim != 2 or 0 in typed.shape or equation.primitive is jax.lax.dot_general_p:
+        return None
+    varying = [term for term in operands if terms.args_of(term, Token.scalar) is None]
+    if not varying:
+        return Token.scalar(source((0, 0)))
+    for wrap, index in ((Token.column, (slice(None), 0)), (Token.row, (0, slice(None)))):
+        if all(terms.args_of(term, wrap) is not None for term in varying):
+            return wrap(source(index))
+    return None
 
 
 def _algebra(equation: jcore.JaxprEqn, operands: list[Token]) -> Token | None:
@@ -609,14 +652,21 @@ def _laid(operand: Token, before: tuple, after: tuple, dimensions) -> Token | No
     return (Token.column, Token.row)[dimensions[0]](operand)
 
 
+def _token_power(power: Callable, exponent):
+    from dew.nn.precision import at_least_fp32
+
+    factor = power(exponent)
+    return factor.astype(at_least_fp32(factor.dtype))
+
+
 _APPLIED: tuple[tuple[Callable, Callable], ...] = (
     (Token.scalar, lambda value: value),
     (Token.column, lambda value: jnp.reshape(value, (-1, 1)) if jnp.ndim(value) == 1 else value),
     (Token.row, lambda value: jnp.reshape(value, (1, -1)) if jnp.ndim(value) == 1 else value),
     (Token.times, operator.mul),
     (Token.plus, operator.add),
-    (Token.exp, jnp.exp),
-    (Token.exp2, jnp.exp2),
+    (Token.exp, functools.partial(_token_power, jnp.exp)),
+    (Token.exp2, functools.partial(_token_power, jnp.exp2)),
 )
 """Each elementwise or broadcasting constructor of a free value as numpy computes it."""
 
