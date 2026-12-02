@@ -340,23 +340,25 @@ def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sum
                    rescaled: bool, parted: bool, added: bool, merged: bool) -> list[list[tuple]]:
     """A forward's `phases` on a family that scopes its products in tensor memory (`scopes_products`): its
     logits read back from there in their layout and converted to the walk's, both live at once
-    (`Tcgen05ChunksIssuer.taken`, `summed`), a second time in each phase holding them (a B200's 64 x 64
+    (`Tcgen05ChunksIssuer.taken`, `summed`), a second time in the step that reads them (a B200's 64 x 64
     forward on three consumers, width 64, priced 126 of 160 and spilled 20 bytes; 64 x 128 132 and 184,
-    et-h1need). Its weighted values' sums, each read in their own layout (`mosaic_sm100._read`'s WGMMA
-    layout): where it keeps them there across the walk (`kept`: a training walk's, `Issuer.keeps_sums`), in
-    no register but where a phase reads them: once after the walk; a `rescaled` walk's (a scaled one's, its
-    rows' change of scale) within each step, beside the step's narrowed weights
-    (`Tcgen05ChunksIssuer.rescaled_products`);
-    beside a product of their own accumulator added into them (`added`: a scaled walk's small weights', an
-    fp16 call's, `Tcgen05ChunksIssuer.added_into`). Where it carries them in registers, the weighted values'
-    product read back beside them, once (priced twice, a B200's 64 x 64 forward on two consumers over 128 of
-    256 columns 204, where ptxas held it in 154 with no register moved), an unscaled fp32 call's (`parted`)
-    parts each from a fresh accumulator beside its step (an sm103's 64 x 64 decode priced 188 spilled 60
-    bytes at 248, so 252, bounded-removal). Where an initial state is `merged` past the walk
+    et-h1need), the phases past it holding the converted tile alone: its read-back copy is spent by then (a
+    B200's natural rewalk at 64 x 64 on two consumers, width 256, priced 200 where its peak held 44 logits'
+    registers beside 28 of its exponential's terms and its 64 x 128 sums' 66, row 13667). Its weighted values'
+    sums, each read in their own layout (`mosaic_sm100._read`'s WGMMA layout): where it keeps them there
+    across the walk (`kept`: a training walk's, `Issuer.keeps_sums`), in no register but where a phase reads
+    them: once after the walk; a `rescaled` walk's (a scaled one's, its rows' change of scale) within each
+    step, beside the step's narrowed weights (`Tcgen05ChunksIssuer.rescaled_products`); beside a product of
+    their own accumulator added into them (`added`: a scaled walk's small weights', an fp16 call's,
+    `Tcgen05ChunksIssuer.added_into`). Where it carries them in registers, the weighted values' product read
+    back beside them, once (priced twice, a B200's 64 x 64 forward on two consumers over 128 of 256 columns
+    204, where ptxas held it in 154 with no register moved), an unscaled fp32 call's (`parted`) parts each
+    from a fresh accumulator beside its step (an sm103's 64 x 64 decode priced 188 spilled 60 bytes at 248, so
+    252, bounded-removal). Where an initial state is `merged` past the walk
     (`attention_mosaic_forward._started`), its sums beside the merged sums (`algebra.merge`; priced as the
     walk's alone, a B200's 64 x 64 forward on three consumers, width 128, under sinks priced 156 and spilled
     16 bytes at 160). A register family's merge takes the walk's sums in place."""
-    phases = [[*phase, logits] for phase in phases]
+    phases = [[*phases[0], logits], *phases[1:]]
     if kept:
         if rescaled:
             phases.append([sums, weights])
