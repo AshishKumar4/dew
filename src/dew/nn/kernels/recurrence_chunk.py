@@ -70,8 +70,10 @@ from .generation import INHERENT, Choice, triton_runs
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
 from .ssd import (
+    forked_rotations,
     forked_tables,
     rated_tpu_scan as _ssd_tpu,
+    scan_widths as _scan_widths,
     ssd_kernel_platform,
     ssd_kernel_runs,
     ssd_operands as ssd_operands,
@@ -634,6 +636,8 @@ class PortCase:
     tpu_device: bool = False
     tpu_geometry: bool = False
     chunk_size: int = recurrence.CHUNK_SIZE
+
+    @property
     def cell(self) -> tuple[str | None, "PortCell | None"]:
         """The call's cell (`selection.Celled`, `PORT_CELLS`): its device's generation and what a launch's
         shard computes (`PortCell`): a receipt routes the shapes it timed on the generation it timed them
@@ -1429,8 +1433,9 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
     tpu_widths = (_scan_widths(value.shape[-1]), _scan_widths(key.shape[-1]))
     tpu_tables = (0 if forked is None or state is None
                   else forked_tables(state.shape[1], forked.held, forked.entry, product))
+    tpu_rotations = forked_rotations(forked, turns)
     tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
-                               tables=tpu_tables)
+                               tables=tpu_tables, rotations=tpu_rotations)
     case = PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     extent=Extent(shard_value.shape[0], shard_value.shape[1],
@@ -2076,12 +2081,6 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     # The rate and the skip's `D` (operands 5 and 6) are the call's parameters.
     return _per_product(SCAN.bound(product_kernel), run, query, key, value, g, beta, rate, skip, state,
                         starts, firsts, *(() if forked is None else forked.walked), parameters=(5, 6))
-
-
-def _scan_widths(width: int) -> int:
-    """A scan kernel's width for a head or state `width` (`_rated_scan`): the power of two at or past it, at
-    least 16, the smallest block Triton's dot takes (`SSD_SUPPORTS`)."""
-    return max(16, 1 << (width - 1).bit_length())
 
 
 # `ssd_operands`, `_ssd_tpu`, and `ssd_specs` live in `ssd.py` (imported above so callers keep their names).
