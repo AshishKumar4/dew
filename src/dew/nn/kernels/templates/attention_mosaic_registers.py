@@ -478,7 +478,7 @@ class ForwardRegisters:
         # (`logits_ahead`), at the stages its config names (a shorter call's ring may hold fewer).
         from dew.nn.kernels.templates.attention_mosaic_forward import logits_ahead
 
-        ahead = not scopes_products(family) and logits_ahead(
+        ahead = tiles.ahead is not False and not scopes_products(family) and logits_ahead(
             family, tiles, value_width, self.dtype, stages=tiles.stages, parts=self.parts, coded=self.codes,
             scaled=self.scaled, training=self.residuals)
         return max(before, forward_registers(

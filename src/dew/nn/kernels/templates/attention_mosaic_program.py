@@ -332,6 +332,10 @@ class Tiles:
     registers (ET-CENSUS80: a 64 x 192 forward's keys at the widest 162 of its 291 registers)."""
     shared: tuple[int, int] | None = None
     """A rewalk's parent's query and key multiples (`relaunch`), the operands both walks read padded once."""
+    ahead: bool | None = None
+    """Its logits issued a step ahead (`logits_ahead`): where they can by default, never where False."""
+    turns: bool | None = None
+    """Its consumers' turns (`Family.turn`): where it issues none ahead by default, else as pinned."""
 
     def __post_init__(self):
         if self.stages < 2:
@@ -356,14 +360,11 @@ class Tiles:
     @property
     def relaunch(self) -> "Tiles":
         """The natural form's rewalk's tiles (`algebra.walked_launches`)."""
-        return dataclasses.replace(self, block_q=self.relaunch_q or self.block_q,
-                                   block_k=self.relaunch_k or self.block_k,
-                                   consumers=self.relaunch_consumers or self.consumers,
-                                   family=self.relaunch_family or self.family, relaunch_k=None,
-                                   relaunch_consumers=None, relaunch_columns=None, relaunch_family=None,
-                                   relaunch_q=None, natural_form=True, mode=None,
-                                   columns=self.relaunch_columns,
-                                   shared=(self.query_multiple, self.key_multiple))
+        return dataclasses.replace(
+            self.main_walk(), block_q=self.relaunch_q or self.block_q, natural_form=True, mode=None,
+            consumers=self.relaunch_consumers or self.consumers, family=self.relaunch_family or self.family,
+            block_k=self.relaunch_k or self.block_k, columns=self.relaunch_columns,
+            shared=(self.query_multiple, self.key_multiple))
 
 
 @dataclasses.dataclass(frozen=True, order=True)
