@@ -376,40 +376,43 @@ class Scaled:
 
 
 SMALL_EXPONENT = -103
-"""The least power of two whose fp32 values keep every bit in three normal bf16 parts (`formed`): a value at
-`2^-103` has its last bit at `2^-126`, bf16's least normal; one below may leave a part under it, which a
-product flushing subnormal operands to zero loses (XLA's CPU products do), and one below `2^-110` leaves its
-last bits under bf16's least subnormal, `2^-133`, on every machine (row 6639: 23 of fp32's 126 normal
-binades)."""
+"""The least power of two whose fp32 values a three-part bf16 split (`formed`) always holds in normal parts:
+a value at `2^-103` has its last bit at `2^-126`, bf16's least normal. Below it a later part may be
+subnormal, which a machine whose arithmetic flushes subnormals (XLA's CPU) holds as none; below `2^-110` a
+value's last bits fall under bf16's least subnormal, `2^-133`, on every machine (row 6639)."""
 
 RAISED = 64
-"""The power of two a value below `2^SMALL_EXPONENT` is raised by to take its parts (`ranged`), its products'
-sum taken back by `2^-RAISED`: every such value, fp32's least subnormal `2^-149` up, lands with its last bit
-at bf16's least normal or above, and no raised product's sum leaves fp32's (each below `2^-39`)."""
+"""The power of two what a split loses of a value below `2^SMALL_EXPONENT` is raised by to take parts of its
+own (`kept_summed`), their products' sum taken back by `2^-RAISED`: fp32's least subnormal `2^-149` raised
+has its last bit at bf16's least normal, and no raised product's sum leaves fp32's."""
 
 
-def ranged(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """fp32 `x` split at `2^SMALL_EXPONENT` so each side's three bf16 parts (`formed`) keep every bit: its
-    values at that power or more (a zero, an infinity and a NaN among them), the others zero; and its values
-    below it raised by `2^RAISED`, the others zero. Their products' sum, the second's taken back by
-    `2^-RAISED`, is `x`'s to the accumulation's fp32 (row 6639)."""
+def kept_summed(x: jax.Array, parts: tuple, summed: Callable[[tuple], jax.Array]) -> jax.Array:
+    """`summed(parts)`, the sum of the products of fp32 `x`'s parts (`bf16_parts`'), with what a split of more
+    than one bf16 part (an accurate form's) loses of `x` added (row 6639): where a value lies below
+    `2^SMALL_EXPONENT`, what its normal parts miss of it (a subnormal part taken as zero), raised by
+    `2^RAISED` exactly, in parts of its own, their products' sum taken back by `2^-RAISED` (a power of two in
+    fp32's normal range) and added in. Every value's leading parts stay in the split's own sums, so values
+    that cancel across the power cancel there as before; a tile with no value below it computes no more than
+    its compare and its vote. A subnormal cotangent or result is as the machine's fp32 arithmetic holds it:
+    one that flushes them forms no subnormal cotangent to keep. Any other split (one bf16 part, fp16's
+    scaled parts, fp32's value) is `summed(parts)`."""
+    bf16 = [isinstance(part, jax.Array) and part.dtype == jnp.bfloat16 for part in parts]
+    if len(parts) < 2 or not all(bf16):
+        return summed(parts)
     small = (jnp.abs(x) < np.float32(2.0 ** SMALL_EXPONENT)) & (x != 0)
-    return jnp.where(small, 0.0, x), jnp.where(small, x * np.float32(2.0 ** RAISED), 0.0)
 
+    def kept() -> jax.Array:
+        # A subnormal part is none in the products and in what they miss alike, however a machine reads one.
+        tiny = jnp.asarray(jnp.finfo(jnp.bfloat16).smallest_normal, jnp.bfloat16)
+        normal = tuple(jnp.where(jnp.abs(part) < tiny, jnp.zeros_like(part), part) for part in parts)
+        scale = np.float32(2.0 ** RAISED)
+        raised = jnp.where(small, x, 0.0) * scale
+        for part in normal:
+            raised = raised - jnp.where(small, part.astype(jnp.float32), 0.0) * scale
+        return summed(normal) + summed(formed(raised, len(parts))) * np.float32(2.0 ** -RAISED)
 
-def ranged_sum(x: jax.Array, summed: Callable[[jax.Array], jax.Array], dtype) -> jax.Array:
-    """`summed(x)`, a sum of fp32 `x`'s products with an operand of `dtype` by `x`'s bf16 parts (an accurate
-    form's three), keeping every bit of a value below `2^SMALL_EXPONENT` where `dtype` is bf16 (`ranged`):
-    `summed` of its values at that power or more, and, only where one is below, `summed` of the others raised,
-    taken back by `2^-RAISED` (a power of two in fp32's normal range: one rounding) and added in (row 6639:
-    an ordinary tile's products as before, its compare and its vote beside them). Another dtype's parts hold
-    every bit already (fp32's are its values; fp16's scaled to its range)."""
-    if jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16):
-        return summed(x)
-    large, raised = ranged(x)
-    total = summed(large)
-    return jax.lax.cond(jnp.any(raised != 0), lambda: total + summed(raised) * np.float32(2.0 ** -RAISED),
-                        lambda: total)
+    return jax.lax.cond(jnp.any(small), kept, lambda: summed(parts))
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
