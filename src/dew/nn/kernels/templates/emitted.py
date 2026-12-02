@@ -150,8 +150,10 @@ class Emitted:
         estimated segment shares and a collapse that lost loop order cannot do so.
         """
         totals = (stated.steps,)
-        if isinstance(stated.segments, SegmentSteps) and all(role.ordered for role in self.roles):
-            totals = stated.segments.counts
+        if isinstance(stated.segments, SegmentSteps):
+            counts = stated.segments.counts
+            if counts and all(role.ordered and len(role.walks) % len(counts) == 0 for role in self.roles):
+                totals = counts
         read = 0.0
         for segment, total in enumerate(totals):
             known = copied = 0.0
