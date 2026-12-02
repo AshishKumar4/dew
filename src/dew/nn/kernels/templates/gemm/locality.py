@@ -317,11 +317,14 @@ def needs_whole_axes(hooks):
 def dense_needs(hooks):
     from .quantized import QuantizedRows
     return any(isinstance(p, QuantizedRows) or (isinstance(p, DenseProgram) and p.row.cell is None)
-               for p in map(_program, (hooks.prologue, hooks.epilogue)))
+               for p in map(_program, (hooks.prologue, hooks.epilogue))) or _codec(hooks.epilogue) is not None
 
 
 def dense_hook_shape(hook, shape):
     from .quantized import QuantizedRows
+    codec = _codec(hook)
+    if codec is not None:
+        return shape[0], math.lcm(shape[1], codec.block)
     rule = _program(hook)
     if isinstance(rule, QuantizedRows):
         if isinstance(rule.activation, DenseProgram) and rule.activation.row.cell is None:
@@ -341,7 +344,18 @@ def dense_fits(hooks, before, after):
         rule = _program(h)
         if isinstance(rule, (DenseProgram, QuantizedRows)) and not rule.fits(shape):
             return False
+        codec = _codec(h)
+        if codec is not None and shape[1] % codec.block:
+            return False  # a fragment splitting a codec's block would scale its part alone
     return True
+
+
+def _codec(hook):
+    """`hook`'s recipe codec (`quantized.BlockCodec`), its blocks wider than an entry, else None."""
+    from .quantized import BlockCodec
+
+    source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    return source if isinstance(source, BlockCodec) and source.block > 1 else None
 
 
 def _program(hook):
@@ -392,6 +406,7 @@ def _same_rows(jaxpr, axes):
     tracks = dict(zip(flat.invars, (*axes, 0), strict=True))
     zeros = {cotangent}
     producers = {out: eq for eq in flat.eqns for out in eq.outvars}
+    invariant: dict = {}
     for eq in programs.live(flat.eqns, flat.outvars):
         inputs = [(v, tracks.get(v)) for v in eq.invars if isinstance(v, core.Var)]
         marked = [(v, axis) for v, axis in inputs if axis is not None]
@@ -458,9 +473,9 @@ def _same_rows(jaxpr, axes):
         # A value of no row's (a shared side's, a literal's, an iota's, a captured array's) meets a row's
         # only where it is constant along the row axis: a substituted row keeps no position of its own.
         if row != _SUMMED_ROWS and not all(
-                _row_invariant(v, row, producers) for v, axis in inputs
-                if axis is None and len(v.aval.shape) == len(eq.outvars[0].aval.shape)
-                and not _index_operand(eq, v)):
+                _row_invariant(v, row, producers, invariant) for v in eq.invars
+                if not (isinstance(v, core.Var) and v in tracks) and not _index_operand(eq, v)
+                and len(v.aval.shape) == len(eq.outvars[0].aval.shape)):
             return False
         tracks.update((out, row) for out in eq.outvars)
         # These operations preserve a zero cotangent on a row after replacing that row's undefined
@@ -492,21 +507,33 @@ def _index_operand(eq, value) -> bool:
     return first is not None and any(value is index for index in eq.invars[first:])
 
 
-def _row_invariant(value, axis: int, producers: dict) -> bool:
-    """Whether `value` (of no row's tracking) is constant along `axis`: of extent 1 there, a broadcast
-    along it of a value it does not map there (or maps from extent 1), or entrywise of such values alone
-    (a shared side converted, scaled, broadcast); an iota, a reshape or a captured array is not proven."""
-    if not isinstance(value, core.Var) or value.aval.shape[axis] == 1:
+def _row_invariant(value, axis: int, producers: dict, known: dict) -> bool:
+    """Whether `value` (of no row's tracking) is constant along `axis`: of extent 1 there, a literal whose
+    entries are, an iota along another axis, a broadcast of a value constant along the axis it maps there
+    (or not mapping it), or entrywise of such values alone (a shared side converted, scaled, broadcast);
+    any other producer (a reshape, a captured array) is not proven. `known` memoizes it."""
+    if value.aval.shape[axis] == 1:
         return True
-    eq = producers.get(value)
+    if isinstance(value, core.Literal):
+        entries = np.asarray(value.val)
+        return bool(np.all(entries == entries.take([0], axis=axis)))
+    if (value, axis) not in known:
+        known[value, axis] = _produced_invariant(producers.get(value), axis, producers, known)
+    return known[value, axis]
+
+
+def _produced_invariant(eq, axis: int, producers: dict, known: dict) -> bool:
     if eq is None:
         return False
+    if eq.primitive is jax.lax.iota_p:
+        return eq.params['dimension'] != axis
     if eq.primitive is jax.lax.broadcast_in_dim_p:
         dimensions = eq.params['broadcast_dimensions']
-        return axis not in dimensions or eq.invars[0].aval.shape[dimensions.index(axis)] == 1
+        return axis not in dimensions or _row_invariant(eq.invars[0], dimensions.index(axis), producers,
+                                                         known)
+    rank = len(eq.outvars[0].aval.shape)
     return programs.entrywise(eq.primitive) and all(
-        _row_invariant(v, axis, producers) for v in eq.invars
-        if not isinstance(v, core.Var) or len(v.aval.shape) == len(value.aval.shape))
+        _row_invariant(v, axis, producers, known) for v in eq.invars if len(v.aval.shape) == rank)
 
 
 def _zero_literal(value) -> bool:

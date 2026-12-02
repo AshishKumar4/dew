@@ -141,11 +141,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return self._capable(ba, target) and self.derived(ba, target) is not None
 
     def _capable(self, ba, target) -> bool:
+        return (self.tiled_hooks(ba) and self._unhooked_capable(ba, target)
+                and self._hooks_lower(ba, ba.arguments['tokens'].dtype, target))
+
+    def _unhooked_capable(self, ba, target) -> bool:
+        """`_capable` but for its hooks: its operands' one dtype, its budget, a family, its exact sums."""
         first, second = (value.dtype for name, value in ba.arguments.items()
                          if name in ('tokens', 'kernel', 'cotangent'))
-        return (self.tiled_hooks(ba) and first == second and self.tpu_budgeted(target)
-                and bool(self._families(ba, target))
-                and self._hooks_lower(ba, first, target)
+        return (first == second and self.tpu_budgeted(target) and bool(self._families(ba, target))
                 and (self.EXACT_SUMS or not ba.arguments.get('exact_sums')))
 
     def registers(self, ba, config: tiling.Tiles, target=None) -> int | None:
