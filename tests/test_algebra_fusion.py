@@ -288,10 +288,10 @@ def _direct_control(layer, *, interpret_on_cpu: bool):
          "dense-kernel-gradient-plus-bias"],
 )
 def test_direct_product_regions_trace_and_launch_once(layer, monkeypatch):
-    """Bare products and kernel gradients bypass `fused_gemm.fused` and `fused_gemm.product`: `fusion.analyzed`
-    delegates to `fused_gemm.analysis` with routes, launches and weighed decisions isolated, and cold and warm
-    rewritten traces match the typed observations of the corresponding direct `gemm.gemm` / `gemm.gemm_t`
-    control under identical shapes and forcing."""
+    """Bare products and kernel gradients bypass `fused_gemm.fused` and `fused_gemm.product`:
+    `fusion.analyzed` delegates to `fused_gemm.analysis` with routes, launches and weighed decisions
+    isolated, and cold and warm rewritten traces match the typed observations of the corresponding direct
+    `gemm.gemm` / `gemm.gemm_t` control under identical shapes and forcing."""
     from dew.algebra import fusion
     from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
 
@@ -332,7 +332,8 @@ def test_direct_product_regions_trace_and_launch_once(layer, monkeypatch):
         assert not leaked and not analyzed_launches and not analyzed_weighed, (
             leaked, analyzed_launches, analyzed_weighed)
         assert weighed.launch == control_routes[-1] and weighed.refused is None, weighed
-        assert weighed.epilogue is weighed.prologue is weighed.fused_seconds is weighed.unfused_seconds is None
+        assert weighed.epilogue is None and weighed.prologue is None, weighed
+        assert weighed.fused_seconds is None and weighed.unfused_seconds is None, weighed
         assert not weighed.cheaper and weighed.resident, weighed
 
         got_routes, got_ops, got_weighed = observed(algebra.rewritten(layer, kernels=True), *cold_shapes)
