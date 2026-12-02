@@ -778,18 +778,28 @@ def test_a_corpus_read_through_prefixes_spelled_otherwise_continues_at_the_pass_
     assert taken(loader.train(DataPartition()), 13) == [[1000, 1001]] * 3 + rest * 3 + [[1000, 1001]]
 
 
-def test_a_corpus_read_through_a_take_of_all_but_one_of_a_take_continues_past_each_record_it_read():
-    """One corpus of eight records read through `take(12).take(4).take(-1)`, the first three of the first
-    four a pass, for four rows (its first pass and the first record of its second), then whole: the whole
-    read goes on at its fourth record and passes over the first of its second pass, each record of each pass
-    trained once (review of row 15073: a bound that keeps all but some of what reaches it keeps those that
-    reach it less them, of the whole's records where a bound before keeps more, not a count of its own)."""
+@pytest.mark.parametrize(("bounds", "steps", "expected"), [
+    # The first three of the first four a pass, four rows (a pass and a row of the second), then whole.
+    ((4, -1), 2, [[1000, 1001], [1002, 1000], [1003, 1004], [1005, 1006], [1007, 1001], [1002, 1003]]),
+    # All but one of a take of more than it holds: seven a pass, eight rows, then whole from the eighth.
+    ((12, -1), 4, [[1000, 1001], [1002, 1003], [1004, 1005], [1006, 1000], [1007, 1001], [1002, 1003]]),
+], ids=["of a take", "of a take past its records"])
+def test_a_corpus_read_through_a_take_of_all_but_one_continues_past_each_record_it_read(bounds, steps,
+                                                                                        expected):
+    """One corpus of eight records read through a take of all but one of what reaches it, after a take of
+    four or of twelve, past its first pass, then whole: the whole read goes on at the first record of its
+    first pass the bound left and passes over those of its second pass the bound read, each record of each
+    pass trained once (review of row 15073: a bound that keeps all but some of what reaches it keeps those
+    that reach it less them, of the whole's records where a bound before keeps more, not a count of its
+    own)."""
     rows = Memory(Indexed(1, 8))
-    bounded = Pipeline(rows, name="a").take(12).take(4).take(-1).repeat().batch(2)
+    bounded = Pipeline(rows, name="a")
+    for bound in bounds:
+        bounded = bounded.take(bound)
     whole = Pipeline(rows, name="a").repeat().batch(2)
-    loader = compile(phases(DataPhase(bounded, Steps(2)), DataPhase(whole)), read="indexed", loading=READ)
-    assert taken(loader.train(DataPartition()), 6) == [[1000, 1001], [1002, 1000], [1003, 1004], [1005, 1006],
-                                                       [1007, 1001], [1002, 1003]]
+    loader = compile(phases(DataPhase(bounded.repeat().batch(2), Steps(steps)), DataPhase(whole)),
+                     read="indexed", loading=READ)
+    assert taken(loader.train(DataPartition()), len(expected)) == expected
 
 
 def _texts(stream, steps: int) -> list[list[int]]:
@@ -1207,6 +1217,9 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
         with own_streams(loader, share) as resumed:
             resumed.set_state(ended)
             assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
+            assert read(loader, 20, resumed)[0] == after
+            # Rewound to the boundary on the stream that read on past it, it reads the third phase again.
+            resumed.set_state(ended)
             assert read(loader, 20, resumed)[0] == after
         first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
         assert first and last and not set(first) & set(last)

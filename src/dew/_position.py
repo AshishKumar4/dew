@@ -250,9 +250,10 @@ def saved_plan(position: bytes) -> Mapping[str, object] | None:
 
 def phase_position(position: bytes) -> bytes | None:
     """The position of the phase's own reader inside a read of phases' `position` (`STEP_PHASES`), or None
-    for any other kind."""
+    for any other kind, and for one standing in a phase it has read nothing of, whose reader it holds none
+    of (`dew.data.dataset.StepPhases.get_state`)."""
     held = _enveloped(position, STEP_PHASES)
-    if held is None:
+    if held is None or held.get("position") is None:
         return None
     return base64.b64decode(text(held["position"], "the saved phase's position"))
 
@@ -282,8 +283,9 @@ def place(position: bytes) -> Mapping[str, object]:
     that mount one dataset at different paths read one order (`dew.data.plan.Plan.identity`) to one
     place, and save positions whose bytes differ only there; a ramp's read and a read of phases' own
     reader's position are read the same way."""
-    if (phased := phase_position(position)) is not None:
-        return {STEP_PHASES: {**_held(position, STEP_PHASES), "position": place(phased)}}
+    if (held := _enveloped(position, STEP_PHASES)) is not None:
+        phased = phase_position(position)
+        return {STEP_PHASES: {**held, "position": None if phased is None else place(phased)}}
     if (globally := decode(position)) is not None:
         completed = [[unplaced(json.loads(order)), end] for order, end in globally.completed]
         return {ENVELOPE: {**dataclasses.asdict(globally), "order": unplaced(json.loads(globally.order)),
@@ -334,9 +336,11 @@ def translates(position: bytes) -> bool:
     read it: true for a global position, an elastic read's and a ramp's over
     one, false for one shard's own offset; a read of phases' as its phase's
     own reader's (`phase_position`) where the draws it carries for later phases are the pool's, and not
-    where a phase read per share left any of them (`apart`), which hold that share's alone."""
-    if (phased := phase_position(position)) is not None:
-        return not _held(position, STEP_PHASES).get("apart") and translates(phased)
+    where a phase read per share left any of them (`apart`), which hold that share's alone; not one
+    standing in a phase it has read nothing of, whose reader it holds none of to say."""
+    if (held := _enveloped(position, STEP_PHASES)) is not None:
+        phased = phase_position(position)
+        return phased is not None and not held.get("apart") and translates(phased)
     # A global position by its envelope alone: one a reader refuses (`decode`) still translates.
     return (_enveloped(position, ENVELOPE) is not None or replicated(position) is not None
             or ramped(position) is not None)
