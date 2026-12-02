@@ -8,7 +8,7 @@ import dataclasses
 import itertools
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import jax
@@ -1135,11 +1135,12 @@ class _Holds:
 
 def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through_its_own_steps(tmp_path):
     """Two phases whose chains fix other fields, the second's holding `b` and no `a`, the field the first
-    one's device step reads: each phase's batches are held to their own chain's fields (`Produced`); the
-    second phase's step compiled ahead is laid out over the first batch its own reader delivers
-    (`later_phases`, `phase_batch`), holding `b` and no `a`, not the first phase's fields; and a run stopped
-    inside the second phase and resumed checks its state against the batch it reads through the second
-    phase's device step, landing where the run nobody stopped lands."""
+    one's device step reads: each phase's batches are held to their own chain's fields (`Produced`), the run
+    compiling the second phase's step at its boundary, as no step planned over the first's fields is of its
+    key; the second phase's step compiled ahead, as its caller asks, is laid out over the first batch its own
+    reader delivers (`later_phases`, `phase_batch`), holding `b` and no `a`; and a run stopped inside the
+    second phase and resumed checks its state against the batch it reads through the second phase's device
+    step, landing where the run nobody stopped lands."""
     from dew.training.ahead import first_step_batch, later_phases, phase_key, step_batch
 
     first = Memory({name: phase_device_worker.columns(0)[name] for name in ("x", "a")},
@@ -1445,9 +1446,10 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
 
 def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_whatever_its_rows():
     """Three phases on one process, the first cropping `x`, the second and the third shifting it with one
-    step object, at eight rows and then sixteen: each later phase's step is read and planned on a thread of
-    its own by its own key, its batch's shapes beside its pass count and device steps (`LaterPlans`,
-    `phase_key`), and each boundary takes the executable planned for it, the loop's thread compiling none of
+    step object, at eight rows and then sixteen: each later phase's step is planned on a thread of its own,
+    over the run's first batch laid out at its rows (`laid_like`), by its own key, its batch's shapes beside
+    its pass count and device steps (`LaterPlans`, `phase_key`), and each boundary takes the executable
+    planned for it, the loop's thread compiling none of
     those programs once the planning began, the planning thread joined as the fit returns (row 5400: a plan
     kept by its program alone served the second phase's rows, the third compiling at its boundary)."""
     heard: list[tuple[str, str | None]] = []
@@ -1479,43 +1481,61 @@ def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_wh
             if not thread.startswith("dew-later-phases") and name in planned] == []
 
 
-class _Gated:
-    """Rows of `phase_device_worker.columns`, endless, through a gate the test holds: an iterator asked for a
-    row waits until the gate opens (`opened`), every one it made and closed counted, so a reader that asks it
-    blocks as a stream that has not yet sent its next record does."""
+class _Gate:
+    """A gate the test holds: what is asked through it (`asked`) waits until it opens (`opened`), as a stream
+    that has not sent its next record, or a host step waiting on a store, does."""
 
-    def __init__(self, tag: int, gated: bool):
-        self.columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b")}
-        self.gated, self.made, self.closed = gated, 0, 0
+    def __init__(self):
         self.asked, self.opened = threading.Event(), threading.Event()
 
-    def __call__(self) -> Iterator[dict]:
-        self.made += 1
-        return self._rows()
-
-    def _rows(self) -> Iterator[dict]:
-        try:
-            for index in itertools.count():
-                if self.gated:
-                    self.asked.set()
-                    self.opened.wait()
-                yield {name: column[index % 64] for name, column in self.columns.items()}
-        finally:
-            self.closed += 1
+    def passed(self) -> None:
+        self.asked.set()
+        self.opened.wait()
 
 
-def test_a_run_ending_before_a_streamed_phase_reads_none_of_it_and_returns():
-    """Two phases read as streams, the second ending in other device steps and fed by an iterator that sends
-    no record until the test opens its gate, a phase the run of two steps never enters: the run reads none
-    of it, planning no step of it ahead (`readable_ahead`: its next record waits on its stream, which no Dew
-    reader stops), so it returns, every reader of it it made closed and no planning thread left; a step
-    planned for it ahead would have waited on the gate, holding the run's end."""
+def _gated_rows(gate: _Gate | None, tag: int) -> Callable[[], Iterator[dict]]:
+    """An iterator factory of `phase_device_worker.columns`' rows, endless, each through `gate` if given."""
+    columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b")}
+
+    def rows() -> Iterator[dict]:
+        for index in itertools.count():
+            if gate is not None:
+                gate.passed()
+            yield {name: column[index % 64] for name, column in columns.items()}
+
+    return rows
+
+
+@dataclasses.dataclass(frozen=True)
+class _GatedStep:
+    """A host step that waits on its `gate` before it hands its batch on."""
+
+    gate: _Gate
+
+    def __call__(self, batch):
+        self.gate.passed()
+        return batch
+
+
+@pytest.mark.parametrize("fed", ["iterator", "host step"])
+def test_a_run_ending_before_a_phase_that_waits_reads_none_of_it_and_returns(fed):
+    """Two phases, the second ending in other device steps and waiting on a gate the test holds before it
+    hands anything, fed by an iterator that waits on it, or by records in memory through a host step that
+    does; a phase the run of two steps never enters: the run runs no reader, source or step of it, its step
+    planned off the loop over the first batch laid out at its rows (`laid_like`), so it returns, leaving no
+    planning thread; a plan that read the phase's own first batch would have waited on the gate, holding
+    the run's end."""
     from dew.data import from_iter
 
-    first, second = _Gated(0, gated=False), _Gated(1, gated=True)
-    data = compile(phases(DataPhase(from_iter(first).batch(8).map(phase_device_worker.Scaled()), Steps(100)),
-                          DataPhase(from_iter(second).batch(8).map(phase_device_worker.Shifted()))),
-                   loading=READ)
+    gate = _Gate()
+    first = from_iter(_gated_rows(None, 0)).batch(8).map(phase_device_worker.Scaled())
+    if fed == "iterator":
+        second = from_iter(_gated_rows(gate, 1)).batch(8)
+    else:
+        second = Memory({name: phase_device_worker.columns(1, 64, 1)[name] for name in ("x", "a", "b")},
+                        identity="gated").repeat().batch(8).map(_GatedStep(gate))
+    data = compile(phases(DataPhase(first, Steps(100)),
+                          DataPhase(second.map(phase_device_worker.Shifted()))), loading=READ)
     trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
     returned, steps = threading.Event(), []
@@ -1525,15 +1545,17 @@ def test_a_run_ending_before_a_streamed_phase_reads_none_of_it_and_returns():
             steps.append(int(trainer.fit(data, steps=2, log_every=100).step))
         finally:
             returned.set()
-            second.asked.set()
+            gate.asked.set()
 
     running = threading.Thread(target=fit)
     running.start()
-    second.asked.wait()
-    # Whichever came first, the gate opens, so a run that read the stream ends too.
-    read = not returned.is_set()
-    second.opened.set()
-    running.join()
-    assert not read, "the run read the phase it never entered"
-    assert steps == [2] and second.made == second.closed
+    try:
+        gate.asked.wait()
+        read = not returned.is_set()
+    finally:
+        # Opened whichever came first, so a run that waits on it ends too.
+        gate.opened.set()
+        running.join()
+    assert not read, "the run ran a reader of the phase it never entered"
+    assert steps == [2]
     assert not [thread for thread in threading.enumerate() if thread.name.startswith("dew-later-phases")]

@@ -1245,7 +1245,6 @@ def _compiled(
         records,
         batch,
         held_out=held_out,
-        stored=not any(map(_fed, (source for _, source in _leaves(train)))),
         counts=counts,
         validation_counts=validation_counts,
         plan=plan,
@@ -1262,20 +1261,6 @@ def _compiled(
                              functools.partial(build.pool_stages, train, files=build.whole_files_of(train)),
                              faster=_faster((train,) if validation is None else (train, validation), build)),
     )
-
-
-def _fed(source: Source) -> bool:
-    """Whether a producer's iterator hands `source`'s records as it is asked, no store holding them: an
-    iterator's (`from_iter`), a Grain `IterDataset`'s, a streamed Hugging Face `IterableDataset`'s
-    (`Loader.stored`), beneath every view of it (`View`)."""
-    from dew.data.sources.base import View
-    from dew.data.sources.grain import Grain
-    from dew.data.sources.hf import HF
-    from dew.data.sources.iterator import Iterated
-
-    while isinstance(source, View):
-        source = source.source
-    return isinstance(source, Iterated | Grain | HF) and not source.supports("indexed")
 
 
 def _faster(branches: tuple[Pipeline, ...], build: _Build) -> Read | None:
