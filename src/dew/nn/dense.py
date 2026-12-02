@@ -258,11 +258,10 @@ def _biased(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dim
     one of them, its dtype the product's), the bias added past it as here. `tensor_scale`, `_product`'s.
     `columns`, where given, takes the columns the product keeps of the whole `kernel` (`column_product`:
     `bias` and `stored` given as those columns already), the kernel's placement read whole (`_product`)."""
-    select = columns or (lambda leaf: leaf)
     take = taken or (lambda product: product(inputs, kernel))
     if bias is not None and _rounds_once(layer, inputs, kernel, bias, stored):
-        widened = take(lambda inputs, kernel: _summed(inputs, select(kernel), dimensions, layer.precision,
-                                                      tensor_scale))
+        widened = take(lambda inputs, kernel: _summed(inputs, kernel, dimensions, layer.precision,
+                                                      tensor_scale, columns))
         return biased(widened, shaped(stored)).astype(inputs.dtype)
     if taken is None:
         return _product(layer, inputs, kernel, dimensions, None if bias is None else shaped(bias),
@@ -272,12 +271,15 @@ def _biased(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dim
     return product if bias is None else biased(product, shaped(bias))
 
 
-def _summed(inputs: Array, kernel: Array, dimensions, precision,
-            tensor_scale: Array | None = None) -> jax.Array:
+def _summed(inputs: Array, kernel: Array, dimensions, precision, tensor_scale: Array | None = None,
+            columns: Callable[[Array], Array] | None = None) -> jax.Array:
     """A biased layer's product left unrounded in fp32, its bias added past it (`_biased`): the run's
     low-precision recipe's where it takes the projection (`projections.recipe_general`: its fp32 sums and its
-    own gradients, its rows at `tensor_scale` under delayed scaling), else XLA's (`_widened`)."""
-    recipe = projections.recipe_general(inputs, kernel, dimensions, jnp.float32, tensor_scale=tensor_scale)
+    own gradients, its rows at `tensor_scale` under delayed scaling), else XLA's (`_widened`); with `columns`,
+    of the columns it keeps of `kernel`, at the recipe's scales of the whole (`projections.kept_columns`)."""
+    kernel, whole = projections.kept_columns(kernel, columns)
+    recipe = projections.recipe_general(inputs, kernel, dimensions, jnp.float32, tensor_scale=tensor_scale,
+                                        **whole)
     return recipe if recipe is not None else _widened(inputs, kernel, dimensions, precision)
 
 
@@ -393,15 +395,24 @@ def amax_history(layer: nn.Module, name: str, shape: tuple[int, ...]) -> nn.Vari
     method); a delayed run whose variables hold none, initialized under another recipe, is refused."""
     from dew.nn.precision import recipe_role
 
-    held = recipe_role()
-    if held is None or held[0].tensor_scaling != "delayed" or not projections.recipe_takes(*shape[-2:]):
+    if not delays(shape):
         return None
     if not (layer.has_variable(NVFP4_HISTORY, name) or layer.is_mutable_collection(NVFP4_HISTORY)):
         raise ValueError(f"{layer.name}'s run trains in delayed-scaling NVFP4, whose projections read their "
                          f"amax histories (the {NVFP4_HISTORY!r} collection), and its variables hold none: "
                          "initialize the model under the run's recipe")
-    length = held[0].amax_history
+    length = recipe_role()[0].amax_history
     return layer.variable(NVFP4_HISTORY, name, lambda: jnp.zeros((length,), jnp.float32))
+
+
+def delays(shape: tuple[int, ...]) -> bool:
+    """Whether the run trains in a delayed-scaling NVFP4 recipe that takes a projection by a `shape` (`[...,
+    depth, width]`) matrix in the role traced (`projections.recipe_takes`): its rows quantized at its amax
+    history's scale (`amax_history`)."""
+    from dew.nn.precision import recipe_role
+
+    held = recipe_role()
+    return held is not None and held[0].tensor_scaling == "delayed" and projections.recipe_takes(*shape[-2:])
 
 
 def history_scale(layer: nn.Module, name: str, shape: tuple[int, ...]) -> jax.Array | None:
@@ -518,7 +529,7 @@ class Dense(_LinearEnvelope, nn.Dense):
 
     @nn.nowrap
     def _packed(self, inputs: Array, matrix: NvFp4 | TernaryWeights | Bf16Window,
-                bias: Array | None) -> jax.Array:
+                bias: Array | None, features: int | None = None) -> jax.Array:
         """The layer over its packed kernel (`packed_matrix`, a checkpoint's weight served as its codes):
         an NVFP4 matrix's product (`gemm.nvfp4_product`, row 8550: the inputs rounded to bfloat16, each code
         times its block's scale exact, the sums in fp32 and the matrix's tensor scale after) or a BitNet
@@ -529,7 +540,9 @@ class Dense(_LinearEnvelope, nn.Dense):
         rounded once to the layer's dtype. Frozen, as the codes are a
         checkpoint's; a quantization rule over the site (Qwix's) quantizes a kernel, which a packed one is
         not, and is refused. An input quantization of other sites (a source's stored input scales) leaves
-        it as it is: a packed weight's source stores none for it (`codecs.SourceQuantization.as_nvfp4`)."""
+        it as it is: a packed weight's source stores none for it (`codecs.SourceQuantization.as_nvfp4`).
+        `features`, the width of `matrix` and `bias` where they are columns of the layer's (`column_product`),
+        else its own."""
         from dew.nn.kernels.gemm import nvfp4_product, ternary_weight_product, window_product
 
         if _ruled():
@@ -551,48 +564,78 @@ class Dense(_LinearEnvelope, nn.Dense):
             # A window's product as the layer's own (`_windowed`, whose bias is stored narrow): added to the
             # product rounded to the layer's dtype, as `_biased` adds it.
             out = biased(summed.astype(dtype), jnp.asarray(bias, dtype))
-            return jnp.reshape(out, (*jnp.shape(inputs)[:-1], self.features))
+            return jnp.reshape(out, (*jnp.shape(inputs)[:-1], features or self.features))
         if bias is not None:
             summed = summed + jnp.asarray(bias, jnp.float32)
-        return jnp.reshape(summed.astype(dtype), (*jnp.shape(inputs)[:-1], self.features))
+        return jnp.reshape(summed.astype(dtype), (*jnp.shape(inputs)[:-1], features or self.features))
 
 
 def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, int]]) -> jax.Array | None:
     """`layer`'s output columns in `spans` (`[start, end)` each, side by side) of `inputs`, by its own
     arithmetic over those columns of its kernel and bias alone, where that is those columns of its whole
     call: a plain `Dense` (`_plain_dense`) promoting by flax's own `promote_dtype` on its default product, its
-    kernel and bias the parameters it declares (no packed matrix over them, `packed_matrix`; arrays of its
-    call's shapes, its bias held where it takes one), no wrapper owning, intercepting or watching its call
-    (`watched_or_owned`, asked before any method of it is called; `Dense.product_owned`: a quantizer's rule
-    over its path), no low-precision recipe taking its whole width or the columns' (`projections.
-    recipe_takes`), and inputs to multiply. Its operands are promoted whole, its kernel placed as its whole
-    product places it (`projections.dot_general`'s `columns`), its product the template's over the
-    columns. None elsewhere: its caller then takes its whole call. What a packed group's member reads of
-    its own input (`dew.nn.joined.members_apart`)."""
+    bias the parameter it declares, held where it takes one, and its kernel its parameter, or a packed
+    matrix over it (`packed_matrix`: its columns' codes and scales, `columns`, multiplied by its own product,
+    `Dense._packed`; a window the layer decodes, its decode's), no wrapper owning, intercepting or watching
+    its call (`watched_or_owned`, asked before any method of it is called; `Dense.product_owned`: a
+    quantizer's rule over its path), a low-precision recipe taking the columns as it takes the whole
+    (`projections.recipe_keeps`: each span on its blocks, an NVFP4 weight's tensor scale the whole kernel's),
+    and inputs to multiply. Its operands are promoted whole, its kernel placed as its whole product places it
+    (`projections.dot_general`'s `columns`), its product the recipe's or the template's over the columns,
+    a delayed recipe's rows at the layer's history's scale, this call's amax recorded once (`history_scale`,
+    `recorded`), as its whole call records it. None elsewhere: its caller then takes its whole call (row
+    15047: a user's interceptor's call is its own). What a packed group's member reads of its own input
+    (`dew.nn.joined.members_apart`)."""
     if type(layer) is not Dense or watched_or_owned(layer) or jnp.size(inputs) == 0 or layer.product_owned():
         return None
     depth = jnp.shape(inputs)[-1]
     width = sum(end - start for start, end in spans)
     if (layer.promote_dtype is not promote_dtype or layer.dot_general not in (None, float32_dot_general)
-            or layer.dot_general_cls is not None or layer.has_variable(QUANTIZATION, "kernel")
-            or projections.recipe_takes(depth, layer.features) or projections.recipe_takes(depth, width)):
+            or layer.dot_general_cls is not None):
         return None
-    kernel = nn.meta.unbox(layer.get_variable("params", "kernel"))
     bias = nn.meta.unbox(layer.get_variable("params", "bias")) if layer.use_bias else None
-    held = isinstance(kernel, (jax.Array, np.ndarray)) and tuple(kernel.shape) == (depth, layer.features)
-    if not held or (layer.use_bias and not (isinstance(bias, (jax.Array, np.ndarray))
-                                            and tuple(bias.shape) == (layer.features,))):
+    if layer.use_bias and not _held(bias, (layer.features,)):
         return None
 
     def columns(leaf: Array) -> Array:
         parts = [leaf[..., start:end] for start, end in spans]
         return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
 
+    if layer.has_variable(QUANTIZATION, "kernel"):
+        matrix = layer.get_variable(QUANTIZATION, "kernel")
+        if not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, layer.features):
+            return None
+        if not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
+            # The packed product of the columns' codes and scales (`columns`), each column's its own.
+            kept = None if bias is None else columns(bias)
+            return layer._packed(inputs, matrix.columns(spans), kept, width)
+        # A window the layer multiplies as its kernel (`_windowed`), decoded, as its whole call decodes it.
+        kernel = matrix.admitted().decoded()
+    else:
+        kernel = nn.meta.unbox(layer.get_variable("params", "kernel"))
+        if not _held(kernel, (depth, layer.features)):
+            return None
+    if not projections.recipe_keeps(depth, layer.features, spans):
+        return None
     stored = None if bias is None else columns(bias)
     inputs, kernel, bias = _promoted(layer, inputs, kernel, bias)
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
     kept = None if bias is None else columns(bias)
-    return _biased(layer, inputs, kernel, dimensions, kept, lambda bias: bias, stored, columns=columns)
+    # Under a delayed-scaling NVFP4 recipe, its rows at the layer's history's scale, this call's amax recorded
+    # (read where the layer holds it, as no method of its own declares it here; else its whole call refuses).
+    scale = None
+    if delays(kernel.shape):
+        if not layer.has_variable(NVFP4_HISTORY, 'amax_history'):
+            return None
+        scale = projections.delayed_tensor_scale(layer.get_variable(NVFP4_HISTORY, 'amax_history'))
+        recorded(layer, 'amax_history', inputs)
+    return _biased(layer, inputs, kernel, dimensions, kept, lambda bias: bias, stored, tensor_scale=scale,
+                   columns=columns)
+
+
+def _held(leaf: object, shape: tuple[int, ...]) -> bool:
+    """Whether `leaf` is an array of `shape`, as a layer's call holds its parameters (`column_product`)."""
+    return isinstance(leaf, (jax.Array, np.ndarray)) and tuple(leaf.shape) == shape
 
 
 def _windowed(layer: nn.Dense, width: int, bias: Array | None) -> bool:

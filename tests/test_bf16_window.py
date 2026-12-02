@@ -199,6 +199,32 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
                                       err_msg=kernel)
 
 
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+def test_a_windows_columns_multiply_as_its_products_columns(kernel):
+    """A window's output columns in spans that cut its tiles (5 to 70 and 130 to 161, 96 columns,
+    `Bf16Window.columns`), each column's groups, bases and escapes its own, times the rows of the identity on
+    the template's route (interpreted, its narrower window padded to whole tiles and trimmed) and XLA's are
+    those columns of its whole product, bit for bit, each product's route the one asked (row 15047)."""
+    spans = ((5, 70), (130, 161))
+    weights = np.asarray(np.random.default_rng(15047).normal(0.0, 4.0, (256, 192)), jnp.bfloat16)
+    window = Bf16Window.of(weights)
+    rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
+
+    def product(window):
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
+              generation.routes() as seen):
+            got = jax.jit(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
+                                                             interpret_on_cpu=True))(rows)
+        assert any(route.kernel == kernel for route in seen), (kernel, seen)
+        return np.asarray(got)
+
+    kept = window.columns(spans)
+    assert kept.shape == (256, 96)
+    whole = product(window)
+    sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
+    np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
+
+
 def test_a_window_products_rows_cotangent_keeps_an_infinite_weight():
     """A window holding one infinite weight, its product's cotangent of ones pulled back on the template's
     route (interpreted) and XLA's: the rows' cotangent is XLA's plain product's of the weights (the
