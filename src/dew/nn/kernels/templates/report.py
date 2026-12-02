@@ -23,8 +23,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Literal, Protocol, get_args, overload
 
 import jax
+import jax.core
 import jax.numpy as jnp
 import numpy as np
+from jax.extend import core as jax_core
 from jax.extend.mlir import ir
 
 from dew import _cache, _facts, communicators
@@ -706,7 +708,8 @@ class _AsideLaunch:
     was taken in (`_reporting`; the first its queueing's, another for each scope that took it again, which
     its one replay's verdict is recorded in too, row 12007), and its replay's kernels to come once its call
     was reached (`capture`), from a lowering the block reserved (`owned`) or another caller's it reads; a
-    hooked launch's (`hooked`) held by its call's program once its call was reached (`_captured_program`)."""
+    hooked launch's (`hooked`) held by its call's program once its call was reached (`_captured_program`),
+    its verdict stored by that program's key too (`captured`)."""
     op: "KernelOp"
     arguments: "tokamax.BoundArguments"
     config: Hashable
@@ -717,6 +720,7 @@ class _AsideLaunch:
     kernels: Future | None = None
     owned: bool = False
     hooked: bool = False
+    captured: str | None = None
 
 
 @dataclasses.dataclass
@@ -850,9 +854,9 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
                 _uncertified_launch(key, each.op, each.config, error)
                 continue
             # Its verdict stored by its tree's key and, compiled here, its kernels' (`verdicts.lowered_key`);
-            # a hooked launch's tree's key a refusal's alone.
+            # a hooked launch's by its captured program's, its tree's key a refusal's alone.
             tree = (each.stored,)
-            stored = (() if each.hooked else tree) + (() if read else (lowered,))
+            stored = (() if each.hooked else tree) + (() if read else (lowered,)) + (each.captured,)
             refusing = tree if each.hooked else ()
             spilling = _kept_certification(key, each.op, each.config, each.reverse, kernels, stored,
                                            each.device, read=read, refused=refusing).refused
@@ -1428,12 +1432,20 @@ def capture(key: tuple, closed) -> None:
 
 def _captured_program(aside: Aside, key: tuple, each: _AsideLaunch, closed
                       ) -> tuple[tuple, _AsideLaunch | None]:
-    """A hooked launch's capture (`capture`) held by its call's program in this process (`(key, program)`,
-    the digest of `closed`'s text: every equation and parameter as it prints, no constant read off its
-    devices), which a call of another program of its identity never shares; a later process reads its
-    verdict by its replay's lowered kernels (`verdicts.lowered_key`). None where a call of its program is
-    already pending, certified or failed here, its reporting scopes joined to it."""
-    held = (key, hashlib.sha256(str(closed.jaxpr).encode()).hexdigest())
+    """A hooked launch's capture (`capture`) held by its call's program (`(key, program)`): its fingerprint
+    (`tuning_evidence.fingerprint`), which keys its stored verdict beside its identity
+    (`verdicts.captured_key`), so a later start reads it lowering nothing; where a constant it holds lies on
+    devices no process here addresses, its text's digest, its verdict then read by its replay's lowered
+    kernels. A call of another program of its identity never shares it. None where a call of its program is
+    already pending, certified or failed here, its reporting scopes joined to it; or read from its stored
+    verdict. Within one identity and config, a fingerprint reads an opaque parameter of a hook's equation by
+    its type alone (`terms.opaque`): two hooks apart only there share a verdict."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.tuning_evidence import fingerprint
+
+    whole = _addressable(closed.consts, closed.jaxpr)
+    program = fingerprint(closed) if whole else hashlib.sha256(str(closed.jaxpr).encode()).hexdigest()
+    held = (key, program)
     with _GUARD:
         aside.pending.pop(key, None)
         if (known := aside.pending.get(held)) is not None:
@@ -1447,8 +1459,30 @@ def _captured_program(aside: Aside, key: tuple, each: _AsideLaunch, closed
             return held, None
         if held in _UNCERTIFIED:
             return held, None
-        aside.pending[held] = each
+    target = verdicts.verdict_target(each.device)
+    captured = None if not whole else verdicts.captured_key(
+        key[0], program, each.config, each.reverse, op_provenance(each.op, each.arguments.arguments), target)
+    verdict = None if captured is None else tuning.stored_verdict(target, captured)
+    with _GUARD:
+        if isinstance(verdict, dict):
+            # Read by its program's key, which it then writes again nowhere.
+            aside.pending[held] = dataclasses.replace(each, kernels=_settled_future((verdict, None, True)))
+            return held, None
+        aside.pending[held] = each = dataclasses.replace(each, captured=captured)
     return held, each
+
+
+def _addressable(consts, jaxpr) -> bool:
+    """Whether every array constant a captured program holds (`consts`, and its nested programs' own) lies on
+    this process's devices, which its fingerprint reads off them (`tuning_evidence.fingerprint`)."""
+    # A tracer of the step's own trace (a hook's closed operand) is read by its type (`fingerprint`).
+    if not all(not isinstance(value, jax.Array) or isinstance(value, jax.core.Tracer)
+               or value.is_fully_addressable for value in consts):
+        return False
+    return all(_addressable(inner.consts, inner) for equation in jaxpr.eqns
+               for parameter in equation.params.values()
+               for inner in (parameter if isinstance(parameter, (tuple, list)) else (parameter,))
+               if isinstance(inner, jax_core.Jaxpr))
 
 
 def _settled_future(replayed) -> Future:
