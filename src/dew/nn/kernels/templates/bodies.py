@@ -32,10 +32,11 @@ def waits(interpret) -> bool:
 
 def dependent(entry: Callable, interpret, *, prefetched: Callable | None = None) -> Callable:
     """`entry` as a dependent launch (programmatic dependent launch, PTX's `griddepcontrol`): it waits for the
-    launch before it in its stream to finish and its writes to land (`wait`) before any memory access of its
-    own, so it is ordered against any launch as without it, and once its own work is done it lets the next
-    such launch start (`launch_dependents`), whose launch and setup then overlap this one's last programs'
-    tails. Triggered at the work's end, not its start: a trigger at entry let a dependent's programs take the
+    launch before it in its stream to finish and its writes to land (`wait`) before consuming its data.
+    Address arithmetic, launch-private setup and the optional L2 hints need no predecessor value. Once
+    this program's work is done it lets the next dependent launch start (`launch_dependents`); setup of
+    the next launch can overlap the tail of this one. Triggered at the work's end, not its start: a trigger
+    at entry let a dependent's programs take the
     multiprocessors this launch's later waves needed, each waiting there on this launch to finish (an H100
     SXM's recurrence launches, wall time per call: Qwen3.5-27B's GDN forward and Nemotron-H 30B's SSD
     training 1.0 and 1.1% above no dependent launch at entry, within 0.5% of it at the end, pdl-sxm at
