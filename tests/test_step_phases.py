@@ -1116,6 +1116,22 @@ def test_phases_ending_in_their_own_device_steps_each_train_through_their_own_in
         assert_trained_by_their_phases(report)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Holds:
+    """A row step that states each row holds `field`, one value a row (`Declares`), which its chain then fixes
+    (`Loader.fields`)."""
+
+    field: str
+
+    def declared(self, facts):
+        from dew.data.facts import shaped
+
+        return shaped(facts, self.field, [])
+
+    def __call__(self, row):
+        return row
+
+
 def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through_its_own_steps(tmp_path):
     """Two phases whose chains fix other fields, the second's holding `b` and no `a`, the field the first
     one's device step reads: each phase's batches are held to their own chain's fields (`Produced`); the
@@ -1126,9 +1142,9 @@ def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through
     from dew.training.ahead import first_step_batch, later_phases, phase_key, step_batch
 
     first = Memory({name: phase_device_worker.columns(0)[name] for name in ("x", "a")},
-                   identity="first").repeat().batch(8)
+                   identity="first").map(_Holds("a"), identity="holds-a@1").repeat().batch(8)
     second = Memory({name: phase_device_worker.columns(1)[name] for name in ("x", "b")},
-                    identity="second").repeat().batch(8)
+                    identity="second").map(_Holds("b"), identity="holds-b@1").repeat().batch(8)
     data = compile(phases(DataPhase(first.map(phase_device_worker.Scaled()), Steps(2)),
                           DataPhase(second.map(phase_device_worker.Shifted()))), read="indexed", loading=READ)
 
