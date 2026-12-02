@@ -438,7 +438,6 @@ runs whether the route serves it as the work list (`_served`), so collecting the
 96 derivations took 59 of the module's 67 s import, every CI shard's)."""
 
 
-
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("generation_name", "width", "stored", "call"), DECODE_GATE,
                          ids=[f"{g}-{w}-{s}-{c}" for g, w, s, c in DECODE_GATE])
@@ -1142,7 +1141,6 @@ def _fullest(op, ba, target):
     return max(op.fitting(ba, target), key=lambda config: op.staged_bytes(ba, config, target))
 
 
-
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("device, queries, keys, config, natural", [
     ("sm90", 256, 256, attention_mosaic.Tiles(64, 128, 4, 3, family="wgmma"), False),
@@ -1172,17 +1170,15 @@ def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group(device, quer
 
 @COMPILES_ON_CPU
 def test_a_natural_rewalk_plans_the_shared_memory_its_lowering_asks_for_over_its_parents_operands():
-    """A fold's natural rewalk at its own 64-key tile over 192 keys its parent's 128-key tile pads to 256
-    (`Tiles.shared`): the plan of each launch, the rewalk's at the parent's operands, counts exactly the
-    shared bytes its lowering asks for."""
+    """A fold's 64-key natural rewalk over 192 keys its parent's 128-key tile pads to 256 (`Tiles.shared`):
+    each launch's plan, the rewalk's over its parent's operands, counts the bytes its lowering asks for."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels
 
     spans = template.spans(129, 192, 1)
     config = attention_mosaic.Tiles(64, 128, 4, 2, family="wgmma", relaunch_k=64)
     with generation.assumed("sm90"):
-        query = jnp.zeros((1, 129, 4, 64), jnp.bfloat16)
-        key = jnp.zeros((1, 192, 2, 64), jnp.bfloat16)
+        query, key = (jnp.zeros((1, rows, heads, 64), jnp.bfloat16) for rows, heads in ((129, 4), (192, 2)))
         op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None, natural=False)
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
         target = generation.gpu_target()

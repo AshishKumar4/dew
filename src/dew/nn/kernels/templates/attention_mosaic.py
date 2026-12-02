@@ -2397,7 +2397,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return True
 
 
-
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
         hooks = Hooks(score=Hook(self.score_mod,
