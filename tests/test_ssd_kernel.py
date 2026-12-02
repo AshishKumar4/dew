@@ -42,6 +42,7 @@ from contract_support import (
     normal_float32,
 )
 from generation_support import COMPILES_FOR_TPU
+from map_judge import marked_seeds
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -492,18 +493,20 @@ def _entry_arm(scan):
     return run
 
 
-def test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel():
+@pytest.mark.check1_shards(seeds=16, per_task=2)
+def test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel(request):
     """The TPU kernel over a forked call whose documents' entry writes are three levels cancelling beside
     float32's largest (`levels_documents_draw`), interpreted: its output, the row's last state and its entry
     keys', values' and weights' gradients held by check 1 against each document scanned alone a step at a
     time in float64, rounded once (exact, so the kernel must be: a write summed in some order dropped a level
     at its tie as its negative survived, an ulp here and inf at float32's largest, row 8757; rows 8840,
-    9463). The rated scan's selector routes the same call to it on a TPU (test_recurrence_chunk's
-    `LEVELS_ROUTES`)."""
+    9463; sharded per 2 seeds so each task stays under CI's 120 s target, row 15079). The rated scan's
+    selector routes the same call to it on a TPU (test_recurrence_chunk's `LEVELS_ROUTES`)."""
+    assert LEVELS_SEEDS == 16, LEVELS_SEEDS
     truth = jax.jit(_entry_arm(documents_one_by_one))
     assert_as_exact(_entry_arm(documents_on_the_kernel), ROUNDED, levels_documents_draw,
-                    "the TPU kernel's forked call's entry writes of cancelling levels", seeds=LEVELS_SEEDS,
-                    truth_fn=truth)
+                    "the TPU kernel's forked call's entry writes of cancelling levels",
+                    seeds=marked_seeds(request), truth_fn=truth)
 
 
 LEVELS_HOOKS = recurrence.Hooks(decay='scalar', rated=True, delta=False)
