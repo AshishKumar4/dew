@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from egglog import (
     Ruleset,
+    Schedule,
     String,
     StringLike,
     Unit,
@@ -345,7 +346,7 @@ class Rules:
 
     name: str
     rounding: Literal["exact", "reorders", "bounded"]
-    ruleset: Ruleset
+    ruleset: Schedule
     receipt: str
     families: tuple[RuleFamily, ...] = ()
     """Its rewrites, every rule of its ruleset one of theirs where it is `declared`: a registered set's

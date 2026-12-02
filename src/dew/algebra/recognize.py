@@ -107,11 +107,11 @@ def recognized(jaxpr: jcore.Jaxpr, index: fusion.Index, families: Sequence[Famil
         anchors = tuple(tuple(place for place in places if place not in held) for places in anchors)
     if not any(anchors):
         return []
-    base = fusion.base_context() if _base is None else _base
+    base = fusion.choice_context(_base)
     body = terms.body_key(jaxpr, cached_only=True)
     if body is None:
         return _recognizing(jaxpr, index, held, families, anchors, _base=base)
-    key = (body, held, tuple(map(_family_key, families)), fusion.choice_context_of(base))
+    key = (body, held, tuple(map(_family_key, families)), base)
 
     values = None
 
@@ -232,7 +232,7 @@ def _region_key(jaxpr: jcore.Jaxpr, index: fusion.Index, family: Family, places:
     held = tuple(_digest(index.consts[var]) if var in index.consts else None for var in inputs)
     candidate_keys = tuple(candidate.key for candidate in members)
     structure = index.structure(inputs, places, outputs)
-    return _family_key(family), structure, held, candidate_keys, accurate, fusion.choice_context_of(_base)
+    return _family_key(family), structure, held, candidate_keys, accurate, fusion.choice_context(_base)
 
 
 def _family_key(family: Family) -> Hashable:
