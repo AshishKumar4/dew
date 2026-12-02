@@ -40,8 +40,7 @@ def test_probing_a_direct_region_does_not_build_or_publish_a_discarded_launch(tr
     def observed(fn):
         with generation.routes() as routes, tuning.seen() as launched, grouped_matmul.weighed() as decisions:
             out = jax.jit(fn)(x, w)
-        return out, routes, [item.op.KERNEL for item in launched], [name for _, name in decisions]
-
+        return out, routes, [item.op for item in launched], [name for _, name in decisions]
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
         want, decisions, kernels, calls = observed(region)
         got, selected, launched, weighed = observed(functools.partial(fused_gemm.fused, region))
@@ -56,18 +55,25 @@ def test_probing_a_direct_region_does_not_build_or_publish_a_discarded_launch(tr
         assert result.epilogue is result.prologue is result.fused_seconds is result.unfused_seconds is None
 
 
-def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program():
-    """An integer product stays an ordinary dot. The floating product in the same region has a
-    consumer and a price; the value and derivatives include the actual integer result."""
+@pytest.mark.parametrize('before', [True, False], ids=['integer matrix', 'integer consumer'])
+def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program(before):
+    """An integer product stays an ordinary dot. It can provide a matrix for the fused launch;
+    when it is a consumer-side calculation the fuser cannot tile, analysis must report that refusal."""
     from dew.nn.kernels import tuning
 
     a, b, w = (jnp.asarray(np.random.default_rng(seed).integers(-2, 3, (128, 128)), jnp.bfloat16)
                for seed in (1, 2, 3))
     def region(a, b, w):
         shift = fused_gemm.product(b.astype(jnp.int8), w.astype(jnp.int8), out_dtype=jnp.int32)
+        if before:
+            return fused_gemm.product(a, shift.astype(a.dtype), out_dtype=jnp.float32,
+                                      interpret_on_cpu=True) + w
         return fused_gemm.product(a, w, out_dtype=jnp.float32, interpret_on_cpu=True) + shift
     def plain(a, b, w):
-        return a.astype(jnp.float32) @ w.astype(jnp.float32) + b.astype(jnp.int32) @ w.astype(jnp.int32)
+        shift = b.astype(jnp.int32) @ w.astype(jnp.int32)
+        if before:
+            return a.astype(jnp.float32) @ shift.astype(jnp.bfloat16).astype(jnp.float32) + w
+        return a.astype(jnp.float32) @ w.astype(jnp.float32) + shift
     def differentiate(call):
         value, pull = jax.vjp(call, a, b, w)
         return value, pull(jnp.ones_like(value))
@@ -76,7 +82,12 @@ def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program():
             finding = fused_gemm.analysis(region, a, b, w)
         assert finding.epilogue is not None and finding.launch is not None, finding
         assert finding.refused is None, finding
-        assert finding.fused_seconds is not None and finding.unfused_seconds is not None, finding
+        if before:
+            assert finding.epilogue.kernel == 'fused' and finding.fused_seconds is not None, finding
+            assert finding.unfused_seconds is not None, finding
+        else:
+            assert finding.epilogue.kernel == 'xla' and finding.epilogue.refusal is not None, finding
+            assert finding.fused_seconds is finding.unfused_seconds is None, finding
         assert not leaked and not built
         got = differentiate(functools.partial(fused_gemm.fused, region))
     for actual, expected in zip(jax.tree.leaves(got), jax.tree.leaves(differentiate(plain)), strict=True):
