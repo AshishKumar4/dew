@@ -2090,9 +2090,8 @@ class StepPhases(Forwarding):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
-        self._stated = list(stated)
         # Each phase's statement, read once where first asked.
-        self._statements: dict[int, tuple[str, Ends]] = {}
+        self._stated = [functools.cache(statement) for statement in stated]
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         steps = (0, *(end for end in self._ends if end is not None))
@@ -2388,17 +2387,10 @@ class StepPhases(Forwarding):
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
             return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
 
-    def _statement(self, phase: int) -> tuple[str, Ends]:
-        """What phase `phase`'s reader reads and where it ends, as its loader states them before it opens
-        (`Loader.stated`), read once."""
-        if phase not in self._statements:
-            self._statements[phase] = self._stated[phase]()
-        return self._statements[phase]
-
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
-        share reads it, its topology among it."""
-        return self._statement(phase)[0]
+        share reads it, its topology among it, as its loader states it before it opens (`Loader.stated`)."""
+        return self._stated[phase]()[0]
 
     def identity(self) -> str:
         # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
@@ -2425,7 +2417,7 @@ class StepPhases(Forwarding):
     def ends(self) -> Ends:
         # Any phase's reader may run out before its end, as the last may: the run ends where the first
         # one does, on every share together only where each phase's does.
-        stated = {self._statement(index)[1] for index in range(len(self._make))}
+        stated = {statement()[1] for statement in self._stated}
         return "apart" if "apart" in stated else "together" if "together" in stated else "never"
 
     def close(self) -> None:
