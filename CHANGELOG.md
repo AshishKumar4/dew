@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Short, unpacked recurrence calls no longer choose or autotune a states ring deeper than the number
+  of chunks in one sequence. Explicit ring-depth pins remain available.
+
 - A memory learned at test time a mini-batch at a time is its own chunked form,
   `recurrence_inner.chunk(form, recurrence_inner.MiniBatch(...))`, its form TTT-Linear's (`recurrence_inner.TTT`)
   or Titans' linear memory's (`recurrence_inner.Titans`), each state's two leaves apart; `recurrence.Hooks.inner`,
