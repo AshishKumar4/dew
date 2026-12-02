@@ -157,7 +157,8 @@ def _second_moved(residuals, along: jax.Array) -> jax.Array:
     direction's entries at the classes no probability reaches held at zero, which no term reads, and each
     direction in two parts over their own binades (`binades.binade_parts`), the map bilinear, so a small entry
     beside a large one keeps its share where the large ones' products cancel or vanish (`[2^-40, 0, 2^127,
-    -2^127]` beside `[1, -1, 0, 0]` at four equal logits is `2^-43` at the first)."""
+    -2^127]` beside `[1, -1, 0, 0]` at four equal logits is `2^-43` at the first); the four terms each land
+    once before they join (row 15129)."""
     from dew.nn.binades import binade_parts
     from dew.nn.precision import power2
 
