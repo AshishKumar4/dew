@@ -566,17 +566,18 @@ ONE_ACTIVATION = ROWS * LENGTH * HEADS * WIDTH * 2
 doubles, `[rows, tokens, heads, width]` at two bytes an element, the narrowest a residual is kept in."""
 
 
-def _scans(jaxpr) -> list[bool]:
-    """Each scan in `jaxpr` and the jaxprs within it, its `reverse` flag."""
+def _scans(jaxpr, chunks: int) -> list[bool]:
+    """Walks over all mini-batches, including those enclosed in remat. The CPU's fixed-size
+    arithmetic maps over the triangular product edges are not walks over the sequence."""
     found = []
     for eqn in jaxpr.eqns:
-        if eqn.primitive is jax.lax.scan_p:
+        if eqn.primitive is jax.lax.scan_p and eqn.params['length'] == chunks:
             found.append(eqn.params['reverse'])
         for value in eqn.params.values():
             for item in value if isinstance(value, (tuple, list)) else (value,):
                 inner = getattr(item, 'jaxpr', item)
                 if hasattr(inner, 'eqns'):
-                    found += _scans(inner)
+                    found += _scans(inner, chunks)
     return found
 
 
@@ -589,7 +590,10 @@ def test_a_memorys_recomputed_pullback_replays_no_forward_scan(form):
     times)."""
     from dew.nn.residuals import MEMORY_RESIDUALS, recomputing
 
-    *given, states, _ = operands(form, jnp.float32)(1)
+    # Seven mini-batches (the last padded), distinct from the fixed CPU triangular map arities
+    # and the token chunk length. A remat which replays the chunk scan still has exactly length 7.
+    length = 7 * CHUNK - 1
+    *given, states, _ = operands(form, jnp.float32, length)(1)
     memory = functools.partial(FORMS[form][0], chunk=CHUNK)
 
     def total(*arguments):
@@ -597,7 +601,7 @@ def test_a_memorys_recomputed_pullback_replays_no_forward_scan(form):
 
     with recomputing((MEMORY_RESIDUALS[1],)):
         pullback = jax.vjp(total, *given, states)[1]
-        scans = _scans(jax.make_jaxpr(pullback)(1.0).jaxpr)
+        scans = _scans(jax.make_jaxpr(pullback)(1.0).jaxpr, chunks=(length + CHUNK - 1) // CHUNK)
     assert scans == [True], scans
 
 
