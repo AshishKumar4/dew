@@ -151,6 +151,77 @@ def test_a_launchs_kernels_are_named_alike_on_every_part_of_one_generation_and_s
 
 
 @COMPILES_ON_CPU
+@pytest.mark.parametrize(("first", "second"), [("NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB"),
+                                              ("NVIDIA GH200 480GB", "NVIDIA H100 80GB HBM3")])
+def test_certification_follows_the_emitted_rewalk_across_parts(tmp_path, first, second):
+    """At 640 tokens both parts emit the same bounded forward. At 4800 only one rewalks in place:
+    its own compiler's modules and spill counts must survive a warm lookup of the other's config."""
+    from process_support import fresh, keeping_picks
+
+    def records(part, cache):
+        return fresh(REWALK_VERDICTS % part, cache_dir=tmp_path / cache, flags=keeping_picks())
+
+    before, after, independent = records(first, "shared"), records(second, "shared"), records(second, "cold")
+    for i, shares in enumerate((True, False)):
+        assert not before[i][0] and not independent[i][0]
+        assert after[i][0] == shares
+        assert after[i][1] == independent[i][1]
+        assert (before[i][1] == after[i][1]) == shares
+
+
+REWALK_VERDICTS = """
+import json
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from dew.nn.kernels import generation
+from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report
+
+target = generation.gpu_target(%r)
+device = generation.compile_only_gpus("sm90")[0]
+mesh = Mesh([device], ("x",))
+placed = NamedSharding(mesh, PartitionSpec())
+records = []
+with (generation.assumed(target), jax.sharding.use_abstract_mesh(mesh.abstract_mesh),
+      report.certifying(device)):
+    for n in (640, 4800):
+        q, k = [jax.ShapeDtypeStruct((1, n, heads, 128), jnp.bfloat16, sharding=placed) for heads in (4, 2)]
+        spans = a.spans(n, n, 1, causal=n == 640)
+        op, args = am._forward_call(q, k, k, spans, None, scale=None, natural=am.NATURAL, bounded=True)
+        ba = op.bind(*args, interpret=False, residuals=a.Kept.NONE)
+        config = op.derived(ba, target)
+        report.certified(op, ba, config)
+        record = report.certifications()[-1]
+        records.append((record.stored, {name: (module, binary.spilled)
+                                        for name, (module, binary) in record.kernels.items()}))
+print(json.dumps(records))
+"""
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(("first", "second"), [("NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB"),
+                                              ("NVIDIA GH200 480GB", "NVIDIA H100 80GB HBM3")])
+def test_a_refused_forward_steps_only_where_its_program_is_the_same(first, second):
+    """An actual refusal passed to the planner rules out the same 640-token program on either part.
+    The 4800-token walk whose configured body differs must still be offered before certification."""
+    for n, shares in ((640, True), (4800, False)):
+        q, k = [jax.ShapeDtypeStruct((1, n, heads, 128), jnp.bfloat16) for heads in (4, 2)]
+        spans = template.spans(n, n, 1, causal=n == 640)
+        op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL, bounded=True)
+        ba = op.bind(*args, interpret=False, residuals=template.Kept.NONE)
+        a, b = map(generation.gpu_target, (first, second))
+        with report.refusals(), generation.assumed(a):
+            old = op.derived(ba, a)
+            with generation.assumed(b):
+                was = op.derived(ba, b)
+            report.refuse_launch(op, ba, old, {"attention_forward"})
+            assert op.derived(ba, a) != old
+            with generation.assumed(b):
+                assert (op.derived(ba, b) != was) == shares
+
+
+@COMPILES_ON_CPU
 def test_a_launch_is_certified_once_a_machine(tmp_path):
     """A launch certified by one process (`report.certified`: compiled alone, its verdict stored with the
     kernel picks) is certified in the next on the same machine by its stored verdict, nothing compiled, the
