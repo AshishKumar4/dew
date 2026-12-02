@@ -375,6 +375,37 @@ class Scaled:
         return self.value.shape
 
 
+SMALL_EXPONENT = -110
+"""The least power of two whose fp32 values keep every bit in three bf16 parts (`formed`): a normal value at
+`2^-110` has its last bit at `2^-133`, bf16's least subnormal; one below loses what falls under it, its later
+parts rounded off bf16's lattice (row 6639: 32 of fp32's 149 binades, FS-6639-RANGED)."""
+
+RAISED = 64
+"""The power of two a value below `2^SMALL_EXPONENT` is raised by to take its parts (`ranged_parts`), its
+products' sum taken back by `2^-RAISED`: every such value, fp32's least subnormal `2^-149` up, lands in bf16's
+normal range with its last bit above its lattice."""
+
+
+def _small(x: jax.Array) -> jax.Array:
+    """Where `x`'s values are below `2^SMALL_EXPONENT` and not zero (`ranged_parts`)."""
+    return (jnp.abs(x) < np.float32(2.0 ** SMALL_EXPONENT)) & (x != 0)
+
+
+def ranged_parts(x: jax.Array, count: int, *, saturating: int,
+                 narrowed: Callable[[jax.Array], jax.Array] | None = None) -> Iterator[jax.Array | Scaled]:
+    """fp32 `x` as bf16 parts that keep every bit of every value, each formed only as it is taken
+    (`bf16_parts`'): `count` parts of its values at `2^SMALL_EXPONENT` or more, the others zero, then `count`
+    of the others raised by `2^RAISED`, each a `Scaled` its product takes back (into an accumulator of its
+    own), the first's zero. Each part's product is exact, so the sum of the two sets' products is `x`'s to
+    the accumulation's fp32 (row 6639: three parts of a value below `2^-110` lose what falls under bf16's
+    least subnormal). A zero, an infinity and a NaN are among the first set's. The mask is formed again for
+    the second set, no tile of it held across the first's products."""
+    yield from bf16_parts(jnp.where(_small(x), 0.0, x), count, saturating=saturating, narrowed=narrowed)
+    raised = jnp.where(_small(x), x * np.float32(2.0 ** RAISED), 0.0)
+    for part in bf16_parts(raised, count, saturating=saturating, narrowed=narrowed):
+        yield Scaled(part, float(-RAISED))
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class Support:
     """Where a product's terms may be nonzero, as its caller states them statically: `left[r, k]` where its
