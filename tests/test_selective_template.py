@@ -279,16 +279,33 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
 # four (`check1_shards`): whole, both took 200 s (site-tasks2 at d87423e30), a task of two seeds of both 91 s
 # (site-tasks at c17a54df2); on each route (`ROUTES`).
 FORKED = {
-    "shared and chained": Forked(jnp.asarray([[0, 25, 46], [0, 10, 48]], jnp.int32),
-                                 jnp.asarray([[1, 2, 2], [1, 2, 3]], jnp.int32),
-                                 jnp.asarray([[1, 0, 0], [1, 2, 0]], jnp.int32), None, 2),
-    "a slot a given state": Forked(jnp.asarray([[0, 30, 50], [0, 20, 44]], jnp.int32),
-                                   jnp.asarray([[1, 2, 2], [1, 0, 2]], jnp.int32),
-                                   jnp.asarray([[1, 0, 0], [1, 0, 0]], jnp.int32), None, 1)}
-"""The interpreted shape's forked calls (`Chunk.loads`), two rows of three documents from one given state
-each, laid from chunks' edges: a request's questions entering its shared part's final (the first row's later
-two) and a chain, each document its predecessor's final; and one stored slot a row beside its one given state,
-a document from a zero state among them, so the backward's given and stored slots are as many."""
+    "shared and chained": (((0, 25, 46), (0, 10, 48)), ((1, 2, 2), (1, 2, 3)), ((1, 0, 0), (1, 2, 0)), 2),
+    "a slot a given state": (((0, 30, 50), (0, 20, 44)), ((1, 2, 2), (1, 0, 2)), ((1, 0, 0), (1, 0, 0)), 1)}
+"""The interpreted shape's forked calls (`Chunk.loads`) as plain int tuples `(firsts, loads, stores, held)`
+so no device-bound JAX array lives in a GPU check-1 arm's closure across CPU prepare and GPU run (row 15041):
+two rows of three documents from one given state each, laid from chunks' edges."""
+
+
+def _forked(layout: str) -> Forked:
+    """Materialize `FORKED[layout]` inside a traced call (`_forked_arms`, compile tests)."""
+    firsts, loads, stores, held = FORKED[layout]
+    return Forked(jnp.asarray(firsts, jnp.int32), jnp.asarray(loads, jnp.int32),
+                  jnp.asarray(stores, jnp.int32), None, held)
+
+
+def _forked_arms(layout: str, dtype):
+    """Return `(template_arm, reference_arm)` for `FORKED[layout]`, closing over no JAX arrays so `arm_role`
+    names the same program on CPU prepare and GPU run (row 15041)."""
+    taken = generation.interpreted_target().generation if INTERPRETED else here()
+
+    def template(*operands):
+        return selective.selective_scan(*operands, family=bundles.of(taken, dtype), interpret=INTERPRETED,
+                                        forked=_forked(layout))
+
+    def reference(*operands):
+        return portable(*operands, chunk_size=selective.CHUNK, forked=_forked(layout))
+
+    return jax.jit(with_gradients(template)), jax.jit(with_gradients(reference))
 
 
 def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16, channels: int | None = None):
@@ -296,26 +313,40 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
     and every input's gradient, its given states' included, on par from float64 with the portable scan's
     forked path (`dew.nn.mixers.mamba.selective_scan`'s), over check 1's fewest draws (row 5288), its
     `channels` the interpreted shape's where None."""
-    forked = FORKED[layout]
     _, length, shaped, states = SHAPES["interpreted"]
     channels = shaped if channels is None else channels
-    rows = forked.firsts.shape[0]
-    template = taken_scan(dtype, forked=forked)
+    rows = len(FORKED[layout][0])
+    template, reference = _forked_arms(layout, dtype)
 
     def draws(seed):
         inputs, _, dy = draw(dtype, seed, rows, length, channels, states, packed=False)
-        keys = jax.random.split(jax.random.key(seed + 9))
-        given = 0.3 * jax.random.normal(keys[0], (rows, 1, channels, states))
+        rng = np.random.default_rng([4448, seed, 9])
+        given = (0.3 * rng.standard_normal((rows, 1, channels, states))).astype(np.float32)
         # The row's last state's cotangent beside the output's, so the backward's final reaches its slots.
-        dfinal = jax.random.normal(keys[1], (rows, channels, states)).astype(dtype)
+        dfinal = rng.standard_normal((rows, channels, states)).astype(np.float32).astype(dtype)
         return (*inputs, given, (dy, dfinal))
 
-    reference = jax.jit(with_gradients(functools.partial(portable, chunk_size=selective.CHUNK,
-                                                         forked=forked)))
     suffix = f", {channels} channels" if channels != shaped else ""
-    assert_as_exact(jax.jit(with_gradients(template)), reference, draws,
+    assert_as_exact(template, reference, draws,
                     f"the selective template, a forked call, {layout}{suffix}", seeds=FEWEST_SEEDS,
                     truth_fn=reference)
+
+
+def test_forked_selective_arms_state_without_device_bound_arrays():
+    """The forked selective scan check-1 arms (`_forked_arms`) state cleanly (`truths_ahead.arm_role`) with no
+    device-bound JAX array in their closure so CPU prepare and GPU run share one role hash (row 15041)."""
+    import json
+
+    from truths_ahead import arm_role
+
+    from dew._stated import stated
+
+    for layout in FORKED:
+        template, reference = _forked_arms(layout, jnp.bfloat16)
+        for role, arm in (("dew", template), ("reference", reference)):
+            label = f"selective-forked-{layout}-{role}"
+            assert arm_role(role, arm, label) is not None
+            assert '"jax array"' not in json.dumps(stated(arm, label)), label
 
 
 @pytest.mark.parametrize("layout", list(FORKED))
@@ -697,7 +728,7 @@ def test_a_forked_backwards_compiled_shared_memory_is_its_described_scratch():
 
     from dew.nn.kernels.templates import resources
 
-    forked = FORKED["shared and chained"]
+    forked = _forked("shared and chained")
     rows, length, channels, states = 2, 4096, 256, 16
     operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
         jax.ShapeDtypeStruct((channels, states), jnp.float32),
@@ -738,7 +769,7 @@ def test_a_forked_calls_training_step_compiles(target):
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, failures, mosaic_failures
 
-    forked = FORKED["shared and chained"]
+    forked = _forked("shared and chained")
     rows, length, channels, states = 2, 2048, 256, 16
     operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
         jax.ShapeDtypeStruct((channels, states), jnp.float32),
@@ -775,7 +806,7 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    forked = FORKED["shared and chained"]
+    forked = _forked("shared and chained")
     rows, length, channels, states = 2, 512, 256, 16
     operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
         jax.ShapeDtypeStruct((channels, states), jnp.float32),
@@ -846,7 +877,7 @@ def test_a_configs_shared_memory_covers_its_backward_launchs():
     a chunk and 16 a thread (a backward block of 2,048) stages 52,224 bytes, its forward 25,600."""
     from dew.nn.kernels.templates import bundles, resources
 
-    forked = FORKED["shared and chained"]
+    forked = _forked("shared and chained")
     rows, length, channels, states = 2, 4096, 256, 16
     operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
         jax.ShapeDtypeStruct((channels, states), jnp.float32),
