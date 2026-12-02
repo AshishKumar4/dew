@@ -509,7 +509,7 @@ def _splices(window: jcore.Jaxpr, yielded: list[jcore.Var], done: Rewrite,
         chosen.append((out, form, made_at))
     while chosen:
         traced = jax.make_jaxpr(lambda *values, forms=tuple(form for _, form, _ in chosen):
-                                terms.forms_value(done.region, list(forms), list(values)))(*leaves)
+                                terms.forms_value(done.region, forms, values))(*leaves)
         kept = [(out, form, made_at, made) for (out, form, made_at), made, aval
                 in zip(chosen, traced.jaxpr.outvars, traced.out_avals, strict=True)
                 if isinstance(made, jcore.Var) and made not in traced.jaxpr.invars

@@ -629,8 +629,8 @@ class Term(Expr):
   - a `Protected` span (§6.10) is one marked call, a `leaf` for each of its outputs, its equations kept as
     they are;
   - every value the window reads but does not compute becomes a `leaf`.
-- `terms.form_value(region, form, values)` evaluates an extracted form over its leaves' values, each equation
-  rebuilt from its interned parameters, which a splice traces into the window's place (`program._splices`).
+- `terms.forms_value(region, forms, values)` evaluates the extracted roots together. A splice rebuilds
+  each shared equation once from its interned parameters (`program._splices`).
 - A surviving custom-derivative call (`custom_jvp_call`, `custom_vjp_call`, in a program no transform has traced
   through) is a region of its own: its `call_jaxpr` is rewritten in place (a declared site's body is a marked
   call of its kind within it, read as §6.10 reads one), and the call, its rules and their derivative programs
@@ -1411,6 +1411,8 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
 
 - `step` takes the walk's tile as the template forms it: logits scaled, coordinates, and the mask and score
   hook applied. Places and tile layouts are the schedule's, not the algebra's.
+- A scan derives its update and readout from the operand types of one token, including JAX weak types.
+  The walked length affects chunk geometry and the coupled range bound, not the token program.
 - The hand-written forms (`attention_algebra`, `recurrence_algebra`) are adapted to the same coarse interface.
 - A generated form replaces the hand-written one when it meets both bars of §4, its efficiency and its
   accuracy. Its internals need not decompose into the hand-written functions. The replacement deletes
