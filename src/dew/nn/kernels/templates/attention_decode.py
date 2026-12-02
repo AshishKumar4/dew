@@ -204,8 +204,9 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     merge priced as the step's launch runs it (`_merge_seconds`: a finished step's, `finished` the call's
     output hook and heads, else to its fp32 state)."""
     with generation.as_target(target):
-        return _plan(query, key, value, spans, hooks, scale=scale, target=target, table=table, sources=sources,
-                     scales=scales, walk=walk, in_key=in_key, defer_output=defer_output, finished=finished)
+        return _plan(query, key, value, spans, hooks, scale=scale, target=target, table=table,
+                     sources=sources, scales=scales, walk=walk, in_key=in_key, defer_output=defer_output,
+                     finished=finished)
 
 
 def _plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
