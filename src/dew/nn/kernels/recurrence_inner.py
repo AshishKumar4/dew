@@ -318,6 +318,19 @@ def _prefix_added_value(axis: int, entering: jax.Array, steps: jax.Array) -> jax
     return jnp.where(jnp.isfinite(sliced_sp), _recombine_bands(sliced), sliced_sp)
 
 
+def _prefix_added_rev(axis: int, zero_aval, cotangent: jax.Array) -> jax.Array:
+    """Reverse prefix sum of `cotangent` as a linear map whose lowering strips `custom_jvp`."""
+    def applied(_, ct):
+        zero_e = _zeros_as(zero_aval, ct)
+        return jnp.flip(_prefix_added(axis, zero_e, jnp.flip(ct, axis)), axis)
+
+    def pulled(_, dct):
+        zero_e = _zeros_as(zero_aval, dct)
+        return _prefix_added(axis, zero_e, dct)
+
+    return generation.linear_map(applied, pulled, (), cotangent, traced_tangent=True)
+
+
 def _prefix_added_tangent(axis: int, primals: tuple[jax.Array, jax.Array],
                           tangents: tuple) -> tuple[jax.Array, jax.Array]:
     """Exact linear tangent and range-safe reverse-prefix transpose of `_prefix_added`."""
@@ -338,8 +351,7 @@ def _prefix_added_tangent(axis: int, primals: tuple[jax.Array, jax.Array],
         return sharding.placed_like(_prefix_added(axis, de, ds), val_aval)
 
     def pulled(_, cotangent):
-        zero_e = _zeros_as(primal_avals[0], cotangent)
-        rev = jnp.flip(_prefix_added(axis, zero_e, jnp.flip(cotangent, axis)), axis)
+        rev = _prefix_added_rev(axis, primal_avals[0], cotangent)
         return [_match_like(jnp.take(rev, 0, axis=axis) if slot == 0 else rev, primal_avals[slot])
                 for slot in live]
 
@@ -520,20 +532,37 @@ def _lower_tri_walk_tangent(spec: tuple[tuple[int, bool], ...], primals: tuple, 
     def pulled(saved, cotangents):
         r00, r10, r11, *_ = saved
         gx, gy = cotangents
+        ct_avals = (jax.typeof(gx), jax.typeof(gy))
 
-        def shifted_rev(gate):
-            zero = jnp.zeros_like(jax.lax.slice_in_dim(gate, 0, 1, axis=axis))
-            tail = jnp.flip(jax.lax.slice_in_dim(gate, 1, length, axis=axis), axis)
-            return sharding.concatenated([zero, tail], axis=axis)
+        def rev_apply(gates, cts):
+            g00, g10, g11 = gates
+            cx, cy = cts
 
-        z1 = _zeros_as(primal_avals[4], *saved, gy)
-        z0 = _zeros_as(primal_avals[3], *saved, gx)
-        lam_y_rev, lam_x_rev = _lower_tri_walk(
-            ((0, False), (1, False)), shifted_rev(r11), shifted_rev(r10), shifted_rev(r00),
-            z1, z0, jnp.flip(gy, axis), jnp.flip(gx, axis))
+            def shifted_rev(gate):
+                zero = jnp.zeros_like(jax.lax.slice_in_dim(gate, 0, 1, axis=axis))
+                tail = jnp.flip(jax.lax.slice_in_dim(gate, 1, length, axis=axis), axis)
+                return sharding.concatenated([zero, tail], axis=axis)
+
+            z0 = _zeros_as(primal_avals[3], g00, g10, g11, cx)
+            z1 = _zeros_as(primal_avals[4], g00, g10, g11, cy)
+            lam_y_rev, lam_x_rev = _lower_tri_walk(
+                ((0, False), (1, False)), shifted_rev(g11), shifted_rev(g10), shifted_rev(g00),
+                z1, z0, jnp.flip(cy, axis), jnp.flip(cx, axis))
+            return jnp.flip(lam_x_rev, axis), jnp.flip(lam_y_rev, axis)
+
+        def rev_pull(gates, dcts):
+            g00, g10, g11 = gates
+            dx_bar, dy_bar = dcts
+            z0 = _zeros_as(primal_avals[3], g00, g10, g11, dx_bar)
+            z1 = _zeros_as(primal_avals[4], g00, g10, g11, dy_bar)
+            fx, fy = _lower_tri_walk(((0, False), (1, False)), g00, g10, g11, z0, z1, dx_bar, dy_bar)
+            return _match_like(fx, ct_avals[0]), _match_like(fy, ct_avals[1])
+
+        lam_x, lam_y = generation.linear_map(rev_apply, rev_pull, (r00, r10, r11), (gx, gy),
+                                             traced_tangent=True)
         shape_axes = tuple(range(primal_avals[0].ndim, out_avals[0].ndim))
-        return _pullback_slots(spec, live, primal_avals, saved, jnp.flip(lam_x_rev, axis),
-                               jnp.flip(lam_y_rev, axis), axis=axis, extra=extra, shape_axes=shape_axes)
+        return _pullback_slots(spec, live, primal_avals, saved, lam_x, lam_y, axis=axis, extra=extra,
+                               shape_axes=shape_axes)
 
     out_aval = (out_avals[0].to_tangent_aval(), out_avals[1].to_tangent_aval())
     tangent = generation.linear_map(applied, pulled, residuals, [tangents[i] for i in live],
@@ -607,13 +636,25 @@ def _scaled_ratio_tangent(power: int, primals: tuple, tangents: tuple) -> tuple:
 
     def pulled(saved, cotangent):
         r, *fs = saved
+        ct_aval = jax.typeof(cotangent)
         found = []
         for slot in live:
-            if slot == 0:
-                raw = _scaled_ratio(power + 1, r, jnp.asarray(-power, r.dtype), cotangent, *fs)
-            else:
-                pos = slot - 1
-                raw = _scaled_ratio(power, r, cotangent, *fs[:pos], *fs[pos + 1:])
+            negate = slot == 0
+            others = tuple(fs) if negate else (*fs[:slot - 1], *fs[slot:])
+            exp = power + (1 if negate else 0)
+
+            def ratio_apply(res, c, *, exp=exp, negate=negate):
+                root_r, *rest = res
+                args = (jnp.asarray(-power, root_r.dtype), c, *rest) if negate else (c, *rest)
+                return _scaled_ratio(exp, root_r, *args)
+
+            def ratio_pull(res, dc, *, exp=exp, negate=negate):
+                root_r, *rest = res
+                args = (jnp.asarray(-power, root_r.dtype), dc, *rest) if negate else (dc, *rest)
+                return _match_like(_scaled_ratio(exp, root_r, *args), ct_aval)
+
+            raw = generation.linear_map(ratio_apply, ratio_pull, (r, *others), cotangent,
+                                        traced_tangent=True)
             found.append(_match_like(raw, primal_avals[slot]))
         return found
 

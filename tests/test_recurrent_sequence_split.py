@@ -518,25 +518,27 @@ def test_a_slices_transfer_is_on_par_with_the_rule_from_the_identity(per_key, le
 
 @pytest.mark.parametrize("per_key", [False, True], ids=["per-head", "per-key"])
 def test_a_slices_transfer_matches_closed_form_value_and_vjp(per_key):
-    """Independent closed-form witness for `recurrence_chunk.transferred` and its VJP: one no-reset scalar
-    token with `k = beta = 0.5`, `g = 0` has `F = 1 - beta k^2 = 0.875` and cotangents `(-0.5, 0.875, -0.25)`
-    for `(key, g, beta)` under unit cotangent, catching faults shared with `_walk_once`."""
+    """Independent closed-form witness for `recurrence_chunk.transferred` and its VJP: one no-reset
+    width-2 token with `k = [0.5, 0]`, `beta = 0.5`, `g = 0` has `F = diag(0.875, 1.0)` and trace
+    cotangents `dk = [-0.5, 0]`, `dg = [0.875, 1.0]` (`1.875` per-head), `dbeta = -0.25`, catching faults
+    shared with `_walk_once`."""
     from dew.nn.kernels.recurrence_chunk import transferred
 
-    q = jnp.zeros((1, 1, 1, 1), jnp.float32)
-    v = jnp.zeros((1, 1, 1, 1), jnp.float32)
-    k = jnp.full((1, 1, 1, 1), 0.5, jnp.float32)
-    g = jnp.zeros((1, 1, 1, 1) if per_key else (1, 1, 1), jnp.float32)
+    q = jnp.zeros((1, 1, 1, 2), jnp.float32)
+    v = jnp.zeros((1, 1, 1, 2), jnp.float32)
+    k = jnp.asarray([[[[0.5, 0.0]]]], jnp.float32)
+    g = jnp.zeros((1, 1, 1, 2) if per_key else (1, 1, 1), jnp.float32)
     beta = jnp.full((1, 1, 1), 0.5, jnp.float32)
 
     found, pull = jax.vjp(lambda key_, g_, beta_: transferred(q, key_, v, g_, beta_, chunk_size=1),
                           k, g, beta)
-    dk, dg, dbeta = pull(jnp.ones((1, 1, 1, 1), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(found).reshape(-1), np.asarray([0.875], np.float32))
-    np.testing.assert_array_equal(np.asarray(dk).reshape(-1), np.asarray([-0.5], np.float32))
-    np.testing.assert_array_equal(np.asarray(dg).reshape(-1), np.asarray([0.875], np.float32))
+    dk, dg, dbeta = pull(jnp.eye(2, dtype=jnp.float32).reshape(1, 1, 2, 2))
+    np.testing.assert_array_equal(np.asarray(found).reshape(2, 2),
+                                  np.asarray([[0.875, 0.0], [0.0, 1.0]], np.float32))
+    np.testing.assert_array_equal(np.asarray(dk).reshape(-1), np.asarray([-0.5, 0.0], np.float32))
+    want_g = np.asarray([0.875, 1.0], np.float32) if per_key else np.asarray([1.875], np.float32)
+    np.testing.assert_array_equal(np.asarray(dg).reshape(-1), want_g)
     np.testing.assert_array_equal(np.asarray(dbeta).reshape(-1), np.asarray([-0.25], np.float32))
-
 
 def test_a_slices_transfer_stays_finite_where_its_chain_in_order_does():
     """`recurrence_chunk.transferred` over four one-token chunks of a key dimension of one, keys 0, 0, 2^34,
