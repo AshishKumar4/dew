@@ -326,29 +326,12 @@ def _scale_bands(gate: jax.Array, bands: tuple) -> tuple:
 
 
 def _reduce_bands(bands: tuple, axes: tuple[int, ...]) -> tuple:
-    """Sum two-band double-float `bands` over trailing `axes` in one XLA reduction."""
+    """Sum two-band double-float `bands` over trailing `axes` without premature recombination."""
     if not axes:
         return bands
     (s_hi, s_lo), (b_hi, b_lo) = bands
-    ones = tuple(axis for axis in axes if s_hi.shape[axis] == 1)
-    if ones:
-        s_hi, s_lo, b_hi, b_lo = (jnp.squeeze(leaf, ones) for leaf in (s_hi, s_lo, b_hi, b_lo))
-    kept = tuple(axis - sum(one < axis for one in ones) for axis in axes if axis not in ones)
-    if not kept:
-        return (s_hi, s_lo), (b_hi, b_lo)
-
-    def combine(left, right):
-        ls_hi, ls_lo, lb_hi, lb_lo = left
-        rs_hi, rs_lo, rb_hi, rb_lo = right
-        s_out = _safe_renorm((ls_hi, ls_lo), (rs_hi, rs_lo))
-        b_out = _safe_renorm((lb_hi, lb_lo), (rb_hi, rb_lo))
-        return (*s_out, *b_out)
-
-    zero = jnp.zeros((), s_hi.dtype)
-    with rounding_alone():
-        out_sh, out_sl, out_bh, out_bl = jax.lax.reduce(
-            (s_hi, s_lo, b_hi, b_lo), (zero, zero, zero, zero), combine, kept)
-    return (out_sh, out_sl), (out_bh, out_bl)
+    return ((jnp.sum(s_hi, axis=axes), jnp.sum(s_lo, axis=axes)),
+            (jnp.sum(b_hi, axis=axes), jnp.sum(b_lo, axis=axes)))
 
 
 def _recombine_bands(bands: tuple) -> jax.Array:
