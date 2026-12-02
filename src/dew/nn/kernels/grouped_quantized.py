@@ -236,6 +236,16 @@ class _ScaledGmm(MosaicGmm):
 
     SCALES: ClassVar[str]
 
+    def lacks_hook_span(self, ba, target):
+        """Report a hook-domain refusal only if this same scaled product, operands, stores, register and
+        memory budgets admit a tile when we omit *only* the hook-span test. This diagnostic tile is
+        never returned for execution. A storage-format or hardware refusal remains a capability error."""
+        from .templates.gemm.locality import needs_whole_axes
+        if not needs_whole_axes(ba.arguments['hooks']) or not self._capable(ba, target):
+            return False
+        tile = self._derived(ba, target, candidate=self.candidate)
+        return tile is not None and self._held(ba, tile, target, self.candidate)
+
     def _swapped(self, ba, target):
         # Its scales are its rows' and columns': no swapped orientation reads them.
         del ba, target
