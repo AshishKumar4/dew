@@ -521,12 +521,17 @@ class SavedRun:
     def placement(self, *, mesh: MeshSpec | Mesh | None = None, layout: Layout | None = None
                   ) -> HostPlacement:
         """Where `variables` places this step's variables onto `layout` over `mesh`, read off the step once
-        (`dew.checkpoints.Checkpoints.placement`): a load that holds its weights on the host places a copy
-        of them by it, the step there or gone."""
+        and resolved at the step's own paths and collections, the parts its record names unread left out
+        (`dew.checkpoints.Checkpoints.placement`), then projected with the model's part `variables` gives
+        (`Objective.model_tree`): each leaf where a read of the step places it, which the model's tree, a
+        part of the run's, could not resolve by its own paths (row 15075: a PPO policy's leaves, read by
+        `params/...`, missed the axes its run boxed at `params/policy/...`). A load that holds its weights
+        on the host places a copy of them by it, the step there or gone."""
         from dew.checkpoints import Checkpoints
 
         with Checkpoints(self.directory) as checkpoints:
-            return checkpoints.placement(self.step, mesh=mesh, layout=layout)
+            resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
+        return resolved.projected(self.objective.model_tree)
 
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
@@ -1458,9 +1463,11 @@ class _Held:
 class _Restored:
     """How a load placed a task's device copy apart from the wider weights it holds on the host
     (`_NativeTextTask._restored`): the storage it read them onto the host in (`saved`), the one its device
-    copy holds them in (`served`), where it placed it (`placement`, read off its run as it loaded), and how
-    the task owns a copy (`owned`: its projections packed, its runs stacked); a copy placed again, at
-    another storage, reads nothing but the host weights and these."""
+    copy holds them in (`served`), where it placed it (`placement`, resolved off its run as it loaded at the
+    run's own paths and collections and projected with the host weights' tree, `SavedRun.placement`), and
+    how the task owns a copy (`owned`: its projections packed, its runs stacked); a copy placed again, at
+    another storage (`_Held.over`), reads nothing but the host weights and these, each leaf where the load's
+    own was placed."""
 
     saved: Storage
     served: Storage
@@ -1617,7 +1624,9 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
             placed = owned(run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=served))
             return replace(self, variables=placed, _held=_Held(self.model, placed, placed=placed))
         host = _whole(run.variables(ema=ema, param_dtype=saved, on_host=True))
-        restored = _Restored(saved, served, run.placement(mesh=mesh, layout=layout), owned)
+        # Placed by the run's own paths and collections, its frozen leaves where its frozen collection keeps
+        # them (`Layout.frozen_whole`), merged with them as the host weights held whole are (`_whole`).
+        restored = _Restored(saved, served, run.placement(mesh=mesh, layout=layout).projected(thaw), owned)
         return replace(self, variables=host, _held=_Held(self.model, host, placed=restored.placed(host),
                                                           restored=restored))
 
