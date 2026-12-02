@@ -24,11 +24,12 @@ from dew.nn.float_bits import (
     cast_back,
     exact_power2,
     float_bits,
+    rounded_binary,
     split_bits,
     two_factor_reach,
     widened_exactly,
 )
-from dew.nn.precision import power2, two_product, two_sum
+from dew.nn.precision import two_product, two_sum
 
 Powers = Sequence[jax.Array | None] | None
 """Each term's power of two (`aligned_sum`'s `powers`): an int32 array a term, broadcasting as its product
@@ -541,26 +542,18 @@ def _partial(high: jax.Array, low: jax.Array, binade: jax.Array, axis, laid
 
 
 def _written_scaled(x: jax.Array, k: jax.Array, residual: jax.Array) -> jax.Array:
-    """`x 2^k`, `x` a value whose rounding left `residual` (below half its last place), rounded once to
-    nearest, ties to even: by `power2` where the result is normal, and written from its bits where it falls
-    below the least normal, which a backend that flushes subnormals would make zero, a tie there broken by
-    `residual`'s sign (`aligned_sum`'s bound holds down to the least subnormal, an absolute error of half
-    of it beside its relative one)."""
+    """Scale the rounded head by 2^k, breaking a midpoint on the subnormal grid by its residual.
+    Pass its known last place so the shared IEEE writer does not search for its leading bit again.
+    """
     limits = jnp.finfo(x.dtype)
-    uints = jnp.dtype(f"uint{limits.bits}")
-    sign, _, _, normalized, exponent = float_bits(x)
-    # The significand whole, its leading bit set, and how far right the subnormal it makes sits.
-    whole = (normalized | (1 << limits.nmant)).astype(uints)
-    shift = jnp.clip(limits.minexp - (exponent + k), 1, limits.nmant + 2).astype(uints)
-    kept = whole >> shift
-    rest = whole & ((jnp.ones((), uints) << shift) - 1)
-    half = jnp.ones((), uints) << (shift - 1)
-    # A tie is none where the residual leans off it, away from zero or toward it.
-    toward = jnp.where(x < 0, -residual, residual)
-    up = (rest > half) | ((rest == half) & ((toward > 0) | ((toward == 0) & ((kept & 1) == 1))))
-    written = jax.lax.bitcast_convert_type(sign.astype(uints) | (kept + up.astype(uints)), x.dtype)
-    below = (x != 0) & (exponent + k < limits.minexp)
-    return jnp.where(below, written, power2(x, jnp.where(x == 0, 0, k)))
+    word = jnp.dtype(f"uint{limits.bits}")
+    sign, biased, fraction, normalized, binade = float_bits(x)
+    whole = normalized.astype(word) | word.type(1 << limits.nmant)
+    place = binade + k - limits.nmant
+    toward = jnp.where(sign != 0, -residual, residual)
+    written = rounded_binary(sign.astype(word), whole, place, x.dtype, tail=toward, last=place)
+    unchanged = ((biased == 0) & (fraction == 0)) | (biased == 2 * limits.maxexp - 1)
+    return jnp.where(unchanged, x, written)
 
 
 def _compensated_sum(terms, spec, dtype, pooled: tuple[str, ...] = (), powers: Powers = None) -> jax.Array:
