@@ -1765,10 +1765,11 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             def part(left, right, finite, epilogue, epilogue_arrays, epilogue_axes, dtypes):
                 left, right = (_finite(x) if each else x
                                for x, each in zip((left, right), finite, strict=True))
+                visible = visible_epilogue and epilogue is not None and epilogue is not _added
                 return _gemm(left, right, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
                              dtypes, several=False, transpose_rhs=transpose_rhs,
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
-                             gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible_epilogue)
+                             gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
             return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes)
         call, product = _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
                                    epilogue_arrays, epilogue_axes, dtypes, several=several,
