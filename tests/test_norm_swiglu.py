@@ -784,6 +784,28 @@ def test_other_gates_keep_their_arithmetic(name):
 
 
 @pytest.mark.mesh(devices=2)
+def test_replicated_bf16_norm_scale_rounds_only_after_shard_gradients_cancel():
+    """Two shard partials, 257 and -256. Rounding either partial to the stored BF16 dtype before
+    summing would turn the true scale gradient of one into zero."""
+    from jax.sharding import AxisType
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    rows = PartitionSpec("data")
+    ones = jnp.ones((4, 16), jnp.bfloat16)
+    upstream = jnp.broadcast_to(jnp.array([256, 1, -256, 0], jnp.bfloat16)[:, None], ones.shape)
+    x, weight, dy = placed_on((ones, ones[0], upstream), (rows, PartitionSpec(), rows), mesh)
+    seam = fused_seam(0.0, x.dtype, offset=False, after_cast=False)
+
+    def weight_gradient(x, w, dy):
+        return jax.vjp(lambda s: seam(x, None, s)[1], w)[1](dy)[0]
+
+    with jax.set_mesh(mesh):
+        result = jax.jit(weight_gradient)(x, weight, dy)
+    assert result.dtype == weight.dtype
+    np.testing.assert_array_equal(result, np.ones((16,), np.float32))
+
+
+@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("split", ["fsdp", "tensor"])
 def test_seam_and_product_run_per_shard_as_on_one_device(split):
     """Named logical axes place the kernels on a mesh: rows split, the norm's
