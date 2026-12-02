@@ -653,10 +653,9 @@ def _output_stages(refs, *, widths: bool, vectors: bool) -> tuple:
     dv_stage = refs[0] if widths else refs[1]
     rows_stage = refs[1 if widths else 2] if vectors else None
     return dk_stage, dv_stage, rows_stage
-def _keys_last(arrays, kinds) -> tuple[jax.Array, ...]:
-    """Each tile kind's of `arrays` (a score hook parameter's or gradient's, `[B, H, ., .]`) with its last two
-    axes swapped, between the call's queries-first entries and the dK/dV program's keys-first ones."""
-    return tuple(jnp.swapaxes(array, -1, -2) if kind in TILED else array
+def _keys_last(arrays, kinds, *, transpose_kinds=TILED) -> tuple[jax.Array, ...]:
+    """Swap the two matrix axes for entries physically stored keys first."""
+    return tuple(jnp.swapaxes(array, -1, -2) if kind in transpose_kinds else array
                  for array, kind in zip(arrays, kinds, strict=True))
 
 def _dkv_kernel(walk: _Backward, entry, graded: list[Kind], query, key, value, dout, shares: tuple,
@@ -750,7 +749,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                       query_first=query_first)
     # A tile parameter's entries keys first, as the program's tiles hold them (`_param`).
     scaled_in = None if program.tiles.staged_logits else head_layout(family, scaled)
-    leaves, treedef = jax.tree.flatten((spans, _keys_last(score_params, kinds), drop, scaled_in))
+    stored = _keys_last(score_params, kinds, transpose_kinds=(Kind.BAND,) if family.copies_tiled_rows else TILED)
+    leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
     tiled = any(kind in TILED for kind in graded)
 
     def body(*refs, streams, after=None):
