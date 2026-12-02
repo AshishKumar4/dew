@@ -27,6 +27,35 @@ TABLE_CASES = [([120, 8], 64, None), ([3, 200, 1, 0, 57], 128, None), ([0, 0, 13
 one-tile form) and prefills' (its packed form), groups empty, unaligned, and filling whole tiles."""
 
 
+@COMPILES_ON_CPU
+def test_the_native_gradient_step_witness_follows_the_unaligned_groups_promotions():
+    """Group 4 starts at row 200. Its second 64-row promotion on Hopper begins at 264, not 256.
+    Two terms of 3/8 ULP on opposite sides of 264 individually round away from a 2^16 accumulator;
+    putting them in one partial changes their IEEE sum by one ULP."""
+    import test_native_certificates as cert
+
+    from dew.nn.kernels import grouped_matmul
+
+    sizes = jnp.asarray(cert.SIZES, jnp.int32)
+    def gradient(x, dy):
+        return gemm.gemm_t(x, dy, sizes, precision='highest', out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    x = np.zeros((cert.ROWS, cert.DEPTH), dtype=jnp.bfloat16)
+    dy = jnp.ones((cert.ROWS, cert.WIDTH), jnp.bfloat16)
+    x[200, 0] = 2**16
+    x[[256, 264], 0] = 3 * 2**-10
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        geometry = cert.depth_step(grouped_matmul.MosaicTgmm, gradient, x, dy)
+        steps = cert.steps_of(cert.SIZES, *geometry)
+        run = jax.jit(gradient)
+        states = cert.states_of(lambda rows: np.array(run(rows, dy))[:, :1, :1], x, steps)
+    products = cert.stepped_products(x[:, :1], np.ones((cert.ROWS, 1), np.float64))
+    assert all(bool(held.item()) for held in cert.witnessed(states, steps, products)[4])
+    assert states[-1][4, 0, 0] == 2**16
+    states[-1][4, 0, 0] = np.nextafter(np.float32(2**16), np.float32(np.inf))
+    assert not cert.witnessed(states, steps, products)[4][-1].item()
+
+
 def _table_tiles(sizes, row_tile, first, within=None):
     """The tiles a grouped call's table gives (`row_tiles.grouped_table`), each slot read as `gmm` reads it
     (`row_tiles.GroupInfo.create`, each window within the `within` rows its operand holds where given): its
