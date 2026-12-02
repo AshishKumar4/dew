@@ -7,9 +7,10 @@
 # The suite runs both Pythons as tasks of about five minutes each on Dew's armada deployment (.armada.json,
 # tools/armada/ci.py), on at most its pool, the gangs' containers beside it. A straggler at the end runs again
 # (task.speculative), and tasks share XLA's compilations through the dew-xla-cache Worker (tests/remote_cache.py).
-# Every suite task runs on AMD EPYC 25/17 (task.cpu), one class, so a check-1 site's map tasks pool draws of one
-# host's arithmetic and a row is recorded, and reused, on it (2026-11-20: a pin of 25/17 and 26/17 spread one
-# site's 172 map tasks over both, and its judge escalated where either alone settles).
+# Suite tasks run on any CPU the region gives (owner, 2026-12-02: a GPU/TPU library's CI is held by no CPU model;
+# train 1590 waited hours on one class's placement). A row is recorded, and reused, on the class it ran on, and a
+# check-1 site's judge pools draws from every class its map tasks ran on, each draw judged against the float64 truth
+# its own host computed (tests/check1_judge.py).
 # The gangs run tests/test_multihost.py's pools across four containers of an armada gang, one host each, which reach
 # each other through armada's relay; `ci.py gangs` reads them from the test's MODELS, so every case runs in one.
 #
@@ -32,9 +33,8 @@ mkdir -p "$out"
 # The gangs' outcome is this run's alone, and none where no gang runs (PROVEN).
 rm -f "$out/gangs.outcome"
 priority=${PRIORITY:+--priority=$PRIORITY}
-# The CPUs .armada.json pins its tasks to (task.cpu), which every map here runs on too: a CPU's arithmetic is its own
-# (2026-11-10: maps that named none landed on AMD 25/1 x86-64-v3 hosts, where sums rounded apart from the pinned).
-# A checkout that pins none names none.
+# The CPUs .armada.json pins its tasks to (task.cpu), which every map here runs on too, where it pins any; Dew's pins
+# none, so none is named.
 pinned=$(jq -r '[.task.cpu // empty] | flatten | map("\(.vendor)/\(.family)/\(.model)") | join(",") | select(. != "") | "--cpu=" + .' .armada.json)
 echo "the test cache's policy: ${DEW_TEST_CACHE:-}"
 # Each client runs in a session of its own, so the interrupt a cancelled run sends this shell reaches it and it cancels
