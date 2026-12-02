@@ -218,10 +218,19 @@ def guarded_walk(walk: Callable, outs: tuple, tiles: "Tiles", products: int, pro
     def summed(*accs):
         return functools.reduce(jnp.add, accs)
 
-    into = jax.new_ref(outs[0])
-    walk(tiles=replay_tile(tiles, products), multiprocessors=programs, hooks=(None, (), summed, ()),
-         sides=((), ()), tail=None, when=flags, into=into)
-    return (jax.freeze(into),)
+    return (walked_again(walk, outs[0], flags, replay_tile(tiles, products), programs, epilogue=summed),)
+
+
+def walked_again(walk: Callable, stored: jax.Array, flags: jax.Array, tiles: "Tiles", programs: int, *,
+                 epilogue: Callable | None = None) -> jax.Array:
+    """Dew: `stored` with each tile `flags` sets (`flags_declared`'s) walked again by `walk` at `tiles` over
+    `programs`, `epilogue` its accumulators' finish, stored into it in place (`into`, a mutable ref: no
+    copy), the rest idle: a launch whatever the flags, so no host waits on them (`guarded_walk`'s replay, a
+    depth split's, `mosaic_gpu._split_merged`)."""
+    into = jax.new_ref(stored)
+    walk(tiles=tiles, multiprocessors=programs, hooks=(None, (), epilogue, ()), sides=((), ()), tail=None,
+         when=flags, into=into)
+    return jax.freeze(into)
 
 
 def flags_declared(grid: tuple, tiles: "Tiles") -> jax.ShapeDtypeStruct:
