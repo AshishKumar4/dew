@@ -50,7 +50,6 @@ from dew.data.dataset import (
     Loader,
     PhasedStream,
     Position,
-    RampedStream,
     Stage,
     StepPhases,
     row_field,
@@ -60,6 +59,7 @@ from dew.data.dataset import (
 from dew.data.handed import Handed, native
 from dew.data.pipeline import Dataset
 from dew.data.plan import DataResume, PlanChanged
+from dew.data.ramp import RampedStream
 from dew.distributed.batches import DevicePrefetchIterator, Signature, restore_position, split_fields
 from dew.distributed.placement import MeshSpec, Placement, placed_shapes
 from dew.held_updates import waiting

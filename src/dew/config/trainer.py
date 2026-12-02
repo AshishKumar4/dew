@@ -20,8 +20,9 @@ import tyro
 from dew._builds import dew_cache_dir
 from dew._records import duration, is_share, recorded_duration
 from dew.checkpoints import Checkpoints, Keep, Resume
-from dew.data.dataset import Loader, Ramp, ramped
+from dew.data.dataset import Loader, Ramp
 from dew.data.plan import DataResume
+from dew.data.ramp import ramped
 from dew.distributed.placement import Layout, MeshSpec
 from dew.interop.source_options import (
     SourceBuild as SourceBuild,
