@@ -1,11 +1,10 @@
-"""The aligned sum of exact products and its cotangents.
+"""The aligned sum of exact products and its derivatives.
 
 `aligned_sum` returns the exact sum of its terms' exact products, rounded once to nearest, ties to even. Its
-tangent and transpose are formed as its value is. `aligned_cotangents` returns the cotangents its transpose
-gives each factor, for a backward that takes no autodiff. Both run integer arithmetic on the factors' bits
-(`dew.nn.float_bits`), so a Pallas TPU kernel forms them in place. Their compensated form (`compensated`)
-sums the same products aligned in the float, every rounding carried apart and added back once (Dot2): a
-sampler's step at a few operations a term, where the exact digits cost it 75 times its time."""
+tangent and transpose are formed as its value is, running integer arithmetic on the factors' bits
+(`dew.nn.float_bits`), so a Pallas TPU kernel forms them in place. Its compensated form (`compensated`) sums
+the same products aligned in the float, every rounding carried apart and added back once (Dot2): a sampler's
+step at a few operations a term, where the exact digits cost it 75 times its time."""
 
 from __future__ import annotations
 
@@ -21,7 +20,6 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew.nn.derivatives import Protected, contracted, declared_tangent
 from dew.nn.float_bits import (
-    cast_back,
     exact_power2,
     float_bits,
     rounded_binary,
@@ -817,29 +815,6 @@ def _cotangent_term(term: Sequence[jax.Array], spot: int, axis, cotangent: jax.A
     products, held, laid = _transposed_term(term, spot, axis, cotangent, power)
     along = tuple(d for d, size in enumerate(held) if size == 1)
     return products, (along if along else None, (held, shape)), laid
-
-
-def aligned_cotangents(terms: Sequence[Sequence[jax.Array]], cotangent: jax.Array,
-                       axis: int | tuple[int, ...] | None = None, *, powers: Powers = None,
-                       compensated: bool = False) -> list[jax.Array | np.ndarray]:
-    """The cotangent `jax.vjp` of `aligned_sum(terms, axis)` gives each distinct factor at `cotangent`, in
-    order of first appearance: a factor several terms share (one array, by identity) takes one, its terms'
-    products summed together aligned before they round, as the transpose sums them
-    (`_factor_cotangents`). Each is in its factor's type and placement, an integer factor's `float0`. A
-    backward that takes no autodiff (a Pallas TPU kernel's) forms an entry write's cotangents so (row 8666).
-    `powers` and `compensated` as `aligned_sum` takes them, its value the cotangents'.
-    """
-    originals, flat, shape, spec, exponents = _laid_out(terms, ((axis, None),) * len(terms), powers)
-    # The cotangent in the sum's type, as reverse mode hands the transpose its output's cotangent.
-    given = jnp.asarray(cotangent, jnp.result_type(*flat[:len(originals)]))
-    held = [jax.typeof(jnp.asarray(original)) for original in originals]
-    # The factors a cotangent reaches, as the declared rule's `live`: an integer factor takes `float0`.
-    live = tuple(place for place, aval in enumerate(held) if jnp.issubdtype(aval.dtype, jnp.inexact))
-    pulled = dict(zip(live, _factor_cotangents(shape, spec, flat, given, live, compensated, exponents),
-                      strict=True))
-    # Each cast back to its factor's type, as the widening's transpose returns it (`float_bits.cast_back`).
-    return [cast_back(pulled[place], aval) if place in pulled else np.zeros(aval.shape, jax.dtypes.float0)
-            for place, aval in enumerate(held)]
 
 
 def _factor_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, factors, cotangent: jax.Array,

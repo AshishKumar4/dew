@@ -1381,25 +1381,28 @@ def _tpu_device(generation: str) -> Mesh:
     return Mesh(np.array(topology.devices[:1]), ("data",))
 
 
+def lower_tpu_case(fn, args, generation: str):
+    """Trace and lower `fn` over `args` for a compile-only TPU of `generation`, under its abstract mesh and
+    assumed generation so a kernel's `get_tpu_info` and target facts read that TPU."""
+    mesh = _tpu_device(generation)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
+                          if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
+    with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        return jax.jit(fn).trace(*placed).lower()
+
+
 def compile_tpu_kernels(cases, generation: str) -> list[dict]:
     """Each case compiled by libtpu for a compile-only TPU of `generation`, traced under its abstract mesh
     so a kernel's `get_tpu_info` reads that TPU: its name and generation, or the error, Mosaic's refusal
     of a kernel past its stated VMEM limit included."""
-    mesh = _tpu_device(generation)
-    replicated = NamedSharding(mesh, PartitionSpec())
-    # The generation assumed as well as its mesh, so a kernel's facts are its target's
-    # (`dew.nn.kernels.splash.block_sizes`' scoped VMEM).
     found: list[dict] = []
     for case in cases:
         record: dict = {"name": case.name, "generation": generation}
         found.append(record)
         fn, args = case.call()
-        placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
-                              if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
         try:
-            with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-                lowered = jax.jit(fn).trace(*placed).lower()
-            lowered.compile()
+            lower_tpu_case(fn, args, generation).compile()
         except Exception as error:  # A case that does not lower or compile is its own failure.
             # Mosaic TPU's refusal leads with its reason and ends with diagnostics: both ends kept.
             text = str(error)

@@ -143,10 +143,7 @@ def _products_of(target: str, support: product.Support | None):
         rhs[...] = rhs_gmem[...]
         mosaic.synced(interpret=False)
         acc = family.products(family.zeros(tile), lhs, rhs, support=support)
-        out[...] = acc
-        plgpu.commit_smem()
-        plgpu.copy_smem_to_gmem(out, out_gmem)
-        plgpu.wait_smem_to_gmem(0)
+        family.stored((acc,), (out_gmem,), smem=out)
 
     return jax.jit(plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(tile, jnp.float32), num_threads=1,
                                 thread_name="wg", scratch_types=[plgpu.SMEM(tile, jnp.float32)] * 3,
@@ -156,14 +153,18 @@ def _products_of(target: str, support: product.Support | None):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", [pytest.param(name, marks=lowers(name)) for name in ("sm80", "sm120")])
 def test_a_product_of_a_support_issues_its_tiles_instructions_alone(target):
-    """Lowered for an A100 and an RTX PRO 6000, a TF32 product of a doubling merge's support
+    """Lowered and compiled for an A100 and an RTX PRO 6000, a TF32 product of a doubling merge's support
     (`Issuer.products`' `support`) issues one instruction a tile `Support.tiles` gives a term, the whole
-    product one a tile of its every tile."""
+    product one a tile of its every tile (compiling catches Hopper-only TMA stores leaking into sm80, rows
+    14029, 14263, 14321, 14328)."""
     support = algebra._merges_support(SIZE, 8)[0]
     rows, columns = bundles.of(target, jnp.float32).term_tile
     shapes = (jax.ShapeDtypeStruct((SIZE, SIZE), jnp.float32),) * 2
-    count = {key: _tf32_products(lowered_for(_products_of(target, given), shapes, target), "")
-             for key, given in (("support", support), ("whole", None))}
+    count = {}
+    for key, given in (("support", support), ("whole", None)):
+        lowered = lowered_for(_products_of(target, given), shapes, target)
+        count[key] = _tf32_products(lowered, "")
+        lowered.compile()
     tiles = support.tiles(rows, columns, 8)
     assert count == {"support": int(tiles.sum()), "whole": tiles.size}, count
 

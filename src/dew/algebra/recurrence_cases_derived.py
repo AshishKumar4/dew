@@ -226,15 +226,16 @@ def _scores_0(x1, x2, x3):
     v5 = lax.iota_p.bind(
         dtype=jnp.dtype('int32'), shape=(x1.shape[0], x1.shape[0]), dimension=1, sharding=None)
     v6 = lax.sub_p.bind(v4, v5)
-    v7 = lax.ge_p.bind(v6, np.array(0, dtype=jnp.dtype('int32')))
-    v8 = lax.broadcast_in_dim_p.bind(
+    v7 = lax.add_p.bind(v6, np.array(0, dtype=jnp.dtype('int32')))
+    v8 = lax.ge_p.bind(v7, np.array(0, dtype=jnp.dtype('int32')))
+    v9 = lax.broadcast_in_dim_p.bind(
         np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0], x1.shape[0]),
         broadcast_dimensions=(), sharding=None)
-    v9 = lax.mul_p.bind(x1, x2, out_dtype=None)
-    v10 = lax.broadcast_in_dim_p.bind(x3, shape=(1, x1.shape[0]), broadcast_dimensions=(1,), sharding=None)
-    v11 = lax.mul_p.bind(v9, v10, out_dtype=None)
-    v12 = lax.select_n_p.bind(v7, v8, v11)
-    return (v12,)
+    v10 = lax.mul_p.bind(x1, x2, out_dtype=None)
+    v11 = lax.broadcast_in_dim_p.bind(x3, shape=(1, x1.shape[0]), broadcast_dimensions=(1,), sharding=None)
+    v12 = lax.mul_p.bind(v10, v11, out_dtype=None)
+    v13 = lax.select_n_p.bind(v8, v9, v12)
+    return (v13,)
 
 
 def _selective_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
