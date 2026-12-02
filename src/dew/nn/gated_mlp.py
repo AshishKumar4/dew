@@ -488,7 +488,16 @@ class _WideSpec:
     precision: PrecisionLike
     interpret_on_cpu: bool
     backend: str | None
+    def projections(self, rows, kernel):
+        with self.product_scope():
+            rounded, hidden = gemm.gemm(rows, kernel, epilogue=Hook(self.epilogue), out_dtype=self.dtype,
+                                        out_dtypes=(self.dtype,) * 2, precision=self.precision,
+                                        interpret_on_cpu=self.interpret_on_cpu)
+        for label in self.labels:
+            rounded = checkpoint_name(rounded, label)
+        return rounded, hidden
 
+    def product_scope(self):
     def product_scope(self):
         # A checkpoint stages the custom JVP after the MLP's selection scope has exited.
         return chosen(grouped_matmul=self.backend) if self.backend is not None else contextlib.nullcontext()
@@ -517,11 +526,7 @@ def _wide_minimal_jvp(spec: _WideSpec, primals, tangents):
         for index, value in zip(live, moving, strict=True):
             args[index] = value
         rows, combined, down = args
-        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(spec.epilogue), out_dtype=spec.dtype,
-                                    out_dtypes=(spec.dtype, spec.dtype), precision=spec.precision,
-                                    interpret_on_cpu=spec.interpret_on_cpu)
-        for label in spec.labels:
-            rounded = checkpoint_name(rounded, label)
+        rounded, hidden = spec.projections(rows, combined)
         gate, up = wide.deinterleaved(rounded)
         return gemm.gemm(gate, down, prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)),
                          applied=hidden, applied_name=None, out_dtype=spec.dtype, precision=spec.precision,
@@ -546,22 +551,18 @@ def _wide_packed_primal(spec, rows, kernel):
 def _wide_packed_jvp(spec, primals, tangents):
     """Read the wide producer's rounded residual in its native [run, 2, GROUP] order. The production
     packed SwiGLU pull writes its cotangent in that same order; plain dense products consume it."""
-    from dew.nn.precision import float32_matmul
+    from dew.nn.kernels.xla_products import xla_dot
 
-    rows, kernel = primals
-    with spec.product_scope():
-        rounded, hidden = gemm.gemm(rows, kernel, epilogue=Hook(spec.epilogue), out_dtype=spec.dtype,
-                                    out_dtypes=(spec.dtype,) * 2, precision=spec.precision,
-                                    interpret_on_cpu=spec.interpret_on_cpu)
-    for name in spec.labels:
-        rounded = checkpoint_name(rounded, name)
+    rounded, hidden = spec.projections(*primals)
     packed = activations.packed_gated_product("swiglu")
 
     def activate(value):
         return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
 
     def dense(lhs, rhs):
-        return float32_matmul(lhs, rhs, precision=spec.precision)
+        summed = xla_dot(lhs, rhs, precision=spec.precision, preferred_element_type=jnp.promote_types(
+            jnp.float32, lhs.dtype))
+        return summed.astype(spec.dtype)
 
     direction = symbolic_tangent(dense, primals, tangents, rounded)
     return hidden, symbolic_tangent(activate, (rounded,), (direction,), hidden)
@@ -589,17 +590,18 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
         raise ValueError(f"gated activation {activation!r} has no elementwise hook for wide_products")
     labels = _wide_labels(names)
     epilogue = _wide_epilogue(hook, dtype, labels)
+    packed_pull = _packed_pull(activation == "swiglu" and limit is None)
     combined = wide.interleaved(kernels[0], kernels[1])
-    spec = _WideSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu,
-                     forced(Choice.GROUPED_MATMUL))
-    if _packed_pull(activation == "swiglu" and limit is None):
-        from dew.nn.precision import float32_matmul
-
-        spec = dataclasses.replace(spec, epilogue=dataclasses.replace(epilogue, returned=True))
-        hidden = _wide_packed_rule(spec, rows, combined)
-        out = float32_matmul(named_gated_product(hidden), kernels[2], precision=precision)
-    elif epilogue.returned:
-        out = _wide_minimal_rule(spec, rows, combined, kernels[2])
+    if packed_pull or epilogue.returned:
+        spec = _WideSpec(hook, dataclasses.replace(epilogue, returned=True), labels, dtype, precision,
+                         interpret_on_cpu, forced(Choice.GROUPED_MATMUL))
+        if packed_pull:
+            hidden = _wide_packed_rule(spec, rows, combined)
+            with chosen(grouped_matmul="xla"):
+                out = gemm.gemm(named_gated_product(hidden), kernels[2], out_dtype=dtype, precision=precision,
+                                interpret_on_cpu=interpret_on_cpu)
+        else:
+            out = _wide_minimal_rule(spec, rows, combined, kernels[2])
     else:
         hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
                                     precision=precision, interpret_on_cpu=interpret_on_cpu)

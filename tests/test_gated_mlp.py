@@ -64,7 +64,9 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes, recomputing((), retained=(Residual.GATED_PRODUCT,))):
         assert_as_exact(with_gradients(run_form), jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
-    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
+    expected = {"mosaic", "xla"} if (form, generation_name, activation, limit) == (
+        "wide", "sm80", "swiglu", None) else {"mosaic"}
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == expected
 
 
 @pytest.mark.parametrize("limit", [None, 1.0], ids=["recipe-eligible", "clamped"])
