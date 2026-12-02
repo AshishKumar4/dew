@@ -81,9 +81,9 @@ def staged_columns(columns: int, dtypes, *, swizzle: int = STAGED_BYTES,
     (`_packed_refusal`: a 128-column tile's NVFP4 scales, 8 bytes a row, stage at 256) within the `piece`
     its issuer emits at once (`Issuer.chunk_columns`: a tcgen05 tile's 64), the tile's width where none does
     (which `staging_refusal` refuses)."""
-    if not packed:
-        return math.gcd(columns, swizzle // max(jnp.dtype(dtype).itemsize for dtype in dtypes))
     within = columns if piece is None else math.gcd(columns, piece)
+    if not packed:
+        return math.gcd(within, swizzle // max(jnp.dtype(dtype).itemsize for dtype in dtypes))
     # A narrowed output stores a swizzle's row of its own columns a chunk where the tile holds one, its
     # tile columns that many times its divisor; staged beside any other output, a chunk is bounded by each
     # one's own row, the least of them.
