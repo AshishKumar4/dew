@@ -29,7 +29,7 @@ from typing_extensions import get_protocol_members
 
 from dew import _records
 from dew._cache import Same
-from dew._records import EARLIER_LAYOUTS, JSON
+from dew._records import JSON
 from dew.data.text import HFTokenizer, Offsets, Tokenizer, least_tokens, taken_back
 from dew.data.tokens import share_tokens
 from dew.decision.questions import Choice, Noul, Question, Score, kind_of
@@ -2426,48 +2426,6 @@ def _joint_order(question: Question) -> list[int]:
     if isinstance(question, Noul):
         return [keys.index("true"), keys.index("false")]
     return list(range(len(keys)))
-
-
-def earlier_described(value: JSON) -> JSON:
-    """A data plan an earlier Dew saved (a position's), with each decision layout its steps' configurations
-    describe by a class it was before (`dew._records.EARLIER_LAYOUTS`, in a description's dotted spelling)
-    described as the `SegmentLayout` it is now: the description of its form's layout by default, its own
-    fields over it. A configuration is JSON in a string (`dew.data.plan.StepIdentity`), read and written
-    back as the plan writes one, so a position saved before the classes became one resumes exactly. A data
-    plan holding a step that lays out decision rows applies it (`ReadsEarlierLayouts`)."""
-    from dew.data.plan import structured
-
-    forms = {named.replace(":", "."): fields for named, fields in EARLIER_LAYOUTS.items()}
-    built = {"marker": SegmentLayout.marker_row, "state_first": SegmentLayout.state_first_row,
-             "joint": SegmentLayout.joint_row}
-
-    def described(held: JSON) -> JSON:
-        match held:
-            case list():
-                return [described(entry) for entry in held]
-            case str() if any(named in held for named in forms) and held.startswith("{"):
-                return json.dumps(described(json.loads(held)), sort_keys=True)
-            case {"class": str(named), **entries} if named in forms:
-                laid = dict(forms[named])
-                form = str(laid.pop("form"))
-                base = structured(built[form](**laid))
-                if not isinstance(base, Mapping):
-                    raise TypeError(f"a layout is described as a mapping, not {base!r}")
-                return {**base, **{name: described(entry) for name, entry in entries.items()}}
-            case dict():
-                return {name: described(entry) for name, entry in held.items()}
-            case _:
-                return held
-    return described(value)
-
-
-class ReadsEarlierLayouts:
-    """A data step that lays out decision rows, whose descriptions an earlier Dew saved may name a layout by
-    a class it was before: a data plan holding it reads them as they are now (`earlier_described`,
-    `dew.data.plan.ReadsEarlier`)."""
-
-    def earlier_described(self, saved: JSON) -> JSON:
-        return earlier_described(saved)
 
 
 def per_question(layout: Layout | None) -> TypeGuard[SegmentLayout]:
