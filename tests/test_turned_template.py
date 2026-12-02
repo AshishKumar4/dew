@@ -86,12 +86,13 @@ def test_turned_halves_batches_levels_with_one_pair_score_pass(group):
     scale = 0.5
 
     def direct_crossing(query, key, phi, value, d_out, log, beta, ids, teams):
-        """Direct float64 reference for `turned._halves`: `sum_{u < t <= s} dA_su (J R(phi_s - phi_u) q_s) .`
-        `k_u` over same-document, later-group pairs."""
-        q, k, v, do = (jnp.asarray(x, jnp.float64) for x in (query, key, value, d_out))
-        p = jnp.asarray(phi[0], jnp.float64) + jnp.asarray(phi[1], jnp.float64)
-        g = jnp.asarray(log[0], jnp.float64) + jnp.asarray(log[1], jnp.float64)
-        b = jnp.asarray(beta, jnp.float64)
+        """Direct reference for `turned._halves`: `sum_{u < t <= s} dA_su (J R(phi_s - phi_u) q_s) . k_u`
+        over same-document, later-group pairs (runs in `query.dtype` for fp32 reference and float64 truth)."""
+        work = turned.at_least_fp32(query.dtype)
+        q, k, v, do = (jnp.asarray(x, work) for x in (query, key, value, d_out))
+        p = jnp.asarray(phi[0], work) + jnp.asarray(phi[1], work)
+        g = jnp.asarray(log[0], work) + jnp.asarray(log[1], work)
+        b = jnp.asarray(beta, work)
         doc, team = (jnp.broadcast_to(t, b.shape) for t in (ids, teams))
         kept = (team[..., :, None] > team[..., None, :]) & (doc[..., :, None] == doc[..., None, :])
         lag = g[..., :, None] - g[..., None, :]
@@ -105,7 +106,7 @@ def test_turned_halves_batches_levels_with_one_pair_score_pass(group):
         idx = jnp.arange(length)
         # Pair (s, u) crosses token t iff u < t <= s.
         crosses = (idx[None, None, :] < idx[:, None, None]) & (idx[:, None, None] <= idx[None, :, None])
-        return jnp.einsum("...sua,tsu->...ta", crossed, crosses.astype(jnp.float64))
+        return jnp.einsum("...sua,tsu->...ta", crossed, crosses.astype(work))
 
     def draw(seed: int):
         rng = np.random.default_rng([7672, group, seed])
