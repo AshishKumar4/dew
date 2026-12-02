@@ -1007,12 +1007,11 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
         tokens = forked.tokens(length)
         starts = tokens[0] >= 0
     width = key.shape[-1]
-    facts = (("delta", delta), ("scale", scale), ("per_key", g.ndim == 4), ("width", width),
-             ("columns", columns), ("work", jnp.dtype(work)), ("reset", starts is not None), ("bound", bound),
-             ("reads", reads), ("own", own is not None), ("group", group),
-             ("corrected_by", None if correction is None else 'after' if erase_left is None else 'erased'),
-             ("across", across is not None),
-             ("values_read", values_read), ("coupled", coupled is not None))
+    corrected_by = None if correction is None else 'after' if erase_left is None else 'erased'
+    facts = _walk_facts(delta=delta, scale=scale, per_key=g.ndim == 4, width=width, columns=columns,
+                        work=work, reset=starts is not None, bound=bound, reads=reads, own=own is not None,
+                        group=group, corrected_by=corrected_by, across=across is not None,
+                        values_read=values_read, coupled=coupled is not None)
     held = 0 if forked is None else forked.held
     # Each token's read's width: the memory's values', or its keys' read along its values (`values_read`).
     read = width if values_read else columns
@@ -1567,11 +1566,22 @@ def transferred(query, key, value, g, beta, starts=None, *,
     chunk_size = held_chunk(chunk_size, width)
     unread = jnp.zeros_like(key, dtype=work)
     operands = _chunked({"q": unread, "k": key, "v": unread, "g": g, "beta": beta}, starts, chunk_size, work)
-    facts = (("delta", True), ("scale", 1.0), ("per_key", g.ndim == 4), ("width", width),
-             ("columns", width), ("work", jnp.dtype(work)), ("reset", starts is not None), ("bound", None))
+    facts = _walk_facts(delta=True, scale=1.0, per_key=g.ndim == 4, width=width, columns=width, work=work,
+                        reset=starts is not None)
     _, transfer = _walk_once(facts, width=width, recomputed=recomputed_memory(), held=0,
                              context=derive.context())(operands, identity)
     return transfer
+
+
+def _walk_facts(*, delta: bool, scale: float, per_key: bool, width: int, columns: int, work, reset: bool,
+                bound: float | None = None, reads: Reads = 'after', own: bool = False, group: int = 1,
+                corrected_by: str | None = None, across: bool = False, values_read: bool = False,
+                coupled: bool = False) -> tuple:
+    """Canonical `_walk_once` / `_delta_forms` cache key shared by `xla_mainloop` and `transferred`."""
+    return (("delta", delta), ("scale", scale), ("per_key", per_key), ("width", width),
+            ("columns", columns), ("work", jnp.dtype(work)), ("reset", reset), ("bound", bound),
+            ("reads", reads), ("own", own), ("group", group), ("corrected_by", corrected_by),
+            ("across", across), ("values_read", values_read), ("coupled", coupled))
 
 
 def _unit_pairs(hooks: recurrence.Hooks) -> bool:
