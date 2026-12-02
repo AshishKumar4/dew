@@ -34,12 +34,13 @@ from dew.training import TrainerAdvanced
 pytestmark = pytest.mark.kernel
 
 
-def test_rocm_lowers_the_portable_silu_product_but_not_the_ptx_norm():
+@pytest.mark.parametrize("platform", ["gpu", "rocm"])
+def test_rocm_lowers_the_portable_silu_product_but_not_the_ptx_norm(platform):
     from jax.experimental.pallas import triton
 
     from dew.nn.kernels.selection import KernelRefused
 
-    device = jax.sharding.AbstractDevice('gfx942', None, 'rocm', 'gfx942')
+    device = jax.sharding.AbstractDevice('gfx942', None, platform, 'gfx942')
     mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=device)
     rows = jax.ShapeDtypeStruct((16, 128), jnp.bfloat16)
     scale = jax.ShapeDtypeStruct((128,), jnp.float32)

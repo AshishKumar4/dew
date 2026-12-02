@@ -128,14 +128,30 @@ def deviceless(device) -> bool:
     return device.client.runtime_type == "compile_only_runtime"
 
 
-def _compute_capability(device) -> str | None:
-    """`device`'s compute capability, '9.0' for an H100's, read at this boundary: jax's Device declares no
-    such field, a CUDA device and an abstract one (a compile-only mesh's) carry it; None without one. The one
-    reading of it platform detection (`dew.nn.programs`) and generation selection take."""
-    # ROCm uses this same PJRT property for its gfx architecture, not a CUDA CC.
-    cc = getattr(device, "compute_capability", None)
-    return cc if isinstance(cc, str) and re.fullmatch(r"[0-9]+\.[0-9]+", cc) else None
+def lowering_target(device) -> tuple[str | None, str | None]:
+    """JAX lowering platform and, only for CUDA, its numeric compute capability.
 
+    A GPU client's version identifies its backend. Abstract devices omit that client
+    but retain the architecture: CUDA's ``major.minor`` or ROCm's ``gfx...``.
+    A generic GPU with neither fact has no identified lowering platform.
+    """
+    platform = device.platform
+    if platform not in ('gpu', 'cuda'):
+        return platform, None
+    if platform == 'gpu':
+        version = str(getattr(getattr(device, 'client', None), 'platform_version', '')).lower()
+        if 'rocm' in version:
+            return 'rocm', None
+        if 'oneapi' in version or 'sycl' in version:
+            return 'oneapi', None
+        platform = 'cuda' if 'cuda' in version else None
+    arch = getattr(device, 'compute_capability', None)
+    if isinstance(arch, str) and re.fullmatch(r'[0-9]+\.[0-9]+', arch):
+        return 'cuda', arch
+    if platform is None and ((isinstance(arch, str) and arch.startswith('gfx'))
+                             or getattr(device, 'device_kind', '').startswith('gfx')):
+        return 'rocm', None
+    return platform, None
 
 def xla_flag(name: str) -> str | None:
     """The value `--<name>` carries in XLA_FLAGS, or None when it is absent.

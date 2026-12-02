@@ -1549,19 +1549,14 @@ def device_generation() -> str:
 def _generation(device) -> str:
     """`device`'s own generation: a CUDA device's by its compute capability, a TPU's by its kind, another
     platform's its name."""
-    from dew._devices import _compute_capability
+    from dew._devices import lowering_target
 
-    if device.platform in ('gpu', 'cuda'):
-        from dew.nn import programs
-
-        platform = programs.lowering_platform(device)
-        if platform == 'cuda' and (cc := _compute_capability(device)) is not None:
-            return 'sm' + cc.replace('.', '')
-        return platform or device.platform
-    if device.platform == 'tpu':
-        kind = device.device_kind or 'tpu'
-        return gpu_target(kind).generation
-    return device.platform
+    platform, cc = lowering_target(device)
+    if cc is not None:
+        return 'sm' + cc.replace('.', '')
+    if platform == 'tpu':
+        return gpu_target(device.device_kind or 'tpu').generation
+    return platform or device.platform
 
 
 def device_target(device) -> GpuTarget:
