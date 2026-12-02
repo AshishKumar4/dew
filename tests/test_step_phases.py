@@ -744,6 +744,22 @@ def test_a_corpus_a_phase_reads_a_prefix_of_continues_in_the_next_where_the_pref
     assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1002, 1003], [1004, 1005]]
 
 
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_corpus_read_through_two_passes_of_a_prefix_continues_in_the_next_phase_at_each_pass_of_it(read):
+    """One corpus of eight records its first phase reads two passes of the first two of (`take(2).repeat()`),
+    a step of two each, and its next phase reads whole, repeated: each pass of the prefix is its records in
+    that pass of the whole, so the next phase reads the first pass on from its third record and the second
+    pass past its first two, every record of each pass trained once (row 15073: the prefix's four rows were
+    four places of the whole, and the next phase read on from its fifth record, its third and fourth never
+    trained)."""
+    rows = Memory(Indexed(1, 8))
+    loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(2).repeat().batch(2), Steps(2)),
+                            DataPhase(Pipeline(rows, name="a").repeat().batch(2))), read=read, loading=READ)
+    assert taken(loader.train(DataPartition()), 9) == [
+        [1000, 1001], [1000, 1001], [1002, 1003], [1004, 1005], [1006, 1007], [1002, 1003], [1004, 1005],
+        [1006, 1007], [1000, 1001]]
+
+
 def _texts(stream, steps: int) -> list[list[int]]:
     """The one-token records of each of `steps` batches of `stream`, by their token."""
     return [np.asarray(batch["text"])[:, 0].tolist() for batch in itertools.islice(stream, steps)]
@@ -1158,6 +1174,7 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
         assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
         resumed = loader.train(DataPartition(index, shares))
         resumed.set_state(ended)
+        assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
         assert read(loader, 20, resumed)[0] == after
         resumed.close()
         first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))

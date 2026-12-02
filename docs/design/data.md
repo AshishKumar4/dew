@@ -173,9 +173,13 @@ The host only decodes and resizes. A device step like `DeviceAugment` runs insid
 Each phase of a run may end in device steps of its own, and the step of each batch runs those of the phase its batch was read in:
 
 ```python
+keyed = (Files("gs://bucket/laion/*.array_record")
+           .filter_map(images.DecodeImage())
+           .map(images.Resize(256))
+           .random_map(images.AugmentationKey()))
 data = phases(
-    Phase(images.batch(512).map(images.DeviceAugment(128)), until=Steps(20_000)),
-    Phase(images.batch(512).map(images.DeviceAugment(224))),
+    Phase(keyed.batch(512).map(images.DeviceAugment(128)), until=Steps(20_000)),
+    Phase(keyed.batch(512).map(images.DeviceAugment(224))),
 )
 ```
 
