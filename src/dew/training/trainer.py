@@ -120,7 +120,7 @@ from dew.training._fit import (
     afresh,
     check_inputs,
     clocked,
-    committed_place,
+    committed_resume,
     consumption_counted,
     counted_step,
     declarations,
@@ -1435,8 +1435,8 @@ class Trainer(Generic[Loss, Effects]):
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
         while not plan.ended(run.current, run.clock.read, interval.consumed):
-            # A schedule's stage ends where the commits reach its tokens.
-            self._scheduled(plan, run)
+            # A schedule's stage ends where the commits reach its tokens, where the last step's batch left.
+            self._scheduled(plan, run, position)
             run.open_window(profile, profiler, seen, bool(compiled))
             capturing = tracer is not None and tracer.running
             step_scope = (jax.profiler.StepTraceAnnotation("train", step_num=run.current)
@@ -1452,15 +1452,13 @@ class Trainer(Generic[Loss, Effects]):
                     self._display.note(f"The training data ran out at step {run.current}")
                     break
                 (batch, device, ahead), read = read, None  # the batch's buffers held by `batch` alone
-                # The step's pass count and device steps, the phase its batch was read in (`phase_passes`),
-                # which the state it steps is then trained in (`took`).
+                # The step's pass count and device steps, its batch's phase's, which it trains in (`took`).
                 self.phase_passes.took(batch)
                 known, began, before = compiled.made, time.perf_counter(), interval.compiling
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
                 if compiled.made > known and self.executable is not None and not self.host_master:
-                    # By the step's key, as the prefetch worker finds it for a batch it places
-                    # (`FitRun.placing`).
+                    # By the step's key, as placement finds it (`FitRun.placing`).
                     signature = batch_signature(device)
                     run.reads[self.phase_passes.key(signature)] = step_reads(self.executable, signature)
                 interval.compiles = compiled.made
@@ -1674,11 +1672,10 @@ class Trainer(Generic[Loss, Effects]):
         """What this fit resumes (`Resumed`), read once for its start and kept on `run`: the step every
         process agrees (`resumed_step`) and, where it continues one, this share's saved data position
         (`Checkpoints.position`), none where its plan changed and the run resumes relaxed (what changed its
-        `differs`); a position saved for other shares is none of this run's to read. Its position has the
-        phases of `dataset` its checkpoint's committed tokens reached ended there (`committed_place`), as
-        the loop would before its next read, so the batch its start reads first is of the phase it reads on
-        in."""
+        `differs`), the phases of `dataset` its checkpoint's commits reached ended (`committed_resume`)."""
         resumed, checkpoints = run.resumed, self.checkpoints
+        if resumed is not None and resumed.read and resumed.committed:
+            return resumed
         if resumed is None or not resumed.read:
             # The step a configured run admitted (`_fit`), its position read here where it read none.
             step = resumed_step(self, resume) if resumed is None else resumed.step
@@ -1693,12 +1690,12 @@ class Trainer(Generic[Loss, Effects]):
             resumed = Resumed(step, position, differs,
                               numerics_admitted=resumed is not None and resumed.numerics_admitted,
                               training=None if resumed is None else resumed.training)
-        if resumed.position is not None and checkpoints is not None and resumed.step is not None:
-            resumed = dataclasses.replace(resumed, position=committed_place(
-                dataset, self._stream_partition(), resumed.position,
-                committed_tokens(checkpoints.control(resumed.step))))
-        run.resumed = resumed
-        return resumed
+        if checkpoints is not None and resumed.step is not None and dataset.token_ends is not None:
+            resumed = committed_resume(dataset, self._stream_partition(), resumed,
+                                       committed_tokens(checkpoints.control(resumed.step)),
+                                       exact=self.data_resume == "exact")
+        run.resumed = dataclasses.replace(resumed, committed=True)
+        return run.resumed
 
     def _declare_input(self, first: Callable[[], Batch]) -> None:
         """Declare the objective's input where it names its field alone (`Objective.named_inputs`), at the
@@ -1771,8 +1768,7 @@ class Trainer(Generic[Loss, Effects]):
                 with run.startup.phase("read", "reading the first batch"):
                     first = waited_read(run, interval, agree=True, peek=True)
                 if first is not None:
-                    # Its step's pass count and device steps, the phase it was read in, which the state's
-                    # fit is checked and a fresh step compiled over (`PhasePasses.at`).
+                    # The phase it was read in, which its fit check and fresh compile read (`PhasePasses.at`).
                     self.phase_passes.at(first)
                     placed_first = placed_abstract(mesh, first)
                     # A process whose reader changed a field or a shape is refused by every process, as
@@ -1967,10 +1963,10 @@ class Trainer(Generic[Loss, Effects]):
         return DevicePrefetchIterator(source, self.device_mesh, self._shape.prefetch, source_state=position,
                                       reads=reads, prepare=prepare, restore=restore, primed=primed)
 
-    def _scheduled(self, plan: FitPlan, run: FitRun) -> None:
-        """Open the next stage of a schedule where the run's commits reached the one it stands in
-        (`stage_reached`), the prefetch worker reading it from the step that ended the last."""
-        reached = stage_reached(plan, run)
+    def _scheduled(self, plan: FitPlan, run: FitRun, stepped: Position | None = None) -> None:
+        """Open the next stage of a schedule where the run's commits reached the one it stands in, from the
+        step that ended the last (`stage_reached`; `stepped`, the place the last step's batch left)."""
+        reached = stage_reached(plan, run, stepped)
         if reached is None:
             return
         source, state, stage = reached
@@ -2141,6 +2137,8 @@ class Trainer(Generic[Loss, Effects]):
                 self._shape = dataclasses.replace(self._shape, stage_starts=starts)
                 if branched.train is not None:
                     branched.train.close()
+                if branched.source is not None:  # a stage's stream not yet handed on (`_scheduled`)
+                    _closed(branched.source)
         run.cooling = pending if cut else None
         if cut:
             self._display.note(f"Preempted inside the cooldown from step {run.current}, which a resume runs")

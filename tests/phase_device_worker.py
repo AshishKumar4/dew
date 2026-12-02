@@ -12,7 +12,9 @@ in float32 and the NumPy reading in float64 is its exact value.
 
 `token_runs`: three phases on the committed-token clock read each on its own stream (`StepPhases`), each a
 mix of one shared corpus and one of its own, the first shuffling its draws after its mix, the first ending
-by a device step that reads `a`, the second and the third by one that reads `b`, whose `x` is as wide. The
+by a device step that reads `a`, the second and the third, whose batches hold no `a`, by one that reads `b`,
+whose `x` is as wide: a start that checked, or declared its input by, the first phase's step over a later
+phase's batch fails. The
 second phase ends a committed token after the first, so the step whose commit reaches the first's end ends
 both, the second reading nothing; the run lands where phases switching at that step do, and stopped on
 either side of it, or at it, and resumed, where the run nobody stopped does.
@@ -187,16 +189,29 @@ def corpus(tag: int, records: int, *, endless: bool = False):
     return chain.repeat() if endless else chain
 
 
+def handed(batch):
+    """A host step that says nothing of what it makes, so its chain fixes no field its batches are held to."""
+    return batch
+
+
+def without_a(batch):
+    """A host step that drops `a`, which the first phase's device step reads, saying nothing of what it
+    makes."""
+    return {name: value for name, value in batch.items() if name != "a"}
+
+
 def token_chains():
     """Three phases' chains, each a mix of one shared corpus and one of its own batched by 128 tokens (eight
     rows): the first shuffling its draws after its mix and scaling `x` by `a` on the device, the second and
-    the third shifting its last two positions by `b`, one step object."""
+    the third, whose batches hold no `a`, shifting its last two positions by `b`, one step object; their
+    host steps fix no field (`handed`)."""
     shared, last = corpus(1, 96), ShiftedLast()
     first = mix([shared, corpus(2, 48, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
     middle = mix([shared, corpus(5, 48, endless=True)], weights=(0.5, 0.5))
     final = mix([shared, corpus(3, 48, endless=True)], weights=(0.25, 0.75))
-    return (first.batch(tokens=128).map(Scaled()), middle.batch(tokens=128).map(last),
-            final.batch(tokens=128).map(last))
+    return (first.batch(tokens=128).map(handed).map(Scaled()),
+            middle.batch(tokens=128).map(without_a).map(last),
+            final.batch(tokens=128).map(without_a).map(last))
 
 
 def token_phases(first: int, second: int):
@@ -235,7 +250,10 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     scheduled = data(end - 1, end)
     steps = reach + 3 * accumulation
     ran = trainer("whole", tracker)
-    whole = ran.fit(scheduled, steps=steps, log_every=100, device_prefetch=2)
+    # Validated each step, so the run reads its next batch ahead of each step's save (`FitRun.ends_here`), its
+    # phases ended from the place the step's own batch left, not the one read ahead.
+    held = Memory({"x": columns(9)["x"][:, :2], "id": columns(9)["id"]}, identity="held").batch(BATCH)
+    whole = ran.fit(scheduled, steps=steps, log_every=100, device_prefetch=2, validation=held, eval_every=1)
     assert ran.checkpoints is not None
     _, saved = ran.checkpoints.restore(share=DataPartition.of(ran.device_mesh))
     first, _, final = token_chains()
