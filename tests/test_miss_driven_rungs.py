@@ -60,8 +60,10 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
     and is admitted there: two compiles, where the climb a rung at a time compiled 'minimal' between them.
     Its stack scanned, or scanned reading a frozen base's rows where they lie under a LoRA adapter
     (`decoder_stack._rows_recomputed`), the residuals at its peak are the scan's stacked outputs, which no
-    block's scope names (`dew.nn.protocols.RUNG_SCOPE`): the miss reads no rung, and the search climbs the
-    ladder in its order to the rung that fits, asking each once."""
+    block's scope names (`dew.nn.protocols.RUNG_SCOPE`): the miss reads no rung, and where the start's
+    schedule prices no place as fitting either, the place it prices to free most is asked second, which
+    fits, so the search is not refused (`FitSearch.asked_least`, row 8411), and it climbs the ladder in its
+    order to the rung that fits, asking each once."""
     model = models.build("causal_transformer", vocab_size=256, emb_features=256, num_layers=4, num_heads=4,
                          num_kv_heads=2, head_dim=64, mlp_features=8192, max_seq_len=1024, dtype="bfloat16")
 
@@ -82,10 +84,32 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
         assert dropping < lighter, (dropping, lighter)
         ahead, probes = ahead_at(None, (dropping + lighter) // 2)
     assert ahead is not None and ahead.plan["remat"] == "save_dot_except_mlpwi", probes
-    asked = [probe["remat"] for probe in probes]
+    # Where its start priced no place as fitting, the place it priced to free most, asked second, fits.
+    least = probes[1:2] if "lightest" in ahead.plan.get("jump", {}) else []
+    assert all(probe["fits"] for probe in least), probes
+    climbed = [probe for probe in probes if probe not in least]
+    asked = [probe["remat"] for probe in climbed]
     assert asked == ([None, "save_dot_except_mlpwi"] if stack == "plain"
                      else [None, "minimal", "save_dot_except_mlpwi"]), probes
-    assert [probe["fits"] for probe in probes] == [False] * (len(asked) - 1) + [True], probes
+    assert [probe["fits"] for probe in climbed] == [False] * (len(asked) - 1) + [True], probes
+
+
+def test_a_step_its_device_holds_the_state_of_and_no_plan_beside_is_refused_in_two_compiles():
+    """A step on a compile-only H100 that holds its state and nothing beside it for any plan's temporaries:
+    its start's schedule prices no place of the ladder as fitting, so its second compile is the place it
+    prices to free most, at the finest split, and that miss refuses it, no other place asked
+    (`FitSearch.asked_least`; owner, BIBLE §6: at most two compiles; row 8411: a start whose devices held its
+    streamed step alone climbed 12 to 24 compiles to its refusal)."""
+    model = models.build("causal_transformer", vocab_size=256, emb_features=256, num_layers=4, num_heads=4,
+                         num_kv_heads=2, head_dim=64, mlp_features=8192, max_seq_len=1024, dtype="bfloat16")
+    gpu = compile_only_gpus("sm90", 1, 2 ** 34, share=1.0)[0]
+    with chosen(layer_scan="plain", attention="xla"):
+        roomy, _ = _ahead(model, Adam(), 1024, 4, 2 ** 34)
+        assert roomy is not None
+        resident, beside, _ = next(probe for probe in roomy.plan["probes"] if probe["fits"])["admitted"]
+        ahead, probes = _ahead(model, Adam(), 1024, 4, least_limit(gpu, [(resident, beside, 0)]))
+    assert ahead is None and len(probes) == 2 and not any(probe["fits"] for probe in probes), probes
+    assert probes[1]["split"] == 4, probes
 
 
 def test_a_place_past_the_copies_is_asked_after_the_rest_where_what_the_search_measured_predicts_it_short():

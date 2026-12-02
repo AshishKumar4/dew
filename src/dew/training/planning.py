@@ -477,12 +477,8 @@ class PlanRefused(RuntimeError):
 
     def __init__(self, probes: Sequence[Probe], allocators: Sequence[Mapping[str, int]] = (),
                  candidates: Sequence[int] = (), variants: bool = True,
-                 asked: Sequence[Mapping[str, JSON]] = (), jump: Mapping[str, JSON] | None = None, *,
-                 least: Probe | None = None):
+                 asked: Sequence[Mapping[str, JSON]] = (), jump: Mapping[str, JSON] | None = None):
         self.probes, self.allocators = tuple(probes), tuple(allocators)
-        # The miss of the place that needs least at the finest split, where the search refused by it
-        # (`FitSearch.asked_least`): every candidate a search on more room could reach misses by as much.
-        self.least = least
         # Each rung the search asked past its start, in order, with what it found there (`FitSearch.said`).
         self.asked = tuple(asked)
         # What its jump read off the start's schedule, or why it read none (`FitSearch.jump`).
@@ -1049,10 +1045,6 @@ def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
     return frozenset((offset + index, 0) for index in range(len(jax.tree.leaves(candidate.micro))))
 
 
-UNSCHEDULED = "a process's start states no schedule"
-"""Why a jump reads no place (`FitSearch.jumped`) where some process's start compiled no schedule to price."""
-
-
 @dataclasses.dataclass
 class FitSearch[LossT, EffectsT]:
     """A step's search over the fit ladder: the first of the run's split candidates (`splits`) and the
@@ -1071,17 +1063,25 @@ class FitSearch[LossT, EffectsT]:
     those, where none fits, the narrow copies' drop, judged by the two misses (where the step without them
     fell less short, the rungs after keep them dropped; where it fell no less short, a GPU's step casting its
     weights whole either way, they come back: `freed`), then the whole ladder in its order, each remat rung
-    with its head's rungs under the step's options and XLA's defaults (`ladder`), every rung asked before
-    the search gives up. Each attempt is one compile which, on a GPU, stops after buffer assignment where
-    the step cannot fit (`LIMIT_EXIT`), so a miss costs its assignment and no code generation, and states its
-    live set (`LiveSet`), from which the split asked next at that rung is computed (`MemoryMiss`). The plan
-    is the first rung of that order that fits, at the coarsest split seen to fit there: a head's tile or
+    with its head's rungs under the step's options and XLA's defaults (`ladder`). A refusal settles in two
+    compiles: where every process's start schedule prices no place of the ladder as fitting, the second
+    compile is the place it prices to free most at the finest split (`lightest`), its Newton-Schulz stacks
+    parted, and its miss refuses the search, XLA the judge of both; where it fits, the climb goes on for a
+    place needing less, which a pricing that reads no scan's residuals passes over, it the plan where none
+    fits (owner, BIBLE §6: at most two compiles; Main, 2026-12-02, row 8411: a fit whose devices held its
+    streamed step alone climbed 12 to 24 compiles to its refusal). Each attempt is one compile which, on a
+    GPU, stops after buffer assignment where the step cannot fit (`LIMIT_EXIT`), so a miss costs its
+    assignment and no code generation, and states its live set (`LiveSet`), from which the split asked next at
+    that rung is computed (`MemoryMiss`). The plan is the first rung of that order that fits (the place priced
+    to free most aside), at the coarsest split seen to fit there: a head's tile or
     XLA's defaults, which recompute nothing, can fit below the remat rung settled, which a run states by
     its rung (`--trainer.remat`, a head tile) or plans offline at each (`told`). What a rung keeps
     orders its residuals, not XLA's allocated peak (a scanned delta decoder at four microbatches needed
     31.71 MB recomputing all but its scans and convolutions and 32.14 MB recomputing them too, a heavier
-    rung needing more), so no rung is passed over for one above or below it on a figure; the log names every
-    rung asked with what it needed.
+    rung needing more), so no rung that may fit is passed over for one above or below it on a figure; a
+    refusal alone is read off the place priced to free most, which a step that misses it narrowly may be
+    refused by where another place would fit (a refused step streams or is refused; it computes nothing
+    else); the log names every rung asked with what it needed.
     Each compile that misses names the split asked next (`after`); `resumed`, a checkpoint's rung, is
     warned of where it misses; where nothing fits it raises with the closest candidate's numbers. The
     objective is left at the plan's rung. A miss read from JAX's persistent cache states its live set as
@@ -1174,9 +1174,9 @@ class FitSearch[LossT, EffectsT]:
     """Whether the search is the offline frontier's (`dew.training.ahead.compile_ahead`), which reads the
     weights each compile gathers (`Probe.weight_gathers`): a module's text read for each, which a run's own
     search spares its start."""
-    least: Probe | None = None
-    """The miss of the place that needs least at the finest split (`asked_least`), where the search refused
-    by it, which no place of its ladder needs less than (`PlanRefused.least`)."""
+    lightest: Rung | None = None
+    """The place every process's start priced to free most at the finest split, where it priced none as
+    fitting (`jumped`), which the search asks second, its refusal where it misses (`asked_least`)."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline
     asks none of again (`below`)."""
@@ -1273,8 +1273,7 @@ class FitSearch[LossT, EffectsT]:
         if split is None:
             allocators = [device_memory(device) for device in local_devices(self.mesh)]
             raise PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
-                              self.outcomes, self.jump, least=self.least) from (
-                                  self.refusals[-1] if self.refusals else None)
+                              self.outcomes, self.jump) from (self.refusals[-1] if self.refusals else None)
         return self.found(split), tuple(self.probes)
 
     def above(self, candidates: Sequence[int], split: int) -> tuple[Probe, ...]:
@@ -1645,14 +1644,11 @@ class FitSearch[LossT, EffectsT]:
         climb's order before the search gives up (`Parting`). The place the start's schedule reads as fitting
         is asked second (`jumped`): where the start's first miss computes no split that fits, before the
         start's finer splits (`start_walked`), else past them. Where every process's start prices no place of
-        the ladder as fitting (`jumped`'s `none_fits`), the second compile is the place that needs least at
-        the finest split (`least_place`, `asked_least`), which settles the search: its plan where it fits, the
-        pricing read short, else the search's refusal (`least`), no place needing more asked (owner, BIBLE
-        §6: at most two compiles; row 8411: a fit whose devices held the streamed step alone climbed 12 to 24
-        compiles to its refusal). Where no schedule priced any place (`UNSCHEDULED`: a CPU's compile), that
-        place is asked second all the same: its miss refuses the search, and where it fits the climb goes on
-        for a place needing less, the place that needs least the plan where none fits. No rung is asked
-        twice; every process asks the same."""
+        the ladder as fitting, the second compile is the place it prices to free most at the finest split
+        (`lightest`, `asked_least`): its miss refuses the search, no other place asked (owner, BIBLE §6: at
+        most two compiles; row 8411: a fit whose devices held the streamed step alone climbed 12 to 24
+        compiles to its refusal); where it fits, the climb goes on for a place needing less, it the plan where
+        none fits. No rung is asked twice; every process asks the same."""
         start, finest = self.rung_now(), candidates[-1]
         after = functools.partial(self.after, candidates)
         split, resumed = self.start_walked(candidates, first)
@@ -1697,22 +1693,19 @@ class FitSearch[LossT, EffectsT]:
         if split is not None:
             self.said(named)
             return split
-        # Where the start prices no place as fitting, the place that needs least settles the search, its plan
-        # or its refusal; where no schedule priced any (`UNSCHEDULED`), it refuses the search where it misses,
-        # and where it fits the climb goes on for a place needing less, it the plan where none fits.
-        # The start's own pricing alone: a jump asked and missed has its splits left untried (`untried`).
-        stacks, least = 1 if parting.estimate else group, None
-        if not jumped and self.jump.get("none_fits"):
-            return finest if self.asked_least(start, stacks, candidates, named) else None
-        if not jumped and self.jump.get("why") == UNSCHEDULED:
-            if not self.asked_least(start, stacks, candidates, named):
+        # Where the start's own pricing read no place as fitting, the place it priced to free most is asked
+        # next: its miss refuses the search; where it fits, the climb goes on for a place needing less (a
+        # scanned stack's residuals no scope names, which no pricing reads), it the plan where none fits. A
+        # jump asked and missed keeps its untried splits (`untried`).
+        least = None
+        if not jumped and (lightest := self.lightest) is not None:
+            if not self.asked_least(lightest, 1 if parting.estimate else group, candidates, named):
                 return None
             least = self.rung_now()
             self.at(start)
         if resumed is not None:
             # On from where the start's walk stopped: its next split, down past a fit to the one after its
-            # miss, as its walk would have gone on, a split the place that needs least measured at the
-            # start's own rung read as it measured it.
+            # miss, as its walk would have gone on, a split measured at the start's rung read as measured.
             self.at(start)
             if (split := walked(candidates, resumed[0], self.fits_measured, after,
                                 coarsest=resumed[1] + 1)) is not None:
@@ -1763,38 +1756,23 @@ class FitSearch[LossT, EffectsT]:
         self.said(named)
         return split
 
-    def asked_least(self, start: Rung, ns_group: int | None, candidates: Sequence[int],
+    def asked_least(self, lightest: Rung, ns_group: int | None, candidates: Sequence[int],
                     named: list[str]) -> bool:
-        """Whether the place that needs least (`least_place`, joining the stacks `ns_group` at a time) fits
-        at the finest of `candidates`, the search left at it; where it misses, the search's refusal is that
-        miss (`least`): no place of the ladder needs less, so every one misses by at least as much. Asked
-        once, `named` naming it (`asked`), its outcome said with the rest (`said`)."""
-        least, finest = self.least_place(start, ns_group), candidates[-1]
+        """Whether `lightest`, the place the start priced to free most (`jumped`), its Newton-Schulz stacks
+        joined `ns_group` at a time, fits at the finest of `candidates`, the search left at it: where it
+        misses, no other place is asked, the search refused by that miss. Asked once, `named` naming it
+        (`asked`), its outcome said with the rest (`said`)."""
+        least, finest = dataclasses.replace(lightest, ns_group=ns_group), candidates[-1]
         self.at(least)
         if least not in self.asked:
             self.asked.append(least)
             named.append(self.rung())
-        _log.warning("the start's schedule reads no place of the ladder as fitting; compiling the place that "
-                     "needs least at %d microbatches (%s)", finest,
+        _log.warning("the start's schedule reads no place of the ladder as fitting; compiling the place it "
+                     "prices to free most at %d microbatches (%s)", finest,
                      json.dumps(self.current(), sort_keys=True))
         fits = self.fits_measured(finest)
         self.said(named)
-        if not fits:
-            self.least = self.measured_at(finest)
         return fits
-
-    def least_place(self, start: Rung, ns_group: int | None) -> Rung:
-        """The ladder's place past `start` that needs least (`ladder`): its last remat rung at its last head
-        rung, under XLA's defaults where those are another program (`own_defaults`) or the start compiled
-        under them, reading no narrow copies, joining its Newton-Schulz stacks `ns_group` at a time and
-        keeping no gathered weights; `start`'s modules and head so where the ladder holds no place past it."""
-        defaults = self.own_defaults()
-        ladder = self.ladder(start, narrow=False, ns_group=ns_group, remat_set=self.remat_set,
-                             defaults=defaults)
-        place = ladder[-1][-1] if ladder else start
-        # A start under XLA's defaults (a recorded rung's) reads its own options as those (`own_defaults`).
-        return dataclasses.replace(place, xla_defaults=start.xla_defaults or defaults[-1], narrow=False,
-                                   ns_group=ns_group, gathered=False)
 
     def jumps(self, start: Rung, narrow: bool, group: int | None, candidates: Sequence[int], named: list[str],
               ask: Callable[[Rung, str, int], int | None], parted: Callable[[Rung], int | None]
@@ -2096,6 +2074,8 @@ class FitSearch[LossT, EffectsT]:
         # traced (trains 1580 and 1582: one product kept for the search, then the profile's own split's,
         # priced a finer split's tile by another's); none where that split's trace states none.
         tiled_at = {finer: self.tiled(self.lowered.get((finer, begun))) for finer in candidates}
+        # What each place frees at the finest split, the most any profile prices (`lightest`).
+        most: dict[int, int] = {}
         for split, profile in profiles.items():
             short = self.shortfall_at(begun, split)
             candidate = self.lowered.get((split, begun))
@@ -2108,6 +2088,8 @@ class FitSearch[LossT, EffectsT]:
             for at, place in enumerate(places):
                 for index, ratio in finer:
                     frees = priced(place, start, profile, bank, tiled_at[candidates[index]], ratio)
+                    if frees is not None and index == len(candidates) - 1:
+                        most[at] = max(frees, most.get(at, frees))
                     held = quotes.get((at, index))
                     if (short is not None and frees is not None and frees >= short
                             and (held is None or frees - short > held[0] - held[2])):
@@ -2116,14 +2098,22 @@ class FitSearch[LossT, EffectsT]:
         fitting = sorted([at, index, frees - short] for (at, index), (frees, _, short) in quotes.items())
         read = self.gather(fitting if profiles else None)
         if any(verdict is None for verdict in read):
-            self.jump = {"jumped": False, "why": UNSCHEDULED, **missed}
+            self.jump = {"jumped": False, "why": "a process's start states no schedule", **missed}
             return None
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         if not common:
-            # Every process's profile is a miss's, its shortfall measured (`fits_here`): where none reads a
-            # place as fitting, the ladder's least is the search's one compile more (`asked_least`).
-            self.jump = {"jumped": False, "why": "no place every process reads as fitting",
-                         "none_fits": not any(read), **missed}
+            self.jump = {"jumped": False, "why": "no place every process reads as fitting", **missed}
+            if not any(read):
+                # No process reads any place as fitting: the place every process prices to free most at the
+                # finest split, its least quote among them, is the search's one compile more (`asked_least`).
+                frees = self.gather([most.get(at) for at in range(len(places))])
+                least = [None if None in column else min(column) for column in zip(*frees, strict=True)]
+                priced_at = [at for at, freed in enumerate(least) if freed is not None]
+                if priced_at:
+                    self.lightest = places[max(priced_at, key=lambda at: least[at])]
+                    self.at(self.lightest)
+                    self.jump["lightest"] = self.current()
+                    self.at(start)
             return None
         if start.tile is None:
             # A head's route the run left to the search: among the places of one recomputation (the same
