@@ -447,7 +447,9 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     certifying = len(report.certifications())
     try:
         with estimating, report.certifying(compile_only_gpus(generation)[0]):
-            lowered = lowered_for(fn, args, generation, expected)
+            evidence = getattr(case, "trace_evidence", None)
+            kept = [] if evidence is not None else None
+            lowered = lowered_for(fn, args, generation, expected, kept=kept)
     except Exception as error:  # A case that does not lower is its own failure.
         # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a Triton kernel does.
         refused = MOSAIC_REFUSED.search(str(error))
@@ -461,6 +463,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["uncertified"] = _uncertified_since(uncertified)
         record["certifications"] = _certified_since(certifying)
         return None
+    if evidence is not None and kept is not None:
+        record["trace_evidence"] = evidence(kept[0])
     record["lowered"] = hashlib.sha256(lowered.as_text().encode()).hexdigest()
     # A launch the lowering could not certify (`report.certified`) is a failure of its own: its run would
     # find its spills only as its whole program compiles.
