@@ -1764,9 +1764,9 @@ email-validator==2.3.0 \
     --hash=sha256:80f13f623413e6b197ae73bb10bf4eb0908faf509ad8362c5edeb0be7fd450b4 \
     --hash=sha256:9fc05c37f2f6cf439ff414f8fc46d917929974a82244c20eb10231ba60c54426
     # via pydantic
-etils==1.14.0 \
-    --hash=sha256:8136e7f4c4173cd0af0ca5481c4475152f0b8686192951eefa60ee8711e1ede4 \
-    --hash=sha256:b5df7341f54dbe1405a4450b2741207b4a8c279780402b45f87202b94dfc52b4
+etils==1.15.0 \
+    --hash=sha256:7a7e242b299813f454d3c2910b8428fd5758ef3c6df58af4808fd0a511f0a032 \
+    --hash=sha256:b9e7f3d7ab980c564245cd54e2b928e6abcb0521d6042ad3fdb13eea725309f0
     # via
     #   array-record
     #   grain
@@ -2119,6 +2119,7 @@ gcsfs==2026.8.1 \
     --hash=sha256:738da7dcc74817c7668d032f932598482a23cce1b061c537e54278be44d2fff8
     # via
     #   dewml (pyproject.toml)
+    #   etils
     #   xprof
 gguf==0.19.0 \
     --hash=sha256:70bcd10edfe697fb2dad6e40af2234b9d8ece9a41a99761405121ebda1c3c1cd \
@@ -4540,10 +4541,11 @@ optuna==5.0.0 \
     --hash=sha256:358bb878b7b1e20e90dc944ac4261796dd3d5c2b7860aa960a08fc10e0b5beff \
     --hash=sha256:5fff892ae6baf4948c810c5b8635ec67e08efb0709b41cb73b14e30391d44720
     # via dewml (pyproject.toml)
-orbax-checkpoint==0.12.7 \
-    --hash=sha256:96b352c3d017bf268a05977ea7677ce5af1faa728a99204ea3dc8157c6ce575a \
-    --hash=sha256:ed62a3efcdbce9639a6f6ecbefc050ced035f6fb90e578033deffd492983da92
+orbax-checkpoint==0.12.9 \
+    --hash=sha256:96acaecc0a4c1fb8b187ff3fcceb894d0fd6bbec8134a625bfc5dd4a585970a0 \
+    --hash=sha256:be2359210cd1d6582ff2b0ed2c261fcd7cce790ee23f9efe2d235a3c2abbc58f
     # via
+    #   -c constraints.txt
     #   dewml (pyproject.toml)
     #   flax
 orjson==3.13.0 \
