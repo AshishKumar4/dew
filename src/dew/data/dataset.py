@@ -875,6 +875,11 @@ class Loader:
     batch: int
     ramp: Ramp | None = None
     held_out: int = 0
+    global_order: bool = False
+    """Whether its training read is one global order its shares cut by index from records it holds or a
+    store reads by place (`dew.data.lowering._Build.global_order`): a reader of it delivers a batch without
+    waiting on a stream, as a reader of a streamed, rejecting or online-packed read, whose next batch waits
+    on what its stream hands it, may not."""
     counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     validation_counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     plan: Plan | None = None

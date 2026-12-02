@@ -1269,6 +1269,10 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     with nn.logical_axis_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition()
     if target.phases:
+        if streamed := [phase for phase in target.phases if not readable_ahead(loader, phase)]:
+            raise ValueError(f"data phases {streamed} read a stream, which no step compiled ahead reads "
+                             "before the run does: their steps compile at their boundaries; name phases read "
+                             "in one global order")
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
     else:
@@ -1433,6 +1437,15 @@ def phase_key[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], partition: Dat
     return trainer.phase_passes.key_of(counted, batch_signature(split_fields(counted)[0])), counted
 
 
+def readable_ahead(loader: Loader, phase: int) -> bool:
+    """Whether data phase `phase` of `loader` is read in one global order (`Loader.global_order`), so a step
+    planned for it before the run reaches it reads its first batch without waiting on a stream: a phase
+    whose read waits on what a stream hands it (streamed, rejecting, packed online) is never read before the
+    run enters it, as no Dew reader can be stopped inside such a read, and its step compiles at its
+    boundary."""
+    return loader.phases[phase].global_order
+
+
 def _new_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, partition: DataPartition,
                                phase: int, seen: set[Hashable]) -> tuple[Hashable, Batch, Batch] | None:
     """Data phase `phase`'s step where `seen`, the keys of the steps of the phases before it, holds not its
@@ -1455,14 +1468,15 @@ def later_phases[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loa
     step of yet, each as it is reached, with its key and its first batch as its loader delivers it
     (`_new_step`): those whose step's key (`phase_key`: its batch's shapes, its pass count and device steps)
     neither `key`, the run's first step's, nor a phase before it holds, each by its first phase, a phase of
-    the same program and other rows among them; a phase that delivers no batch passed over. None for a run
-    whose phases differ in neither pass count nor device steps (`PhasePasses.phased`), whose phases of other
-    rows compile at their boundaries."""
+    the same program and other rows among them; a phase that delivers no batch, or whose read waits on a
+    stream (`readable_ahead`), passed over. None for a run whose phases differ in neither pass count nor
+    device steps (`PhasePasses.phased`), whose phases of other rows compile at their boundaries."""
     if not trainer.phase_passes.phased:
         return
     seen = {key}
     for phase in range(first + 1, len(loader.phases)):
-        if (step := _new_step(trainer, loader, partition, phase, seen)) is not None:
+        if readable_ahead(loader, phase) and (step := _new_step(trainer, loader, partition, phase,
+                                                                seen)) is not None:
             yield phase, step[0], step[1]
 
 
@@ -1493,14 +1507,15 @@ class LaterPlans:
                                  state: TrainState) -> LaterPlans | None:
         """The thread planning the later phases of `trainer`'s run of `loader`'s `partition` whose steps
         are other than the step of `batch`, its first, whose key is `key`, over the shapes of `state`, the
-        state its first step returned; None where it plans none, as for a run that reads no share of its
-        own or whose phases differ in neither pass count nor device steps (`later_phases`)."""
+        state its first step returned, each phase read in one global order (`readable_ahead`); None where it
+        plans none, as for a run that reads no share of its own, whose phases differ in neither pass count
+        nor device steps, or whose later phases each wait on a stream."""
         from dew.batch import PHASE
         from dew.distributed.batches import split_fields
 
         if (partition is None or not trainer.phase_passes.phased or jax.process_count() > 1
                 or trainer.host_master or trainer.rollout is not None or trainer.tune_kernels or pgle_runs()
-                or state.inner is not None or len(loader.phases) <= int(batch[PHASE].index) + 1):
+                or state.inner is not None):
             return None
         from dew.training._candidates import _shapes
         from dew.training.compiler import fresh
@@ -1519,7 +1534,10 @@ class LaterPlans:
                     return None
                 return step[0], _phase_plan(trainer, shapes, split_fields(step[2])[0], phase)
 
-        later = range(int(batch[PHASE].index) + 1, len(loader.phases))
+        later = [phase for phase in range(int(batch[PHASE].index) + 1, len(loader.phases))
+                 if readable_ahead(loader, phase)]
+        if not later:
+            return None
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
         try:
             futures = {phase: pool.submit(contextvars.copy_context().run, planned, phase) for phase in later}
