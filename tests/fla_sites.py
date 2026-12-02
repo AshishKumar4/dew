@@ -176,12 +176,12 @@ def _stability_sites() -> dict[str, Site]:
             continue
         for regime in stability.REGIMES:
             def forward(seed, hooks=hooks, regime=regime):
-                return template_stability.bf16(stability.stressed(hooks, regime, seed)[0], hooks)
+                return stability.bf16(stability.stressed(hooks, regime, seed)[0], hooks)
 
             def gradient(seed, hooks=hooks, regime=regime):
                 operands, (out, final) = stability.cotangents(hooks, regime, seed)
                 restored = stability.restarting(lambda given: given, regime)(operands)
-                return template_stability.bf16(restored, hooks), (out.astype(jnp.bfloat16), final)
+                return stability.bf16(restored, hooks), (out.astype(jnp.bfloat16), final)
 
             sites[f"stability/{name}/{regime}/forward"] = Site(hooks, _with_cotangents(forward), FORWARD,
                                                                paired=regime == "decays near zero")
@@ -220,7 +220,6 @@ def _floor_gate_sites() -> dict[str, Site]:
     subnormals at once, which no stability regime draws (row 7906)."""
     import test_recurrence_chunk as chunked
     import test_recurrence_stability as stability
-    import test_recurrence_template_stability as template_stability
 
     hooks = stability.SITES['vector delta']
 
@@ -230,7 +229,7 @@ def _floor_gate_sites() -> dict[str, Site]:
         operands = dataclasses.replace(
             operands, log_decay=chunked.hosted(rng.uniform(-5.0, -4.5, operands.log_decay.shape)),
             beta=chunked.hosted(2.0 ** rng.uniform(-60.0, 0.0, operands.beta.shape)))
-        return template_stability.bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
+        return stability.bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
 
     return {FLOOR_GATES: Site(hooks, gradient)}
 
@@ -247,7 +246,6 @@ def _faint_cross_sites() -> dict[str, Site]:
     summed apart (row 7906; its cell compared one gradient bitwise outside the gate, row 8569)."""
     import test_recurrence_chunk as chunked
     import test_recurrence_stability as stability
-    import test_recurrence_template_stability as template_stability
 
     hooks = stability.SITES['vector delta']
 
@@ -265,7 +263,7 @@ def _faint_cross_sites() -> dict[str, Site]:
         operands = dataclasses.replace(
             operands, query=chunked.hosted(query), key=chunked.hosted(unit), value=chunked.hosted(value),
             log_decay=chunked.hosted(np.zeros(operands.log_decay.shape)), beta=chunked.hosted(beta))
-        return template_stability.bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
+        return stability.bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
 
     return {FAINT_CROSS: Site(hooks, gradient)}
 
