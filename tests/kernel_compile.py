@@ -416,7 +416,8 @@ def _certified_since(count: int) -> list[dict]:
 
 
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
-              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None
+              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None,
+              read_binaries=assembled.binaries, binary_reader=None
               ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
     """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a
     compile-only device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and
@@ -503,21 +504,23 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     if directory is not None:
         assert compiling is not None
         _read_printed(compiling.glob("*.ptx"), modules)
-        record["binaries"] = _executable_binaries(executable, modules, judge)
+        reader = _executable_binaries if binary_reader is None else binary_reader
+        record["binaries"] = reader(executable, modules, judge, read_binaries=read_binaries)
     if expected is not None:
         record["route"] = _route(lowered, executable, _device(generation, expected.axes))
     record["thunks"] = assembled.launched_thunks(executable)
     return assembled.launched_kernels(executable), triton_kernels(lowered)
 
 
-def _executable_binaries(executable, modules: Mapping[str, str], judge: report.Judge | None) -> list[dict]:
+def _executable_binaries(executable, modules: Mapping[str, str], judge: report.Judge | None, *,
+                         read_binaries=assembled.binaries, rebuild=_assembly) -> list[dict]:
     """`executable`'s binaries as JSON dicts (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every
-    kernel in `executable` from its dumped PTX (`_assembly`), return those rebuilt binaries directly without
+    kernel in `executable` from its dumped PTX (`rebuild`), return those rebuilt binaries directly without
     running `nvdisasm` on the host compiler's discarded cubins; whenever any kernel is non-Mosaic (Triton or
     mixed files), lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas (`rejected`), fall
-    back to `assembled.binaries(executable, decoded=True)` so original disassembly is preserved."""
+    back to `read_binaries(executable, decoded=True)` so original disassembly is preserved."""
     if isinstance(judge, _Rebuilt):
-        raw = assembled.binaries(executable, decoded=False)
+        raw = read_binaries(executable, decoded=False)
         supplied: list[assembled.Binary] = []
         for found in raw:
             if found.kind != "mosaic_gpu":
@@ -525,14 +528,14 @@ def _executable_binaries(executable, modules: Mapping[str, str], judge: report.J
             module = modules.get(assembled.launch_name(found.kernel, found.launch))
             if module is None or module not in PTX:
                 break
-            if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
+            if (rebuilt := rebuild(module, judge.generation, judge.build).binary) is None:
                 break
             supplied.append(dataclasses.replace(
                 rebuilt, kernel=found.kernel, launch=found.launch, caller=found.caller,
                 shared=found.shared, index=found.index))
         if len(supplied) == len(raw):
             return [dataclasses.asdict(found) for found in supplied]
-    return [dataclasses.asdict(found) for found in assembled.binaries(executable, decoded=True)]
+    return [dataclasses.asdict(found) for found in read_binaries(executable, decoded=True)]
 
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
@@ -969,7 +972,8 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -
     return found
 
 
-def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None) -> list[dict]:
+def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None, *,
+                   read_binaries=assembled.binaries, binary_reader=None) -> list[dict]:
     """`compile_mosaic_kernels`' records, compiled in this process: each case run once a build its
     generation's GPUs run (`judged_builds`; this process's own compiler's first, `_ordered_builds`), or once
     each of `builds` among them (a gate stepping a build's launches down by that build's spills alone), its
@@ -993,7 +997,8 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
             # build's remakes them as that build assembles them (`_Rebuilt`).
             rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
             _run(case, generation, run, build, judge=rebuilt or _Bound(),
-                 earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
+                 earlier={each["lowered"]: each for each in runs.values() if "lowered" in each},
+                 read_binaries=read_binaries, binary_reader=binary_reader)
             if rebuilt is not None:
                 run["unjudged"], run["rejected"] = rebuilt.unjudged, rebuilt.rejected
                 run["unqualified"] = sorted({*rebuilt.unqualified, *(
@@ -1014,7 +1019,8 @@ def _header(case, generation: str) -> dict:
 
 
 def _run(case, generation: str, record: dict, build: str, *,
-         judge: report.Judge | None = None, earlier: Mapping[str, dict] | None = None) -> None:
+         judge: report.Judge | None = None, earlier: Mapping[str, dict] | None = None,
+         read_binaries=assembled.binaries, binary_reader=None) -> None:
     """`case` compiled into `record` (`_compiled`) and its Mosaic GPU kernels read (`mosaic_kernels`) as JAX's
     CUDA `build` assembles them: its launches certified as this process's compiler certifies them, or, given
     a `judge`, as it remakes their kernels (`report.judging`, a build's `_Rebuilt`), its derivations stepping
@@ -1030,7 +1036,8 @@ def _run(case, generation: str, record: dict, build: str, *,
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
           tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
-        _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
+        _compiled(case, generation, record, directory, earlier=earlier, judge=judge,
+                  read_binaries=read_binaries, binary_reader=binary_reader)
         # Its certifications' PTX as they lowered, its program's as it compiled, each its own modules'.
         _read_printed(Path(directory, "compiling").glob("*.ptx"), record.get("modules") or {})
         kernels = mosaic_kernels(record, judge)
