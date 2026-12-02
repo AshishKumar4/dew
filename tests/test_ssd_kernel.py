@@ -1144,28 +1144,44 @@ def test_turned_tpu_carry_read_stays_in_range_at_reset_and_live_decay():
                                      beta=zeros3, state=state, turn=turn0)
     (out_l, fin_l), grads_l = jax.jit(with_gradients(
         lambda given_op: chunk_on("tpu", hooks, given_op, chunk_size=64)))(op_live, cot)
-    np.testing.assert_allclose(float(out_l[0, 0, 0, 0]), np.float32(2.0 ** 126), rtol=1e-6)
+    assert float(out_l[0, 0, 0, 0]) == float(np.float32(2.0 ** 126)), out_l[0, 0, 0, 0]
     assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out_l, fin_l, grads_l)))
 
 
 def test_turned_tpu_underflowing_live_carry_decay_matches_tokenwise():
-    """On a 64-token turned chunk with incoming `2^90` on an unturned lane and three `-40` log decays
-    followed by zeros, each step's decay is normal and `2^90 * exp(-120) ~= 2^-83` stays normal in final
-    state, readout, and gradients rather than underflowing to zero (row 9660)."""
+    """On a 64-token turned chunk with incoming `~2^90` on unturned lanes and three `~-40` log decays
+    followed by zeros, each step's decay is normal and `~2^90 * exp(-120) ~= 2^-83` stays normal in final
+    state, readout, and gradients on par with the portable scan from float64 (row 9660)."""
     from test_recurrence_chunk import chunk_on
 
-    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
+    hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0, turns=4)
     incoming = np.float32(2.0 ** 90)
-    state = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8, 0].set(incoming)
-    query = zeros4.at[0, 3, 0, 8].set(1.0)
-    log_decay = zeros3.at[0, :3, 0].set(-40.0)
-    op = recurrence_chunk.Chunk(query, zeros4, zeros4, log_decay=log_decay, beta=zeros3, state=state,
-                                turn=turn0)
-    cot = (jnp.ones_like(zeros4), jnp.ones((1, 1, 16, 16), jnp.float32))
-    (out, final), grads = jax.jit(with_gradients(
-        lambda given_op: chunk_on("tpu", hooks, given_op, chunk_size=64)))(op, cot)
-    expected = float(np.float64(incoming) * np.exp(-120.0))
-    np.testing.assert_allclose(float(final[0, 0, 8, 0]), expected, rtol=1e-5)
-    np.testing.assert_allclose(float(out[0, 3, 0, 0]), expected, rtol=1e-5)
-    np.testing.assert_allclose(float(grads.log_decay[0, 0, 0]), 2.0 * expected, rtol=1e-5)
-    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out, final, grads)))
+
+    def draw(seed: int):
+        rng = np.random.default_rng([9660, 7940, seed])
+        zeros4 = np.zeros((1, 64, 1, 16), np.float32)
+        zeros3 = np.zeros((1, 64, 1), np.float32)
+        turn0 = np.zeros((1, 64, 1, 4), np.float32)
+        st = np.zeros((1, 1, 16, 16), np.float32)
+        st[0, 0, 8:, :] = incoming * rng.uniform(1.0, 2.0, size=(8, 16)).astype(np.float32)
+        q = np.zeros((1, 64, 1, 16), np.float32)
+        q[0, 3:, 0, 8:] = rng.uniform(1.0, 2.0, size=(61, 8)).astype(np.float32)
+        g = np.zeros((1, 64, 1), np.float32)
+        g[0, :3, 0] = (np.round(rng.uniform(-41.0, -39.0, size=3) * 1024.0) / 1024.0).astype(np.float32)
+        op = recurrence_chunk.Chunk(jnp.asarray(q), jnp.asarray(zeros4), jnp.asarray(zeros4),
+                                    log_decay=jnp.asarray(g), beta=jnp.asarray(zeros3),
+                                    state=jnp.asarray(st), turn=jnp.asarray(turn0))
+        cot_y = jnp.asarray(rng.uniform(0.5, 1.5, size=(1, 64, 1, 16)).astype(np.float32))
+        cot_s = jnp.asarray((incoming * rng.uniform(0.5, 1.5, size=(1, 1, 16, 16))).astype(np.float32))
+        return (op, (cot_y, cot_s))
+
+    def run_on(backend: str):
+        evaluated = with_gradients(lambda op: chunk_on(backend, hooks, op, chunk_size=64))
+
+        def wrapped(op, cot):
+            (out, final), grads = evaluated(op, cot)
+            return {"out": out[:, 3:], "final": final[:, :, 8:], "dg": grads.log_decay[:, :3],
+                    "dq": grads.query[:, 3:, :, 8:], "dstate": grads.state[:, :, 8:]}
+        return without_ynn(wrapped)
+
+    assert_as_exact(run_on("tpu"), run_on("xla"), draw, "turned TPU underflowing live carry decay", seeds=8)
