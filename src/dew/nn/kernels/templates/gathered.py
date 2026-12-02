@@ -281,6 +281,20 @@ def row_copies(source, rows, slot, *, swizzle: int) -> None:
 
 
 @dataclasses.dataclass(frozen=True)
+class WaitGroup:
+    """The thread's cp.async groups but the latest `pending` landed (`plgpu.inline_mgpu`'s body): what
+    `plgpu.wait_gmem_to_smem` waits for, without its warpgroup barrier, where the caller's own barrier past it
+    (a walk's meeting of every consumer, `mosaic_sm80._Walk.landed`) orders every thread's copies before any
+    reads them."""
+
+    pending: int
+
+    def __call__(self, ctx) -> None:
+        del ctx
+        mgpu_nvvm.cp_async_wait_group(self.pending)
+
+
+@dataclasses.dataclass(frozen=True)
 class CommitGroup:
     """`commit_group` as an inlined body of its own type (`plgpu.inline_mgpu`'s function): what a checker
     reads a commit of the thread's open cp.async group from (tests/ring_protocol.py)."""
