@@ -405,16 +405,24 @@ READ_TOKEN = "DEW_XLA_CACHE_READ_TOKEN"
 """The test cache's read-only token, which the plan reads records with (`reusable`): it never writes them."""
 
 
+CLASSES = ("AuthenticAMD-25-17", "AuthenticAMD-26-17", "AuthenticAMD-25-1", "GenuineIntel-6-106")
+"""The CPU classes CI's tasks land on where .armada.json pins none (armada's AMD hosts, the train CI's
+A10s), as `cpu_class` names them: a row green on any of them is reused on any (owner, 2026-12-02: a GPU/TPU
+library's CI is held by no CPU model), each row still recorded under the class it ran on."""
+
+
 def pinned_classes() -> list[str]:
-    """The CPU classes .armada.json pins its tasks to (task.cpu, one or a list), as `cpu_class` names them,
-    which their rows are recorded under, a task's on the class it lands on; none where it pins none, or the
+    """The CPU classes a row's green run is looked up under: those .armada.json pins its tasks to (task.cpu,
+    one or a list), as `cpu_class` names them, else every class CI's tasks land on (CLASSES); none where the
     tasks run on a CUDA lane, whose class (`device_class`) the plan cannot know."""
     config = Path(".armada.json")
     if not config.is_file() or "cuda" in os.environ.get("JAX_PLATFORMS", "").split(","):
         return []
     cpu = json.loads(config.read_text()).get("task", {}).get("cpu")
+    if not cpu:
+        return list(CLASSES)
     return [f"{each['vendor']}-{each['family']}-{each['model']}" for each in
-            ([cpu] if isinstance(cpu, dict) else cpu or [])]
+            ([cpu] if isinstance(cpu, dict) else cpu)]
 
 
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
@@ -557,11 +565,11 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
 
 
 def reused_classes(network: bool = False) -> list[str]:
-    """The classes whose green rows a task on this host reuses: every class the tasks are pinned to, where
-    this host's is one of them, as the plan counted a row green on any of them reusable (`reusable`), so the
-    task holding the files it kept reuses them wherever it lands; else this host's class alone."""
+    """The classes whose green rows a task on this host reuses: every class the plan looked rows up under
+    (`pinned_classes`), as it counted a row green on any of them reusable (`reusable`), so the task holding
+    the files it kept reuses them wherever it lands; this host's class first where it is none of them."""
     own, held = run_keys.device_class(network), pinned_classes()
-    return held if own in held else [own]
+    return held if own in held else [own, *held]
 
 
 def reused(python: str, name: str, split: str, common: str, network: bool = False,
