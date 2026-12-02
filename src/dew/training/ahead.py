@@ -1455,15 +1455,16 @@ class LaterPlans:
 
     @classmethod
     def started[LossT, EffectsT](cls, trainer: Trainer[LossT, EffectsT], loader: Loader,
-                                 partition: DataPartition, batch: Batch, key: Hashable,
+                                 partition: DataPartition | None, batch: Batch, key: Hashable,
                                  state: TrainState) -> LaterPlans | None:
         """The thread planning the later phases of `trainer`'s run of `loader`'s `partition`, begun where
         they hold steps the step of `batch`, its first, whose key is `key`, is not (`later_phases`), over the
-        shapes of `state`, the state its first step returned; None where it plans none."""
+        shapes of `state`, the state its first step returned; None where it plans none, as for a run that
+        reads no share of its own."""
         from dew.batch import PHASE
         from dew.distributed.batches import split_fields
 
-        if (jax.process_count() > 1 or trainer.host_master or trainer.rollout is not None
+        if (partition is None or jax.process_count() > 1 or trainer.host_master or trainer.rollout is not None
                 or trainer.tune_kernels or pgle_runs() or state.inner is not None):
             return None
         phases = later_phases(trainer, loader, partition, int(batch[PHASE].index), key)
