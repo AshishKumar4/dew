@@ -92,22 +92,23 @@ def state_orders(state):
     a training step and a second-order method take."""
     def orders(padded, stacked, along_padded, along_stacked, cotangent):
         def loss(padded, stacked):
-            return jnp.vdot(cotangent, state(padded, stacked)[0])
+            merged_state = state(padded, stacked)
+            return jnp.vdot(cotangent, merged_state[0]), merged_state
 
-        gradient = jax.grad(loss, argnums=(0, 1))
-        return (*state(padded, stacked), *gradient(padded, stacked),
-                *jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked))[1])
+        gradient = jax.grad(loss, argnums=(0, 1), has_aux=True)
+        gradients, changes, merged_state = jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked),
+                                                   has_aux=True)
+        return *merged_state, *gradients, *changes
     return orders
 
 
 def finished_state(merge, spec):
     """`merge`'s state as `_plain_state` gives it: its output finished, normalized, and its total read at the
     slices' largest maximum, the meaning of its maximum and total together, whichever anchor it lands at."""
-    finished = _finished(merge, spec)
-
     def state(padded, stacked):
-        _, maximum, total = merge(padded, stacked)[:3]
-        return finished(padded, stacked), total * jnp.exp((maximum - _top(stacked)) * _rate(spec))
+        partial = algebra.Partial(*merge(padded, stacked))
+        output = algebra.finish(spec, partial, initial=True, normalized=True)[0]
+        return output, partial.total * jnp.exp((partial.m - _top(stacked)) * _rate(spec))
     return state
 
 
