@@ -505,20 +505,20 @@ def test_executable_binaries_skips_discarded_disassembly_only_under_full_rebuilt
         del mod, generation, build
         return kc.Assembly(kc.Assembled(132, 0, ()), rebuilt_out[0], "")
 
-    monkeypatch.setattr(assembled, "binaries", fake_binaries)
-    monkeypatch.setattr(kc, "_assembly", fake_assembly)
     monkeypatch.setitem(kc.PTX, module, "// ptx")
 
     # 1. Host judge (_Bound / None) always decodes the original executable.
     for judge in (None, kc._Bound()):
         calls.clear()
-        out = kc._executable_binaries(object(), modules, judge)
+        out = kc._executable_binaries(object(), modules, judge, read_binaries=fake_binaries,
+                                      rebuild=fake_assembly)
         assert calls == [True] and out == [dataclasses.asdict(mosaic_dec)]
 
     # 2. _Rebuilt supplying every Mosaic GPU kernel skips decoded=True completely.
     calls.clear()
     rebuilt_judge = kc._Rebuilt("cuda13", "sm90")
-    out = kc._executable_binaries(object(), modules, rebuilt_judge)
+    out = kc._executable_binaries(object(), modules, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
     assert calls == [False]
     assert out == [dataclasses.asdict(dataclasses.replace(
         rebuilt_bin, kernel=mosaic_raw.kernel, launch=mosaic_raw.launch, caller=mosaic_raw.caller,
@@ -527,29 +527,32 @@ def test_executable_binaries_skips_discarded_disassembly_only_under_full_rebuilt
     # 3. Mixed Mosaic+Triton falls back to decoded=True so the Triton binary keeps its disassembly.
     calls.clear()
     pair[:] = [(mosaic_raw, mosaic_dec), (triton_raw, triton_dec)]
-    out = kc._executable_binaries(object(), modules, rebuilt_judge)
+    out = kc._executable_binaries(object(), modules, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
     assert calls == [False, True]
     assert out == [dataclasses.asdict(mosaic_dec), dataclasses.asdict(triton_dec)]
 
     # 4. Unjudged Mosaic kernel (module missing from PTX) falls back to decoded=True.
     calls.clear()
     pair[:] = [(mosaic_raw, mosaic_dec)]
-    out = kc._executable_binaries(object(), {}, rebuilt_judge)
+    out = kc._executable_binaries(object(), {}, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
     assert calls == [False, True] and out == [dataclasses.asdict(mosaic_dec)]
 
-    # 5. Rejected Mosaic kernel (_assembly returns binary=None) falls back to decoded=True.
+    # 5. Rejected Mosaic kernel (rebuild returns binary=None) falls back to decoded=True.
     calls.clear()
     rebuilt_out[0] = None
-    out = kc._executable_binaries(object(), modules, rebuilt_judge)
+    out = kc._executable_binaries(object(), modules, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
     assert calls == [False, True] and out == [dataclasses.asdict(mosaic_dec)]
 
 
 @lowers("sm90")
-def test_rebuilt_judge_skips_host_disassembly_with_identical_judgment(monkeypatch):
+def test_rebuilt_judge_skips_host_disassembly_with_identical_judgment():
     """Running a Mosaic GPU case under a non-host CUDA build (`_Rebuilt`) skips `decoded=True` on the host
     executable while producing the exact same kernel reports, failures, spills, spill roles, unjudged,
-    rejected, and unqualified judgments as decoding the host executable first; a Triton case under the same
-    build keeps `decoded=True` so its disassembly (`uses_tmem`, registers, spills) is preserved."""
+    rejected, and unqualified judgments as decoding the host executable first; a mixed Mosaic+Triton case
+    under the same build keeps `decoded=True` so its Triton disassembly (`uses_tmem`) is preserved."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
 
@@ -560,26 +563,22 @@ def test_rebuilt_judge_skips_host_disassembly_with_identical_judgment(monkeypatc
     shapes = (jax.ShapeDtypeStruct((64, 128), jnp.float16), jax.ShapeDtypeStruct((128, 128), jnp.float16))
     mosaic_case = KernelCase("register_bound", lambda: (_register_bound_product(128), shapes))
 
-    real_binaries = assembled.binaries
     decoded_calls: list[bool] = []
 
     def spy_binaries(executable, *, decoded: bool = False, spills: bool = False):
         decoded_calls.append(decoded)
-        return real_binaries(executable, decoded=decoded, spills=spills)
+        return assembled.binaries(executable, decoded=decoded, spills=spills)
 
     # Run 1: optimized _Rebuilt path (must skip decoded=True on the host executable).
-    monkeypatch.setattr(assembled, "binaries", spy_binaries)
-    (optimized,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,))
+    (optimized,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,), read_binaries=spy_binaries)
     assert decoded_calls and all(not flag for flag in decoded_calls), decoded_calls
 
     # Run 2: force decoded=True on the host executable and compare every judgment field.
-    def forced_decoded(executable, modules, judge):
+    def forced_decoded(executable, modules, judge, *, read_binaries=assembled.binaries):
         del modules, judge
-        return [dataclasses.asdict(found) for found in real_binaries(executable, decoded=True)]
+        return [dataclasses.asdict(found) for found in read_binaries(executable, decoded=True)]
 
-    monkeypatch.setattr(assembled, "binaries", real_binaries)
-    monkeypatch.setattr(kc, "_executable_binaries", forced_decoded)
-    (reference,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,))
+    (reference,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,), binary_reader=forced_decoded)
 
     for field in ("kernels", "unjudged", "rejected", "unqualified"):
         assert optimized[field] == reference[field], (field, optimized[field], reference[field])
@@ -588,10 +587,8 @@ def test_rebuilt_judge_skips_host_disassembly_with_identical_judgment(monkeypatc
     assert kc.spill_roles([optimized]) == kc.spill_roles([reference])
 
     # Run 3: mixed Mosaic + Triton executable under _Rebuilt must still decode the original binaries so the
-    # Triton kernel preserves its disassembly (uses_tmem is False, not None) and matches forced decoded=True.
-    monkeypatch.undo()
+    # Triton kernel preserves its disassembly (uses_tmem is False, not None).
     decoded_calls.clear()
-    monkeypatch.setattr(assembled, "binaries", spy_binaries)
 
     def doubled(x_ref, o_ref):
         o_ref[...] = x_ref[...] * 2
@@ -605,7 +602,7 @@ def test_rebuilt_judge_skips_host_disassembly_with_identical_judgment(monkeypatc
         return product(a, b), doubling(vec)
 
     mixed_case = KernelCase("mixed_mosaic_triton", lambda: (mixed, (*shapes, row)))
-    (mixed_run,) = kc._compiled_here([mixed_case], "sm90", builds=(other,))
+    (mixed_run,) = kc._compiled_here([mixed_case], "sm90", builds=(other,), read_binaries=spy_binaries)
     assert True in decoded_calls, decoded_calls
     triton_bins = [binary for binary in mixed_run["binaries"] if binary["kind"] == "triton"]
     assert triton_bins and all(binary["uses_tmem"] is False for binary in triton_bins), triton_bins
