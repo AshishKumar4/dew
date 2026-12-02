@@ -382,3 +382,30 @@ def test_an_exact_zero_decay_is_differentiated_finite():
     out, *grads = jax.jit(rule)(q, k, v, log_decay, beta, mu, state, cotangent)
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves((out, grads)))
     np.testing.assert_array_equal(np.asarray(grads[3][:, [3, 7, 11]]), 0.0)
+
+
+def test_tied_bf16_gqa_key_gradient_sums_write_and_erase_in_work_before_rounding():
+    """With tied erase and bf16 GQA (`Hk < Hv`), `recurrence_coupled.chunked` widens `key` once and shares
+    it between the write and erase paths so both gradients join in fp32 before casting once to bf16: on one
+    token with `k = 1`, entering memories `(0, 2^-9)`, values `(-1, 2^-8)`, and final-momentum cotangents
+    `(1 + 3*2^-9, 1)`, the exact key gradient is `1 + 3*2^-9`, which rounds to `1 + 2^-7` in bf16 (where
+    widening write and erase separately cast `1 + 2^-8` to `1` first)."""
+    hooks = recurrence.Hooks(decay='scalar', coupled='momentum', write_bound=1.0, scale=1.0)
+    query = jnp.zeros((1, 1, 1, 1), jnp.bfloat16)
+    key = jnp.ones((1, 1, 1, 1), jnp.bfloat16)
+    value = jnp.asarray([-1.0, 2.0 ** -8], jnp.bfloat16).reshape(1, 1, 2, 1)
+    log_decay = jnp.zeros((1, 1, 2), jnp.float32)
+    beta = jnp.zeros((1, 1, 2), jnp.float32)
+    momentum_decay = jnp.zeros((1, 1, 2), jnp.float32)
+    state = jnp.zeros((1, 2, 2, 1, 1), jnp.float32).at[0, 1, 0, 0, 0].set(2.0 ** -9)
+    d_final = jnp.zeros_like(state).at[0, 0, 1, 0, 0].set(1.0 + 3.0 * 2.0 ** -9).at[0, 1, 1, 0, 0].set(1.0)
+
+    def loss(k):
+        given = Chunk(query, k, value, log_decay=log_decay, beta=beta, momentum_decay=momentum_decay,
+                      state=state)
+        _, final = chunk(hooks, given, chunk_size=CHUNK)
+        return jnp.sum(final * d_final)
+
+    dk = jax.jit(jax.grad(loss))(key)
+    assert dk.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(dk), np.asarray(jnp.bfloat16(1.0 + 2.0 ** -7)).reshape(dk.shape))

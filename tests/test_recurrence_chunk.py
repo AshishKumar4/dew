@@ -302,8 +302,6 @@ def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
     operands are taken as JAX arrays: a float64 truth's first call runs on the gate's widened host arrays,
     which the scan's traced token can't index."""
     operands = jax.tree.map(jnp.asarray, operands)
-    group = operands.value.shape[2] // operands.query.shape[2]
-    query, key = (jnp.repeat(x, group, axis=2) for x in (operands.query, operands.key))
     work = jnp.promote_types(operands.value.dtype, jnp.float32)
     state = operands.state.astype(work)
     rows, length = operands.query.shape[:2]
@@ -315,7 +313,7 @@ def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
             return x
         return x.reshape(rows, length, hooks.substeps, *x.shape[2:])
 
-    key, value, beta = by_token(key), by_token(operands.value), by_token(operands.beta)
+    key, value, beta = by_token(operands.key), by_token(operands.value), by_token(operands.beta)
 
     def one_token(state, t):
         state = jnp.where(starts[:, t, None, None, None], 0.0, state)
@@ -323,7 +321,7 @@ def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
             return None if x is None else x[:, t]
 
         token = recurrence.Step(
-            state, query=query[:, t], key=key[:, t], value=value[:, t],
+            state, query=operands.query[:, t], key=key[:, t], value=value[:, t],
             log_decay=at(operands.log_decay), gate=at(operands.gate), log_a=operands.log_a,
             bias=operands.bias, beta=at(beta), skip=operands.skip, z=at(operands.z),
             weight=operands.weight, rate=operands.rate, own=operands.own, turn=at(operands.turn),
@@ -1483,9 +1481,10 @@ def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH):
 def entry_write(operands, row: int, document: int):
     """The entry write `operands` give a row's document (`Chunk.entry_key`), `[Hv, Dk, Dv]`: its weight
     times its terms' summed outer products, each key head's keys read by its value heads."""
+    work = jnp.promote_types(operands.entry_value.dtype, jnp.float32)
     group = operands.entry_value.shape[3] // operands.entry_key.shape[3]
-    key = jnp.repeat(operands.entry_key[row, document], group, axis=1)
-    written = jnp.einsum('rhk,rhv->hkv', key, operands.entry_value[row, document])
+    key = jnp.repeat(operands.entry_key[row, document].astype(work), group, axis=1)
+    written = jnp.einsum('rhk,rhv->hkv', key, operands.entry_value[row, document].astype(work))
     return operands.entry_weight[row, document][:, None, None] * written
 
 
