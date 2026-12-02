@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TypeGuard
 
 import jax
@@ -507,8 +507,10 @@ def _split(variables: Variables, groups: Sequence[ProjectionGroup],
     for group in groups:
         node = _node(split, "params", group.path)
         packed = {field: parts(leaf, group.widths) for field, leaf in node.pop(group.packed).items()}
+        # A member's node may hold leaves of its own beside the packed kernel (an adapter's factors).
         for index, projection in enumerate(group.members):
-            node[projection] = {field: members[index] for field, members in packed.items()}
+            node[projection] = {**node.get(projection, {}),
+                                **{field: members[index] for field, members in packed.items()}}
         quantized = _node(split, QUANTIZATION, group.path)
         if group.packed in quantized:
             scale = quantized.pop(group.packed)
@@ -527,7 +529,7 @@ def packed_layout(model: nn.Module, variables: Variables) -> tuple[tuple[Project
         jax.ShapeDtypeStruct((*leaf.shape[:-1], width), leaf.dtype) for width in widths])
 
 
-def unpacked(model: nn.Module, variables: Variables) -> Variables:
+def unpacked(model: nn.Module, variables: Variables, *, mixed: bool = False) -> Variables:
     """`variables` as training and an export read them, the model's own tree: each group they hold
     packed (a loaded task's serving layout) split back into its members (`_split`), on the host one
     group at a time, so the devices hold no second copy. A leaf this process holds on one of its
@@ -538,7 +540,10 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
     packed kernel's columns quantized as they were, but where rules that quantize activations select
     the packed site and not its members alike: a member's product would then find no rule and no
     activation recipe its kernel records (`dew.quantization`'s serving provider), so the group stays
-    as the rules name it. A tree that holds no group to split is returned as it is."""
+    as the rules name it. With `mixed`, only the groups a split packed over members trained apart
+    (`PACKED_FROZEN`'s flags) split, so a split of the tree trains each member as the flags say: an
+    adapter's base over such a tree (`dew.lora`). A tree that holds no group to split is returned as it
+    is."""
     from dew.nn.backbones.layer_names import StoredRow
     from dew.quantization import PackedDecode, split_columns
 
@@ -551,6 +556,10 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
         return plain or spec is None or spec.weight_only or _selected_alike(spec, group, sites)
 
     groups = tuple(group for group, sites in _held_sites(model, whole) if splits(group, sites))
+    if mixed:
+        flagged = _flagged(variables)
+        groups = tuple(group for group in groups
+                       if any(under(PACKED_FROZEN, *group.path, group.packed)(path) for path in flagged))
     if not groups:
         return variables
     # A packed leaf an export reads as a bank's row (`stored_layers`), or decodes as it reads it
@@ -566,18 +575,78 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
     return freeze(split) if isinstance(variables, FrozenDict) else split
 
 
-def model_tree(model: nn.Module, variables: Variables, *, banks: bool = False) -> Variables:
+def targeted_groups(model: nn.Module, variables: Variables, targeted: Collection[tuple[str, ...]],
+                    held_in: Variables | None = None,
+                    planned_from: Variables | None = None) -> tuple[ProjectionGroup, ...]:
+    """The packed groups of `variables`, a store held a layer at a time or as the scan reads it (a loaded
+    task's), that a target names a member of (`targeted`, module paths under `params`): each group the
+    model's own layers hold (`stored_layers`, read off the store's shapes alone) at the place `held_in`
+    (the store as a call reads it, some runs read onto their layers: `layer_names.cut_runs`; the store by
+    default) holds its packed node, the layer's own (`layers_3/mlp`) or, where a run stacked by stage holds
+    the layer, the run's (`stages/layers_2_5/mlp`), whose every row a group of one width splits alike; the
+    same packed leaf named by two layers' groups (one run's) is one group, and two packed leaves at one place
+    two (each keyed by its place and its packed name); its runs planned from `planned_from`
+    where given (`layer_names.stored_layers`). What an adapter's call splits within it
+    (`split_held_groups`)."""
+    from dew.nn.backbones.layer_names import group_layers, stored_layers
+
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), thaw(variables))
+    layered = jax.eval_shape(functools.partial(stored_layers, model, planned_from=planned_from), shapes)
+    held: dict[tuple[tuple[str, ...], str], ProjectionGroup] = {}
+    params = thaw(variables if held_in is None else held_in).get("params", {})
+    for group, _ in _held_sites(model, layered):
+        if not any(("params", *group.path, member) in targeted for member in group.members):
+            continue
+        at = next((index for index, key in enumerate(group.path) if len(group_layers(key) or ()) == 1), None)
+        places = [group.path]
+        held_layers = None if at is None else group_layers(group.path[at])
+        if at is not None and held_layers is not None:
+            layer, below = held_layers[0], group.path[at + 1:]
+            staged = _held_node(params, (*group.path[:at], "stages")) or {}
+            places += [(*group.path[:at], "stages", name, *below) for name in staged
+                       if layer in (group_layers(name) or ())]
+        for place in places:
+            node = _held_node(params, place)
+            if node is not None and isinstance(node.get(group.packed), Mapping):
+                held.setdefault((place, group.packed), dataclasses.replace(group, path=place))
+                break
+    return tuple(held.values())
+
+
+def _held_node(tree: Mapping, path: Sequence[str]) -> Mapping | None:
+    """The node of `tree` at `path`, None where it holds none."""
+    node: object = tree
+    for name in path:
+        node = node.get(name) if isinstance(node, Mapping) else None
+    return node if isinstance(node, Mapping) else None
+
+
+def split_held_groups(variables: Variables, groups: Sequence[ProjectionGroup]) -> Variables:
+    """`variables` with each of `groups` split into its members where it lies (`targeted_groups`), each
+    member's node joined by what the store holds of it apart (an adapter's factors), its leaves the packed
+    ones' columns (`dew.quantization.split_columns`): traced, slices a program holds while it runs."""
+    from dew.quantization import split_columns
+
+    if not groups:
+        return variables
+    return _split(thaw(variables), groups, lambda leaf, widths: split_columns(leaf, widths))
+
+
+def model_tree(model: nn.Module, variables: Variables, *, banks: bool = False,
+               planned_from: Variables | None = None) -> Variables:
     """`variables` as the model's own tree, a trainer's split of it kept: each layer's weights under its own
     name (`layer_names.stored_layers`) and each group held packed split into its members (`unpacked`). What a
     reader by the model's own names reads of a loaded task's store, which holds each run its decode scans
-    stacked by stage and its groups packed (`staged_owned`, `packed_owned`, row 14219): an adapter's
-    bindings and base (`dew.lora`), a check of the weights a load holds (train 1536: a task's store read by
-    its layers' names after theme 96 stacked it), and, with `banks`, an export's tensors, a banked store's
-    runs read home a row at a time as they are written (`dew.interop.pretrained.Pretrained.export`). A tree
-    held so already is itself."""
+    stacked by stage and its groups packed (`staged_owned`, `packed_owned`, row 14219): the shapes an adapter
+    binds by (`dew.lora.layer_shapes`), a check of the weights a load holds (train 1536: a task's store read
+    by its layers' names after theme 96 stacked it), and, with `banks`, an export's tensors, a banked store's
+    runs and a stage-stacked one's read home a row at a time as they are written, a packed row split as it
+    is read (`StoredRow.split`), so no run is held whole beside the store (row 14348;
+    `dew.interop.pretrained.Pretrained.export`). A tree held so already is itself."""
     from dew.nn.backbones.layer_names import stored_layers
 
-    return unpacked(model, stored_layers(model, variables, banks=banks))
+    layered = stored_layers(model, variables, banks=banks, lazily=banks, planned_from=planned_from)
+    return unpacked(model, layered)
 
 
 def inference_projections(model: nn.Module, variables: Variables) -> Variables:
