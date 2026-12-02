@@ -287,21 +287,26 @@ def _direct_control(layer, *, interpret_on_cpu: bool):
     ids=["bare", "bare-grouped", "bare-transposed-rhs", "dense-kernel-gradient", "grouped-kernel-gradient",
          "dense-kernel-gradient-plus-bias"],
 )
-def test_direct_product_regions_trace_and_launch_once(layer, monkeypatch):
+def test_direct_product_regions_trace_and_launch_once(layer):
     """Bare products and kernel gradients bypass `fused_gemm.fused` and `fused_gemm.product`:
     `fusion.analyzed` delegates to `fused_gemm.analysis` with routes, launches and weighed decisions
-    isolated, and cold and warm rewritten traces match the typed observations of the corresponding direct
-    `gemm.gemm` / `gemm.gemm_t` control under identical shapes and forcing."""
+    isolated, `fusion._fusing` builds a replay without touching `fused_gemm`, and cold and warm rewritten
+    traces match the typed observations of the corresponding direct `gemm.gemm` / `gemm.gemm_t` control
+    under identical shapes and forcing."""
     from dew.algebra import fusion
-    from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    class _ForbiddenFuser:
+        def fused(self, *args, **kwargs):
+            raise AssertionError(f"direct region must bypass fused_gemm.fused: {args[:1]}, {kwargs}")
+
+        def product(self, *args, **kwargs):
+            raise AssertionError(f"direct region must bypass fused_gemm.product: {args[:1]}, {kwargs}")
 
     def observed(fn, *args):
         with generation.routes() as routes, tuning.seen() as launches, grouped_matmul.weighed() as decisions:
             jax.jit(fn).trace(*args)
         return routes, [obs.op for obs in launches], [name for _, name in decisions]
-
-    def forbid_fuser(*args, **kwargs):
-        raise AssertionError(f"direct region must bypass fused_gemm: {args[:1]}, {kwargs}")
 
     shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16),
               jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
@@ -314,16 +319,21 @@ def test_direct_product_regions_trace_and_launch_once(layer, monkeypatch):
     traced_jaxpr = jax.make_jaxpr(layer)(*shapes).jaxpr
     index = fusion.Index(traced_jaxpr)
     (region,) = fusion.regions(index)
+    region_shapes = tuple(fusion.typed(var.aval) for var in region.inputs)
 
-    monkeypatch.setattr(fused_gemm, "fused", forbid_fuser)
-    monkeypatch.setattr(fused_gemm, "product", forbid_fuser)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         assumed = generation.assumption()
         control = _direct_control(layer, interpret_on_cpu=assumed is not None and assumed.interpreted)
-        control_routes, _, _ = observed(control, *shapes)
+        control_routes, control_ops, control_weighed = observed(control, *shapes)
         cold_routes, cold_ops, cold_weighed = observed(control, *cold_shapes)
         assert cold_routes and all(route.choice == "grouped_matmul" and route.kernel == "mosaic"
                                    for route in cold_routes), cold_routes
+
+        direct_call = fusion._fusing(traced_jaxpr, region, _ForbiddenFuser())
+        direct_routes, direct_ops, direct_weighed = observed(direct_call, *region_shapes)
+        assert direct_routes == control_routes, (direct_routes, control_routes)
+        assert direct_ops == control_ops, (direct_ops, control_ops)
+        assert direct_weighed == control_weighed, (direct_weighed, control_weighed)
 
         with (generation.chosen(gemm_epilogue="fused", gemm_prologue="fused"),
               generation.routes() as leaked, tuning.seen() as analyzed_launches,
