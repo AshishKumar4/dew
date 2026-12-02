@@ -52,6 +52,7 @@ from dew.nn.kernels.templates import attention as template, attention_route
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import Numerics
 
+
 @pytest.mark.parametrize(("device", "dense_route", "decode_route"), [
     (("gfx942", "rocm", "gfx942"), 'template', 'xla'),
     (("gfx942", "gpu", "gfx942"), 'template', 'xla'),
