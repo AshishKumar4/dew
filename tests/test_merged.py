@@ -106,17 +106,14 @@ def finished_state(merge, spec):
     """`merge`'s state as `_plain_state` gives it: its output finished, normalized, and its total read at the
     slices' largest maximum, the meaning of its maximum and total together, whichever anchor it lands at."""
     def state(padded, stacked):
-        partial = algebra.Partial(*merge(padded, stacked))
+        output = _finished(spec, partial)
         output = algebra.finish(spec, partial, initial=True, normalized=True)[0]
         return output, partial.total * jnp.exp((partial.m - _top(stacked)) * _rate(spec))
     return state
 
-
-def _finished(merge, spec):
-    """`merge`'s finished output, normalized (`attention_algebra.finish`)."""
-    def finished(padded, stacked):
-        return algebra.finish(spec, algebra.Partial(*merge(padded, stacked)), initial=True,
-                              normalized=True)[0]
+def _finished(spec, partial):
+    """The normalized output of an already merged state."""
+    return algebra.finish(spec, partial, initial=True, normalized=True)[0]
     return finished
 
 
@@ -144,7 +141,10 @@ def test_a_padded_merges_gradient_along_one_operand_alone_is_on_par(form, argnum
                 padded, stacked)
         return pullback
 
-    assert_as_exact(jax.jit(alone(_finished(ours, spec))), as_given(alone(_plain(spec))), _drawn,
+    def finished(padded, stacked):
+        return _finished(spec, algebra.Partial(*ours(padded, stacked)))
+
+    assert_as_exact(jax.jit(alone(finished)), as_given(alone(_plain(spec))), _drawn,
                     f"a padded merge's pullback along one operand, {form}", seeds=MERGE_SEEDS)
 
 

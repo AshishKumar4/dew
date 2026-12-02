@@ -1702,25 +1702,28 @@ def test_a_decode_step_with_output_hooks_compiles_spill_free(generation_name, st
     no config of the one-slice launch it never runs."""
     from fla_gdn_support import KernelCase
     from jax.core import ShapedArray
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     from dew.nn import programs
     from dew.nn.kernels.templates import merged
 
     call, operands, merged_mod = _hooked_step(step)
 
-    def check_trace(traced):
-        merges = [eq for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive is merged.merged_padded_p]
-        if merged_mod is not None:
-            assert len(merges) == 1 and merges[0].params.get("output_mod") is merged_mod, merges
-        if step.startswith("single-"):
-            padded = merges[0].invars[0].aval
-            assert isinstance(padded, ShapedArray) and padded.shape[1] == 1
+    def trace_evidence(traced):
+        return [(eq.params.get("output_mod") is merged_mod, eq.invars[0].aval.shape[1]
+                 if isinstance(eq.invars[0].aval, ShapedArray) else None)
+                for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive is merged.merged_padded_p]
 
     with generation.assumed(generation_name):
-        case = KernelCase(step, lambda: (call, operands), check_trace=check_trace)
+        case = KernelCase(step, lambda: (call, operands), trace_evidence=trace_evidence)
         found = compile_mosaic_kernels([case], generation_name)
     assert found and not (failed := mosaic_failures(found)), "\n".join(failed)
+    for run in runs(found):
+        merges = run["trace_evidence"]
+        if merged_mod is not None:
+            assert len(merges) == 1 and merges[0][0], (run["build"], merges)
+        if step.startswith("single-"):
+            assert merges[0][1] == 1, (run["build"], merges)
     if step == "split":
         # A split plan certifies its split walks alone (`_split` the last of a walk kernel's suffixes, a
         # scaled or natural one's too), no config of the one-slice launch it never runs.
