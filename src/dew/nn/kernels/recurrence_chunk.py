@@ -367,6 +367,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
         firsts = forked.firsts
         max_segments = firsts.shape[1]
     readout = hooks.reads == 'after' and not hooks.own_weight
+    before = hooks.reads == 'before' and not hooks.own_weight and hooks.decay != 'vector'
     # A readout apart from its token's own write (Mamba-3's) the template forms under a decay a head or none
     # without the delta rule (`mainloop.Call.apart`); any other the portable math takes, as the decayed
     # query's read of the state entering the token, `(g q)^T S`, exactly the state after the update less
@@ -380,7 +381,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
         out, final = _on_kernels(hooks, given, (query, key, value, g, beta, state, starts, firsts), forked,
                                  erase=(erase_left, correction), max_segments=max_segments, scale=scale,
                                  chunk_size=chunk_size, work=work, dtype=dtype, readout=readout, apart=apart,
-                                 normed=hooks.output if stride == 1 else None)
+                                 before=before, normed=hooks.output if stride == 1 else None)
         if hooks.output is not None and stride == 1:
             return out, final
     # A token's output its last laid token's (`_laid`); the epilogue in work, the output rounded once.
@@ -389,7 +390,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
 
 
 def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, erase: tuple, max_segments,
-                scale, chunk_size: int, work, dtype, readout: bool, apart: int,
+                scale, chunk_size: int, work, dtype, readout: bool, apart: int, before: bool,
                 normed: norms.OutputNorm | None):
     """`chunk`'s recurrence on the kernel the delta rule's selector gives each product (`GATED_DELTA`), over
     its `laid` operands `(query, key, value, g, beta, state, starts, firsts)`: the forms its kernels do not
@@ -421,8 +422,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     # Without the delta rule the template takes the skip, its output wide where an epilogue or the caller
     # reads it so (`chunk_forward.forward`).
     fused_wide = wide_out if hooks.delta else epilogue
-    forms = {"max_segments": max_segments, "scale": scale, "rounded": rounded, "values_gated": values_gated,
-             "unit_pairs": unit_pairs, "decay_bound": decay_bound}
+    forms = {"max_segments": max_segments, "scale": scale, "rounded": rounded, "before": before,
+             "values_gated": values_gated, "unit_pairs": unit_pairs, "decay_bound": decay_bound}
 
     def product_kernel(product: str, *, decayed: bool = True, **fused) -> str:
         # A forward's or a training's epilogue in the template's output launch (`fused`: its norm, gate and
@@ -431,11 +432,10 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                            wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
                            forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
                            decay_grad=decayed, skip=None if hooks.delta else skip, rounded=rounded,
-                           firsts=firsts, readout=readout, apart=apart, values_gated=values_gated,
-                           unit_pairs=unit_pairs, decay_bound=decay_bound, turns=hooks.turns,
-                           turn=given.get('turn'), transition=transition, reads=reads,
-                           chunk_size=chunk_size, report=not fused,
-                           **fused)
+                           firsts=firsts, readout=readout, apart=apart, before=before,
+                           values_gated=values_gated, unit_pairs=unit_pairs, decay_bound=decay_bound,
+                           turns=hooks.turns, turn=given.get('turn'), transition=transition, reads=reads,
+                           chunk_size=chunk_size, report=not fused, **fused)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
             erase_left, *walked, decayed: bool = True, **fused):
@@ -600,11 +600,10 @@ class PortCase:
     'forward' where no gradient is taken, 'training' where one is, `_per_product`), and the recurrence's
     form: whether it is the delta rule (`delta`) and decays (`decayed`), the largest entry of its chunk
     inverse the form proves (`bound`, `recurrence.Hooks.inverse_bound`; None where it proves none), whether
-    its decay is a key dimension's
-    (`per_key`), whether its documents enter earlier documents' finals (`forked`, `Chunk.loads`), and
-    whether its readout reads the state after its token's update alone (`readout`: `Hooks.reads` 'after'
-    and no `Hooks.own_weight`) or after it less its group's writes (`apart`, the group's tokens: 'apart',
-    which the template forms and no port's kernels do; zero where it does not), the key pairs its state
+    its decay is a key dimension's (`per_key`), whether its documents enter earlier documents' finals
+    (`forked`, `Chunk.loads`), whether its readout reads the state after its token's update (`readout`),
+    before it (`before`: 'before' under scalar or no decay without `own_weight`), or apart from its group's
+    writes (`apart`), the key pairs its state
     turns (`turns`, `Hooks.turns`), and whether its transition is other than the delta rule's own beside a
     decay along the keys (`transition`: `Hooks.erase` past 'tied', or `Hooks.value_decay`), and whether its
     keys erase along reads of their own (`reads`: `Hooks.erase` 'read' under a decay a head, the template's
@@ -628,6 +627,7 @@ class PortCase:
     forked: bool = False
     readout: bool = True
     apart: int = 0
+    before: bool = False
     turns: int = 0
     transition: bool = False
     reads: bool = False
@@ -642,7 +642,7 @@ class PortCase:
         on, never its family's others (docs/design/kernel-templates.md: one family's generations part in
         speed against their references), the owner's rule (PLAN's Priorities: the fastest measured route
         remains until the template catches up)."""
-        if self.transition or self.reads:
+        if self.transition or self.reads or self.before:
             # A transition of its own, or an erase along reads of its own, no receipt's workload
             # (`TRANSITION_HANDOFF`, `READS_HANDOFF`).
             return self.device, None
@@ -683,19 +683,15 @@ _PORT_PRECISION = ("a product precision the run declares that the port's product
                    "narrows 16-bit ones")
 
 
-READOUT_HANDOFF = ("a readout of the state entering its token, weighing its token's own write "
-                   "(`recurrence.Hooks.reads`, `Hooks.own_weight`: RWKV6's), or apart from its group's "
-                   "writes (Mamba-3 MIMO's) where the template's mainloop forms none (`Hooks.apart`: under "
-                   "a decay a key dimension, the delta rule or an own weight; the port's kernels form none "
-                   "apart), which the portable math's forms derive (`scan.Scan.reads`)")
+READOUT_HANDOFF = ("a readout weighing its token's own write (`Hooks.own_weight`), entering its token "
+                   "under vector decay, or apart from its group's writes where the template forms none "
+                   "(`Hooks.reads`, `Hooks.apart`), which the portable math derives (`scan.Scan.reads`)")
 """Why a kernel of the chunked op hands a call of another readout over to the portable math."""
 
 TURN_HANDOFF = ("a state that turns its key pairs (`recurrence.Hooks.turns`: Mamba-3's rotating basis), "
                 "which the template's and the portable math's turned wrapper takes "
                 "(`templates.recurrence.turned`) and the port's kernels do not")
 """Why a port's kernel hands a turned call over to the portable math."""
-
-
 
 TRANSITION_HANDOFF = ("an erase of its own or a decay along the values (`recurrence.Hooks.erase`: GDN-2's, "
                       "Comba's, RWKV7's or Oja's; `Hooks.value_decay`: two-sided GLA's), whose chunk forms "
@@ -886,6 +882,9 @@ class Templated(Protocol):
     def apart(self) -> int: ...
 
     @property
+    def before(self) -> bool: ...
+
+    @property
     def turns(self) -> int: ...
 
 
@@ -912,8 +911,8 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
                 "an fp32 product), which the template's whole products (its accurate parts, or a 16-bit "
                 "operand's own) do not compute; it rounds an fp32 product at the default alone, under the "
                 "run's fast forms (`fast_rounding`)", row=INHERENT, kind='handoff'),
-    Requirement('readout', lambda case: case.readout or case.apart > 0, READOUT_HANDOFF, row='ledger 6128',
-                kind='handoff'),
+    Requirement('readout', lambda case: case.readout or case.apart > 0 or case.before, READOUT_HANDOFF,
+                row='ledger 6128', kind='handoff'),
 )
 """What the recurrence template's Mosaic GPU mainloop (`templates.recurrence.template.Mosaic`) needs of a
 call under either selector (`GATED_DELTA`, `SCAN`): its own launches' call (`Template.eligible`: dtypes,
@@ -1389,6 +1388,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
                 product: str = 'forward', report: bool = True, delta: bool = True, decayed: bool = True,
                 decay_grad: bool = True, forked: Forked | None = None, skip=None,
                 rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
+                before: bool = False,
                 values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
                 turns: int = 0, turn=None, transition: bool = False, reads=None,
                 normed: norms.OutputNorm | None = None, gate=None, weight=None,
@@ -1409,7 +1409,8 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
         call, shards = template_bind(
             launched[0], launched[1], value, g, beta, state, starts, firsts, skip, launched[2],
             max_segments=max_segments, scale=scale, delta=delta, wide=wide, bound=bound, rounded=rounded,
-            apart=apart, values_gated=values_gated, unit_pairs=unit_pairs, decay_bound=decay_bound,
+            apart=apart, before=before, values_gated=values_gated, unit_pairs=unit_pairs,
+            decay_bound=decay_bound,
             decayed=decay_grad, reads=reads, gate=gate, weight=weight,
             **({} if normed is None else {"normed": normed}))
     _, shard_key, shard_value, *_ = shards
@@ -1430,8 +1431,9 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
                     extent=Extent(shard_value.shape[0], shard_value.shape[1],
                                   starts is not None or firsts is not None),
                     call=call, family=family, device=device, product=product, delta=delta,
-                    decayed=decayed, per_key=g.ndim == 4, forked=forked is not None, readout=readout,
-                    apart=apart, turns=turns, transition=transition, reads=reads is not None,
+                    decayed=decayed, per_key=g.ndim == 4, forked=forked is not None,
+                    readout=readout and not before, apart=apart, before=before, turns=turns,
+                    transition=transition, reads=reads is not None,
                     tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size)
     return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
 
@@ -2116,6 +2118,7 @@ class ScanCase:
     forked: bool = False
     readout: bool = True
     apart: int = 0
+    before: bool = False
     turns: int = 0
 
     @property
