@@ -165,6 +165,33 @@ def test_matrices_side_by_side_hold_every_order(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_paired_products_kernel_gradients_hold_every_order(edge):
+    """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), whose two kernel gradients run
+    as one launch over their cotangents side by side where Mosaic GPU's takes them (`gemm._gemm_t_beside`,
+    through `generation.linear_tangent`): every order runs in the rows and both matrices, finite wherever
+    float64 is a normal float32 and wherever the products apart are (each row's product with its group's
+    matrix, by a mask, its float64 run the truth), at values whose products near float32's ends."""
+    sizes = jnp.asarray([3, 0, 5], jnp.int32)
+    groups = jnp.repeat(jnp.arange(3), sizes, total_repeat_length=8)
+    shapes = ((8, 16), (3, 16, 8), (3, 16, 8))
+    primals = normal_draw(1958, *shapes, scale=EDGES[edge])
+    direction = normal_draw(1959, *shapes, scale=EDGES[edge])
+    (cotangent,) = normal_draw(1960, (8, 16))
+
+    def pair(rows, first, second):
+        return jnp.concatenate(gemm.gemm(rows, first, sizes, paired=second, out_dtype=rows.dtype,
+                                         out_dtypes=(rows.dtype,) * 2), axis=-1)
+
+    def plain(rows, first, second):
+        hot = jax.nn.one_hot(groups, 3, dtype=rows.dtype)
+        products = [jnp.einsum("rg,rk,gkn->rn", hot, rows, matrices) for matrices in (first, second)]
+        return jnp.concatenate(products, axis=-1)
+
+    assert_contract(pair, primals, direction, cotangent, f"a pair's kernel gradients {edge}", truth_fn=plain,
+                    plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_an_adapted_product_holds_every_reverse_order(edge):
     """`low_rank.low_rank` (LoRA's adapted product as one product over the depth its rank extends, its custom
     VJP declared through `derivatives.declared_derivative`): every reverse order, under a nested jit and a

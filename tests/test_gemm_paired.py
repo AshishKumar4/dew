@@ -17,7 +17,7 @@ from map_judge import marked_seeds
 from reference_error import ahead_arm, assert_as_exact, equations, with_gradients
 from test_gemm_template import CASES, SEEDS, _dew, _draw, _drop, _rounded_through
 
-from dew.nn.kernels import gemm, generation, grouped_launch, xla_products
+from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning, xla_products
 from dew.nn.kernels.templates import mosaic_sm90, resources
 from dew.nn.kernels.templates.gemm import chained, derivation, mosaic_gpu, tiling
 from dew.nn.kernels.templates.hooks import Hook
@@ -1713,3 +1713,59 @@ def test_a_grouped_bf16_adapted_products_factor_gradient_rounds_its_one_fp32_sum
                       jnp.ones((1, 1, 1), bf16))
     (d_a,) = pull(dy)
     assert float(np.asarray(d_a, np.float64)[0, 0, 0]) == 1.0 + 2.0 ** -7
+
+
+def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
+    """`tgmm` over cotangents side by side (`beside`: a gated MLP's gate and up projections' kernel
+    gradients, one launch reading the shared rows once), interpreted on an H100's bundle: each output its
+    own cotangent's kernel gradient, as its own launch computes it and as XLA's product does; a cotangent
+    whose width is no whole column tile refused."""
+    rng = np.random.default_rng(1958)
+    x = jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16)
+    gate, up = (jnp.asarray(rng.normal(size=(256, width)), jnp.bfloat16) for width in (64, 128))
+    tile = tiling.Tiles(128, 64, 64, 2, 1, warpgroups=1, family="wgmma")
+    sizes = jnp.asarray([256], jnp.int32)
+    run = functools.partial(mosaic_gpu.tgmm, tiles=tile, out_dtype=jnp.float32, multiprocessors=2,
+                            interpret=True, dense=True)
+    with generation.assumed("sm90"):
+        side_by_side = run(x, gate, sizes, beside=(up,))
+        apart = (run(x, gate, sizes), run(x, up, sizes))
+        with pytest.raises(ValueError, match="whole tiles"):
+            run(x, gate, sizes, beside=(up[:, :96],))
+    for got, own, dy in zip(side_by_side, apart, (gate, up), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(own))
+        want = jnp.dot(x.astype(jnp.float32).T, dy.astype(jnp.float32))[None]
+        np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-4)
+
+
+@runs("sm90")
+def test_a_pairs_kernel_gradients_run_as_one_launch_over_their_cotangents_side_by_side():
+    """A paired product's two kernel gradients through `gemm`'s reverse mode (`_gradients_together`) on an
+    H100, interpreted: one kernel gradient launch over both cotangents side by side (`tuning.seen`: one Mosaic
+    kernel gradient over the up projection's cotangent beside the gate's), the rows read once, each
+    gradient its matrix's, bitwise XLA's over small integers (every product and sum exact)."""
+    rng = np.random.default_rng(1958)
+    x = jnp.asarray(rng.integers(-2, 3, size=(256, 128)), jnp.bfloat16)
+    gate, up = (jnp.asarray(rng.integers(-2, 3, size=(128, 256)), jnp.bfloat16) for _ in range(2))
+    cotangents = tuple(jnp.asarray(rng.integers(-2, 3, size=(256, 256)), jnp.bfloat16) for _ in range(2))
+
+    def pair(x, gate, up):
+        return gemm.gemm(x, gate, None, paired=up, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * 2,
+                         interpret_on_cpu=True)
+
+    def gradients(kernel):
+        with generation.chosen(grouped_matmul=kernel):
+            _, pull = jax.vjp(pair, x, gate, up)
+            return pull(cotangents)[1:]
+
+    with generation.assumed("sm90"), tuning.seen() as launches:
+        got = gradients("mosaic")
+    # The launch the selector took for the pair's kernel gradients: one over both cotangents (every branch
+    # traces, `xla_products.dispatched`, so the products apart trace beside it, the portable one's).
+    besides = {len(seen.arguments.arguments.get("beside") or ()) for seen in launches
+               if isinstance(seen.op, grouped_matmul.MosaicTgmm)}
+    assert 1 in besides, besides
+    with generation.assumed("sm90"):
+        want = gradients("xla")
+    for found, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
