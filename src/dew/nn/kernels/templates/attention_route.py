@@ -473,8 +473,8 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     def binding():
         from dew.nn.kernels.templates import attention_mosaic
 
-        return attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded, interpret=interpret,
-                                              **form)
+        return attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded,
+                                              interpret=interpret, **form)
 
     def mosaic():
         op, ba = binding()

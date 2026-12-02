@@ -1003,45 +1003,36 @@ def test_a_portable_h100_call_never_prepares_native_attention(monkeypatch):
         jax.jit(jax.grad(call, argnums=(0, 1, 2))).trace(q, k, k)
     assert [r.kernel for r in seen if r.choice == "attention_mainloop"] == ["portable"] * 3
 
-def test_mosaic_runs_the_bound_calls_it_certified_under_the_requested_pin(monkeypatch):
-    """Preparing an fp32 projection or tracing a hooked launch a second time is not just a config lookup.
-    The ordinary, non-decode forward and pullback dispatch their already-inspected arguments under the
-    normal launch observer, including the user's pin."""
+def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
+    """Mosaic takes the key prologue outside its launch. Its two user-visible hook calls prepare the
+    operands of the forward and backward, not separately for feasibility, certification and execution."""
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import attention_mosaic
 
-    certified = []
-    launched = []
-    original = attention_mosaic._Mainloop.uncertified
-    execute = tuning.KernelOp.run_bound
-
-    def launch(op, ba):
-        launched.append(ba)
-        return execute(op, ba)
-
-    def inspect(op, ba, target):
-        certified.append((op, ba))
-        return original(op, ba, target)
-
-    monkeypatch.setattr(attention_mosaic._Mainloop, "uncertified", inspect)
-    monkeypatch.setattr(attention_mosaic._Mainloop, "run_bound", launch)
     q = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, 128, 1, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
     pin = attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma")
-    hooks = template.Hooks(key=Hook(lambda key, places: -key))
+    prepared = []
 
-    def loss(q, k, v):
-        return attention_route.attend(q, k, v, spans, hooks).astype(jnp.float32).sum()
+    def key_prologue(tile, places):
+        prepared.append(tile.shape)
+        return -tile
+
+    hooks = template.Hooks(key=Hook(key_prologue))
+    config = attention_route._Config(None, False, False, None)
+
+    def both(q, k, v):
+        out, *saved = attention_route._forward(q, k, v, spans, hooks, config, residuals=True)
+        return attention_route.backward(q, k, v, spans, hooks, jnp.ones_like(out), residuals=tuple(saved)).key
 
     with (generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"),
           tuning.pinned({attention_mosaic.MosaicForward: pin}), tuning.seen() as observed):
-        jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(q, k, k)
-        expected_pin = certified[0][0].completed(launched[0], pin)
-    assert len(certified) == len(observed) == len(launched) == 2
-    for (_, before), ran in zip(certified, launched, strict=True):
-        assert before is ran
-    assert observed[0].config == expected_pin
+        jax.make_jaxpr(both)(q, k, k)
+        forward, backward = observed
+        assert forward.config == forward.op.completed(forward.arguments, pin)
+    assert isinstance(backward.op, attention_mosaic.MosaicBackward)
+    assert prepared == [(128, 64), (128, 64)]
 
 
 def test_the_template_reports_the_mainloop_each_pass_runs():
