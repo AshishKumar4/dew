@@ -72,7 +72,12 @@ class _Triton(_GroupedLaunch[Tile]):
         # No output stored in a form of its own (`Hooks.out_forms`: the Mosaic template's staged stores
         # alone), a pin's or a direct call's as the selection's.
         formless = not ba.arguments['hooks'].out_forms
-        return formless and held and short and shared and super().legal(ba, config, target)
+        from .templates.gemm.locality import dense_fits
+        extents = self.extents(config)
+        shape_ok = dense_fits(ba.arguments['hooks'], (extents['rows'], extents['depth']),
+                              (extents['rows'], extents.get('columns', config.block_n)))
+        return (formless and held and short and shared and self.tiled_hooks(ba) and shape_ok
+                and super().legal(ba, config, target))
 
     @staticmethod
     @abc.abstractmethod

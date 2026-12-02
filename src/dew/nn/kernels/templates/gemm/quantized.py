@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import math
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
@@ -201,6 +203,54 @@ def _reciprocal(scale: jax.Array) -> jax.Array:
     return jnp.where(infinite, jnp.float32(0.0), jnp.where(sentinel, jnp.float32(-jnp.inf), inverse))
 
 
+@dataclasses.dataclass(frozen=True)
+class QuantizedRows:
+    """The recipe-owned block reader and its caller-owned activation are separate. Only the latter
+    needs to be restricted from the whole product; a codec reads one complete physical format block."""
+    activation: Callable | None
+    out_dtype: Any
+    nvfp4: bool = False
+    scale_vectors_after: int | None = None
+
+    @property
+    def unit(self):
+        return product_formats.NVFP4.depth if self.nvfp4 else product_formats.SCALE_DEPTH
+
+    def __call__(self, acc, *sides):
+        if self.scale_vectors_after is not None:
+            from dew.nn.precision import twice_scaled
+            n = self.scale_vectors_after
+            first, second, *rest = [jax.lax.broadcast_in_dim(s, acc.shape, (0,)) for s in sides[n:]]
+            acc, sides = twice_scaled(acc, first, second), (*sides[:n], *rest)
+        if self.nvfp4:
+            tensor_scale = sides[-1]
+            rounded, next_rows = _activated(acc, sides[:-1], self.activation, self.out_dtype)
+            return rounded, *_nvfp4_quantize_epilogue(next_rows, tensor_scale)
+        rounded, next_rows = _activated(acc, sides, self.activation, self.out_dtype)
+        return rounded, *_blockwise_fp8_quantized(next_rows)
+
+    def fragment(self, rows, columns, inputs):
+        """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""
+        from .locality import DenseProgram, RowProgram
+        if self.activation is None:
+            return self
+        n = len(inputs)-1 if self.scale_vectors_after is None else self.scale_vectors_after
+        sides = inputs[1:1+n]
+        if self.scale_vectors_after is None and self.nvfp4:
+            sides = sides[:-1]
+        value = jax.ShapeDtypeStruct((rows, columns), self.out_dtype)
+        args = (*sides, value)
+        if any(a.shape != value.shape for a in args):
+            return None
+        act = DenseProgram(RowProgram(self.activation, args, ((0,1),)*len(args), 1))
+        return dataclasses.replace(self, activation=act)
+
+    def fits(self, shape):
+        from .locality import DenseProgram
+        return not shape[1] % self.unit and (not isinstance(self.activation, DenseProgram)
+                                             or self.activation.fits(shape))
+
+
 def blockwise_fp8_epilogue(activation=None, out_dtype=jnp.bfloat16):
     """A GEMM epilogue returning its product rounded to `out_dtype` beside its next product's rows quantized
     as DeepSeek-V3's blockwise FP8 recipe quantizes them: `activation` of its side tiles and the rounded
@@ -210,11 +260,7 @@ def blockwise_fp8_epilogue(activation=None, out_dtype=jnp.bfloat16):
     a separate pass formed from the stored products (row 8547)."""
     _read_in_fp32(out_dtype)
 
-    def quantized(acc, *sides):
-        rounded, next_rows = _activated(acc, sides, activation, out_dtype)
-        return rounded, *_blockwise_fp8_quantized(next_rows)
-
-    return quantized
+    return QuantizedRows(activation, out_dtype)
 
 
 def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16):
@@ -227,12 +273,7 @@ def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16):
     (`gemm.nvfp4_block_finished`: its operands' two tensor scales)."""
     _read_in_fp32(out_dtype)
 
-    def quantized(acc, *sides):
-        *tiles, tensor_scale = sides
-        rounded, next_rows = _activated(acc, tuple(tiles), activation, out_dtype)
-        return rounded, *_nvfp4_quantize_epilogue(next_rows, tensor_scale)
-
-    return quantized
+    return QuantizedRows(activation, out_dtype, nvfp4=True)
 
 
 def _read_in_fp32(out_dtype) -> None:

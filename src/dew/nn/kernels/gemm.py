@@ -668,7 +668,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None) -> jax.Array:
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows')."""
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
     dense = group_sizes is None
@@ -776,8 +776,9 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         return _portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=False)
     from .templates.gemm import batched
 
+    scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm_t(
-        lambda *a: xla_products.dispatched(kernel, portable, interpret_on_cpu, *a),
+        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
         lambda lf, rf, s, pa, px, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, px,
                                                     out_dtype=out_dtype, precision=precision,
                                                     interpret_on_cpu=interpret_on_cpu),
@@ -1060,13 +1061,18 @@ class ScaledCase:
 
     tile: tiling.Tiles | None
     product: Blockwise | None = None
+    hook_handoff: bool = False
 
     @property
     def cell(self) -> tuple[str, Blockwise | None]:
         return generation.device_generation(), self.product
 
 
-STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (selection.Requirement(
+_WHOLE_HOOK = selection.Requirement[ScaledCase]('hook domain', lambda case: not case.hook_handoff,
+                                    "the dense epilogue needs rows or columns outside this fragment",
+                                    'ledger 15063', kind='handoff')
+
+STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Requirement(
     'planned', lambda case: case.tile is not None, "the template plans no step-scaled tile here: an FP8 "
     "product on warpgroup MMA, its matrix K-major, a step 128 deep, its column scales each a column's or a "
     "multiple of its tile's columns", BLOCKWISE_ROW),))
@@ -1139,11 +1145,11 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     if dense and group_sizes.shape != (1,):
         raise ValueError(f"a dense blockwise product is one group's, not {group_sizes.shape[0]}")
     # A column scale covers each column, or whole weight blocks of them, which a column tile falls within.
-    tile = (_planned(launch, launch.bind(*_abstract(lhs, kernel), sizes_spec, out_dtype=stored,
-                                         trans_rhs=True, interpret=interpret, exact_sums=True,
-                                         scales=_abstract(row_scales, column_scales), hooks=hooks,
-                                         dense=dense, epilogue_operands=_abstract(*sides)))
-            if per == 1 or per % SCALE_DEPTH == 0 else None)
+    bound = (launch.bind(*_abstract(lhs, kernel), sizes_spec, out_dtype=stored, trans_rhs=True,
+                         interpret=interpret, exact_sums=True, scales=_abstract(row_scales, column_scales),
+                         hooks=hooks, dense=dense, epilogue_operands=_abstract(*sides))
+             if per == 1 or per % SCALE_DEPTH == 0 else None)
+    tile = _planned(launch, bound) if bound is not None else None
 
     def portable(lhs, kernel, sizes, row_scales, column_scales):
         # Each product of two FP8 values is exact in bfloat16's range and in fp32.
@@ -1165,7 +1171,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     # scales read whole, no epilogue's several outputs nor one matrix.
     product = None if several or dense else Blockwise.of(lhs, kernel, group_sizes, row_scales, column_scales,
                                                          per)
-    if selection.select(BLOCKWISE_FP8, ScaledCase(tile, product)).kernel == 'mosaic':
+    if selection.select(BLOCKWISE_FP8, _scaled_case(launch, tile, product, bound)).kernel == 'mosaic':
         assert tile is not None, "the selector names the template where it plans a tile"
         return xla_products.dispatched(mosaic, portable_finished, interpret, lhs, kernel, group_sizes,
                                        row_scales, column_scales, *sides)
@@ -1230,6 +1236,11 @@ def _abstract(*arrays) -> tuple:
     return tuple(jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays)
 
 
+def _scaled_case(launch, tile, product, bound):
+    handoff = tile is None and bound is not None and launch.lacks_hook_span(bound, generation.gpu_target())
+    return ScaledCase(tile, product, handoff)
+
+
 def _planned(launch, bound) -> tiling.Tiles | None:
     """The tile `launch` plans for the call it is `bound` to on the target (its derived tile, its allocations
     its kernel's), None where it takes none."""
@@ -1270,7 +1281,7 @@ def _block_scaled_op(choice: generation.Choice, product: str) -> selection.Op[Sc
     requirement no receipt has met yet; else the decoded operands' product in XLA. `product` names the
     format in its refusal."""
     return selection.Op(choice, (
-        selection.Kernel('mosaic', (
+        selection.Kernel('mosaic', (_WHOLE_HOOK,
             selection.Requirement(
                 'planned', lambda case: case.tile is not None,
                 f"the template plans no block-scaled tile here: {product} on a family whose products take "
@@ -1338,10 +1349,11 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows_dim, cols_dim)), spec.dtype)
 
     scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
-    tile = None if scales_spec is None else _planned(launch, launch.bind(
+    bound = None if scales_spec is None else launch.bind(
         *_abstract(lhs.codes, matrices.codes), sizes_spec, (), _abstract(*sides), None, None,
         *_abstract(*tables), out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
-        hooks=hooks, dense=dense))
+        hooks=hooks, dense=dense)
+    tile = _planned(launch, bound) if bound is not None else None
 
     def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
@@ -1375,7 +1387,7 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    if selection.select(op, ScaledCase(tile)).kernel != 'mosaic':
+    if selection.select(op, _scaled_case(launch, tile, None, bound)).kernel != 'mosaic':
         return portable(*operands)
     assert tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
@@ -1423,8 +1435,11 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
                                           for vector in sides[len(tiles):]]
         return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
 
+    from .templates.gemm.quantized import QuantizedRows
+    emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles))
+            if isinstance(finish, QuantizedRows) else scaled)
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
-    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=scaled,
+    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
                          sides=(*tiles, *vectors), side_axes=side_axes,
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
                          dense=dense)
@@ -1851,8 +1866,16 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     return None if _one_launch(reached, None, rows.dtype, None, options, whole=whole) is None else forward
 
 
-def _kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arrays, prologue_axes, compute,
-                     work, plain: dict):
+def _kernel_gradient(*args, **kwargs):
+    """`_made_kernel_gradient` within one kernel call's making (`tuning.one_call`): its preview of the
+    launch its prologue keeps and the launch it emits read one binding of the hook (row 15067)."""
+    from dew.nn.kernels import tuning
+
+    return tuning.one_call(_made_kernel_gradient)(*args, **kwargs)
+
+
+def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arrays, prologue_axes,
+                          compute, work, plain: dict):
     """A matrix's kernel gradient from its accumulator's cotangent `d_product`: the rows multiplied as the
     forward multiplied them (through the prologue, fused, where the cotangent is in `compute`'s dtype and the
     launch the plain kernel gradient runs on takes the prologue, `_prologue_keeps_launch`; the forward's
@@ -1997,17 +2020,19 @@ def _prologued(prologue, prologue_jvp):
 
 def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None):
     """The cotangents of `lhs` and the prologue's side operands from the multiplied operand's: through
-    the VJP of `prologue(...)` rounded to `compute` (default `lhs.dtype`). A row past the routed ones
-    multiplied nothing, so its cotangent is zero, and its inputs are taken at the first row's, a routed
-    one's where any is, so that a derivative its own inputs leave undefined (`rsqrt` of an empty row's zero
-    mean square) reaches no gradient the routed rows share."""
+    the VJP of `prologue(...)` rounded to `compute`. Only product rows past the routed rows have zero
+    cotangent. A whole prologue can read *inputs* past that boundary from routed outputs. Only a
+    row-independent VJP may substitute the first active row for an unused row whose derivative is
+    undefined (for example a normalization at zero)."""
+    from .templates.gemm.locality import independent_pullback
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
     routed = _routed(group_sizes, lhs.shape[0])
     nonempty = jnp.sum(group_sizes) > 0
+    independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
     def kept(array, axis):
         # An axis of no rows (a call of none, row 7610) holds no row to keep and none to take in its place.
-        if array.shape[axis] == 0:
+        if not independent or array.shape[axis] <= 1:
             return array
         shape = [1] * array.ndim
         shape[axis] = array.shape[axis]
@@ -2025,8 +2050,9 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
         return prologue(x.astype(dtype), *sides).astype(dtype)
 
     _, pull = jax.vjp(multiplied, *inputs)
-    d_lhs, *d_sides = pull(d_operand.astype(dtype))
-    d_lhs = jnp.where(routed[:, None] & nonempty, d_lhs, 0)
+    d_lhs, *d_sides = pull(jnp.where(routed[:, None], d_operand.astype(dtype), 0))
+    mask = routed[:, None] & nonempty if independent else nonempty
+    d_lhs = jnp.where(mask, d_lhs, 0)
     d_sides = [d if d.dtype == jax.dtypes.float0 else jnp.where(nonempty, d, 0) for d in d_sides]
     return d_lhs, tuple(d_sides)
 
