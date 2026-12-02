@@ -64,7 +64,6 @@ from dew.nn.kernels.templates.attention import (
     kinds_of,
     output_hooked,
     output_split,
-    padded_call,
     prescale,
     prologued,
     shared_place,
@@ -105,6 +104,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     modelled,
     output_program,
     output_stage_swizzle,
+    padding_for,
     param_types,
     params_read,
     powered_in_kernel,
@@ -781,10 +781,9 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     # The padded query stays unscaled until `_rewalked` decides per launch (plain or natural rewalk, which
     # may switch families) whether its consumers take the power in their stage (`powered_in_kernel`) or
     # XLA multiplies before the launch (row 5274).
-    call = padded_call(query, key, value, spans, hooks,
-                       _block(tiles), table, by_position=True,
-                       query_block=inference_query_block(tiles) if inference else None,
-                       widths=head_width)
+    call = padding_for(family)(query, key, value, spans, hooks, _block(tiles), table, by_position=True,
+                               query_block=inference_query_block(tiles) if inference else None,
+                               widths=head_width)
     weights = query.dtype if scales is not None else value.dtype
     spec, taken = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
                               width=query.shape[3], scale=scale, natural=natural, score_mod=hooks.score.fn,

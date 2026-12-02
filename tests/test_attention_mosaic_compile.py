@@ -1790,6 +1790,29 @@ def test_an_h100s_fast_backward_derives_the_same_under_any_gpu_in_effect(ambient
     assert config is not None and config == own and op.legal(ba, config, h100), (config, own)
 
 
+@pytest.mark.parametrize("keys_first", [False, True])
+def test_tpu_anchor_removes_only_the_centres_self_difference(keys_first):
+    from dew.nn.kernels.templates import attention_backward_algebra as bwd
+
+    # Row 0 has one admissible key, row 1 two unequal weights and a nonzero anchor gradient.
+    # The tiled product at key 0 differs by one ulp from the separate row-dot accumulator.
+    probability = np.array([[1., 0., 0.], [.75, .25, 0.]], np.float32)
+    exact = np.array([[7., 3., -1.], [3., -1., 7.]], np.float32)
+    raw = exact.copy()
+    raw[:, 0] = np.nextafter(raw[:, 0], np.float32(np.inf))
+    centre = exact[:, 0]
+    mean = (probability.astype(np.float64) * exact).sum(axis=-1)
+    expected = probability * (exact - mean[:, None])
+    # dBias is the score cotangent before multiplication by Q/K; the selected multi-key entry is .75.
+    def orient(x):
+        return jnp.asarray(x.T if keys_first else x)
+    args = {"weights": orient(probability), "products": orient(raw), "seen": orient(probability != 0),
+            "at_anchor": orient(np.array([[True, False, False]] * 2)), "anchor": jnp.asarray(centre),
+            "delta": jnp.asarray(mean - centre, jnp.float32)}
+    got = bwd.derived_from_weights(keys_first=keys_first, masked=True, anchored=True).mapped(args)
+    np.testing.assert_array_equal(got, orient(expected))
+
+
 def test_overlapped_derived_weights_and_from_weights_match_derived_cotangents():
     """Row 5272: split `derived_weights` + `derived_from_weights` match `derived_cotangents` bit-for-bit
     (masked and unmasked), and `streamed_statistics(..., anchored=False)` excludes dead `chosen`."""

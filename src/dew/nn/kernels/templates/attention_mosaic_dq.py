@@ -65,10 +65,13 @@ rows array), after them each summed dQ parameter's gradient (`DqSums.grads`) and
 (`DqSums.weighed`): `dq_rows` lays a pass's sums out so, `dq_sums` reads them back."""
 
 
-def dq_rows(named: dict, grads: tuple, weighed: tuple) -> tuple:
+def dq_rows(named: dict, grads: tuple, weighed: tuple, summed: tuple, *, mass_only: bool) -> tuple:
     """A dQ pass's rows in the order its launch writes them (`DQ_ROWS`): its `named` rows, then its summed
     parameters' gradients and pullbacks."""
-    return (*(named[name] for name in DQ_ROWS), *grads, *weighed)
+    if mass_only:
+        return (named["mass"],)
+    return (*(named[name] for name in DQ_ROWS), *(part for part, on in zip(grads, summed, strict=True) if on),
+            *(part for part, on in zip(weighed, summed, strict=True) if on))
 
 
 def dq_sums(dq: jax.Array, keyed: jax.Array, rows, count: int) -> gradient.DqSums:
@@ -289,7 +292,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     pair = consumers * block_q
     summed = walk.summed
-    rows_count = len(DQ_ROWS) + 2 * sum(summed)
+    mass_only = walk.query_only and not walk.accurate
+    rows_count = 1 if mass_only else len(DQ_ROWS) + 2 * sum(summed)
     leaves, treedef = jax.tree.flatten((spans, score_params, drop))
 
     def body(*refs, streams, after=None):
@@ -349,10 +353,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             staged_after(after, out_smem, index,
                          lambda stage: family.stored(*zip(*written, strict=True), smem=stage))
             # Each row in a row's layout whatever its own (a call without a hook's keyed mass is a constant).
-            summed_grads = tuple(part for part, on in zip(grads, summed, strict=True) if on)
-            summed_weighed = tuple(part for part, on in zip(weighed, summed, strict=True) if on)
             parts = dq_rows({"residual": residual, "mass": mass, "keyed_mass": keyed_mass,
-                             "keyed_shift": keyed_shift}, summed_grads, summed_weighed)
+                             "keyed_shift": keyed_shift}, grads, weighed, summed, mass_only=mass_only)
             family.stored(tuple(family.as_row(part) for part in parts),
                           tuple(rows_ref.at[place, row, head, pl.ds(first, block_q)]
                                 for place in range(rows_count)),
