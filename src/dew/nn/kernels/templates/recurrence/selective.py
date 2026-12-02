@@ -438,7 +438,7 @@ def blocked_forward(x, dt, b, c, parameters, state, resets, scan: Scan):
             acc = lax.fori_loop(0, states, state_step, ((zeros, zeros), (zeros, zeros)))
             (small_hi, small_lo), (big_hi, big_lo) = acc
             scale_down, scale_up = jnp.float32(2.0 ** -16), jnp.float32(2.0 ** 16)
-            tiny = jnp.float32(np.finfo(np.float32).smallest_subnormal)
+            tiny = jnp.float32(jnp.finfo(jnp.float32).smallest_subnormal)
             s_hi_raw = small_hi * scale_down
             s_hi = jnp.where((small_hi != 0.0) & (s_hi_raw == 0.0),
                              jnp.where(small_hi > 0.0, tiny, -tiny), s_hi_raw)
