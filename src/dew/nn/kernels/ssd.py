@@ -287,8 +287,8 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
                                   precision=programs.mosaic_tpu_fp32_precision())
     # Every step of the chunk feeds `acs` and the chunk's total alike, so what
     # reaches those two spreads back over the whole of `a` rather than a step.
-    dspread = dspread + jnp.where(has_entered, (jnp.sum(dy_entered * state_read, axis=1) * entered)[:, None],
-                                  0.0)
+    dspread = dspread + jnp.where(entered_raw > 0.0, jnp.sum(dy_entered * state_read, axis=1) * entered,
+                                  0.0)[:, None]
     carry_da = jnp.where(has_alpha, jnp.sum(dnext * state) * alpha, 0.0)
     da = jnp.sum(jnp.where(below, dspread, 0.0), axis=0) + carry_da
     return dx, db, dc, da, dstate
@@ -814,11 +814,11 @@ def tpu_documents(state, forked, length: int, chunk_size: int, work, widths: tup
     if forked.turning is None:
         return base
     cos, sin = forked.turning
-    pairs = cos.shape[-1]
-    cos_n = jnp.ones((*cos.shape[:-1], widths[1]), jnp.float32)
-    sin_n = jnp.zeros((*sin.shape[:-1], widths[1]), jnp.float32)
-    cos_n = cos_n.at[..., :2 * pairs].set(jnp.repeat(cos.astype(jnp.float32), 2, axis=-1))
-    sin_n = sin_n.at[..., :2 * pairs].set(jnp.repeat(sin.astype(jnp.float32), 2, axis=-1))
+    pad_n = widths[1] - 2 * cos.shape[-1]
+    cos_n = jnp.pad(jnp.repeat(cos.astype(jnp.float32), 2, axis=-1),
+                    ((0, 0), (0, 0), (0, 0), (0, pad_n)), constant_values=1.0)
+    sin_n = jnp.pad(jnp.repeat(sin.astype(jnp.float32), 2, axis=-1),
+                    ((0, 0), (0, 0), (0, 0), (0, pad_n)), constant_values=0.0)
     return (*base, (cos_n, sin_n))
 
 
