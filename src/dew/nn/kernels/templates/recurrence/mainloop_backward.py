@@ -60,7 +60,13 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     walk_stores,
     whole_blocks,
 )
-from dew.nn.kernels.templates.recurrence.table import Table, returned_by, table_landing, table_returned
+from dew.nn.kernels.templates.recurrence.table import (
+    Table,
+    returned_by,
+    table_landing,
+    table_returned,
+    turn_load_scale,
+)
 from dew.nn.kernels.templates.resources import largest_live_set
 from dew.nn.precision import compensated_sum
 
@@ -192,9 +198,10 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     ds, decay_pairs = _scores_back(run.q, run.k, run.corrected, laid_do, *run.prefix, run.taken, run.beta,
                                    call, scale=run.scale)
     ds = _grouped_scores(ds, call)
+    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
     dq, dk, dw, after, leaving, memory = _query_key(run.q, run.k, run.corrected, laid_do, dv2, run.h, dh, ds,
                                                     *run.prefix, run.taken, run.beta, call,
-                                                    scale=run.scale)
+                                                    scale=run.scale, turn_loads=turn_loads)
     kept_ = Kept(run, local, dh, dv2, dh0, ds, decay_pairs, dq, dk, dw, after, leaving, memory,
                  *[None] * 7)
     chunks = call.chunks
@@ -707,12 +714,15 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, v, beta, call: C
         def _reverse_step(lands, issue, column, columns, f, slots, grad, accumulators):
             n = chunks - 1 - f
             span = pl.ds(n * chunk, chunk)
+            load_scale = turn_load_scale(
+                table_refs[0] if table is not None and table.turning is not None else None, n)
             for i, part in enumerate(grad):
                 memory_stored(call, dh_ref, part, i, memory(n, i), column, bv, lands, before_store)
                 if entered_ref is not None:
                     entered = stream_tile(slots, f"entered{i}", call.memories, columns=columns)
+                    decayed_mem = algebra.key_memory_decay(entered.value(), part)
                     gated_ref[0].at[column // bv, pl.ds(memory(n, i), call.block)][...] = (
-                        algebra.key_memory_decay(entered.value(), part))
+                        decayed_mem if load_scale is None else decayed_mem * load_scale)
 
             out = stream_tile(slots, "out", given, columns=columns)
             grad, dv = _reverse_carried(call, slots, grad, out, columns, issue, prefix_refs, h, n,
@@ -1093,7 +1103,8 @@ def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
 
 
 @lowered_once
-def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Call, *, scale: float):
+def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Call, *, scale: float,
+               turn_loads=None):
     """`(dq, dk [R, H * Dk] fp32, dw [R, HV * Dk] as call.held (None without the delta rule, which forms no
     weights), after, leaving [blocks, HV, R], memory [blocks, HV, chunks * block] fp32)`: each chunk's and key
     block's queries', keys' and weights' gradients (fla's dqkwg's memory products, `algebra.memory_gradients`,
@@ -1120,12 +1131,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     def program(at, q_ref, k_ref, v_ref, do_ref, dv_ref, h_ref, dh_ref, ds_ref, hi_ref, lo_ref, taken_ref,
                 beta_ref, *outs, streams, staging, landing):
         held_sums: dict[str, Any] | None = {"dq": staging[0], "dk": staging[1]} if holds else None
+        loads_ref, outs = (outs[0], outs[1:]) if turn_loads is not None else (None, outs)
         dq_ref, dk_ref, *weights_ref, after_ref, leaving_ref, memory_ref = outs
-        c, n, keyed = at["blocks"], at["chunks"], at["heads"]
-        split = at["values"]
+        c, n, keyed, split = at["blocks"], at["chunks"], at["heads"], at["values"]
         row, span, last = n * chunk, pl.ds(n * chunk, chunk), n * chunk + chunk - 1
-        key_columns = keyed * width + c * call.block
-        first = keyed * group
+        load_scale = turn_load_scale(loads_ref, n)
+        key_columns, first = keyed * width + c * call.block, keyed * group
         views, once = _walked_once(call, _query_key_views(
             call, (q_ref, k_ref), (v_ref, do_ref, dv_ref), (h_ref, dh_ref), row=row, key_columns=key_columns,
             first=first, chunk=n, block=c, split=split, vq=vq, scores=(ds_ref, keyed)))
@@ -1162,7 +1173,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                 lambda i, j: column("entered", memories, j), lambda i, j: column("leaving", memories, j),
                 blocks, ds if splits == 1 else None, gate, low, ending, ending_low, None, scale, issue.summed,
                 emit=stored, row_scale=family.rows_of(beta_ref.at[h, span]) if call.gated_keys else None,
-                summed_all=issue.summed_together)
+                summed_all=issue.summed_together, memory_scale=load_scale)
             if splits > 1 and ds is not None:
                 # The scores' gradient's products the first split's alone, added after its memory products.
                 pl.when(split == 0)(lambda: _scores_summed(
@@ -1172,14 +1183,11 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
             leaving_ref.at[split * key_blocks + c, h, span][...] = leaving
             # `sum(S dS)` over the block's rows, read here rather than both memories again: where products
             # read registers (mma.sync's), each value block's `S^T dS` diagonal, a product of the memories
-            # as they lie in shared memory (their elementwise product held two fp32 tiles beside the step's
-            # fragments, past an A100's 255 registers); where they read shared memory, that elementwise
-            # product (the product's accumulator spilled 44 bytes a thread on an H100's).
             traced = functools.reduce(jnp.add, (
                 _memory_sum(call, issue, column("entered", memories, j), column("leaving", memories, j))
                 for j in range(blocks)))
-            memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)][...] = traced
-
+            memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)][...] = (
+                traced if load_scale is None else traced * load_scale)
             if held_sums is not None:
                 _sums_stored(call, held_sums, sums, landing["sums"], index == group - 1)
             # The step's stores and adds waited on by design: Mosaic GPU waits on no copy at a kernel's exit
@@ -1193,10 +1201,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
 
     summed = _query_key_summed(call, splits, holds)
     tiles, once = _walked_once(call, _query_key_streams(call, vq))
-    # Persistent, but without the delta rule where products read registers (a forked 4B SSD's sm80 training
-    # spilled at every rung, scratch jsf-fgspill): a program a tile paid each tile's setup, most of a modelled
-    # B200's CTA (44.3k cycles for three tiles against a persistent one's 11.6k a tile).
-    # Two deep (30B's A100 560 -> 516 us), a tile's walk past no steps, a persistent ring's the next tile's.
+    # Persistent, except without delta where register products spill (forked 4B SSD sm80).
     dq, dk, *weights, after, leaving, memory = launch_kernel(
         program, call, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group), live=chunk_liveness(10),
@@ -1206,7 +1211,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
         landing=_query_key_landing(call, splits, summed), staging=_query_key_staging(call) if holds else (),
         persistent=call.delta or not call.family.operands_in_registers, together=(call.block,) * (
             2 + call.delta + 2 * (splits == 1)))(
-        q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta)
+        q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta,
+        *(() if turn_loads is None else (turn_loads,)))
     # The splits' own sums added (one split's, as they are, where a program takes every value column).
     if splits > 1:
         dq, dk, *weights = (x.reshape(call.rows, splits, -1).sum(1) for x in (dq, dk, *weights))

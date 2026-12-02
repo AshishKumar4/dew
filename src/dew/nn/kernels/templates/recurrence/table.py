@@ -18,6 +18,18 @@ from jax.experimental import pallas as pl
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.recurrence.mainloop import Call
 
+TURN_LOAD_SCALE = 4.0
+"""Power-of-two scale carried out of a turned forked load (`Taking.before`) until each consumer applies its
+decay: scaling by `1 / 4` before rotating keeps the rotated sum and any entry write within fp32 (`<= (sqrt(2)
++ 1) / 4 * FLT_MAX`), and multiplying each chunk's decay by `4` restores the exact value without touching
+unturned calls."""
+
+
+def turn_load_scale(loads_ref, chunk):
+    """The power-of-two load scale (`TURN_LOAD_SCALE` or `1.0`) for `chunk` when `loads_ref` is given, else
+    None."""
+    return None if loads_ref is None else jnp.where(loads_ref[chunk] >= 0, TURN_LOAD_SCALE, 1.0)
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -184,15 +196,15 @@ class Taking:
         def taken(i):
             if self.turning is None:
                 memory = combined(i)
-            else:
-                # Sum both table slots before rotating so cancelling slots do not overflow separately.
-                rows, after, before = self.slots.turn_coefficients(i, self.turning, n)
-                memory = (rows * combined(i, 0)
-                          + jnp.where(after != 0, after * combined(i, 1), 0.0)
-                          + jnp.where(before != 0, before * combined(i, -1), 0.0))
-            return memory if entries is None else memory + self.slots.read(entries, n, i)
-
-        # A slice at a time: each taken up beside the slices carried, the one it replaces dead after it.
+                return memory if entries is None else memory + self.slots.read(entries, n, i)
+            # Sum both table slots and scale by 1 / TURN_LOAD_SCALE before rotating so neither cancelling
+            # slots nor a finite opening sum overflows in the document's last-token frame before its decay.
+            inv = 1.0 / TURN_LOAD_SCALE
+            rows, after, before = self.slots.turn_coefficients(i, self.turning, n)
+            memory = (rows * (combined(i, 0) * inv)
+                      + jnp.where(after != 0, after * (combined(i, 1) * inv), 0.0)
+                      + jnp.where(before != 0, before * (combined(i, -1) * inv), 0.0))
+            return memory if entries is None else memory + self.slots.read(entries, n, i) * inv
         return [lax.cond(load >= 0, functools.partial(taken, i), lambda part=part: part)
                 for i, part in enumerate(state)]
 

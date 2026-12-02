@@ -31,13 +31,12 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_tile,
     stream_views,
 )
+from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.resources import largest_live_set
-
 
 @dataclasses.dataclass(frozen=True)
 class Normed:
     """The output launch's epilogue: each token's value row of a head read back in `read` (its norm's
-    `read_in`, else fp32) through a row hook (`templates.hooks.RowHook`, `norms.norm_row_hook`): its
     `statistic` of each value block (and the `reads` of its sides) summed across the blocks, and its `fn`
     applying each block past the walk with every side, each side loaded at the block along its `axes`
     (`_sides`): a forward without a gradient's alone (a training call's norm follows its launches,
@@ -80,7 +79,7 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
     return blocks, staging
 
 
-def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged) -> None:
+def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, memory_scale=None) -> None:
     """Each key block's queries gated by their decays to the chunk's start and scaled (`algebra.key_gated`)
     into its staging tile of `staged`, a decay a key dimension's at the first step: the queries and the
     prefix (`refs`, the launch's queries and its prefix, `intra._prefix`'s) read from global memory in the
@@ -101,7 +100,7 @@ def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged) -> Non
                     tuple(read(call.gates, ref, h * width + c * call.block) for ref in prefix_refs))
                    for c in range(len(staged))]
     for (query, decays), tile in zip(read_blocks, staged, strict=True):
-        operands.staged(call, algebra.key_gated(query, decays, scale), tile)
+        operands.staged(call, algebra.key_gated(query, decays, scale, memory_scale=memory_scale), tile)
 
 
 def _output_swizzle(call: Call, bv: int, staging: tuple, landing: dict, *, normed: bool = False) -> int:
@@ -333,7 +332,8 @@ def _normed_staging(normed: Normed | None, chunk: int, bv: int, value_width: int
 
 @building(lambda launch: ("recurrence_output",))
 def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, tiles: Tiles, *, scale: float,
-                  out_dtype, scores=None, skip=None, normed: Normed | None = None, sides: tuple = ()):
+                  out_dtype, scores=None, skip=None, normed: Normed | None = None, sides: tuple = (),
+                  turn_loads=None):
     """Each chunk's output `[R, HV * Dv]` in `out_dtype`, a program a chunk and value head and a step each
     value block, under the decay's `prefix` (`chunk_forward._Run`'s): under a decay a head its own pairs'
     scores taken once, at the first step, and staged for every block's (`algebra.chunk_scores`,
@@ -354,10 +354,11 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
 
     def program(at, q_ref, k_ref, h_ref, v_ref, *refs, streams, staging, landing):
         prefix_refs, (_taken_ref, beta_ref, *refs) = refs[:len(prefixes)], refs[len(prefixes):]
+        loads_ref, refs = (refs[0], refs[1:]) if turn_loads is not None else (None, refs)
         skip_ref, outputs = _output_refs(refs, normed)
         n, h = at["chunks"], at["heads"]
-        row, span = n * chunk, pl.ds(n * chunk, chunk)
-        staged, *rows = staging
+        row, span, (staged, *rows) = n * chunk, pl.ds(n * chunk, chunk), staging
+        load_scale = turn_load_scale(loads_ref, n)
         if call.per_key:
             given = {"scores": held.views(k_ref, row, chunk, h * chunk, chunk)}
         else:
@@ -388,12 +389,10 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
             if call.per_key:
                 local, *gated = staged
 
-                # Each key block's gated queries staged once, at the first step, for every value block's
-                # product: computed each step, they were live across the walk's steps beside each one's sum.
+                # Stage each key block's gated queries once at step 0 for every value block.
                 @pl.when(index == 0)
                 def _():
-                    _gated_queries(call, (q_ref, *prefix_refs), row, h, scale, gated)
-
+                    _gated_queries(call, (q_ref, *prefix_refs), row, h, scale, gated, memory_scale=load_scale)
                 out = algebra.key_decayed_output(
                     lambda c: Parts(gated[c], call.given.dtype), entered, width // call.block,
                     stream_tile(slots, "scores", held).value().astype(jnp.float32), value,
@@ -414,7 +413,8 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
                     operands.staged(call, scored, staged)
 
                 out = algebra.chunk_output(queries.__getitem__, entered, width // call.block, gate, low,
-                                           Parts(staged, held.dtype), value, scale, Issuer(call))
+                                           Parts(staged, held.dtype), value, scale, Issuer(call),
+                                           memory_scale=load_scale)
             if skip_ref:
                 out = out + skip_ref[0][h] * value.value().astype(jnp.float32)
             return out
@@ -442,11 +442,9 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
                          name="recurrence_output", grid_names=("chunks", "heads"), blocks=blocks, stages=1,
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,
                          held=_output_held(call, bv, swizzle, normed=normed is not None), staging=staging,
-                         landing=landing,
-                         # A 16-bit call's takes no reduction (an A100's asked for its tiles' 49152 bytes
-                         # alone), but its epilogue's rows' sums of squares. Persistent, an epilogue's rows
-                         # normalized past each tile's walk (`mosaic.Walk.read`, which a persistent tile's
-                         # plan runs after its last step, `Walk.persisted`).
-                         persistent=True, reduces=held.parts > 1 or normed is not None,
-                         swizzles=keys, read={2: memories.shape(value_width)})(
-        *inputs, beta, *(() if skip is None else (skip.astype(jnp.float32),)), *sides)
+                        landing=landing,
+                        # Persistent, an epilogue's rows normalized past each tile's walk (`Walk.read`).
+                        persistent=True, reduces=held.parts > 1 or normed is not None,
+                        swizzles=keys, read={2: memories.shape(value_width)})(
+        *inputs, beta, *(() if turn_loads is None else (turn_loads,)),
+        *(() if skip is None else (skip.astype(jnp.float32),)), *sides)

@@ -663,15 +663,16 @@ def weighted(name: str, lower, tile, beta, issue: Issue, decay=None):
     return scaled.astype(jnp.float32) + issue(name, lower, scaled.astype(tile.dtype))
 
 
-def corrected(values, weights: Load | None, state, dtype, issue: Issue):
+def corrected(values, weights: Load | None, state, dtype, issue: Issue, *, state_scale=None):
     """A chunk's corrected values `u - w S` `[C, BV]`, fp32: `values` its `u`, `weights(i)` its `w`'s key
     slice `i` of the memory's (`state`, fp32), each slice cast to `w`'s `dtype` for its product; without the
-    delta rule (`weights` None) `u` itself."""
+    delta rule (`weights` None) `u` itself. `state_scale`, where given, restores a power-of-two load scale."""
     if weights is None:
         return values.astype(jnp.float32)
     predicted = sum(issue("corrected", weights(i), part.astype(dtype)) for i, part in enumerate(state))
+    if state_scale is not None:
+        predicted = predicted * state_scale
     return values.astype(jnp.float32) - predicted
-
 
 def carried(state, keys: Load, values, decay, dtype, issue: Issue, last: tuple | None = None) -> list:
     """The memory leaving a chunk, slice by key slice: `state[i] decay[i] + keys(i)^T values` ('write'), the
@@ -734,17 +735,17 @@ def scores_tile(products, decays, scales, apart: int = 0) -> jax.Array:
 
 
 def chunk_output(queries: Load, entered: Load, columns: int, gate, low, scores, value, scale: float,
-                 issue: Issue):
+                 issue: Issue, *, memory_scale=None):
     """A chunk's output `[C, BV]`, fp32, a decay a head: `scale ((q S) exp2(g) + scores v)`, the key column
     blocks `queries(c)` and `entered(c)` (the memory the chunk entered) summed into fp32 ('memory'), and the
     chunk's own pairs' `scores` (`chunk_scores`, registers or a tile in the values' dtype) against the value
-    block ('local')."""
+    block ('local'). `memory_scale`, where given, folds a power-of-two load scale into `exp2(g)`."""
     out = jnp.zeros((gate.shape[0], value.shape[-1]), jnp.float32)
     for c in range(columns):
         out += issue("memory", queries(c), entered(c))
-    out = out * raised(gate, low)[:, None]
+    decays = raised(gate, low) if memory_scale is None else raised(gate, low) * memory_scale
+    out = out * decays[:, None]
     return out * scale + issue("local", scores, value) * scale
-
 
 def _laid_references(at: Callable[[int], tuple], index: jax.Array, chunk: int, sub: int) -> tuple:
     """The sub-chunks' common points laid over their rows, each half `[C, BK]` (`separated`): sub-chunk
@@ -1013,12 +1014,12 @@ def key_decayed_write(key, gates: tuple, last: tuple):
     return key * range_decay(last, gates)
 
 
-def key_gated(query, gates: tuple, scale: float):
+def key_gated(query, gates: tuple, scale: float, *, memory_scale=None):
     """A key block's queries gated by their decays to the chunk's start and scaled, `scale q exp2(g)`
     (`gates` the prefix's limbs, `raised`; `Call.prefix_limbs`), rounded to the queries'
     dtype: `key_decayed_output`'s left operand, as fla's chunk_gla output kernel scales its gated queries."""
-    return (query * raised(*gates) * scale).astype(query.dtype)
-
+    decays = raised(*gates) if memory_scale is None else raised(*gates) * memory_scale
+    return (query * decays * scale).astype(query.dtype)
 
 def key_decayed_output(gated: Load, entered: Load, columns: int, scores, value,
                        summed: Callable[[list], jax.Array]):
@@ -1173,7 +1174,7 @@ def key_memory_sums(out_grads: TileLoad, corrected: TileLoad, value_grads: TileL
 def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tuple, lower: Tile, betas,
                      system, scale: float, dtype, issue: Issue, *, emit: Callable[[str, jax.Array], None],
                      columns: Callable[[jax.Array], jax.Array] | None = None,
-                     read: Tile | None = None) -> tuple[jax.Array, jax.Array]:
+                     read: Tile | None = None, memory_scale=None) -> tuple[jax.Array, jax.Array]:
     """One key block's part of a decay a key dimension's backward (`templates.recurrence.key_backward`), its
     queries `query` and keys `key` `[C, BK]`, their prefix from the chunk's start `gates` `[C, BK]` and the
     chunk's last token's `last` as a row's vectors (each its limbs, `Call.prefix_limbs`), and its memory
@@ -1199,7 +1200,7 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     # Each sum in turn, the log decay's terms gathered as each one's term is formed, so one sum and its
     # terms are live at a time: the three sums at once, beside the terms every one fed, spilled 240 bytes a
     # thread on an H100 (kda-gate5 at db546905d); the weights' first, 232 (kda-gate8 at b1e1fcb9b).
-    d_query = query_sum() * decays * scale
+    d_query = query_sum() * (decays if memory_scale is None else decays * memory_scale) * scale
     emit("dq", d_query)
     d_decay = query.value().astype(jnp.float32) * d_query
     keys = key.value().astype(jnp.float32)
@@ -1210,8 +1211,7 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     at_last = jnp.sum(keyed, axis=0) if columns is None else columns(keyed)
     rows, _ = tile_indices(d_key.shape)
     d_decay = d_decay - keyed + jnp.where(rows == rows.shape[0] - 1, at_last[None, :], 0.0)
-    d_weight = weight_sum()
-    # `d(kg beta) = (I + L)^T dw` of `dw = -dv h^T`: cast `dw` once before both the diagonal and off-diagonal
+    d_weight = weight_sum() if memory_scale is None else weight_sum() * memory_scale
     # terms (and `d_system`) so its narrow rounding cancels across `(I + L)^T` and between `dbeta_m` and
     # `dbeta_p` as fla's `dw = -dw.astype(dtype)` does (row 8716).
     d_weight_narrow = d_weight.astype(dtype)
@@ -1392,8 +1392,8 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
                      value_grads: TileLoad | None, entered: TileLoad, leaving: TileLoad, blocks: int, ds,
                      gate, low, last, last_low, memory_decay, scale: float,
                      summed: Callable[[list], jax.Array], emit: Callable[[str, int, jax.Array], None],
-                     row_scale=None, summed_all: Callable[[list], tuple] | None = None
-                     ) -> tuple[jax.Array, jax.Array]:
+                     row_scale=None, summed_all: Callable[[list], tuple] | None = None,
+                     memory_scale=None) -> tuple[jax.Array, jax.Array]:
     """The queries', keys' and weights' gradients of a chunk and value head (fla's dqkwg's memory products)
     under a decay a head, given its scores' gradient `ds` (`scores_gradient`'s, a tile its products read as
     they are, in the operands' dtype): over the value blocks `j`, `dq = do S^T`, `dk = v dS^T` and
@@ -1411,7 +1411,7 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
     `(name, left, right)`), as `scores_gradient`'s are; a key block's sums, none reading another's, issued
     together where the mainloop gives `summed_all` (a list of such lists, each its own accumulator, one wait
     for all, each read where it is used: a reader a sum), each issued where it is read where not."""
-    row_decay = raised(gate, low)[:, None]
+    row_decay = (raised(gate, low) if memory_scale is None else raised(gate, low) * memory_scale)[:, None]
     gathered = summed_all or (lambda groups: tuple(functools.partial(summed, group) for group in groups))
     leaving_decay = range_decay((last, last_low), (gate, low))[:, None]
     leaving_terms, after = [], []
@@ -1432,7 +1432,7 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
         leaving_terms.append(jnp.sum(dk * keys(c).value().astype(jnp.float32), axis=1))
         emit("dk", c, dk if ds is None else dk + reads[1]())
         if read_dw is not None:
-            emit("dw", c, -read_dw())
+            emit("dw", c, -read_dw() if memory_scale is None else -read_dw() * memory_scale)
     after = _summed(after)
     if memory_decay is not None:
         lag = _lags((after.shape[0],) * 2)

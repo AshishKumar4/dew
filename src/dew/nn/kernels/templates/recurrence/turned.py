@@ -590,18 +590,19 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
                              jnp.zeros((batch, held, *shape[1:]), work)], axis=1)
     into = jnp.maximum(aligned.loads, 0)
     lines = jnp.arange(batch)[:, None]
-    added = jnp.zeros_like(into) if adds is None else jnp.where(first, adds[lines, head], 0)
     out = jnp.where(aligned.stores > 0, given_slots + aligned.stores, 0)
-    flags = tuple(x[:, None] for x in (first, last, final, into, added, out))
+    added = None if adds is None else jnp.where(first, adds[lines, head], 0)
+    entering_flags = [first, last, final, into, *(() if added is None else (added,)), out]
     empty = jnp.zeros(shape, work)
     unit = jnp.ones((batch, heads, 1, 1), work)
     table_unit = jnp.ones((batch, slots, heads, 1, 1), work)
-    memories = _walk(functools.partial(_entering, slots=slots), (empty, unit, table, table_unit), *flags,
-                     passes, written, entries, *chunk_rot)
+    memories = _walk(functools.partial(_entering, has_adds=adds is not None),
+                     (empty, unit, table, table_unit),
+                     *(x[:, None] for x in entering_flags), passes, written, entries, *chunk_rot)
     d_held = jnp.asarray(d_final, work)[:, :, :turned]
     into_stored = jnp.where(into > given_slots, into - given_slots, 0)
     leaving_flags = [first, last, final, into_stored]
-    if adds is not None:
+    if added is not None:
         leaving_flags.append(jnp.where(added > given_slots, added - given_slots, 0))
     leaving_flags.append(aligned.stores)
     d_table = jnp.zeros((batch, held, *shape[1:]), work)
@@ -622,48 +623,54 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     return (q, k, phi, v, do, log, b, ids, teams, sides, memories, leaving, passes, chunk_rot), unlaid
 
 
-def _slot(at, slots: int, dtype):
-    """A one-hot `[B, slots]` in `dtype` of each row's table slot `at` `[B, 1]`."""
-    return jax.nn.one_hot(at[:, 0], slots, dtype=dtype)
-
-
-def _slot_pair(table, t_scale, at, slots: int):
+def _slot_pair(table, t_scale, at):
     """The scaled memory `(matrix, scale)` at table slot `at` (`_entering`), slot zero zero with unit
     scale."""
-    mask = (_slot(at, slots, table.dtype) > 0)[..., None, None, None]
-    return jnp.sum(jnp.where(mask, table, 0.0), axis=1), jnp.sum(jnp.where(mask, t_scale, 0.0), axis=1)
+    rows = jnp.arange(table.shape[0])
+    slot = at[:, 0]
+    return table[rows, slot], t_scale[rows, slot]
 
 
-def _entering(carry, chunk, *, slots: int):
+def _entering(carry, chunk, *, has_adds: bool):
     """A forked walk's chunk forward (`_laid_documents`): the scaled memory entering it (its document's first
-    chunk's from its loaded slot, its added slot where given, and its entry write), the memory leaving it
+    chunk's from its loaded slot, its added slot where `has_adds`, and its entry write), the memory leaving it
     (rotated into the chunk's closing frame), stored where its document's last chunk stores."""
     memory, m_scale, table, t_scale = carry
-    begins, ends, _, into, added, out, kept, wrote, entry, cos_c, sin_c = chunk
-    loaded, load_scale = _slot_pair(table, t_scale, into, slots)
-    extra, add_scale = _slot_pair(table, t_scale, added, slots)
+    if has_adds:
+        begins, ends, _, into, added, out, kept, wrote, entry, cos_c, sin_c = chunk
+    else:
+        begins, ends, _, into, out, kept, wrote, entry, cos_c, sin_c = chunk
+        added = None
+    loaded, load_scale = _slot_pair(table, t_scale, into)
     one = jnp.asarray(1.0, table.dtype)
-    taken_scale = jnp.maximum(load_scale, add_scale)
-    first_term = loaded * (load_scale / taken_scale)
-    second_term = extra * (add_scale / taken_scale)
-    entry_term = entry * (one / taken_scale)
-    limit = np.float32(2.0 ** 125)
-    peak = jax.lax.stop_gradient(jnp.maximum(
-        jnp.maximum(jnp.max(jnp.abs(first_term), axis=(-2, -1), keepdims=True),
-                    jnp.max(jnp.abs(second_term), axis=(-2, -1), keepdims=True)),
-        jnp.max(jnp.abs(entry_term), axis=(-2, -1), keepdims=True)))
-    grow = (added > 0)[..., None, None] & (peak > limit)
-    factor = jnp.where(grow, jnp.asarray(4.0, table.dtype), one)
-    inv_factor = one / factor
-    taken = first_term * inv_factor + second_term * inv_factor + entry_term * inv_factor
-    taken_scale = taken_scale * factor
+    if added is None:
+        taken = loaded + entry * (one / load_scale)
+        taken_scale = load_scale
+    else:
+        extra, add_scale = _slot_pair(table, t_scale, added)
+        taken_scale = jnp.maximum(load_scale, add_scale)
+        first_term = loaded * (load_scale / taken_scale)
+        second_term = extra * (add_scale / taken_scale)
+        entry_term = entry * (one / taken_scale)
+        limit = np.float32(2.0 ** 125)
+        peak = jax.lax.stop_gradient(jnp.maximum(
+            jnp.maximum(jnp.max(jnp.abs(first_term), axis=(-2, -1), keepdims=True),
+                        jnp.max(jnp.abs(second_term), axis=(-2, -1), keepdims=True)),
+            jnp.max(jnp.abs(entry_term), axis=(-2, -1), keepdims=True)))
+        grow = (added > 0)[..., None, None] & (peak > limit)
+        factor = jnp.where(grow, jnp.asarray(4.0, table.dtype), one)
+        inv_factor = one / factor
+        taken = first_term * inv_factor + second_term * inv_factor + entry_term * inv_factor
+        taken_scale = taken_scale * factor
     memory = jnp.where(begins[..., None, None], taken, memory)
     m_scale = jnp.where(begins[..., None, None], taken_scale, m_scale)
     leaving, next_scale = _transfer((memory, m_scale), kept, wrote, cos_c, -sin_c)
-    into_slot = _slot(out, slots, table.dtype) > 0
-    stores = (ends & (out > 0))[..., None, None, None] & into_slot[..., None, None, None]
-    return (leaving, next_scale, jnp.where(stores, leaving[:, None], table),
-            jnp.where(stores, next_scale[:, None], t_scale)), (memory, m_scale)
+    rows = jnp.arange(table.shape[0])
+    out_slot = out[:, 0]
+    stores = (ends & (out > 0))[..., None, None]
+    table = table.at[rows, out_slot].set(jnp.where(stores, leaving, table[rows, out_slot]))
+    t_scale = t_scale.at[rows, out_slot].set(jnp.where(stores, next_scale, t_scale[rows, out_slot]))
+    return (leaving, next_scale, table, t_scale), (memory, m_scale)
 
 
 def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale):
