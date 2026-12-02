@@ -17,7 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental.layout import Format
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, SingleDeviceSharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 from jax.tree_util import KeyPath
 
 from dew.batch import Variables
@@ -379,7 +379,7 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
         shards = []
         for device, index in target.addressable_devices_indices_map(value.shape).items():
             shard = jax.device_put(
-                value.read(index), SingleDeviceSharding(device, memory_kind=target.memory_kind)
+                value.read(index), make_single_device_sharding(device, memory_kind=target.memory_kind)
             )
             shards.append(jax.block_until_ready(shard))
         value.release()
@@ -439,7 +439,7 @@ def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) ->
                     f"{source_indices[shard.device]} "
                     f"versus companion {device}: {target_indices[device]}")
             arrays[device] = jax.device_put(
-                shard.data, SingleDeviceSharding(device, memory_kind=target.memory_kind))
+                shard.data, make_single_device_sharding(device, memory_kind=target.memory_kind))
         return jax.make_array_from_single_device_arrays(
             value.shape, target,
             [arrays[d] for d in target.addressable_devices_indices_map(value.shape)], dtype=value.dtype)

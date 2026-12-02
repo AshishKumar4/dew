@@ -91,12 +91,13 @@ def test_the_compile_gate_fails_a_case_whose_commit_passes_a_wait():
     from fla_gdn_support import KernelCase
 
     case = KernelCase("unsynced", lambda: (_committed_after_its_wait("nothing"), (OPERAND,)))
-    assert failures(compile_mosaic_kernels([case], "sm100"))
+    failed = failures(compile_mosaic_kernels([case], "sm100"))
+    assert failed and all("its tensor-core commits pass another warp's wait" in failure for failure in failed)
 
 
 def _through_an_edge(module: bytes) -> bytes:
-    """`module` with its second commit's barrier passed to it along a branch's edge (`cf.br`): its kernel's
-    block split before that commit's guard, the barrier the new block's argument."""
+    """`module` with its second commit's barrier address passed along a `cf.br`: split the block before the
+    inline commit or before the intrinsic's guard, and pass the address as a block argument."""
     import io
     import re
 
@@ -105,12 +106,15 @@ def _through_an_edge(module: bytes) -> bytes:
 
     typed = mgpu.deserialized(module)
     with typed.context, ir.Location.unknown():
-        lines = str(typed).splitlines()
+        lines = str(typed.operation.get_asm(print_generic_op_form=True)).splitlines()
         at = [index for index, line in enumerate(lines) if "tcgen05.commit" in line][1]
-        (barrier,) = re.findall(r"\((%[\w.#]+)\)", lines[at])
-        guard = max(index for index in range(at) if lines[index].lstrip().startswith("scf.if"))
-        lines[at] = lines[at].replace(f"({barrier})", "(%passed)")
-        lines[guard:guard] = [f"cf.br ^passing({barrier} : !llvm.ptr<3>)", "^passing(%passed: !llvm.ptr<3>):"]
+        inline = '"llvm.inline_asm"' in lines[at]
+        (address,) = re.findall(r'"\w+\.\w+"\((%[\w.#]+)', lines[at])
+        start = at if inline else max(index for index in range(at)
+                                     if lines[index].lstrip().startswith('"scf.if"'))
+        ty = "i64" if inline else "!llvm.ptr<3>"
+        lines[at] = lines[at].replace(f"({address}", "(%passed", 1)
+        lines[start:start] = [f"cf.br ^passing({address} : {ty})", f"^passing(%passed: {ty}):"]
         edited = mgpu_core._run_serde_pass(ir.Module.parse("\n".join(lines)), serialize=True)
         written = io.BytesIO()
         edited.operation.write_bytecode(written)

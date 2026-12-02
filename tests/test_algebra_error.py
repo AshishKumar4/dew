@@ -235,7 +235,8 @@ def test_a_program_naming_a_dot_algorithm_compiles_for_a_gpu():
     from dew.nn.kernels.options import owned_program
 
     gpu = generation.compile_only_gpus("sm90", 1)[0]
-    operand = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(gpu))
+    operand = jax.ShapeDtypeStruct((256, 256), jnp.float32,
+                                   sharding=jax.sharding.make_single_device_sharding(gpu))
     split = functools.partial(jnp.dot, precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6)
     with generation.assumed("sm90"):
         owned_program(split).compiled(operand, operand)
@@ -245,12 +246,12 @@ def _compiles_on_a_tpu(generation_name: str, preset: jax.lax.DotAlgorithmPreset)
     """Whether libtpu compiles a `[256, 256] @ [256, 256]` float32 product in `preset` for a compile-only TPU
     of `generation_name`, as XLA:TPU lowers it: an algorithm it does not run is refused at its compile
     ("UNIMPLEMENTED: Dot algorithm ... is not supported")."""
-    from jax.sharding import SingleDeviceSharding
+    from jax.sharding import make_single_device_sharding
 
     from dew.training.ahead import compile_only_tpus
 
     (device, *_) = compile_only_tpus(TPU_TOPOLOGIES[generation_name])
-    shape = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=SingleDeviceSharding(device))
+    shape = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=make_single_device_sharding(device))
     try:
         jax.jit(lambda a, b: jnp.matmul(a, b, precision=preset)).lower(shape, shape).compile()
     except jax.errors.JaxRuntimeError:
@@ -277,14 +278,17 @@ def test_a_tpus_product_precision_is_an_algorithm_xla_tpu_compiles(target_name):
 
 @pytest.mark.parametrize("target_name", TPU_TOPOLOGIES)
 def test_the_algorithms_xla_tpu_runs_are_those_libtpu_compiles(target_name):
-    """The dot algorithms priced as XLA:TPU runs them (`product.TPU_ALGORITHMS`) are exactly those of a
-    float32 product JAX states (`programs.dot_algorithms`) that libtpu compiles for the TPU: the table
-    `product_precision` takes its TPU algorithms from is held to the compiler, not to a measurement's
-    copy."""
-    from dew.nn.kernels.templates.product import TPU_ALGORITHMS
+    """The dot algorithms priced as XLA:TPU runs them (`product.TPU_ALGORITHMS`) and those Dew takes none of
+    (`product.TPU_UNTAKEN`), apart, are exactly those of a float32 product JAX states
+    (`programs.dot_algorithms`) that libtpu compiles for the TPU: the table `product_precision` takes its TPU
+    algorithms from is held to the compiler, not to a measurement's copy, and an algorithm a later libtpu
+    compiles is named in one or the other."""
+    from dew.nn.kernels.templates.product import TPU_ALGORITHMS, TPU_UNTAKEN
 
     found = programs.dot_algorithms(jnp.dtype(jnp.float32))
-    assert {preset for preset in found if _compiles_on_a_tpu(target_name, preset)} == set(TPU_ALGORITHMS)
+    compiled = {preset for preset in found if _compiles_on_a_tpu(target_name, preset)}
+    assert TPU_UNTAKEN.isdisjoint(TPU_ALGORITHMS)
+    assert compiled == set(TPU_ALGORITHMS) | TPU_UNTAKEN
 
 def cancelled(seed):
     """Terms near a hundred million, a term of unit size, and the first's negation: a sum whose large terms

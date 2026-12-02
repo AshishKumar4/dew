@@ -61,7 +61,15 @@ from dew.nn.linear import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import accumulated, accurate_exp, at_least_fp32, float32_dot_general, softplus
+from dew.nn.precision import (
+    accumulated,
+    accurate_exp,
+    at_least_fp32,
+    biased,
+    broadcast_summed,
+    float32_dot_general,
+    softplus,
+)
 from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.sharding import explicit_spec, rows_like
 from dew.nn.ssm import UNROLLED, affine_states
@@ -133,6 +141,11 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
     batch, length, channels = x.shape
     chunk_size = min(chunk_size, length)
     pad = (chunk_size - length % chunk_size) % chunk_size
+    # The skip's `D` spread through Dew's one broadcast (`precision.broadcast_summed`), so its gradient sums
+    # over every token at fp32 or wider whatever the rows' layout: JAX's implicit broadcast summed it in fp32
+    # in the rows' own order, a forked row's 1.5 to 1.9 times as far from float64 as its documents' own rows
+    # over 32 rows (row 14320).
+    skip = x * broadcast_summed(D, x.shape, (2,))
 
     def chunks(t):  # [B, S, ...] -> [NC, B, C, ...], chunks leading for the scan
         return sequence_blocks(t, chunk_size, leading=True)
@@ -169,7 +182,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
                                  segments=chunked_launch.Forked.most_segments(loads), length=length)
         out, last = jax.vmap(walk)(rowed(x), rowed(dt), rowed(B), rowed(C), loads, stores,
                                    jnp.asarray(state, work))
-        out = out.reshape(batch, length + pad, channels)[:, :length] + x * D
+        out = out.reshape(batch, length + pad, channels)[:, :length] + skip
         return out.astype(dtype), last.astype(dtype)
     steps = tuple(chunks(t) for t in (x, dt, B, C, resets))
     carried = (rows_like(jnp.zeros((batch, channels, A.shape[-1]), work), x) if state is None
@@ -181,7 +194,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
         final, out = jax.lax.scan(lambda h, step: scanned(h, step[:-1], step[-1]), carried, (*steps, taken))
     else:
         final, out = jax.lax.scan(scanned, carried, steps)
-    out = jnp.moveaxis(out, 0, 1).reshape(batch, length + pad, channels)[:, :length] + x * D
+    out = jnp.moveaxis(out, 0, 1).reshape(batch, length + pad, channels)[:, :length] + skip
     return out.astype(dtype), final.astype(dtype)
 
 
@@ -462,7 +475,8 @@ class _StepProjection(nn.Module):
         product = functools.partial(jnp.matmul, precision=self.precision)
         widened = accumulated(product, raw.astype(dtype), kernel.astype(dtype))
         wide = at_least_fp32(widened.dtype)
-        return softplus(widened.astype(wide) + bias.astype(wide))
+        # Its bias added as a layer's is (`precision.biased`), its gradient summed as the skip's (row 14320).
+        return softplus(biased(widened.astype(wide), bias.astype(wide)))
 
 
 def log_index(key, shape):

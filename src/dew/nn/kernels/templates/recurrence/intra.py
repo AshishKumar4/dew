@@ -599,7 +599,10 @@ def own_loaded(call: Call, own_refs: Sequence, wide, inverse_tiles: tuple, *, ro
         return
     scalar = plgpu.Layout.WG_SPLAT(())
     refs = (own_refs[0], wide, *((own_refs[1], *inverse_tiles) if inverse_tiles else ()))
-    plgpu.inline_mgpu(arg_types=(*(plgpu.RefType(),) * len(refs), scalar, scalar), return_type=())(
+    # Each base ref only read (`mosaic.READ`, as a launch's read-only input is declared), each tile written.
+    read, written = mosaic.READ, plgpu.RefType()
+    kinds = (read, written, *((read, *(written,) * len(inverse_tiles)) if inverse_tiles else ()))
+    plgpu.inline_mgpu(arg_types=(*kinds, scalar, scalar), return_type=())(
         lambda ctx, *args: _own_loaded(
             args[0], args[1], args[2] if inverse_tiles else None, args[3:-2] if inverse_tiles else (),
             gathered.splat_value(args[-2]), gathered.splat_value(args[-1]),
@@ -645,7 +648,8 @@ def inline_by_thread(source, target, row_offset, col_offset, body: Callable) -> 
     """Run `body(src, dst, row_off, col_off)` in `inline_mgpu` on unsliced `source` and `target` refs with
     scalar `(row_offset, col_offset)` splats, leaving no mutable `NDIndexer` in the lowering cache key."""
     scalar = plgpu.Layout.WG_SPLAT(())
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), scalar, scalar), return_type=())(
+    # The source only read (`mosaic.READ`, as a launch's read-only input is declared), the target written.
+    plgpu.inline_mgpu(arg_types=(mosaic.READ, plgpu.RefType(), scalar, scalar), return_type=())(
         lambda ctx, src, dst, r, c: body(src, dst, gathered.splat_value(r), gathered.splat_value(c)))(
         source, target, jnp.asarray(row_offset, jnp.int32), jnp.asarray(col_offset, jnp.int32))
 

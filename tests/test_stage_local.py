@@ -21,7 +21,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from model_support import TINY_DECODER, stacked
-from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, widened
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, dew_programs, widened
 from token_support import token_rows
 
 from dew.batch import FROZEN, freeze, merge
@@ -241,12 +241,13 @@ def stepped(model, optimizer, mesh: MeshSpec, devices: int, initial, *, variable
     `mesh`, its pipelined runs stage-local or whole on every stage (`stage_local`), its step compiled
     once for every draw, returning the variables, optimizer state and EMA as a checkpoint holds them,
     every layer its own (`StageLocal.saved`). `exact` runs in float64 from the state widened, under the
-    caller's float64. With `per_step`, each step's loss (`losses`) and the optimizer state each step leaves
-    (`moments`: an Adam step's first moment holds its gradient), so a run is held step by step, not by its
-    end alone."""
+    caller's float64, as given; else an arm of Dew's own programs (`dew_programs`), which the gate compiles
+    beside another under the same CPU compiler options. With `per_step`, each step's
+    loss (`losses`) and the optimizer state each step leaves (`moments`: an Adam step's first moment holds
+    its gradient), so a run is held step by step, not by its end alone."""
     built = []
 
-    @as_given
+    @(as_given if exact else dew_programs)
     def run(tokens, seed):
         if not built:
             held = model.clone(dtype=jnp.float64) if exact else model
@@ -1087,13 +1088,16 @@ def test_a_frozen_base_read_where_it_lies_holds_no_more_than_the_layers_unscanne
 
 @pytest.mark.mesh(devices=1)
 def test_a_frozen_base_under_a_saving_rung_holds_no_more_than_naming_none():
-    """A LoRA run over a frozen base read where it lies, its eight layers scanned on one stage, holds no more
+    """A LoRA run over a frozen base read where it lies, its 24 layers scanned on one stage, holds no more
     temporaries for its step under the saving rung `minimal` than naming none: its blocks' own remat drops
-    the CSE barriers a scanned body's separate loops make needless (`decoder_block.scanned_remat`), where it
-    held one more of every value it saved (row 4751: 12.97 MB against 12.58 MB here)."""
+    the CSE barriers a scanned body's separate loops make needless (`decoder_block.scanned_remat`), where its
+    backward's body held one more of every value it saved (row 4751; 0.23 MB more than naming none here).
+    The rung spares a layer's stacks each layer and recomputes the values it drops once an iteration, so it
+    saves only past a depth: on XLA:CPU's own dot the recomputed attention scores' float32 temporaries
+    outweigh eight layers' stacks, and 24 layers' spare 0.18 MB (train 1533)."""
     held = {}
     for remat in (None, "minimal"):
-        model = decoder(dtype="bfloat16", num_layers=8, emb_features=256, mlp_features=1024, num_heads=4,
+        model = decoder(dtype="bfloat16", num_layers=24, emb_features=256, mlp_features=1024, num_heads=4,
                         num_kv_heads=4, remat=remat)
         base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
         adapter = LoRA(rank=4, modules=("q_proj", "v_proj")).apply(model, base, key=1)

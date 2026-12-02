@@ -21,15 +21,27 @@ def _combined(outputs, totals):
     return jnp.sum(totals / jnp.sum(totals) * outputs)[None, None]
 
 
+def _dividing(seed):
+    """A quotient's three operands near 2^100 (1 + u): the product of its two divisors overflows float32."""
+    rng = np.random.default_rng(seed)
+    return tuple((2.0 ** 100 * (1 + rng.uniform(size=4))).astype(np.float32) for _ in range(3))
+
+
+def _divided(a, b, c):
+    """A quotient divided again, `(a / b) / c`."""
+    return jnp.divide(jnp.divide(a, b), c)
+
+
 def test_a_rewrite_both_arms_would_carry_fails_dews_arm_against_its_reference_as_written():
-    """The convex combination of three equal masses whose outputs are +-2^127 (1 + u) and 3 2^-126 (1 + u'),
-    one function as both arms: compiled with every XLA pass, as Dew's arm is, its fused sum takes each
-    product unrounded beside its rounded opposite and leaves some 3.6e30 where the truth is 1.2e-38. On
-    par with the reference compiled alike, both wrong (row 6909), Dew's arm fails against the reference
-    compiled as written (`_written_twin`), which sums them as written, near the truth, by far more than
-    PARITY to the power WRITTEN."""
+    """A quotient of operands near 2^100 divided again, one function as both arms: compiled with XLA's
+    algebraic simplifier, as Dew's arm is (the gate's switch turns off YNNPACK's and XLA:CPU's fusions, not
+    the simplifier, `arm_forms.switched_off`), `(a / b) / c` is `a / (b * c)`, whose product overflows, and
+    leaves 0 where the truth is some 2^-100. On par with the reference compiled alike, both wrong, Dew's arm
+    fails against the reference compiled as written (`_written_twin`), which divides as written, near the
+    truth, by far more than PARITY to the power WRITTEN. (The convex combination of +-2^127 and a least
+    normal, row 6909's, failed so through XLA:CPU's fused multiply-add, which the switch now turns off.)"""
     with pytest.raises(AssertionError) as raised:
-        assert_as_exact(_combined, _combined, _cancelling, "a combination XLA's fusions rewrite", seeds=8)
+        assert_as_exact(_divided, _divided, _dividing, "a quotient XLA's simplifier rewrites", seeds=8)
     assert raised.type is GateFailure
 
 
@@ -56,13 +68,13 @@ def test_a_twins_products_are_rounded_as_written_its_fusions_kept():
 
 
 def test_a_reference_compiled_without_ynnpacks_fusions_is_held_as_written_too():
-    """The combination as its reference compiled by its site without YNNPACK's fusions (`without_ynn`), a
+    """The quotient as its reference compiled by its site without YNNPACK's fusions (`without_ynn`), a
     policy and not a claim: written apart from Dew, its own function is compiled as written too
     (`_written_twin`), and Dew's arm fails against it as against the plain function."""
     from reference_error import without_ynn
 
     with pytest.raises(GateFailure):
-        assert_as_exact(_combined, without_ynn(_combined), _cancelling, "a combination XLA's fusions rewrite",
+        assert_as_exact(_divided, without_ynn(_divided), _dividing, "a quotient XLA's simplifier rewrites",
                         seeds=8)
 
 

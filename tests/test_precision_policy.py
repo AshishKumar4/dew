@@ -24,6 +24,7 @@ from dew.nn.float_bits import (
     binade_of,
     float_bits,
     lowered_rounded,
+    next_up,
     raised_exactly,
     raw_fields,
     widened_exactly,
@@ -2161,3 +2162,20 @@ def test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed(dtype):
     np.testing.assert_array_equal(formed.view(word), canonical.view(word))
     scales = np.asarray(bits.scales_decoded(jnp.asarray([0x7F, 0xFF], jnp.uint32)))
     np.testing.assert_array_equal(scales.view(np.uint32), np.asarray([0x7FC00000, 0xFFC00000], np.uint32))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16])
+def test_a_values_next_up_is_numpys_nextafter_toward_infinity(dtype):
+    """`next_up` steps every value as NumPy's nextafter toward +inf does (ml_dtypes' for bfloat16): each zero
+    to the least subnormal, a subnormal of either sign, the largest finite to +inf, -inf to the lowest finite,
+    a NaN and +inf kept."""
+    limits = jnp.finfo(dtype)
+    tiny = float(limits.smallest_subnormal)
+    values = np.asarray([0.0, -0.0, 1.0, -1.0, 1.5, -2.5, float(limits.max), -float(limits.max), np.inf,
+                         -np.inf, np.nan, tiny, -tiny, 3 * tiny, -3 * tiny], dtype)
+    got = np.asarray(jax.jit(next_up)(jnp.asarray(values)))
+    expected = np.nextafter(values, np.asarray(np.inf, dtype))
+    width = np.dtype(f"uint{8 * np.dtype(dtype).itemsize}")
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(expected))
+    kept = ~np.isnan(expected)
+    np.testing.assert_array_equal(got[kept].view(width), expected[kept].view(width))

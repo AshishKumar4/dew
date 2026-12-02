@@ -46,11 +46,9 @@ def test_an_error_free_transform_marks_its_arithmetic_where_the_jaxlib_marks():
     barrier, which split the fusions around every transform; lowered from the same trace for a TPU, whose
     compiler is no such one, with its barrier (row 8378). Traced for a GPU they are marked nowhere and keep
     their barrier, as a raw Pallas body a GPU traces must (row 10138). On the barrier path
-    (`dew._cache.BARRIERED`), and on a jaxlib that marks nothing, they lower as before, their operands behind
-    a barrier and nothing marked. The same jitted callables lowered before, under and after the barrier
-    path: a trace of one path is never run on the other."""
-    from jax.extend.backend import no_contract_attribute
-
+    (`dew._cache.BARRIERED`) they lower as before, their operands behind a barrier and nothing marked. The
+    same jitted callables lowered before, under and after the barrier path: a trace of one path is never run
+    on the other."""
     from dew import _cache
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import operations
@@ -77,9 +75,6 @@ def test_an_error_free_transform_marks_its_arithmetic_where_the_jaxlib_marks():
             marks = float_arithmetic(program, paired=paired)
             assert marks and all((mark == "true") == marked for mark in marks), marks
 
-    if no_contract_attribute() is None:
-        held(lowered("cpu"), barrier=True, marked=False)
-        return
     for _ in range(2):
         held(lowered("cpu"), barrier=False, marked=True)
         held(lowered("cuda"), barrier=False, marked=True)

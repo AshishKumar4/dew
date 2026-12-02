@@ -328,8 +328,8 @@ def test_body_key_handles_float0_dag_scaling_equation_context_and_scoped_array_g
         with generation.assumed("sm90"):
             r1 = program._closed(c1, accurate=False, saturation=algebra.SATURATION, kernels=True)
             r2 = program._closed(c2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        assert r1.jaxpr.eqns[-1].ctx.cur_abstract_mesh == first_mesh
-        assert r2.jaxpr.eqns[-1].ctx.cur_abstract_mesh == second_mesh
+        assert terms.equation_mesh(r1.jaxpr.eqns[-1].ctx) == first_mesh
+        assert terms.equation_mesh(r2.jaxpr.eqns[-1].ctx) == second_mesh
 
     scoped_var: contextvars.ContextVar = contextvars.ContextVar("test_scoped_device_array", default=None)
 

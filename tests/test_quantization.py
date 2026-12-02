@@ -24,8 +24,15 @@ import pytest
 from lane_environment import without_flags
 from flax import linen as nn
 from interop_support import extract_fixture, token_draw
-from model_support import attending, compiled_apply, parameter_loss
-from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, dew_path, with_gradients
+from model_support import attending, compiled_apply, float64_twin, parameter_loss
+from reference_error import (
+    as_given,
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    dew_path,
+    widened,
+    with_gradients,
+)
 from token_support import token_rows
 
 from dew.batch import unboxed
@@ -629,28 +636,56 @@ def test_a_recorded_kernel_no_rule_matches_multiplies_by_its_own_recipe():
         activations.apply(served_variables, ids)
 
 
+QUANTIZED_PROGRAMS_SEEDS = 8
+"""Two programs of one quantized decoder's logits (`assert_quantized_alike`), whose errors from float64 pair
+draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
+def applied(scan: str, model, variables):
+    """`model`'s logits over `variables`, its stack scanned or run a layer at a time (`layer_scan`)."""
+    from dew.nn.kernels import generation
+
+    def logits(ids):
+        with generation.chosen(layer_scan=scan):
+            return model.apply(variables, ids)
+    return logits
+
+
+def assert_quantized_alike(forward, reference, truth_fn, label: str) -> None:
+    """`forward` and `reference`, two of Dew's programs of one quantized decoder's logits (a served one
+    scanned and unrolled, serving and its quantized training), on par from `truth_fn`, a float64 twin's
+    (check 1), over drawn token rows: XLA promises two programs no common bits, and an activation's int8
+    code moves with an ulp of its input, moving the logits a code's step (0.098 on this decoder's when JAX
+    0.12.1's CPU fusions rounded two programs' sums apart), as its distance from float64 moves too."""
+    def draw(seed):
+        return (jax.random.randint(jax.random.key(seed), (BATCH, SEQ_LEN), 0, VOCAB),)
+
+    assert_as_exact(forward, dew_path(reference), draw, label, seeds=QUANTIZED_PROGRAMS_SEEDS,
+                    truth_fn=truth_fn)
+
+
 @pytest.mark.parametrize("overrides", [
     {}, {"qk_norm": False}, {"emb_features": 16, "num_heads": 2, "num_kv_heads": 2, "qk_norm": False}],
     ids=["qk-normed", "plain-heads", "two-heads"])
 def test_a_served_int8_decoder_computes_scanned_what_it_computes_unrolled(overrides):
-    """A served int8 decoder (`quantize_for_serving`) whose layers run under the layer scan computes, bit for
-    bit, what it computes unrolled and what its quantized training computes: its scales read as the unrolled
-    stack reads them (`held_scales`). Where the scan's sliced scale fused with the projection's RoPE, the
-    served forward rounded RoPE's rotation twice where the others round once, by up to 3e-3 with one
-    quantized projection (row 12078)."""
-    from dew.nn.kernels import generation
-
+    """A served int8 decoder (`quantize_for_serving`) whose layers run under the layer scan computes what it
+    computes unrolled and what its quantized training computes, on par from float64 (check 1: two
+    programs each): its scales read as the unrolled stack reads them (`held_scales`). Where the scan's
+    sliced scale fused with the projection's RoPE, the served forward rounded RoPE's rotation twice where the
+    others round once, by up to 3e-3 with one quantized projection (row 12078)."""
     pytest.importorskip("qwix")
     spec = Quantization(patterns=(".*_proj",))
-    logits = {}
-    for scan in ("plain", "scanned"):
-        with generation.chosen(layer_scan=scan):
-            model, qmodel, variables, ids = quantized_forward(spec, **overrides)
-            served, served_variables = quantize_for_serving(model, variables, spec, ids)
-            logits[scan] = (np.asarray(compiled_apply(served, served_variables, ids)),
-                            np.asarray(compiled_apply(qmodel, variables, ids)))
-    np.testing.assert_array_equal(logits["scanned"][0], logits["plain"][0])
-    np.testing.assert_array_equal(logits["scanned"][0], logits["scanned"][1])
+    model, qmodel, variables, ids = quantized_forward(spec, **overrides)
+    served, served_variables = quantize_for_serving(model, variables, spec, ids)
+    named = ", ".join(f"{key}={value}" for key, value in overrides.items()) or "qk-normed"
+    # The truth is its quantized training's float64 twin: the served products scale in float32 by design
+    # (`_scaled_in_float32`), which a float64 twin of the served decoder would keep.
+    scanned, truth = applied("scanned", served, served_variables), applied("plain", float64_twin(qmodel),
+                                                                           widened(variables))
+    assert_quantized_alike(scanned, applied("plain", served, served_variables), truth,
+                           f"a served int8 decoder scanned and unrolled, {named}")
+    assert_quantized_alike(scanned, applied("scanned", qmodel, variables), truth,
+                           f"a served int8 decoder and its quantized training, {named}")
 
 
 def test_a_float_decoder_scans_while_another_thread_is_still_importing_qwix(monkeypatch):
@@ -691,29 +726,29 @@ def test_a_served_scan_holds_its_scales_inside_its_layers_alone():
 
 def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
     """A decoder Qwix's own PTQ quantizes (`qwix.PtqProvider`, its params `qwix.quantize_params`) computes
-    under the layer scan, bit for bit, what it computes unrolled (row 12078: 7e-2 apart before)."""
-    from dew.nn.kernels import generation
-
+    under the layer scan what it computes unrolled, on par from float64 (check 1: two programs; row 12078:
+    7e-2 apart before)."""
     qwix = pytest.importorskip("qwix")
-    logits = {}
-    for scan in ("plain", "scanned"):
-        with generation.chosen(layer_scan=scan):
-            model = tiny()
-            prompt = jnp.asarray(token_batch()["text"][:, :4])
-            variables = nn.unbox(model.init(jax.random.key(0), prompt))
-            rules = [qwix.QuantizationRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
-            direct = quantize_with(model, qwix.PtqProvider(rules), methods=entry_methods(model))
-            shapes = nn.unbox(jax.eval_shape(
-                functools.partial(direct.init, jax.random.key(0), jnp.zeros((1, 1), jnp.int32))))
-            held = {**variables, "params": qwix.quantize_params(variables["params"], shapes["params"])}
-            logits[scan] = np.asarray(jax.jit(direct.apply)(held, prompt))
-    np.testing.assert_array_equal(logits["scanned"], logits["plain"])
+    model = tiny()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
+    rules = [qwix.QuantizationRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+    direct = quantize_with(model, qwix.PtqProvider(rules), methods=entry_methods(model))
+    shapes = nn.unbox(jax.eval_shape(
+        functools.partial(direct.init, jax.random.key(0), jnp.zeros((1, 1), jnp.int32))))
+    held = {**variables, "params": qwix.quantize_params(variables["params"], shapes["params"])}
+    # The truth is Qwix's own quantized training of the same rules in float64 over the float weights.
+    rule = qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    trained = quantize_with(model, qwix.QtProvider([rule]), methods=entry_methods(model))
+    assert_quantized_alike(applied("scanned", direct, held), applied("plain", direct, held),
+                           applied("plain", float64_twin(trained), widened(variables)),
+                           "Qwix's own PTQ decoder scanned and unrolled")
+
 
 def test_serving_stores_int8_kernels_and_computes_what_training_quantized():
     """Served weights are int8 values with their scales, and the served
     projections reproduce the quantized-training forward they were trained
-    under bit for bit, away from fp32 (unquantized products would leave it
-    bitwise). Observed on CPU: 1.2e-01 from fp32 on logits of order 3.
+    under, on par from float64 (check 1: two programs), away from fp32
+    (unquantized products would leave it bitwise). Observed on CPU: 1.2e-01 from fp32 on logits of order 3.
     (Qwix's serving and training providers quantize attention's matmuls of
     two activations differently: with those quantized too, the two forwards
     differ by 3e-02.)"""
@@ -723,9 +758,11 @@ def test_serving_stores_int8_kernels_and_computes_what_training_quantized():
     served, served_variables = quantize_for_serving(model, variables, spec, ids)
     dtypes = {leaf.dtype for leaf in jax.tree.leaves(served_variables["params"])}
     assert jnp.dtype(jnp.int8) in dtypes
-    logits = compiled_apply(served, served_variables, ids)
-    np.testing.assert_array_equal(logits, compiled_apply(qmodel, variables, ids))
-    assert not np.array_equal(logits, model.apply(variables, ids))
+    assert_quantized_alike(applied("scanned", served, served_variables),
+                           applied("scanned", qmodel, variables),
+                           applied("scanned", float64_twin(qmodel), widened(variables)),
+                           "serving's int8 decoder and its quantized training")
+    assert not np.array_equal(compiled_apply(served, served_variables, ids), model.apply(variables, ids))
 
 
 def test_a_banked_runs_expert_lookup_reads_served_quantized_kernels():
