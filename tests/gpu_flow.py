@@ -207,6 +207,7 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
     # Read when the flow runs: generation_support reads, in a prepare, model_flows' node target, whose
     # module imports this one, so importing it here made a flow module imported first refuse to import in
     # every GPU tier part's prepare (a circular import: its sites went unprepared).
+    import store_wire
     import tier_wire
     from generation_support import lowers_as, runnable
 
@@ -235,6 +236,8 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
             print(f"cell: {cell.label}", flush=True)
             tried_before = _tried()
             running = RUNNING.set(cell.label)
+            # A cell that compiles at its run declares the arms it reaches so (`arm_store.stored_call`).
+            at_run = store_wire.AT_RUN_CELL.set(cell.at_run)
             try:
                 cell.run()
             except pytest.skip.Exception as skip:
@@ -253,6 +256,7 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
                 passed += 1
             finally:
                 RUNNING.reset(running)
+                store_wire.AT_RUN_CELL.reset(at_run)
     finally:
         # Counted however the flow ends, so a flow stopped early still reports what it ran.
         _depth -= 1

@@ -805,6 +805,11 @@ def _identities(corrects: bool, scalar: bool, values_read: bool = False, apart: 
     along a vector of its own beside the write's (`erased`, `Parts.erase`: `D h - s A (C^T h)^T + B U^T`)
     solves its erased values `W` in one system, `(I + s gram(C, A)) W = s (C entering) h + s gram(C, B) U`,
     its writes known, and its outputs and state are both rank-one sums, the writes' less the erases'."""
+    if readout_stride < 1:
+        raise Refused(f"a readout stride of {readout_stride} must be at least 1")
+    if readout_stride > 1 and (values_read or across or apart):
+        raise Refused(
+            f"readout_stride={readout_stride} beside values_read, across or apart has no chunk form")
     values = Chunk.token("U")
     given, other, lower, left, right = vars_("given other lower left right", Chunk)
     h = Chunk.entering()
@@ -1015,6 +1020,9 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     extracted by each node's work (`_work`; a solve, which
     no node computes until an identity rewrites it, costs past every form), and the extracted form priced
     exactly, its shared nodes once and its critical path along its chains (`_priced`)."""
+    if extents.readout_stride < 1 or extents.tokens % extents.readout_stride:
+        raise Refused(f"a chunk of {extents.tokens} tokens is not divisible by "
+                      f"readout_stride={extents.readout_stride}")
     began = time.perf_counter()
     values = Chunk.token("U")
     loop = Chunk.loop(values) if corrects else Chunk.plain(values)

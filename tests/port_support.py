@@ -17,9 +17,9 @@ from dew.nn.kernels import generation
 
 @contextlib.contextmanager
 def row_names_port(choice: str, kernel: str, *, port: bool = True) -> Iterator[None]:
-    """`choice`'s port `kernel` where `port`, at the default product precision where Triton runs it
-    (`generation.triton_runs`), else XLA."""
+    """`choice`'s port `kernel` where `port`, at the default product precision where CUDA Triton runs it
+    (`generation.cuda_at_least`), else XLA."""
     with (generation.chosen(**{choice: kernel if port else "xla"}),
-          jax.default_matmul_precision("default") if port and generation.triton_runs()
+          jax.default_matmul_precision("default") if port and generation.cuda_at_least(8, 0)
           else contextlib.nullcontext()):
         yield

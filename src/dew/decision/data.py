@@ -127,7 +127,10 @@ class Example:
         if name in self.targets:
             target = np.asarray(self.targets[name], np.float64)
             return target / target.sum()
-        return np.eye(len(self.questions[name].options))[self.labels()[name]]
+        # One vector, its answer's entry one: a question's options can number hundreds.
+        target = np.zeros(len(self.questions[name].options))
+        target[self.labels()[name]] = 1.0
+        return target
 
 
 def _checked_groups(groups: Sequence[tuple[str, Mapping[str, Mapping[str, str]]]],

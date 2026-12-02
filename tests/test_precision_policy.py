@@ -1303,12 +1303,12 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         assert recurrence_chunk.chunk_rounding(delta=True, dtype=jnp.bfloat16)
     with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
         assert not recurrence_chunk.fast_rounding(jnp.bfloat16)
-        # Where Triton runs the ports, their fp32 products are TF32; off a GPU they interpret, exact under
+        # Where CUDA Triton runs the ports, their fp32 products are TF32; off one they interpret, exact under
         # any declaration (`recurrence_chunk._port_precision`).
         with generation.assumed("sm90"):
             assert not any(admits(supports, np.float32) for supports in ports)
             assert all(admits(supports, jnp.bfloat16) for supports in ports)
-        assert generation.triton_runs() or all(admits(supports, np.float32) for supports in ports)
+        assert generation.cuda_at_least(8, 0) or all(admits(supports, np.float32) for supports in ports)
         assert admits(recurrence_chunk.TEMPLATE_SUPPORTS, np.float32)
     with generation.run_precision(Numerics("32-true", matmul="TF32_TF32_F32")):
         assert reference_only(query, None, None, force_fp32_for_softmax=True)
@@ -1378,6 +1378,37 @@ def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
         if kernels == {"mosaic_gpu"} and fast == {"mosaic_gpu"}:
             assert flops == [held * whole_terms / rounded_terms for held in fast_flops], matmul
     assert routed("TF32_TF32_F32") == ({"xla"}, [])
+
+
+def test_an_unsigned_64_bit_word_rounds_once_to_binary64():
+    """Exact dyadic values on either side of a rounding midpoint, including when the whole
+    input word is discarded. Compare the encoded bits, so a negative zero cannot pass as zero."""
+    from fractions import Fraction
+
+    from dew.nn.float_bits import rounded_binary
+
+    cases = [(1 << 63, -1138), (1 << 63 | 1, -1138), (1 << 63, -1139),  # at/below half a subnormal
+             (3, -1075), (5, -1075), ((1 << 53) - 1, -1075),  # odd/even ties, carry into normal
+             ((1 << 54) - 1, -53), ((1 << 54) - 1, 970)]  # carry/overflow
+    words, exponents, tails, signs, truth = [], [], [], [], []
+    for word, exponent in cases:
+        for tail in (-1, 0, 1):
+            exact = (word + Fraction(tail, 4)) * Fraction(2) ** exponent
+            try:
+                nearest = float(exact)
+            except OverflowError:
+                nearest = np.inf
+            for negative in (False, True):
+                words.append(word)
+                exponents.append(exponent)
+                tails.append(tail)
+                signs.append(int(negative) << 63)
+                truth.append(-nearest if negative else nearest)
+    with jax.enable_x64(new_val=True):
+        found = jax.jit(lambda s, w, e, t: rounded_binary(s, w, e, jnp.float64, tail=t))(
+            jnp.asarray(signs, jnp.uint64), jnp.asarray(words, jnp.uint64),
+            jnp.asarray(exponents, jnp.int32), jnp.asarray(tails, jnp.int32))
+    np.testing.assert_array_equal(np.asarray(found).view(np.uint64), np.asarray(truth).view(np.uint64))
 
 
 def test_a_float64_value_asked_for_without_x64_fails_rather_than_computing_in_float32():

@@ -327,10 +327,12 @@ def _segment_parts(declaration: Scan, names: Sequence[str], affine, chunk: Mappi
 
 
 def _unreset(declaration: Scan) -> Scan:
-    """`declaration` with no reset, as a window takes it: its segment ends before the next document's first
-    token, and its origin takes its own exponent and reads the memory entering it, decayed and read as a
-    row's entering state is, not zero."""
-    return dataclasses.replace(declaration, reset=None)
+    """`declaration` with no reset, as a window takes it: drops the reset operand and marker so a strided
+    window or hooked replay never validates the suppressed reset mask as a readout."""
+    if declaration.reset is None:
+        return declaration
+    kept = {name: axes for name, axes in declaration.operands.items() if name != declaration.reset}
+    return dataclasses.replace(declaration, operands=kept, reset=None)
 
 
 def _replay_backward(replay: Callable, names: Sequence[str], chunk, state, d_state, d_outputs, walked=None):
@@ -442,52 +444,57 @@ def _walked_tokens(declaration: Scan, chunk: Mapping) -> tuple[dict, dict]:
 
 
 def _split_walked(declaration: Scan, names: Sequence[str], affine, chunk: Mapping) -> tuple:
-    """Partition walked operands into update-rate (`T`) and readout-rate (`T // stride`) views."""
+    """Partition walked operands into update-rate (`T`), readout-only (`T // stride`), and unused sets."""
     along, every = _walked_tokens(declaration, chunk)
     stride = declaration.readout_stride
     if stride == 1:
         count = next(iter(along.values())).shape[0]
-        return along, along, {}, every, {}, count
+        return along, {}, {}, every, {}, set(along), count
     update_live = read_by(affine.update.jaxpr, affine.update.jaxpr.outvars)
-    update_names = {names[index] for index, var in enumerate(affine.update.jaxpr.invars[1:])
-                    if var in update_live}
+    readout_live = read_by(affine.readout.jaxpr, affine.readout.jaxpr.outvars)
+    update_names = {names[i] for i, v in enumerate(affine.update.jaxpr.invars[1:]) if v in update_live}
+    readout_names = {names[i] for i, v in enumerate(affine.readout.jaxpr.invars[1:]) if v in readout_live}
     if declaration.reset is not None:
         update_names.add(declaration.reset)
-    update_along = {name: value for name, value in along.items() if name in update_names}
-    readout_only = {name: value for name, value in along.items() if name not in update_names}
+    update_along = {n: v for n, v in along.items() if n in update_names}
+    readout_only = {n: v for n, v in along.items() if n in readout_names and n not in update_names}
+    dead_along = {n: v for n, v in along.items() if n not in update_names and n not in readout_names}
     if not update_along:
         raise Refused(f"readout_stride={stride} requires at least one walked update operand")
-    counts = {value.shape[0] for value in update_along.values()}
+    counts = {val.shape[0] for val in update_along.values()}
     if len(counts) != 1:
         raise Refused(f"walked update operands have mismatched lengths: {sorted(counts)}")
     (count,) = counts
     _readout_stride(declaration, affine, count)
     readouts = count // stride
-    for name, value in readout_only.items():
-        if value.shape[0] != readouts:
-            raise Refused(f"readout operand {name!r} has walked length {value.shape[0]}, expected {readouts} "
+    for name, val in readout_only.items():
+        if val.shape[0] != readouts:
+            raise Refused(f"readout operand {name!r} has walked length {val.shape[0]}, expected {readouts} "
                           f"for readout_stride={stride} over {count} update tokens")
-    readout_along = {**{name: value[stride - 1::stride] for name, value in update_along.items()},
-                     **readout_only}
-    placeholders = {name: jnp.zeros(value.shape[1:], value.dtype) for name, value in readout_only.items()}
-    return update_along, readout_along, readout_only, every, placeholders, count
+    placeholders = {n: jnp.zeros(v.shape[1:], v.dtype)
+                    for n, v in (*readout_only.items(), *dead_along.items())}
+    return update_along, readout_only, dead_along, every, placeholders, readout_names, count
 
 
 def _token_parts(
     declaration: Scan, names: Sequence[str], affine, chunk: Mapping,
 ) -> tuple[tuple, np.floating | None]:
     """A chunk's parts and its held subnormal reader scale, if any."""
-    update_along, readout_along, _, every, placeholders, _ = _split_walked(declaration, names, affine, chunk)
-    if declaration.readout_stride == 1:
-        parts = jax.vmap(
-            lambda token: _at_token(declaration, names, affine, {**token, **every})
-        )(update_along)
+    update_along, readout_only, dead_along, every, placeholders, readout_names, _ = _split_walked(
+        declaration, names, affine, chunk)
+    stride = declaration.readout_stride
+    if stride == 1:
+        parts = jax.vmap(lambda tok: _at_token(declaration, names, affine, {**tok, **every}))(update_along)
     else:
         exponent, b, u, strength, c, across, erase = jax.vmap(
-            lambda token: _at_token(declaration, names, affine, {**token, **every, **placeholders},
-                                    update_only=True)
-        )(update_along)
-        q, r = jax.vmap(lambda token: _readout_at_token(names, affine, {**token, **every}))(readout_along)
+            lambda tok: _at_token(declaration, names, affine, {**tok, **every, **placeholders},
+                                  update_only=True))(update_along)
+        readout_along = {**{n: v[stride - 1::stride] for n, v in update_along.items() if n in readout_names},
+                         **readout_only}
+        readout_pad = {n: jnp.zeros(v.shape[1:], v.dtype)
+                       for n, v in (*update_along.items(), *dead_along.items()) if n not in readout_names}
+        q, r = jax.vmap(
+            lambda tok: _readout_at_token(names, affine, {**tok, **every, **readout_pad}))(readout_along)
         parts = (exponent, b, u, strength, c, q, r, across, erase)
     reader = parts[1 + TOKENS.index("Q")]
     held = subnormal_reader_scale(affine.reader_scale, jnp.result_type(affine.reader_scale, reader))
@@ -644,19 +651,17 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
 
 def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h,
                       walked=None) -> tuple:
-    """`_replayed` for `Scan.readout_stride > 1` (row 9715): updates `stride` times per logical token and
-    emits one output from `readout_only` operands without zero-padding the reader or allocating `m*S` rows."""
-    update_along, _, readout_only, every, placeholders, count = _split_walked(
+    """`_replayed` for `Scan.readout_stride > 1` (row 9715): updates `stride` times per logical token."""
+    update_along, readout_only, dead_along, every, placeholders, _, count = _split_walked(
         declaration, names, affine, chunk)
     stride = _readout_stride(declaration, affine, count)
     _apart(declaration, affine, count)
     readouts = count // stride
     update_along = {**update_along,
-                    **{name: jnp.broadcast_to(value, (count, *value.shape)) for name, value in every.items()}}
-    grouped = {name: value.reshape(readouts, stride, *value.shape[1:])
-               for name, value in update_along.items()}
-    one = {name: jax.ShapeDtypeStruct(x.shape[1:], x.dtype, weak_type=jax.typeof(x).weak_type)
-           for name, x in (*update_along.items(), *readout_only.items())}
+                    **{name: jnp.broadcast_to(val, (count, *val.shape)) for name, val in every.items()}}
+    grouped = {n: v.reshape(readouts, stride, *v.shape[1:]) for n, v in update_along.items()}
+    one = {n: jax.ShapeDtypeStruct(x.shape[1:], x.dtype, weak_type=jax.typeof(x).weak_type)
+           for n, x in (*update_along.items(), *readout_only.items(), *dead_along.items())}
     scale = affine.reader_scale
     reader_dtype = jax.eval_shape(lambda step: _readout_at_token(names, affine, step)[0], one).dtype
     split_read = subnormal_reader_scale(scale, jnp.result_type(scale, reader_dtype)) is not None
@@ -666,7 +671,7 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
     h = h.astype(carried)
 
     def advance(h, sub, readout_step=None):
-        z, b, u, strength, c, _, erase = _at_token(declaration, names, affine, {**sub, **placeholders},
+        z, b, u, strength, c, _, erase = _at_token(declaration, names, affine, {**placeholders, **sub},
                                                    update_only=True)
         entered = (None if not affine.before else h if declaration.reset is None
                    else jnp.where(sub[declaration.reset], 0.0, h))
@@ -676,7 +681,7 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
                  else jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
         factors = jax.tree.map(lambda factor: factor[:, None], decay)
         readout = (None if readout_step is None
-                   else _readout_at_token(names, affine, {**sub, **readout_step}))
+                   else _readout_at_token(names, affine, {**placeholders, **sub, **readout_step}))
         return _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read, readout)
 
     if walked is None:
@@ -696,10 +701,10 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
         row, substeps, readout_step = inputs
         base = row * stride
 
-        def hooked_sub(inner, item):
-            ih, iown = before(item[0], inner[0], inner[1])
-            ih, _ = advance(ih.astype(carried), item[1])
-            return (ih, after(item[0], ih, iown)), None
+        def hooked_sub(inner, step):
+            ih, iown = before(step[0], inner[0], inner[1])
+            ih, _ = advance(ih.astype(carried), step[1])
+            return (ih, after(step[0], ih, iown)), None
 
         (h, own), _ = lax.scan(hooked_sub, (h, own),
                                (base + jnp.arange(stride - 1), jax.tree.map(lambda x: x[:-1], substeps)))
@@ -1115,7 +1120,9 @@ def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Ca
         # Through decays a token back (`between_before`), a pair factors at the reference's next row.
         through = terms.args_of(args[3], Chunk.decay)
         part = None if through is None else terms.text(through[0])
-        value = _paired(of(args[0]), of(args[1]), of(args[3]), issue, _pairing_role(args[0]),
+        strided_per_key = part == "between_readout" and decays.between.shape[-1] > 1
+        between = decays.between if strided_per_key else of(args[3])
+        value = _paired(of(args[0]), of(args[1]), between, issue, _pairing_role(args[0]),
                         apart=terms.integer(args[2]), back=part == "between_before",
                         stride=readout_stride if part == "between_readout" else 1)
     elif (args := terms.args_of(node, Chunk.spread)) is not None:
@@ -1436,17 +1443,15 @@ def _paired(left, right, between, issue: Callable | None = None, role: str = "sc
     (`_Decays.between_before`) factor as `_factored` states."""
     joined = between
     if apart:
-        rows = (jnp.arange(between.shape[0]) * stride + (stride - 1))[:, None] // apart
+        rows = jnp.arange(between.shape[0])[:, None] // apart
         columns = jnp.arange(between.shape[1])[None, :] // apart
         joined = jnp.where((rows > columns)[:, :, None], between, -0.0)
-    active = jnp.any(~_crossed(joined), axis=-1)
     issue = issue or _issued
     if between.shape[-1] == 1:
-        # The product selected before its decay multiplies it: an inactive pair's may overflow, whose zero
-        # decay's derivative would read it.
+        active = jnp.any(~_crossed(joined), axis=-1)
         products = jnp.where(active, issue(role, left, right.T), 0.0)
         return _kept(products, joined, ~jnp.isnan(products))[..., 0] * joined[..., 0]
-    # The factors read the reference's own decay (1, on the diagonal a strict pairing excludes).
+    active = jnp.any(~_crossed(joined if stride == 1 else joined[stride - 1::stride]), axis=-1)
     return jnp.where(active, _factored(left, right, between, joined, issue, role, back=back,
                                        stride=stride), 0.0)
 
@@ -1554,66 +1559,59 @@ factors, or where any group's flushes a decayed factor or ends nonfinite, every 
 
 def _factored(left, right, between, joined, issue: Callable, role: str, *, back: bool = False,
               stride: int = 1):
-    """A per-key decay's pairs `sum_k left_ik right_jk between_ijk` over sub-chunks of `SUB` rows
-    (`recurrence_algebra.SUB`, fla's BC): a pair of an earlier sub-chunk's key `j` and a later one's row `i`
-    is the product of the row decayed to the reference `p` before its sub-chunk and the key decayed from it,
-    with a dot unless a factor underflows; then the portable contraction holds all factors until the sum lands
-    (row 12888). A sub-chunk's own pairs are elementwise over its keys (at most SUB^2 K a sub-chunk, not C^2
-    K), by the pairing's own decays (joined less a strict pairing's diagonal). Decays a token back
-    (between_before, row i `between`'s row `i - 1`) factor as `between_back_ip between_back_(p+1)j`, the key's
-    factor read at the reference's next row, its own sub-chunk's first: `between_back_pj` is a token short of
-    `p`, which the pair's whole decay spans (`exp(G_{i-1} - G_p) exp(G_p - G_j)`). For strided readouts
-    (`stride > 1`, `back` False), each sub-chunk covers `sub_rows = max(1, SUB // stride)` readout rows and
-    `sub_cols = sub_rows * stride` update columns, so the reference update row `first * sub_cols - 1` is
-    readout row `first * sub_rows - 1`. The sub-chunks' blocks are
-    taken by static slices (the chunk padded to whole sub-chunks with crossed keys, which pair nothing) and
-    the portable pairs taken in one batched call, the diagonal blocks' and every earlier sub-chunk's, one
-    repair decision and one exact sum: a call a block traced the pairs' arithmetic again for each of a chunk's
-    `S (S + 1) / 2`, 84% of a GLM-5 tiny forward's 85k StableHLO ops (two walks of 36k ops, 71k of them these
-    calls); a call a kind, each exact sum's 13k to 15k ops (row 14108)."""
+    """A per-key decay's pairs `sum_k left_ik right_jk between_ijk` over update-space `SUB` tiles
+    (`recurrence_algebra.SUB`), keeping exact reference rows `p = first * SUB - 1` for `stride > 1` so no
+    strided tile shifts a decay boundary into early underflow, while enumerating only emitting queries."""
     from dew.nn.kernels import recurrence_algebra
 
     rows_count, cols_count = left.shape[0], right.shape[0]
     work = at_least_fp32(jnp.result_type(left, right, joined))
     if rows_count == 0:
         return jnp.zeros((0, cols_count), work)
-    sub_rows = max(1, recurrence_algebra.SUB // stride)
-    sub_cols = sub_rows * stride
-    blocks = -(-rows_count // sub_rows)
-    pad_rows, pad_cols = blocks * sub_rows - rows_count, blocks * sub_cols - cols_count
-    if pad_rows or pad_cols:
-        left = jnp.pad(left, ((0, pad_rows), (0, 0)))
+    sub = recurrence_algebra.SUB
+    blocks = -(-cols_count // sub)
+    pad_cols = blocks * sub - cols_count
+    if pad_cols:
         right = jnp.pad(right, ((0, pad_cols), (0, 0)))
-        between, joined = (jnp.pad(x, ((0, pad_rows), (0, pad_cols), (0, 0)), constant_values=-0.0)
+        between, joined = (jnp.pad(x, ((0, pad_cols), (0, pad_cols), (0, 0)), constant_values=-0.0)
                            for x in (between, joined))
+    if stride == 1:
+        if pad_cols:
+            left = jnp.pad(left, ((0, pad_cols), (0, 0)))
+        sub_rows, tile_counts = sub, [sub] * blocks
+        own_left = left.reshape(blocks, sub, left.shape[-1])
+        row_positions: list = [slice(first * sub, (first + 1) * sub) for first in range(blocks)]
+    else:
+        sub_rows = -(-sub // stride)
+        tile_rows = [[r for r in range(rows_count)
+                      if first * sub <= r * stride + stride - 1 < (first + 1) * sub]
+                     for first in range(blocks)]
+        tile_counts = [len(rs) for rs in tile_rows]
+        row_positions = [[r * stride + stride - 1 for r in rs] for rs in tile_rows]
+        left_pad = jnp.concatenate([left, jnp.zeros((1, left.shape[-1]), left.dtype)], axis=0)
+        own_left = jnp.stack([left_pad[jnp.asarray([*rs, *([rows_count] * (sub_rows - len(rs)))], jnp.int32)]
+                              for rs in tile_rows])
+    own_right = right.reshape(blocks, sub, right.shape[-1])
     earlier = [(first, start) for first in range(blocks) for start in range(first)]
+    def row_slice(x, first):
+        pos = row_positions[first]
+        if isinstance(pos, slice):
+            return x[pos]
+        taken = x[jnp.asarray(pos, jnp.int32)] if pos else jnp.zeros((0, *x.shape[1:]), x.dtype)
+        return jnp.pad(taken, ((0, sub_rows - len(pos)), *((0, 0) for _ in range(x.ndim - 1))),
+                       constant_values=-0.0)
 
-    def row_block(x, rows):
-        return x[rows * sub_rows:(rows + 1) * sub_rows]
-
-    def col_block(x, columns):
-        return x[columns * sub_cols:(columns + 1) * sub_cols]
-
-    def tile(x, rows, columns):
-        return x[rows * sub_rows:(rows + 1) * sub_rows, columns * sub_cols:(columns + 1) * sub_cols]
-
-    # The diagonal blocks' rows and keys are contiguous: reshaped (a reshape's transpose).
-    own_left = left.reshape(blocks, sub_rows, left.shape[-1])
-    own_right = right.reshape(blocks, sub_cols, right.shape[-1])
-    decay = jnp.stack([tile(joined, first, first) for first in range(blocks)])
+    decay = jnp.stack([row_slice(joined, first)[:, first * sub:(first + 1) * sub] for first in range(blocks)])
     groups: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]] = [
         (own_left, own_right, decay, None)]
     if earlier:
         rows = jnp.stack([own_left[first] for first, _ in earlier])
         keys = jnp.stack([own_right[start] for _, start in earlier])
-        # The reference a token before the row's sub-chunk: the row's decay to it, the key's from it (its
-        # next row a token back, `back`).
-        before = jnp.stack([row_block(between, first)[:, first * sub_cols - 1] for first, _ in earlier])
+        before = jnp.stack([row_slice(between, first)[:, first * sub - 1] for first, _ in earlier])
         after = jnp.stack(
-            [col_block(between[first * sub_rows - 1 + back], start) for first, start in earlier])
+            [between[first * sub - 1 + back, start * sub:(start + 1) * sub] for first, start in earlier])
         groups.append((rows, keys, before, after))
     if issue is _issued:
-        # The own blocks and the earlier ones in one call: one repair decision and one exact sum (row 14108).
         diagonal, *off = _portable_pairs(*(tuple(None if x is None else x.astype(work) for x in group)
                                            for group in groups))
         off = off[0] if earlier else []
@@ -1623,11 +1621,12 @@ def _factored(left, right, between, joined, issue: Callable, role: str, *, back:
                for rows, keys, before, after in groups[1:] if after is not None
                for place in range(len(earlier))]
     placed = {pair: place for place, pair in enumerate(earlier)}
-    zeros = jnp.zeros((sub_rows, sub_cols), work)
-    rows = [jnp.concatenate([off[placed[first, start]] if start < first else
-                             diagonal[first] if start == first else zeros for start in range(blocks)], axis=1)
-            for first in range(blocks)]
-    return jnp.concatenate(rows, axis=0)[:rows_count, :cols_count]
+    zeros = jnp.zeros((sub_rows, sub), work)
+    blocks_out = [jnp.concatenate([off[placed[first, start]] if start < first else
+                                   diagonal[first] if start == first else zeros
+                                   for start in range(blocks)], axis=1)[:tile_counts[first]]
+                  for first in range(blocks)]
+    return jnp.concatenate(blocks_out, axis=0)[:rows_count, :cols_count]
 
 
 def spread(readers, values, keys, between, *, weights=None, issue: Callable | None = None):

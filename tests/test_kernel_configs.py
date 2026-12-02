@@ -2276,7 +2276,7 @@ def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
         walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
                                 width=width, depth=contraction, groups=None).priced(
             operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
-            itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
+            uniform_depth=True, itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
             bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
         return walk.seconds(1) + target.launch_seconds
 

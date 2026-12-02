@@ -27,7 +27,22 @@ import pytest
 from fla_sites import RECORDED, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU, lowers, production_refusals
 from identity_cover import COVER_PRECISION, IDENTITY_COVER
-from kernel_compile import compile_mosaic_kernels, each_build, gate_generations, mosaic_failures, runs, spills
+from kernel_compile import (
+    compile_mosaic_kernels,
+    each_build,
+    gate_generations,
+    mosaic_failures,
+    runs,
+    spill_roles,
+    spills,
+)
+from recurrence_gate_support import (
+    advance_compile_slot,
+    compile_packed_kda_rung,
+    has_packed_kda_rung,
+    probe_spilled,
+    probed_case,
+)
 from reference_error import assert_as_exact, declared_seeds
 from test_recurrence_chunk import (
     FORMED,
@@ -1361,6 +1376,37 @@ def _gate_call(name: str, dtype, given: list, starts, tiles, family, *, training
     return fn, (*given, *skip, *([starts] if packed else []))
 
 
+def _gate_bound(name: str, dtype, *, packed: bool, rows: int = 1, length: int = 256) -> tuple:
+    """Operand shapes, starts, and bound template call shared by `compiled_cases` and forced cases."""
+    args = resource_operands(name, dtype, rows, length)
+    starts = jax.ShapeDtypeStruct((rows, length), jnp.bool_) if packed else None
+    # A delta rule's layer declares unit keys and sigmoid write gates (`recurrence.Hooks.inverse_bound`).
+    bound = template.MOSAIC.bind(*args, starts, max_segments=8 if packed else None,
+                                 bound=None if name in RATED else 1.0,
+                                 **_form(name, dtype), **_skipped(name))
+    return args, starts, bound
+
+
+def _gate_case(facts, family, name: str, dtype, args, starts, bound, tiles: mainloop.Tiles, *,
+               training: bool, packed: bool, kind: str = '', label: str | None = None,
+               rows: int = 1, length: int = 256) -> tuple:
+    """Executable `KernelCase`, planned launches, and ran tiles for `(name, dtype, tiles)` under `facts`."""
+    from fla_gdn_support import KernelCase
+
+    tiles = _ran(tiles, training=training)
+    _, value_heads, key_width, value_width, _ = RESOURCE_SHAPES[name]
+    if label is None:
+        label = (f"{name} {jnp.dtype(dtype).name} {'training' if training else 'forward'}"
+                 f"{' packed' if packed else ''} {kind}{tiles}")
+    launches = template.MOSAIC.launches(bound, tiles, facts, backward=training)
+    given = list(args)
+    if training:
+        given += [jax.ShapeDtypeStruct((rows, length, value_heads, value_width), dtype),
+                  jax.ShapeDtypeStruct((rows, value_heads, key_width, value_width), jnp.float32)]
+    call = functools.partial(_gate_call, name, dtype, given, starts, tiles, family, training=training)
+    return KernelCase(label, call, _models(launches, family, facts)), launches, tiles
+
+
 def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: tuple | None = None,
                    launched: dict | None = None) -> list:
     """The resource gate's cases on `target` (`KernelCase`s), each with its launches' register models: each
@@ -1370,8 +1416,6 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
     (`template.planned`), each call the template refuses into `refused`, and the launches a case's
     model refuses by its label into `apart` where they are held apart (`apart_failures`), and each case's
     bound call and tiles by its label into `launched` where given (`stepped_down`)."""
-    from fla_gdn_support import KernelCase
-
     # The bundle the template derives on (`template.bundle`): a gate compiling and modelling another, an
     # sm100's mma.sync where its calls take tcgen05's chunks, stated a solve's family its launch did not run.
     facts = generation.gpu_target(target)
@@ -1381,12 +1425,7 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
     def cases(name: str, dtype, *, training: bool, packed: bool, variant: int | None) -> list:
         """The case's kernels at its derived tiles, or, one row's forward, at its `variant`-th other variant
         (`Mosaic.variants`)."""
-        args = resource_operands(name, dtype, rows, length)
-        starts = jax.ShapeDtypeStruct((rows, length), jnp.bool_) if packed else None
-        # A delta rule's layer declares unit keys and sigmoid write gates (`recurrence.Hooks.inverse_bound`).
-        bound = template.MOSAIC.bind(*args, starts, max_segments=8 if packed else None,
-                                     bound=None if name in RATED else 1.0,
-                                     **_form(name, dtype), **_skipped(name))
+        args, starts, bound = _gate_bound(name, dtype, packed=packed, rows=rows, length=length)
         with generation.assumed(facts):
             derived = template.MOSAIC.derived(bound, facts)
             if derived is None and variant is not None:
@@ -1396,9 +1435,9 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
                 refused.append(f"{name} {jnp.dtype(dtype).name}{' training' if training else ''}")
                 assert not template.MOSAIC.eligible(bound, facts)
                 return []
-            # The variants beside the derived tiles, whatever their order (`Mosaic.variants`).
-            others = [tiles for tiles in template.MOSAIC.variants(bound) if tiles != derived]
             if isinstance(variant, int):
+                # The variants beside the derived tiles, whatever their order (`Mosaic.variants`).
+                others = [tiles for tiles in template.MOSAIC.variants(bound) if tiles != derived]
                 assert len(others) <= NEIGHBOURS, f"{name} has {len(others)} variants, past NEIGHBOURS"
                 return [case(name, dtype, args, starts, bound, tiles, training=training, packed=packed,
                              kind='') for tiles in others[variant:variant + 1]]
@@ -1419,15 +1458,11 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
                 for tiles, kind in [(derived, ''), *walked]]
 
     def case(name: str, dtype, args, starts, bound, tiles, *, training: bool, packed: bool, kind: str):
-        tiles = _ran(tiles, training=training)
-        _, value_heads, key_width, value_width, _ = RESOURCE_SHAPES[name]
-
-        def array(*shape, kind=dtype):
-            return jax.ShapeDtypeStruct(shape, kind)
-
-        label = (f"{name} {jnp.dtype(dtype).name} {'training' if training else 'forward'}"
-                 f"{' packed' if packed else ''} {kind}{tiles}")
-        plans[label] = template.MOSAIC.launches(bound, tiles, facts, backward=training)
+        kernel_case, launches, tiles = _gate_case(
+            facts, family, name, dtype, args, starts, bound, tiles, training=training, packed=packed,
+            kind=kind, rows=rows, length=length)
+        label = kernel_case.name
+        plans[label] = launches
         if launched is not None:
             launched[label] = (bound, tiles)
         with generation.assumed(facts):
@@ -1438,23 +1473,15 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
             # Forced role counts can include a launch the model refuses: at setmaxnreg's least producer, as
             # the template's legality judges it, a raised producer's consumers the assembler's to certify.
             # Its admitted neighbours still have to hold (`apart_failures`).
-            unheld = {launch.name for launch in plans[label]
+            unheld = {launch.name for launch in launches
                       if launch.registers > _model(dataclasses.replace(launch, producer=None), family,
                                                    facts).budget}
             if unheld:
                 apart[label] = unheld
-
-        given = list(args)
-        if training:
-            given += [array(rows, length, value_heads, value_width),
-                      array(rows, value_heads, key_width, value_width, kind=jnp.float32)]
-        call = functools.partial(_gate_call, name, dtype, given, starts, tiles, family, training=training)
-
-        return KernelCase(label, call, _models(plans[label], family, facts))
+        return kernel_case
 
     return [kernel for group in (GATE_GROUPS if only is None else [only])
             for kernel in cases(group[0], group[1], training=group[2], packed=group[3], variant=group[4])]
-
 
 def planned_failures(found: list, plans: dict) -> list[str]:
     """Each compiled kernel of each build's run (`kernel_compile.runs`) past its case's plan's shared memory
@@ -1505,6 +1532,28 @@ def resource_failures(cases: list, found: list, plans: dict, apart: dict) -> lis
     return failed + apart_failures([record for record in found if record['name'] in apart], apart)
 
 
+@pytest.mark.parametrize(('name', 'length'), [('kimi-linear-kda', 64), ('qwen3.5-27b-gdn', 65)])
+def test_a_short_states_walk_only_autotunes_slots_its_sequence_can_fill(name, length):
+    """Ordinary rows never share a states ring. A tail token counts as a chunk. A user can still
+    force a larger physical ring at the same legal geometry."""
+    dtype = jnp.bfloat16
+    op = template.MOSAIC
+    target = generation.gpu_target('NVIDIA GH200 480GB')
+    args = resource_operands(name, dtype, 2, length)
+    bound = op.bind(*args, None, bound=1.0, **_form(name, dtype))
+    with generation.assumed(target):
+        derived, *others = op.variants(bound)
+        for tiles in (derived, *others):
+            for actual in (tiles, tiles.forward or tiles):
+                assert actual.stages <= -(-length // actual.chunk), actual
+        actual = derived.forward or derived
+        states = op._states(bound, actual, target)
+        deeper = dataclasses.replace(actual, stages=actual.stages + 1)
+        assert op.pinnable(bound, deeper)
+        pinned = op._states(bound, deeper, target)
+    assert pinned.shared > states.shared and pinned.programs == states.programs
+
+
 def test_a_refusals_roles_travel_with_it_into_derivations_and_handed_plans():
     """A kernel's refusal keeps the roles its spill stood in (`report.Refused`): refusals of one config that
     differ in them alone are two derivations' inputs (`report.derivation_inputs`), whose ladders step
@@ -1550,6 +1599,7 @@ def _gated(target: str, group: tuple):
     return pytest.param(target, group, id=f"{target}-{group_name(group)}")
 
 
+@pytest.mark.shared_setup("sm100_kda_packed", by=r"^sm100-kimi-linear-kda-bfloat16-training-packed$")
 @pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
                                            for group in GATE_GROUPS])
 def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides(target, group):
@@ -1625,6 +1675,9 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
         assert not mosaic_failures([record]), (build, mosaic_failures([record]))
 
 
+_PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
+
+
 def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: dict, build: str) -> tuple:
     """The gate's cases of `group` on `target` (`compiled_cases`), their records and the kernels refused for
     spilling, compiled under the CUDA `build` alone (its ladder's, `kernel_compile.each_build`), then, for as
@@ -1632,13 +1685,24 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
     certification reads too, `assembled.Binary.refused`) at a config not
     refused before, its launch refused (`report.refuse_launch`) and the group derived and compiled again, as a
     run's compile steps such a launch down through its derivation's configs (`report.settled`): a launch
-    whose every config spills derives none and leaves the template. `refused` holds the calls the template
-    refuses, at its first derivation or a retry's; the plans and launches held apart are the cases'."""
+    whose every config spills derives none and leaves the template. Intermediate rungs that only adjust
+    spilling launches' caps probe only those launches (`probed_case`); the settled configuration always
+    compiles the full program. `refused` holds the calls the template refuses, at its first derivation or a
+    retry's; the plans and launches held apart are the cases'."""
 
     launched, stepped, spilled = {}, set(), set()
+    share_rungs = target == 'sm100' and group == _PACKED_KDA_SM100_GROUP
+
+    def compile_full(current_cases: list) -> list[dict]:
+        if share_rungs and len(current_cases) == 1 and current_cases[0].name in launched:
+            return compile_packed_kda_rung(current_cases[0], launched[current_cases[0].name][1], build)
+        return compile_mosaic_kernels(current_cases, target, builds=(build,))
+
     cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
-    found = compile_mosaic_kernels(cases, target, builds=(build,))
+    found = compile_full(cases)
+    probed = False
     while True:
+        by_name = {case.name: record for case, record in zip(cases, found, strict=True)}
         spilling = {case.name: {kernel["kernel"] for run in runs([record])
                                 for kernel in run.get("kernels", ())
                                 if assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ()))
@@ -1649,20 +1713,42 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
         spilling = {name: kernels for name, kernels in spilling.items()
                     if kernels and (name, launched[name][1]) not in stepped}
         if not spilling:
+            if probed:
+                probed = False
+                found = compile_full(cases)
+                continue
             break
         stepped |= {(name, launched[name][1]) for name in spilling}
         spilled.update(*spilling.values())
+        prev_base = template._base(launched[cases[0].name][1]) if len(cases) == 1 else None
+        prev_owners = (template._owners(spilling[cases[0].name], plans[cases[0].name])
+                       if len(cases) == 1 and cases[0].name in spilling else None)
         # Refused as the run's compile refuses them: under the target, whose capacities the launch's identity
         # reads.
         with generation.assumed(generation.gpu_target(target)):
             for name, kernels in spilling.items():
                 bound, tiles = launched[name]
-                report.refuse_launch(template.MOSAIC, bound, tiles, kernels)
+                report.refuse_launch(template.MOSAIC, bound, tiles, kernels, spill_roles([by_name[name]]))
         plans.clear()
         apart.clear()
         launched.clear()
         cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
-        found = compile_mosaic_kernels(cases, target, builds=(build,))
+        probe = (probed_case(cases[0], target, prev_owners)
+                 if prev_owners and len(cases) == 1 and cases[0].name in launched
+                 and template._base(launched[cases[0].name][1]) == prev_base
+                 else None)
+        if (share_rungs and len(cases) == 1 and cases[0].name in launched
+                and has_packed_kda_rung(build, launched[cases[0].name][1])):
+            probed = False
+            ignored = apart.get(cases[0].name, set())
+            spilled_probe = (
+                None if probe is None or not prev_owners
+                else probe_spilled(prev_owners, functools.partial(refused_kernels, launches=ignored)))
+            found = compile_packed_kda_rung(cases[0], launched[cases[0].name][1], build,
+                                            spilled_probe=spilled_probe)
+            continue
+        probed = probe is not None
+        found = compile_mosaic_kernels([probe], target, builds=(build,)) if probed else compile_full(cases)
     return cases, found, spilled
 
 
@@ -1699,44 +1785,65 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
 
 
 @COMPILES_ON_CPU
-def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels():
+@pytest.mark.shared_setup("sm100_kda_packed", by=r"^sm100-kimi-linear-kda-bfloat16-training-packed$")
+@pytest.mark.parametrize("tiles", [pytest.param(mainloop.Tiles(32, 3, 128, 2, chunk=64),
+                                                id="sm100-kimi-linear-kda-bfloat16-training-packed")])
+def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(tiles):
     """A forward and its backward's recomputations can share kernel names at different resource sizes:
     each name's model must cover both, while a model-refused launch remains a counterfactual. A launch whose
     producer spills at the least climbs its ladder as a run's certification raises it (`Mosaic._raised`: a
     producer's need is the assembler's alone, `resources.producer_floor`; sm100's decayed keys spilled 16
-    bytes in its producer at the least, row 6747), and holds there."""
-    from fla_gdn_support import KernelCase
-
+    bytes in its producer at the least, row 6747), and holds there. Shares the compiled program with the
+    packed sm100 resource gate cell when the derived tiles match (`shared_setup`)."""
     facts = generation.gpu_target('sm100')
     family = template.bundle(facts)
-    name, dtype = 'kimi-linear-kda', jnp.bfloat16
-    args = resource_operands(name, dtype, 1, 256)
-    starts = jax.ShapeDtypeStruct((1, 256), jnp.bool_)
-    bound = template.MOSAIC.bind(*args, starts, max_segments=8, bound=1.0, **_form(name, dtype))
-    given = [*args, jax.ShapeDtypeStruct(args[2].shape, dtype),
-             jax.ShapeDtypeStruct(args[5].shape, jnp.float32)]
     label = 'packed key-decay training and its recomputations'
+    args, starts, bound = _gate_bound('kimi-linear-kda', jnp.bfloat16, packed=True)
 
-    def compiled(tiles):
-        launches = template.MOSAIC.launches(bound, tiles, facts, backward=True)
-        models = _models(launches, family, facts)
-        call = functools.partial(_gate_call, name, dtype, given, starts, tiles, family, training=True)
-        case = KernelCase(label, call, models)
-        apart = {label: {kernel for kernel, model in models.items()
+    def forced_case(current: mainloop.Tiles) -> tuple:
+        case, launches, _ = _gate_case(
+            facts, family, 'kimi-linear-kda', jnp.bfloat16, args, starts, bound, current,
+            training=True, packed=True, label=label)
+        apart = {label: {kernel for kernel, model in case.models.items()
                          if model.registers is not None and model.registers > model.budget}}
-        return case, launches, apart, compile_mosaic_kernels([case], 'sm100')
+        return case, launches, apart
 
-    tiles = mainloop.Tiles(32, 3, 128, 2, chunk=64)
-    case, launches, apart, found = compiled(tiles)
-    while spilled := frozenset(kernel["kernel"] for kernel in found[0].get("kernels", ())
-                               if kernel.get("spilled")):
-        with generation.assumed(facts):
-            producers = template.MOSAIC._raised(bound, tiles, spilled, facts)
-        if producers is None:
-            break
-        tiles = dataclasses.replace(tiles, producers=producers)
-        case, launches, apart, found = compiled(tiles)
-    assert resource_failures([case], found, {label: launches}, apart) == []
+    for build in each_build('sm100'):
+        current, probed, skipped_probe = tiles, False, False
+        case, launches, apart = forced_case(current)
+        found = compile_packed_kda_rung(case, current, build)
+        while True:
+            spilled = frozenset(
+                kernel["kernel"] for run in runs(found) for kernel in run.get("kernels", ())
+                if assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ())))
+            if not spilled:
+                if probed:
+                    probed = False
+                    found = compile_packed_kda_rung(case, current, build)
+                    continue
+                break
+            owners = template._owners(spilled, launches)
+            with generation.assumed(facts):
+                producers = template.MOSAIC._raised(bound, current, spilled, facts)
+            if producers is None:
+                if probed:
+                    found = compile_packed_kda_rung(case, current, build)
+                elif skipped_probe:
+                    advance_compile_slot(1)
+                break
+            current = dataclasses.replace(current, producers=producers)
+            case, launches, apart = forced_case(current)
+            probe = probed_case(case, 'sm100', owners)
+            if has_packed_kda_rung(build, current):
+                probed = False
+                spilled_probe = None if probe is None else probe_spilled(owners)
+                found = compile_packed_kda_rung(case, current, build, spilled_probe=spilled_probe)
+                skipped_probe = spilled_probe is not None and spilled_probe(found)
+                continue
+            probed, skipped_probe = probe is not None, False
+            found = (compile_mosaic_kernels([probe], 'sm100', builds=(build,)) if probed
+                     else compile_packed_kda_rung(case, current, build))
+        assert resource_failures([case], found, {label: launches}, apart) == []
 
 
 @lowers('sm90')

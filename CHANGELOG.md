@@ -7,8 +7,49 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Restricting a grouped epilogue preserves an exact launch-key pin. A whole-program hook keeps its
+  original gather and scatter tables instead of retrying on a second, untabled call.
+- A one-tile grouped GEMM builds its expert table from one prefix sum instead of materializing a
+  separate group-by-group reduction for each output field.
+- Fusion discovery no longer builds discarded grouped products or reports their launches to callers;
+  analysis of a direct region reuses its shape trace.
+- Two-turn GEMM pricing no longer overlaps output writes with the first dense tile’s products before
+  any output exists. Data-dependent grouped gradients retain their existing estimate.
+
+- The native grouped kernel-gradient certificate checks fp32 promotions at the launch’s actual
+  row boundaries, including Hopper groups that start between 64-row blocks.
+- Grouped Mosaic GEMM reuses the bound hook’s side-order check across tile candidates and pins.
+- K-major blockwise FP8 bank quantization no longer repacks the already-transposed codes into a
+  second full-size buffer.
+- Mosaic attention certification now distinguishes the same forward tile run with different
+  scale-decision or rewalk modes. Identical configured walks still share assembler evidence.
+
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
+- A Blackwell GEMM can stage byte outputs in chunks that fit its 64-column accumulator reads.
+- Hopper launch pricing distinguishes tensor-load coordinate setup, store-group commits, and waits.
+  Batching several stores pays for one group commit rather than a flush per store.
+
+- The Mosaic GPU cost model counts each fully unrolled scan trip in its own register layouts, including
+  the L2 requests of an atomic store whose input changes layout between trips.
+
+- GEMM shared-memory planning includes the scratch Mosaic allocates for the epilogue at the actual
+  readout tile. Nonreducing hooks do not pay for a reduction buffer.
+
+- Checkpointed expert layers reuse a gated activation requested by the forward's remat policy when
+  computing the down projection's weight gradient, even if its pullback is traced outside that policy.
+- Compensated sums use the same ties-to-even result rounding for float32 and float64, including
+  at the boundary between subnormal and normal values.
+
+- Split-attention merge pricing distinguishes the first read of each touched sector from repeated
+  slice reads when the working set fits L2 and the device has a measured L2 rate.
+
+- Short, unpacked recurrence calls no longer choose or autotune a states ring deeper than the number
+  of chunks in one sequence. Explicit ring-depth pins remain available.
+
+- Kernel traffic estimates preserve each proved loop count and no longer charge L2 rereads solely
+  because unresolved loops on a warpgroup have different per-step reads.
+
 - A memory learned at test time a mini-batch at a time is its own chunked form,
   `recurrence_inner.chunk(form, recurrence_inner.MiniBatch(...))`, its form TTT-Linear's (`recurrence_inner.TTT`)
   or Titans' linear memory's (`recurrence_inner.Titans`), each state's two leaves apart; `recurrence.Hooks.inner`,

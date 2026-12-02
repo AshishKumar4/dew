@@ -973,6 +973,9 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
     if keep:
         w, kg, qg, h, corrected = memory
     else:
+        # Recomputed once this call's cotangents are formed (`fla_gdn._rule_bwd`'s, row 15043).
+        (q, k, v, beta, akk, g, g_lo, h0), (do, dht) = jax.lax.optimization_barrier(
+            ((q, k, v, beta, akk, g, g_lo, h0), (do, dht)))
         w, u, kg, qg = recompute_w_u(k, v, beta, akk, g, q, g_lo=g_lo, **kernels)
         h, corrected, _ = fla_gdn.chunk_fwd_h(kg, w, u, g, h0, g_lo=g_lo, **kernels)
     daqk, dv = bwd_dav(corrected, do, aqk, scale=scale, **kernels)

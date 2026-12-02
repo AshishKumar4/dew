@@ -555,6 +555,7 @@ def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
 
     import dew
     from dew.nn.attention import forward_mode_attention
+    from dew.parity import FEWEST_SEEDS
 
     draw = normal_drawn(1515, *((2, 64, 4, 64),) * 6, dtype=jnp.bfloat16)
 
@@ -570,8 +571,9 @@ def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
     shared = dew.jit(lambda q, k, v: inner(q, k, v))
     with generation.chosen(attention="cudnn"):
         shared(*draw(0)[:3])
-        for held, orders in ((dew.jit(unbiased), (False, True)), (dew.jit(unbiased), (True, False)),
-                             (shared, (False, True))):
+        for case, held, orders in (("outside then in", dew.jit(unbiased), (False, True)),
+                                   ("in then outside", dew.jit(unbiased), (True, False)),
+                                   ("shared inner jit", shared, (False, True))):
             def run(q, k, v, dq, dk, dv, held=held):
                 return jax.jvp(held, (q, k, v), (dq, dk, dv))
 
@@ -579,9 +581,10 @@ def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
                 with forward_mode_attention() if supplied else contextlib.nullcontext():
                     routes = _routes("attention", lambda run=run: jax.jit(run).trace(*draw(0)))
                     assert ("cudnn" in routes) == supplied, routes
-                    assert_as_exact(jax.jit(run), written, draw,
-                                    f"dew.jit's jvp {'in' if supplied else 'outside'} forward mode", seeds=4,
-                                    truth_fn=truth)
+                    assert_as_exact(
+                        jax.jit(run), written, draw,
+                        f"dew.jit's jvp ({case}) {'in' if supplied else 'outside'} forward mode",
+                        seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
 def unbiased(q, k, v):

@@ -8,14 +8,17 @@ answer at its last token, and its state cut only where its segments say."""
 import dataclasses
 import itertools
 import json
+import shutil
 from pathlib import Path
 from typing import Literal
 
 import pytest
 from merging_tokenizer import MERGED_ID, Merging, RankedPairs
+from real_tokenizers import tokenizer_files
+from tool_support import load
 
 from dew._records import JSON
-from dew.data.text import ByteTokenizer, HFTokenizer
+from dew.data.text import ByteTokenizer, HFTokenizer, least_tokens
 from dew.decision import Choice, Noul, Question, Score
 from dew.decision.layout import LETTERS, AnswerCue, Framing, Labels, SegmentLayout, Specials, State, Text
 from dew.decision.renderer import Chunk, render
@@ -470,6 +473,186 @@ def test_a_state_cut_under_cascading_merges_takes_the_longest_cut_whose_row_fits
     room = len(row("", 1 << 16).tokens)
     assert len(row("xxxx", 1 << 16).tokens) == room + 4 and len(row("xxxxA", 1 << 16).tokens) <= room
     assert list(row("xxxxAq", room).tokens) == list(row("xxxxA", 1 << 16).tokens)
+
+
+# Texts a vocabulary splits at seams of every kind: whitespace runs before a word that their last space
+# joins (`a   b` cut to `a   `), a letter run and a symbol run no split breaks, characters of several bytes,
+# combining marks NFC composes with the letter before them, Hangul jamo it composes into syllables, and an
+# added token.
+_WORDS = ["billing", "refunds", "a   b", "invoices", "accounts", "careful", "readers", "note", "each",
+          "unusual", "pattern", "in", "passwords", "shipping", "returns"]
+_PROSE = " ".join(f"{word}{'   ' if at % 7 == 3 else ''}{chr(10) * 2 if at % 11 == 5 else ''}"
+                  for at, word in enumerate(_WORDS * 6))
+_TEXTS = {
+    "prose": _PROSE,
+    "unbroken": "x" + "=" * 300 + " y " + "q" * 200 + " z",
+    "unicode": "café naïve résumé 日本語のテキストを読む 🙂🙂 straße ÆØÅ " * 8,
+    "composing": ("cafe\u0301 nai\u0308ve A\u030angstro\u0308m \u1100\u1161\u11a8 ga\u0300 plain text "
+                  "e\u0301e ") * 8,
+    "added": ("a note <|endoftext|>the next  one<|im_start|>end<|im_end|> " * 12),
+}
+_BESIDE = ["", " ", "   ", "x", "a   ", "\n\n", "<|endoftext|>", "<|im_start|>", "é", "\u0301", "\u0308",
+           "\u1161", "\u11a8", "🙂", "==="]
+"""What stands before or after a slice: spaces, a letter, an added token, a combining mark or a jamo that
+composes with the slice's last character, a character of several bytes, a symbol run."""
+_FIXTURES = Path(__file__).parent / "fixtures"
+_QWEN = {"qwen2-tiny": _FIXTURES / "hf" / "qwen38-dense-tiny",
+         "qwen3_5-tiny": _FIXTURES / "slot_readout" / "tiny"}
+"""Qwen's two classes' tiny fixtures: its pipeline (NFC, its splits, the bytes) over a vocabulary of bytes."""
+_QWEN35 = _FIXTURES / "tokenizers" / "qwen3.5-0.8b"
+"""The pinned Qwen3.5-0.8B's tokenizer files, at revision 2fc06364715b of its release (fetched, each pinned by
+its sha256)."""
+_VOCABULARIES = ["gpt2", *_QWEN, "qwen3.5"]
+"""The vocabularies `least_tokens` proves apart: GPT-2's, Qwen's two classes' tiny pipelines and the
+released Qwen3.5's."""
+
+
+def _vocabulary(name: str, directory: Path) -> str:
+    """`name`'s tokenizer files (`_VOCABULARIES`): GPT-2's; the released Qwen3.5's, fetched into `directory`;
+    a Qwen fixture's written to `directory` with that release's post-processor (ByteLevel, as its
+    tokenizer.json states it), where the fixture's adds its template's tokens."""
+    if name == "gpt2":
+        return str(tokenizer_files("gpt2"))
+    if name == "qwen3.5":
+        for file in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
+            shutil.copy(load("fetched_fixtures").local(_QWEN35 / file), directory / file)
+        return str(directory)
+    for file in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (directory / file).write_bytes((_QWEN[name] / file).read_bytes())
+    stated = json.loads((directory / "tokenizer.json").read_text())
+    stated["post_processor"] = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
+                                "use_regex": False}
+    (directory / "tokenizer.json").write_text(json.dumps(stated))
+    return str(directory)
+
+
+@pytest.mark.parametrize("vocabulary", _VOCABULARIES)
+def test_a_vocabularys_fewest_tokens_inside_a_slice_hold_wherever_it_stands(vocabulary, tmp_path):
+    """Each vocabulary holds some pairs of bytes in no token side by side, so every encoding splits where
+    they meet, and under NFC where both are ASCII and an ASCII character follows inside the slice, which NFC
+    leaves as they stand (`dew.data.text.least_tokens`): the tokens it counts inside a slice of a text, the
+    slice's two ends not counted, are at most the tokens any text holding the slice encodes to, whatever
+    stands before and after it (`_BESIDE`), at every seam `_TEXTS` spells; and a sentence's are some."""
+    encoder = HFTokenizer(_vocabulary(vocabulary, tmp_path), local_files_only=True)
+    of = least_tokens(encoder)
+    assert of is not None
+    for text in _TEXTS.values():
+        fewest, ends = of(text), range(0, len(text) + 1, max(1, len(text) // 9))
+        for start, end in itertools.combinations([*ends, len(text)], 2):
+            for before, after in itertools.product(_BESIDE, repeat=2):
+                held = len(encoder.encode(before + text[start:end] + after, add_special_tokens=False))
+                assert fewest(start, end) <= held, (text[start:end], before, after)
+    assert of(_PROSE)(0, len(_PROSE)) > 0
+
+
+class _Walked(HFTokenizer):
+    """A vocabulary, its offsets its own, so nothing proves its tokens apart and a cut asks every longer one
+    (`dew.data.text.least_tokens`): the walk a proved cut must lay out the row of."""
+
+    def offsets(self, text: str):
+        return super().offsets(text)
+
+
+@pytest.mark.parametrize("text", list(_TEXTS), ids=list(_TEXTS))
+@pytest.mark.parametrize("vocabulary", _VOCABULARIES)
+def test_a_state_cut_whose_tokens_are_proved_apart_lays_out_the_row_the_walk_of_every_longer_cut_does(
+        vocabulary, text, tmp_path):
+    """A state cut under a vocabulary whose cut stops its walk where the tokens it spends inside the row
+    alone overflow (`dew.data.text.least_tokens`) lays out the row (its ids, its slots' and spans' places,
+    its state's tokens kept and the characters cut) of the walk that asks every longer cut, over rooms from
+    a few tokens to most of the state: kept at its start, at its end, capped, two copies, and joined to the
+    letters around it. Equal ids are each copy's cut too, a cut's tokens spelling its characters as the
+    normalizer leaves them (row 11839)."""
+    files = _vocabulary(vocabulary, tmp_path)
+    proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
+    copies = [(Text("S:"), State(render="state")), (Text("S:"), State(render="state", keep="end")),
+              (Text("S:"), State(render="state", max_tokens=40)),
+              (Text("S:"), State(render="state"), Text(" | "),
+               State(render="state", keep="end", max_tokens=30)),
+              (Text("S:ab"), State(render="state"), Text("\u0301cd"))]
+
+    for segments in copies:
+        # The row's own tokens, its state empty: the room each `extra` gives the state's copies.
+        bare = len(_rows(proved, segments, "", 1 << 16)[0].tokens)
+        for extra in (3, 29, 83, 257):
+            assert (_rows(proved, segments, _TEXTS[text], bare + extra)
+                    == _rows(walked, segments, _TEXTS[text], bare + extra)), (segments, extra)
+
+
+
+def _normalized_added(directory: Path) -> str:
+    """A vocabulary of bytes under NFC with an added token of 600 Kelvin signs and a "Z", matched as NFC
+    normalizes it: 600 "K"s and a "Z" are then one token, though no spelling holds "KK" (longer than a row,
+    so a bound read off its spelling would stop the walk short of it)."""
+    from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers, processors
+
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE({character: at for at, character in enumerate(alphabet)}, []))
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    backend.add_tokens([AddedToken("\u212a" * 600 + "Z", normalized=True)])
+    backend.save(str(directory / "tokenizer.json"))
+    config = {"tokenizer_class": "PreTrainedTokenizerFast"}
+    (directory / "tokenizer_config.json").write_text(json.dumps(config))
+    return str(directory)
+
+
+def test_a_state_cut_under_an_added_token_nfc_matches_as_it_normalizes_walks_every_longer_cut(tmp_path):
+    """Under NFC an added token stated normalized is matched as it normalizes, not as it is spelled
+    (`_normalized_added`: 600 Kelvin signs and a "Z" match 600 "K"s and a "Z"), so no pair its spelling
+    misses splits an encoding: its row keeps the 600 "K"s merged with the "Z" after them, as the walk of
+    every longer cut does (review of row 11839)."""
+    files = _normalized_added(tmp_path)
+    proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
+    segments = (Text("S:"), State(render="state"), Text("Z"))
+    room = len(_rows(proved, segments, "K" * 600, 1 << 16)[0].tokens)
+    [laid] = _rows(proved, segments, "K" * 600 + "q" * 40, room)
+    assert [laid] == _rows(walked, segments, "K" * 600 + "q" * 40, room)
+    assert laid.state_characters_cut == 40, laid
+
+def _rows(encoder, segments, state: str, max_len: int):
+    """A question row over `segments` and `release`'s question, its state `state`, in `max_len` tokens."""
+    _, _, _, *question = release().segments
+    layout = SegmentLayout.state_first_row(max_len=max_len, labels=release().labels, unit="whole",
+                                           segments=(*segments, *question))
+    return layout.rows(encoder, SPECIALS, state, {"team": TEAM})
+
+
+@pytest.mark.parametrize("vocabulary", _VOCABULARIES)
+def test_a_long_state_cut_stops_its_walk_where_its_proved_tokens_overflow(monkeypatch, vocabulary, tmp_path):
+    """A state of about 2,000 tokens, cut to a room of a few dozen, and a copy of it capped at 40 tokens in a
+    row that holds it whole: its walk past the share stops where the tokens its cut spends in any row
+    overflow the row, or the cap (`dew.data.text.least_tokens`), so its row encodes fewer texts than half
+    its state's tokens, where the walk of every longer cut encodes more; the rows are one (row 11839: each
+    row of a long state encoded, about 47 s for 8,000 tokens under GPT-2)."""
+    files = _vocabulary(vocabulary, tmp_path)
+    proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
+    encoded = [0]
+
+    def counting(own):
+        def counted(*args, **kwargs):
+            encoded[0] += 1
+            return own(*args, **kwargs)
+
+        return counted
+
+    # Each text encoded, a row's whole (`offsets`) or a cut alone (`encode`), counted where it is read.
+    for encoder in (proved, walked):
+        monkeypatch.setattr(encoder, "encode", counting(encoder.encode))
+        monkeypatch.setattr(encoder, "offsets", counting(encoder.offsets))
+    state = _PROSE * 16
+    while len(proved.encode(state, add_special_tokens=False)) < 2000:
+        state += " " + _PROSE
+    tokens = len(proved.encode(state, add_special_tokens=False))
+    for segments, extra in (((Text("S:"), State(render="state")), 40),
+                            ((Text("S:"), State(render="state", max_tokens=40)), 1 << 16)):
+        bare, laid = len(_rows(proved, segments, "", 1 << 16)[0].tokens), []
+        for encoder in (proved, walked):
+            encoded[0] = 0
+            laid.append((_rows(encoder, segments, state, bare + extra), encoded[0]))
+        (cut, few), (exhaustive, many) = laid
+        assert cut == exhaustive and few < tokens // 2 <= many, (few, many, tokens)
 
 
 class _MergingCounted(Merging):

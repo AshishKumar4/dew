@@ -762,7 +762,7 @@ def test_a_modules_weight_gathers_are_its_arguments_in_its_forward_and_its_backw
     saves it; the gather of an activation beside it counts in neither (`weight_gathers`)."""
     from jax.ad_checkpoint import checkpoint_name
 
-    from dew.telemetry.instrumentation import weight_gathers
+    from dew.telemetry.instrumentation import entry_weights, weight_gathers
 
     mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
     rows = P("fsdp", None)
@@ -780,7 +780,42 @@ def test_a_modules_weight_gathers_are_its_arguments_in_its_forward_and_its_backw
                                          check_vma=False), policy=policy)
     # The loss beside its gradients, as a step's is: its forward runs, not only the recompute a remat runs.
     compiled = jax.jit(jax.value_and_grad(layer, argnums=(0, 1))).trace(weight, inputs).lower().compile()
-    assert weight_gathers(compiled) == {"forward": 128, "backward": again, "unknown": 0}
+    assert weight_gathers(compiled, entry_weights(compiled, [True, False])) == {
+        "forward": 128, "backward": again, "unknown": 0}
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
+    """A step's arguments a weight, an input it gathers whole before its product, and an argument it never
+    reads (JAX prunes it, the entry's parameters numbered past it), its loss and gradients taken under a remat
+    that saves nothing: the weight's 128 bytes gathered in its forward and again in its backward's
+    recompute; the input's gathers, of an argument as directly as the weight's, are a batch's and count in
+    neither (train 1581's F1: every argument was read as a weight). Read with the arguments' origins
+    unknown, the weight's gathers are unread, never none."""
+    from dew.telemetry.instrumentation import entry_weights, weight_gathers
+
+    mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
+    rows = P("fsdp", None)
+    unread = jax.ShapeDtypeStruct((3,), jnp.float32, sharding=NamedSharding(mesh, P()))
+    weight = jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=NamedSharding(mesh, rows))
+    inputs = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(mesh, rows))
+
+    def local(weight, inputs):
+        whole = jax.lax.all_gather(weight, "fsdp", axis=0, tiled=True)
+        return jnp.sum(jax.lax.all_gather(inputs, "fsdp", axis=0, tiled=True) @ whole)
+
+    layer = jax.checkpoint(jax.shard_map(local, mesh=mesh, in_specs=(rows, rows), out_specs=P(),
+                                         check_vma=False), policy=jax.checkpoint_policies.nothing_saveable)
+
+    def step(unread, weight, inputs):
+        del unread
+        return jax.value_and_grad(layer, argnums=(0, 1))(weight, inputs)
+
+    compiled = jax.jit(step).trace(unread, weight, inputs).lower().compile()
+    assert weight_gathers(compiled, entry_weights(compiled, [False, True, False])) == {
+        "forward": 128, "backward": 128, "unknown": 0}
+    unknown = weight_gathers(compiled, entry_weights(compiled, [None, None, None]))
+    assert unknown is not None and unknown["forward"] == unknown["backward"] == 0 < unknown["unknown"]
 
 
 GATHERS = """HloModule step
@@ -835,4 +870,7 @@ def test_a_modules_weight_gathers_are_read_through_async_combined_and_fused_gath
     dynamic slice; never an activation's (`GATHERS`)."""
     from dew.telemetry.instrumentation import weight_gathers
 
-    assert weight_gathers(GATHERS) == {"forward": 256, "backward": 512, "unknown": 256}
+    # Its weights the entry's parameters 0, 1, 2 and 4; its index (3) none.
+    weights = {0: True, 1: True, 2: True, 3: False, 4: True}
+    assert weight_gathers(GATHERS, lambda number, element: weights.get(number)) == {
+        "forward": 256, "backward": 512, "unknown": 256}
