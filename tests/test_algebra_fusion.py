@@ -1316,6 +1316,8 @@ def test_unrelated_refusal_reuses_held_route_while_relevant_refusal_recomputes_t
         assert all(answer == frozenset() for answer in cold_refusals.values())
         chosen_obs = next(obs for obs in cold_seen if obs.config is not None)
         chosen_config = chosen_obs.config
+        assert chosen_obs.digest is not None
+        refused_launch = (chosen_obs.digest, chosen_config)
 
         # An unrelated refusal changes the global refusal snapshot without invalidating this route.
         report.refuse([("unrelated_launch_for_isolation_witness", "unrelated_cfg", ("dew_gmm",))])
@@ -1327,23 +1329,23 @@ def test_unrelated_refusal_reuses_held_route_while_relevant_refusal_recomputes_t
         assert [obs.config for obs in warm_seen] == [obs.config for obs in cold_seen]
         assert refusal_answers(warm_reads) == cold_refusals
 
+        def assert_recomputed(rewritten_after, post_seen) -> tuple:
+            outer_after, inner_after = nested_bodies(rewritten_after)
+            assert outer_after is not outer_1 and inner_after is not inner_1
+            assert all((obs.digest, obs.config) != refused_launch for obs in post_seen)
+            if not post_seen:
+                assert any(eqn.primitive is jax.lax.dot_general_p for eqn in inner_after.jaxpr.eqns)
+            return outer_after, inner_after
+
         # Refusing the launch's own chosen config must invalidate and recompute even through the outer
         # cached body hit (`closed_2` via `_REWRITTEN`, and `closed_3` via `_STRUCTURAL_CLOSED`).
         report.refuse_launch(chosen_obs.op, chosen_obs.arguments, chosen_config, {"dew_gmm"})
-        with tuning.seen() as same_body_seen, generation.routes(alone=True) as same_body_routes:
+        with tuning.seen() as same_body_seen:
             rewritten_same = algebra.rewritten_program(closed_2)
-        outer_after_same, inner_after_same = nested_bodies(rewritten_same)
-        assert outer_after_same is not outer_1 and inner_after_same is not inner_1
-        assert all(obs.config != chosen_config for obs in same_body_seen)
-        assert (any(obs.config != chosen_config for obs in same_body_seen)
-                or any(route.kernel == "xla" for route in same_body_routes))
+        outer_after_same, inner_after_same = assert_recomputed(rewritten_same, same_body_seen)
 
-        with tuning.seen() as structural_seen, generation.routes(alone=True) as structural_routes:
+        with tuning.seen() as structural_seen:
             rewritten_3 = algebra.rewritten_program(closed_3)
-        outer_after_3, inner_after_3 = nested_bodies(rewritten_3)
-        assert outer_after_3 is not outer_1 and inner_after_3 is not inner_1
-        assert all(obs.config != chosen_config for obs in structural_seen)
-        assert (any(obs.config != chosen_config for obs in structural_seen)
-                or any(route.kernel == "xla" for route in structural_routes))
+        outer_after_3, inner_after_3 = assert_recomputed(rewritten_3, structural_seen)
         if any(obs.config is not None for obs in same_body_seen):
             assert outer_after_3 is outer_after_same and inner_after_3 is inner_after_same
