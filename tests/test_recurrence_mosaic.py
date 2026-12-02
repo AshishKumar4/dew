@@ -1719,8 +1719,9 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
                 and has_packed_kda_rung(build, launched[cases[0].name][1])):
             probed = False
             ignored = apart.get(cases[0].name, set())
-            spilled_probe = (None if probe is None or not prev_owners
-                             else probe_spilled(prev_owners, lambda run: refused_kernels(run, ignored)))
+            spilled_probe = (
+                None if probe is None or not prev_owners
+                else probe_spilled(prev_owners, functools.partial(refused_kernels, launches=ignored)))
             found = compile_packed_kda_rung(cases[0], launched[cases[0].name][1], build,
                                             spilled_probe=spilled_probe)
             continue
