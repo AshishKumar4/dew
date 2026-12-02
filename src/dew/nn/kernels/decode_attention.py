@@ -110,6 +110,17 @@ _Need = Requirement["AttentionCase"]
 """A requirement of an `AttentionCase`, the decode selector's case."""
 
 
+def fast_form() -> bool:
+    """Whether a direct cache or selection walk may use its fast-only arithmetic on this call."""
+    from .generation import numerics
+
+    return numerics().forms == "fast"
+
+
+FAST_FORM = Requirement[object]('form', lambda case: fast_form(), "the decode kernel has no accurate form",
+                               row=INHERENT)
+
+
 def run_products(case: "AttentionCase") -> bool:
     """Whether a decode kernel computes the products the run declares where the call states none
     (`jax_default_matmul_precision`, a run's `Numerics.matmul`; a call's own non-default precision is its
