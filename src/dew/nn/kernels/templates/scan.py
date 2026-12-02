@@ -478,23 +478,40 @@ def _log_apply_pair_jax(small: jax.Array, big: jax.Array, log_d: tuple[jax.Array
 
 
 def _log_interpreted(log_decays: jax.Array, writes: jax.Array, carried: jax.Array, exclusive: bool):
-    """Range-safe forward scan in XLA matching `_log_scanned`."""
+    """Range-safe forward scan in XLA matching `_log_scanned`'s thread-prefix and sequential replay."""
     g = jnp.where(log_decays <= _LOG_FLOOR, jnp.float32(_LOG_FLOOR), log_decays)
-    zero = jnp.zeros_like(g)
-    w_small, w_big = _split_big_jax(writes)
+    positions = g.shape[0]
+    count = positions // THREADS
+    g_t = g.reshape(THREADS, count)
+    w_s, w_b = _split_big_jax(writes.reshape(THREADS, count))
+    zero_t = jnp.zeros((THREADS,), jnp.float32)
+
     def combined(first, then):
         g_sum = _log_add_jax(first[0], then[0])
         s_out, b_out = _log_apply_pair_jax(first[1], first[2], then[0], then[1], then[2])
         return g_sum, s_out, b_out
 
-    g_acc, s_acc, b_acc = lax.associative_scan(combined, ((g, zero), w_small, w_big))
-    h_small, h_big = _split_big_jax(carried)
-    s_states, b_states = _log_apply_pair_jax(h_small, h_big, g_acc, s_acc, b_acc)
-    states = _recombine_jax(s_states, b_states)
-    last = states[-1]
-    if exclusive:
-        before = jnp.reshape(carried, (1,)).astype(states.dtype)
-        states = jnp.concatenate([before, states[:-1]])
+    g_hi, g_lo, s_run, h_run = zero_t, zero_t, zero_t, zero_t
+    for i in range(count):
+        (g_hi, g_lo), s_run, h_run = combined(((g_hi, g_lo), s_run, h_run),
+                                              ((g_t[:, i], zero_t), w_s[:, i], w_b[:, i]))
+    (p_hi, p_lo), p_s, p_b = lax.associative_scan(combined, ((g_hi, g_lo), s_run, h_run))
+    zero_1 = jnp.zeros((1,), jnp.float32)
+    ex_hi = jnp.concatenate([zero_1, p_hi[:-1]])
+    ex_lo = jnp.concatenate([zero_1, p_lo[:-1]])
+    ex_s = jnp.concatenate([zero_1, p_s[:-1]])
+    ex_b = jnp.concatenate([zero_1, p_b[:-1]])
+    h0_s, h0_b = _split_big_jax(jnp.broadcast_to(jnp.asarray(carried, jnp.float32), (THREADS,)))
+    s_state, h_state = _log_apply_pair_jax(h0_s, h0_b, (ex_hi, ex_lo), ex_s, ex_b)
+    steps = []
+    for i in range(count):
+        if exclusive:
+            steps.append(_recombine_jax(s_state, h_state))
+        s_state, h_state = _log_apply_pair_jax(s_state, h_state, (g_t[:, i], zero_t), w_s[:, i], w_b[:, i])
+        if not exclusive:
+            steps.append(_recombine_jax(s_state, h_state))
+    states = jnp.stack(steps, axis=1).reshape(positions)
+    last = _recombine_jax(s_state[-1], h_state[-1]) if exclusive else states[-1]
     return states, last
 
 
