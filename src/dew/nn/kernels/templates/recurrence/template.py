@@ -887,23 +887,27 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def _narrowed(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
                   target: generation.GpuTarget) -> mainloop.Tiles | None:
-        """`joined` with its `spilled` launches that walk a key block of their own (`mainloop.KEYED`, each
-        kernel's own launch, `_owners`) at half the key block each walks now (`mainloop.Keys.halved`), their
-        producers and residents as they are; None where none does, or one walks the narrowest a staged
-        operand block takes already (`Family.narrowest_columns`). The gated delta net's keys' backward at
-        Qwen3.5-27B's packed training on an sm120 spilled 8 bytes at 255 registers, its family's products
-        reading their operands from registers and moving none, so no producer or residency rung answered it
-        and the whole training refused (row 13064)."""
+        """`joined` with each of its `spilled` launches that walks a narrowable block (`Launch.block`, each
+        kernel's own launch, `_owners`) past the narrowest a staged operand block takes
+        (`Family.narrowest_columns`) at half the block it walks now (`mainloop.Keys.halved`), their producers
+        and residents as they are; None where none can narrow further. The gated delta net's keys' backward
+        at Qwen3.5-27B's packed training on an sm120 spilled 8 bytes at 255 registers (row 13064), and the
+        seeded bf16 SSD's query-key backward on an sm80 spilled 24 bytes at 255 registers at a 64-wide value
+        block while holding spill-free at 32 (rows 14261, 14264); their families' products read operands from
+        registers and move none, so no producer or residency rung answered them."""
         family = bundle(target, _dtype(ba))
         assert family is not None
-        keyed = _owners(spilled, self.launches(ba, joined, target, backward=True)) & mainloop.KEYED
-        if not keyed:
+        launches = self.launches(ba, joined, target, backward=True)
+        owned = _owners(spilled, launches)
+        narrowest = family.narrowest_columns(jnp.bfloat16)
+        stepping = {launch.name: launch.block for launch in launches
+                    if launch.name in owned and launch.block is not None and launch.block // 2 >= narrowest}
+        if not stepping:
             return None
-        block = mainloop.block_of(family)
-        keys = joined.keys.halved({name: joined.keys.of(name) or block for name in keyed},
-                                  family.narrowest_columns(jnp.bfloat16))
-        # Its key blocks alone: every other cap, its forward's tiles too, as `joined` has them.
-        return None if keys is None else dataclasses.replace(joined, keys=keys)
+        keys = joined.keys.halved(stepping, narrowest)
+        assert keys is not None, "every launch stepping walks past the narrowest block"
+        # Its narrowed blocks alone: every other cap, its forward's tiles too, as `joined` has them.
+        return dataclasses.replace(joined, keys=keys)
 
     def _raised(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
                 target: generation.GpuTarget) -> resources.Producers | None:
