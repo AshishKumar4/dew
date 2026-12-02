@@ -57,18 +57,17 @@ def test_probing_a_direct_region_does_not_build_or_publish_a_discarded_launch(tr
 
 
 def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program():
-    """A declaration and a direct weight gradient in one region: discovery must not become the
-    analysis or the executable. Its result has one priced epilogue; its VJP includes both products."""
+    """An integer product stays an ordinary dot. The floating product in the same region has a
+    consumer and a price; the value and derivatives include the actual integer result."""
     from dew.nn.kernels import tuning
 
     a, b, w = (jnp.asarray(np.random.default_rng(seed).integers(-2, 3, (128, 128)), jnp.bfloat16)
                for seed in (1, 2, 3))
     def region(a, b, w):
-        matrix = gemm.gemm_t(a, b, None, out_dtype=a.dtype, interpret_on_cpu=True)
-        return fused_gemm.product(a, matrix[0], out_dtype=jnp.float32, interpret_on_cpu=True) + w
+        shift = fused_gemm.product(b.astype(jnp.int8), w.astype(jnp.int8), out_dtype=jnp.int32)
+        return fused_gemm.product(a, w, out_dtype=jnp.float32, interpret_on_cpu=True) + shift
     def plain(a, b, w):
-        x, y, z = (v.astype(jnp.float32) for v in (a, b, w))
-        return x @ (x.T @ y).astype(jnp.bfloat16).astype(jnp.float32) + z
+        return a.astype(jnp.float32) @ w.astype(jnp.float32) + b.astype(jnp.int32) @ w.astype(jnp.int32)
     def differentiate(call):
         value, pull = jax.vjp(call, a, b, w)
         return value, pull(jnp.ones_like(value))
@@ -82,6 +81,27 @@ def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program():
         got = differentiate(functools.partial(fused_gemm.fused, region))
     for actual, expected in zip(jax.tree.leaves(got), jax.tree.leaves(differentiate(plain)), strict=True):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_an_unbuilt_packed_product_keeps_its_route_without_building_the_packed_launch():
+    """Observe the packed kernel itself in the public shape trace, with no discovery observer hiding
+    it. The executable selects that same packed route and must still build its physical launch."""
+    from test_gemm_nvfp4 import nvfp4_bank
+
+    from dew.nn.kernels import tuning
+
+    bank, _ = nvfp4_bank(11, 2, 512, 128)
+    def product(x):
+        return gemm.gemm(x, bank, jnp.asarray([64, 32]), out_dtype=jnp.float32, interpret_on_cpu=True)
+    x = jax.ShapeDtypeStruct((96, 512), jnp.bfloat16)
+    with generation.assumed('sm90'), generation.chosen(nvfp4='packed'):
+        with gemm.unbuilt(), generation.routes() as read, tuning.seen() as discarded:
+            shape = jax.eval_shape(product, x)
+        with generation.routes() as taken, tuning.seen() as emitted:
+            actual = jax.eval_shape(product, x)
+    assert shape == actual and read == taken
+    assert any(route.choice == 'nvfp4' and route.kernel == 'packed' for route in read)
+    assert not discarded and emitted
 
 
 def test_a_whole_depth_producer_derivative_is_not_spliced_into_a_partial_tile():
