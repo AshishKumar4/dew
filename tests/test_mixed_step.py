@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn, traverse_util
+from memory_support import layer
 from model_support import TINY_DECODER, attending
 
 from dew.batch import coordinates
@@ -14,7 +15,9 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.inputs import Admitted
 from dew.nn.kv_cache import KVCache
+from dew.nn.memory import Gate, InContextMemory, MLPMemory
 from dew.nn.mixers import AttentionMixer
+from dew.nn.mixers.memory import InContextMemoryMixer
 
 VOCAB, ROWS, WIDTH = 50, 4, 6
 
@@ -253,11 +256,17 @@ RECURRENT = {
     "short conv": {"class": "short_conv", "fields": {"conv_L_cache": 3}},
     "biased short conv": {"class": "short_conv", "fields": {"conv_L_cache": 3, "conv_bias": True,
                                                              "padding_holds_bias": True}},
+    "memory": InContextMemoryMixer(InContextMemory(
+        network=MLPMemory(hidden=(16,)), heads=2, head_features=8, chunk=4, normalize=True,
+        learning_rate=Gate(scale=0.1), momentum=Gate(), retention=Gate(bias=-2.0))),
+    "linear memory": InContextMemoryMixer(layer("delta_rule")),
 }
 """Each recurrent kind a server's mixed call runs (row 5321), small: each holds a row's own state, a memory
 (Mamba-3's carry its four leaves) and a convolution's history, lightning's a memory alone and the short
 convolution's a history alone; a biased one also whether its row consumed a token, so a prompt's leading
-padding holds its projections' bias (LFM2's)."""
+padding holds its projections' bias (LFM2's); an in-context memory (Titans' MLP, its moving weights and
+momentum a tree a head, and a linear one on the shared recurrence, its state and W_0's kept share) each row's
+count of its document's tokens beside them."""
 
 STATE_ROWS, PIECE = 5, 5
 HISTORY = jnp.asarray([6, 5, 4, 0, 3])
@@ -429,8 +438,10 @@ def test_a_recurrent_mixed_call_runs_each_projection_once_over_its_one_row(kind)
             {**params, "cache": cache}, tokens, jnp.zeros((1, 1), jnp.int32),
             coordinates=coordinates(valid.shape, valid=valid), decode=True, mutable=["cache"],
             admitted=ADMITTED, method=CausalTransformer.states_and_logits_at), params, cache)
+    # A memory's heads are the networks its state steps, a row's own, not projections of the call's tokens.
     projections = {path[-2] for path in traverse_util.flatten_dict(nn.unbox(params)["params"])
-                   if path[-1] == "kernel" and "self_attn" in path}
+                   if path[-1] == "kernel" and "self_attn" in path
+                   and not any(str(name).startswith("head_") for name in path)}
     paths = [path for path, _ in calls]
     assert projections and projections <= {path[-1] for path in paths}, (projections, paths)
     assert len(paths) == len(set(paths)), paths
