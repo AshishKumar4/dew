@@ -253,8 +253,11 @@ class Issuer:
         tcgen05's), each its own accumulator; else each summed where it is read (`summed`), in the reader's
         order, as `Family.summed_together`'s default is. Groups an operand of which is staged as its product
         issues (a register value, an exact one, one formed then) are issued apart, each awaited before the
-        next (`apart`): a staging waits for the products in flight that may read its tile (`_settle`) within
-        its group alone, so another group's product still reading the tile would read the new operand."""
+        next (`apart`), unless each such operand stages into a tile of its own: its name's buffers (a list,
+        each staging taking the least recently used, `_operand`) at least as many as the operands staged
+        under it, so no group's staging overwrites a tile another's product in flight reads, and a later
+        group's staging runs while the earlier products do (an SSD state's key slices, whose gated keys each
+        stage: one tile between them waited each product to none before the next's stores, row 7877)."""
         entries = [list(self._entries(group)) for group in groups]
         triples = [[entry for entry in found if not isinstance(entry, product.Blocks)] for found in entries]
         plain = (all(len(found) == len(entry) for found, entry in zip(triples, entries, strict=True))
@@ -271,10 +274,13 @@ class Issuer:
                 acc = family.issued(acc, left, right, interpret)
             return acc
 
-        staged = not all(_in_memory(lhs) and _in_memory(rhs) for found in triples for _, lhs, rhs in found)
+        staging = [name for found in triples for name, lhs, rhs in found for x in (lhs, rhs)
+                   if not _in_memory(x)]
+        apart = any(not isinstance(tiles := self.buffers.get(name), list) or len(tiles) < staging.count(name)
+                    for name in staging)
         shapes = tuple((found[0][1].shape[0], found[0][2].shape[1]) for found in triples)
         return family.summed_together(shapes, tuple(functools.partial(issued, found) for found in triples),
-                                      apart=staged)
+                                      apart=apart)
 
     def _entries(self, products: Iterable):
         """`products` as `summed` issues them: a `product.Blocks` it loops over as it is, more than one block
