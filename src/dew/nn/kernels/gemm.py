@@ -721,8 +721,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         direct = not interpret and not generation.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():
             return launch()
-        if callable(launch) or launch is not None:
-            # A built launch weighed unbuilt, or a hook run on the complete call with its tables (`XLA`).
+        if launch is not None:  # a launch weighed unbuilt, or the whole call's (`XLA`), its tables kept
             return _portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)
         if tabled:
             # No launch reads the rows where they lie (an fp32 call's, which only Mosaic GPU's gathering
