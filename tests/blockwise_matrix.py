@@ -133,34 +133,31 @@ def cublaslt(sizes, out_dtype: str) -> callable:
     return run
 
 
-def cublaslt_shares(groups: int, out_dtype) -> callable:
-    """`cublaslt`'s arm where every group's rows are an equal share of them, at a production extent: a
-    128-deep block at a time (a loop over the blocks), every group's share of rows by its matrix in one FP8
-    GEMM batched over the groups (cuBLASLt's under `cublaslt_arm`, at DEFAULT precision as `cublaslt`'s),
-    each block's partial scaled by its rows' and columns' scales and added in fp32 in order, as the
-    product's definition orders them (a dot a group and block would be tens of thousands at 256 experts, and
-    every block's partials at once gigabytes): `run(rows, matrices, row_scales, column_scales)`."""
-    def run(rows, matrices, row_scales, column_scales):
-        count, depth = rows.shape
-        width, blocks, share = matrices.shape[1], depth // 128, count // groups
-        per = width // column_scales.shape[-1]
-        shares = rows.reshape(groups, share, blocks, 128)
-        stacks = matrices.reshape(groups, width, blocks, 128)
-        by_rows = row_scales.reshape(blocks, groups, share)
+def cublaslt_shares(rows, matrices, row_scales, column_scales):
+    """The receipt reference, one expert's equally sized share of rows at a time. Only its current
+    128-deep block goes to cuBLASLt; no change of layout copies the bank of E4M3 bytes. Scale each fp32
+    partial by its row and column scales, then add it to the running sum in depth order."""
+    groups, width, depth = matrices.shape
+    count, blocks = rows.shape[0], row_scales.shape[0]
+    share, per = count // groups, width // column_scales.shape[-1]
+
+    def expert(operands):
+        codes, matrix, by_rows, by_columns = operands
 
         def scaled(block):
-            partial = jax.lax.dot_general(
-                jax.lax.dynamic_index_in_dim(shares, block, 2, keepdims=False),
-                jax.lax.dynamic_index_in_dim(stacks, block, 2, keepdims=False), (((2,), (2,)), ((0,), (0,))),
-                precision=CUBLASLT_PRECISION, preferred_element_type=jnp.float32)
-            columns = jnp.repeat(jax.lax.dynamic_index_in_dim(column_scales, block, 1, keepdims=False), per,
-                                 axis=-1)
-            return partial * jax.lax.dynamic_index_in_dim(by_rows, block, 0, keepdims=False)[..., None] * (
-                columns[:, None, :])
+            def slab(bits):
+                current = jax.lax.dynamic_slice_in_dim(bits, block * 128, 128, axis=1)
+                return jax.lax.bitcast_convert_type(current, jnp.float8_e4m3fn)
 
-        out = jax.lax.fori_loop(1, blocks, lambda block, out: out + scaled(block), scaled(0))
-        return out.reshape(count, width).astype(out_dtype)
-    return run
+            partial = jnp.dot(slab(codes), slab(matrix).T, precision=CUBLASLT_PRECISION,
+                              preferred_element_type=jnp.float32)
+            return partial * by_rows[block, :, None] * jnp.repeat(by_columns[block], per)[None, :]
+
+        return jax.lax.fori_loop(1, blocks, lambda block, out: out + scaled(block), scaled(0))
+
+    row_blocks = row_scales.reshape(blocks, groups, share).swapaxes(0, 1)
+    return jax.lax.map(expert, (rows.reshape(groups, share, depth), matrices, row_blocks,
+                                column_scales)).reshape(count, width)
 
 
 def truth(sizes) -> callable:
