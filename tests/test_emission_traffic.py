@@ -547,7 +547,7 @@ def test_merged_warps_and_branches_charge_only_reads_shared_by_their_possible_wa
         _read(row, staged, barrier)
         count = staged[0].astype(jnp.int32)
 
-        def work(reads, trips):
+        def work(trips, *, reads):
             def step(index, carry):
                 mosaic.step_index(index)
                 if reads:
@@ -556,12 +556,12 @@ def test_merged_warps_and_branches_charge_only_reads_shared_by_their_possible_wa
             lax.fori_loop(0, trips, step, 0)
 
         def both():
-            work(True, count)
-            work(not branched, 4 - count)
+            work(count, reads=True)
+            work(4 - count, reads=not branched)
 
         if branched:
-            work(False, jnp.int32(1))
-            lax.cond(staged[1] > 0, both, lambda: work(False, 4))
+            work(jnp.int32(1), reads=False)
+            lax.cond(staged[1] > 0, both, lambda: work(4, reads=False))
         else:
             @plgpu.warp_map
             def _(warp):

@@ -57,7 +57,7 @@ from dew.nn.kernels.templates.cost import (
     repeated,
     stored,
 )
-from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean
+from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
 from dew.nn.kernels.templates.product import product_mode
 from dew.telemetry.instrumentation import BOUNDED
 
@@ -434,16 +434,6 @@ def _unread(work: Work) -> Work:
     """`work` with no copies' reads counted (`Work.device_reads`): a trip's that no bound every trip makes
     holds (`_Counting.loop`)."""
     return dataclasses.replace(work, device_reads=())
-
-
-def _merged_walk(walks: Sequence[Work]) -> Work:
-    """Issue cost remains the loops' mean; a merged step guarantees only the least per-buffer read."""
-    if len(walks) == 1:
-        return walks[0]
-    if not walks:
-        return Work()
-    least = by_buffer(min, *(walk.device_reads for walk in walks))
-    return dataclasses.replace(mean(walks), device_reads=least)
 
 
 def _folded(equation, operands: list) -> list:
@@ -1483,7 +1473,7 @@ class _Counting:
             self.endings.extend(_rewalked(ending, walk) for ending in counted.endings)
             if counted.walks:
                 self.ordered &= counted.ordered and len(counted.walks) == 1
-                steps.append(_merged_walk(counted.walks))
+                steps.append(merged_walk(counted.walks))
             if self.loops:
                 self.loops[-1].work = self.loops[-1].work + counted.loops[-1].work
                 marks = max(marks, counted.loops[-1].marks)
@@ -1684,7 +1674,7 @@ class _Counting:
                                else None for at in range(count))
         elif any(trial.walks for trial in trials):
             self.ordered = False
-            arms = [_merged_walk(trial.walks) for trial in trials]
+            arms = [merged_walk(trial.walks) for trial in trials]
             least = by_buffer(min, *(arm.device_reads for arm in arms))
             self.walks.append(dataclasses.replace(taken(arms), device_reads=least))
             self.proven.append(None)
