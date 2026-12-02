@@ -117,7 +117,10 @@ def forked_steps(forms, operands, given, forked, held: int, documents: int, deca
     segment counted nothing and broke a checkify of a vmap (train 1239, #3785)."""
     loads, stores, begun, adds, entry, turning = forked
     chunks, count = loads.shape
-    place = jnp.arange(count)
+    # Only the final update of each token emits. Select segment membership on those rows.
+    read_rows = operands['q'].shape[1]
+    stride = count // read_rows
+    place = jnp.arange(read_rows) * stride + (stride - 1)
     starts = loads >= 0
     # The walk stops at its first sentinel, each segment's end the next origin (`Forked.segment_origins`).
     origins = Forked.segment_origins(loads, documents)
