@@ -4,6 +4,7 @@ values the states walk wrote read back, on the mainloop's machinery."""
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Sequence
 
 import jax
@@ -12,7 +13,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import recurrence_algebra as algebra
-from dew.nn.kernels.templates import mosaic, operands, product, resources, swizzling
+from dew.nn.kernels.templates import bundles, mosaic, operands, product, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
@@ -20,6 +21,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Tiles,
     addressed,
     building,
+    bundle_dtype,
     chunk_liveness,
     f32,
     held_tile,
@@ -36,6 +38,22 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
 from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.resources import largest_live_set
 
+
+def readout_call(call: Call, columns: int) -> Call:
+    """`call` on a bundle whose MMA atom tiles `call.read_pair` rows by `columns` columns: `call` itself
+    when `readout_stride == 1` or its bundle already holds `read_pair` rows, else `mma.sync` specialized
+    to `(read_pair, gcd(columns, chunk, width))`."""
+    if call.readout_stride == 1:
+        return call
+    rows, cols = call.read_pair, math.gcd(columns, call.chunk, call.width)
+    family = call.family
+    if rows >= family.role_rows and rows % family.transposed_rows == 0 and cols % family.atom_columns == 0:
+        return call
+    candidates = bundles.layouts(call.target.generation, bundle_dtype(call.given.dtype), rows, scoped=True)
+    family = next(f for f in candidates if f.rows <= rows)
+    if call.given.stored == jnp.float32:
+        family = family.for_dtype(jnp.float32)
+    return dataclasses.replace(call, family=family.specialized(rows, cols))
 
 @dataclasses.dataclass(frozen=True)
 class Normed:
@@ -67,23 +85,21 @@ def _output_streams(call: Call, bv: int) -> tuple[dict, tuple]:
     fp32 prefixes' slots (a compensated prefix's halves) staged Kimi delta attention's output at 147,456 bytes
     at every value block, past a 99 KB part's block (an sm86's, sm89's and sm120's: its call the port's there,
     jsf-kda-derive)."""
-    chunk = call.chunk
+    chunk, read_chunk = call.chunk, call.read_chunk
     width, held, memories = call.width, call.held, call.entered
-    queries = {} if call.per_key else {"queries": ((chunk, width), call.given)}
+    queries = {} if call.per_key else {"queries": ((read_chunk, width), call.read_given)}
     if call.per_key:
         given = {"scores": ((chunk, chunk), held)}
         # The local product's staged scores, then each key block's gated queries.
         staging = (staging_tiles(held, (chunk, chunk)) + staging_tiles(call.given, *[(chunk, call.block)]
                                                                        * (width // call.block)),)
     else:
-        # The chunk's scores staged a block of its pairs `[pair, pair]` each, its lower triangle's
-        # (`Call.pair`, `triangle`).
+        # The chunk's scores staged a block of its pairs `[read_pair, pair]` each, its lower triangle's.
         given = {"keys": ((chunk, width), call.given)}
         blocks = call.pair_blocks
-        staging = staging_tiles(held, *[(call.pair, call.pair)] * (blocks * (blocks + 1) // 2))
+        staging = staging_tiles(held, *[(call.read_pair, call.pair)] * (blocks * (blocks + 1) // 2))
     blocks = stream_blocks(**queries, entered=((width, bv), memories), values=((chunk, bv), held), **given)
     return blocks, staging
-
 
 def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, memory_scale=None) -> None:
     """Each key block's queries gated by their decays to the chunk's start and scaled (`algebra.key_gated`)
@@ -157,13 +173,13 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: boo
     decay raised from it and its queries widened, read from global memory and staged for every step
     (`_gated_queries`). An epilogue's (`normed`) rows' sums carried across the steps, and at the last its
     phase of a block's read-back row, gate and normalized values (`_normed_step`)."""
-    chunk, rows = call.chunk, call.pair
-    held, memories, given, family = call.held, call.entered, call.given, call.family
+    chunk, rows, cols = call.chunk, call.read_pair, call.pair
+    held, memories, given, read_given, family = (
+        call.held, call.entered, call.given, call.read_given, call.family)
     products = largest_live_set(
-        product_fragments(call, (given, rows, call.block), (memories, call.block, bv)),
-        product_fragments(call, (held, rows, rows), (held, rows, bv)))
+        product_fragments(call, (read_given, rows, call.block), (memories, call.block, bv)),
+        product_fragments(call, (held, rows, cols), (held, cols, bv)))
     if call.per_key:
-        # One accumulator for every product (`Issuer.summed`) beside the values, the intra launch's scores
         # in fp32 and their masked narrow form; apart from it, at the first step, the key blocks' gated
         # queries, staged before any product (an A100's held 64- and 128-wide value blocks at 247 registers,
         # an H100's 128-wide at 248).
@@ -197,38 +213,20 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: boo
     # across the first step's envelope where products overlap: unstated, Qwen3.5's fp32 forward claimed 2
     # programs an H100 at 204 registers, whose cap spilled 16 bytes (jsf-owncap).
     split = family.products_overlap and held.parts > 1
-    prefixes = [f32(rows, 4)] * 2 + ([f32(32, rows)] * 2 if split else [])
-    # A write gate on the keys' side scales the scores' columns (`chunk_scores`' `column_scale`): its vector
-    # across a thread's columns, 16 fragments on a 64-wide tile (the lowered liveness of Nemotron-H 4B's SSD
-    # output, ssd-evidence5 at 97a10a66b; row 2943).
-    gated = [f32(rows, rows // 2)] if call.gated_keys else []
-    parts = held_tile(held, rows, rows) if held.parts > 1 else []
+    prefixes = [f32(rows, 4)] * 2 + ([f32(32, cols)] * 2 if split else [])
+    gated = [f32(rows, cols // 2)] if call.gated_keys else []
+    parts = held_tile(held, rows, cols) if held.parts > 1 else []
     if family.products_overlap and given.parts > 2:
-        # Accurate three-part products (`Issuer.apart`) overlap every term's fresh sum, then the decay and
-        # mask apply, then the scores split into parts (`algebra.chunk_scores`), each stage's tiles dead
-        # before the next's: one stage at a time. One sum priced accepted an unrounded fp32 write gate whose
-        # output ptxas serialized (C7512); every stage at once stated 384 registers where ptxas held an fp32
-        # rated scan's output at 248 spilling none, least 240 (the six sums alone; armada
-        # recurrence-disjoint-score-proof).
         sums = len(product.terms(given.parts, given.parts))
-        stages = ([f32(rows, rows)] * sums + gated, [f32(rows, rows)] * 3 + masks(rows, rows) + gated,
-                  [f32(rows, rows)] * 2 + parts + gated)
+        stages = ([f32(rows, cols)] * sums + gated, [f32(rows, cols)] * 3 + masks(rows, cols) + gated,
+                  [f32(rows, cols)] * 2 + parts + gated)
     else:
-        stages = ([f32(rows, rows)] * 3 + masks(rows, rows) + parts + gated,)
-    # The keys staged as they arrive, a token a row: `Kᵀ`'s depth its stage's columns, a whole swizzle of it
-    # a load (`swizzle`, `_output_swizzle`'s; a 128-byte one's 64 bf16 columns held Nemotron-H 4B's SSD
-    # output 48 registers past a model of 16, 255 and a spill on an A100, where it stated 216; row 2943).
-    scored = product_fragments(call, (given, rows, call.block), (given, call.block, rows),
+        stages = ([f32(rows, cols)] * 3 + masks(rows, cols) + parts + gated,)
+    scored = product_fragments(call, (read_given, rows, call.block), (given, call.block, cols),
                                rhs_transposed=True, rhs_swizzle=swizzle)
-    # The phases apart at every output width: the first step's scores staged (its branch) before the value
-    # block's products issue, the step's order whether it walks one value block or many. Joined for a walk
-    # of several, an A100's bf16 output with no delta rule was stated 304 registers at a 32-wide block and
-    # 272 at 16 and taken at neither, where ptxas held them at 255 and 238 spilling none (row 6233); its
-    # compile certifies what this states (`tuning`'s spill refusal).
     return Held(carried=prefixes + _normed_carried(rows, bv, call.value_width // bv, normed),
                 phases=(values + products, *(stage + scored for stage in stages),
                         *_normed_phases(rows, bv, normed)))
-
 
 def _normed_step(normed: Normed, family, out, index, carry, *, steps: int, bv: int, place: tuple, refs: tuple,
                  rows) -> tuple:
@@ -344,18 +342,18 @@ def _normed_staging(normed: Normed | None, chunk: int, bv: int, value_width: int
 
 
 def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref, entered, store: Callable, *,
-                   skip, h, first, index, scale: float, memory_scale=None) -> None:
+                   skip, h, first, read_first, index, scale: float, memory_scale=None) -> None:
     """`output_launch`'s step under a decay a head, a block of the chunk's rows at a time (`Call.pair`):
     the chunk's scores a block of pairs `(r, b)`, `b <= r`, staged once, at the first step (`triangle`,
     `algebra.chunk_scores`), then each row block's memory's and pairs' products (`algebra.chunk_output`),
-    with `skip`'s `D v` where given, to `store(rows, out)` before the next block's, so registers hold a
-    block's alone; its prefix `loaded` (`mainloop.prefix_reader`'s, read where it is used)."""
-    pair, blocks, family, held = call.pair, call.pair_blocks, call.family, call.held
+    with `skip`'s `D v` where given, to `store(rows, out)` before the next block's."""
+    pair, read_pair, blocks = call.pair, call.read_pair, call.pair_blocks
+    family, held = call.family, call.held
     rows_of, columns_of = loaded
     columns = call.width // call.block
 
-    def tile(name, operand, b, c=None):
-        return stream_tile(slots, name, operand, rows=pl.ds(b * pair, pair),
+    def tile(name, operand, b, c=None, *, step=pair):
+        return stream_tile(slots, name, operand, rows=pl.ds(b * step, step),
                            columns=None if c is None else pl.ds(c * call.block, call.block))
 
     @pl.when(index == 0)
@@ -366,20 +364,21 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
                 gated = (family.columns_of(beta_ref.at[h, pl.ds(first + b * pair, pair)]) if call.gated_keys
                          else None)
                 operands.staged(call, algebra.chunk_scores(
-                    functools.partial(tile, "queries", call.given, r),
+                    functools.partial(tile, "queries", call.read_given, r, step=read_pair),
                     functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
                     Issuer(call), laid=columns_of(b), column_scale=gated,
-                    apart=call.apart, behind=(r - b) * pair, strict=call.before), staged[triangle(r, b)])
+                    apart=call.apart, behind=(r - b) * pair, strict=call.before,
+                    stride=call.readout_stride), staged[triangle(r, b)])
     issue = Issuer(call)
     for r in range(blocks):
         gate, low = rows_of(r)
         local = [(Parts(staged[triangle(r, b)], held.dtype), tile("values", held, b)) for b in range(r + 1)]
-        out = algebra.chunk_output(functools.partial(tile, "queries", call.given, r), entered, columns, gate,
-                                   low, local, scale, issue, issue.summed, memory_scale=memory_scale)
+        out = algebra.chunk_output(functools.partial(tile, "queries", call.read_given, r, step=read_pair),
+                                   entered, columns, gate, low, local, scale, issue, issue.summed,
+                                   memory_scale=memory_scale)
         if skip is not None:
             out = out + skip * tile("values", held, r).value().astype(jnp.float32)
-        store(pl.ds(first + r * pair, pair), out)
-
+        store(pl.ds(read_first + r * read_pair, read_pair), out)
 
 @building(lambda launch: ("recurrence_output",))
 def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, tiles: Tiles, *, scale: float,
@@ -395,41 +394,40 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     laid over the output's `[R, HV * Dv]` as their axes say (`_normed_step`, `_normed_staging`). The memories
     `h` are read as `Call.entered` gives them: a limbed call's leading limb alone. A decay a head's chunk
     walked a block of `Call.pair` rows at a time (`_paired_output`), its operands read once."""
+    bv = tiles.output_block
+    call = readout_call(call, bv)
     chunk, pair, blocks = call.chunk, call.pair, call.pair_blocks
+    read_chunk, read_pair, read_rows = call.read_chunk, call.read_pair, call.read_rows
     paired = blocks * (blocks + 1) // 2
     assert skip is None or call.gated_keys, "a skip reads the values a call whose keys take the gate holds"
-    width, value_width, bv = call.width, call.value_width, tiles.output_block
+    width, value_width = call.width, call.value_width
     held, memories, family = dataclasses.replace(call.held, rows=call.rows), call.entered, call.family
     steps = value_width // bv
-    # A decay a head's prefix read as a row's vectors (`read_prefix` for `reads='before'`) and as a column's,
-    # each from its own operand; a key dimension's a key block at a time (`_gated_queries`).
     row_prefix = prefix if read_prefix is None else read_prefix
     prefixes = prefix if call.per_key else (*row_prefix, *prefix)
+
     def program(at, q_ref, k_ref, h_ref, v_ref, *refs, streams, staging, landing):
         prefix_refs, (_taken_ref, beta_ref, *refs) = refs[:len(prefixes)], refs[len(prefixes):]
         loads_ref, refs = (refs[0], refs[1:]) if turn_loads is not None else (None, refs)
         skip_ref, outputs = _output_refs(refs, normed)
         n, h = at["chunks"], at["heads"]
-        first = n * chunk
-        span = pl.ds(first, chunk)
+        first, read_first = n * chunk, n * read_chunk
+        read_span = pl.ds(read_first, read_chunk)
         staged, rows = (staging[0], staging[1:]) if call.per_key else (staging[:paired], staging[paired:])
         load_scale = turn_load_scale(loads_ref, n)
         if call.per_key:
             given = {"scores": held.views(k_ref, first, chunk, h * chunk, chunk)}
         else:
-            given = {name: call.given.views(ref, first, chunk, h // call.group * width, width)
-                     for name, ref in (("queries", q_ref), ("keys", k_ref))}
-        # Step `i` the `i`-th value block: its columns of the memory entered and of the values.
+            keyed = h // call.group * width
+            given = {"queries": call.read_given.views(q_ref, read_first, read_chunk, keyed, width),
+                     "keys": call.given.views(k_ref, first, chunk, keyed, width)}
         entering = memories.views(h_ref, (n * call.heads + h) * width, width, 0, value_width)
         views = {**stream_views(lambda i: (0, 0), **given),
                  **stream_views(lambda i: (0, i), entered=entering,
                                 values=held.views(v_ref, first, chunk, h * value_width, value_width))}
-        # A decay a head's prefix a block of rows at a time (`mainloop.prefix_reader`), from global memory:
-        # streamed, four more rings' bookkeeping spilled a value block 64 wide's output (388 bytes on an
-        # H100's, 0a261aae0).
         prologue = None if call.per_key else functools.partial(prefix_reader(
             call, dict(zip(("gate", "low", "column_gate", "column_low"), prefix_refs, strict=True)), h,
-            streamed=False, first=first), None)
+            streamed=False, first=first, row_pair=read_pair, row_first=read_first), None)
 
         def produced(index, slots, loaded, store):
             def block(name, operand, c, *, along_rows=False):
@@ -441,49 +439,40 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
             if not call.per_key:
                 assert loaded is not None, "a decay a head's prefix loads in the prologue"
                 _paired_output(call, slots, loaded, staged, beta_ref, entered, store,
-                               skip=skip_ref[0][h] if skip_ref else None, h=h, first=first, index=index,
-                               scale=scale, memory_scale=load_scale)
+                               skip=skip_ref[0][h] if skip_ref else None, h=h, first=first,
+                               read_first=read_first, index=index, scale=scale, memory_scale=load_scale)
                 return
             local, *gated = staged
 
-            # Each key block's gated queries staged once, at the first step, for every value block's
-            # product: computed each step, they were live across the walk's steps beside each one's sum.
             @pl.when(index == 0)
             def _():
                 _gated_queries(call, (q_ref, *prefix_refs), first, h, scale, gated, memory_scale=load_scale)
 
-            store(span, algebra.key_decayed_output(
+            store(read_span, algebra.key_decayed_output(
                 lambda c: Parts(gated[c], call.given.dtype), entered, width // call.block,
                 stream_tile(slots, "scores", held).value().astype(jnp.float32),
                 stream_tile(slots, "values", held), Issuer(call, {"local": local}).summed))
 
-        return _output_walk(normed, family, views, produced, prologue=prologue, chunk=chunk, steps=steps,
+        return _output_walk(normed, family, views, produced, prologue=prologue, chunk=read_chunk, steps=steps,
                             bv=bv, refs=outputs, rows=rows[0] if rows else None,
-                            columns=functools.partial(_columns, span, h * value_width, bv), place=(span, h),
-                            landing=landing)
+                            columns=functools.partial(_columns, read_span, h * value_width, bv),
+                            place=(read_span, h), landing=landing)
 
     streamed, staging = _output_streams(call, bv)
-    out_type = jax.ShapeDtypeStruct((call.rows, call.heads * value_width), out_dtype)
-    # The chunk's scores once (the intra launch's under a decay a key dimension), then each value block's
-    # memory and local products, a decay a head's a block of pairs each up to the diagonal: the model's.
+    out_type = jax.ShapeDtypeStruct((read_rows, call.heads * value_width), out_dtype)
     local = (2 * chunk * chunk * value_width if call.per_key
-             else 2 * pair * pair * paired * (width + value_width))
-    model = local + 2 * chunk * width * value_width
-    staging = _normed_staging(normed, pair, bv, value_width, staging)
-    landing = {"out": ((pair, bv), out_dtype)}
+             else 2 * read_pair * pair * paired * (width + value_width))
+    model = local + 2 * read_chunk * width * value_width
+    staging = _normed_staging(normed, read_pair, bv, value_width, staging)
+    landing = {"out": ((read_pair, bv), out_dtype)}
     swizzle = None if call.per_key else _output_swizzle(call, bv, staging, landing, normed=normed is not None)
     keys = None if swizzle is None else {f"keys{p}": swizzle for p in range(call.given.parts)}
-    # Its kernel named `recurrence_output` as the profiles and the gate know it (`launch_kernel` names a
-    # launch for the function its program is defined in, here `output_launch`).
     inputs = (q, k if scores is None else scores, h, corrected, *prefixes, taken)
-    # The memories charged as it streams them (`Call.entered`): a limbed call's leading limb alone.
     return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
                          name="recurrence_output", grid_names=("chunks", "heads"), blocks=streamed, stages=1,
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,
                          held=_output_held(call, bv, swizzle, normed=normed is not None), staging=staging,
-                        landing=landing,
-                        # Persistent, an epilogue's rows normalized past each tile's walk (`Walk.read`).
-                        persistent=True, reduces=held.parts > 1 or normed is not None,
-                        swizzles=keys, read={2: memories.shape(value_width)})(
+                         landing=landing, persistent=True, reduces=held.parts > 1 or normed is not None,
+                         swizzles=keys, read={2: memories.shape(value_width)})(
         *inputs, beta, *(() if turn_loads is None else (turn_loads,)),
         *(() if skip is None else (skip.astype(jnp.float32),)), *sides)
