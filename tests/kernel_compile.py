@@ -513,13 +513,15 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
 
 
 def _executable_binaries(executable, modules: Mapping[str, str], judge: report.Judge | None, *,
-                         read_binaries=assembled.binaries, rebuild=_assembly) -> list[dict]:
+                         read_binaries=assembled.binaries, rebuild=None) -> list[dict]:
     """`executable`'s binaries as JSON dicts (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every
-    kernel in `executable` from its dumped PTX (`rebuild`), return those rebuilt binaries directly without
-    running `nvdisasm` on the host compiler's discarded cubins; whenever any kernel is non-Mosaic (Triton or
-    mixed files), lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas (`rejected`), fall
-    back to `read_binaries(executable, decoded=True)` so original disassembly is preserved."""
+    kernel in `executable` from its dumped PTX (`rebuild`, `_assembly` where None), return those rebuilt
+    binaries directly without running `nvdisasm` on the host compiler's discarded cubins; whenever any kernel
+    is non-Mosaic (Triton or mixed files), lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s
+    ptxas (`rejected`), fall back to `read_binaries(executable, decoded=True)` so original disassembly is
+    preserved."""
     if isinstance(judge, _Rebuilt):
+        assemble = _assembly if rebuild is None else rebuild
         raw = read_binaries(executable, decoded=False)
         supplied: list[assembled.Binary] = []
         for found in raw:
@@ -528,7 +530,7 @@ def _executable_binaries(executable, modules: Mapping[str, str], judge: report.J
             module = modules.get(assembled.launch_name(found.kernel, found.launch))
             if module is None or module not in PTX:
                 break
-            if (rebuilt := rebuild(module, judge.generation, judge.build).binary) is None:
+            if (rebuilt := assemble(module, judge.generation, judge.build).binary) is None:
                 break
             supplied.append(dataclasses.replace(
                 rebuilt, kernel=found.kernel, launch=found.launch, caller=found.caller,
