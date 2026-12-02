@@ -536,12 +536,11 @@ def chunked_moments(x: jax.Array, w: jax.Array, *, tile: int,
         return _cast_back(finished, work, out_dtype)
     out_dtype = _floating_dtype(x_arr, w_arr)
     work = _working_dtype(out_dtype)
+    subnormal = bool(jnp.issubdtype(w_arr.dtype, jnp.floating) and jnp.issubdtype(out_dtype, jnp.floating))
     x_obs, w_obs = _observed(_present(w_arr, x_arr), x_arr, w_arr)
+    rare = (_subnormal_rows(x_obs, w_obs) if subnormal and x_obs.ndim >= 1
+            else jnp.zeros(x_obs.shape[:-1], jnp.bool_))
     x_work, w_work = widened_exactly(x_obs, work), widened_exactly(w_obs, work)
-    subnormal = bool(jnp.issubdtype(w_work.dtype, jnp.floating)
-                     and jnp.issubdtype(x_work.dtype, jnp.floating))
-    rare = (_subnormal_rows(x_work, w_work) if subnormal and x_work.ndim >= 1
-            else jnp.zeros(x_work.shape[:-1], jnp.bool_))
     walked = _run_chunked_weighted(x_work, w_work, rare, tile, mode, subnormal)[:2]
     return _cast_back(walked, work, out_dtype)
 

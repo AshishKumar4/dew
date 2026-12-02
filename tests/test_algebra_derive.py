@@ -998,6 +998,14 @@ def test_weighted_moments_keep_subnormal_variance_nonnegative_and_exact_cotangen
     expected = np.asarray([[2.0 ** -127, -(2.0 ** -127)]], np.float32)
     np.testing.assert_array_equal(np.asarray(mixed).view(np.uint32), expected.view(np.uint32))
 
+    # Subnormal narrow weights must be classified before widening so large-mean centering does not
+    # round small x values onto one binade before differentiating the mean.
+    mx = np.asarray([1.0, 0.0, 2.0 ** 30], np.float32)
+    mw = np.asarray([0.0, 0.0, 2.0 ** -24], np.float16)
+    mdw = np.asarray([1.0, -1.0, 0.0], np.float16)
+    _, dm = jax.jit(lambda xv, wv, dwv: jax.jvp(lambda w_: weighted(xv, w_)[0], (wv,), (dwv,)))(mx, mw, mdw)
+    np.testing.assert_array_equal(dm, np.float32(2.0 ** 24))
+
 
 @pytest.mark.parametrize("argnum", [0, 1], ids=["value", "weight"])
 @pytest.mark.parametrize("mode", ["direct", "walk", "merge"])
