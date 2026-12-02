@@ -3,9 +3,9 @@ binades (`scaled_contraction_p`, rows 2654 and 12388).
 
 `contract(form, *arrays)` is `sum_t sign_t einsum(groups_t -> out)` (`Form.terms`): a term's group the
 product of its operands, each to the power `+1` or `-1`, each operand over its own subscript
-(`Form.subscripts`). Each operand is split into a significand in `[1, 2)` and an integer exponent from its
-bits (`_split`, so a subnormal keeps its value where a process flushes subnormal arithmetic); each group is
-held at its exponent's largest over the letters it sums (`Form.out` lacks them), so every operand a
+(`Form.subscripts`). Algebra's `scaled.scaled` splits each factor into its significand and integer
+exponent, including subnormals on flush-to-zero backends. Each group is held at its largest exponent
+over the letters it sums (`Form.out` lacks them), so every operand a
 contraction reads lies within `[2^-n, 2^n]` of one, `n` its factors' count; and the terms are joined at
 their exponents' largest before the one power of two that lands the result (`power2`). So a sum of values
 near the format's largest, a quotient of `2^126` by a total of `2^62` moved by `2^62`, or a product rule's
@@ -42,8 +42,8 @@ from jax._src.interpreters import partial_eval as pe
 from jax.extend import core as jcore
 from jax.interpreters import ad, batching, mlir
 
-from dew.algebra import windows
-from dew.nn.float_bits import binade_of, float_bits
+from dew.algebra import scaled, windows
+from dew.nn.float_bits import binade_of
 from dew.nn.kernels.templates.axes import laid
 from dew.nn.precision import at_least_fp32, exact_float32, power2, two_sum
 from dew.nn.sharding import varied_alike
@@ -93,20 +93,6 @@ class Form:
         return "".join(dict.fromkeys("".join(self.subscripts[index] for index, _ in group)))
 
 
-def _split(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`x` as its significand in `[1, 2)` (signed; zero a zero's, a non-finite `x` itself) and its exponent
-    `floor(log2 |x|)` (int32; zero's and a non-finite's 0), read from its bits (`float_bits`): a subnormal's
-    by its leading bit, where a process flushing subnormal arithmetic reads none of it."""
-    limits = jnp.finfo(x.dtype)
-    sign, biased, fraction, normalized, exponent = float_bits(x)
-    unit = (limits.maxexp - 1) << limits.nmant
-    significand = jax.lax.bitcast_convert_type(sign | unit | normalized, x.dtype)
-    zero = (biased == 0) & (fraction == 0)
-    finite = biased < (2 * limits.maxexp - 1)
-    significand = jnp.where(zero, jnp.zeros((), x.dtype), jnp.where(finite, significand, x))
-    return significand, jnp.where(zero | ~finite, 0, exponent).astype(jnp.int32)
-
-
 def _held(form: Form, group: tuple[Factor, ...], arrays: Sequence[jax.Array], dtype):
     """A group's product as its significand within `[2^-n, 2^n]` of one (`n` its factors' count), its
     exponent's offset beneath its largest over the letters it sums (at most 0; 0 at a zero or a non-finite),
@@ -117,9 +103,9 @@ def _held(form: Form, group: tuple[Factor, ...], arrays: Sequence[jax.Array], dt
         if power == 0:
             exponent = exponent + laid(arrays[index].astype(jnp.int32), form.subscripts[index], letters)
             continue
-        part, binade = _split(laid(arrays[index].astype(dtype), form.subscripts[index], letters))
-        significand = significand * part if power > 0 else significand / part
-        exponent = exponent + binade if power > 0 else exponent - binade
+        part = scaled.scaled(laid(arrays[index].astype(dtype), form.subscripts[index], letters))
+        significand = significand * part.significand if power > 0 else significand / part.significand
+        exponent = exponent + part.exponent if power > 0 else exponent - part.exponent
     significand = jnp.broadcast_to(significand, jnp.broadcast_shapes(significand.shape, jnp.shape(exponent)))
     summed = tuple(axis for axis, letter in enumerate(letters) if letter not in form.out)
     live = (significand != 0) & jnp.isfinite(significand)
