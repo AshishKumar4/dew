@@ -190,7 +190,7 @@ def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
 
     from dew.nn.kernels.templates.recurrence import mainloop, template
 
-    length, key_width = 64, 16
+    length, key_width = 128, 16
     zeros_qk = jnp.zeros((1, length, 1, key_width), jnp.bfloat16)
     values = jnp.ones((1, length, 1, value_width), jnp.bfloat16)
     log_decay = jnp.zeros((1, length, 1), jnp.float32)
@@ -212,6 +212,14 @@ def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
     (dskip_range,) = pull((jnp.asarray(out_grad), final_grad))
     assert np.isfinite(np.asarray(dskip_range)).all()
     assert float(np.asarray(dskip_range)[0]) == np.float32(2.0 ** 128 - 2.0 ** 124)
+    # 128 tokens each passing the row guard with 2**121 and -2**117: high words alone sum to 2**128 (+inf),
+    # while the joined per-row sums total 2**128 - 2**124 exactly.
+    across_tokens = np.zeros((1, length, 1, value_width), dtype=np.float32)
+    across_tokens[0, :, 0, 0] = 2.0 ** 121
+    across_tokens[0, :, 0, 1] = -(2.0 ** 117)
+    (dskip_tokens,) = pull((jnp.asarray(across_tokens), final_grad))
+    assert np.isfinite(np.asarray(dskip_tokens)).all(), dskip_tokens
+    assert float(np.asarray(dskip_tokens)[0]) == np.float32(2.0 ** 128 - 2.0 ** 124)
     # One row with NaN and another row with +inf: dskip must propagate NaN rather than return +inf.
     nan_inf = np.zeros((1, length, 1, value_width), dtype=np.float32)
     nan_inf[0, 0, 0, 0] = np.nan

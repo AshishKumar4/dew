@@ -5,11 +5,13 @@ template's (`template.planned`, `template.backward_holds`)."""
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
@@ -529,6 +531,16 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
     return launched if whole else launched[0]
 
 
+def _sum_skip_bands(hi: jax.Array, lo: jax.Array, axes: tuple[int, ...]) -> jax.Array:
+    """Sum two-band skip terms `(hi, lo)` over `axes`, joining each row's bands first when the high words
+    alone could overflow across the reduced axes (or hold a nonfinite value)."""
+    count = math.prod(hi.shape[axis] for axis in axes)
+    bound = jnp.float32(np.finfo(np.float32).max / count)
+    safe = jnp.max(jnp.abs(hi), axis=axes, keepdims=True) <= bound
+    return compensated_sum(jnp.where(safe, hi, hi + lo), axes,
+                           residual=jnp.where(safe, lo, jnp.float32(0.0)))
+
+
 def _gate_back(run, call: Call, dv2, gated: list, laid_do, skip) -> tuple:
     """`(dv, dbeta, dskip)` without the delta rule, where the values gated, `u = v beta`, are the corrected
     ones: the reverse walk's gradients through the gate and the skip and its value blocks' sums of beta's and
@@ -540,7 +552,11 @@ def _gate_back(run, call: Call, dv2, gated: list, laid_do, skip) -> tuple:
         # The skip's terms summed over the call's tokens alone: the walk visits the chunks of the rows'
         # sequences and leaves a laid chunk no sequence takes unwritten (non-finite where a packed call's
         # table holds one, the SSD's skip gradient on every draw, M-JS-63).
-        dskip = compensated_sum(run.unlaid(jnp.moveaxis(skipped[0], 2, 0)), (0, 1, 2)) if skipped else None
+        if skipped:
+            unlaid = run.unlaid(jnp.moveaxis(skipped[0], 2, 0))
+            dskip = _sum_skip_bands(unlaid[:, :, 0::2, :], unlaid[:, :, 1::2, :], (0, 1, 2))
+        else:
+            dskip = None
         return dv2, dbeta.sum(0).T, dskip
     rows, heads, columns = call.rows, call.heads, call.value_width
     du = dv2.astype(jnp.float32).reshape(rows, heads, columns)
@@ -549,9 +565,8 @@ def _gate_back(run, call: Call, dv2, gated: list, laid_do, skip) -> tuple:
     if skip is not None:
         read = call.given.joined(laid_do).reshape(rows, heads, columns)
         skipped, skip_hi, skip_lo = algebra.skipped_bands(read, values, skip.astype(jnp.float32)[:, None])
-        dv, dskip = dv + skipped, compensated_sum(skip_hi, (0,), residual=skip_lo)
+        dv, dskip = dv + skipped, _sum_skip_bands(skip_hi, skip_lo, (0,))
     return dv.reshape(rows, heads * columns), dbeta, dskip
-
 
 def _reverse_held(call: Call, bv: int) -> Held:
     """What `_reverse`'s consumer thread holds at value block `bv`: the memory's gradient carried, its key
