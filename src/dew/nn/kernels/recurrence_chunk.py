@@ -35,11 +35,10 @@ from jax.sharding import PartitionSpec as P
 from dew import _cache
 from dew.algebra import derive, scan
 from dew.algebra.derive import FORMS_HELD
-from dew.algebra.scan import RESET_DECAY, Reads
+from dew.algebra.scan import Reads
 from dew.batch import document_firsts
 from dew.mesh import mesh_axes
 from dew.nn import norms
-from dew.nn.attention_masks import repeat_kv_heads
 from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled
@@ -71,7 +70,18 @@ from .chunked_launch import Forked, zero_padded
 from .generation import INHERENT, Choice, triton_runs
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
-from .ssd import _chunk_scan, ssd_kernel_platform
+from .ssd import (
+    forked_rotations,
+    forked_tables,
+    rated_tpu_scan as _ssd_tpu,
+    scan_widths as _scan_widths,
+    ssd_kernel_platform,
+    ssd_kernel_runs,
+    ssd_operands as ssd_operands,
+    ssd_specs as ssd_specs,
+    tpu_documents as _tpu_documents,
+    unrated_tpu_scan,
+)
 from .templates import base, copies, report as launch_report, scan as block_scan
 
 
@@ -423,7 +433,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                            decay_grad=decayed, skip=None if hooks.delta else skip, rounded=rounded,
                            firsts=firsts, readout=readout, apart=apart, values_gated=values_gated,
                            unit_pairs=unit_pairs, decay_bound=decay_bound, turns=hooks.turns,
-                           turn=given.get('turn'), transition=transition, reads=reads, report=not fused,
+                           turn=given.get('turn'), transition=transition, reads=reads,
+                           chunk_size=chunk_size, report=not fused,
                            **fused)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
@@ -448,12 +459,15 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         elif kernel == 'fla':
             out, final = fla_rule(query, key, own, g, beta, state, starts=starts, max_segments=max_segments,
                                   scale=scale, wide=wide_out, firsts=firsts)
+        elif kernel == 'tpu':
+            out, final = _on_tpu(hooks, query, key, wide, g, beta, state, turn, starts=starts,
+                                 firsts=firsts, forked=carried, scale=scale, chunk_size=chunk_size,
+                                 work=work, apart=apart)
         else:
             out, final = _on_portable(hooks, query, key, wide, g, beta, state, turn, starts=starts,
                                       firsts=firsts, forked=carried, scale=scale, dtype=work,
                                       own=given['own'] if hooks.own_weight else None, chunk_size=chunk_size,
                                       correction=correction, across=across, erase_left=erase_left)
-        out = out.astype(work)
         return out if on_template else recurrence.skipped(hooks, out, wide, {'skip': skip}, work), final
 
     operands = (query, key, value, g, beta, skip, state, starts, firsts, given.get('turn'), correction,
@@ -618,6 +632,9 @@ class PortCase:
     turns: int = 0
     transition: bool = False
     reads: bool = False
+    tpu_device: bool = False
+    tpu_geometry: bool = False
+    chunk_size: int = recurrence.CHUNK_SIZE
 
     @property
     def cell(self) -> tuple[str | None, "PortCell | None"]:
@@ -913,15 +930,40 @@ port first where the port takes the call (`PORT_CELLS`, `GATED_DELTA`'s declared
 
 MOSAIC = Kernel('mosaic_gpu', MOSAIC_SUPPORTS)
 
+TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
+    TRANSITION,
+    Requirement('reads', lambda case: not case.reads, READS_HANDOFF, row=INHERENT, kind='handoff'),
+    Requirement('unrated_scan', lambda case: not case.delta and case.decayed and not case.per_key,
+                "the TPU Pallas scan takes a scalar-decay recurrence without the delta rule (Mamba-3 and "
+                "unrated scans), not a delta rule or per-key decay", row=INHERENT, kind='handoff'),
+    VARYING,
+    Requirement('float64', lambda case: case.dtype != jnp.float64,
+                "float64 operands, whose scan is the reference math itself", row=INHERENT),
+    Requirement('readout',
+                lambda case: case.readout or (case.apart > 0 and case.chunk_size % case.apart == 0),
+                READOUT_HANDOFF, row=INHERENT, kind='handoff'),
+    Requirement('device', lambda case: case.tpu_device,
+                "no TPU backend: off a TPU the Pallas scan interprets where a call names it",
+                row=INHERENT, kind='measured'),
+    Requirement('geometry', lambda case: case.tpu_geometry,
+                "the TPU Pallas scan takes power-of-two widths and a chunk >= 64 within its VMEM budget",
+                row=INHERENT),
+    Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
+                "a dot algorithm the run declares that narrows the scan's fp32 products, which the TPU's "
+                "scan takes whole (`ssd._mm`, HIGHEST)", row=INHERENT, kind='handoff'),
+)
+"""What the TPU Pallas scan (`ssd.unrated_tpu_scan`, row 7940) needs of a non-delta scalar-decay call
+(Mamba-3 turned calls, packed or forked, and unrated scans)."""
 
 GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
-                               (MOSAIC, FLA_PORT, Kernel('xla', (), generic=True)),
+                               (MOSAIC, FLA_PORT, Kernel('tpu', TPU_PORT_SUPPORTS),
+                                Kernel('xla', (), generic=True)),
                                declared=PORT_CELLS)
 """The delta rule's selector: on a declared port cell (`PORT_CELLS`) the port where it takes the call;
 otherwise the first of its kernels that takes the call, by what each takes (no table of GPUs): the
 recurrence template at its derived tiles, else the port on any GPU Dew's Triton kernels run on, else the
-template's plain-JAX mainloop (`xla_mainloop`), the forms derived from the token update."""
-
+TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned calls on TPU, row 7940), else the template's
+plain-JAX mainloop (`xla_mainloop`), the forms derived from the token update."""
 
 RESET = "first"
 """The derived rule's reset operand (`scan.Scan.reset`): a packed document's first tokens."""
@@ -1347,7 +1389,8 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
                 rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
                 values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
                 turns: int = 0, turn=None, transition: bool = False, reads=None,
-                normed: norms.OutputNorm | None = None, gate=None, weight=None) -> str:
+                normed: norms.OutputNorm | None = None, gate=None, weight=None,
+                chunk_size: int = recurrence.CHUNK_SIZE) -> str:
     """The kernel `GATED_DELTA` gives a call for `product` ('forward', 'training'), of form `delta`/`decayed`
     with `decay_grad` stating whether a gradient reaches the decay (`mainloop.Call.decayed`), bound to the
     template's implementations (`template_bind`) on the target (`generation`'s), reported unless `not report`.
@@ -1374,16 +1417,21 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
         (shard_key,) = shard_shapes((key,), (_shard_specs(value.shape, key.shape[2], g.ndim)[0],))
     device = generation.device_generation() if generation.backend() == 'gpu' else None
     family = None if device is None else generation.family(device)
+    tpu_widths = (_scan_widths(value.shape[-1]), _scan_widths(key.shape[-1]))
+    tpu_tables = (0 if forked is None or state is None
+                  else forked_tables(state.shape[1], forked.held, forked.entry, product))
+    tpu_rotations = forked_rotations(forked, turns)
+    tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
+                               tables=tpu_tables, rotations=tpu_rotations)
     case = PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     extent=Extent(shard_value.shape[0], shard_value.shape[1],
                                   starts is not None or firsts is not None),
                     call=call, family=family, device=device, product=product, delta=delta,
-                    decayed=decayed,
-                    per_key=g.ndim == 4, forked=forked is not None, readout=readout, apart=apart, turns=turns,
-                    transition=transition, reads=reads is not None)
+                    decayed=decayed, per_key=g.ndim == 4, forked=forked is not None, readout=readout,
+                    apart=apart, turns=turns, transition=transition, reads=reads is not None,
+                    tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size)
     return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
-
 
 def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None) -> tuple:
     """A turned call's operands as its launch binds them, `(query, key, forked)` as shapes: its queries and
@@ -1741,6 +1789,28 @@ def _on_template(hooks: recurrence.Hooks, query, key, value, g, beta, state, ski
                             firsts=firsts, forked=forked, scale=scale, group=hooks.group)
 
 
+def _tpu_unrated_launch(context, query, key, value, g, beta, state, skip, entry, turning, *, scale: float,
+                        chunk_size: int, work, apart: int):
+    """`ssd.unrated_tpu_scan` with `turned.call`'s launch signature (row 7940)."""
+    del skip
+    starts, _, forked = context
+    if forked is not None:
+        forked = dataclasses.replace(forked, entry=entry, turning=turning)
+    return unrated_tpu_scan(query, key, value, g, beta, state, starts, forked, scale=scale,
+                            chunk_size=chunk_size, work=work, apart=apart)
+
+
+def _on_tpu(hooks: recurrence.Hooks, query, key, value, g, beta, state, turn, *, starts, firsts, forked,
+            scale: float, chunk_size: int, work, apart: int):
+    """Unrated scalar-decay non-delta recurrence (Mamba-3 turned calls, row 7940) on the TPU Pallas scan."""
+    if forked is not None and forked.entry is not None:
+        forked = dataclasses.replace(forked, entry=tuple(part.astype(work) for part in forked.entry))
+    launch = functools.partial(_tpu_unrated_launch, scale=scale, chunk_size=chunk_size, work=work,
+                               apart=apart)
+    return _turned_or_plain(launch, query.astype(work), key.astype(work), value, g, beta, state, None, turn,
+                            starts=starts, firsts=firsts, forked=forked, scale=scale, group=hooks.group)
+
+
 def _on_portable(hooks: recurrence.Hooks, query, key, value, g, beta, state, turn, *, starts, firsts, forked,
                  scale: float, dtype, own, chunk_size: int, correction=None, across=None, erase_left=None):
     """The chunked op's `(output, final memory)` on the portable math (`_portable`, its chunk `held_chunk`'s
@@ -2012,58 +2082,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                         starts, firsts, *(() if forked is None else forked.walked), parameters=(5, 6))
 
 
-def _scan_widths(width: int) -> int:
-    """A scan kernel's width for a head or state `width` (`_rated_scan`): the power of two at or past it, at
-    least 16, the smallest block Triton's dot takes (`SSD_SUPPORTS`)."""
-    return max(16, 1 << (width - 1).bit_length())
-
-
-def ssd_operands(x, dt, A, B, C, chunk_size: int, starts=None):
-    """A layer's SSD operands as the chunk scan takes them (`dew.nn.kernels.ssd._chunk_scan`):
-    `(x dt, B, C, A dt)`, the groups of `B` and `C` expanded over the heads, the sequence padded to whole
-    chunks of `chunk_size`, `x` scaled by its step and the log decay `A dt` a step, `RESET_DECAY` at each
-    packed document's first token (`starts`)."""
-    heads, length = x.shape[2], x.shape[1]
-    # The `H // G` heads of one group read the same B and C, the reference's `repeat_interleave`.
-    B, C = repeat_kv_heads(B, heads), repeat_kv_heads(C, heads)
-    pad = (chunk_size - length % chunk_size) % chunk_size
-    x, B, C = (jnp.pad(t, ((0, 0), (0, pad), (0, 0), (0, 0))) for t in (x, B, C))
-    dt = jnp.pad(dt, ((0, 0), (0, pad), (0, 0)))
-    a = A[None, None, :] * dt
-    if starts is not None:
-        a = jnp.where(jnp.pad(starts, ((0, 0), (0, pad)))[..., None], RESET_DECAY, a)
-    return x * dt[..., None], B, C, a
-
-
-def _ssd_tpu(x, dt, A, B, C, D, carried, chunk_size: int, starts, platform, work, documents=None,
-             held: int = 0):
-    """The rated scan on a TPU's Pallas kernel (`dew.nn.kernels.ssd`), on its operands in `work`
-    (`ssd_operands`), per shard of rows and heads (`manual_map`). The skip `D x` is added after. Returns
-    the output and the memory `[B, H, P, N]`; a forked call's documents walked in place (`documents`,
-    `_tpu_documents`, `held` stored)."""
-    length = x.shape[1]
-    x, B, C = (jnp.asarray(t, work) for t in (x, B, C))
-    skip = D[None, None, :, None] * x
-    scaled, B, C, a = ssd_operands(x, dt, A, B, C, chunk_size, starts)
-
-    def kernel(x, B, C, a, carried, documents):
-        return _chunk_scan(x, B, C, a, carried, documents, chunk_size, platform, held)
-
-    specs, out_specs = ssd_specs(scaled.shape, documents)
-    scanned, final = manual_map(kernel, specs, out_specs)(scaled, B, C, a, carried, documents)
-    return scanned[:, :length] + skip, final
-
-
-def ssd_specs(shape: tuple[int, ...], documents=None) -> tuple[tuple, tuple]:
-    """The TPU scan's per-shard placements (`manual_map`) over chunk-scan operands of `shape` `[B, T, H, P]`
-    (`ssd_operands`'): its operands' `(x, B, C, a, memory, documents)` and its outputs' `(scanned, memory)`,
-    each shard its own rows and heads; `_ssd_tpu`'s launch and the TPU scan's contract's."""
-    # The groups are expanded, so any split of the heads divides them.
-    rows, split = grouped_heads(shape, shape[2])
-    four, state = P(rows, None, split, None), P(rows, split, None, None)
-    specs = (four, four, four, P(rows, None, split), state, _tpu_specs(documents, rows, split))
-    return specs, (four, state)
-
+# `ssd_operands`, `_ssd_tpu`, and `ssd_specs` live in `ssd.py` (imported above so callers keep their names).
 
 @dataclasses.dataclass(frozen=True)
 class ScanCase:
@@ -2156,15 +2175,15 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
               product: str = 'forward', forked: bool = False, packed: bool = False, shards=None,
-              dtype: jnp.dtype | None = None, wide: bool = True) -> ScanCase:
+              dtype: jnp.dtype | None = None, wide: bool = True, tables: int = 0) -> ScanCase:
     """The `ScanCase` of a scan over values `x` `[B, S, H, P]` and keys `B` `[B, S, G, N]` in
     `chunk_size` chunks, their widths as the port and the TPU's scan take them where `padded`
     (`_scan_widths`, `_rated_scan`); on a TPU, the platform its Pallas scan builds for
-    (`ssd_kernel_platform`); the template's `call`, the `product`, and whether its rows pack documents
-    (`packed`); and where `shards` gives `x` and `B` as each shard holds them (`template_bind`'s, as the port
-    lays its launches too, `_ssd_ported`), its shard's heads, groups and extent, a declared cell's key; in
-    `dtype`, the operands' common one the scan launches in (`_rated_scan`'s), `x`'s where None; its output
-    `wide` or in that dtype."""
+    (`ssd_kernel_platform`, including any forked `tables` whole `[P, N]` VMEM slices); the template's `call`,
+    the `product`, and whether its rows pack documents (`packed`); and where `shards` gives `x` and `B` as
+    each shard holds them (`template_bind`'s, as the port lays its launches too, `_ssd_ported`), its shard's
+    heads, groups and extent, a declared cell's key; in `dtype`, the operands' common one the scan launches in
+    (`_rated_scan`'s), `x`'s where None; its output `wide` or in that dtype."""
     dtype = jnp.dtype(x.dtype if dtype is None else dtype)
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
@@ -2173,9 +2192,9 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     family = None if device is None else generation.family(device)
     held = {} if shards is None else {'shard_heads': (shards[0].shape[2], shards[1].shape[2]),
                                       'extent': Extent(shards[0].shape[0], shards[0].shape[1], packed)}
-    return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths,
-                    tpu=(ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype))
-                         if generation.backend() == 'tpu' else None),
+    tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
+           if generation.backend() == 'tpu' else None)
+    return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu,
                     logical=(x.shape[-1], B.shape[-1]), call=call, family=family, device=device,
                     product=product, forked=forked, wide=wide, **held)
 
@@ -2239,9 +2258,11 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
     call, (_, shard_key, shard_value, *_) = template_bind(
         query, key, value, g, beta, state, starts, firsts, skip, forked, max_segments=max_segments, scale=1.0,
         delta=False, wide=wide, rounded=fast_rounding(dtype) if rounded is None else rounded)
+    tables = (0 if forked is None or state is None
+              else forked_tables(state.shape[1], forked.held, forked.entry, product))
     case = scan_case(value, key, chunk_size, padded=True, call=call, product=product,
                      forked=forked is not None, packed=starts is not None or firsts is not None,
-                     shards=(shard_value, shard_key), dtype=dtype, wide=wide)
+                     shards=(shard_value, shard_key), dtype=dtype, wide=wide, tables=tables)
     return select(SCAN, case).kernel
 
 
@@ -2310,42 +2331,7 @@ def _ssd_ported(x, dt, A, B, C, D, state, chunk_size: int, starts):
     return manual_map(scan, specs[:len(operands)], (four, carried))(*operands)
 
 
-def _tpu_documents(state, forked: Forked, length: int, chunk_size: int, work, widths: tuple[int, int]):
-    """A forked call's documents as the TPU's Pallas scan walks them in place (`ssd._ssd_scan`'s `forked`):
-    `(given [B, S', H, P, N] float32, tokens, entry)`, the table's given memories (`state` `[B, S', H, N, P]`,
-    the SSD's `[P, N]` transposed), each token's load, store, document (`Forked.tokens`) and added slot
-    (`Chunk.adds`, at a document's first token), a padded token taking up none, and the entry write's
-    operands each value head's (its keys `[B, D, R, H, N]`, values `[B, D, R, H, P]` and weights `[B, D,
-    H]`; None where the call gives none); the memories and the entry write padded with zero columns to the
-    scan's `widths` (`_scan_widths`), heads' then states'."""
-    padding = -length % chunk_size
-    loads, stores, begun = forked.tokens(length)
-    # The slot each document's first token adds (`Chunk.adds`), zero at every other token and for none.
-    adds = jnp.zeros_like(loads) if forked.adds is None else jnp.where(
-        loads >= 0, jnp.take_along_axis(jnp.asarray(forked.adds, jnp.int32), begun, axis=1), 0)
-    tokens = tuple(jnp.pad(t, ((0, 0), (0, padding)), constant_values=fill)
-                   for t, fill in zip((loads, stores, begun, adds), (-1, 0, 0, 0), strict=True))
-    given = zero_padded(zero_padded(jnp.swapaxes(state, -1, -2).astype(work), 3, widths[0]), 4, widths[1])
-    entry = None
-    if forked.entry is not None and forked.entry[0].shape[2] > 0:
-        key, value, weight = forked.entry
-        heads = value.shape[3]
-        key = jnp.repeat(key, heads // key.shape[3], axis=3)
-        entry = (zero_padded(key.astype(work), 4, widths[1]), zero_padded(value.astype(work), 4, widths[0]),
-                 weight.astype(work))
-    return given.astype(jnp.float32), tokens, entry
-
-
-def _tpu_specs(documents, rows, heads):
-    """`_tpu_documents`' placements on a shard map (`manual_map`): the memories `[B, S', H, P, N]` and the
-    entry write's operands (`Forked.entry_specs`) by rows and heads, the tokens `[B, T]` by rows, None for
-    absent ones."""
-    if documents is None:
-        return None
-    _, tokens, entry = documents
-    return (P(rows, None, heads, None, None), (P(rows, None),) * len(tokens),
-            None if entry is None else Forked.entry_specs(rows, heads))
-
+# `_tpu_documents` and `_tpu_specs` live in `ssd.py` (imported above so callers keep their names).
 
 @dataclasses.dataclass(frozen=True)
 class SelectiveCase:
