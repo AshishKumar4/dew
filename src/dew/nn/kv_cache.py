@@ -32,6 +32,7 @@ rotated int8, and by -0.03 for unrotated float8 and +1.03 for rotated float8
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import functools
 import logging
@@ -47,6 +48,7 @@ from flax import linen as nn, struct
 from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
+from dew import _cache
 from dew.batch import prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivatives import KernelGlue, contracted, with_gradients_formed_at
@@ -632,13 +634,100 @@ class Banked(struct.PyTreeNode):
         return jax.lax.dynamic_index_in_dim(self.bank, self.layer, 0, keepdims=False)
 
 
-def cache_at_layer(cache: Mapping, layer: jax.Array | int) -> dict:
+def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None) -> dict:
     """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
     storage leaf (`POOLED`) the run's bank with the layer (`Banked`), which the layer's `KVStore` reads
-    and writes in place, every other leaf (a cursor, a recurrent state) the layer's slice."""
-    return jax.tree_util.tree_map_with_path(
-        lambda path, leaf: Banked(leaf, layer) if leaf_name(path) in POOLED
-        else jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False), cache)
+    and writes in place, every other leaf (a cursor, a recurrent state) the layer's slice. With `rows` (a
+    call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows `rows` names
+    of its own: a bank's layer slice gathered and written back where it lies, a layer's slice gathered, a
+    paged store's leaves as they are (regrouped by their pages before the call, `deferred_runs`)."""
+    paged = _paged_stores(cache)
+
+    def at(path, leaf):
+        pooled = leaf_name(path) in POOLED
+        held = None if pooled else jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
+        if rows is not None and path[:-1] not in paged:
+            if held is not None:
+                return jnp.take(held, rows, axis=0)
+            mine = jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
+            leaf = jax.lax.dynamic_update_index_in_dim(leaf, jnp.take(mine, rows, axis=0), layer, 0)
+        return Banked(leaf, layer) if held is None else held
+
+    return jax.tree_util.tree_map_with_path(at, cache)
+
+
+@dataclasses.dataclass
+class RegroupedCall:
+    """A decode call's regrouping, entered around it (`with RegroupedCall(rows) as regroup`): its scanned runs
+    read their banks' rows by `rows` (each row's parent, a beam's step: `dew.sampling.text.decode_ops`'
+    `regrouped`), each layer gathering its own slice as it steps (`cache_at_layer`), so no run's whole bank
+    is gathered or copied apart; `taken` records the runs (by their module paths) that did, once each time
+    one did (`regrouped_rows`). The caller gathers every other leaf (`gather_cache_rows`' `deferred`)."""
+
+    rows: jax.Array
+    taken: list[tuple[str, ...]] = dataclasses.field(default_factory=list)
+    _entered: list[contextvars.Token] = dataclasses.field(default_factory=list)
+
+    def __enter__(self) -> RegroupedCall:
+        self._entered.append(_REGROUP.set(self))
+        return self
+
+    def __exit__(self, *raised) -> None:
+        _REGROUP.reset(self._entered.pop())
+
+
+# Set inside the one trace whose scanned runs read it, never around a compile point or a kernel's cached
+# lowering (`dew.nn.kernels.options.trace_context`): a key holding its rows would keep the trace's tracer.
+_REGROUP: contextvars.ContextVar[RegroupedCall | None] = _cache.untraced(
+    contextvars.ContextVar("regroup", default=None))
+
+
+def regrouped_rows(path: Sequence[str]) -> jax.Array | None:
+    """The rows the scanned run at module `path` gathers its bank's rows by in this call (`RegroupedCall`),
+    recorded as taken; None outside one."""
+    regroup = _REGROUP.get()
+    if regroup is None:
+        return None
+    regroup.taken.append(tuple(path))
+    return regroup.rows
+
+
+def deferred_runs(cache) -> frozenset[tuple[str, ...]] | None:
+    """The scanned runs of `cache` (each by its keys, the run's module path) whose banks a regrouped call
+    gathers a layer at a time (`regrouping`): every run holding a leaf by row under a bank (`row_axis`)
+    outside a paged store. None where such a leaf lies in host memory (an offloaded bank,
+    `KVCache.offloaded`), which a layer's gather would bring over whole: there the cache is gathered
+    before the call (`gather_cache_rows`)."""
+    leaves = jax.tree_util.tree_leaves_with_path(cache)
+    paged = _paged_stores(cache)
+    runs = set()
+    for path, leaf in leaves:
+        if not row_axis(path) or path[:-1] in paged:
+            continue
+        if on_host(leaf):
+            return None
+        runs.add(_run_of(path))
+    return frozenset(runs)
+
+
+def _run_of(path: tuple[jax.tree_util.KeyEntry, ...]) -> tuple[str, ...]:
+    """The keys of `path` through its scanned run's (the bank's key, `row_axis`), its module path."""
+    from dew.nn.backbones.layer_names import group_layers
+
+    keys = []
+    for key in path:
+        keys.append(str(key.key) if isinstance(key, jax.tree_util.DictKey) else str(key))
+        if (isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
+                and len(group_layers(key.key) or ()) > 1):
+            return tuple(keys)
+    raise ValueError(f"{jax.tree_util.keystr(path)} lies under no scanned run's bank")
+
+
+def _paged_stores(cache) -> frozenset[tuple]:
+    """The paths of `cache`'s paged stores (a `TABLE`'s parent), whose leaves a regrouping reads by their
+    pages rather than by row (`_regrouped_pages`)."""
+    return frozenset(path[:-1] for path, _ in jax.tree_util.tree_leaves_with_path(cache)
+                     if leaf_name(path) == TABLE)
 
 
 def cache_from_layer(cache: Mapping, written: Mapping, layer: jax.Array | int) -> dict:
@@ -1697,8 +1786,10 @@ def _banked_page_copies(bank: jax.Array, own: jax.Array, parents: jax.Array) -> 
     return jax.lax.fori_loop(0, layers, layer_copies, bank)
 
 
-def gather_cache_rows(cache, rows):
-    """A decode cache reindexed on its batch axis, one gather per leaf.
+def gather_cache_rows(cache, rows, *, deferred: frozenset[tuple[str, ...]] = frozenset()):
+    """A decode cache reindexed on its batch axis, one gather per leaf; the leaves by row of the scanned
+    runs `deferred` names (`deferred_runs`) left as they are, which the call after it gathers a layer at a
+    time (`RegroupedCall`).
 
     Every leaf a decode step writes carries its batch on axis zero, or on axis
     one under a scanned run's bank, which a decode over a banked store keeps,
@@ -1719,8 +1810,13 @@ def gather_cache_rows(cache, rows):
         name = leaf_name(path)
         if path[:-1] in stores and name is not None:
             stores[path[:-1]][name] = index, leaf
-        regrouped.append(None if path[:-1] in stores else on_device(
-            lambda held: jnp.take(held, rows, axis=0), leaf, banked=bool(row_axis(path))))
+        if path[:-1] in stores:
+            regrouped.append(None)
+        elif row_axis(path) and _run_of(path) in deferred:
+            regrouped.append(leaf)
+        else:
+            regrouped.append(on_device(lambda held: jnp.take(held, rows, axis=0), leaf,
+                                       banked=bool(row_axis(path))))
     for path, named in stores.items():
         written = _regrouped_pages({name: leaf for name, (_, leaf) in named.items()}, rows,
                                    bool(row_axis((*path, jax.tree_util.DictKey(TABLE)))))
