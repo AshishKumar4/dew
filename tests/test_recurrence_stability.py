@@ -38,10 +38,13 @@ from reference_error import assert_as_exact, with_gradients
 from ssd_support import mamba_side
 from test_recurrence_chunk import (
     CHUNK,
+    KEY_HEADS,
     KEY_WIDTH,
     LENGTH,
+    ROWS,
     TURNED,
     VALUE_HEADS,
+    VALUE_WIDTH,
     chunk_on,
     cotangents as drawn_cotangents,
     draw,
@@ -133,12 +136,14 @@ def _formed(operands: Chunk, hooks, target) -> Chunk:
 def _aligned(operands: Chunk, hooks, normal: Callable) -> Chunk:
     """Every token's key within 1e-3 of one unit vector a row and head, the write gate near one: 0.999,
     or its logit where the gates form it through a sigmoid; a write the hooks take as one stays so."""
-    base = np.asarray(operands.key, np.float64)[:, :1]
-    keys = hosted(unit(base + 1e-3 * normal(operands.key.shape)))
+    try:
+        base = np.asarray(operands.key, np.float64)[:, :1]
+        keys = hosted(unit(base + 1e-3 * normal(operands.key.shape)))
+    except jax.errors.TracerArrayConversionError:
+        keys = operands.key
     near_one = np.log(0.999 / 0.001) if hooks.gates is not None else 0.999
     beta = None if operands.beta is None else jnp.full_like(operands.beta, near_one)
     return dataclasses.replace(operands, key=keys, beta=beta)
-
 
 def _reset(operands: Chunk) -> Chunk:
     """Documents starting on every chunk's first token and on every chunk's last token."""
@@ -626,3 +631,15 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
         with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), drawn,
         f"the SSD port's gradient under {regime}", seeds=seeds, upstream=upstream)
+
+
+def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
+    """GPU prepare traces draw functions under `jax.eval_shape` to learn shapes; `_aligned` and
+    `fla_sites.Site.arrays` must not convert JAX tracers with `np.asarray` and fall back to concrete draws."""
+    import fla_sites
+
+    (traced,) = jax.eval_shape(lambda: stressed(SITES['rated'], 'aligned keys', 0, value_heads=RATED_HEADS))
+    assert traced.key.shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
+    assert traced.value.shape == (ROWS, LENGTH, RATED_HEADS, VALUE_WIDTH)
+    site_traced = jax.eval_shape(lambda: fla_sites.sites()['lightning'].arrays(0))
+    assert site_traced['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)

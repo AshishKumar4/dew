@@ -819,8 +819,8 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
     gated = held.split(algebra.key_gated(query, run.prefix, run.scale))
     d_scores, local = _key_scores_back(run.scores, laid_do, run.corrected, run.taken, call)
     dh, dv2, dh0, decayed, *taken = _reverse(gated, run.keys, run.w, laid_do, local, run.prefix, dht,
-                                             run.sequences, None, None, call, tiles, scale=run.scale,
-                                             memory=run.h, table=run.table)
+                                             run.sequences, call, tiles, scale=run.scale, memory=run.h,
+                                             table=run.table)
     taken = taken[0] if taken else None
     reads = run.reads
     turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None

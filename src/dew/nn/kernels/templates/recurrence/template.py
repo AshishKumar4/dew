@@ -46,23 +46,50 @@ def _widths(ba: tokamax.BoundArguments, family: mosaic.Family, *, training: bool
 
 
 def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: generation.GpuTarget) -> int:
-    """The tokens a chunk (`Mosaic.derived`'s first rule), the work-span model's optimum solved for it: a
-    token's triangular work grows with its chunk `C`, `C (2 (3 Dk + 2 Dv) + 4 R (log2 R - 1))` tensor FLOPs a
-    head (its pairs against the keys, its system, the inverse applied to its keys and values, its output, and
-    its share of the doubling inverse at a role's rows `R`), where its memory's traffic between launches
-    shrinks with it, `2 Dk Dv` held words a chunk (the states launch's store, the output launch's read): their
-    sum is least at `sqrt((traffic / memory rate) / (work / tensor rate))`, the device's rates
-    (`cost.rates`), rounded to a power of two times the bundle's role rows (`Family.role_rows`), no fewer; the
-    role's rows where the device states neither rate."""
+    """The tokens a chunk (`Mosaic.derived`'s first rule): of the role's rows `R` (`Family.role_rows`) times
+    a power of two, the least priced by the work-span model, a token's tensor work at the device's tensor rate
+    and its share of the memory's traffic between launches at its memory rate (`cost.rates`); the role's rows
+    where the device states neither rate. A token's triangular work grows with its chunk `C`: with the delta
+    rule `C (2 (3 Dk + 2 Dv) + 4 R (log2 R - 1))` tensor FLOPs a head (its pairs against the keys, its system,
+    the inverse applied to its keys and values, its output, and its share of the doubling inverse); a call
+    whose launches walk its pairs a block of `R` rows at a time (`mainloop.paired`, the SSD's) `(C + R) / 2`
+    pairs of `2 (Dk + Dv)` (its scores and its output, the blocks past the diagonal none of their work), each
+    launch reading its chunk's operands once. Its memory's traffic shrinks with it, `2 Dk Dv` held words a
+    chunk (the states launch's store, the output launch's read), in `LIMBS` limbs where its boundaries take
+    them (`mainloop.limbed`). Without blocks and limbs the least price is the closed form's optimum,
+    `sqrt((traffic / memory rate) / (work / tensor rate))`, rounded in log2. A family whose products read
+    their operands from registers (mma.sync's, `Family.operands_in_registers`) walks no paired chunk past
+    its role's rows: at 128 tokens an A100's SSD training spilled in its scores' backward (448 bytes) and
+    query/key launch (336) at 255 registers, its plan stating 213 and 208, and refused the call where the
+    40 GB A100's slower memory priced 128 (M-JS-342; a CPU's ptxas spilled them alike)."""
     rows = family.role_rows
     key_width, value_width, dtype = _widths(ba, family)
     tensor, memory = cost.rates(target, device=True).tensor, target.memory_rate
     if not tensor or not memory:
         return rows
+    arguments = ba.arguments
+    delta, rounded = arguments.get("delta", True), arguments.get("rounded", False)
+    # Its values passed between launches as its operands are where the call runs the delta rule or rounds
+    # them, else in fp32's parts (`chunk_forward`'s `held`).
+    held_parts = mainloop._parts(dtype, family, rounded) if delta or rounded else 3
+    gated = mainloop.keys_gated(delta, held_parts, arguments.get("values_gated", False))
+    blocked = mainloop.paired(gated, arguments["g"].ndim == 4, arguments.get("apart", 0))
+    if blocked and family.operands_in_registers:
+        return rows
     work = 2 * (3 * key_width + 2 * value_width) + 4 * rows * (math.log2(rows) - 1)
-    traffic = 2 * key_width * value_width * jnp.dtype(dtype).itemsize
-    best = math.sqrt((traffic / memory) / (work / tensor))
-    return rows * 2 ** max(0, round(math.log2(best / rows)))
+    words = 2 * key_width * value_width * dtype.itemsize
+
+    def price(chunk: int) -> float:
+        flops = (key_width + value_width) * (chunk + rows) if blocked else chunk * work
+        limbs = mainloop.LIMBS if mainloop.limbed(gated, dtype, alone=False) else 1
+        return flops / tensor + words * limbs / (chunk * memory)
+
+    return min((rows * 2 ** k for k in range(CHUNK_DOUBLINGS + 1)), key=price)
+
+
+CHUNK_DOUBLINGS = 7
+"""The doublings of the role's rows `chunk_of` prices: 64 to 8192 tokens at a role's 64 rows, past any
+device's optimum."""
 
 
 def _dtype(ba: tokamax.BoundArguments) -> jnp.dtype:
@@ -76,14 +103,12 @@ def bundle(target: generation.GpuTarget, dtype=jnp.bfloat16) -> mosaic.Family | 
     return bundles.of(target.generation, mainloop.bundle_dtype(dtype), scoped=True)
 
 
-
 def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.Family, starts=None,
             max_segments: int | None = None, delta: bool = True, backward: bool = False,
             training_forward: bool = False,
             target: generation.GpuTarget | None = None,
             rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-            decay_bound: float | None = None,
-                wide: bool = False, ranged: bool = False,
+            decay_bound: float | None = None, wide: bool = False, ranged: bool = False,
             skip=None, forked: chunk_forward.ForkedTable | None = None,
             reads=None, normed: norms.OutputNorm | None = None, gate=None,
             weight=None) -> tuple[mainloop.Launch, ...]:
@@ -266,8 +291,8 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                 max_segments: int | None = None, scale: float | None = None, delta: bool = True,
                 wide: bool = False, family=None, bound: float | None = None,
                 firsts=None, rounded: bool = False, apart: int = 0, values_gated: bool = False,
-                unit_pairs: bool = False,
-                decay_bound: float | None = None, skip=None, recomputed: bool = False,
+                unit_pairs: bool = False, decay_bound: float | None = None, skip=None,
+                recomputed: bool = False, decayed: bool = True,
                 forked: chunked_launch.Forked | None = None, reads=None, normed=None, gate=None, weight=None):
     """The chunked rule, a decay a head (`g` `[B, S, Hv]`) or a key dimension (`[B, S, Hv, Dk]`), with or
     without the `delta` rule, on the recurrence template's Mosaic GPU mainloop (`chunk_forward.forward`): the
@@ -284,7 +309,10 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     issues by, interpreted off a GPU of that family (a CPU's). A 16-bit delta rule takes the chunk inverse's
     `bound` its form proves, its solve at fp32's range where it proves none
     (`ranged`); a `rounded` call takes the run's fast forms' numbers (`recurrence_chunk.fast_rounding`,
-    `chunk_forward.forward`). Where `recomputed`, its fast backward forms the forward's memories again rather
+    `chunk_forward.forward`). Without `decayed` no gradient reaches its decay (a constant of the layer,
+    Lightning's slopes): its fast backward forms none (`mainloop.Call.decayed`), the rule's residuals alike
+    either way, as a replay that perturbs every operand (`templates.replay`) traces its forward again. Where
+    `recomputed`, its fast backward forms the forward's memories again rather
     than keeping them (a remat rung recomputing 'delta_memory', `residuals.RECOMPUTED`, resolved at its
     route). A `forked` call's documents (`recurrence_chunk.Chunk.loads`), `state` its table's given memories
     `[B, S', HV, Dk, Dv]`, are laid as a packed call's are (`forked_table`), each row's walk taking each
@@ -355,17 +383,12 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         out_grad, final_grad = grads
         query, key, value, g, beta, state, starts, firsts, skip, table, reads = operands[:11]
         if not fast:
-            form = (f"{dtype.name}, {'the delta rule' if delta else 'no delta rule'}, a decay a "
-                    f"{'head' if g.ndim == 3 else 'key dimension'}")
-            raise NotImplementedError(
-                f"the recurrence template's fast backward takes no gradient of this call ({form}, or its "
-                "launches past the device's at these tiles): the delta rule's selector gives a training call "
-                "it refuses the port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
+            raise _refused_backward(dtype, delta, g)
         with report.relaunched(launch):
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,
                 scale=scale, inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads,
-                **{name: value for name, value in forms.items() if name != "wide"}, **run)
+                decayed=decayed, **{name: value for name, value in forms.items() if name != "wide"}, **run)
         # A forked call's given memories' gradient its table's first, its slots' none.
         tabled_grads = None if table is None else dataclasses.replace(table, given=dh0, loads=None, rows=None,
                                                                        stores=None, entries=dentries)
@@ -377,6 +400,16 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     rule = derivatives.contracted("test_the_template_rule_holds_its_orders")(
         derivatives.declared_derivative(derivatives.KernelGlue(), primal, forward, backward))
     return rule(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight)
+
+
+def _refused_backward(dtype, delta: bool, g) -> NotImplementedError:
+    """The refusal of a call's gradient the fast backward does not take (`mosaic_rule`'s)."""
+    form = (f"{dtype.name}, {'the delta rule' if delta else 'no delta rule'}, a decay a "
+            f"{'head' if g.ndim == 3 else 'key dimension'}")
+    return NotImplementedError(
+        f"the recurrence template's fast backward takes no gradient of this call ({form}, or its launches "
+        "past the device's at these tiles): the delta rule's selector gives a training call it refuses the "
+        "port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
 
 
 def forked_table(given, forked: chunked_launch.Forked, batch: int, length: int, chunk: int) -> tuple:
@@ -455,9 +488,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
              firsts: jax.Array | None = None, max_segments: int | None = None, scale: float | None = None,
              delta: bool = True, wide: bool = False, bound: float | None = None,
              rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-             decay_bound: float | None = None,
-                 skip: jax.Array | None = None,
-             recomputed: bool = False,
+             decay_bound: float | None = None, skip: jax.Array | None = None,
+             recomputed: bool = False, decayed: bool = True,
              forked: chunked_launch.Forked | None = None, reads: jax.Array | None = None,
              normed: norms.OutputNorm | None = None, gate: jax.Array | None = None,
              weight: jax.Array | None = None, config: mainloop.Tiles, return_residuals: bool = False):
@@ -465,8 +497,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return mosaic_rule(query, key, value, g, beta, state, tiles=config, starts=starts, firsts=firsts,
                            max_segments=max_segments, scale=scale, delta=delta, wide=wide, bound=bound,
                            rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                           decay_bound=decay_bound,
-                               skip=skip, recomputed=recomputed,
+                           decay_bound=decay_bound, skip=skip, recomputed=recomputed, decayed=decayed,
                            forked=forked, reads=reads, normed=normed, gate=gate, weight=weight), None
 
     @staticmethod
