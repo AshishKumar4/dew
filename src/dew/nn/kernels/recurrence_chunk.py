@@ -70,6 +70,7 @@ from .generation import INHERENT, Choice, triton_runs
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
 from .ssd import (
+    forked_tables,
     rated_tpu_scan as _ssd_tpu,
     ssd_kernel_platform,
     ssd_kernel_runs,
@@ -1426,7 +1427,10 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
     device = generation.device_generation() if generation.backend() == 'gpu' else None
     family = None if device is None else generation.family(device)
     tpu_widths = (_scan_widths(value.shape[-1]), _scan_widths(key.shape[-1]))
-    tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype))
+    tpu_tables = (0 if forked is None or state is None
+                  else forked_tables(state.shape[1], forked.held, forked.entry, product))
+    tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
+                               tables=tpu_tables)
     case = PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     extent=Extent(shard_value.shape[0], shard_value.shape[1],
@@ -2171,15 +2175,15 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
               product: str = 'forward', forked: bool = False, packed: bool = False, shards=None,
-              dtype: jnp.dtype | None = None, wide: bool = True) -> ScanCase:
+              dtype: jnp.dtype | None = None, wide: bool = True, tables: int = 0) -> ScanCase:
     """The `ScanCase` of a scan over values `x` `[B, S, H, P]` and keys `B` `[B, S, G, N]` in
     `chunk_size` chunks, their widths as the port and the TPU's scan take them where `padded`
     (`_scan_widths`, `_rated_scan`); on a TPU, the platform its Pallas scan builds for
-    (`ssd_kernel_platform`); the template's `call`, the `product`, and whether its rows pack documents
-    (`packed`); and where `shards` gives `x` and `B` as each shard holds them (`template_bind`'s, as the port
-    lays its launches too, `_ssd_ported`), its shard's heads, groups and extent, a declared cell's key; in
-    `dtype`, the operands' common one the scan launches in (`_rated_scan`'s), `x`'s where None; its output
-    `wide` or in that dtype."""
+    (`ssd_kernel_platform`, including any forked `tables` whole `[P, N]` VMEM slices); the template's `call`,
+    the `product`, and whether its rows pack documents (`packed`); and where `shards` gives `x` and `B` as
+    each shard holds them (`template_bind`'s, as the port lays its launches too, `_ssd_ported`), its shard's
+    heads, groups and extent, a declared cell's key; in `dtype`, the operands' common one the scan launches in
+    (`_rated_scan`'s), `x`'s where None; its output `wide` or in that dtype."""
     dtype = jnp.dtype(x.dtype if dtype is None else dtype)
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
@@ -2188,9 +2192,9 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     family = None if device is None else generation.family(device)
     held = {} if shards is None else {'shard_heads': (shards[0].shape[2], shards[1].shape[2]),
                                       'extent': Extent(shards[0].shape[0], shards[0].shape[1], packed)}
-    return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths,
-                    tpu=(ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype))
-                         if generation.backend() == 'tpu' else None),
+    tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
+           if generation.backend() == 'tpu' else None)
+    return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu,
                     logical=(x.shape[-1], B.shape[-1]), call=call, family=family, device=device,
                     product=product, forked=forked, wide=wide, **held)
 
@@ -2254,9 +2258,11 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
     call, (_, shard_key, shard_value, *_) = template_bind(
         query, key, value, g, beta, state, starts, firsts, skip, forked, max_segments=max_segments, scale=1.0,
         delta=False, wide=wide, rounded=fast_rounding(dtype) if rounded is None else rounded)
+    tables = (0 if forked is None or state is None
+              else forked_tables(state.shape[1], forked.held, forked.entry, product))
     case = scan_case(value, key, chunk_size, padded=True, call=call, product=product,
                      forked=forked is not None, packed=starts is not None or firsts is not None,
-                     shards=(shard_value, shard_key), dtype=dtype, wide=wide)
+                     shards=(shard_value, shard_key), dtype=dtype, wide=wide, tables=tables)
     return select(SCAN, case).kernel
 
 

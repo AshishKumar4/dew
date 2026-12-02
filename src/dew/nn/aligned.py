@@ -1,11 +1,10 @@
-"""The aligned sum of exact products and its cotangents.
+"""The aligned sum of exact products and its derivatives.
 
 `aligned_sum` returns the exact sum of its terms' exact products, rounded once to nearest, ties to even. Its
-tangent and transpose are formed as its value is. `aligned_cotangents` returns the cotangents its transpose
-gives each factor, for a backward that takes no autodiff. Both run integer arithmetic on the factors' bits
-(`dew.nn.float_bits`), so a Pallas TPU kernel forms them in place. Their compensated form (`compensated`)
-sums the same products aligned in the float, every rounding carried apart and added back once (Dot2): a
-sampler's step at a few operations a term, where the exact digits cost it 75 times its time."""
+tangent and transpose are formed as its value is, running integer arithmetic on the factors' bits
+(`dew.nn.float_bits`), so a Pallas TPU kernel forms them in place. Its compensated form (`compensated`) sums
+the same products aligned in the float, every rounding carried apart and added back once (Dot2): a sampler's
+step at a few operations a term, where the exact digits cost it 75 times its time."""
 
 from __future__ import annotations
 
@@ -21,14 +20,14 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew.nn.derivatives import Protected, contracted, declared_tangent
 from dew.nn.float_bits import (
-    cast_back,
     exact_power2,
     float_bits,
+    rounded_binary,
     split_bits,
     two_factor_reach,
     widened_exactly,
 )
-from dew.nn.precision import power2, two_product, two_sum
+from dew.nn.precision import two_product, two_sum
 
 Powers = Sequence[jax.Array | None] | None
 """Each term's power of two (`aligned_sum`'s `powers`): an int32 array a term, broadcasting as its product
@@ -541,26 +540,18 @@ def _partial(high: jax.Array, low: jax.Array, binade: jax.Array, axis, laid
 
 
 def _written_scaled(x: jax.Array, k: jax.Array, residual: jax.Array) -> jax.Array:
-    """`x 2^k`, `x` a value whose rounding left `residual` (below half its last place), rounded once to
-    nearest, ties to even: by `power2` where the result is normal, and written from its bits where it falls
-    below the least normal, which a backend that flushes subnormals would make zero, a tie there broken by
-    `residual`'s sign (`aligned_sum`'s bound holds down to the least subnormal, an absolute error of half
-    of it beside its relative one)."""
+    """Scale the rounded head by 2^k, breaking a midpoint on the subnormal grid by its residual.
+    Pass its known last place so the shared IEEE writer does not search for its leading bit again.
+    """
     limits = jnp.finfo(x.dtype)
-    uints = jnp.dtype(f"uint{limits.bits}")
-    sign, _, _, normalized, exponent = float_bits(x)
-    # The significand whole, its leading bit set, and how far right the subnormal it makes sits.
-    whole = (normalized | (1 << limits.nmant)).astype(uints)
-    shift = jnp.clip(limits.minexp - (exponent + k), 1, limits.nmant + 2).astype(uints)
-    kept = whole >> shift
-    rest = whole & ((jnp.ones((), uints) << shift) - 1)
-    half = jnp.ones((), uints) << (shift - 1)
-    # A tie is none where the residual leans off it, away from zero or toward it.
-    toward = jnp.where(x < 0, -residual, residual)
-    up = (rest > half) | ((rest == half) & ((toward > 0) | ((toward == 0) & ((kept & 1) == 1))))
-    written = jax.lax.bitcast_convert_type(sign.astype(uints) | (kept + up.astype(uints)), x.dtype)
-    below = (x != 0) & (exponent + k < limits.minexp)
-    return jnp.where(below, written, power2(x, jnp.where(x == 0, 0, k)))
+    word = jnp.dtype(f"uint{limits.bits}")
+    sign, biased, fraction, normalized, binade = float_bits(x)
+    whole = normalized.astype(word) | word.type(1 << limits.nmant)
+    place = binade + k - limits.nmant
+    toward = jnp.where(sign != 0, -residual, residual)
+    written = rounded_binary(sign.astype(word), whole, place, x.dtype, tail=toward, last=place)
+    unchanged = ((biased == 0) & (fraction == 0)) | (biased == 2 * limits.maxexp - 1)
+    return jnp.where(unchanged, x, written)
 
 
 def _compensated_sum(terms, spec, dtype, pooled: tuple[str, ...] = (), powers: Powers = None) -> jax.Array:
@@ -824,29 +815,6 @@ def _cotangent_term(term: Sequence[jax.Array], spot: int, axis, cotangent: jax.A
     products, held, laid = _transposed_term(term, spot, axis, cotangent, power)
     along = tuple(d for d, size in enumerate(held) if size == 1)
     return products, (along if along else None, (held, shape)), laid
-
-
-def aligned_cotangents(terms: Sequence[Sequence[jax.Array]], cotangent: jax.Array,
-                       axis: int | tuple[int, ...] | None = None, *, powers: Powers = None,
-                       compensated: bool = False) -> list[jax.Array | np.ndarray]:
-    """The cotangent `jax.vjp` of `aligned_sum(terms, axis)` gives each distinct factor at `cotangent`, in
-    order of first appearance: a factor several terms share (one array, by identity) takes one, its terms'
-    products summed together aligned before they round, as the transpose sums them
-    (`_factor_cotangents`). Each is in its factor's type and placement, an integer factor's `float0`. A
-    backward that takes no autodiff (a Pallas TPU kernel's) forms an entry write's cotangents so (row 8666).
-    `powers` and `compensated` as `aligned_sum` takes them, its value the cotangents'.
-    """
-    originals, flat, shape, spec, exponents = _laid_out(terms, ((axis, None),) * len(terms), powers)
-    # The cotangent in the sum's type, as reverse mode hands the transpose its output's cotangent.
-    given = jnp.asarray(cotangent, jnp.result_type(*flat[:len(originals)]))
-    held = [jax.typeof(jnp.asarray(original)) for original in originals]
-    # The factors a cotangent reaches, as the declared rule's `live`: an integer factor takes `float0`.
-    live = tuple(place for place, aval in enumerate(held) if jnp.issubdtype(aval.dtype, jnp.inexact))
-    pulled = dict(zip(live, _factor_cotangents(shape, spec, flat, given, live, compensated, exponents),
-                      strict=True))
-    # Each cast back to its factor's type, as the widening's transpose returns it (`float_bits.cast_back`).
-    return [cast_back(pulled[place], aval) if place in pulled else np.zeros(aval.shape, jax.dtypes.float0)
-            for place, aval in enumerate(held)]
 
 
 def _factor_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, factors, cotangent: jax.Array,
