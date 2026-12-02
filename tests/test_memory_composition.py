@@ -100,6 +100,7 @@ def test_a_scanned_memory_decoder_trains_as_the_plain_loop():
                     truth_fn=unrolled(trained(decoder(dtype=jnp.float64))))
 
 
+@pytest.mark.check1_shards(seeds=64, per_task=32)
 def test_a_rematted_memory_decoder_trains_as_the_plain_loop_reaching_every_memory():
     """The scanned memory decoder under a remat policy that keeps each memory's chunk carry (`CARRY`):
     its logits and gradient are the plain loop's, on par against float64 (check 1), the gradient reaching
@@ -406,7 +407,7 @@ own hundredth or the papers' step, its weights' gradients do not resolve within 
 @pytest.mark.parametrize(("name", "axis"), [
     ("titans", "Explicit"), ("titans committed", "Explicit"),
     pytest.param("ttt_linear", "Explicit", id="ttt_linear-Explicit",
-                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=32)),
     ("titans_linear", "Explicit"), ("gated_linear_attention", "Explicit"),
     pytest.param("cms", "Explicit", id="cms-Explicit",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
