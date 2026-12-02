@@ -25,10 +25,11 @@ def chunked(hooks: recurrence.Hooks, given: dict, query, key, value, g, beta, op
     if operands.loads is not None:
         raise ValueError("a coupled momentum's call walks no forked documents (`Chunk.loads`): its memory "
                          "and momentum enter a sequence's first token alone")
-    erase = key if hooks.erase == 'tied' else given['erase_key']
+    wide_key = key.astype(work)
+    erase = wide_key if hooks.erase == 'tied' else given['erase_key'].astype(work)
     erase = jnp.repeat(erase, value.shape[2] // erase.shape[2], axis=2)
     out, final = recurrence_chunk.xla_mainloop(
-        recurrence_chunk.Tiles(chunk_size), query, key, value, g, beta, operands.state, operands.starts,
+        recurrence_chunk.Tiles(chunk_size), query, wide_key, value, g, beta, operands.state, operands.starts,
         scale=scale, delta=True, dtype=work, bound=hooks.write_bound,
         coupled=(erase, given['momentum_decay'].astype(work)))
     return recurrence.normed(hooks, out, given, work).astype(dtype), final
