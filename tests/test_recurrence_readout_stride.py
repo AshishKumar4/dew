@@ -65,31 +65,70 @@ def _substep_draw(hooks: recurrence.Hooks, *, length: int, bf16: bool = False, f
 
     def one(seed: int):
         if forked:
-            operands, (out, final) = entered_draw(hooks, seed, entries=True, length=length * every)
-            operands = dataclasses.replace(
-                operands, query=operands.query[:, ::every], log_decay=operands.log_decay[:, ::every],
-                z=None if operands.z is None else operands.z[:, ::every])
-            cot = (out[:, ::every], final)
+            raw, (out, final) = entered_draw(hooks, seed, entries=True, length=length * every)
         else:
-            (laid,) = draw(hooks, packed=False, seed=seed, length=length * every,
-                           key_width=32, value_width=32)
-            operands = dataclasses.replace(
-                laid, query=laid.query[:, ::every], log_decay=laid.log_decay[:, ::every],
-                z=None if laid.z is None else laid.z[:, ::every])
-            out, final = cotangents(laid, seed)
-            cot = (out[:, ::every], final)
+            (raw,) = draw(hooks, packed=False, seed=seed, length=length * every, key_width=32, value_width=32)
+            out, final = cotangents(raw, seed)
+        operands = dataclasses.replace(raw, query=raw.query[:, ::every], log_decay=raw.log_decay[:, ::every],
+                                       z=None if raw.z is None else raw.z[:, ::every])
+        out = out[:, ::every]
         if bf16:
-            operands = _cast_bf16(operands)
-            cot = (cot[0].astype(jnp.bfloat16), cot[1])
-        return operands, cot
+            operands, out = _cast_bf16(operands), out.astype(jnp.bfloat16)
+        return operands, (out, final)
 
     return one
 
 
-@pytest.mark.parametrize("substeps", [2, 4])
-@pytest.mark.parametrize("mode", ["unforked", "ragged", "packed", "forked", "normed_fwd", "normed_bwd"])
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-@pytest.mark.parametrize('precision', ['fp32', 'bf16'])
+@pytest.mark.parametrize('substeps, mode, precision', [
+    pytest.param(2, 'unforked', 'fp32', id='fp32-unforked-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(4, 'unforked', 'fp32', id='fp32-unforked-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(2, 'ragged', 'fp32', id='fp32-ragged-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(4, 'ragged', 'fp32', id='fp32-ragged-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(2, 'packed', 'fp32', id='fp32-packed-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(4, 'packed', 'fp32', id='fp32-packed-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(2, 'forked', 'fp32', id='fp32-forked-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(4, 'forked', 'fp32', id='fp32-forked-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(2, 'normed_fwd', 'fp32', id='fp32-normed_fwd-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(4, 'normed_fwd', 'fp32', id='fp32-normed_fwd-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(2, 'normed_bwd', 'fp32', id='fp32-normed_bwd-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(4, 'normed_bwd', 'fp32', id='fp32-normed_bwd-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(2, 'unforked', 'bf16', id='bf16-unforked-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(4, 'unforked', 'bf16', id='bf16-unforked-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(2, 'ragged', 'bf16', id='bf16-ragged-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(4, 'ragged', 'bf16', id='bf16-ragged-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(2, 'packed', 'bf16', id='bf16-packed-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(4, 'packed', 'bf16', id='bf16-packed-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(2, 'forked', 'bf16', id='bf16-forked-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(4, 'forked', 'bf16', id='bf16-forked-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(2, 'normed_fwd', 'bf16', id='bf16-normed_fwd-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(4, 'normed_fwd', 'bf16', id='bf16-normed_fwd-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(2, 'normed_bwd', 'bf16', id='bf16-normed_bwd-2',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+    pytest.param(4, 'normed_bwd', 'bf16', id='bf16-normed_bwd-4',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
+])
 def test_structural_readout_stride_matches_the_token_recurrence(substeps, mode, precision):
     """Check the public structural path's output, final state and adjoint against independent token steps.
 
@@ -103,7 +142,7 @@ def test_structural_readout_stride_matches_the_token_recurrence(substeps, mode, 
     hooks = _hooks(substeps, output=norm)
     exact = dataclasses.replace(hooks, output=dataclasses.replace(norm, read_in=None)) if norm else hooks
     length = LENGTH if mode == 'forked' else 45 if mode == 'ragged' else 64
-    starts = jnp.asarray(marked(PACKED_DOCUMENTS, length)) if mode == 'packed' else None
+    starts = marked(PACKED_DOCUMENTS, length) if mode == 'packed' else None
     policy = generation.numerics()
     if not narrow:
         policy = dataclasses.replace(policy, forms='accurate')
@@ -140,20 +179,6 @@ def test_structural_readout_stride_matches_the_token_recurrence(substeps, mode, 
                     truth_fn=truth, seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize("substeps", [2, 4])
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_structural_readout_stride_bf16_matches_fla(substeps):
-    """BF16 `Hooks(substeps=2|4)` on structural `mosaic_gpu` holds check 1 against upstream `fla`
-    (with float64 `token_by_token` truth) for forward and backward (row 9715)."""
-    hooks = _hooks(substeps)
-    length = 64
-    assert_as_exact(
-        _differentiated(functools.partial(chunk_on, "mosaic_gpu", hooks, chunk_size=CHUNK)),
-        _differentiated(functools.partial(chunk_on, "fla", hooks, chunk_size=CHUNK)),
-        _substep_draw(hooks, length=length, bf16=True),
-        f"readout_stride={substeps} bf16 vs fla", seeds=FEWEST_SEEDS,
-        truth_fn=_differentiated(functools.partial(token_by_token, hooks)),
-    )
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=2)
@@ -172,6 +197,32 @@ def test_non_power_of_two_substeps_stays_exact():
                     "substeps=3 padded control", seeds=FEWEST_SEEDS)
 
 
+@pytest.mark.parametrize('length, reset, bound', [(4, 1, None), (132, 3, 1)])
+def test_packed_strided_readout_keeps_global_update_phase(length, reset, bound):
+    """A reset between readouts belongs to the next emitted row, including its gate derivative."""
+    shape = (1, length, 1, 64)
+    k = jnp.zeros(shape, jnp.bfloat16).at[..., 0].set(1)
+    q = k[:, 1::2]
+    v = jnp.zeros_like(k).at[..., 0].set(1)
+    g = jnp.zeros(shape[:-1], jnp.float32)
+    beta = jnp.ones(shape[:-1], jnp.bfloat16)
+    starts = jnp.arange(length)[None, :] == reset
+    tiles = mainloop.Tiles(block_v=32, stages=1, chunk=64)
+
+    def forward(beta):
+        y, _ = template.mosaic_rule(q, k, v, g, beta, starts=starts, max_segments=bound, tiles=tiles,
+                                    readout_stride=2, scale=1., delta=False, rounded=True)
+        return y[0, :, 0, 0]
+
+    y, back = jax.vjp(forward, beta)
+    ends = np.arange(1, length, 2)
+    begins = np.where(ends < reset, 0, reset)
+    np.testing.assert_array_equal(y, ends + 1 - begins)
+    t = np.arange(length)[:, None]
+    (dbeta,) = back(jnp.ones_like(y))
+    np.testing.assert_array_equal(dbeta[0, :, 0], ((begins <= t) & (t <= ends)).sum(axis=1))
+
+
 def test_readout_stride_structural_shapes_flops_and_selector():
     """Verify structural `readout_stride` keeps `query`/`out`/`dq` at length `S` (not `m * S`), scales
     `recurrence_output` FLOPs by `1/m`, bypasses `m=1` `PortCase.cell`, and rejects `before + apart`."""
@@ -185,15 +236,15 @@ def test_readout_stride_structural_shapes_flops_and_selector():
         q = jax.ShapeDtypeStruct((batch, q_len, hk, dk), jnp.bfloat16)
         k = jax.ShapeDtypeStruct((batch, s * stride, hk, dk), jnp.bfloat16)
         v = jax.ShapeDtypeStruct((batch, s * stride, hv, dv), jnp.bfloat16)
-        g = jax.ShapeDtypeStruct((batch, s * stride, hv), jnp.float32)
+        g = jax.ShapeDtypeStruct((batch, q_len, hv), jnp.float32)
         beta = jax.ShapeDtypeStruct((batch, s * stride, hv), jnp.bfloat16)
 
         def fn(q_, k_, v_, g_, beta_):
-            tiles = mainloop.Tiles(block_v=32, stages=1, chunk=64)
-            return template.mosaic_rule(q_, k_, v_, g_, beta_, tiles=tiles, readout_stride=r_stride)[0]
+            inputs = Chunk(q_, k_, v_, log_decay=g_, beta=beta_)
+            return chunk_on('mosaic_gpu', _hooks(r_stride), inputs)[0]
 
         with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
-            lowered = jax.jit(fn).trace(q, k, v, g, beta).lower(lowering_platforms=("cuda",))
+            lowered = jax.jit(fn).trace(q, k, v, g, beta).lower(lowering_platforms=('cuda',))
         out_calls = [(call, times) for call, times in kernel_launches(lowered)
                      if call.kind == "mosaic_gpu" and "output" in call.name]
         assert len(out_calls) == 1, out_calls

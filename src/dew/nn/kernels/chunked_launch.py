@@ -189,14 +189,15 @@ def slots(spans: Sequences, batch: int, length: int, chunk: int = 64) -> int:
     return _passing(batch, length, chunk, packed) + batch + packed
 
 
-def packed_sequences(starts, firsts, bound: int, *, chunk: int) -> Sequences:
+def packed_sequences(starts, firsts, bound: int, *, chunk: int, alignment: int = 1) -> Sequences:
     """The spans (`sequences`) of a packed call's documents, `starts` `[B, T]` each one's first token,
     `firsts` `[B, D]` where given, at most `bound` a row: the one form a packed call's chunks
     (`templates.recurrence.chunk_forward`) and a forked call's (`ForkedChunks.spans`) take."""
     from dew.nn.inputs import cu_seqlens
 
     batch, length = starts.shape
-    return sequences(batch, length, cu_seqlens(starts, batch * (bound + 1), firsts), chunk=chunk)
+    return sequences(batch, length, cu_seqlens(starts, batch * (bound + 1), firsts), chunk=chunk,
+                     alignment=alignment)
 
 
 def entry_terms(key, value, weight, *, values_first: bool = False) -> list[tuple]:
@@ -247,7 +248,13 @@ def scatter_rows(base: jax.Array, at: jax.Array, values: jax.Array) -> jax.Array
     return body(base, at, entries)
 
 
-def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> Sequences:
+def chunks_in_span(first, length, chunk: int, alignment: int = 1):
+    """Chunks covering a span whose first token retains its position modulo `alignment`."""
+    leading = (first % alignment) * (length > 0) if alignment > 1 else 0
+    return -(-(length + leading) // chunk)
+
+
+def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64, alignment: int = 1) -> Sequences:
     """The spans of `cu_seqlens` (`[N + 1]` int32 over the `batch * length` tokens, each row's
     boundaries among them), or of the rows themselves where None. A traced `cu_seqlens` takes the most
     chunks its N sequences can split `batch * length` tokens into."""
@@ -260,7 +267,7 @@ def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> S
     else:
         count = -(-batch * length // chunk) + cu_seqlens.shape[0] - 1
     first, lengths = cu_seqlens[:-1], cu_seqlens[1:] - cu_seqlens[:-1]
-    sizes = -(-lengths // chunk)
+    sizes = chunks_in_span(first, lengths, chunk, alignment)
     offsets = xp.concatenate([xp.zeros(1, np.int32), xp.cumsum(sizes)]).astype(np.int32)
     # A sequence's n-th chunk enters the memory stored at `base + n`, for n past its first: the chunks
     # before it, less each non-empty sequence's first.
@@ -276,8 +283,11 @@ def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> S
     owner = xp.clip(xp.searchsorted(offsets, index, side="right") - 1, 0, lengths.shape[0] - 1)
     within = index - offsets[owner]
     real = index < offsets[-1]
-    start = first[owner] + within * chunk
-    taken = xp.where(real, xp.minimum(chunk, first[owner] + lengths[owner] - start), 0)
+    origin = first[owner] + within * chunk
+    if alignment > 1:
+        origin = origin - first[owner] % alignment
+    start = xp.maximum(first[owner], origin) if alignment > 1 else origin
+    taken = xp.where(real, xp.minimum(origin + chunk, first[owner] + lengths[owner]) - start, 0)
     entering = xp.where(within > 0, base[owner] + within, entered[owner])
     leaving = xp.where(within + 1 < sizes[owner], base[owner] + within + 1, left[owner])
     return Sequences(packed(ChunkSpan(start, taken, entering, leaving), xp),
@@ -624,20 +634,20 @@ class ForkedChunks:
     rows: jax.Array
 
     @staticmethod
-    def spans(forked: Forked, batch: int, length: int, chunk: int) -> "Sequences":
+    def spans(forked: Forked, batch: int, length: int, chunk: int, alignment: int = 1) -> "Sequences":
         """`forked`'s documents' spans, as a packed call of its documents' first tokens and `firsts` lays
         them at a documents bound of its own (`Chunk.loads`' `D`; `packed_sequences`)."""
         return packed_sequences(forked.tokens(length)[0] >= 0, forked.firsts, forked.loads.shape[1],
-                                chunk=chunk)
+                                chunk=chunk, alignment=alignment)
 
     @classmethod
-    def of(cls, forked: Forked, batch: int, length: int, chunk: int) -> "ForkedChunks":
+    def of(cls, forked: Forked, batch: int, length: int, chunk: int, alignment: int = 1) -> "ForkedChunks":
         """`forked`'s documents on the chunks of `batch` rows of `length` tokens (`spans`)."""
-        spans = cls.spans(forked, batch, length, chunk)
+        spans = cls.spans(forked, batch, length, chunk, alignment)
         span = unpacked(Span, lambda i: jnp.asarray(spans.spans)[:, i])
         count = spans.chunks.shape[0]
         live = span.tokens > 0
-        sizes = -(-span.tokens // chunk)
+        sizes = chunks_in_span(span.first, span.tokens, chunk, alignment)
         firsts = jnp.cumsum(sizes) - sizes
         # Each sequence's document: the sequences are each row's documents in turn (`cu_seqlens`' order).
         number = jnp.arange(span.first.shape[0], dtype=jnp.int32)
