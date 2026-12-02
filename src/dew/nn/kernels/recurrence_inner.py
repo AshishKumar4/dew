@@ -463,10 +463,7 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
     extra = init0.ndim - axis
     suffix = (1,) * extra
     m00, m10, m11 = sharding.placed_alike(sharding.varied_alike([m00, m10, m11]), whole=(axis,))
-    full_shape = (*m00.shape, *init0.shape[axis:])
-    zero_full = sharding.varying_like(jnp.zeros(full_shape, init0.dtype), m00, init0, init1, *terms)
-    zero_bands = ((zero_full, zero_full), (zero_full, zero_full))
-    drives = [zero_bands, zero_bands]
+    drives: list[tuple | None] = [None, None]
     cursor = 0
     for target, paired in spec:
         if paired:
@@ -476,9 +473,17 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
         else:
             part = _split_bands(terms[cursor])
             cursor += 1
-        drives[target] = _add_bands(drives[target], part)
-    u0_b = _align_bands(drives[0], m00, axis, extra)
-    u1_b = _align_bands(drives[1], m00, axis, extra)
+        previous = drives[target]
+        drives[target] = part if previous is None else _add_bands(previous, part)
+
+    def aligned(parts):
+        if parts is None:
+            shape = (*m00.shape, *init0.shape[axis:])
+            zero = sharding.varying_like(jnp.zeros(shape, init0.dtype), m00, init0, init1, *terms)
+            parts = ((zero, zero), (zero, zero))
+        return _align_bands(parts, m00, axis, extra)
+
+    u0_b, u1_b = (aligned(parts) for parts in drives)
     if generation.backend() == 'cpu':
         # A CPU walks the token axis in one compiled loop. Unrolling a tree of compensated
         # affine compositions duplicates the scale/renormalization graphs at each height.
