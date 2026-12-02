@@ -290,7 +290,7 @@ def blocks_quantized(w: jax.Array, *, k_major: bool = False) -> tuple[jax.Array,
     spread = scale[:, :, None, :, None]
     if k_major:
         tiles, spread = tiles.transpose(0, 3, 4, 1, 2), spread.transpose(0, 3, 4, 1, 2)
-    codes = fake_quant.fp8_codes(tiles.astype(at_least_fp32(w.dtype)) / spread)
+    codes = fake_quant.fp8_codes(tiles.astype(at_least_fp32(w.dtype)) / spread, transposed=k_major)
     outer, inner = (width, depth) if k_major else (depth, width)
     codes = codes.reshape(groups, outer // edge, edge, inner).reshape(groups, outer, inner)
     return codes.astype(jnp.float8_e4m3fn), scale
