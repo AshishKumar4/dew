@@ -788,8 +788,9 @@ class KernelOp(tokamax.Op):
         decode's streamed tile): the first whose kernels hold, `decided` uncertified where `offered` steps
         back to that already-decided terminal offer (recorded as stepped), or None where nothing is offered
         past the refused. An offer of a refused config again (its legality reads no refusal) has it kept, its
-        program's compile left to read it (`report.settled`). A pinned or a tuned pick is a measured
-        choice, not certified here: its program's compile reads it."""
+        program's compile left to read it (`report.settled`), and where its derivation offers it so
+        (`keeps`), no program traced or lowered afresh for it (`report.keep_refusal`). A pinned or a tuned
+        pick is a measured choice, not certified here: its program's compile reads it."""
         offered = offered or functools.partial(self.remaining, ba)
         seen = set()
         while config not in seen and (spilling := report.certified(self, ba, config)):
@@ -810,6 +811,8 @@ class KernelOp(tokamax.Op):
             if decided is not None and stepped == decided:
                 return decided
             config = stepped
+        if config in seen and self.keeps(ba, config):
+            report.keep_refusal(self, ba, config)
         return config
 
     def ladder(self, ba: tokamax.BoundArguments, config: Hashable) -> tuple[Hashable, ...]:
@@ -850,6 +853,14 @@ class KernelOp(tokamax.Op):
         """The config the launch's derivation offers `ba` now, its refusals read (`_get_heuristics_config`'s);
         None where it offers none (a template's, `Template.remaining`)."""
         return self._get_heuristics_config(ba)
+
+    def keeps(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+        """Whether the launch's derivation offers `config` again past its refusal: no rung above it
+        (`rungs`) and no ladder below it (`ladder`) to step to, and what it offers now (`remaining`, its
+        refusals read) `config` itself, as a block no refusal is read for offers it (`norm_swiglu._Rows`'). A
+        program traced or lowered afresh launches it again, so none is (`report.keep_refusal`)."""
+        return (next(iter(self.rungs(ba, config)), None) is None and not self.ladder(ba, config)
+                and self.remaining(ba) == config)
 
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """What the kernel named `kernel` reads of `config` as it is emitted, its identity's part beside its

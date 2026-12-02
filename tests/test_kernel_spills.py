@@ -1197,6 +1197,62 @@ def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept(
     assert misses and not any(miss.stepped for miss in misses), misses
 
 
+class Reoffered(Uncounted):
+    """`Uncounted` whose derivation reads none of its refusals, as a block no refusal is read for
+    (`norm_swiglu._Rows`'): past its first tile's refusal it offers that tile again
+    (`tuning.KernelOp.keeps`)."""
+
+    def remaining(self, ba):
+        # Its offer read under no refusal: the first, spilling tile, whatever a compile refused.
+        with report.reading(()):
+            return super().remaining(ba)
+
+
+class UncountedOwned(Uncounted):
+    """`Uncounted` as a launch of its own identity, certified first by its own test."""
+
+
+@COMPILE_ONLY
+@lowers("sm90")
+@pytest.mark.parametrize("launch", [Reoffered(), UncountedOwned()], ids=["offered-again", "stepping"])
+def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_program_once(launch, caplog):
+    """A program through a launch whose first tile spills, compiled for a compile-only H100 through Dew's
+    compile point (`options.owned_program`), its launch certified aside as it traces. Where its derivation
+    offers that tile again past its refusal (`Reoffered`), the refusal is kept (`report.keep_refusal`): its
+    function is traced once, never afresh by the settle, the relowering or the compile, and its spill is the
+    kept program's one miss, not stepped, no refusal named as not taken (row 5556: a 4B step's SwiGLU
+    backward traced and lowered its step afresh twice or three times a compile, 350 of a cold start's
+    1126 s). Where its derivation steps past it (`Uncounted`), its trace afresh takes the next tile, its miss
+    stepped."""
+    import logging
+
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    devices, made, operands = _paired(launch)
+    stepped, traced = made(), []
+
+    def counted(x, gate, up):
+        traced.append(1)
+        return stepped(x, gate, up)
+
+    caplog.set_level(logging.WARNING)
+    with (tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store), report.refusals(),
+          generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        owned_program(counted).compiled(*operands)
+        misses = report.misses()
+    # The first tile's misses alone, each spilling.
+    assert misses and len({repr(miss.config) for miss in misses}) == 1, misses
+    assert all(miss.spilled for miss in misses), misses
+    untaken = [record for record in caplog.records if "did not take" in record.getMessage()]
+    if isinstance(launch, Reoffered):
+        assert len(traced) == 1 and not any(miss.stepped for miss in misses) and not untaken, (
+            traced, misses, untaken)
+    else:
+        assert len(traced) > 1 and all(miss.stepped for miss in misses), (traced, misses)
+
+
 class TwoKernels(grouped_matmul.MosaicGmm):
     """The grouped forward launching its kernel again over half its rows: one launch of two Mosaic GPU
     kernels of the one name its launch gives them (`report.named`)."""

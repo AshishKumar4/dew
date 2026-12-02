@@ -194,6 +194,9 @@ class _Registry:
     """Each program's whole pass, in seconds: its walks of its bodies and windows beside its regions'."""
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     """Each stored derivation's lookup by its outcome (`record_stored`)."""
+    kept: set[tuple[str, Hashable]] = dataclasses.field(default_factory=set)
+    """Each refusal (`refused`'s key) its launch's derivation offers again past it (`keep_refusal`): a program
+    traced or lowered afresh launches it again, so none is asked for it (`refused_in`, `settled`)."""
     by_launch: dict[str, frozenset] = dataclasses.field(default_factory=dict)
     """`refusals_of`'s answers by launch identity, each dropped as a refusal of its launch is recorded: read
     for every config a derivation weighs, each answer gathered from every launch's refusals took 426 of a
@@ -587,6 +590,27 @@ def _refused_launch(identity: str, config: Hashable, kernels,
     _record((identity, config), None, frozenset((kernel, roles.get(kernel)) for kernel in kernels))
 
 
+def keep_refusal(op, arguments: "tokamax.BoundArguments", config: Hashable) -> None:
+    """`op`'s launch of `arguments` refused at `config` kept, in this context's registry: its derivation
+    offers that config again past its refusal (`tuning.KernelOp.keeps`), so no program is traced or lowered
+    afresh for it, its compile keeping its spill as a miss not stepped (`settled`). Keyed as `refuse_launch`
+    keys the refusal it keeps (row 5556: a 4B step's SwiGLU backward, whose block reads no refusal, traced
+    and lowered its step afresh twice or three times a compile, 350 of a cold start's 1126 s)."""
+    _kept_launch(_identity(op, arguments, generation.gpu_target()), config)
+
+
+def _kept_launch(identity: str, config: Hashable) -> None:
+    """The launch of `identity` refused at `config` kept (`keep_refusal`), in this context's registry."""
+    with _GUARD:
+        _registry().kept.add((identity, config))
+
+
+def _kept() -> frozenset[tuple[str, Hashable]]:
+    """The refusals this context's registry keeps (`keep_refusal`)."""
+    with _GUARD:
+        return frozenset(_registry().kept)
+
+
 _CERTIFYING: contextvars.ContextVar = contextvars.ContextVar("certifying_device", default=None)
 """The device a launch's derived config is certified on (`certified`) where a block names one
 (`certifying`)."""
@@ -679,6 +703,9 @@ class _AsideLaunch:
     device: Hashable
     stored: str | None
     reporting: list[tuple]
+    target: "generation.GpuTarget"
+    """The GPU it was queued for, its identity's (`_identity`), which its derivation is read for as it
+    settles (`_offered_again`), whatever GPU is in effect as the block drains."""
     kernels: Future | None = None
     owned: bool = False
 
@@ -768,7 +795,8 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     """Each launch `aside` certified, kept as `certified` keeps one and dropped from the block's pending: a
     launch whose kernels the assembler refuses refused (`refuse_launch`), so a trace that took its config is
     traced afresh (`settled_trace`) and a program lowered at it lowered afresh (`refused_in`), its misses kept
-    for that retry to record (`settling`, which every caller settles within). The keys of those refused."""
+    for that retry to record (`settling`, which every caller settles within), unless its derivation offers
+    the config again (`_offered_again`), which neither retries. The keys of those refused, kept ones aside."""
     settlement = _SETTLING.get()
     assert settlement is not None
     captured = list(aside.pending.items())
@@ -818,19 +846,33 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             spilling = _kept_certification(key, each.op, each.config, each.reverse, kernels, stored,
                                            each.device, read=read).refused
         if spilling:
-            refused.add(key)
             with _GUARD:
                 scopes = tuple(each.reporting)
+            kept = True
             for reporting in scopes:
                 # Refused in each scope its call was taken in, whatever scope drains it.
                 with _reported_in(reporting):
                     _refused_launch(key[0], each.config, {binary.kernel for binary in spilling},
                                     {binary.kernel: binary.spilled_in for binary in spilling})
+                    kept = _offered_again(key[0], each) and kept
                 # Held by the settle (`settling`) until a retry, under its own context, steps past it (row
                 # 11786).
                 settlement.deferred.append((key, Launch(key[0], type(each.op).__name__, each.config),
                                             tuple(spilling), reporting))
+            # A trace afresh would take a kept one again (`keep_refusal`): none is asked for it.
+            if not kept:
+                refused.add(key)
     return frozenset(refused)
+
+
+def _offered_again(identity: str, each: _AsideLaunch) -> bool:
+    """Whether `each`'s launch, refused at its config in this context's registry, has its derivation offer
+    that config again (`tuning.KernelOp.keeps`), read for the GPU it was queued for; kept where so."""
+    with generation.as_target(each.target):
+        offered = each.op.keeps(each.arguments, each.config)
+    if offered:
+        _kept_launch(identity, each.config)
+    return offered
 
 
 def settled_trace[T](trace: Callable[[], T], retrace: Callable[[], T]) -> T:
@@ -1024,7 +1066,8 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     if aside is not None and not refusals_of(key[0]) and _traced_for(device):
         # Taken as holding, nothing lowered here: the block's trace's own call of the launch is replayed and
         # compiled aside (`capture`), the block's end settling it (`_settled_aside`), once a block.
-        aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting])
+        aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
+                                          generation.gpu_target())
         aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         return ()
     def lowered_here() -> tuple[dict, str | None, bool]:
@@ -2138,9 +2181,11 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     # any, never read as held, which kept a spilling program (row 8603).
     past: set[tuple[tuple[str, Hashable], str]] = set()
     while True:
-        # Each step refuses a config no step of this compile did, of the finitely many its launches derive.
+        # Each step refuses a config no step of this compile did, of the finitely many its launches derive,
+        # none its derivation offers again (`keep_refusal`): its spill is the kept program's miss.
+        kept = _kept()
         refusals = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found
-                    if refusal is not None and (refusal, report.kernel) not in past]
+                    if refusal is not None and refusal not in kept and (refusal, report.kernel) not in past]
         if not refusals:
             break
         past.update((refusal, kernel) for refusal, (kernel, _) in refusals)
@@ -2264,8 +2309,9 @@ def _launches(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
 def refused_in(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
     """The launches `program` makes at a config refused in this context (`refusal_snapshot`): a refusal
     committed after its trace took the config (another program's compile, another thread's certification),
-    past which it is lowered afresh before it compiles (row 8603)."""
-    refused = {(identity, config) for identity, config, _ in refusal_snapshot()}
+    past which it is lowered afresh before it compiles (row 8603); none its derivation offers again
+    (`keep_refusal`), which a lowering afresh launches again."""
+    refused = {(identity, config) for identity, config, _ in refusal_snapshot()} - _kept()
     return _launches(program) & refused if refused else set()
 
 
