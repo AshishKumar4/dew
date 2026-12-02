@@ -637,6 +637,14 @@ class KernelOp(tokamax.Op):
     def candidate_dependent(self) -> bool:
         return self.TILE_HOOK is not None and getattr(self, self.TILE_HOOK) is not None
 
+    def hooked(self, ba: tokamax.BoundArguments) -> bool:
+        """Whether the launch of `ba` computes a hook (`HOOKS`, a field's or an argument's), whose identity
+        reads what it computes at a probe's tiles (`identified`), not at the launch's own: its certification
+        accepts only its traced program (`report.certified`, row 14179). An op whose hook argument is a bundle
+        that may hold none (a grouped launch's `Hooks`) reads the bundle."""
+        return any(getattr(self, name, None) is not None or ba.arguments.get(name) is not None
+                   for name in self.HOOKS)
+
     CARRIES_DERIVATIVE: ClassVar[bool] = False
     """Whether a call of the op carries its own derivative, launches its config decides (the recurrence
     template's fast backward): a gradient's product certifies it as reverse mode runs it (`report.pulled`).
@@ -1692,8 +1700,8 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
 
 def _verdicts_path(target: str) -> str:
     """The store of the certification verdicts of kernels assembled for `target` (a generation,
-    `report.verdict_target`), beside the GPU models' picks (`kernel_picks_path`), or in a directory a block
-    names (`verdicts_kept_in`): verdicts alone, each by what decides its compile (`report._verdict_key`),
+    `verdicts.verdict_target`), beside the GPU models' picks (`kernel_picks_path`), or in a directory a block
+    names (`verdicts_kept_in`): verdicts alone, each by what decides its compile (`verdicts.launch_key`),
     where the picks are measured timings. An H100's, a GH200's and a compile-only H100's alike (row 6717).
     Read and written under deterministic ops too, which keep no picks (`dew._cache.keeps_picks`): a verdict
     is what the assembler said of a compile, the same in every process alike in what its key states, the

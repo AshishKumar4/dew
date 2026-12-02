@@ -83,12 +83,12 @@ compile-only H100: each certification's op, whether its verdict was read back, a
 VERDICT_KEYS = """
 import json
 import sys
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import verdicts
 
-print(json.dumps({target: report._verdict_key("launch", 1, False, None, target)
+print(json.dumps({target: verdicts.launch_key("launch", 1, False, None, target)
                   for target in sys.argv[1:]}))
 """
-"""One launch's verdict key (`report._verdict_key`) for each compile target its arguments name, in a process
+"""One launch's verdict key (`verdicts.launch_key`) for each compile target its arguments name, in a process
 of its own: what decides it read afresh."""
 
 BUILDS = ("Build cuda_12.9.r12.9/compiler.00000001_0", "Build cuda_12.9.r12.9/compiler.00000002_0")
@@ -378,7 +378,7 @@ HOOKED_FORWARD = EDITED_FORWARD.replace("import jax\n", "import jax\n\n\ndef cap
 def test_a_launch_is_certified_by_its_kernels_verdict_in_a_tree_edited_outside_them(tmp_path):
     """A launch certified by one process is certified in the next on the same machine by its stored verdict
     though Dew's code changed: outside the launch's code (`report.launch_code`: a trainer's), read before it
-    traces, nothing lowered; in its op's module, outside its kernels (`report._lowered_verdict_key`), the
+    traces, nothing lowered; in its op's module, outside its kernels (`verdicts.lowered_key`), the
     launch lowered, its kernels the same, and their verdict read, compiling none. Keyed by Dew's whole code
     alone, every commit compiled every launch of a start again (row 8650: 23 of an edited tree's 51 seconds
     certifying a hybrid decoder's step ahead, FS-8650-SPLIT), and lowered each (row 10743). A launch with a

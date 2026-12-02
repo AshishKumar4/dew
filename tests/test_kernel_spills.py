@@ -275,11 +275,10 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_verdict_certified_for_a_gpu_is_read_by_another_kind_of_its_generation(tmp_path):
-    """Certification's verdicts are the compile target's (`report.verdict_target`): a step compiled ahead for
-    a compile-only H100 certifies its launches and stores their verdicts, and a process certifying the same
-    launches on another kind of sm90 (a compile-only GH200) reads them, certifying
-    nothing (rows 6717, 7322: a GH200's run read none of a compile-only H100's verdicts and certified each
-    launch again)."""
+    """Certification's verdicts are the compile target's (`verdicts.verdict_target`): a step compiled ahead
+    for a compile-only H100 certifies its launches and stores their verdicts, and a process certifying the
+    same launches on another kind of sm90 (a compile-only GH200) reads them, certifying nothing (rows 6717,
+    7322: a GH200's run read none of a compile-only H100's verdicts and certified each launch again)."""
     cache = tmp_path / "cache"
     flags = keeping_picks()
     h100 = fresh(RECURRENT_AHEAD, "sm90", cache_dir=cache, flags=flags)
