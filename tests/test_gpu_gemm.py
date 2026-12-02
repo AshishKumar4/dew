@@ -24,7 +24,9 @@ one process (`gpu_flow`), each cell its own file's property:
   are `bits.encoded` bit for bit on an H100 and an A100 (test_gemm_nvfp4; row 14105).
 - A delayed NVFP4 MLP's chain on a Blackwell, its up projection's block-scaled epilogue storing the down
   projection's rows as codes two a byte and transposed block scales, is bitwise its projections apart,
-  value and every gradient, gated and ungated (test_gemm_nvfp4_chain; rows 12721, 12743).
+  value and every gradient, gated and ungated (test_gemm_nvfp4_chain; rows 12721, 12743); and a blockwise
+  FP8 MLP's chain on an H100, its epilogue's gelu rounded as traced, none of its multiplies contracted into
+  an add (test_gemm_blockwise; rows 8547, 15029).
 - A grouped product whose producer gathers its rows from the tokens by a table (cp.async, row 1376) holds
   check 1 on an H100, plain and paired, the paired one's rows stored where a permutation says; a kernel
   gradient reading its tokens and its cotangent through tables is bitwise its gathered rows' on an H100;
@@ -285,6 +287,29 @@ def _scale_edge_cells() -> tuple[Cell, ...]:
     )
 
 
+def _chain_cells() -> tuple[Cell, ...]:
+    """Compare the fused value and gradients with the projections apart on each recipe's GPU."""
+    at_run = "bitwise output and gradient comparisons need the compiled chain and separate projections to run"
+    return (
+        *(Cell(f"a blockwise GELU chain holds Check 1 with exact gradients: {rows} rows",
+               functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
+                                 interpret=False), "sm90",
+               native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
+                       "rows": "whole row tiles" if rows == 256 else "a partial last share"})
+          for rows in (256, 384)),
+        *(Cell(f"a quantizing epilogue rounds before subtraction on {gpu}",
+               functools.partial(gemm_blockwise.a_quantizing_epilogue_rounds_before_subtraction, gpu), gpu,
+               at_run=EXACT_CODES, fault="the compiled epilogue can contract its activation's multiply-add")
+          for gpu in ("sm90", "sm100")),
+        *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
+               functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
+                                 interpret=False),
+               "sm100", at_run=at_run, native={"launch": "nvfp4 chain", "epilogue": "packed codes and scales",
+                                               "activation": "swiglu" if gated else "gelu"})
+          for gated in (False, True)),
+    )
+
+
 def _encode_cells() -> tuple[Cell, ...]:
     """The quantize epilogue's FP8 encodes compiled, each `bits.encode_form`'s PTX inline in the epilogue
     (`inline_forms.registers`), which the interpreter runs as the form's evaluation instead (algebra.md §7.3,
@@ -513,11 +538,7 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                                 "k_major": k_major})
           for name, dtype in (("float32", jnp.float32), ("bfloat16", jnp.bfloat16))
           for k_major in (False, True)),
-        *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
-               functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
-                                 interpret=False),
-               "sm100", native={"launch": "nvfp4 chain", "epilogue": "packed codes and scales"})
-          for gated in (False, True)),
+        *_chain_cells(),
         *(Cell(f"a pair's partial extents hold check 1: {rows}x{depth}x{width}{' transposed' * transposed}",
                functools.partial(gemm_tcgen05.a_pairs_partial_extents_hold_check_1_on_blackwell, rows, depth,
                                  width, transposed), "sm100", native={"launch": "tcgen05 pair partial"})
