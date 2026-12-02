@@ -1152,14 +1152,16 @@ class MosaicGmm(_Mosaic):
         aligned = super()._aligned(ba, target, config=config)
         hooks = aligned.arguments['hooks']
         depth = self._padded_extents(ba).get('depth')
+        # A binding aligned once keeps its mask (planning aligns the bound call again). A call
+        # with no issuing family cannot use a mask; rebuilding it would recheck the same side axes.
+        if hooks.prologue is None or hooks.depth_masked or depth is None:
+            return aligned
+        if not (layouts := self._families(ba, target)):
+            return aligned
+        steps = self._step_sizes(ba) or layouts[0].depths(ba.arguments['tokens'].dtype)
         padded = self._padded_extents(aligned).get('depth')
-        # A depth run with its last step partial (`_partial_axes`) is masked too, its mask a vector of the
-        # depth whose last step's load past it reads zeros.
-        layouts = self._families(ba, target)
-        steps = self._step_sizes(ba) or (layouts[0].depths(ba.arguments['tokens'].dtype) if layouts else ())
-        whole = depth is not None and any(depth % step == 0 for step in steps)
-        # A binding aligned once keeps its mask (planning aligns the bound call again: `_ran`, `registers`).
-        if hooks.prologue is None or depth is None or (depth == padded and whole) or hooks.depth_masked:
+        # A partial final step also needs the mask, even when the input wasn't padded.
+        if depth == padded and any(depth % step == 0 for step in steps):
             return aligned
         abstract = isinstance(ba.arguments['tokens'], jax.ShapeDtypeStruct)
         valid = (jax.ShapeDtypeStruct((padded,), jnp.float32) if abstract
