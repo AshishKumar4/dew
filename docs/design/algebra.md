@@ -365,7 +365,9 @@ fitted to them, and a rule set ships only with measured receipts.
   context it weighs it in, a manual mesh's; for a platform, a platform choice's branch its lowering runs
   alone), never a copy of their rules.
   The [paired gated MLP](kernel-templates.md#appendix-c-coverage-gemm) places its activation pullback at the
-  producer or at down according to the rung's retained operands. Its default needs a native whole-MLP receipt.
+  producer or at down according to the rung's retained operands. The wide form checks and runs its own
+  Mosaic products unless the caller names a product backend. Standalone GEMM receipts do not choose
+  an MLP formulation; its default needs a native whole-MLP receipt.
   A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
   sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
   contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking

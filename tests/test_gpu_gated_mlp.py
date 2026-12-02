@@ -53,7 +53,7 @@ def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
 
     def under(route, call):
         def arm(*args):
-            choices = {} if route == "apart" else {"grouped_matmul": "mosaic"}
+            choices = {"grouped_matmul": "mosaic"} if route == "fused" else {}
             with (generation.chosen(gated_mlp=route, **choices), generation.routes() as routes,
                   recomputing(() if keep else (Residual.GATED_PRODUCT,),
                               retained=(Residual.GATED_PRODUCT,) if keep else ())):

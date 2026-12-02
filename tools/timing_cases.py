@@ -167,7 +167,7 @@ def gated(cell: dict, implementation: str) -> tuple:
     if cell["kind"] == "train":
         arguments = (*arguments, jnp.asarray(rng.normal(size=x.shape), x.dtype))
     function = trained if cell["kind"] == "train" else layer.apply
-    choices = {} if implementation == "apart" else {"grouped_matmul": "mosaic"}
+    choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
     with (generation.chosen(gated_mlp=implementation, **choices), generation.routes() as routes,
           recomputing((), retained=tuple(cell.get("retained", ())))):
         lowered = jax.jit(function).lower(*arguments)
