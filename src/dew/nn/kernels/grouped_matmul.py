@@ -58,7 +58,7 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch
 from .grouped_triton import Gmm, Tgmm, _gradient_sides, _product_sides
 from .templates import base, copies
 from .templates.gemm import tiling
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms, sides_in_order
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms
 from .templates.product import Product, eight
 
 if TYPE_CHECKING:
@@ -380,11 +380,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         whose issuer's bundle takes it: the derivation's, each group's tiles tried before the next's, so a
         call the most capable issuer takes but derives no tile of (a B200's paired product of three outputs,
         whose register model holds none on tcgen05) runs on the next issuer's (mma.sync's); none on a GPU
-        where a side operand's axes are out of the launch's order (`hooks.sides_in_order`, row 14207), before
+        where a side operand's axes are out of the launch's order (`hooks.sides_in_order`), before
         any tile is searched."""
         from .templates import bundles
 
-        if not generation.tpu(target) and not sides_in_order(ba.arguments['hooks']):
+        if not generation.tpu(target) and not ba.arguments['hooks'].sides_in_order:
             return ()
 
         found = bundles.groups(target.generation, ba.arguments['tokens'].dtype, stated=True,
