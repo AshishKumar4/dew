@@ -32,6 +32,7 @@ from jax import lax
 from jax._src import core as jax_core
 from jax._src.interpreters import partial_eval
 from jax.experimental import pallas as pl
+from jax.extend.core import ClosedJaxpr
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
 from dew.nn.kernels import generation, launches, tuning
@@ -1272,14 +1273,14 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
     family.published()
 
 
-def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple) -> tuple[jax_core.ClosedJaxpr, bool]:
+def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple) -> tuple[ClosedJaxpr, bool]:
     """A query prologue `mod`'s program at `tile`'s and `params`' shapes, its dead equations dropped
     (`dce_jaxpr`), and whether it reads its rows' positions (its second operand)."""
     shaped = [jax.ShapeDtypeStruct(jnp.shape(value), jnp.result_type(value)) for value in (tile, *params)]
     closed = jax.make_jaxpr(mod)(shaped[0], jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *shaped[1:])
     body, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)
     _, used = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True)
-    return jax_core.ClosedJaxpr(body, closed.consts), used[1]
+    return closed.replace(jaxpr=body), used[1]
 
 
 def _stream_dtype(view: tuple):
