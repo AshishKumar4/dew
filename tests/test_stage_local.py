@@ -1407,3 +1407,63 @@ def test_a_staged_runs_state_handed_to_a_run_keeping_every_layer_whole_frees_its
     assert int(restarted.step) == 2
     assert all(leaf.is_deleted() for leaf in jax.tree.leaves(trained.variables["params"]))
 
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_scanned_saves_rows_leave_the_devices_while_its_write_is_pending(tmp_path, monkeypatch):
+    """A one-stage scanned run's state after a step, saved as its fit saves it (its runs cut into their
+    stored layers' rows on the devices, `StageLocal.saved`), its write held from landing: while it is held,
+    none of the arrays the save made remains on the devices once the save has returned; the next step,
+    taken while the write is pending and donating the saved state, updates as a run that saved nothing
+    does; and, the write landed, the step reads back as the state was (row 12132: Orbax 0.12.7's write held
+    every array it was handed until it landed, the rows a device copy of the stacked weights and moments
+    beside them, 14.3 GB of a 4B run's GPU at the step after a save)."""
+    import asyncio
+    import threading
+
+    from orbax.checkpoint._src.serialization import jax_array_handlers as handlers
+
+    run = trainer(decoder(), ADAM, MeshSpec(), 1, checkpoints=Checkpoints(str(tmp_path / "run")))
+    run.validate(steps=3)
+    placed, _, _ = run.place()
+    batch = shard_batch(run.device_mesh, token_rows(VOCAB, BATCH, SEQ + 1))
+    step = run.compile(placed, batch)
+    state, *_ = step(placed, batch)
+    expected, *_ = step(jax.tree.map(jnp.copy, state), batch)
+    written = jax.device_get(run.stored(state))
+    reached, landing = threading.Event(), threading.Event()
+    write = handlers._async_serialize_replica_slices
+
+    async def held(*arguments, **keywords):
+        reached.set()
+        await asyncio.to_thread(landing.wait)
+        return await write(*arguments, **keywords)
+
+    def on_devices() -> dict[int, jax.Array]:
+        return {id(array): array for array in jax.live_arrays()
+                if array.sharding.memory_kind != "pinned_host"}
+
+    monkeypatch.setattr(handlers, "_async_serialize_replica_slices", held)
+    before = set(on_devices())
+    try:
+        laid = _Laid(held_apart=run._staging.apart, staging=run._staging)
+        run.checkpoints.save(1, state, None, _laid=laid)
+        assert reached.wait(timeout=120) and not landing.is_set()
+        made = sum(array.nbytes for key, array in on_devices().items() if key not in before)
+        state, *_ = step(state, batch)
+    finally:
+        landing.set()
+    run.checkpoints.wait()
+    assert made == 0, made
+    def hosted(leaf) -> np.ndarray:
+        # A typed key by its words.
+        return np.asarray(jax.random.key_data(leaf) if jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key)
+                          else leaf)
+
+    for mine, theirs in zip(jax.tree.leaves(state), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(hosted(mine), hosted(theirs))
+    read, _ = run.checkpoints.restore(None, 1)
+    for name in ("variables", "opt_state"):
+        leaves = zip(jax.tree.leaves(read[name]), jax.tree.leaves(getattr(written, name)), strict=True)
+        for mine, theirs in leaves:
+            np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+

@@ -64,9 +64,9 @@ def split_prefill(decoder: CausalTransformer) -> str | None:
         return (f'LongRoPE crossing position {position} rebuilds a request\'s cache from its whole '
                 'prompt; serve it with whole-prompt dense admission')
     loop = decoder.loop
-    first, end = (0, decoder.num_layers) if loop is None or loop.layers is None else loop.layers
+    blocks = ((0, decoder.num_layers),) if loop is None else loop.schedule(decoder.num_layers)
     rewritten = any((decoder.kind_of(kind).mixer or decoder.layer_mixer).keeps_cache
-                    for kind in decoder.per_layer_types[first:end])
+                    for first, end in blocks for kind in decoder.per_layer_types[first:end])
     if loop is not None and loop.shared_cache and loop.steps > 1 and rewritten:
         return ("a loop's shared cache holds only the last pass's keys of the tokens before a "
                 "call, where the whole prompt's prefill reads each pass's own; keep a cache a "

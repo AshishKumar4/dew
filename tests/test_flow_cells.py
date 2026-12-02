@@ -103,6 +103,38 @@ def test_a_prepares_flow_counts_the_cells_it_defers_to_its_run(monkeypatch):
     gpu_flow.REPORTED.clear()
 
 
+def test_a_cell_compiling_at_its_run_names_its_arms_compiled_at_run_not_unprepared(tmp_path, monkeypatch):
+    """In a GPU tier part's run, a cell its prepare passed by (`Cell.at_run`: a derivative contract's, which
+    runs its programs at every order) reaches arms its prepare never compiled: each is named compiled at run
+    on its GPU as its prepare declared (`truths_ahead.AT_RUN`), and none unprepared;
+    the same arm in a cell its prepare should have reached is named unprepared (row 14626: the fused router's
+    contract cells, at_run, named the router matrix unprepared at main 1ff3268c8)."""
+    import json
+
+    import numpy as np
+    import tier_wire
+    from reference_error import ahead_arm
+    from truths_ahead import AT_RUN, UNPREPARED, compiled_truths
+
+    monkeypatch.setattr(tier_wire, "preparing", lambda: False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_flow_cells.py::test_flow (call)")
+
+    def doubled(x):
+        return x * 2
+
+    def reached(label: str):
+        np.testing.assert_array_equal(ahead_arm(doubled, label)(np.ones(3, np.float32)), np.full(3, 2.0))
+
+    records = {}
+    for at_run, store in (("no check-1 site", tmp_path / "at-run"), (None, tmp_path / "ahead")):
+        with compiled_truths(store, prepare=False, stamp="run"):
+            run_cells([Cell("a cell", lambda: reached("an arm"), at_run=at_run)])
+        records[at_run] = {name: json.loads((store / name).read_text())["reasons"]
+                           for name in (AT_RUN, UNPREPARED) if (store / name).is_file()}
+    assert [(name, len(reasons)) for name, reasons in records["no check-1 site"].items()] == [(AT_RUN, 1)]
+    assert [(name, len(reasons)) for name, reasons in records[None].items()] == [(UNPREPARED, 1)]
+
+
 def test_a_cell_failing_by_pytests_own_failures_ends_no_flow_and_is_counted():
     """A cell's `pytest.fail`, and a `pytest.raises` that saw nothing, are its failures (they derive from
     BaseException): each is kept and raised with the rest, the cells after it still run, and the flow's
@@ -173,6 +205,31 @@ def test_a_mosaic_cell_runs_only_where_the_device_lowers_its_generations_copies(
     assert skipped == ["mosaic sm80"]
 
 
+def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower(tmp_path, monkeypatch):
+    """The actual retained 32×32 sm80 cell, not a surrogate: its GPU-only fault stays in the covering,
+    its A100 prepare can enter the check, and Hopper never asks to compile that instruction-family pin."""
+    import dataclasses
+
+    import test_gpu_attention
+    import tier_wire
+
+    from dew.nn.kernels import generation
+
+    cells = gpu_flow.covering(test_gpu_attention.mosaic_cells())
+    [fused] = [cell for cell in cells if getattr(cell.run, "func", None) is
+               test_gpu_attention._mma_sync_fused_32x32_backward_is_on_par_on_an_a100]
+    reached = []
+    cell = dataclasses.replace(fused, run=lambda: reached.append(generation.device_generation()))
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "a100", gpu="sm80")))
+    with generation.assumed("sm80"):
+        run_cells([cell])
+    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "hopper", gpu="sm90")))
+    with generation.assumed("sm90"), pytest.raises(pytest.skip.Exception):
+        run_cells([cell])
+    assert reached == ["sm80"]
+
+
 def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fault():
     """A class's covering (`gpu_flow.covering`) keeps each cell named for a GPU-only fault, and of the rest
     the fewest whose native axes hold every value and every pair of values the class's cells hold, each
@@ -206,6 +263,53 @@ def test_the_recurrence_decode_cells_covering_keeps_both_its_idle_row_checks():
     kept = {cell.label for cell in gpu_flow.covering(test_gpu_recurrence.decode_cells())}
     assert {"the decode kernel leaves an idle row alone",
             "the decode kernel's drawing rows step beside idle ones as with none"} <= kept
+
+
+def test_port_training_draws_jit_init_without_leaking_buffers_and_split_families():
+    """`test_gpu_recurrence._port_draw` traces under `_first_draws` without `ConcreteDraws`, retains zero
+    cyclic-ref JAX buffers across seeds when Python GC is disabled (eager `layer.init` leaked ~291 MiB/seed
+    into GC, OOMing A100's 6.98 GiB lane on KDA, row 14212), and `FAMILIES` splits GDN, KDA, fla-port, and
+    decode while preserving `gpu_flow.covering`'s exact cell set."""
+    import gc
+    import warnings
+
+    import jax
+    import test_gpu_recurrence
+    from arm_store import ConcreteDraws, _first_draws
+
+    for make in (test_gpu_recurrence.gated_delta_net, test_gpu_recurrence.kimi_delta_attention):
+        draw = test_gpu_recurrence._port_draw(make())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ConcreteDraws)
+            firsts = _first_draws(draw, [0, 1], make.__name__)
+        assert not [w for w in caught if issubclass(w.category, ConcreteDraws)], caught
+        assert len(firsts) == 1
+        del firsts
+        gc.collect()
+        baseline = len(jax.live_arrays())
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for seed in (0, 1):
+                drawn = draw(seed)
+                jax.block_until_ready(drawn)
+                del drawn
+            retained = len(jax.live_arrays()) - baseline
+        finally:
+            if was_enabled:
+                gc.enable()
+            gc.collect()
+        assert retained == 0, f"{make.__name__} retained {retained} JAX arrays without GC"
+
+    split_names = ("port training: gdn", "port training: kda", "port against fla", "decode")
+    assert all(name in test_gpu_recurrence.FAMILIES for name in split_names)
+    split_kept = set().union(*(
+        {cell.label for cell in gpu_flow.covering(test_gpu_recurrence.FAMILIES[name]())}
+        for name in split_names
+    ))
+    combined_kept = {cell.label for cell in gpu_flow.covering([*test_gpu_recurrence.port_training_cells(),
+                                                               *test_gpu_recurrence.decode_cells()])}
+    assert split_kept == combined_kept
 
 
 def test_the_model_widths_recurrence_cells_programs_fit_a_part_of_an_a100(tmp_path, monkeypatch):

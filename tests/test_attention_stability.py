@@ -1333,9 +1333,11 @@ def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_refere
     if not interpreted and not ON_HOPPER:
         pytest.skip("compiled natively on Hopper (row 6881)")
     seeds, family = SEEDS[family], FAMILIES[family]
+    # A compiled arm owns its numerical span arguments, not the family's host-side draw or tier state.
+    spans_key = _spans_key(family.spans)
 
     def forward(query, key, value, extra):
-        spans = _spans(family, query, key)
+        spans = _spans_from_key(spans_key, query, key)
         # An fp32 call's Mosaic parts are the default precision's alone (`MosaicForward.refusal`); the suite
         # runs at HIGHEST.
         if interpreted:
@@ -1550,11 +1552,13 @@ def _normalized_first(family: Family) -> Callable:
     """A reference that rounds its logits to the call's dtype and normalizes its weights before narrowing
     them for their product with the values (torch's scaled dot-product attention's math path: its product
     of the query and keys in the inputs' dtype, the softmax over it, then the weights narrowed)."""
+    keep = family.keep
+
     def attend(query, key, value, extra):
         del extra
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key, preferred_element_type=jnp.float32)
         logits = (logits.astype(query.dtype).astype(jnp.float32) * query.shape[-1] ** -0.5)
-        weights = jax.nn.softmax(jnp.where(jnp.asarray(family.keep), logits, -jnp.inf), axis=-1)
+        weights = jax.nn.softmax(jnp.where(jnp.asarray(keep), logits, -jnp.inf), axis=-1)
         out = jnp.einsum("bhqk,bkhd->bqhd", weights.astype(value.dtype), value,
                          preferred_element_type=jnp.float32)
         return out.astype(query.dtype)
@@ -1566,11 +1570,13 @@ def _unnormalized(family: Family) -> Callable:
     """A reference that narrows its weights at the row's maximum unnormalized for their product with the
     values and divides the sums by the fp32 weights' sum after it (FlashAttention's: its `P` in the inputs'
     dtype, its row sums in fp32), so a small share keeps the bits its denominator would take."""
+    keep = family.keep
+
     def attend(query, key, value, extra):
         del extra
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key,
                             preferred_element_type=jnp.float32) * query.shape[-1] ** -0.5
-        logits = jnp.where(jnp.asarray(family.keep), logits, -jnp.inf)
+        logits = jnp.where(jnp.asarray(keep), logits, -jnp.inf)
         weights = jnp.exp(logits - jnp.max(logits, axis=-1, keepdims=True))
         sums = jnp.einsum("bhqk,bkhd->bqhd", weights.astype(value.dtype), value,
                           preferred_element_type=jnp.float32)
@@ -1803,11 +1809,12 @@ def _decoded(family: Family, natural: bool | None) -> tuple[Callable, Callable]:
     family's slice count pinned, and the family's draw without its cotangent (a decode step has no
     backward)."""
     lengths = family.spans.get("lengths")
+    splits = family.splits
     form = {} if natural is None else {"natural": natural}
 
     def decoded(query, key, value, sinks):
         count = np.full(query.shape[0], key.shape[1]) if lengths is None else lengths
-        return _decode_attend(query, key, value, count, family.splits, sinks=sinks, **form)
+        return _decode_attend(query, key, value, count, splits, sinks=sinks, **form)
 
     def forward(seed):
         return _cast(family, family.draw)(seed)[:4]

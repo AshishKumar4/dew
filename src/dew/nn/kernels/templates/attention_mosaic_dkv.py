@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     held_params,
     holders,
     issued_into,
+    keys_first_sides,
     modelled,
     param_types,
     placed_scratch,
@@ -140,7 +141,9 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     else:
         blocks["logits"] = ((block_q, width), dtype)
     if tiled:
-        scoped.append(family.staged_memory((consumers, block_k, rows), jnp.float32))
+        query_first = _query_first_grad(family, tuple(kind for kind, _ in params))
+        dims = (rows, block_k) if query_first else (block_k, rows)
+        scoped.append(family.staged_memory((consumers, *dims), jnp.float32))
     scoped += _relay_tiles(family, consumers, block_k, rows, dtype)
     # Keys first, the logits' and dP's products read their queries (the stream of them by the power where it
     # has one, its stage where staged) and the output cotangents transposed; a launch's own swizzle every
@@ -502,13 +505,17 @@ def _grading(shares: tuple) -> bool:
     return shares[0][0] == 0
 
 
-def _tiles_stored(family: mosaic.Family, refs, stage, place: tuple, k_first, index, first, pieces) -> None:
-    """Each tile gradient of `pieces` (its kind and `[bk, its queries]`, queries from `first`) written to its
-    place in the keys-first refs (`refs`: each tile's `[B, H, Kp, Qp]`, each band's `[B, H, Kb, Qp]` with its
-    origins), the program's row's and head's (`place`, `_grad_buffers`), through consumer `index`'s `stage`:
-    its one writer's, stored, not added (an A100's `red.add.f32` flushed a subnormal entry added into its
-    zero), the tiles no walk reads their zeros; a band's at the keys' column of its queries' band, where the
-    tile lies within it (`band.band_column`), past it no entry to write."""
+def _query_first_grad(family, kinds) -> bool:
+    # TILE and BAND share one output stage. Keep its keys-first geometry when a band also writes it.
+    return family.copies_tiled_rows and Kind.TILE in kinds and Kind.BAND not in kinds
+
+
+def _tiles_stored(family: mosaic.Family, refs, stage, place: tuple, k_first, index, first, pieces, *,
+                  query_first: bool) -> None:
+    """Store each `[bk, rows]` gradient tile once, at its program's keys and live query rows. A TPU
+    dense side with a query-major bank transposes the tile into its single VMEM stage. Bands are stored
+    keys-first at their queries' band-relative column. Unvisited entries retain the bank's zeros: a
+    sole writer stores rather than adds (an A100 red.add.f32 flushed subnormal entries)."""
     row, head = place
     tiles, bands = refs
     tiles, bands = iter(tiles), iter(bands)
@@ -516,8 +523,12 @@ def _tiles_stored(family: mosaic.Family, refs, stage, place: tuple, k_first, ind
         assert stage is not None
         rows = pl.ds(first, piece.shape[1])
         if kind is Kind.TILE:
-            view = next(tiles).at[row, head, pl.ds(k_first, piece.shape[0]), rows]
-            family.stored((piece,), (view,), smem=stage.at[index])
+            keys = pl.ds(k_first, piece.shape[0])
+            ref = next(tiles)
+            if query_first:
+                family.stored((piece.T,), (ref.at[row, head, rows, keys],), smem=stage.at[index])
+            else:
+                family.stored((piece,), (ref.at[row, head, keys, rows],), smem=stage.at[index])
             continue
         ref, origins = next(bands)
         origin_row, _ = shared_place(origins.shape, row, 0)
@@ -550,18 +561,19 @@ def _dkv_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple,
 
 
 def _grad_buffers(graded: list[Kind], batch: int, heads: int, queries: int, keys_padded: int,
-                  widths: tuple[int, ...] = ()) -> list[tuple]:
+                  widths: tuple[int, ...], *, query_first: bool) -> list[tuple]:
     """Each graded parameter's gradient buffer's shape (`_dkv_launched`): the call's batch rows and heads
     whatever rows and heads the parameter shares, so a row's part lands at its own scale (the values it was
     taken beneath, `template.value_shift`) and `template.gradients` sums the shared rows after, each at its
-    own (`template.hook_gradient`), then its keys, and for a tile its queries; a band's its columns (each of
-    `widths` in turn) and its queries."""
+    own (`template.hook_gradient`). Dense tiles take their store order; a band takes its columns
+    (each of `widths` in turn) then its queries."""
     columns = iter(widths)
+    tile = (queries, keys_padded) if query_first else (keys_padded, queries)
     return [(batch, heads, keys_padded) if kind == Kind.KEY
             else (batch, heads, next(columns), queries) if kind is Kind.BAND
-            else (batch, heads, keys_padded, queries) for kind in graded]
+            else (batch, heads, *tile) for kind in graded]
 
-def _graded(kinds: tuple, shares: tuple, shape: tuple, keys_padded: int, params: tuple = ()
+def _graded(kinds: tuple, shares: tuple, shape: tuple, keys_padded: int, params: tuple, *, query_first: bool
             ) -> tuple[list[Kind], list[tuple], tuple[tuple[int, ...], ...]]:
     """The kinds of the hook gradients a dK/dV program of `shares` writes (`DKV_GRADS`; none for a later
     share's), their buffers' shapes (`_grad_buffers`, a band's its `params`' columns) and the groups of one
@@ -569,7 +581,8 @@ def _graded(kinds: tuple, shares: tuple, shape: tuple, keys_padded: int, params:
     graded = [kind for kind in kinds if kind in DKV_GRADS] if _grading(shares) else []
     widths = tuple(param.shape[-1] for param, kind in zip(params, kinds, strict=True)
                    if kind is Kind.BAND and graded)
-    buffers = _grad_buffers(graded, shape[0], shape[2], shape[1], keys_padded, widths)
+    buffers = _grad_buffers(graded, shape[0], shape[2], shape[1], keys_padded, widths,
+                            query_first=query_first)
     return graded, buffers, stacked.groups(buffers)
 
 
@@ -641,10 +654,9 @@ def _output_stages(refs, *, widths: bool, vectors: bool) -> tuple:
     dv_stage = refs[0] if widths else refs[1]
     rows_stage = refs[1 if widths else 2] if vectors else None
     return dk_stage, dv_stage, rows_stage
-def _keys_last(arrays, kinds) -> tuple[jax.Array, ...]:
-    """Each tile kind's of `arrays` (a score hook parameter's or gradient's, `[B, H, ., .]`) with its last two
-    axes swapped, between the call's queries-first entries and the dK/dV program's keys-first ones."""
-    return tuple(jnp.swapaxes(array, -1, -2) if kind in TILED else array
+def _keys_last(arrays, kinds, *, transpose_kinds=TILED) -> tuple[jax.Array, ...]:
+    """Swap the two matrix axes for entries physically stored keys first."""
+    return tuple(jnp.swapaxes(array, -1, -2) if kind in transpose_kinds else array
                  for array, kind in zip(arrays, kinds, strict=True))
 
 def _dkv_kernel(walk: _Backward, entry, graded: list[Kind], query, key, value, dout, shares: tuple,
@@ -722,8 +734,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     each; a tile's weights and score cotangents (the algebra's, rows the keys, `_dkv_step`) the transposed
     products' left operands from the registers (`algebra.value_weights`, `cotangent_product`). Returns the
     query head's dK and dV `[B, Kp, H, D]` fp32, then each key and tile gradient of the score hook in kind
-    order (`DKV_GRADS`: keys `[B, H, Kp]`, tiles `[B, H, Qp, Kp]`, a tile parameter read and its gradient
-    written keys first). A key or tile gradient is written by the one program that holds its keys; the
+    order (`DKV_GRADS`: keys `[B, H, Kp]` and tiles `[B, H, Qp, Kp]`). Each key or tile gradient
+    has one writer per query head, the program holding its keys; the
     tiles its walk does not read are zeros. Its dK and dV are its `shares` of their columns (`(first, count)`
     each); a later share's program writes no hook gradient."""
     _, queries, heads, width = query.shape
@@ -733,10 +745,12 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     split, placing = split_queries(family), family.places_on_role
     pair, count = holders(family, consumers) * block_k, block_q // consumers if split else block_q
     q_steps, stages = queries // block_q, min(program.tiles.stages, queries // block_q)
-    graded, buffers, groups = _graded(kinds, shares, query.shape, key.shape[1], score_params)
-    # A tile parameter's entries keys first, as the program's tiles hold them (`_param`).
+    query_first = _query_first_grad(family, kinds)
+    graded, buffers, groups = _graded(kinds, shares, query.shape, key.shape[1], score_params,
+                                      query_first=query_first)
     scaled_in = None if program.tiles.staged_logits else head_layout(family, scaled)
-    leaves, treedef = jax.tree.flatten((spans, _keys_last(score_params, kinds), drop, scaled_in))
+    stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
+    leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
     tiled = any(kind in TILED for kind in graded)
 
     def body(*refs, streams, after=None):
@@ -778,7 +792,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             part = (index * count, count) if split else (0, block_q)
             stage = _logits_stage(family, consumers, logits_stages, index)
             step = _consumer_step(_relayed(walk, relay, index), (row, head), k_first, index, holder, part,
-                                  stage, shares,
+                                  stage, shares, query_first=query_first,
                                   refs=((tile_refs, banded), tile_stage, spans_of, drop_of, score_refs,
                                         k_smem, v_smem, dq_ref, fused_stages),
                                   statistics=rows_of)
@@ -827,8 +841,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     dq_shape = (query.shape[0], queries, heads, width)
     launch = _dkv_kernel(walk, entry, graded, query, key, value, dout, shares, name)
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
-    grads = _dkv_launched(walk, launch, (query, key, value, dout, peak, total, anchor, delta, key_index,
-                                         *leaves), graded, buffers, groups, dq_shape=dq_shape)
+    inputs = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
+    grads = _dkv_launched(walk, launch, inputs, graded, buffers, groups, dq_shape=dq_shape,
+                          query_first=query_first)
     swapped = 3 if walk.fused else 2
     return (*(head_unlayout(family, grad, heads) for grad in grads[:swapped]), *grads[swapped:])
 
@@ -892,7 +907,7 @@ def _query_streams(family: mosaic.Family, streams, named: dict, score: tuple, ro
 
 
 def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: int, part: tuple, stage,
-                   shares: tuple, *, refs: tuple, statistics) -> Callable:
+                   shares: tuple, *, refs: tuple, statistics, query_first: bool) -> Callable:
     """A dK/dV consumer's step over the keys from `k_first` (`_dkv_step`), its query `part` of a slot, its
     hook's coordinates, parameters and tile gradients' stores, its resident key and value block (its
     `holder`'s), a fused launch's dQ adds and its logits' `stage`, for its batch row and head (`place`); a
@@ -902,7 +917,8 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
     if family.places_on_role:
         return _placed_step_of(walk, statistics, spans_of, place, k_first, dq_ref, fused_stages)
     row, head = place
-    store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index)
+    store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index,
+                                    query_first=query_first)
     coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
                                   draw=None if drop_of is None else drop_of.draw(row, head))
     # The key block's parameters held across the walk, read once (`held_params`), each query tile's of the
@@ -929,10 +945,11 @@ def _statistics_of(family: mosaic.Family, stat_refs: list, place: tuple, q_first
 
 
 def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], buffers: list,
-                  groups: tuple, *, dq_shape: tuple[int, int, int, int]) -> tuple[jax.Array, ...]:
+                  groups: tuple, *, dq_shape: tuple[int, int, int, int], query_first: bool
+                  ) -> tuple[jax.Array, ...]:
     """The dK/dV launch `launch` over `operands`: dK, dV and the hook's key and tile gradients in kind order,
     each into zeros at the call's batch rows and heads (`buffers`, `_grad_buffers`) whatever rows its
-    parameter shares, added by the program that reads its place, the tiles' keys first `[., ., Kp, Qp]`; the
+    parameter shares. A tile is stored by the program that reads its place, without a cross-head sum; the
     shared rows summed after, each at its own scale (`template.hook_gradient`), where summing them in the
     program (row 2577) took them at one scale, each row's a power of two apart (`value_shift`); a fused
     one's dQ before them, added into zeros too, one copy, or each consumer's own interpreted
@@ -941,7 +958,10 @@ def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], 
     grads = stacked.zeros(buffers, groups, *operands[:4])
     if not walk.fused:
         dk, dv = launch(*operands, *grads)
-        return dk, dv, *_keys_last(stacked.read(grads, groups), graded)
+        sides = stacked.read(grads, groups)
+        if not query_first:
+            sides = _keys_last(sides, graded)
+        return dk, dv, *sides
     batch, queries, heads, width = dq_shape
     copies = walk.consumers if walk.interpret else 1
     dq_axes = head_slice(walk.program.family, batch, heads, queries, jnp.float32)

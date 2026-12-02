@@ -40,6 +40,10 @@ class HybridSSMAttentionDiT(SimpleDiT):
         in the mixer they name, the fields only that mixer reads, the remat
         policy, and the name a checkpoint stores them under.
         """
+        if self.attention_residuals is not None:
+            raise ValueError("a hybrid DiT's blocks carry the token stream alone: attention residuals are a "
+                             "SimpleDiT's (SimpleDiT.attention_residuals)")
+
         def build(block_cls, policy: str | None, **fields) -> ModulatedBlock:
             # The stack's block options (`_block_options`), an SSM block's attention ones unread.
             make = functools.partial(

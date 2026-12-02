@@ -65,7 +65,6 @@ def held_at(trainer, plan) -> bool:
 
 
 @attending("xla")
-@pytest.mark.shared_setup("sm90_full_tiled_needs")
 def test_a_frontier_keeps_the_plan_its_search_admits_in_two_compiles(tmp_path, monkeypatch):
     """The step started whole recomputing nothing in that room: its second compile fits, as without its
     frontier, the run left at the plan, every rung its frontier lists fitting; and a plan taken from the
@@ -95,7 +94,6 @@ def test_a_frontier_keeps_the_plan_its_search_admits_in_two_compiles(tmp_path, m
 
 
 @attending("xla")
-@pytest.mark.shared_setup("sm90_full_tiled_needs")
 @pytest.mark.parametrize("copies", ["on", "off"])
 def test_a_frontier_lists_the_lighter_rung_a_recorded_heavier_plan_passed_over(tmp_path, monkeypatch, copies):
     """The step in that room whose record names the heavier rung, all recomputed at its whole head (as a run

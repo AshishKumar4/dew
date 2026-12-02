@@ -142,6 +142,6 @@ def test_a_clustered_walk_prices_each_ctas_row_tile_its_cluster_launches(rows, c
         walk = pricing.gmm_walk(tiles, bundle, rows=rows, called=rows, width=4 * columns, depth=4096,
                                 groups=None).priced(
             operand_bytes=4096 * (rows + 4 * columns) * 2, held=rows, width=4 * columns, stored=2,
-            itemsizes=(2, 2), multiprocessors=148, step_seconds=1e-7, bandwidth=8e12, launch_seconds=None,
-            target=target)
+            uniform_depth=True, itemsizes=(2, 2), multiprocessors=148, step_seconds=1e-7, bandwidth=8e12,
+            launch_seconds=None, target=target)
     assert walk.output == walked * 4
