@@ -616,7 +616,7 @@ def test_wide_gated_mlp_selector_handoffs_and_remat_recompute(generation_name):
     def kernels(layer, **choose):
         params = jax.eval_shape(layer.init, jax.random.key(0), x)
         with (generation.assumed(generation_name),
-              dew.kernels.use(dew.kernels.Kernels(grouped_matmul="mosaic", **choose)),
+              dew.kernels.use(dew.kernels.Kernels(**choose)),
               generation.routes() as routes):
             jax.eval_shape(layer.apply, params, x)
         return [route.kernel for route in routes if route.choice == "gated_mlp"]
@@ -625,6 +625,7 @@ def test_wide_gated_mlp_selector_handoffs_and_remat_recompute(generation_name):
     biased = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, use_bias=True, dtype=jnp.bfloat16)
     unaligned = GatedMLP(hidden_features=48, out_features=FEATURES, dtype=jnp.bfloat16)
     assert kernels(plain, gated_mlp="wide") == ["wide"]
+    assert kernels(plain, gated_mlp="wide", grouped_matmul="xla") == ["apart"]
     assert kernels(biased, gated_mlp="wide") == ["apart"]
     assert kernels(unaligned, gated_mlp="wide") == ["apart"]
 
@@ -750,7 +751,7 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
     params = {"params": {f"{n}_proj": {"kernel": jax.ShapeDtypeStruct(s, jnp.bfloat16)}
                          for n, s in (("gate", (depth, hidden)), ("up", (depth, hidden)),
                                       ("down", (hidden, depth)))}}
-    with generation.chosen(gated_mlp="wide", grouped_matmul="mosaic"):
+    with generation.chosen(gated_mlp="wide"):
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
         eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))
