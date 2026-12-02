@@ -94,6 +94,26 @@ def test_cuda_attention_pins_require_the_placed_cuda_architecture(device, dense_
                 assert exc.value.first.code == 'capability'
 
 
+def test_an_explicit_abstract_gfx_target_does_not_inherit_its_outer_cuda_mesh():
+    from dew.nn.kernels.selection import KernelRefused
+
+    gpu, = generation.compile_only_gpus('sm90', multiprocessors=114)
+    cuda_mesh = Mesh(np.array([gpu]), ('x',))
+    gfx_mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
+        'gfx942', None, 'gpu', 'gfx942'))
+    q = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    with jax.set_mesh(cuda_mesh):
+        with jax.sharding.use_abstract_mesh(gfx_mesh):
+            with pytest.raises(KernelRefused) as exc:
+                attention.resolve_implementation('cudnn', q, q)
+            assert exc.value.first.code == 'capability'
+            assert generation.lowering_platform() == 'rocm'
+        # The matching mesh again uses the concrete topology's own resource facts, not
+        # the canonical H100's 132 SMs or the inner target's missing CUDA resources.
+        assert generation.gpu_target().multiprocessors == 114
+        assert attention.resolve_implementation('cudnn', q, q).kernel == 'cudnn'
+
+
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
 MESH_TENSOR, MESH_HEADS = 4, 8
 """The tensor shards of the per-shard test's mesh, beside its `ROWS` data shards, and its query heads: two on
