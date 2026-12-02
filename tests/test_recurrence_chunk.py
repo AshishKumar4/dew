@@ -238,7 +238,8 @@ def cotangents(operands: Chunk, seed: int, *, normal: Callable | None = None) ->
 
 def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENGTH, rows: int = ROWS,
          value_heads: int = VALUE_HEADS, value_width: int | None = None, key_heads: int = KEY_HEADS,
-         key_width: int = KEY_WIDTH, normal: Callable | None = None) -> tuple[Chunk]:
+         key_width: int = KEY_WIDTH, normal: Callable | None = None,
+         align_key: Callable[[np.ndarray], np.ndarray] | None = None) -> tuple[Chunk]:
     """A sequence's operands for `hooks` from `seed` (`hosted`), its keys' and values' dimensions each
     permuted by an order the seed draws (an exact symmetry of every head's recurrence): fresh queries (of unit
     norm where the hooks declare them), keys and values (`NORMED_WIDTH` wide under the norm), a log decay a
@@ -290,10 +291,11 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
     own = {'own': hosted(0.5 * normal((value_heads, key_width))[..., key_order])} if hooks.own_weight else {}
     reads_beta = hooks.gated_write if hooks.gates is None else hooks.gates.write == 'sigmoid'
     plain = hooks.decay != 'none' and hooks.gates is None and not hooks.rated
+    if align_key is not None:
+        key = align_key(key)
     return (Chunk(hosted(query), hosted(key), hosted(value), log_decay=hosted(log_decay) if plain else None,
                   beta=hosted(beta) if reads_beta else None, skip=hosted(skip) if hooks.skip else None,
                   state=hosted(state), starts=starts, **gates, **epilogue, **own, **turned),)
-
 
 def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
     """The sequence a token at a time through the decode step's reference, a packed document's first

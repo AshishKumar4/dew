@@ -121,46 +121,100 @@ def test_paired_multiblock_output_prices_triangular_value_products():
     import numpy as np
 
     from dew.nn.kernels import lowered
-    from dew.nn.kernels.templates.recurrence import template
+    from dew.nn.kernels.templates.recurrence import mainloop, template
 
     shape = load("benchmark_recurrence").SHAPES["nemotron-h-30b-ssd"]
-    length = 512
     target = generation.gpu_target("sm90")
+    family = template.bundle(target)
+    assert family is not None
+    pair = family.role_rows
+    blocks = 2
+    chunk = blocks * pair
+    length = 4 * chunk
     q = jax.ShapeDtypeStruct((1, length, shape.key_heads, shape.key_width), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, length, shape.key_heads, shape.key_width), jnp.bfloat16)
     v = jax.ShapeDtypeStruct((1, length, shape.value_heads, shape.value_width), jnp.bfloat16)
     g = jax.ShapeDtypeStruct((1, length, shape.value_heads), jnp.float32)
     beta = jax.ShapeDtypeStruct((1, length, shape.value_heads), jnp.bfloat16)
     bound = template.MOSAIC.bind(q, k, v, g, beta, delta=False, rounded=True, values_gated=False)
+    tiles = mainloop.Tiles(block_v=shape.value_width, stages=1, block_o=shape.value_width, chunk=chunk)
     mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
-        tiles = template.MOSAIC.derived(bound, target)
+        assert template.MOSAIC.legal(bound, tiles), tiles
         program = jax.jit(functools.partial(
             template.mosaic_rule, delta=False, rounded=True, values_gated=False, tiles=tiles,
         )).trace(q, k, v, g, beta).lower(lowering_platforms=("cuda",))
-    assert tiles.chunk > 64, tiles
-    blocks = tiles.chunk // 64
     paired = blocks * (blocks + 1) // 2
     output_calls = [call for call in lowered.kernel_calls(program)
                     if call.kind == "mosaic_gpu" and call.name.split("__")[0] == "recurrence_alone_output"]
     assert len(output_calls) == 1, output_calls
-    expected = ((2 * 64 * 64 * paired * (shape.key_width + shape.value_width)
-                 + 2 * tiles.chunk * shape.key_width * shape.value_width)
-                * (length // tiles.chunk) * shape.value_heads)
+    expected = ((2 * pair * pair * paired * (shape.key_width + shape.value_width)
+                 + 2 * chunk * shape.key_width * shape.value_width)
+                * (length // chunk) * shape.value_heads)
     assert output_calls[0].model_flops == expected, (output_calls[0], expected, tiles)
-    assert tiles.output_block == shape.value_width, tiles
     assert output_calls[0].flops == expected, (output_calls[0], expected, tiles)
 
 
 def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
-    """GPU prepare traces draw functions under `jax.eval_shape` to learn shapes; `_aligned` and
-    `fla_sites.Site.arrays` must not convert JAX tracers with `np.asarray` and fall back to concrete draws."""
+    """GPU prepare learns shapes via `_first_draws` without `ConcreteDraws`, while preserving aligned keys."""
+    import warnings
+
     import fla_sites
+    import numpy as np
+    from arm_store import ConcreteDraws, _first_draws
     from test_recurrence_chunk import KEY_HEADS, KEY_WIDTH, LENGTH, ROWS, VALUE_WIDTH
     from test_recurrence_stability import RATED_HEADS, SITES, stressed
 
-    (traced,) = jax.eval_shape(lambda: stressed(SITES['rated'], 'aligned keys', 0, value_heads=RATED_HEADS))
-    assert traced.key.shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
-    assert traced.value.shape == (ROWS, LENGTH, RATED_HEADS, VALUE_WIDTH)
-    site_traced = jax.eval_shape(lambda: fla_sites.sites()['lightning'].arrays(0))
-    assert site_traced['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
+    def aligned_draw(seed: int):
+        return stressed(SITES['rated'], 'aligned keys', seed, value_heads=RATED_HEADS)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ConcreteDraws)
+        (first,) = _first_draws(aligned_draw, [0, 1], "aligned keys")
+        (site_first,) = _first_draws(fla_sites.sites()['lightning'].arrays, [0, 1], "lightning")
+    assert not [w for w in caught if issubclass(w.category, ConcreteDraws)], caught
+    (operands,) = first
+    assert operands.key.shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
+    assert operands.value.shape == (ROWS, LENGTH, RATED_HEADS, VALUE_WIDTH)
+    keys = np.asarray(operands.key, np.float64)
+    assert np.max(np.linalg.norm(keys - keys[:, :1], axis=-1)) < 0.05
+    assert site_first['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
+
+
+@pytest.mark.parametrize('value_width', [16, 18], ids=['unpadded', 'padded'])
+def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
+    """Two-band skip reduction (`recurrence_algebra.skipped_bands`) keeps alternating large-magnitude rows
+    finite and never hides a row's NaN behind another row's infinity on either unpadded or padded paths."""
+    import numpy as np
+
+    from dew.nn.kernels.templates.recurrence import mainloop, template
+
+    length, key_width = 64, 16
+    zeros_qk = jnp.zeros((1, length, 1, key_width), jnp.bfloat16)
+    values = jnp.ones((1, length, 1, value_width), jnp.bfloat16)
+    log_decay = jnp.zeros((1, length, 1), jnp.float32)
+    beta = jnp.ones((1, length, 1), jnp.bfloat16)
+    skip = jnp.ones((1,), jnp.float32)
+    tiles = mainloop.Tiles(block_v=16, stages=1, chunk=64)
+
+    def forward(skip_param):
+        return template.mosaic_rule(zeros_qk, zeros_qk, values, log_decay, beta, tiles=tiles, delta=False,
+                                    rounded=True, values_gated=False, wide=True, skip=skip_param,
+                                    interpret=True)
+
+    _, pull = jax.vjp(forward, skip)
+    final_grad = jnp.zeros((1, 1, key_width, value_width), jnp.float32)
+
+    # 16 alternating columns of 2**125 and -2**121: finite sum 2**128 - 2**124, high band alone overflows.
+    row = np.array([2.0 ** 125 if i % 2 == 0 else -(2.0 ** 121) for i in range(16)], dtype=np.float32)
+    out_grad = np.zeros((1, length, 1, value_width), dtype=np.float32)
+    out_grad[0, 0, 0, :16] = row
+    (dskip_range,) = pull((jnp.asarray(out_grad), final_grad))
+    assert np.isfinite(np.asarray(dskip_range)).all()
+    assert float(np.asarray(dskip_range)[0]) == np.float32(2.0 ** 128 - 2.0 ** 124)
+    # One row with NaN and another row with +inf: dskip must propagate NaN rather than return +inf.
+    nan_inf = np.zeros((1, length, 1, value_width), dtype=np.float32)
+    nan_inf[0, 0, 0, 0] = np.nan
+    nan_inf[0, 1, 0, 0] = np.inf
+    (dskip_nan,) = pull((jnp.asarray(nan_inf), final_grad))
+    assert np.isnan(np.asarray(dskip_nan)).all(), dskip_nan
