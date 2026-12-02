@@ -1,8 +1,8 @@
 """The keys a launch's stored certification verdict and a stored launch decision are read and written by
 (`tuning.stored_verdict`, `tuning.store_verdict`): each states what decides the verdict or decision in the
 installation's sealed frame, so a store holds no verdict another compile would give otherwise. A launch's
-verdict is keyed before it traces (`launch_key`) and once it has lowered (`lowered_key`); `report.certified`
-reads and writes them."""
+verdict is keyed before it traces (`launch_key`), once its traced program is captured (`captured_key`) and
+once it has lowered (`lowered_key`); `report.certified` reads and writes them."""
 
 import dataclasses
 import hashlib
@@ -89,10 +89,19 @@ def launch_key(identity: str, config: Hashable, reverse: bool, provenance: froze
     return sealed_key(lambda: _assembled(target, identity, config, reverse, provenance))
 
 
+def captured_key(program: str, config: Hashable, reverse: bool, provenance: frozenset[str] | None,
+                 target: str) -> str | None:
+    """`launch_key` of a launch's call as its trace made it (`program`, the fingerprint of its captured
+    program, `tuning_evidence.fingerprint`) in place of its identity: the key a hooked launch's acceptance is
+    read by, the program its hooks compute at the launch's own tiles, where its identity traces them at a
+    probe's (row 14179)."""
+    return sealed_key(lambda: _assembled(target, ("captured", program), config, reverse, provenance))
+
+
 def _assembled(target: str, launch, config: Hashable, reverse: bool,
                provenance: frozenset[str] | None) -> tuple | None:
-    """A launch's verdict's stated fields for a compile target (`launch_key`): None where an assembler is
-    unknown."""
+    """A launch's verdict's stated fields for a compile target (`launch_key`, `captured_key`): None where an
+    assembler is unknown."""
     from dew.nn.kernels.tuning import encoded
 
     kinds = ("mosaic_gpu", "triton") if generation.capability(target) else ()
