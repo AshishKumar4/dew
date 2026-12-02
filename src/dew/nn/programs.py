@@ -36,7 +36,7 @@ from jax.core import ShapedArray, Tracer
 from jax.experimental.pallas import pallas_call_p
 from jax.extend.backend import backends
 
-from dew._devices import lowering_target
+from dew._devices import _lowering_target
 
 
 def holes[Tree, Leaf](tree: Tree, selected: Callable[[Leaf], bool] | Sequence[bool],
@@ -83,7 +83,7 @@ def lowering_platform(device) -> str | None:
     `oneapi` or `cuda` as its client's platform version names it (`PjRtClient::platform_version`), else
     its architecture (a numeric CUDA capability or ROCm gfx), including on an abstract device without a
     client, else None; any other device's own platform."""
-    return lowering_target(device)[0]
+    return _lowering_target(device)[0]
 
 
 def opaque(equation: jcore.JaxprEqn) -> bool:
