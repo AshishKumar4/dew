@@ -6,6 +6,7 @@ table's and the given memories' cotangents are the walk's: the chunked op's port
 import jax
 import jax.numpy as jnp
 import numpy as np
+
 from dew.algebra import scan
 from dew.nn.sharding import varying_like
 

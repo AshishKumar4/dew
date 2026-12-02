@@ -34,6 +34,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
 from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.resources import largest_live_set
 
+
 @dataclasses.dataclass(frozen=True)
 class Normed:
     """The output launch's epilogue: each token's value row of a head read back in `read` (its norm's
