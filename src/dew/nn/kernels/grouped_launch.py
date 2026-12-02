@@ -110,7 +110,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         if hooks.prologue is None and hooks.epilogue is None:
             return True
         from .templates.gemm.locality import admitted
-        return admitted(hooks)
+        return admitted(hooks, epilogue=bool(ba.arguments.get('dense')))
 
     ROWS: ClassVar[tuple[str, ...]]
     """The operands whose rows the launch's groups split: a product's `tokens`, a kernel gradient's

@@ -1497,8 +1497,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                scatter, joined, beside, chained)
         if (counts is not None and prologue is None and paired is None and scatter is None and not several
                 and not chained and _parts_launched(*_gemm_call(
-                    lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (), epilogue,
-                    epilogue_arrays, epilogue_axes, dtypes, several=False, transpose_rhs=transpose_rhs,
+                    # A user's epilogue runs on the last part alone, handed its whole output there where
+                    # no fragment computes it (`grouped_matmul._output_launch`): the parts launch as the
+                    # product's own.
+                    lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (),
+                    *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)),
+                    dtypes, several=False, transpose_rhs=transpose_rhs,
                     interpret=interpret, precision=precision, dense=dense, paired=None, first=first,
                     gather=gather, scatter=None, summed_as=summed_as), whole=whole)):
             def part(left, right, finite, epilogue, epilogue_arrays, epilogue_axes, dtypes):
