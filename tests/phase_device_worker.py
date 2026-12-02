@@ -10,10 +10,18 @@ a NumPy reading of the same steps (`expected`). Its values are multiples of powe
 linear in its model, from parameters of zero at a rate of a power of two, so every sum it takes is exact
 in float32 and the NumPy reading in float64 is its exact value.
 
+`token_runs`: three phases on the committed-token clock read each on its own stream (`StepPhases`), each a
+mix of one shared corpus and one of its own, the first shuffling its draws after its mix, the first ending
+by a device step that reads `a`, the second and the third by one that reads `b`, whose `x` is as wide. The
+second phase ends a committed token after the first, so the step whose commit reaches the first's end ends
+both, the second reading nothing; the run lands where phases switching at that step do, and stopped on
+either side of it, or at it, and resumed, where the run nobody stopped does.
 """
 
 from __future__ import annotations
 
+import itertools
+import json
 from pathlib import Path
 
 import jax
@@ -22,9 +30,12 @@ import numpy as np
 import optax
 from flax import linen as nn
 from process_support import serve_mode, worker_parser
+from test_chain_compile import Tokens
 
-from dew.data import Loading, Memory, Phase, Steps, phases
+from dew._position import STEP_PHASES
+from dew.data import Loading, Memory, Phase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
+from dew.data.dataset import DataPartition
 from dew.data.pipeline import DeviceStep
 from dew.objectives.base import Aux, Objective
 from dew.training import Checkpoints, Layout, Trainer, TrainerAdvanced
@@ -96,6 +107,13 @@ class Shifted(DeviceStep):
         return {**batch, "x": batch["x"] + batch["b"][:, None, None]}
 
 
+class ShiftedLast(DeviceStep):
+    """A device step: `x`'s last two positions shifted by `b`, as wide as `Scaled`'s."""
+
+    def __call__(self, batch):
+        return {**batch, "x": batch["x"][:, 2:] + batch["b"][:, None, None]}
+
+
 class Pooled(Objective):
     """The mean of an affine map, from zero, of each row's `x` averaged over its positions, of any number of
     them: a loss linear in the model, whose every gradient is exact in float32 over these values."""
@@ -108,6 +126,18 @@ class Pooled(Objective):
 
     def loss(self, variables, batch, step):
         return jnp.mean(self.model.apply(variables, batch["x"].mean(axis=1))), Aux({})
+
+
+class Committing(Pooled):
+    """`Pooled` that names `x` its input alone, declared from the run's first batch through its phase's device
+    steps (`Objective.named_inputs`), each record committing `id % 3 + 1` tokens, so steps commit
+    unevenly."""
+
+    named_inputs = "x"
+    counts_tokens = True
+
+    def scored_tokens(self, batch):
+        return np.asarray(batch["id"]) % 3 + 1
 
 
 def trained(state) -> dict[str, list]:
@@ -143,16 +173,99 @@ def runs(directory: Path, *, host: bool = False, stops=STOPS, tracker=None) -> d
     return report
 
 
+def fits(row) -> bool:
+    """Whether a row fits its window: those of a length a multiple of five are dropped as too long."""
+    return int(row["length"]) % 5 != 0
+
+
+def corpus(tag: int, records: int, *, endless: bool = False):
+    """`records` records of `columns`, their ids the `tag`th source's, of uneven lengths, some dropped as too
+    long (`fits`), each laid out as token rows (`Tokens`): a mix's member, which its mix reads again from its
+    start where it runs out, or `endless` itself."""
+    chain = Memory(columns(tag, records, tag), identity=f"corpus{tag}").map(Tokens()).filter(
+        fits, reason="too_long")
+    return chain.repeat() if endless else chain
+
+
+def token_chains():
+    """Three phases' chains, each a mix of one shared corpus and one of its own batched by 128 tokens (eight
+    rows): the first shuffling its draws after its mix and scaling `x` by `a` on the device, the second and
+    the third shifting its last two positions by `b`, one step object."""
+    shared, last = corpus(1, 96), ShiftedLast()
+    first = mix([shared, corpus(2, 48, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
+    middle = mix([shared, corpus(5, 48, endless=True)], weights=(0.5, 0.5))
+    final = mix([shared, corpus(3, 48, endless=True)], weights=(0.25, 0.75))
+    return (first.batch(tokens=128).map(Scaled()), middle.batch(tokens=128).map(last),
+            final.batch(tokens=128).map(last))
+
+
+def token_phases(first: int, second: int):
+    """`token_chains` on the committed-token clock, the first ending at `first` committed tokens, the second
+    at `second`, the third running on."""
+    chains = token_chains()
+    return phases(Phase(chains[0], Committed(first)), Phase(chains[1], Committed(second)), Phase(chains[2]))
+
+
+def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
+    """The run of `token_phases` the step whose commit reaches its first end ends both its first and its
+    second phase at: the committed tokens of the first phase's steps, read off a run of it alone; the run
+    trained whole, its first and last phases switching at that step on the step clock, and the run stopped an
+    update before it, at it and an update after it and resumed, by `Committing` under updates of
+    `accumulation` steps, each run's checkpoints its own under `directory`; that step, the tokens it reached,
+    each run's parameters and the whole run's last saved position of its phases reported."""
+    from recording import RecordingTracker
+
+    def trainer(name: str, tracked=None) -> Trainer:
+        return Trainer(Committing(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracked,
+                       accumulation=accumulation, checkpoints=Checkpoints(str(directory / name), keep=16))
+
+    def data(first: int, second: int):
+        return compile(token_phases(first, second), read="indexed", loading=READ)
+
+    measured = RecordingTracker()
+    reach = 2 * accumulation
+    trainer("measured", measured).fit(data(10**9, 10**9 + 1), steps=reach, log_every=1, checkpoint_every=None)
+    committed = list(itertools.accumulate(scalars["train/committed_tokens"] for _, scalars in measured.scalars
+                                          if "train/committed_tokens" in scalars))
+    end = int(committed[reach - 1])
+    scheduled = data(end - 1, end)
+    steps = reach + 3 * accumulation
+    ran = trainer("whole", tracker)
+    whole = ran.fit(scheduled, steps=steps, log_every=100, device_prefetch=2)
+    assert ran.checkpoints is not None
+    _, saved = ran.checkpoints.restore(share=DataPartition.of(ran.device_mesh))
+    first, _, final = token_chains()
+    stepped = compile(phases(Phase(first, Steps(reach)), Phase(final)), read="indexed", loading=READ)
+    switched = trainer("switched").fit(stepped, steps=steps, log_every=100, checkpoint_every=None)
+    held = json.loads(saved)[STEP_PHASES] if saved is not None else {}
+    report = {"reach": reach, "end": end, "committed": committed, "whole": trained(whole),
+              "switched": trained(switched),
+              "saved": {name: held.get(name) for name in ("phase", "steps", "ends", "tokens")}}
+    for stop in (reach - accumulation, reach, reach + accumulation):
+        trainer(f"stopped{stop}").fit(scheduled, steps=stop, log_every=100, checkpoint_every=accumulation,
+                                      device_prefetch=2)
+        report[f"resumed{stop}"] = trained(trainer(f"stopped{stop}").fit(
+            scheduled, steps=steps, log_every=100, checkpoint_every=None, device_prefetch=2))
+    return report
+
+
 def phase_device_fit(args) -> dict:
     """`runs` as a rank of a pool, every rank's checkpoints in the pool's one directory."""
     return runs(args.out.parent / "runs")
 
 
-MODES = {"phase_device_fit": phase_device_fit}
+def token_phase_fit(args) -> dict:
+    """`token_runs` as a rank of a pool, every rank's checkpoints in the pool's one directory."""
+    return token_runs(args.out.parent / "runs", args.accumulation)
+
+
+MODES = {"phase_device_fit": phase_device_fit, "token_phase_fit": token_phase_fit}
 
 
 def main(argv=None) -> None:
-    serve_mode(MODES, worker_parser(MODES, __doc__).parse_args(argv))
+    parser = worker_parser(MODES, __doc__)
+    parser.add_argument("--accumulation", type=int, default=1)
+    serve_mode(MODES, parser.parse_args(argv))
 
 
 if __name__ == "__main__":

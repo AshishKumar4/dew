@@ -5,6 +5,7 @@ position saved and resumed as its own; every batch says the phase it was read in
 
 import dataclasses
 import itertools
+import json
 from pathlib import Path
 
 import jax
@@ -27,7 +28,7 @@ from test_data_mixtures import (
 
 from dew import _position
 from dew.batch import PHASE, VALID_ROWS, Phase
-from dew.data import Memory, Phase as DataPhase, Steps, mix, phases
+from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp
 from dew.data.pipeline import Pipeline
@@ -1116,3 +1117,105 @@ def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():
     assert isinstance(kept["b"], np.ndarray) and isinstance(kept["a"], jax.Array)
     assert all(isinstance(whole[name], jax.Array) for name in held)
     assert kept[PHASE] == Phase(0) and whole[PHASE] == Phase(1)
+
+
+def committed_phases(first: int = 10**6, second: int = 10**6 + 1):
+    """Three phases on the committed-token clock sharing `SHARED`, read each on its own stream (`StepPhases`):
+    the first with another corpus, its draws shuffled within windows of six after the mix, to `first`
+    committed tokens; the second with a third corpus, to `second`; the last with a fourth, on."""
+    opening = mix([SHARED, member(2, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
+    middle = mix([SHARED, member(5, endless=True)], weights=(0.5, 0.5))
+    closing = mix([SHARED, member(3, endless=True)], weights=(0.25, 0.75))
+    return phases(DataPhase(opening.batch(tokens=128), Committed(first)),
+                  DataPhase(middle.batch(tokens=128), Committed(second)), DataPhase(closing.batch(tokens=64)))
+
+
+@pytest.mark.parametrize("shares", [1, 2])
+def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_reaches_them(shares):
+    """Phases on the committed-token clock read per share, ended at the step whose commit reaches the first's
+    and the second's tokens at once, from the position that step's batch left, after the share had read two
+    batches past it (`StepPhases.ending`, as the trainer ends them): on every share the second phase reads
+    nothing, the third reads on, and each draw of the shared corpus the share trained is trained once
+    across the boundary, none lost to the batches read past it, whatever each share's own draws; the ended
+    position, saved again before any read, resumes as the read it was ended on; and it is refused by phases
+    that ended the second at other tokens, where the first's position before the end restores under them."""
+    from dew._position import STEP_PHASES, PlanChanged
+
+    loader = compile(committed_phases(), read="indexed", loading=READ)
+    held: list[list[int]] = []
+    for index in range(shares):
+        before, stream = read(loader, 4, loader.train(DataPartition(index, shares)))
+        place = stream.get_state()
+        read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
+        stream.close()
+        ending = loader.train(DataPartition(index, shares))
+        ended = ending.ending(ending.ending(place))
+        after, ending = read(loader, 20, ending)
+        ending.close()
+        saved = json.loads(ended)[STEP_PHASES]
+        assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
+                                                                                   [10**6, 10**6 + 1]]
+        assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
+        resumed = loader.train(DataPartition(index, shares))
+        resumed.set_state(ended)
+        assert read(loader, 20, resumed)[0] == after
+        resumed.close()
+        first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
+        assert first and last and not set(first) & set(last)
+        held.append(first + last)
+        moved = compile(committed_phases(second=10**6 + 2), read="indexed", loading=READ)
+        with pytest.raises(PlanChanged):
+            moved.train(DataPartition(index, shares)).set_state(ended)
+        earlier = compile(committed_phases(first=10**5, second=10**5 + 1), read="indexed", loading=READ)
+        earlier.train(DataPartition(index, shares)).set_state(place)
+    trained = sorted(itertools.chain(*held))
+    assert len(trained) == len(set(trained))
+    if shares == 1:
+        assert trained == KEPT[:len(trained)]
+
+
+def shared_by_phase(batches) -> tuple[list[int], list[int], list[int]]:
+    """The ids of `SHARED` each of three phases of `batches` trains, in order."""
+    by_phase: tuple[list[int], list[int], list[int]] = ([], [], [])
+    for ids, phase in batches:
+        by_phase[phase.index].extend(row for row in ids if row // 1000 == 1)
+    return by_phase
+
+
+def assert_switched_where_committed(report: dict) -> None:
+    """A run of `phase_device_worker.token_runs`: its commit at its step `reach` reached both its first and
+    its second phase's tokens, so its saved position ended both there, the second reading nothing; it landed
+    where phases switching from its first to its last at that step on the step clock land, and each run
+    stopped before, at or after that step and resumed where the run nobody stopped landed, bit for bit."""
+    reach, end, committed = report["reach"], report["end"], report["committed"]
+    assert committed[reach - 2] < end - 1 <= end <= committed[reach - 1]
+    assert report["saved"]["ends"] == [reach, reach] and report["saved"]["tokens"] == [end - 1, end]
+    whole = {name: np.asarray(value) for name, value in report["whole"].items()}
+    assert_same(whole, {name: np.asarray(value) for name, value in report["switched"].items()},
+                "the schedule against phases switching where its commits did")
+    for run in (name for name in report if name.startswith("resumed")):
+        assert_same({name: np.asarray(value) for name, value in report[run].items()}, whole, run)
+
+
+@pytest.mark.parametrize("accumulation", [1, 2])
+def test_phases_on_the_committed_token_clock_read_per_share_train_as_phases_switching_where_commits_did(
+        tmp_path, accumulation):
+    """Three phases on the committed-token clock read each on its own stream, sharing a corpus, the first
+    ending in a device step that reads `a`, the others in one that reads `b`, whose second ends a token after
+    the first: the step whose commit reaches the first's tokens ends both, under updates of one or two steps,
+    and the run lands where phases switching at that step on the step clock land; stopped an update before
+    it, at it, or an update after it, and resumed, it lands where the run nobody stopped does, its start
+    reading the batch of the phase it reads on in, through that phase's device step, its input named from
+    it (`Committing`) (`phase_device_worker.token_runs`)."""
+    assert_switched_where_committed(phase_device_worker.token_runs(tmp_path, accumulation))
+
+
+def test_phases_on_the_committed_token_clock_read_per_share_switch_together_in_a_pool(tmp_path):
+    """`phase_device_worker.token_runs` on two processes, each reading its own share, so each share's draws
+    stand apart: every process ends its phases at the step the pool's commit reaches their tokens, and lands
+    where phases switching there do, resumed or not."""
+    from process_support import run_pool
+
+    script = Path(phase_device_worker.__file__)
+    for report in run_pool("token_phase_fit", tmp_path / "pool", 2, script=script):
+        assert_switched_where_committed(report)

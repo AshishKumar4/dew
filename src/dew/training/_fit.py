@@ -1325,33 +1325,76 @@ def unrecorded_parts(objective: str, dataset: Dataset | Loader | Handed, *, opti
     return reasons
 
 
-def stage_reached(plan: FitPlan, run: FitRun) -> tuple[PhasedStream, bytes, int] | None:
+def stage_reached(plan: FitPlan, run: FitRun) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
     """Where the run's commits reached the tokens of the schedule's stage it stands in
     (`dew.data.phases` on `Tokens`), on every process alike, as the committed tokens are the pool's: its
-    stream opened again where the step that reached them left it, the stages that step's commit passed
-    ended there, reading nothing, and the stage it now reads; what the prefetch worker read ahead of
-    the end is dropped untrained. The last stage's tokens, where they end the data, are the run's token
-    budget (`dew.training.budget.run_tokens`). None before a stage's end, which the run's clock reads
+    stream opened again where the step that reached them left it (`phases_ended`), the stages that step's
+    commit passed ended there, reading nothing, and the stage it now reads; what the prefetch worker read
+    ahead of the end is dropped untrained. The last stage's tokens, where they end the data, are the run's
+    token budget (`dew.training.budget.run_tokens`). None before a stage's end, which the run's clock reads
     off the devices where its steps may have reached it (`FitPlan.committed`), as a token budget's."""
     ends = plan.dataset.token_ends
-    state = None if run.train is None else run.train.place
-    if ends is None or state is None:
+    place = None if run.train is None else run.train.place
+    if ends is None or place is None:
         return None
-    place = _position.global_of(state)
-    stage = len(place.completed)
-    if stage >= len(ends) - 1 or (committed := run.clock.read) < (end := ends[stage] or 0):
+
+    def reopened() -> Iterator[Batch]:
+        assert run.train is not None and run.partition is not None
+        run.train.close()
+        run.train = None
+        run.source = plan.dataset.train(run.partition)
+        return run.source
+
+    return phases_ended(reopened, place, ends, run.clock.read)
+
+
+def phases_ended(opened: Callable[[], Iterator[Batch]], place: _position.Place, ends: Sequence[int | None],
+                 committed: int) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
+    """Where `committed` tokens reach the end of the phase a read of phases on the committed-token clock
+    (`ends`, the tokens each phase ends at) stands in at `place`, the position the batch of the step that
+    committed them left (`DevicePrefetchIterator.place`, a checkpoint's position): the read opened afresh
+    (`opened`), each phase whose tokens they reach ended there, one that a single commit passed where it
+    starts, reading nothing, and the phase it then reads; None where they reach none, nothing opened. The
+    one transition a run's loop (`stage_reached`) and its resume (`committed_place`) take: what a prefetch
+    worker read past the step is none of the run's, and every process ends its phases at that step, the
+    committed tokens being the pool's, wherever its own share's draws stand."""
+    stage = _position.phase_of(place)
+    if stage >= len(ends) - 1 or committed < (ends[stage] or 0):
         return None
-    state = _position.encode(place)
-    assert run.train is not None and run.partition is not None
-    run.train.close()
-    run.train = None
-    run.source = source = plan.dataset.train(run.partition)
-    if not isinstance(source, PhasedStream):
+    source, state = opened(), _position.stored(place)
+    if not isinstance(source, PhasedStream | StepPhases):
         raise TypeError("a schedule reads its stages as phases")
-    while stage < len(ends) - 1 and committed >= end:
+    assert state is not None
+    while stage < len(ends) - 1 and committed >= (ends[stage] or 0):
         state, stage = source.ending(state), stage + 1
-        end = ends[stage] or 0
     return source, state, stage
+
+
+def committed_place(loader: Loader, partition: DataPartition, position: bytes | None, committed: int
+                    ) -> bytes | None:
+    """A resume's saved `position` with each phase on the committed-token clock its checkpoint's
+    `committed` tokens reached ended where it stands (`phases_ended`), as the run's loop ends them before
+    its next read: so the batch its start reads first, which its state is checked against and its input
+    declared by, is of the phase the run reads on in. `position` as it is where they reach no end, and
+    where its plan is not the run's or it is no phases' position, which its restore judges."""
+    ends = loader.token_ends
+    if position is None or ends is None:
+        return position
+    opened: list[Iterator[Batch]] = []
+
+    def reader() -> Iterator[Batch]:
+        opened.append(loader.train(partition))
+        return opened[-1]
+
+    try:
+        reached = phases_ended(reader, position, ends, committed)
+    except ValueError:  # a plan its restore refuses or starts again from (`restored_or_restarted`)
+        return position
+    finally:
+        for stream in opened:
+            if isinstance(stream, Closeable):
+                stream.close()
+    return position if reached is None else reached[1]
 
 
 @dataclasses.dataclass(frozen=True)
