@@ -242,7 +242,8 @@ def test_a_two_turn_walk_stores_its_tiles_under_the_next_tiles_products():
         family = pricing.family_of(tiles, jnp.bfloat16, b200)
         walk = pricing.gmm_walk(tiles, family, rows=extent, called=extent, width=extent, depth=rows,
                                 groups=None).priced(
-            operand_bytes=rows * extent * 4, held=extent, width=extent, stored=stored, itemsizes=(2, 2),
+            operand_bytes=rows * extent * 4, held=extent, width=extent, stored=stored,
+            uniform_depth=True, itemsizes=(2, 2),
             multiprocessors=b200.multiprocessors,
             step_seconds=pricing.step_seconds(tiles, b200, (2, 2), issued=jnp.bfloat16),
             bandwidth=b200.memory_rate, launch_seconds=b200.launch_seconds, target=b200)
