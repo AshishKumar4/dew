@@ -22,6 +22,7 @@ import re
 import tempfile
 import threading
 import unicodedata
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
@@ -37,6 +38,7 @@ from dew.data.tokens import chunk_table
 if TYPE_CHECKING:
     from datatrove.pipeline.filters.base_filter import BaseFilter
     from jax.typing import ArrayLike
+    from tokenizers import Tokenizer as Backend
     from transformers import PreTrainedConfig, PreTrainedTokenizerBase
 
     from dew.batch import Batch
@@ -296,11 +298,10 @@ def least_tokens(encoder: Tokenizer) -> Callable[[str], Callable[[int, int], int
     end)`; `dew.decision.layout.SegmentLayout._cut` stops its walk where they overflow): no token holds a
     pair of bytes its vocabulary holds in no token side by side, so every encoding splits there and each
     stretch between two such splits inside the slice holds a token of its own; the slice's two ends, whose
-    tokens may run on into what stands beside it, are not counted. Proved where every token a fast
-    tokenizer writes is one of its vocabulary's and their bytes are the text's: no normalizer, a ByteLevel
-    pre-tokenizer adding no space, a BPE without dropout, affixes or byte fallback holding every byte, added
-    tokens that strip or widen nothing, and a ByteLevel post-processor or none (GPT-2's), its `encode` and
-    `offsets` not overridden; None for any other vocabulary, whose walk asks every longer cut."""
+    tokens may run on into what stands beside it, are not counted. Proved where every token written is one
+    of the vocabulary's spellings over the text's own bytes (`_pairs_held`): GPT-2's pipeline read through
+    transformers' own encoding path, its `encode` and `offsets` not overridden; None for any other
+    vocabulary, whose walk asks every longer cut."""
     if not (isinstance(encoder, HFTokenizer) and type(encoder).encode is HFTokenizer.encode
             and type(encoder).offsets is HFTokenizer.offsets):
         return None
@@ -327,17 +328,51 @@ def least_tokens(encoder: Tokenizer) -> Callable[[str], Callable[[int, int], int
     return of
 
 
-@functools.lru_cache(maxsize=16)
-def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
-    """Each pair of byte-level characters some token of `tokenizer`'s vocabulary or an added token holds
-    side by side, where every token its fast pipeline writes is proved one of them (`least_tokens`); None
-    where it is not."""
-    from tokenizers import models, pre_tokenizers, processors
-    from transformers import PreTrainedTokenizerFast
+_HELD: weakref.WeakKeyDictionary[PreTrainedTokenizerBase, tuple[object, frozenset[str] | None]] = (
+    weakref.WeakKeyDictionary())
+_HELD_LOCK = threading.Lock()
 
-    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+
+def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
+    """Each pair of byte-level characters some spelling of `tokenizer`'s vocabulary or an added token holds
+    side by side, where every token it writes is proved one of those spellings over the text's own bytes;
+    None where it is not. Proved for transformers' own encoding path (`PreTrainedTokenizerFast`, GPT-2's
+    class, which passes the raw text to its backend untruncated; a class of its own may rewrite it), a
+    backend of no normalizer, a ByteLevel pre-tokenizer adding no space, a BPE without dropout, affixes or
+    byte fallback holding every byte under one id each (ids two spellings share merge as either), added
+    tokens that strip or widen nothing, and a ByteLevel post-processor or none. Read once a tokenizer and
+    read again where any of those settings, its added tokens or its vocabulary's size change in place."""
+    from tokenizers import models
+    from transformers import GPT2Tokenizer, PreTrainedTokenizerFast
+
+    if type(tokenizer) not in (PreTrainedTokenizerFast, GPT2Tokenizer):
         return None
     backend = tokenizer.backend_tokenizer
+    model = backend.model
+    if not isinstance(model, models.BPE):
+        return None
+    stated = ((model.dropout, model.byte_fallback, model.continuing_subword_prefix, model.end_of_word_suffix,
+               model.unk_token),
+              tuple(None if part is None else part.__getstate__()
+                    for part in (backend.normalizer, backend.pre_tokenizer, backend.post_processor)),
+              backend.get_vocab_size(with_added_tokens=False), backend.get_vocab_size(with_added_tokens=True),
+              tuple(sorted((at, token.content, token.lstrip, token.rstrip, token.single_word,
+                            token.normalized, token.special)
+                           for at, token in backend.get_added_tokens_decoder().items())))
+    with _HELD_LOCK:
+        known = _HELD.get(tokenizer)
+    if known is not None and known[0] == stated:
+        return known[1]
+    pairs = _pairs_of(backend)
+    with _HELD_LOCK:
+        _HELD[tokenizer] = (stated, pairs)
+    return pairs
+
+
+def _pairs_of(backend: Backend) -> frozenset[str] | None:
+    """`_pairs_held`'s pairs, of the backend `tokenizers.Tokenizer` alone."""
+    from tokenizers import models, pre_tokenizers, processors
+
     pre, model, post = backend.pre_tokenizer, backend.model, backend.post_processor
     if (backend.normalizer is not None or not isinstance(pre, pre_tokenizers.ByteLevel)
             or pre.add_prefix_space or not isinstance(model, models.BPE) or model.dropout is not None
@@ -347,6 +382,7 @@ def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
     vocabulary = backend.get_vocab(with_added_tokens=False)
     added = list(backend.get_added_tokens_decoder().values())
     if (not set(pre_tokenizers.ByteLevel.alphabet()) <= vocabulary.keys()
+            or len(set(vocabulary.values())) != len(vocabulary)
             or any(token.lstrip or token.rstrip or token.single_word for token in added)):
         return None
     as_bytes = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)

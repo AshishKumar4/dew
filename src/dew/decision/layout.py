@@ -1485,27 +1485,25 @@ class SegmentLayout(Layout):
         # and its slice's, need not grow with its cut: a ranked BPE's merges cascade, one more character
         # turning the parity of every later pair, so a longer cut can take back any number of tokens
         # (rows 9060, 11739: the walk stopped 4 tokens past the room). Its walk asks every longer cut;
-        # one whose vocabulary proves a bound (`dew.data.text.taken_back`: none for bytes) stops once a
-        # cut overflows the room, or its cap, by more (row 11839: a byte walk past a long state's room,
-        # each row encoded).
-        # Under a vocabulary whose tokens are proved apart (`dew.data.text.least_tokens`), the tokens a
-        # copy's cut spends in any row stop the walk once they alone overflow the row with the other copies',
-        # or the copy's cap: however much longer the cut, more (row 11839: a long state's walk under GPT-2
-        # encoded the whole row for every count up to its length). A chat template may trim a copy's ends.
-        bound, least = taken_back(encoder), None if self._templated(encoder) else least_tokens(encoder)
-        fewest = [None if least is None else least(text) for text in texts]
+        # one whose vocabulary proves a bound stops once a cut overflows the room, or its cap, by more
+        # (`dew.data.text.taken_back`: none for bytes), or once the tokens a cut spends in any row
+        # (`dew.data.text.least_tokens`, read where a walk first needs them) overflow it with the other
+        # copies' alone (row 11839: each row of a long state encoded); a chat template may trim the cut.
+        bound = taken_back(encoder)
+        proof = functools.cache(lambda: None if self._templated(encoder) else least_tokens(encoder))
+        fewest = functools.cache(lambda at: None if (least := proof()) is None else least(texts[at]))
 
         def inside(at: int, count: int) -> int:
-            return 0 if (fewer := fewest[at]) is None else fewer(*span(at, count))
+            return 0 if (fewer := fewest(at)) is None else fewer(*span(at, count))
 
         for at, copy in enumerate(copies):
             if len(laid.tokens) > self.max_len or copy.keep == "all":
                 continue
+            proved, cap = proof() is not None, caps[at]
             others = sum(inside(other, kept[other]) for other in range(len(copies)) if other != at)
-            cap = caps[at]
             for count in range(kept[at] + 1, lengths[at] + 1):
-                spent = inside(at, count)
-                if others + spent > self.max_len or (cap is not None and spent > cap):
+                if proved and ((spent := inside(at, count)) + others > self.max_len
+                               or (cap is not None and spent > cap)):
                     break
                 over = own_over(at, count)
                 if over > 0:
