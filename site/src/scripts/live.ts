@@ -6,7 +6,7 @@
 import { terminalText } from '../data/terminal-text.mjs';
 import { live } from '../live.mjs';
 
-const { endpoint: ENDPOINT, turnstileSitekey: SITEKEY } = location.hostname === live.preview.hostname ? live.preview : live;
+const { endpoint: ENDPOINT, turnstileSitekey: SITEKEY } = live;
 
 export const liveEnabled = Boolean(ENDPOINT && SITEKEY);
 
