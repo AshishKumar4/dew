@@ -110,35 +110,26 @@ def value_unit(family: mosaic.Family) -> int:
     return family.narrowest_columns(jnp.bfloat16)
 
 
-def values_unit(family: mosaic.Family, value_width: int, *, kept: bool, per_key: bool) -> int:
+def values_unit(family: mosaic.Family, value_width: int, *, kept: bool, per_key: bool,
+                readout_stride: int = 1) -> int:
     """The step a call's `value_width` values are padded in on `family`'s bundle: whole value tiles
-    (`value_unit`), which the fast backward's launches step through (`Call.value_block`), but whole tiles
-    (`block_of`) where its fast backward reads what the forward keeps (`kept`) and either the decay is a key
-    dimension's or the family's products read their operands from registers and the values fit one tile. A
-    decay a key dimension's key memory backward walks key blocks down to 8 rows, whose memories' cp.async
-    copies tile only at whole 128-byte rows, an A100's at a 16-wide value tile refused ('Number of tiles is
-    not a multiple of 4', jsf-narrow80; a per-head launch's memories take a tile's 64 rows). mma.sync's
-    query-key backward at a 16-wide value tile spilled on calls within one tile, which walk one value block
-    either way (keys 16 and values 8 wide, 16 and 64 value heads a key head: 255 registers and a 200- to
-    232-byte frame against a stated 232, M-JS-195), where at a whole tile it was refused at derivation; past
-    one tile its whole value tiles keep the padding's work off, Nemotron-H 4B's 80-wide values training in
-    3799.4 us a step on an A100 against 4628.8 at 96 (M-JS-195)."""
+    (`value_unit`), which the fast backward's launches step through (`Call.value_block`), or whole tiles
+    (`block_of`) for `per_key` or narrow register-operand calls (`kept`). When `readout_stride >= 4` (16-row
+    readout tiles), `mma.sync` tiles 32 columns per atom so values pad to multiples of 32."""
     whole = per_key or (family.operands_in_registers and value_width <= block_of(family))
-    return block_of(family) if kept and whole else value_unit(family)
+    unit = block_of(family) if kept and whole else value_unit(family)
+    return math.lcm(unit, 32) if readout_stride >= 4 else unit
 
 
 def padded_widths(family: mosaic.Family, key_width: int, value_width: int, *, kept: bool, per_key: bool,
-                  tiles: "Tiles | None" = None) -> tuple[int, int]:
-    """A call's keys' width padded to whole tiles of `family`'s bundle (`block_of`) and its values' to whole
-    steps (`values_unit`), and, at chosen `tiles`, to the steps its walks' and output's blocks divide: the
-    one derivation a plan's costing (`template._widths`) and the operands its launches allocate
-    (`chunk_forward.prepared`) both read."""
-    unit = values_unit(family, value_width, kept=kept, per_key=per_key)
+                  tiles: "Tiles | None" = None, readout_stride: int = 1) -> tuple[int, int]:
+    """A call's keys' width padded to whole tiles (`block_of`) and values' to whole steps (`values_unit`),
+    and, at chosen `tiles`, to the steps its walks' and output's blocks divide."""
+    unit = values_unit(family, value_width, kept=kept, per_key=per_key, readout_stride=readout_stride)
     if tiles is not None:
         unit = math.lcm(unit, tiles.block_v * tiles.walkers, tiles.block_o or tiles.block_v)
     block = block_of(family)
     return axes.whole(key_width, block), axes.whole(value_width, unit)
-
 
 def block_of(family: mosaic.Family) -> int:
     """A tile's width on `family`'s bundle: the keys' and values' column blocks and the memory's key slices,
@@ -456,6 +447,9 @@ class Call:
     before: bool = False
     """Whether the readout reads the state entering each token (`recurrence.Hooks.reads` 'before'): query
     rows take the chunk's exclusive prefix (`chunk_forward.exclusive_prefix`) and strictly lower scores."""
+    readout_stride: int = 1
+    """Update rows per readout row (`1` for standard, `m` for DeltaProduct substeps): readout row `r` reads
+    update position `r * readout_stride + (readout_stride - 1)`."""
     producers: resources.Producers = dataclasses.field(default_factory=resources.Producers)
     """Its tiles' (`Tiles.producers`)."""
     residents: resources.Residents = dataclasses.field(default_factory=resources.Residents)
@@ -512,6 +506,22 @@ class Call:
     def pair_blocks(self) -> int:
         """A chunk's blocks of `pair` rows."""
         return self.chunk // self.pair
+
+    @property
+    def read_chunk(self) -> int:
+        return self.chunk // self.readout_stride
+
+    @property
+    def read_pair(self) -> int:
+        return self.pair // self.readout_stride
+
+    @property
+    def read_rows(self) -> int:
+        return self.chunks * self.read_chunk
+
+    @property
+    def read_given(self) -> Operand:
+        return dataclasses.replace(self.given, rows=self.read_rows)
 
     @property
     def limbed(self) -> bool:
@@ -659,27 +669,30 @@ def block_stored(call: Call, ref, row, column, smem, width: int | None = None):
     return stored
 
 
-def prefix_reader(call: Call, refs: dict, head, *, streamed: bool, first):
-    """Reader of a chunk's prefix a `Call.pair` block at a time: `read(slots)` returns `(rows, columns)`
-    loading block `b` from stream slots (`streamed`) or global memory at `head, first` on demand so vectors
-    do not stay live across steps (reading all in a prologue spilled 400 B on A100 at 128, M-JS-339)."""
-    family, pair = call.family, call.pair
+def prefix_reader(call: Call, refs: dict, head, *, streamed: bool, first,
+                  row_pair: int | None = None, row_first=None,
+                  col_pair: int | None = None, col_first=None):
+    """Reader of a chunk's prefix a block at a time: `read(slots)` returns `(rows, columns)` loading block `b`
+    from stream slots (`streamed`) or global memory at `head` on demand."""
+    family = call.family
+    rp, cp = call.pair if row_pair is None else row_pair, call.pair if col_pair is None else col_pair
+    rf, cf = first if row_first is None else row_first, first if col_first is None else col_first
 
-    def at(slots, name, b):
-        return (slots[f"{name}0"].at[pl.ds(b * pair, pair)] if streamed
-                else refs[name].at[head, pl.ds(first + b * pair, pair)])
+    def at(slots, name, b, size, start):
+        return (slots[f"{name}0"].at[pl.ds(b * size, size)] if streamed
+                else refs[name].at[head, pl.ds(start + b * size, size)])
 
     def read(slots):
         def rows(b):
-            return tuple(family.rows_of(at(slots, name, b)) for name in ("gate", "low"))
+            return tuple(family.rows_of(at(slots, name, b, rp, rf)) for name in ("gate", "low"))
 
         def columns(b):
-            return tuple(family.columns_of(at(slots, name, b)) for name in ("column_gate", "column_low"))
+            return tuple(family.columns_of(at(slots, name, b, cp, cf))
+                         for name in ("column_gate", "column_low"))
 
         return rows, columns
 
     return read
-
 
 def triangle(r: int, b: int) -> int:
     """The place of a chunk's block of pairs `(r, b)`, `b <= r`, among its lower triangle's, row by row."""
@@ -776,20 +789,14 @@ def solve_persistent(call: Call) -> bool:
     return not (call.family.operands_in_registers and _merged(call).dtype == jnp.float32)
 
 
-def summing_staging(call: Call) -> tuple:
-    """`algebra.summed_pairs`' staging: the fp32 operand's three bf16 parts its 'summed' product takes,
-    staged, none where the family's products read their left operands from registers
-    (`Family.operands_in_registers`, `summed_issuer`: `Issuer`'s register operand), the triangle's one part
-    (`product.Exact`), and the scratch its columns' sums across warps take (`column_sums`). Staged on an A100,
-    the parts' 24 KB put the scores' backward at keys 256 wide past its block (174080 bytes against 166912,
-    wide-bwd at b3de8f293). A block of the chunk's pairs at a time (`Call.pair`)."""
+def summing_staging(call: Call, rows: int | None = None) -> tuple:
+    """`algebra.summed_pairs`' staging for `[rows, pair]` pairs (`rows` defaults to `call.pair`)."""
     chunk = call.pair
+    r = chunk if rows is None else rows
     exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
     staged = (() if call.family.operands_in_registers
-              else staging_tiles(Operand(chunk, exact_parts, jnp.dtype(jnp.float32)), (chunk, chunk)))
+              else staging_tiles(Operand(r, exact_parts, jnp.dtype(jnp.float32)), (r, chunk)))
     return (*staged, (plgpu.SMEM((chunk, chunk), jnp.bfloat16),), column_sums_scratch(call))
-
-
 def column_sums_scratch(call: Call) -> tuple:
     """The shared memory the family's column sums take (`Family.column_scratch` fp32 entries), none where
     its reductions take Mosaic GPU's implicit scratch."""
