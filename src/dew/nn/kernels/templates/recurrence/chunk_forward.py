@@ -117,7 +117,7 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
         rows = jnp.zeros((size,), jnp.int32).at[at].set(jnp.arange(at.size, dtype=jnp.int32), mode='drop')
 
         def laid(x):
-            flat = jnp.reshape(x, (size, *x.shape[2:]))
+            flat = jnp.asarray(x).reshape(size, *x.shape[2:])
             live = (at < size).reshape((-1,) + (1,) * (flat.ndim - 1))
             return jnp.where(live, flat[jnp.minimum(at, size - 1)], jnp.zeros((), x.dtype))
 
