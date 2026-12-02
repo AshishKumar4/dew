@@ -481,15 +481,21 @@ class _WideMinimalSpec:
     dtype: jnp.dtype
     precision: PrecisionLike
     interpret_on_cpu: bool
+    backend: str | None
+
+    def product_scope(self):
+        # A checkpoint stages the custom JVP after the MLP's selection scope has exited.
+        return chosen(grouped_matmul=self.backend) if self.backend is not None else contextlib.nullcontext()
 
 
 def _wide_minimal_primal(spec: _WideMinimalSpec, rows: jax.Array, combined: jax.Array,
                          down: jax.Array) -> jax.Array:
     """Forward-only primal of minimal-remat `wide_products`: writes only the narrowed hidden output."""
-    hidden = wide.gated_product(rows, combined, spec.hook, out_dtype=spec.dtype, saved=False, name=None,
-                                precision=spec.precision, interpret_on_cpu=spec.interpret_on_cpu)
-    return gemm.gemm(hidden, down, out_dtype=spec.dtype, precision=spec.precision,
-                     interpret_on_cpu=spec.interpret_on_cpu)
+    with spec.product_scope():
+        hidden = wide.gated_product(rows, combined, spec.hook, out_dtype=spec.dtype, saved=False, name=None,
+                                    precision=spec.precision, interpret_on_cpu=spec.interpret_on_cpu)
+        return gemm.gemm(hidden, down, out_dtype=spec.dtype, precision=spec.precision,
+                         interpret_on_cpu=spec.interpret_on_cpu)
 
 
 def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
@@ -515,8 +521,9 @@ def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
                          applied=hidden, applied_name=None, out_dtype=spec.dtype, precision=spec.precision,
                          interpret_on_cpu=spec.interpret_on_cpu)
 
-    return jax.jvp(differentiated, tuple(primals[index] for index in live),
-                   tuple(tangents[index] for index in live))
+    with spec.product_scope():
+        return jax.jvp(differentiated, tuple(primals[index] for index in live),
+                       tuple(tangents[index] for index in live))
 
 
 _wide_minimal_rule = contracted("test_a_minimal_remat_wide_mlp_holds_every_order")(
@@ -543,7 +550,8 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
     epilogue = _wide_epilogue(hook, dtype, labels)
     combined = wide.interleaved(kernels[0], kernels[1])
     if epilogue.returned:
-        spec = _WideMinimalSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu)
+        spec = _WideMinimalSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu,
+                                forced(Choice.GROUPED_MATMUL))
         out = _wide_minimal_rule(spec, rows, combined, kernels[2])
     else:
         hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
