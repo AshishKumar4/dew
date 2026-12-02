@@ -2228,23 +2228,28 @@ def host_memory_share() -> int:
 @_fact
 def device_memory() -> int | None:
     """The bytes one device a call is chosen for holds: the least allocator limit of the devices this
-    process places it on (`placed_devices`; `Device.memory_stats`' `bytes_limit`, what an allocation fails
-    against, under the process's memory fraction); an assumed and absent GPU's datasheet's
-    (`GpuTarget.memory`); a CPU's share of the process's (`host_memory_share`); None where none is known (an
-    assumed TPU, a device that states none)."""
+    process places it on (`placed_devices`; `bytes_limit` as `dew._devices.device_memory` states it, what an
+    allocation fails against: an attached device's allocator under the process's memory fraction, a
+    compile-only GPU's stated memory at its share, none for one whose memory no one stated); an assumed and
+    absent GPU's datasheet's (`GpuTarget.memory`); a CPU's share of the process's (`host_memory_share`); None
+    where none is known (an assumed TPU, a device that states none)."""
     platform = backend()
     if platform == 'cpu':
         return host_memory_share()
     if assumption() is None:
         import jax
 
+        from dew import _devices
+
         # An AOT mesh names the target but has no local allocator to query.
         override = _target_override()
         if isinstance(override, jax.sharding.AbstractDevice):
             return None
         devices = (override,) if override is not None else _placed()
+        # A compile-only device has no allocator to ask (`Device.memory_stats` refuses one no process
+        # addresses): its stated memory, or none.
         limits = [stats['bytes_limit'] for device in devices
-                  if 'bytes_limit' in (stats := device.memory_stats() or {})]
+                  if 'bytes_limit' in (stats := _devices.device_memory(device))]
         return min(limits, default=None)
     return gpu_target().memory if platform == 'gpu' else None
 
