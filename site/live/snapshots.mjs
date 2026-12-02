@@ -4,7 +4,7 @@
 // the Worker. The Worker records each snapshot it makes and says which may go
 // (src/snapshot-ledger.ts); this forgets those, then deletes their tags.
 //
-//   node live/snapshots.mjs prune --secrets-file PATH [--preview]
+//   node live/snapshots.mjs prune --secrets-file PATH
 //   node live/snapshots.mjs trial COMMIT --secrets-file PATH
 //       prepares and smokes a pushed commit (POST /v1/operator/trial), waits, then prunes
 //   node live/snapshots.mjs delete ID... --secrets-file PATH
@@ -77,7 +77,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	const at = rest.indexOf('--secrets-file');
 	if (at < 0) throw new Error('--secrets-file PATH names the file with OPERATOR_SECRET');
 	const secret = JSON.parse(readFileSync(path.resolve(rest[at + 1]), 'utf8')).OPERATOR_SECRET;
-	const call = operator(rest.includes('--preview') ? 'https://live-preview.dewml.dev' : 'https://live.dewml.dev', secret);
+	const call = operator('https://live.dewml.dev', secret);
 	const values = rest.filter((value, index) => !value.startsWith('--') && index !== at + 1);
 	if (command === 'prune') await prune(call);
 	else if (command === 'trial') {
