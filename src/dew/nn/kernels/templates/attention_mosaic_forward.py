@@ -1087,7 +1087,7 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
     elif program.ahead:
         # The product it issues ahead, the logits (`declared`).
         s = family.scored(next(product for product in program.products if product.ahead), q, index, slots,
-                          shape)
+                          shape, pending=0)
     elif program.parts > 1:
         # An fp32 call's logits its parts' products (`product.terms`), smallest first, into one fresh
         # accumulator in place (`Family.issued`: a term's own accumulator read before the next serializes
