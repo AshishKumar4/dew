@@ -1479,7 +1479,7 @@ class Trainer(Generic[Loss, Effects]):
                     # Once the first step is dispatched, its later phases' steps are planned off the loop.
                     from dew.training.ahead import LaterPlans
 
-                    self._later = LaterPlans.started(self, plan.dataset, run.partition, batch,
+                    self._later = LaterPlans.started(self, len(plan.dataset.phases), batch,
                                                      self.phase_passes.key(batch_signature(device)), state)
                 # Written off the loop, which never waits on it (row 2313), its clock the step it sees done.
                 interval.seen()
