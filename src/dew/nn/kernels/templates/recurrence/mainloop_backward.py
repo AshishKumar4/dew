@@ -476,11 +476,11 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
                     if whole:
                         # The memory's part, its keys' product with the gradient the chunk leaves decayed to
                         # the chunk's end, then the gate (`algebra.reverse_carried`'s, as the walk formed it).
-                        memory = functools.reduce(jnp.add, (Issuer(call)(
-                            "values_dv", block("keys", c, i),
-                            stream_tile(slots, "leaving", call.entered,
-                                        rows=pl.ds(i * call.block, call.block), columns=columns))
-                            for i in range(width // call.block)))
+                        memory = Issuer(call).summed([
+                            ("values_dv", block("keys", c, i),
+                             stream_tile(slots, "leaving", call.entered,
+                                         rows=pl.ds(i * call.block, call.block), columns=columns))
+                            for i in range(width // call.block)])
                         ending = tuple(jnp.full((pair,), ref[h, last]) for ref in (hi_ref, lo_ref))
                         dv = memory * algebra.range_decay(ending, rows_of(c))[:, None] + dv
                         if gates:
