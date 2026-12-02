@@ -14,6 +14,7 @@ cache, and a multimodal wrapper's next position.
 import functools
 import math
 
+import flax.linen
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -214,6 +215,22 @@ def test_a_regrouped_step_is_its_reindex_and_advance_exactly(kind):
 
     assert whole_gathers(fused=False) > 0
     assert (whole_gathers(fused=True) == 0) == FUSED[kind]
+    # One trace of the model a regrouped step, fused or run apart (each extra one a compile's cost).
+    traced, depth = [], [0]
+
+    def counted(next_fun, args, kwargs, context):
+        if context.module.parent is None and not depth[0]:
+            traced.append(context.method_name)
+        depth[0] += context.module.parent is None
+        try:
+            return next_fun(*args, **kwargs)
+        finally:
+            depth[0] -= context.module.parent is None
+
+    with flax.linen.intercept_methods(counted):
+        jax.make_jaxpr(lambda state: ops.regrouped(state, parents[0], jnp.zeros(4, jnp.int32), actives[0]))(
+            prefilled)
+    assert len(traced) == 1, traced
 
 
 def _equations(jaxpr):
