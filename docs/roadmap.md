@@ -23,6 +23,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Convolution repairs above their owner. [5665]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
 - The recurrence suite's wall: every case within CI's group target. [14410, 14446]
+- A named grouped scaled GEMM (FP8 step-scaled, MX or packed Mosaic launch, generation.chosen(grouped_matmul='mosaic')) whose hook no fragment computes (a…. [15130]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
