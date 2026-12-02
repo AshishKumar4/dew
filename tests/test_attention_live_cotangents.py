@@ -96,10 +96,11 @@ def test_a_native_cached_read_uses_the_query_walk_and_matches_the_reference():
     module = NormalAttention(256, heads, width, kv_heads=kv_heads, use_bias=False, cache_length=tokens,
                              dtype=jnp.bfloat16)
 
+    shapes = [(batch, queries, 256), (batch, tokens, kv_heads, width), (batch, tokens, kv_heads, width),
+              (256, heads, width), (heads, width, 256), (batch, queries, 256)]
+
     def draw(seed):
-        seeds = jax.random.split(jax.random.key(seed), 6)
-        shapes = [(batch, queries, 256), (batch, tokens, kv_heads, width), (batch, tokens, kv_heads, width),
-                  (256, heads, width), (heads, width, 256), (batch, queries, 256)]
+        seeds = jax.random.split(jax.random.key(seed), len(shapes))
         return tuple((jax.random.normal(key, shape, jnp.float32) * 0.125).astype(jnp.bfloat16)
                      for key, shape in zip(seeds, shapes, strict=True))
 
@@ -114,12 +115,12 @@ def test_a_native_cached_read_uses_the_query_walk_and_matches_the_reference():
         def f(x):
             dtype = jnp.promote_types(x.dtype, jnp.float32)
             q = jnp.einsum("bqc,chd->bqhd", x, wq, preferred_element_type=dtype).astype(x.dtype)
-            result = scaled_dot_product_attention(q, key, value, key_value_seq_lengths=jnp.asarray([257, 113]),
-                                                  implementation="reference")
+            result = scaled_dot_product_attention(q, key, value, implementation="reference",
+                                                  key_value_seq_lengths=jnp.asarray([257, 113]))
             return jnp.einsum("bqhd,hdo->bqo", result, wo, preferred_element_type=dtype).astype(x.dtype)
         return jax.vjp(f, x)[1](dy)[0]
 
-    specs = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), draw(0))
+    specs = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)
     lowered = lowered_for(layer, specs, "sm90")
     calls = kernel_calls(lowered, unrun=True)
     assert any(c.name.startswith("attention_dq") for c in calls)
