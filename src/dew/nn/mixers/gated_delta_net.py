@@ -27,6 +27,9 @@ class GatedDeltaNetMixer(MixerBase):
     reads_forks = True
     # Its cached prefill resets its state at each packed document's start (`dew.nn.linear`).
     packed_cache = True
+    # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
+    # on the call's one row.
+    mixed_step = True
 
     linear_num_key_heads: int = 16
     linear_num_value_heads: int = 32

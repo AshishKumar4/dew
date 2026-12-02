@@ -41,11 +41,11 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.derivatives import portable_formed
 from dew.nn.flops import projection_flops, ssd_flops
-from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
+from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels.recurrence import Hooks, skip_added
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
-from dew.nn.linear import forked_scan, sequence_split
+from dew.nn.linear import forked_scan, held_call, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step
 from dew.nn.mixers.mamba2 import MambaRMSNormGated
@@ -393,7 +393,8 @@ class Mamba3(nn.Module):
     forks run whole (`dew.nn.linear.sequence_split`), and a training call is refused.
     """
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
     (`dew.batch.Forks`), each from the carry its parent leaves (`entered_mamba3`, `forked_scan`); no mask or
     bias, which a recurrence reading every earlier token of its document has no way to narrow."""
@@ -512,22 +513,22 @@ class Mamba3(nn.Module):
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
         batch, length, _ = x.shape
-        tokens = coordinates_of(call.metadata, batch, length)
+        # A server's mixed call runs its rows' scans apart, its projections and norm on its one row.
+        x, tokens, admitted = held_call(self, x, call, CARRIED[0])
         valid = tokens.valid
         if (shards := sequence_split(call.decode, tokens)) > 1:
             # A decode call and one over forks run whole (`sequence_split`); a training call's split is
             # refused.
             raise LayoutRefused(f"mamba3 runs a training sequence on one shard; this mesh splits it over "
                                 f"{shards}. Run it on a mesh with sequence=1.")
-        if valid is not None:
-            x = jnp.where(valid[:, :, None], x, 0)
         projected = self.in_proj(x)
         wide = at_least_fp32(projected.dtype)
         values, dt, A, B, C, lam, theta, z = self._operands(projected)
-        carried, cache = None, ()
+        rows = batch if admitted is None else admitted.rows
+        carried, cache, spec = None, (), {}
         if call.decode:
-            spec = self.cache_spec(batch)
-            for name, shape in zip(CARRIED, self._shapes(batch), strict=True):
+            spec = self.cache_spec(rows)
+            for name, shape in zip(CARRIED, self._shapes(rows), strict=True):
                 stated(spec, name, shape, wide)
             held = cache_variables(self, spec)
             cache = tuple(held[name] for name in CARRIED)
@@ -542,14 +543,28 @@ class Mamba3(nn.Module):
             start = Carried(*(jnp.zeros(shape, wide) for shape in self._shapes(batch)) if carried is None
                             else (leaf.astype(wide) for leaf in carried))
             out, carried, cache = forked_scan(values, forked_rule, tokens, start), None, ()
-        elif carried is not None and length == 1:
-            out, carried = step_mamba3(values[:, 0], dt[:, 0], A[:, 0], B[:, 0], C[:, 0], lam[:, 0],
-                                       theta[:, 0], carried, valid=None if valid is None else valid[:, 0],
-                                       begins=None if tokens.starts is None else tokens.starts[:, 0])
-            out = out[:, None]
         else:
-            out, carried = chunk_mamba3(values, dt, A, B, C, lam, theta, carried, starts=tokens.starts,
-                                        valid=valid, chunk_size=self.chunk_size)
+            starts = None if admitted else tokens.starts
+
+            def recur(operands, valid, carried):
+                # A decoding row's token stepped, a sequence's tokens chunked, from `carried` where held.
+                values, dt, A, B, C, lam, theta = operands
+                if carried is not None and values.shape[1] == 1:
+                    out, carried = step_mamba3(
+                        values[:, 0], dt[:, 0], A[:, 0], B[:, 0], C[:, 0], lam[:, 0], theta[:, 0], carried,
+                        valid=None if valid is None else valid[:, 0],
+                        begins=None if starts is None else starts[:, 0])
+                    return out[:, None], carried
+                return chunk_mamba3(values, dt, A, B, C, lam, theta, carried, starts=starts, valid=valid,
+                                    chunk_size=self.chunk_size)
+
+            operands = (values, dt, A, B, C, lam, theta)
+            if admitted is not None and carried is not None:
+                # Each carried leaf's statement, in the carry's order (`cache_spec`).
+                opened = jax.tree.unflatten(jax.tree.structure(carried), [spec[name] for name in CARRIED])
+                out, carried = admitted.held(recur, operands, valid, carried, opened)
+            else:
+                out, carried = recur(operands, valid, carried)
         if call.decode and carried is not None:
             # The scan's carry kept in the cache's dtype, as it always was.
             for name, variable, value in zip(CARRIED, cache, carried, strict=True):
@@ -587,6 +602,9 @@ class Mamba3Mixer(MixerBase):
     reads_forks = True
     # Its cached prefill resets its state at each packed document's start (`chunk_mamba3`'s `starts`).
     packed_cache = True
+    # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
+    # on the call's one row.
+    mixed_step = True
     draws_init_std = True
 
     expand: int = 2

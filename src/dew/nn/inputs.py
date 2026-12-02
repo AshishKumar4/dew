@@ -819,13 +819,17 @@ class Admitted:
     their weights once for the decoding rows and the prompts together.
     Unless `continuing`, every piece starts its row (the cursors are 0), and
     a piece's queries read its own keys rather than the row's whole cache.
-    Over a paged cache `tables` are the admitted rows' page tables.
+    Over a paged cache `tables` are the admitted rows' page tables. `keys`, where given, are each piece's
+    request's stochastic-rounding key data (`dew.nn.kv_cache.ROUNDING_KEYS`, `dew.sampling.text.
+    rounding_keys`): the key a piece that starts its row opens its row with, as its own prefill's cache
+    holds it; a continuing piece's row keeps its own.
     """
 
     slots: jax.Array
     cursors: jax.Array
     tables: jax.Array | None = None
     continuing: bool = struct.field(pytree_node=False, default=True)
+    keys: jax.Array | None = None
 
 
 MIXING = (*(field.name for field in dataclasses.fields(AttentionMetadata) if field.metadata.get(MIXES)),
