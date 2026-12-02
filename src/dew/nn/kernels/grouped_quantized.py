@@ -245,6 +245,9 @@ class _ScaledGmm(MosaicGmm):
         memory budgets admit a tile when we omit *only* the hook-span test. This diagnostic tile is
         never returned for execution. A storage-format or hardware refusal remains a capability error."""
         from .templates.gemm.locality import needs_whole_axes
+        if not self.tiled_hooks(ba):
+            # A grouped hook no fragment computes (`locality.admitted`): XLA's whole program runs it.
+            return self._unhooked_capable(ba, target)
         if not needs_whole_axes(ba.arguments['hooks']) or not self._capable(ba, target):
             return False
         tile = self._derived(ba, target, candidate=self.candidate)

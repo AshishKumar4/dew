@@ -113,6 +113,12 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         grouped call's whose launch hands none off (`HANDED_EPILOGUE`)."""
         return bool(ba.arguments.get('dense')) or not self.HANDED_EPILOGUE
 
+    def dense_hook_geometry(self, ba, config, target) -> bool:
+        """Whether `config`'s fragment spans every axis the call's hooks need whole: every one, for a
+        launch whose fragments run no hook program (CUTLASS's contract refuses one apart)."""
+        del ba, config, target
+        return True
+
     def tiled_hooks(self, ba) -> bool:
         """Whether every hook the launch binds runs as a fragment of its whole program (`locality`)."""
         hooks = ba.arguments['hooks']
