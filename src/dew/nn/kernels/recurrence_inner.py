@@ -497,7 +497,7 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
             # One compiled product body for the three edges of the lower triangular map.
             scaled = jax.lax.map(lambda operands: _scale_bands(*operands),
                                  (_stack_alike(a, b, c), jax.tree.map(_stack_alike, x, x, y)))
-            ax, bx, cy = (jax.tree.map(lambda leaf: leaf[i], scaled) for i in range(3))
+            ax, bx, cy = (jax.tree.map(lambda leaf, index=i: leaf[index], scaled) for i in range(3))
             next_x = _add_bands(ax, dx)
             next_y = _add_bands(_add_bands(bx, cy), dy)
             return (next_x, next_y), (next_x, next_y)
