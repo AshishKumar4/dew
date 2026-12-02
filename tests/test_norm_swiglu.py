@@ -38,6 +38,7 @@ pytestmark = pytest.mark.kernel
 def test_rocm_lowers_the_portable_silu_product_but_not_the_ptx_norm(platform):
     from jax.experimental.pallas import triton
 
+    from dew.nn.kernels.lowered import custom_calls
     from dew.nn.kernels.selection import KernelRefused
 
     device = jax.sharding.AbstractDevice('gfx942', None, platform, 'gfx942')
@@ -46,13 +47,13 @@ def test_rocm_lowers_the_portable_silu_product_but_not_the_ptx_norm(platform):
     scale = jax.ShapeDtypeStruct((128,), jnp.float32)
     with jax.sharding.use_abstract_mesh(mesh):
         with generation.chosen(rms_norm='pallas'), pytest.raises(KernelRefused) as exc:
-            norm_swiglu.rms_kernel('auto', rows, scale, rows.dtype, True)
+            norm_swiglu.rms_kernel('auto', rows, scale, rows.dtype, fp32_statistics=True)
         assert exc.value.first.code == 'capability'
         # A native AMD execution is not implied by the compiler frontend emitting this call.
         assert norm_swiglu.swiglu_kernel('auto', rows, rows) == 'xla'
         with generation.chosen(swiglu='pallas'):
             lowered = jax.jit(gated_product('swiglu')).trace(rows, rows).lower(lowering_platforms=('rocm',))
-        assert triton.CUSTOM_CALL_TARGET_NAME in lowered.as_text()
+        assert any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered))
 
 
 def evaluated(function, operands, seed):
