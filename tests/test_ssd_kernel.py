@@ -41,6 +41,7 @@ from contract_support import (
     cancelling_orbit,
     normal_float32,
 )
+from generation_support import COMPILES_FOR_TPU
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -660,3 +661,57 @@ def test_the_recurrence_matrix_holds_on_this_tpu():
     from gpu_flow import cells_of, run_cells
 
     run_cells(cells_of(recurrence_matrix.a_recurrences_training_step_on_a_tpu_is_on_par))
+
+
+@COMPILES_FOR_TPU
+def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_or_approx_exp():
+    """Both v5e TPU failure modes caught on CPU via compile-only libtpu (`compile_tpu_kernels`):
+    (1) `documents_as_selected` over rank-7 cancelling entry writes compiles within v5e's 16 MiB scoped VMEM
+    (entry writes materialized outside `ssd_forward`/`ssd_backward`, rows 12124, 12125);
+    (2) the packed fp32 rated scan (`v5e-rated scan-tpu-float32-packed`) compiles on v5e and its Mosaic TPU
+    kernels emit no approximate `math.exp` (decays use `precision.accurate_exp`, row 12126)."""
+    import base64
+    import json
+    import re
+
+    import kernel_compile
+    import recurrence_matrix
+    from fla_gdn_support import KernelCase
+    from jax.extend.mlir import ir
+
+    operands, seeded = levels_documents_draw(0)
+    entry_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), (operands, seeded))
+    records = kernel_compile.compile_tpu_kernels(
+        [KernelCase("v5e-forked-cancelling-entries",
+                    lambda: (_entry_arm(documents_as_selected), entry_shapes))],
+        "v5e")
+    assert kernel_compile.failures(records) == [], records
+
+    case = ("v5e", "rated scan", "tpu", "float32", "packed")
+    named = dict(zip(recurrence_matrix.AXES["recurrence_tpu"], case, strict=True))
+    drawn = recurrence_matrix._drawn(named, 0)
+    scan_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), drawn)
+    step = recurrence_matrix._step(named, "tpu")
+    scan_records = kernel_compile.compile_tpu_kernels(
+        [KernelCase("v5e-rated-scan-f32-packed", lambda: (step, scan_shapes))], "v5e")
+    assert kernel_compile.failures(scan_records) == [], scan_records
+
+    mesh = kernel_compile._tpu_device("v5e")
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    placed = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
+        if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, scan_shapes)
+    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        hlo = jax.jit(step).trace(*placed).lower().as_text()
+    kernels = 0
+    for match in re.finditer(r'backend_config = "([^"]+)"', hlo):
+        raw = match.group(1).replace(r"\22", '"').replace(r"\\", "\\")
+        body = json.loads(raw).get("custom_call_config", {}).get("body")
+        if not body:
+            continue
+        kernels += 1
+        with ir.Context() as context:
+            context.allow_unregistered_dialects = True
+            text = str(ir.Module.parse(base64.b64decode(body)))
+        assert "math.exp" not in text, "v5e SSD Mosaic kernel must use accurate_exp, not approximate math.exp"
+    assert kernels >= 2, kernels
