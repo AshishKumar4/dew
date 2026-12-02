@@ -747,6 +747,19 @@ def momentum_walk(mu, a, real, update, momentum, weights):
     survive (row 14199), an absent token's (`real` False) step the identity. The in-context memory's general
     path walks a chunk by it (`dew.nn.memory`), as Titans' form walks a mini-batch (`_titans`): one walk, one
     order of arithmetic."""
+    if mu is None and a is None:
+        # No moving-average or forget gate: on a real token M is its update, W its prefix
+        # added to W0. A padded token retains M as well as W, including before the first update.
+        axis = real.ndim - 1
+        shape = (*real.shape, *(1,) * (update.ndim - real.ndim))
+        live = real.reshape(shape)
+        steps = jnp.where(live, update, 0)
+        last = jax.lax.cummax(jnp.where(real, jnp.arange(real.shape[axis]), -1), axis=axis)
+        moved = jnp.take_along_axis(update, jnp.maximum(last, 0).reshape(shape), axis=axis)
+        moments = jnp.where((last >= 0).reshape(shape), moved, jnp.expand_dims(momentum, axis))
+        return moments, _prefix_added(axis, weights, steps)
+    mu = jnp.zeros((), update.dtype) if mu is None else mu
+    a = jnp.ones((), update.dtype) if a is None else a
     mu_eff = jnp.where(real, mu, jnp.ones((), mu.dtype))
     a_eff = jnp.where(real, a, jnp.ones((), a.dtype))
     c_eff = jnp.where(real, mu, jnp.zeros((), mu.dtype))
