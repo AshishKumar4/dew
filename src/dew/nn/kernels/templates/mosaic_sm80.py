@@ -178,12 +178,15 @@ def _pieces(pipeline: "Pipeline") -> int:
 
 def _block_pieces(pipeline: "Pipeline", name: str) -> int:
     """The most pieces, of `PIECES` or a power of two under it, a consumer's share of block `name`'s rows
-    splits into: each piece whole 8-row tiles, a multiple of a warpgroup's four warps' of them at the widest
-    swizzle (`tiled_copy_smem_gmem_layout`'s); 0 where none (a vector, a plain block)."""
+    splits into: each piece whole 8-row tiles, a multiple of a warpgroup's four warps' of them at the swizzle
+    its slot is staged at (`tiled_copy_smem_gmem_layout`'s); 0 where none (a vector, a plain block)."""
     shape, dtype = pipeline.blocks[name]
-    if len(shape) != 2 or pipeline.swizzles.get(name) == swizzling.UNSWIZZLED:
+    swizzle = pipeline.swizzles.get(name)
+    if len(shape) != 2 or swizzle == swizzling.UNSWIZZLED:
         return 0
-    across = max(1, shape[1] // swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES))
+    # The swizzle its slot is staged at (`_staging`), its row a tile's width.
+    swizzle = swizzling.copied_swizzle(shape, dtype) if swizzle is None else swizzle
+    across = max(1, shape[1] // swizzling.swizzle_columns(dtype, swizzle))
     share = shape[0] // pipeline.consumers
     count = PIECES
     while count and (share % (8 * count) or (share // count // 8 * across) % 4):
