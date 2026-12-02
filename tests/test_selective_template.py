@@ -800,7 +800,10 @@ def _blocked_plan():
     from dew.nn.kernels import tuning
 
     target = generation.gpu_target() if generation.backend() == 'gpu' else generation.interpreted_target()
-    tiles = selective.Tiles(selective.CHUNK, *selective.backward_plan(target), blocked=True)
+    # A pin bypasses cold spill certification. Leave the whole warpgroup register file available
+    # for the blocked replay's log and write words; both dtype binaries are compiled below.
+    positions, _ = selective.backward_plan(target)
+    tiles = selective.Tiles(selective.CHUNK, positions, 1, blocked=True)
     return tuning.pinned({selective.Selective: tiles})
 
 
