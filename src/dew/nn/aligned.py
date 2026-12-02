@@ -19,13 +19,7 @@ import numpy as np
 from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew.nn.derivatives import Protected, contracted, declared_tangent
-from dew.nn.float_bits import (
-    exact_power2,
-    float_bits,
-    split_bits,
-    two_factor_reach,
-    widened_exactly,
-)
+from dew.nn.float_bits import exact_power2, float_bits, split_bits, two_factor_reach, widened_exactly
 from dew.nn.precision import power2, two_product, two_sum
 
 Powers = Sequence[jax.Array | None] | None
