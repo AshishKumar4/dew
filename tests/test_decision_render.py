@@ -554,12 +554,18 @@ def test_a_long_state_cut_under_gpt2_stops_its_walk_where_its_proved_tokens_over
     each row of a long state encoded, about 47 s for 8,000 tokens)."""
     gpt2, walked = real_tokenizer("gpt2"), _Walked(str(tokenizer_files("gpt2")), local_files_only=True)
     encoded = [0]
-    for tokenizer in {id(encoder.tokenizer): encoder.tokenizer for encoder in (gpt2, walked)}.values():
-        def counted(*args, own=tokenizer._encode_plus, **kwargs):
+
+    def counting(own):
+        def counted(*args, **kwargs):
             encoded[0] += 1
             return own(*args, **kwargs)
 
-        monkeypatch.setattr(tokenizer, "_encode_plus", counted)
+        return counted
+
+    # Each text encoded, a row's whole (`offsets`) or a cut alone (`encode`), counted where it is read.
+    for encoder in (gpt2, walked):
+        monkeypatch.setattr(encoder, "encode", counting(encoder.encode))
+        monkeypatch.setattr(encoder, "offsets", counting(encoder.offsets))
     state = _PROSE * 16
     tokens = len(gpt2.encode(state, add_special_tokens=False))
     for segments, extra in (((Text("S:"), State(render="state")), 40),

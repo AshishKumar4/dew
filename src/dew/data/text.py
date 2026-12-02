@@ -345,7 +345,8 @@ def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
     from tokenizers import models
     from transformers import GPT2Tokenizer, PreTrainedTokenizerFast
 
-    if type(tokenizer) not in (PreTrainedTokenizerFast, GPT2Tokenizer):
+    if not isinstance(tokenizer, PreTrainedTokenizerFast) or type(tokenizer) not in (PreTrainedTokenizerFast,
+                                                                                      GPT2Tokenizer):
         return None
     backend = tokenizer.backend_tokenizer
     model = backend.model

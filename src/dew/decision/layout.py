@@ -1491,7 +1491,10 @@ class SegmentLayout(Layout):
         # copies' alone (row 11839: each row of a long state encoded); a chat template may trim the cut.
         bound = taken_back(encoder)
         proof = functools.cache(lambda: None if self._templated(encoder) else least_tokens(encoder))
-        fewest = functools.cache(lambda at: None if (least := proof()) is None else least(texts[at]))
+
+        @functools.cache
+        def fewest(at: int) -> Callable[[int, int], int] | None:
+            return None if (least := proof()) is None else least(texts[at])
 
         def inside(at: int, count: int) -> int:
             return 0 if (fewer := fewest(at)) is None else fewer(*span(at, count))
