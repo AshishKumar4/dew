@@ -50,7 +50,7 @@ class Emitted:
         """Each warpgroup's step of its walk, None for one walking nothing: its loops' steps (`Role.walks`)
         each at its share of the walk's steps (`segments`: a causal walk's tiles it sees whole, then its
         masked ones), else their mean, the walk's step wherever its loops step alike in it (a rotation's,
-        `mosaic.stepping`) and where its loops split one walk into parts that together take as many of its
+        `rings.stepping`) and where its loops split one walk into parts that together take as many of its
         steps' work as they mark (a pipelined walk's opening, steady and closing loops: the opening issuing a
         step ahead, the closing none); with `fixed` and `tiled` summed once a count, which every reading of
         the launch's work takes (`issued`, `paths`: `launch_work` reads it a unit at a time; Train 1520's

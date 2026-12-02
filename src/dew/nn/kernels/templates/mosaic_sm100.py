@@ -550,7 +550,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
                        ) -> tuple[C, tuple]:
         # The accumulators stay in tensor memory, out of the loops' carries: a step's products add onto them
         # but at the walk's first step, which a flag the loops carry tells. A loop's index is no step's
-        # counter where the walk takes a rotation of its ring a trip (`mosaic.stepping`: the rotation's), so
+        # counter where the walk takes a rotation of its ring a trip (`rings.stepping`: the rotation's), so
         # an index against the first step's counter restarted the sum at every rotation of a tile past the
         # first whose steps no rotation's end meets (a 576-deep product at four stages lost its second
         # tile's first three steps).
@@ -1305,7 +1305,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         for acc, value in zip(accumulators, initial, strict=True):
             plgpu.async_store_tmem(_tensor_memory(acc), self.zeros(acc.shape) if value is None else value)
         plgpu.commit_tmem()
-        carry = mosaic.looped(segments, start, accumulators)
+        carry = rings.looped(segments, start, accumulators)
         return carry, tuple(_read(_tensor_memory(acc)) for acc in accumulators)
 
     def _awaited(self, acc: Accumulator) -> Accumulator:
