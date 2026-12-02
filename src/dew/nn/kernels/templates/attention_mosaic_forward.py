@@ -219,6 +219,13 @@ def forward_products(family: mosaic.Family, tiles: Tiles, value_width: int, dtyp
     return base
 
 
+def ring_stages(family: mosaic.Family, tiles: Tiles, keys: int) -> int:
+    """Slots for this walk's reachable keys. A placed issuer needs its ahead slots even for one step;
+    the producer loads only the steps in its reach, not an extra tile for the second slot."""
+    floor = mosaic.ahead_stages(declared(ahead=True)) if family.places_on_role else 1
+    return min(tiles.stages, max(floor, -(-keys // tiles.block_k)))
+
+
 def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *, stages: int,
                  peaks: bool = False, parts: int = 1, coded: bool = False, scaled: bool = False,
                  training: bool = False, tmem_columns: int | None = None) -> bool:
@@ -773,23 +780,23 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     # The padded query stays unscaled until `_rewalked` decides per launch (plain or natural rewalk, which
     # may switch families) whether its consumers take the power in their stage (`powered_in_kernel`) or
     # XLA multiplies before the launch (row 5274).
-    call = padded_call(query, key, value, spans, hooks, tiles.key_multiple, table, by_position=True,
-                       query_block=tiles.query_multiple, widths=head_width)
     weights = query.dtype if scales is not None else value.dtype
     spec, taken = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
                               width=query.shape[3], scale=scale, natural=natural, score_mod=hooks.score.fn,
                               subtracted=subtracted, excluded=spans.excluded,
                               # A quantized model's codes and values, each at most 127, sum far within fp32.
                               headroom=scaled and hooks.rounds is None and algebra.headroom(weights),
-                              initial=hooks.initial is not None,
-                              queries=(call.queries if call.query.shape[1] > call.queries or call.per_span > 1
-                                       else None),
-                              rounds=hooks.rounds,
+                              initial=hooks.initial is not None, rounds=hooks.rounds,
                               dropped=1.0 if hooks.drop is None else hooks.drop.bound,
                               # Its sums hold the reach: no state beside a walk of no headroom (`refused`).
                               units=sums_units(hooks.drop, headroom=algebra.headroom(weights),
                                                initial=hooks.initial is not None),
                               largest=algebra.largest_of(weights, hooks))
+    geometry = tiles if spec.reaches else tiles.main_walk()
+    call = padded_call(query, key, value, spans, hooks, geometry.key_multiple, table, by_position=True,
+                       query_block=geometry.query_multiple, widths=head_width)
+    if call.query.shape[1] > call.queries or call.per_span > 1:
+        spec = dataclasses.replace(spec, queries=call.queries)
     operands = tuple(_columns(array, unit) for array in (call.query, call.key, call.value))
     hooked = _hooked_of(hooks, call, unit)
     if scales is not None:
@@ -1538,6 +1545,7 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     walked_initial(hooks.initial)
     if tiles.columns is not None or hooks.output.fn is not None:
         raise ValueError("the certify form walks one block of the value columns, no output hook")
+    tiles = tiles.main_walk()
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
@@ -2079,13 +2087,13 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
                 value_width: int, dtype, *, splits: int, peaks: bool, parts: int, training: bool,
                 value_columns: int | None = None, tmem_columns: int | None = None,
                 block_plan: BlockPlan | None = None) -> _Program:
-    """A launch's program (`_Program`) of `steps` key tiles: no more ring stages than them (a slot past them
-    would load past the keys), and its keys read a step ahead where it issues its logits so
+    """A launch's program (`_Program`) over its `steps` stored tiles, with ring slots for the logical keys
+    this walk can reach (`ring_stages`) and its keys read a step ahead where it issues its logits so
     (`logits_ahead`). Such a program's consumers take no turns on the tensor cores (FlashAttention 3's
     ping-pong, one's softmax under the other's products), which would only serialize two consumers each
     running its next logits under its own softmax (nvgpu-lean's model of the 4B call: S ahead with turns
     12% slower than without either, row 5368)."""
-    stages = min(tiles.stages, steps)
+    stages = ring_stages(family, tiles, spec.keys)
     ahead = logits_ahead(family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
                          coded=_codes_of(key, read.hooked.scales) is not None, scaled=spec.headroom,
                          training=training, tmem_columns=tmem_columns)

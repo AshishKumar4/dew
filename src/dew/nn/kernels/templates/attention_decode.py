@@ -369,7 +369,8 @@ def launch_programs(rows: jax.Array, config: attention_mosaic.Tiles) -> int:
     within its programs' rows (`MosaicForward.parts`, `_extents`' batch its rows less their parts), no
     program of their own (counted as one each, an fp32 step of 8 rows of 8 key heads, 64 programs, filled
     an H100's 132 on paper and walked its keys whole, 2026-11-26 audit)."""
-    return rows.shape[0] * rows.shape[2] * math.ceil(rows.shape[1] / (config.consumers * config.block_q))
+    padded = axes.whole(max(rows.shape[1], 1), config.query_multiple)
+    return rows.shape[0] * rows.shape[2] * (padded // (config.consumers * config.block_q))
 
 
 def _merge_seconds(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,

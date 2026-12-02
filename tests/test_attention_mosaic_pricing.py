@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from generation_support import INTERPRETS
 from jax._src.state import types as state_types
 from test_attention_mosaic import FED, FORM_WIDTHS, WGMMA, _backward_call, _pinned
 
@@ -204,4 +205,45 @@ def test_a_full_forwards_three_consumer_step_is_counted_at_its_whole_tiles():
 
     three = integers(attention_mosaic.Tiles(64, 128, 4, 3, family=WGMMA))
     assert three < 2 * integers(attention_mosaic.Tiles(64, 64, 4, 2, family=WGMMA)), three
+
+
+@INTERPRETS
+@pytest.mark.parametrize("kept", list(template.Kept))
+def test_a_rewalk_on_fewer_consumers_reads_the_last_query_and_its_own_keys(kept):
+    """Row 129 is in a third consumer's tile but requires a second two-consumer group on the rewalk."""
+    queries, keys = 129, 193
+    q = jnp.zeros((1, queries, 4, 64), jnp.bfloat16).at[:, -1, :, 0].set(2**20)
+    k = jnp.zeros((1, keys, 2, 64), q.dtype).at[..., 0].set(1).at[:, -1, :, 0].set(2)
+    heads = jnp.asarray([1, 2], q.dtype)[:, None]
+    v = jnp.broadcast_to(heads, k.shape).at[:, 64:].multiply(8).at[:, -1].set(-4 * heads)
+    qids = jnp.ones((1, queries), jnp.int32).at[:, -1].set(2)
+    kids = jnp.ones((1, keys), jnp.int32).at[:, 64:].set(2)
+    spans = template.KeySpans(jnp.zeros_like(qids), jnp.full_like(qids, keys), qids, kids, keys)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 3, family=WGMMA, relaunch_k=64, relaunch_consumers=2)
+    with generation.assumed("sm90", interpreted=True), _pinned(tiles):
+        result = attention_mosaic.forward(q, k, v, spans, residuals=kept, interpret=True)
+    out = result if kept is template.Kept.NONE else result[0]
+    expected = jnp.broadcast_to(jnp.repeat(heads, 2, axis=0), q.shape).at[:, -1].multiply(-4)
+    np.testing.assert_array_equal(out, expected)
+    if kept is not template.Kept.NONE:
+        _, maximum, total, anchors, split = result
+        assert maximum.shape == total.shape == anchors.shape == (1, 4, queries)
+        assert split.others.shape == (1, 4, queries, 64)
+        np.testing.assert_array_equal(total[0, :, -1], 1)
+
+
+@INTERPRETS
+def test_a_split_plans_the_query_grid_shared_with_its_rewalk():
+    from dew.nn.kernels.templates import attention_decode, emission
+
+    config = attention_mosaic.Tiles(64, 64, 2, 3, family=WGMMA, relaunch_k=64, relaunch_consumers=2)
+    rows = jax.ShapeDtypeStruct((1, 129, 2, 64), jnp.float16)
+    keys = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.float16)
+    spans = template.spans(129, 256, 1)
+    with generation.assumed("sm90"), _pinned(config):
+        traced = jax.make_jaxpr(lambda q, k, v: attention_mosaic.forward(
+            q, k, v, spans, splits=2))(rows, keys, keys)
+    main, = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive in programs.NATIVE_KERNELS
+             and "attention_forward__" in str(eq.params.get("name"))]
+    assert emission.launch_programs(main) == 2 * attention_decode.launch_programs(rows, config)
 

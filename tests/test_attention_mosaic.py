@@ -2008,31 +2008,6 @@ def test_the_forward_on_three_consumers_holds_check_1_interpreted(call, training
 
 
 @INTERPRETS
-@pytest.mark.parametrize("kept", list(template.Kept))
-def test_a_rewalk_on_fewer_consumers_reads_the_last_query_and_its_own_keys(kept):
-    """Row 129 is in a third consumer's tile but requires a second two-consumer group on the rewalk."""
-    queries, keys = 129, 193
-    q = jnp.zeros((1, queries, 4, 64), jnp.bfloat16).at[:, -1, :, 0].set(2**20)
-    k = jnp.zeros((1, keys, 2, 64), q.dtype).at[..., 0].set(1).at[:, -1, :, 0].set(2)
-    heads = jnp.asarray([1, 2], q.dtype)[:, None]
-    v = jnp.broadcast_to(heads, k.shape).at[:, 64:].multiply(8).at[:, -1].set(-4 * heads)
-    qids = jnp.ones((1, queries), jnp.int32).at[:, -1].set(2)
-    kids = jnp.ones((1, keys), jnp.int32).at[:, 64:].set(2)
-    spans = template.KeySpans(jnp.zeros_like(qids), jnp.full_like(qids, keys), qids, kids, keys)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 3, family=WGMMA, relaunch_k=64, relaunch_consumers=2)
-    with _device_at(True, "sm90"), _pinned(tiles):
-        result = attention_mosaic.forward(q, k, v, spans, residuals=kept, interpret=True)
-    out = result if kept is template.Kept.NONE else result[0]
-    expected = jnp.broadcast_to(jnp.repeat(heads, 2, axis=0), q.shape).at[:, -1].multiply(-4)
-    np.testing.assert_array_equal(out, expected)
-    if kept is not template.Kept.NONE:
-        _, maximum, total, anchors, split = result
-        assert maximum.shape == total.shape == anchors.shape == (1, 4, queries)
-        assert split.others.shape == (1, 4, queries, 64)
-        np.testing.assert_array_equal(total[0, :, -1], 1)
-
-
-@INTERPRETS
 @pytest.mark.parametrize(("width", "training"), [(64, template.Kept.NONE), (64, template.Kept.SPLIT),
                                                  (256, template.Kept.SPLIT)],
                          ids=["plain", "training", "training-256"])
