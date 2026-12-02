@@ -42,7 +42,7 @@ HEAD_AXES: dict[str, LogicalAxes] = {"lm_head": ("embed", "vocab"), "head_bias":
 def build(decoder: CausalTransformer, projections) -> None:
     """The head's modules past the final norm, which the decoder's setup builds: `lm_head` where the
     embeddings are not tied, the continuum levels, the head transform's map and norm, and the head bias."""
-    if not decoder.tie_embeddings:
+    if not decoder.tie_embeddings and decoder.vocab_head:
         decoder.lm_head = Dense(
             features=projections['lm_head'][1], use_bias=False, dtype=at_least_fp32(decoder.dtype),
             precision=decoder.precision,
@@ -113,9 +113,21 @@ def head_scores(decoder: CausalTransformer, x) -> jax.Array:
     return _scored_logits(decoder, x)[0]
 
 
+HEADLESS = ("this decoder keeps no vocabulary head (its release reads its final states by a readout of its "
+            "own, `CausalTransformer.vocab_head`): it scores no vocabulary")
+"""Why a decoder keeping no vocabulary head scores none, generates nothing and is written in no format."""
+
+
+def _headed(decoder: CausalTransformer) -> None:
+    """Refuse a decoder keeping no vocabulary head (`vocab_head`) whatever reads one."""
+    if not decoder.vocab_head:
+        raise ValueError(HEADLESS)
+
+
 def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]:
     """The head's scores of `x` with its gains and bias, before the cap, and the dtype its product
     computed in."""
+    _headed(decoder)
     # A stream-width transform reads the final states before `project_out` takes them to the table's.
     if decoder.head_transform is not None:
         x = decoder.head_norm(ungated_activation(decoder.head_transform, decoder.head_dense(x)))
@@ -160,10 +172,13 @@ def _scored_alone(decoder: CausalTransformer) -> bool:
 
 def output_table(decoder: CausalTransformer) -> OutputTable | None:
     """Return the head as the matrix `logits_from_hidden` contracts, read from the bound variables
-    (`head_table`). None where no matrix alone is the head: past a `head_transform` or a continuum
+    (`head_table`). None where no matrix alone is the head: no head (`vocab_head`), past a `head_transform`
+    or a continuum
     level, or where `lm_head`'s or `project_out`'s parameters are not its kernel alone: `dew.lora`'s
     factors beside it, which its interceptor adds, or no kernel, a frozen FP8 layer's; or where it serves a
     packed ternary kernel (`dense.packed_ternary`)."""
+    if not decoder.vocab_head:
+        return None
     layers = [*([] if decoder.tie_embeddings else [decoder.lm_head]),
               *([] if decoder.embedding_features is None else [decoder.project_out])]
     if (decoder.head_transform is not None or decoder.continuum is not None
@@ -177,6 +192,7 @@ def vocabulary_rows(decoder: CausalTransformer) -> jax.Array:
     """Each vocabulary token's `[features]` row of the head (`OutputTable.rows`) where no exact
     table is: past a `head_transform` the matrix's, with an adapter on the head as it updates them
     (`applied_kernel`), and past an embedding's own width in the stream's, through `project_out`."""
+    _headed(decoder)
     table = head_table(decoder)
     rows = table.rows()
     return rows if table.projection is None else rows @ table.projection.kernel.T.astype(rows.dtype)

@@ -920,14 +920,29 @@ def translate_family_config(hf_config: Mapping[str, object],
 
 
 def modeling_overrides(source: Mapping[str, object], config: DecoderFields, used: set[str]) -> None:
-    """Apply the source's per-kind attention overrides without replacing its other mixer fields.
-    Recurrent kinds retain their causal recurrence; a block-bidirectional override needs attention."""
+    """Apply the source's overrides: per-kind attention without replacing its other mixer fields (recurrent
+    kinds retain their causal recurrence; a block-bidirectional override needs attention), a loop its
+    release runs (`loop`, a `Loop` record, built to be checked), and `head: "none"` for a release whose
+    checkpoint keeps no vocabulary head (`CausalTransformer.vocab_head`), which a decision release's readout
+    replaces (`dew.decision.glide_source`)."""
     if "modeling_overrides" not in source:
         return
     used.add("modeling_overrides")
     overrides = _records.record(source["modeling_overrides"], "modeling_overrides")
-    if set(overrides) - {"attention"}:
-        refuse("modeling_overrides", "only its attention record is supported")
+    if set(overrides) - {"attention", "loop", "head"}:
+        refuse("modeling_overrides", "only its attention, loop and head records are supported")
+    if "loop" in overrides:
+        if config.get("loop") is not None:
+            refuse("modeling_overrides.loop", "the decoder runs a loop of its own already")
+        from dew.nn.backbones.decoder_stack import Loop
+
+        held = _records.record(overrides["loop"], "modeling_overrides.loop")
+        from_record(Loop, held)
+        config["loop"] = dict(held)
+    if "head" in overrides:
+        if overrides["head"] != "none":
+            refuse(f"head override {overrides['head']!r}", "a release states none, a decoder keeping no head")
+        config["vocab_head"] = False
     attention = _records.record(overrides.get("attention", {}), "modeling_overrides.attention")
     kinds = kinds_of(config)
     declared = config.get("layer_types")
