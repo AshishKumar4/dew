@@ -2105,11 +2105,7 @@ class StepPhases(Forwarding):
         """Phase `phase`'s reader, read from here on, the one read before it closed: the corpora the phase
         before left that it reads on carried into it (`carry`; a restore's own position holds them)."""
         if phase != self._current:
-            if self._current is not None:
-                closing = self._readers.pop(self._current)
-                self._carry_from(self._current, closing)
-                if isinstance(closing, Closeable):
-                    closing.close()
+            self._left()
             self._source, self._current = self._reader(phase), phase
             if carry:
                 self._carry_into(phase, self._source)
@@ -2117,6 +2113,22 @@ class StepPhases(Forwarding):
             self._opened(phase)
         assert self._source is not None
         return self._source
+
+    def _left(self, *, carry: bool = True) -> None:
+        """The phase it reads left, its reader closed: the corpora it shares carried on from the draws the run
+        trained (`_carry_from`) where it `carry`, and not where a restore's position holds them."""
+        if self._current is not None:
+            closing = self._readers.pop(self._current)
+            if carry:
+                self._carry_from(self._current, closing)
+            if isinstance(closing, Closeable):
+                closing.close()
+        self._current, self._source = None, None
+
+    def _unread(self, phase: int) -> bool:
+        """Whether phase `phase` is one the run ended the one before at and has read nothing of (a token
+        schedule's, at the step whose commit opened it), which no reader of it need be opened to save."""
+        return bool(phase) and phase != self._current and self._steps == self._ends[phase - 1]
 
     def __next__(self) -> Batch:
         phase = phase_at(self._ends, self._steps)
@@ -2195,10 +2207,17 @@ class StepPhases(Forwarding):
 
     def get_state(self) -> bytes:
         phase = self._phase()
-        stream = self._stream(phase)
-        if not isinstance(stream, Checkpointable):
-            raise TypeError(f"phase {phase}'s stream keeps no position")
-        own = stream.get_state()
+        # A phase the run has read nothing of yet holds no position of its own: the phases before it, left
+        # and their corpora carried, are the whole of it, and it opens as the reader that reads it is written.
+        unread = self._unread(phase)
+        if unread:
+            self._left()
+            own = None
+        else:
+            stream = self._stream(phase)
+            if not isinstance(stream, Checkpointable):
+                raise TypeError(f"phase {phase}'s stream keeps no position")
+            own = stream.get_state()
         from dew.data.mixing import Left
 
         carried = {corpus: [to_record(left, Left) for left in held] for corpus, held in self._carried.items()}
@@ -2212,9 +2231,9 @@ class StepPhases(Forwarding):
         tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
         return json.dumps({_position.STEP_PHASES: {
             "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
-            "identities": [self._identity(index) for index in range(phase + 1)],
-            "position": base64.b64encode(own if isinstance(own, bytes)
-                                         else json.dumps(own).encode()).decode(),
+            "identities": [self._identity(index) for index in range(phase + (not unread))],
+            "position": None if own is None else base64.b64encode(
+                own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
             "encoded": isinstance(own, bytes)}}).encode()
 
     def restarted(self, steps: int) -> bytes:
@@ -2233,9 +2252,12 @@ class StepPhases(Forwarding):
         from dew.data.plan import saved_identity, saved_version
 
         identities = [saved_identity(held) for held in strings(saved["identities"], "saved phase identities")]
-        own = base64.b64decode(text(saved["position"], "the saved phase's position"))
-        # The plan version its phase's own reader recorded, which its identities describe their steps by.
-        version = saved_version(_position.saved_plan(own))
+        # The phase's own reader's position, none for a phase the run had read nothing of (`get_state`).
+        own = (None if saved["position"] is None
+               else base64.b64decode(text(saved["position"], "the saved phase's position")))
+        # The plan version its phase's own reader recorded, which its identities describe their steps by; this
+        # Dew's where it recorded none, as no reader of an unread phase did.
+        version = None if own is None else saved_version(_position.saved_plan(own))
         steps = integer(saved["steps"], "the saved steps")
         tokens = list(listed(saved.get("tokens", []), "saved phase tokens", read=integer,
                              what="a list of committed tokens"))
@@ -2276,23 +2298,19 @@ class StepPhases(Forwarding):
                 case _:
                     raise ValueError(f"a phase's trained draws are a mix read, a member and its frontier, "
                                      f"got {entry!r}")
-        if self._current is not None and self._current != phase:
-            # The phase it read until now, left without carrying: the saved position holds what it carries.
-            closing = self._readers.pop(self._current)
-            if isinstance(closing, Closeable):
-                closing.close()
-            self._current, self._source = None, None
-        # A phase the run ended the one before at and read nothing of yet (a token schedule's, saved at the
-        # step whose commit opened it) opens as this run writes it, the corpora it carries carried into it:
-        # its reader's saved start binds nothing a resume holds the run to, the phases before it everything.
-        unread = bool(phase) and steps == self._ends[phase - 1]
-        stream = self._stream(phase, carry=unread)
+        if own is None or (self._current is not None and self._current != phase):
+            # The phase it read until now, left without carrying: the saved position holds what it carries. A
+            # phase the run read nothing of opens as this run writes it, where it next reads (`__next__`), the
+            # corpora it carries carried into it: the phases before it are all a resume holds the run to.
+            self._left(carry=False)
+        self._steps = steps
+        if own is None:
+            return
+        stream = self._stream(phase, carry=False)
         if not isinstance(stream, Checkpointable):
             raise TypeError(f"phase {phase}'s stream keeps no position")
-        if not unread:
-            encoded = boolean(saved["encoded"], "the saved position's encoding")
-            stream.set_state(own if encoded else json.loads(own))
-        self._steps = steps
+        encoded = boolean(saved["encoded"], "the saved position's encoding")
+        stream.set_state(own if encoded else json.loads(own))
 
     def _held_ends(self, ends: list[int], steps: int, tokens: list[int]) -> list[int | None]:
         """The ends a restore of a position that finished phases at `ends`, in steps, having read `steps`,
