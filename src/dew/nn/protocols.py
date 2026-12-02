@@ -1561,3 +1561,11 @@ class Adapted(Protocol):
 
     _dew_lora_interceptor: ClassVar[Interceptor]
     _dew_lora_bound: ClassVar[_Bound]
+
+    @staticmethod
+    def _dew_layer_tree(variables: VariableDict) -> VariableDict:
+        """The adapted store a layer at a time with every group apart, its base's own tree (`model_tree`),
+        each factor beside its layer's projection: what a pass that calls the model's modules directly and
+        writes a tree of its own reads (a quantization's annotation, `dew.quantization`, whose rules name
+        each projection)."""
+        ...
