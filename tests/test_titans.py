@@ -1026,6 +1026,24 @@ def test_titans_momentum_walk_keeps_cancelling_entering_pair_finite():
     np.testing.assert_array_equal(np.asarray(final_mom[0, 0, 0]), [a, 0.0])
 
 
+def test_ungated_momentum_holds_the_last_real_update_through_padding():
+    # Starting gaps retain the entering momentum, internal gaps retain the most recent real update.
+    real = jnp.array([[False, True, False, True], [False, False, False, False]])
+    update = jnp.arange(8, dtype=jnp.float32).reshape(2, 4, 1)
+    m0 = jnp.array([[7.], [9.]])
+    w0 = jnp.array([[3.], [-1.]])
+    def run(update, m, w):
+        return recurrence_inner.momentum_walk(None, None, real, update, m, w)
+
+    (moments, weights), pull = jax.vjp(run, update, m0, w0)
+    np.testing.assert_array_equal(moments[..., 0], [[7, 1, 1, 3], [9, 9, 9, 9]])
+    np.testing.assert_array_equal(weights[..., 0], [[3, 4, 4, 7], [-1, -1, -1, -1]])
+    du, dm, dw = pull((jnp.ones_like(moments), jnp.ones_like(weights)))
+    np.testing.assert_array_equal(du[..., 0], [[0, 5, 0, 2], [0, 0, 0, 0]])
+    np.testing.assert_array_equal(dm[:, 0], [1, 4])
+    np.testing.assert_array_equal(dw[:, 0], [4, 4])
+
+
 def test_momentum_keeps_both_low_words_while_large_terms_cancel():
     """The small band's residual survives while the large band holds a separate value."""
     large, middle, small = 2.0 ** 126, 2.0 ** 40, 2.0 ** -30
