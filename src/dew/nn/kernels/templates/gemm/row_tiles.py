@@ -130,11 +130,10 @@ def grouped_table(group_sizes: jax.Array, m: int, row_tile: int, first: jax.Arra
     `m` padded rows at `row_tile`-row tiles. A group's tiles start at its first row (rounded down to the
     `unit` rows its family's copies start at, `row_unit`), whole tiles after it, as CUTLASS's grouped GEMM
     tiles each group: a group of up to a tile's rows reads its matrix once, where tiles on the product's own
-    row grid read it once a tile the group touches (two for most of Kimi Linear's 128-row experts at 128-row
-    tiles). Each entry is one masked sum over the groups, its group's terms alone, so XLA forms the table in
-    as few kernels as its sums nest: where every row lies in one tile (`m <= row_tile`: a decode step's),
-    a group's one tile is its own slot and each column a sum of the sizes, one reduction (`_one_tile`);
-    else its tiles are packed in the groups' order, the slots each group starts at a prefix sum of the
+    projection's). When every row lies in one tile, each group's slot is fixed: the start and end
+    come from a single running sum of the sizes (`_one_tile`). Otherwise its tiles are packed in
+    group order, the slots starting at a prefix sum of the tiles before it (`_packed`). Upstream's
+    `GroupInfo.create` walked every group's length in every
     tiles before it, three (`_packed`). Upstream's `GroupInfo.create` walked every group's length in every
     tile, unrolled: at 129 groups (Qwen3's 128 experts and the unrouted rows) two thirds of a down
     projection's instructions, and its global loads a third of its stalls (NCU-full); XLA's table with an
@@ -149,25 +148,15 @@ def grouped_table(group_sizes: jax.Array, m: int, row_tile: int, first: jax.Arra
 
 
 def _one_tile(sizes: jax.Array, m: int, first: jax.Array) -> jax.Array:
-    """`grouped_table`'s where every routed row lies in one row tile: each group's one tile at the group's
-    own slot, then the unrouted rows' (to `m`, whose tile stores zeros), its first row its group's (rounded
-    down by its reader), each column `TileGroup`'s summed over the sizes, `[groups + 1, 5]`: zeros where a
-    group routes no row; the unrouted rows' none where the sizes reach `m` (its end at or before its start,
-    which its reader takes as no rows)."""
-    groups = sizes.shape[0]
-    slot = jnp.arange(groups + 1, dtype=jnp.int32)[:, None, None]
-    term = jnp.arange(groups, dtype=jnp.int32)[None, None, :]
-    column = jnp.arange(len(TileGroup._fields), dtype=jnp.int32)[None, :, None]
-    unrouted = slot == groups
-    held = jnp.concatenate([sizes, jnp.zeros((1,), jnp.int32)])[:, None, None]
-    before = jnp.where(term < slot, sizes[None, None, :], 0)
-    once = jnp.where(term == 0, 1, 0)
-    through = before + jnp.where(term == slot, sizes[None, None, :], 0)
-    terms = _columned(column, TileGroup(
-        group=slot * once, block_start=before, group_start=before,
-        group_end=jnp.where(unrouted, m * once, through),
-        matrix=(jnp.minimum(slot, groups - 1) + first) * once))
-    return jnp.sum(jnp.where((held > 0) | unrouted, terms, 0), axis=2, dtype=jnp.int32)
+    """One slot per group plus the tail. Empty group slots stay zero, but the final slot always
+    describes the tail, even if the groups cover all rows and its interval is empty."""
+    through = lax.cumsum(sizes)
+    starts = jnp.concatenate((jnp.zeros((1,), sizes.dtype), through))
+    ends = jnp.concatenate((through, jnp.asarray([m], sizes.dtype)))
+    slots = jnp.arange(sizes.shape[0] + 1, dtype=jnp.int32)
+    active = jnp.concatenate((sizes > 0, jnp.ones((1,), jnp.bool_)))
+    entries = TileGroup(slots, starts, starts, ends, first + jnp.minimum(slots, sizes.shape[0] - 1))
+    return jnp.where(active[:, None], tables.packed(entries), 0)
 
 
 def _packed(sizes: jax.Array, m: int, tile: int, tiles: int, unit: int, first: jax.Array) -> jax.Array:
