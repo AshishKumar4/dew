@@ -9,7 +9,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from jax.core import ShapedArray
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import mosaic, resources, swizzling
@@ -24,6 +23,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     bundle_of,
     dq_shared,
     forward_block_plan,
+    peak_hook_tiles,
     powered_in_kernel,
     query_swizzle,
     scopes_products,
@@ -141,20 +141,23 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
     """Wide (>128) inference epilogue's live registers (chunked, or whole-width finish + masked preserve):
     beside the sums carried, a chunk's quotient fp32 and, where its 16-bit output settles its overflow
     midpoint in registers unhooked (`algebra.settled_store`, `midpoint_settled`), the settle's compared
-    operand, its select written over the quotient; the chunk in its output's dtype; and a pointwise output
-    hook's tiles past its input at its chunk (the plan's `tile_dtypes`). A third fp32 tile priced an A100's
-    and an A10's one launch 256 wide 284 where ptxas held it spill-free at 255 under no hook, a causal mask
-    and a softcap alike, at 64 x 16 to 64 x 64 on an A100 and 64 x 32 on an A10 (probe oa6-epi, row 6216)."""
+    operand, its select written over the quotient; its store narrowed to the output dtype; or the peak live
+    tiles during a pointwise hook, including its quotient and sides, not in addition to them. A third fp32
+    tile priced an A100's and an A10's one launch 256 wide 284 where ptxas held it spill-free at 255 under
+    no hook, a causal mask and a softcap alike (probe oa6-epi, row 6216)."""
     if residuals or not family.budgets_registers or family.places_on_role or value_width <= 128:
         return 0
     block = plan or BlockPlan(split=False, out_dtype=None, output_hook=False)
     ed = dtype if block.out_dtype is None else block.out_dtype
     w = block.epilogue_chunk(family, value_width, dtype, training=residuals, masked=masked) or value_width
     r, live = family.row_registers(block_q, jnp.float32), resources.live_registers
-    hooked = [(block_q, w, jnp.dtype(kept)) for kept in block.tile_dtypes] if block.pointwise else []
+    hooked = peak_hook_tiles(block.program.jaxpr, (block_q, value_width), chunk=w) if block.pointwise else ()
     settles = jnp.dtype(ed).itemsize == 2 and not block.output_hook
-    finished = [(block_q, w, jnp.float32)] * (2 if settles else 1) + [(block_q, w, ed)]
-    fin = live(family, carried, finished + hooked) + 2 * r
+    hook_dtype = block.program.out_avals[0].dtype if block.pointwise else jnp.float32
+    finished = [(block_q, w, hook_dtype)] * (2 if settles else 1)
+    if not block.pointwise or ed != hook_dtype:
+        finished.append((block_q, w, ed))
+    fin = live(family, carried, finished, hooked) + 2 * r
     return max(fin, live(family, [], [(block_q, value_width, ed)] * 2) + r) if masked else fin
 
 
@@ -435,10 +438,8 @@ class ForwardRegisters:
     out_dtype: Any = None
     has_output_mod: bool = False
     output: tuple | None = None
-    """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)` (`MosaicForward`'s), whose
-    program at each candidate's own output tile decides and prices its epilogue
-    (`forward_block_plan`'s `tile_dtypes`, as the walk replays it there, `BlockPlan.sliced`); None where it
-    has none."""
+    """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)`: each candidate prices
+    its own output program on the chunk its epilogue replays (`BlockPlan.sliced`)."""
 
     def at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool = False,
            columns: int | None = None, masked: bool = False) -> int | None:
@@ -479,20 +480,13 @@ class ForwardRegisters:
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
                        kinds: tuple[Kind, ...], dtypes: tuple[str, ...]) -> int:
     """The registers a consumer's query prologue holds before its walk
-    (`attention_mosaic_forward._prologued`): every tile its traced program makes at a query tile of
-    `block_q` rows `width` wide in `dtype`, the tile it reads and its parameters' among them, priced live at
-    once, its program's order being ptxas's (a light prologue's live tiles alone priced the 4B call's
-    inference forward's natural rewalk within a B200 consumer's 240 registers, which spilled 48 bytes,
-    et-a6-h; Qwen3's QK-norm and RoPE at 64 x 256 held more at every config, et-a6-d)."""
+    (`attention_mosaic_forward._prologued`): the peak overlapping tiles of `block_q` rows, each at the
+    width and dtype of its own value, including the positions and the prologue's parameters."""
     params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else (block_q, width), kept)
               for kind, kept in zip(kinds, dtypes, strict=True)]
     closed = jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
                                   jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
-    values = [var.aval for var in (*closed.jaxpr.invars,
-                                   *(var for equation in closed.jaxpr.eqns for var in equation.outvars))]
-    tiles = [(aval.shape[0], aval.shape[1], aval.dtype) for aval in values
-             if isinstance(aval, ShapedArray) and len(aval.shape) == 2 and aval.shape[0] == block_q]
-    return resources.live_registers(family, [], tiles)
+    return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None)))
 
 
 DQ_ROWS = 7
