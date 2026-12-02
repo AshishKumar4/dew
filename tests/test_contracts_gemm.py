@@ -814,6 +814,24 @@ def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probabili
     assert still[0, 0] != 0, still
 
 
+def test_a_softmaxs_second_derivative_keeps_a_small_direction_beside_large_ones_that_vanish():
+    """A softmax at four equal logits differentiated along `[1, -1, 0, 0]` and along `[2^-40, 0, 2^127,
+    -2^127]`, whose large entries meet no change of the first direction: `[2^-43, 0, -2^-44, -2^-44]`, bit
+    for bit, the small entry's share, where the large ones' binade flushed it and left zero."""
+    from dew.nn import categorical
+
+    logits = jnp.zeros((1, 4), jnp.float32)
+    moving = jnp.asarray([[1.0, -1.0, 0.0, 0.0]], jnp.float32)
+    along = jnp.asarray([[2.0 ** -40, 0.0, 2.0 ** 127, -(2.0 ** 127)]], jnp.float32)
+
+    def tangent(z):
+        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
+
+    second = jax.jit(lambda z: jax.jvp(tangent, (z,), (along,))[1])(logits)
+    np.testing.assert_array_equal(np.asarray(second),
+                                  np.float32([[2.0 ** -43, 0.0, -(2.0 ** -44), -(2.0 ** -44)]]))
+
+
 def test_a_softmaxs_tangent_differentiated_in_its_direction_keeps_its_logits_derivative():
     """`probabilities`' tangent at logits `[0, -1]` differentiated in its direction along `C = [-3 2^126, 3
     2^126]` and pulled back in the logits along the first: row 14098's reverse over reverse by another order
