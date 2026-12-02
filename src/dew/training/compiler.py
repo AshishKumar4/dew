@@ -818,9 +818,10 @@ class StepCompiler[L, E]:
         programs = listed(held.get('programs', []), 'rung programs', read=json_value, what="a list of rungs")
         for entry in programs:
             match entry:
-                case [str(layout), program, dict() as shape]:
-                    key: Hashable = tuple(program) if isinstance(program, list) else program
-                    shapes[(layout, key)] = shape
+                case [str(layout), list() as program, dict() as shape]:
+                    shapes[(layout, tuple(program))] = shape
+                case [str(layout), int() as passes, dict() as shape]:
+                    shapes[(layout, passes)] = shape
                 case _:
                     raise ValueError(f"a program's rung is its layout, program and rung, got {entry!r}")
         admitted = {key: shape for key, shape in shapes.items()
