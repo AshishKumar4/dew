@@ -351,8 +351,8 @@ def test_a_normed_calls_gradient_with_its_gate_split_over_its_heads_is_the_call_
     template, its gate's heads split over an Explicit mesh axis of two devices, differentiated after a jit
     staged it: the forward alone takes the norm in its output launch and the gradient runs it after the
     launches, each output placed as the launch places it (the reviewer's case: one key head the launch
-    cannot split, the gate split, the two outputs' types otherwise apart), its gradients those of the same
-    call with its gate whole, bit for bit."""
+    cannot split, the gate split, the two outputs' types otherwise apart; row 14496), its gradients those of
+    the same call with its gate whole, bit for bit."""
     mesh = jax.make_mesh((2,), ('tensor',), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
     hooks = recurrence.Hooks(decay='scalar', scale=0.125, output=epilogue_norm(form))
     q, k, v, g, beta, z, weight = epilogue_draw(0)
@@ -360,15 +360,18 @@ def test_a_normed_calls_gradient_with_its_gate_split_over_its_heads_is_the_call_
 
     def loss(z, q, k, v):
         out, _ = chunk_on('mosaic_gpu', hooks, Chunk(q, k, v, log_decay=g, beta=beta, z=z, weight=weight))
-        return jnp.sum(out.astype(jnp.float32) * weights)
+        return jnp.sum(out.astype(jnp.float32) * weights), out
 
-    differentiated = jax.grad(jax.jit(loss), argnums=(0, 1, 2, 3))
+    differentiated = jax.grad(jax.jit(loss), argnums=(0, 1, 2, 3), has_aux=True)
     with jax.set_mesh(mesh):
         split = jax.device_put(z, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None,
                                                                                               'tensor')))
-        found = differentiated(split, q, k, v)
-    for each, whole in zip(found, differentiated(z, q, k, v), strict=True):
-        np.testing.assert_array_equal(np.asarray(each), np.asarray(whole))
+        replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None, None, None))
+        found, out = differentiated(split, q, k, v)
+        assert out.sharding == replicated, out.sharding
+    whole, _ = differentiated(z, q, k, v)
+    for each, reference in zip(found, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(reference))
 
 
 def test_a_skip_beside_the_norm_declines_the_epilogue_on_par_with_the_portable_rule():
@@ -586,3 +589,4 @@ def test_a_captured_norms_padded_gate_leaves_its_weights_gradient_finite():
 
     found = jax.jit(jax.grad(live))(variables['params']['norm']['weight'])
     assert np.all(np.isfinite(np.asarray(found)))
+
