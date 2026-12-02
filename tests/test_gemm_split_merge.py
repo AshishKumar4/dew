@@ -9,7 +9,6 @@ from generation_support import INTERPRETS
 from dew.nn.kernels import grouped_launch
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 
-
 STEP = 256
 """The pinned tile's step depth."""
 
