@@ -620,6 +620,49 @@ class LabelReadout(Head):
         return _past_labels(jax.nn.logsumexp(capped, axis=-1), width)
 
 
+class CodeReadout(Head):
+    """A release's own readout of codes: option slot k's score is its row's product with the question's
+    answer state, the backbone's final state at its row's answer cue (`DecisionInputs.readout`), no bias,
+    in at least fp32 (fastino GLiDE's `readout`, a bias-free `Linear(hidden, codes)` over the last token's
+    state, glide/model.py `_Network.forward`). The rows are its own (`rows`, `[codes, features]`, a
+    release's `readout.safetensors` `weight`), one a code, in the codes' order; `label_ids` are the codes'
+    token ids, which its rows' labels are written by (`Labels`). Option slots past its codes, a batch's
+    padding, read -inf. Its product computes in at least fp32 and is not rounded back, as every Dew readout
+    scores (`LabelReadout`): the release's engine rounds its bf16 product's output, so a bf16 release's
+    probabilities differ from its engine's by that rounding, held to float64 by check 1."""
+
+    features: int
+    label_ids: tuple[int, ...]
+    dtype: Dtype | None = dataclasses.field(default=None, metadata=NUMBERS)
+    reads_labels: ClassVar[bool] = True
+
+    @nn.nowrap
+    def validate_rows(self, rows: Sequence[Encoded]) -> None:
+        """Refuse rows whose labels are not the head's codes (`_labels_of`)."""
+        super().validate_rows(rows)
+        _refuse_other_labels(rows, tuple((label,) for label in self.label_ids))
+
+    @nn.nowrap
+    def decision_flops(self, lengths, questions, options) -> float:
+        """Each real option's code row's product with its question's answer state."""
+        matching_lengths(lengths, questions, options)
+        return projection_flops(options, self.features, 1)
+
+    @nn.compact
+    def __call__(self, states: jax.Array, inputs: DecisionInputs, table=None, train: bool = False, *,
+                 tied: jax.Array | None = None) -> jax.Array:
+        """The `[B, Q, K]` scores of each question's codes, its answer state read in the row's `states`;
+        `tied`, the backbone's own label logits a tied readout reads, is none of its."""
+        width = inputs.options.shape[-1]
+        rows = self.param("rows", nn.initializers.normal(self.features ** -0.5),
+                          (len(self.label_ids), self.features), _wide(jnp.float32, self.dtype))
+        answers = answer_states(states, inputs)
+        wide = _wide(jnp.result_type(answers, rows), self.dtype)
+        scores = jnp.einsum("bqd,kd->bqk", answers.astype(wide), rows[:width].astype(wide),
+                            precision=EXACT_FLOAT32)
+        return _past_labels(scores, width)
+
+
 class SlotReadout(Head):
     """A published slot release's head, its law as the release's runtime computes it: slot i's score
     is `<slot_i, h> + <q(h), k(m_i)> / sqrt(head_dim)`, `h` the question's answer state

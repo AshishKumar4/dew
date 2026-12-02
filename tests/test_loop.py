@@ -530,6 +530,108 @@ def test_an_implicit_loop_at_drawn_theta_takes_the_theta_method(name, steps, loo
                     truth_fn=_results(unrolled(looped.clone(dtype=jnp.float64))))
 
 
+EULER_SEEDS = {"two blocks, two passes": 8, "two blocks, three passes": 8, "one block, two passes": 8}
+"""Check 1's declared seeds for an Euler loop against its damped passes unrolled here."""
+EULER = {"two blocks, two passes": (2, ((1, 2), (2, 4))), "two blocks, three passes": (3, ((1, 2), (2, 4))),
+         "one block, two passes": (2, ((1, 4),))}
+"""Each Euler loop's passes and blocks over Qwen 3.5's tiny release's four layers: two adjacent blocks (a
+later pass traced alone, or scanned) and the one block they make together."""
+
+
+def _euler_method(module, ids, *, steps: int, blocks):
+    """`module`'s logits with `blocks` each taken in `steps` damped Euler passes, unrolled here from the
+    stack's own spans: each pass, the first among them, moves the block's state `x` to `x + (block(x) - x)
+    / steps`, widened to at least fp32 and cast back (fastino GLiDE's recurrent.py `_lerp`), the next block
+    starting from the last pass's state and the layers between them run once."""
+    from dew.nn.backbones.call_metadata import call_metadata
+
+    inputs = {"train": False, "decode": False, "per_layer_input": None,
+              "attention_metadata": call_metadata(module, ids, *(False, *(None,) * 9))}
+    x = prepared_embeddings(module.scaled_embeddings(module.token_embeddings(ids)), None)
+    following = 0
+    for first, end in blocks:
+        if following < first:
+            x = module.stack(x, span=(following, first), **inputs)
+        for _ in range(steps):
+            out = module.stack(x, span=(first, end), **inputs)
+            held = x.astype(jnp.promote_types(x.dtype, jnp.float32))
+            x = (held + (1.0 / steps) * (out.astype(held.dtype) - held)).astype(x.dtype)
+        following = end
+    if following < module.num_layers:
+        x = module.stack(x, span=(following, module.num_layers), **inputs)
+    return module.logits_from_hidden(module.norm(x))
+
+
+@attending("reference")
+@pytest.mark.parametrize("name", list(EULER))
+def test_an_euler_loop_takes_damped_passes_over_each_of_its_blocks(name):
+    """Qwen 3.5 with Euler passes over its blocks (`Loop.euler`, `Loop.blocks`): its logits, and the gradient
+    of every parameter, on par with the damped passes unrolled from the stack's own spans (`_euler_method`,
+    check 1 against them in float64): every pass, the first among them, moving the block's state by a
+    pass's share, two adjacent blocks each its own passes (the second from the first's last state, not one
+    block over both), a later pass traced alone or scanned."""
+    steps, blocks = EULER[name]
+    looped = _qwen35().with_loop(Loop(steps, step_norm=False, euler=True,
+                                      blocks=blocks if len(blocks) > 1 else None,
+                                      layers=blocks[0] if len(blocks) == 1 else None))
+    vocab = looped.vocab_size
+    draw = with_logit_cotangent(model_draw(looped, (8, 16), vocab), vocab, 0xE1E + steps + len(blocks))
+
+    def unrolled(model):
+        return lambda variables, ids: model.apply(variables, ids, method=functools.partial(
+            _euler_method, steps=steps, blocks=blocks))
+
+    # Its unrolled form is Dew's own spans (`dew_path`): the loop's runner against its composition, an
+    # invariance claim; the damped pass itself is held against the release's engine (test_decision_glide).
+    assert_as_exact(_results(looped.apply), dew_path(_results(unrolled(looped))), draw, name,
+                    seeds=EULER_SEEDS[name], truth_fn=_results(unrolled(looped.clone(dtype=jnp.float64))))
+
+
+@pytest.mark.parametrize("shared", [None, (2, 3)], ids=["own", "shared-keys"])
+def test_an_euler_loop_of_one_pass_over_its_blocks_is_the_plain_traversal(rng, shared):
+    """An Euler loop of one pass over two blocks runs each layer once and moves no state: the decoder's own
+    logits, bit for bit (`Loop.euler`), its layers reading the keys and values a layer of the block before
+    published where they share them (`kv_shared_layers`: the first block's layer 1 provides the second's and
+    the coda's); two passes move them."""
+    plain = tiny(num_layers=4, loop=None, kv_shared_layers=shared)
+    ids = tokens(rng)
+    params = nn.unbox(plain.init(rng, ids))
+    once = plain.with_loop(Loop(1, step_norm=False, euler=True, blocks=((1, 2), (2, 3))))
+    twice = plain.with_loop(Loop(2, step_norm=False, euler=True, blocks=((1, 2), (2, 3))))
+    np.testing.assert_array_equal(compiled_apply(once, params, ids), compiled_apply(plain, params, ids))
+    assert not np.array_equal(compiled_apply(twice, params, ids), compiled_apply(plain, params, ids))
+
+
+@pytest.mark.parametrize("fields", [
+    {"layers": (0, 1), "blocks": ((1, 2), (2, 3))}, {"blocks": ((1, 3), (2, 4))},
+    {"blocks": ((2, 3), (0, 1))}, {"blocks": ((0, 1), (1, 1))},
+    {"blocks": ((0, 1), (1, 2)), "implicit": True, "step_norm": False},
+    {"blocks": ((0, 1), (1, 2)), "exits": True}, {"blocks": ((0, 1), (1, 2)), "backprop_steps": 1},
+    {"blocks": ((0, 1), (1, 2)), "shared_cache": True}, {"blocks": ((0, 1), (1, 2)), "gathered": True},
+    {"euler": True}, {"euler": True, "step_norm": False, "exits": True},
+], ids=["both", "overlapping", "unordered", "empty", "implicit", "exits", "cut", "shared", "gathered",
+        "euler-normed", "euler-exits"])
+def test_a_loop_refuses_blocks_and_euler_passes_it_cannot_run(fields):
+    """A loop is refused a block given both ways, blocks that overlap, fall out of order or hold no layer,
+    several blocks with what one block alone holds (an implicit step, exits, a cut, a shared cache, a
+    gathered copy), and Euler passes with a step norm or exits."""
+    with pytest.raises(ValueError):
+        Loop(2, **fields)
+
+
+def test_a_loop_over_several_blocks_is_refused_a_decode_and_a_count_of_passes(rng):
+    """A loop over several blocks runs uncached and every pass: a decode cache keeps one block's passes, a
+    count given per call one block's."""
+    model = tiny(num_layers=4, loop=Loop(2, step_norm=False, euler=True, blocks=((1, 2), (2, 3))))
+    ids = tokens(rng)
+    params = nn.unbox(model.init(rng, ids))
+    with pytest.raises(ValueError):
+        model.apply(params, ids, loop_passes=jnp.int32(1))
+    made, step = decode_steps(model)
+    with pytest.raises(ValueError):
+        step(params, made(params, ids.shape[0]), ids[:, :2])
+
+
 PER_PASS_SEEDS = 8
 """Check 1's declared seeds for an implicit loop with a θ per pass against the θ-method unrolled here."""
 

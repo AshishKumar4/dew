@@ -162,9 +162,22 @@ def reached(logits: Sequence[jax.Array], threshold: float) -> jax.Array:
     return jnp.sum(chances[:-1], axis=0) >= threshold
 
 
+def damped(x, out, steps: int):
+    """The state `x` moved toward the block's output `out` by a pass's share of `steps`, `x + (out - x) /
+    steps`, in at least fp32 and cast back to `x`'s dtype, in fastino GLiDE's order (glide/recurrent.py
+    `_lerp`: the state widened, the difference of the widened output and it, scaled, added back): an
+    Euler loop's pass (`Loop.euler`)."""
+    wide = at_least_fp32(x.dtype)
+    held = x.astype(wide)
+    return (held + (1.0 / steps) * (out.astype(wide) - held)).astype(x.dtype)
+
+
 def _stepped(loop: Loop, out, x, injected):
     """A later pass's state from the block's output `out` over its input `x`: under `implicit` the block's
-    step taken from the block's input (`out + (a - x)`), the output itself otherwise."""
+    step taken from the block's input (`out + (a - x)`), under `euler` the input moved toward the output
+    (`damped`), the output itself otherwise."""
+    if loop.euler:
+        return damped(x, out, loop.steps)
     return out + (injected - x) if loop.implicit else out
 
 
@@ -247,18 +260,21 @@ class ExitingPass:
         return own.stored(name)
 
 
-def pass_offset(loop: Loop, layers: int, step: int) -> int:
-    """Where later pass `step` (from 1) of a `loop` over a stack of `layers` keeps its block's layer entries
-    apart (`PassView.offset`): after the stack's, each pass's after the last's."""
-    first, end = loop.layers or (0, layers)
-    return layers + (step - 1) * (end - first)
+def pass_offset(loop: Loop, layers: int, step: int, block: int = 0) -> int:
+    """Where later pass `step` (from 1) of block `block` of a `loop` over a stack of `layers` keeps its
+    block's layer entries apart (`PassView.offset`): after the stack's, each pass's after the last's, and
+    a block's after every earlier block's later passes' (`Loop.schedule`)."""
+    schedule = loop.schedule(layers)
+    earlier = sum((loop.steps - 1) * (end - first) for first, end in schedule[:block])
+    first, end = schedule[block]
+    return layers + earlier + (step - 1) * (end - first)
 
 
 def exit_offset(loop: Loop, layers: int, step: int) -> int:
     """Where pass `step`'s exit (from 0) keeps the entries of its coda, the layers after the block
     (`run_loop`'s exit states): after the later passes' own, which a shared cache's passes do not keep
     apart."""
-    first, end = loop.layers or (0, layers)
+    first, end = loop.span(layers)
     later = 0 if loop.shared_cache else (loop.steps - 1) * (end - first)
     return layers + later + step * (layers - end)
 
@@ -271,7 +287,8 @@ def pass_entries(loop: Loop, layers: int, runs: Sequence[tuple[int, int]] | None
     and where every pass exits, each exit's coda's (`pass_offset`, `exit_offset`); a run's name moves with
     its first layer (`PassView`)."""
     runs = tuple((layer, 1) for layer in range(layers)) if runs is None else tuple(runs)
-    first, end = loop.layers or (0, layers)
+    # A decode cache keeps one block's passes (`Loop.blocks`).
+    first, end = loop.span(layers)
     block = [(start, count) for start, count in runs if first <= start < end]
     coda = [(start, count) for start, count in runs if start >= end]
     entries = [] if loop.shared_cache else [
@@ -310,7 +327,7 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, *
     """A loop's pass `step`'s exit state (from 0): its output, or the coda run on it in the pass's own
     cache (`exit_offset`), its layers reading the pass's publications (`store`, a copy)."""
     loop, layers = model.loop, model.num_layers
-    _, end = loop.layers or (0, layers)
+    _, end = loop.span(layers)
     if end == layers:
         return x
     view = PassView(exit_offset(loop, layers, step), end, layers - end)
@@ -324,7 +341,7 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, *
     return coda(model, x)
 
 
-def _coda_reads_block(model) -> bool:
+def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
     """Whether a layer after a loop's block reads what a layer of the block publishes (`kv_store`): a
     sharing layer after it whose provider (`kv_sharing`) lies in the block, or a layer after it reading a key
     whose last writer before it, from the block's start, lies in the block (`MixerBase.publications`: CSA2's
@@ -332,7 +349,8 @@ def _coda_reads_block(model) -> bool:
     Its coda then reads the last pass's publications, as the unlooped stack's reads its provider's
     (`_Passes.fixed` traces that pass unrolled); a coda reading none, or only what it writes itself, drops
     them across the passes' scan."""
-    first, end = model.loop.layers or (0, model.num_layers)
+    # The block `span`, else the loop's last (`Loop.schedule`).
+    first, end = span if span is not None else model.loop.schedule(model.num_layers)[-1]
     specs, providers = model.specs, model.kv_sharing
     if any(first <= providers.get(layer, -1) < end for layer in range(end, model.num_layers)):
         return True
@@ -372,6 +390,9 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, **inputs):
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
+    if loop is not None and loop.euler and passes is not None:
+        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
+                         "which fewer passes given per call would leave short of the block's output")
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None and (decode or loop.shared_cache or loop.exit_threshold is not None):
@@ -384,6 +405,8 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, **inputs):
     if passes is not None and captures_any_method(model):
         raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
                          "method's non-array return: capture the modules' calls (capture_intermediates=True)")
+    if loop.blocks is not None:
+        return _run_blocks(model, x, train=train, decode=decode, passes=passes, **inputs)
     layers, (first, end) = model.num_layers, loop.layers or (0, model.num_layers)
     # The prelude's publications (`kv_store`), which every pass enters with and the coda reads beside the
     # last pass's own (`_passed`): a provider's lifetime its part's and every part after it.
@@ -403,13 +426,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, **inputs):
     def every_pass(module, x, inputs, passes, prelude):
         # The block's passes, first and later, what each exits, and the publications the last leaves.
         run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude)
-        run.injected = x
-        first_pass = run.run_block if run.shared is None else nn.map_variables(
-            run.run_block, mapped_collections=WRITTEN, trans_in_fn=run.shared.first,
-            trans_out_fn=run.shared.outside, mutable=True)
-        x, bank, run.left = first_pass(module, module.norm(x + run.injected) if loop.reinject else x,
-                                       store=prelude, **inputs)
-        x, _ = run.counted(x, bank, passes) if passes is not None else run.fixed(x, bank)
+        x = run.ran(module, x, passes)
         return x, run.exited, run.left
 
     layout = placed_layout()
@@ -443,6 +460,34 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, **inputs):
     if threshold is None or loop.exit_at == "block":
         return x
     return _handed_on(model, exited, x, threshold)
+
+
+def _run_blocks(model, x, *, train: bool, decode: bool, passes=None, **inputs):
+    """`run_loop` over a loop of several blocks (`Loop.blocks`): the layers before the first once, each
+    block `steps` times, its first pass as one block's (`every_pass`'s, moved under `euler`), the layers
+    between it and the next once, and those after the last once; each block's later passes keep their
+    collections apart from every other's (`pass_offset`)."""
+    loop, layers = model.loop, model.num_layers
+    if decode or passes is not None:
+        raise ValueError("a loop over several blocks runs uncached and every pass: a decode cache keeps one "
+                         "block's passes (`pass_entries`), and a count given per call one block's")
+    # The publications every part enters with (`kv_store`): the layers before a block write theirs into it,
+    # and a block's last pass leaves the store the layers after it read (`_Passes.left`).
+    store = {} if model.provides else None
+    following = 0
+    for index, (first, end) in enumerate(loop.schedule(layers)):
+        if following < first:
+            x = model.stack(x, span=(following, first), train=train, decode=False, kv_store=store, **inputs)
+        run = _Passes(model, train=train, decode=False, inputs=inputs, prelude=store, repeated=(first, end),
+                      block=index)
+        x = run.ran(model, x)
+        if loop.reinject:
+            x = model.norm(x)
+        store = store if run.left is None else dict(run.left)
+        following = end
+    if following < layers:
+        x = model.stack(x, span=(following, layers), train=train, decode=False, kv_store=store, **inputs)
+    return x
 
 
 def _final_gate(model, states: jax.Array, valid: jax.Array | None) -> None:
@@ -536,7 +581,13 @@ class _Passes:
     exited: list = dataclasses.field(default_factory=list)
     left: dict | None = None
     """The publications the last pass traced unrolled left, its exit's and the coda's to read."""
+    repeated: tuple[int, int] | None = None
+    """The block the passes repeat, the loop's one (`Loop.span`) where None (`span`)."""
+    block: int = 0
+    """The block's place among the loop's (`Loop.schedule`), which its later passes' collections follow
+    (`pass_offset`)."""
     span: tuple[int, int] = dataclasses.field(init=False)
+    """The block the passes repeat (`repeated`)."""
     shared: SharedPassView | None = dataclasses.field(init=False)
     """Under `shared_cache`, the view every pass's cache is read through: the first's, the scan's and the
     last's alike (`SharedPassView`)."""
@@ -558,7 +609,7 @@ class _Passes:
 
     def __post_init__(self):
         model, loop = self.model, self.loop
-        self.span = loop.layers or (0, model.num_layers)
+        self.span = loop.span(model.num_layers) if self.repeated is None else self.repeated
         self.shared = SharedPassView(self.span) if loop.shared_cache else None
         # A pass recomputed whole whatever the rung (`fixed_remat`).
         self.run_block = (nn.remat(fixed_remat(self.pass_block)) if loop.remat and not self.decode
@@ -635,9 +686,28 @@ class _Passes:
                 module.sow(EXITS, 'states', module.head_states(output))
         return logit
 
+    def ran(self, module, x, passes=None):
+        """Every pass of the block over `x`, its input (`injected`): the first (`run_block`, through the
+        shared cache's view under `shared_cache`), its state moved under `euler` (`damped`), then every
+        later one (`counted` where a count `passes` is given, else `fixed`). Its state; what each pass
+        exits stays in `exited`, the publications the last left in `left`."""
+        loop = self.loop
+        self.injected = x
+        first_pass = self.run_block if self.shared is None else nn.map_variables(
+            self.run_block, mapped_collections=WRITTEN, trans_in_fn=self.shared.first,
+            trans_out_fn=self.shared.outside, mutable=True)
+        x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
+                                        store=self.prelude, **self.inputs)
+        if loop.euler and loop.steps > 1:
+            # An Euler loop's first pass moves its state as every later one does (`Loop.euler`).
+            x = damped(self.injected, x, loop.steps)
+        x, _ = self.counted(x, bank, passes) if passes is not None else self.fixed(x, bank)
+        return x
+
     def pass_block(self, module, x, bank=None, *, store=None, **inputs):
         """One pass of the block (`_passed`) over `x` and `bank`, reading `store`'s publications."""
-        block = None if self.loop.layers is None else self.span
+        # The whole stack's block reads no span; every other its own.
+        block = None if self.loop.layers is None and self.loop.blocks is None else self.span
         return _passed(module, x, bank, block=block, train=self.train, decode=self.decode, store=store,
                        **inputs)
 
@@ -672,7 +742,7 @@ class _Passes:
         loop, shared = self.loop, self.shared
         # A coda reading the block's publications reads the last pass's, which it leaves traced unrolled, and
         # an exiting pass's coda its own pass's: each pass unrolled (`_coda_reads_block`).
-        reads = _coda_reads_block(self.model)
+        reads = _coda_reads_block(self.model, self.span)
         last_apart = shared is not None or reads
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
         scanned = range(1, loop.steps - 1 if last_apart else loop.steps)
@@ -819,7 +889,7 @@ class _Passes:
 
     def own_view(self, step: int):
         first, end = self.span
-        offset = pass_offset(self.loop, self.model.num_layers, step)
+        offset = pass_offset(self.loop, self.model.num_layers, step, self.block)
         return self.shared or PassView(offset, first, end - first)
 
     def unrolled(self, x, bank, step: int, view, *, exit_stop: bool, enter_stop: bool):
@@ -864,7 +934,7 @@ class _Passes:
         model, loop, shared = self.model, self.loop, self.shared
         layers = model.num_layers
         first, end = self.span
-        views = [PassView(pass_offset(loop, layers, step), first, end - first) for step in steps]
+        views = [PassView(pass_offset(loop, layers, step, self.block), first, end - first) for step in steps]
         if loop.exiting:
             views = [ExitingPass(view, PassView(exit_offset(loop, layers, step - 1), end, layers - end))
                      for view, step in zip(views, steps, strict=True)]
