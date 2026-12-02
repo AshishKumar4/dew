@@ -1615,6 +1615,9 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                               chunk_size=CHUNK)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
+    # Every independently padded document has the same shape. Trace the native reference once
+    # rather than certifying the same recurrence body once per document during GPU preparation.
+    @functools.partial(jax.jit, static_argnums=0)
     def own(hooks, piece):
         return chunk_on(kernel, hooks, piece, chunk_size=CHUNK)
 
