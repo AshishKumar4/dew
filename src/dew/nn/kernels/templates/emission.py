@@ -436,6 +436,16 @@ def _unread(work: Work) -> Work:
     return dataclasses.replace(work, device_reads=())
 
 
+def _merged_walk(walks: Sequence[Work]) -> Work:
+    """Issue cost remains the loops' mean; a merged step guarantees only the least per-buffer read."""
+    if len(walks) == 1:
+        return walks[0]
+    if not walks:
+        return Work()
+    least = by_buffer(min, *(walk.device_reads for walk in walks))
+    return dataclasses.replace(mean(walks), device_reads=least)
+
+
 def _folded(equation, operands: list) -> list:
     """`equation` over its concrete integer and boolean scalar operands, each admitted at its atom's dtype
     (`programs.admitted`), as its primitive computes it on the GPU (`programs.scalar_folded`): a width's wrap,
@@ -1472,10 +1482,8 @@ class _Counting:
             walk = functools.partial(_walked_at, len(self.walks) if counted.walks else None)
             self.endings.extend(_rewalked(ending, walk) for ending in counted.endings)
             if counted.walks:
-                placed = mean(counted.walks)
-                separate = counted.ordered and len(counted.walks) == 1
-                self.ordered &= separate
-                steps.append(placed if separate else _unread(placed))
+                self.ordered &= counted.ordered and len(counted.walks) == 1
+                steps.append(_merged_walk(counted.walks))
             if self.loops:
                 self.loops[-1].work = self.loops[-1].work + counted.loops[-1].work
                 marks = max(marks, counted.loops[-1].marks)
@@ -1676,7 +1684,9 @@ class _Counting:
                                else None for at in range(count))
         elif any(trial.walks for trial in trials):
             self.ordered = False
-            self.walks.append(taken([mean(trial.walks) if trial.walks else Work() for trial in trials]))
+            arms = [_merged_walk(trial.walks) for trial in trials]
+            least = by_buffer(min, *(arm.device_reads for arm in arms))
+            self.walks.append(dataclasses.replace(taken(arms), device_reads=least))
             self.proven.append(None)
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
         self.streamed = self.streamed + taken([trial.streamed for trial in trials])

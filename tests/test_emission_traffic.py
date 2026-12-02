@@ -539,6 +539,40 @@ def test_walked_reads_match_the_minimum_over_feasible_loop_counts(programs_per_g
     assert measured.read(0, Stated(max(by_total), bounded=True), programs_per_grid) == min(by_total.values())
 
 
+def test_merged_warps_and_branches_charge_only_reads_shared_by_their_possible_walks():
+    """A warp splits four trips between two loops that both read the same row. Its enclosing
+    warpgroup must read the row four times irrespective of the split. In a data-dependent branch
+    an arm with no reading loops instead makes the guaranteed repeated traffic zero."""
+    def split(row, out, staged, barrier, *, branched):
+        _read(row, staged, barrier)
+        count = staged[0].astype(jnp.int32)
+
+        def work(reads, trips):
+            def step(index, carry):
+                mosaic.step_index(index)
+                if reads:
+                    _read(row, staged, barrier)
+                return carry
+            lax.fori_loop(0, trips, step, 0)
+
+        def both():
+            work(True, count)
+            work(not branched, 4 - count)
+
+        if branched:
+            work(False, jnp.int32(1))
+            lax.cond(staged[1] > 0, both, lambda: work(False, 4))
+        else:
+            @plgpu.warp_map
+            def _(warp):
+                pl.when(warp == 0)(both)
+        _stored(staged, out)
+
+    for branched, steps, repeated_bytes in ((False, 4, 2048), (True, 5, 0)):
+        kernel = _row_kernel(functools.partial(split, branched=branched))
+        assert emission.launch_work(kernel, Stated(steps=steps)).l2_bytes == repeated_bytes
+
+
 def test_a_launch_stating_no_bytes_moves_its_blocked_buffers_whole_and_an_aliased_one_once():
     """A call of two programs, each a 4 KiB block of a 8 KiB input and output (`BlockSpec`), stating no
     bytes, moves both whole, 16 KiB, not a program's blocks (the review of k01-86); its output aliased to its
