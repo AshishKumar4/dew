@@ -277,12 +277,12 @@ class PhasePasses[L, E]:
         return None if self.sampled is None else [self.objective_for(count)
                                                   for count in range(1, self.sampled.cap + 1)]
 
-    def begins(self, passes: Collection[int | None]) -> bool:
-        """Whether the step being compiled (`current`) begins a phase whose count no step the run compiled
-        ran (`passes`, each such step's count, None for the objective's own), past the run's first: a step
-        planned afresh, at its own count's split, where the run is at an update's end
-        (`Trainer._planned_afresh`)."""
-        return self.current is not None and bool(passes) and self.current not in passes
+    def begins(self, programs: Collection[Hashable]) -> bool:
+        """Whether the step being compiled (`program`) begins a phase whose count and device steps no step the
+        run compiled ran (`programs`, each such step's `program`), past the run's first: a step planned
+        afresh, at its own split, where the run is at an update's end (`Trainer._planned_afresh`); never in a
+        run whose phases differ in neither."""
+        return self.program is not None and bool(programs) and self.program not in programs
 
     def at(self, batch: Batch) -> int | None:
         """The count of the phase `batch` was read in (`count`) and its device steps (`steps`), taken as the
@@ -365,26 +365,37 @@ class PhasePasses[L, E]:
 
     def apart(self, phase: int) -> PhasePasses[L, E]:
         """These counts with their step at phase `phase`'s count and device steps over an objective of its
-        own: `base`'s copy at that count, kept by no one else (`built` holds none of it), which a compile off
-        the loop builds and climbs its step's rungs on (`dew.training.ahead.LaterPlans`) while the loop's
-        objectives stay as they are."""
+        own: `base`'s copy at that count (`base` itself where the run states none), kept by no one else
+        (`built` holds none of it), which a compile off the loop builds and climbs its step's rungs on
+        (`dew.training.ahead.LaterPlans`) while the loop's objectives stay as they are."""
         passes, device, first = self._selected(phase)
-        assert passes is not None, "a later phase is planned apart at its own count"
-        objective = self.base.substituted(_counted(self.base, passes, self.horizons))
+        objective = (self.base if passes is None
+                     else self.base.substituted(_counted(self.base, passes, self.horizons)))
         return PhasePasses(objective, self.counts, passes, dict.fromkeys(self.counts, objective),
                            self.horizons, devices=self.devices, firsts=self.firsts, device=device,
                            first=first)
 
     def begun(self, first: int, phases: Sequence[int]) -> list[int]:
         """Those of `phases` whose step is planned at its boundary, after the run's `first` phase: each the
-        first of a pass count no phase before it ran (`begins`), one plan a count."""
-        seen = {self.counts[first]}
+        first of a count and device steps no phase before it ran (`begins`), one plan a program
+        (`program_at`)."""
+        seen = {self.program_at(first)}
         begun = []
         for phase in phases:
-            if self.counts[phase] not in seen:
-                seen.add(self.counts[phase])
+            if (program := self.program_at(phase)) not in seen:
+                seen.add(program)
                 begun.append(phase)
         return begun
+
+    @property
+    def phased(self) -> bool:
+        """Whether its phases' steps differ by their counts (`counts`) or their device steps (`devices`)."""
+        return bool(self.counts) or len(self.devices) > 1
+
+    def program_at(self, phase: int) -> Hashable:
+        """The `program` of the step of a batch of phase `phase`."""
+        passes, _, first = self._selected(phase)
+        return self._program(passes, first)
 
     def objective_for(self, passes: int | None) -> Objective[L, E]:
         """The run's objective (`base`, at the last phase's count) at `passes` (a phase's `count`, the

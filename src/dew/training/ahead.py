@@ -1435,7 +1435,7 @@ class LaterPlans:
     at its boundary, which plans it as it would have. A pooled run, a host-master or rollout run, one that
     tunes its kernels or runs PGLE plans its phases at their boundaries."""
 
-    def __init__(self, futures: Mapping[int, Future[Release]]) -> None:
+    def __init__(self, futures: Mapping[Hashable, Future[Release]]) -> None:
         self.futures = dict(futures)
 
     @classmethod
@@ -1457,7 +1457,6 @@ class LaterPlans:
         from dew.training.compiler import fresh
 
         shapes = _shapes(fresh(state))
-        counts = trainer.phase_passes.counts
         begun = trainer.phase_passes.begun(int(batch[PHASE].index), phases)
         # Each plan traces under the loop's contexts as it stands, its JAX states carried (`carried`: they
         # hold per thread), its context variables copied.
@@ -1470,36 +1469,38 @@ class LaterPlans:
 
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
         try:
-            futures = {counts[phase]: pool.submit(contextvars.copy_context().run, planned, phase)
+            futures = {trainer.phase_passes.program_at(phase): pool.submit(contextvars.copy_context().run,
+                                                                           planned, phase)
                        for phase in begun}
         finally:
             pool.shutdown(wait=False)
         _log.info("planning the steps of data phases %s off the loop", begun)
         return cls(futures)
 
-    def waited(self, passes: int | None) -> Release:
-        """The plan of the phase whose step runs `passes` waited for, so the executables it compiled, which
-        the run's compiler holds (`FitSearch.executables`), are there for the boundary's plan, and what drops
-        every one of them but those the boundary's plan takes, which the boundary calls once it takes one
-        (`FitSearch.released_unplanned`); one that failed said, the boundary planning it as it would have."""
-        future = self.futures.pop(passes, None) if passes is not None else None
+    def waited(self, program: Hashable) -> Release:
+        """The plan of the phase whose step runs `program` (`PhasePasses.program`: its count and device steps)
+        waited for, so the executables it compiled, which the run's compiler holds (`FitSearch.executables`),
+        are there for the boundary's plan, and what drops every one of them but those the boundary's plan
+        takes, which the boundary calls once it takes one (`FitSearch.released_unplanned`); one that failed
+        said, the boundary planning it as it would have."""
+        future = self.futures.pop(program, None) if program is not None else None
         if future is None:
             return _kept
         try:
             return future.result()
         except Exception as error:  # the boundary plans the phase as it would have
-            _log.warning("planning the step of %d passes off the loop failed; its boundary plans it: %r",
-                         passes, error)
+            _log.warning("planning the step of %s off the loop failed; its boundary plans it: %r", program,
+                         error)
             return _kept
 
     def stopped(self) -> None:
         """Every phase's plan waited for as the run ends, a pending one not begun, one that failed said, and
         every program a phase the run never reached compiled dropped (`Release`)."""
-        for passes, future in self.futures.items():
+        for program, future in self.futures.items():
             if future.cancel():
                 continue
             if (error := future.exception()) is not None:
-                _log.warning("planning the step of %s passes off the loop failed: %r", passes, error)
+                _log.warning("planning the step of %s off the loop failed: %r", program, error)
             else:
                 future.result()(None)
         self.futures.clear()
@@ -1524,7 +1525,6 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
     from dew.training.planning import PlanRefused
 
     phases = trainer.phase_passes.apart(phase)
-    passes = phases.current
     compiler = StepCompiler(phases.base, trainer._compiler.links(trainer.device_mesh), None, phases,
                             trainer.fit_policy.remat, executables=trainer._compiler._executables,
                             remat_stated=trainer._compiler.remat_stated)
@@ -1532,7 +1532,7 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
     try:
         compiler._plan(stepping, state, batch, None, provisional=True)
     except PlanRefused as refused:
-        _log.info("the step of %d passes fits no plan off the loop; its boundary plans it: %s", passes,
+        _log.info("the step of data phase %d fits no plan off the loop; its boundary plans it: %s", phase,
                   refused)
     except BaseException:
         # Its search's programs dropped where it raised otherwise, its error the boundary's to plan past.

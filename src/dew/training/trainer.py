@@ -1478,7 +1478,7 @@ class Trainer(Generic[Loss, Effects]):
                     state, loss, aux, finite, accepted, committed = self._stepped(
                         train_step, state, device, run.current, sampled=self.inspection is not None
                         and self.inspection.samples(run.current + 1, self.accumulation))
-                if not seen and self.phase_passes.counts:
+                if not seen and self.phase_passes.phased:
                     # Once the first step is dispatched, its later phases' steps are planned off the loop.
                     from dew.training.ahead import LaterPlans
 
@@ -2104,7 +2104,7 @@ class Trainer(Generic[Loss, Effects]):
         if run.train is not None:
             run.train.close()
         branched = FitRun(run.started, run.startup, current=run.current, partition=run.partition,
-                          reads=run.reads, compiled=run.compiled, passes=run.passes, marked=run.marked)
+                          reads=run.reads, compiled=run.compiled, programs=run.programs, marked=run.marked)
         # The branch's own clock of committed tokens, from the run's (`_scheduled`, `FitPlan.committed`).
         counted = interval.branched()
         branched.clock = TokenClock(*counted.clocked(state.pending_tokens))
@@ -2393,7 +2393,7 @@ class Trainer(Generic[Loss, Effects]):
         """
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
-        if signature not in compiled and self.phase_passes.begins(run.passes) and (
+        if signature not in compiled and self.phase_passes.begins(run.programs) and (
                 not occupied(state.window)):
             # A phase of other passes begins at an update's end: its step is planned afresh, at the split
             # the run was given or the planner's for its own passes, over the state as a fresh state holds
@@ -2407,7 +2407,7 @@ class Trainer(Generic[Loss, Effects]):
             if self._later is not None:
                 # The phase's plan off the loop waited for, its executables the process's (`LaterPlans`),
                 # each but those the boundary's plan takes dropped once it takes one.
-                self._compiler.settle_with(self._later.waited(self.phase_passes.current))
+                self._compiler.settle_with(self._later.waited(self.phase_passes.program))
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
         if signature not in compiled:
@@ -2424,7 +2424,7 @@ class Trainer(Generic[Loss, Effects]):
                 step = self.compile(state, batch, trials)
             planned = None if self._compiled is None else self._compiled.planned
             run.hold_step(signature, (step, self.step_flops), self.executable, planned,
-                          self.phase_passes.current)
+                          self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)
             links = {axis: AxisLink(link.bytes_per_second, link.spread) for axis, link in self.links.items()}
