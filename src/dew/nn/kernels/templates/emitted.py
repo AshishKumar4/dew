@@ -8,7 +8,7 @@ import functools
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from dew.nn.kernels.templates.cost import Chain, Work, followed, most, repeated
+from dew.nn.kernels.templates.cost import Chain, SegmentSteps, Stated, Work, followed, most, repeated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,7 +129,7 @@ class Emitted:
 
         return programs * sum(corrected(role, ending) for role in self.roles for ending in role.endings)
 
-    def read(self, at: int, steps: float, programs: int, tiles: float) -> float:
+    def read(self, at: int, stated: Stated, programs: int) -> float:
         """The bytes a launch's copies read of the buffer at `at` (`Work.device_reads`): its walk's reads
         (`_walked`), so a role copying a buffer another does not adds none of its reads or steps to it (the
         review of k01-86; Train 1527's review, K-F2: the busiest role's reads at every step, shared by the
@@ -139,32 +139,41 @@ class Emitted:
         def of(work: Work) -> float:
             return work.device_reads[at] if at < len(work.device_reads) else 0.0
 
-        walked = self._walked(of, steps, programs)
-        return (walked + of(self.fixed) * programs + of(self.streamed) * self.streams(steps, programs)
-                + of(self.tiled) * tiles)
+        walked = self._walked(of, stated, programs)
+        return (walked + of(self.fixed) * programs + of(self.streamed) * self.streams(stated.steps, programs)
+                + of(self.tiled) * (stated.tiles or 0))
 
-    def _walked(self, of: Callable[[Work], float], steps: float, programs: int) -> float:
-        """A launch's walks' reads in `of`, its walking warpgroups' `steps` together (`cost.Stated`): a
-        warpgroup whose every walk its count proves a program walks (`Role.proven`) reads each walk's reads
-        a step at that walk's steps; where every walking warpgroup's are proven, their reads at their share of
-        `steps`; else the rest of `steps` at the least a step any other warpgroup reads (`stepped`, its
-        loops' mean), the least any split of them reads (Train 1536's review, F1: an equal split read a
-        512-byte row one role copied, one step of four, twice)."""
-        known, rest = [], []
-        for role, step in zip(self.roles, self.stepped, strict=True):
-            counts = [count for count in role.proven if count is not None]
-            if step is None:
-                continue
-            if role.proven and len(counts) == len(role.walks):
-                known.append((sum(of(walk) * count for walk, count in zip(role.walks, counts, strict=True)),
-                              sum(counts)))
+    def _walked(self, of: Callable[[Work], float], stated: Stated, programs: int) -> float:
+        """Read bytes forced by loop counts and the available aggregate steps. Count each proved loop
+        at its own rate first. Every other step could belong to the cheapest unresolved loop, even
+        if it reads nothing. A counted segment constrains that choice across all roles together;
+        estimated segment shares and a collapse that lost loop order cannot do so.
+        """
+        totals = (stated.steps,)
+        if isinstance(stated.segments, SegmentSteps) and all(role.ordered for role in self.roles):
+            totals = stated.segments.counts
+        read = 0.0
+        for segment, total in enumerate(totals):
+            known = copied = 0.0
+            least = None
+            for role in self.roles:
+                size = len(role.walks) // len(totals)
+                for at in range(segment * size, (segment + 1) * size):
+                    count = role.proven[at] if role.proven else None
+                    rate = of(role.walks[at])
+                    if count is None:
+                        least = rate if least is None else min(least, rate)
+                    else:
+                        known += count
+                        copied += count * rate
+            if least is None and known and not stated.bounded:
+                # All counts are known: retain the existing proportional normalization to stated steps.
+                read += total * copied / known
             else:
-                rest.append(of(step))
-        proven = sum(count for _, count in known)
-        if known and not rest and proven > 0:
-            return steps * sum(read for read, _ in known) / proven
-        left = max(0.0, steps - proven * programs)
-        return sum(read for read, _ in known) * programs + (min(rest) * left if rest else 0.0)
+                read += programs * copied
+                if least is not None and not stated.bounded:
+                    read += max(0.0, total - programs * known) * least
+        return read
 
     def paths(self, steps: float, tiles: float = 1) -> tuple[Chain, ...]:
         """A program's dependent paths: each warpgroup's work outside its walks followed by a tile's work
@@ -259,6 +268,8 @@ class Role:
     """The steps a program of it walks each of its walks (`walks`, alike in order) where its count proves
     them (`emission._proven`: a range of concrete bounds from zero stepped by one, every trip marking the
     same steps exactly), None where it does not (`Emitted._walked`)."""
+    ordered: bool = True
+    """The original loop order survives; a warp or data-dependent arm may collapse several walks into one."""
 
     @property
     def ends(self) -> Work:
