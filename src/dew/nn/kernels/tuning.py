@@ -637,6 +637,14 @@ class KernelOp(tokamax.Op):
     def candidate_dependent(self) -> bool:
         return self.TILE_HOOK is not None and getattr(self, self.TILE_HOOK) is not None
 
+    def hooked(self, ba: tokamax.BoundArguments) -> bool:
+        """Whether the launch of `ba` computes a hook (`HOOKS`, a field's or an argument's), whose identity
+        reads what it computes at a probe's tiles (`identified`), not at the launch's own: its certification
+        accepts only its traced program (`report.certified`, row 14179). An op whose hook argument is a bundle
+        that may hold none (a grouped launch's `Hooks`) reads the bundle."""
+        return any(getattr(self, name, None) is not None or ba.arguments.get(name) is not None
+                   for name in self.HOOKS)
+
     CARRIES_DERIVATIVE: ClassVar[bool] = False
     """Whether a call of the op carries its own derivative, launches its config decides (the recurrence
     template's fast backward): a gradient's product certifies it as reverse mode runs it (`report.pulled`).

@@ -540,3 +540,86 @@ def test_a_launch_certified_in_turn_on_a_mesh_of_two_gpus_is_lowered_once(tmp_pa
     found = fresh(SHARDED_IN_TURN, platforms="cpu", cache_dir=tmp_path / "cache", flags=keeping_picks())
     assert found["certified"] == 1 and not found["uncertified"], found
     assert found["events"] == {"hit": 1, "miss": 1}, found
+
+
+
+PROBED_HOOKS = """
+import contextlib
+import dataclasses
+import functools
+import json
+import sys
+
+import jax
+import jax.numpy as jnp
+from jax.experimental.pallas import triton as plgpu
+from kernel_compile import lowered_for
+
+from dew.nn.kernels import launches, tuning
+from dew.nn.kernels.templates import report
+from dew.nn.kernels.generation import compile_only_gpus
+
+
+def kernel(x_ref, o_ref, *, hook):
+    o_ref[...] = hook(x_ref[...])
+
+
+@dataclasses.dataclass(frozen=True)
+class Probed(tuning.KernelOp):
+    HOOKS = ("hook",)
+    name = "probed"
+    config_cls = int
+
+    def _fwd(self, x, hook, *, config, return_residuals=False):
+        # Named by its launch (`launches.pallas_call`), as a template's kernel is: certification reads it.
+        call = launches.pallas_call(functools.partial(kernel, hook=hook), name="probed",
+                                    out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+                                    compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1))
+        return call(x), None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+
+    def _get_autotuning_configs(self, ba):
+        return {1}
+
+    def identified(self, name, value):
+        # Every hook one identity, as two hooks alike at a probe's tiles and apart at the launch's are.
+        return name
+
+
+hooks = {"narrow": lambda y: y + 1, "wide": lambda y: y + 1 if y.shape[-1] <= 16 else y * 3 + 1}
+mode, *names = sys.argv[1:]
+shapes = [jax.ShapeDtypeStruct((8, 64), jnp.float32)]
+steps = [functools.partial(lambda x, hook: Probed()(x, hook).sum(), hook=hooks[name]) for name in names]
+with report.certifying(compile_only_gpus("sm90")[0]):
+    if mode == "one aside":
+        with report.certifying_aside():
+            for step in steps:
+                lowered_for(step, shapes, "sm90")
+    for step in steps if mode != "one aside" else ():
+        with report.certifying_aside() if mode == "aside" else contextlib.nullcontext():
+            lowered_for(step, shapes, "sm90")
+# Each certification: read from a stored verdict, its kernels, and whether the assembler refuses one.
+print(json.dumps([[each.stored, len(each.kernels), bool(each.refused)] for each in report.certifications()]))
+"""
+"""A hooked Triton launch whose identity reads every hook alike (`Probed.identified`, as a probe's tiles read
+two hooks apart only at a launch's own), traced with each hook `names` names in turn and lowered for a
+compile-only H100, each certified on it aside in a block of its own, all in one block, or in turn (`mode`):
+each certification's reading from a stored verdict, its kernels and whether one is refused."""
+
+
+@pytest.mark.parametrize("mode", ["aside", "one aside", "in turn"])
+def test_a_hooked_launchs_acceptance_is_its_own_programs(tmp_path, mode):
+    """Two hooks one launch's identity reads alike, one computing another program at the launch's tiles: each
+    certified as its own program, its kernel compiled and accepted (row 14179), in one process, in one block,
+    and across processes; a hook's own program stored is read again by a later process, nothing compiled."""
+    def run(cache: str, *names: str) -> list:
+        return fresh(PROBED_HOOKS, mode, *names, platforms="cpu", cache_dir=tmp_path / cache,
+                     flags=keeping_picks())
+
+    compiled, read = [False, 1, False], [True, 1, False]
+    assert run("one", "narrow", "wide") == [compiled, compiled]
+    assert run("one", "narrow") == [read]
+    assert run("apart", "narrow") == [compiled]
+    assert run("apart", "wide") == [compiled]
