@@ -205,10 +205,12 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
     scales, its input quantized and dequantized under a stored input scale) loaded packed at bfloat16
     (row 11674): each kernel an NVFP4 matrix in `QUANTIZATION`, its input scale beside it as the decoded
     load holds it, and the packed model's logits on par with the decoded load's, which quantizes its
-    inputs alike and multiplies its decoded weights (check 1, the truth that load in float64); a packed
-    load at another dtype, whose product would round its quantized rows again, is refused."""
-    from flax.traverse_util import flatten_dict
-    from reference_error import assert_as_exact
+    inputs alike and multiplies its decoded weights (check 1, the truth that load in float64, its input
+    quantization's scale arithmetic the fp32 its format states and run as given, every product float64);
+    its logits moved by a site's input scale (its packed products read the quantized rows); a packed load
+    at another dtype, whose product would round its quantized rows again, is refused."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+    from reference_error import as_given, assert_as_exact
 
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import INPUT_SCALES, QUANTIZATION
@@ -229,14 +231,25 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
 
     wide = decoded.model.clone(dtype="float64")
 
+    @as_given
     def truth(tokens):
-        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64) if jnp.issubdtype(
-            jnp.asarray(leaf).dtype, jnp.floating) else leaf, decoded.variables)
-        return wide.apply(variables, tokens)
+        # The source's input QDQ computes its scales in fp32 by its format (`quantization.nvfp4_input_qdq`):
+        # a stated rounding, which the gate reads only as casts; every other operation float64.
+        with jax.enable_x64(new_val=True):
+            variables = jax.tree.map(lambda leaf: np.asarray(leaf, np.float64) if np.issubdtype(
+                np.asarray(leaf).dtype, np.floating) else np.asarray(leaf), decoded.variables)
+            return np.asarray(jax.jit(wide.apply)(variables, np.asarray(tokens)))
 
-    assert_as_exact(jax.jit(lambda tokens: packed.model.apply(packed.variables, tokens)),
+    served = jax.jit(packed.model.apply)
+    assert_as_exact(lambda tokens: served(packed.variables, tokens),
                     jax.jit(lambda tokens: decoded.model.apply(decoded.variables, tokens)), draw,
                     "a ModelOpt W4A4 model served packed", seeds=W4A4_SEEDS, truth_fn=truth)
+    moved = {path: (leaf * 2 if path[-1] == INPUT_SCALES["nvfp4"] and path[-2] == "down_proj" else leaf)
+             for path, leaf in held.items()}
+    rescaled = {**packed.variables, QUANTIZATION: unflatten_dict(moved)}
+    tokens, = draw(0)
+    assert not np.array_equal(np.asarray(served(rescaled, tokens)),
+                              np.asarray(served(packed.variables, tokens)))
     with pytest.raises(ValueError):
         Pretrained.load(source, dtype="float32", packed_weights=True)
 
