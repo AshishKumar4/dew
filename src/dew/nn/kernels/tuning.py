@@ -888,15 +888,16 @@ class KernelOp(tokamax.Op):
     def _get_autotuning_configs(self, ba: tokamax.BoundArguments) -> set[Hashable]:
         return set(self.variants(ba))
 
-    def pinned(self, ba: tokamax.BoundArguments) -> Hashable | None:
+    def pinned(self, ba: tokamax.BoundArguments, *, exact: bool = False) -> Hashable | None:
         """The pin a block holds for this launch (`pinned`): its launch's (the pin at its key in the store,
         `_launch_key`: its op whole, a scaled attention forward's apart from its common one), else its
-        kind's, as the launch of `ba` takes it (`completed`); None where none is held."""
+        kind's, as the launch of `ba` takes it (`completed`); None where none is held. An exact
+        lookup does not inherit a class pin: a rewritten binding resolves its own class default."""
         pins = dict(_cache.KERNEL_PINS.value)
         keyed = any(isinstance(pinned, tuple) for pinned in pins)
         if keyed and (config := pins.get(_launch_key(self.keyed(ba)))) is not None:
             return self.completed(ba, config)
-        return self.completed(ba, pins[type(self)]) if type(self) in pins else None
+        return self.completed(ba, pins[type(self)]) if not exact and type(self) in pins else None
 
     def pin_refuses(self, ba: tokamax.BoundArguments) -> bool:
         """Whether a pin held for this launch refuses `ba`, where `taken` raises `Unpinnable`: a caller
