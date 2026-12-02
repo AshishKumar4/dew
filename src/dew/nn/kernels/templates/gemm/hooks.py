@@ -47,6 +47,15 @@ class Hooks:
     """Whether the prologue's result is zeroed past the call's depth by its last side vector
     (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned`)."""
 
+    @functools.cached_property
+    def sides_in_order(self) -> bool:
+        """Whether Mosaic GPU can load these sides in their declared order. It tests a binding's
+        families during search and for explicit pins; no candidate changes the side axes."""
+        from .sides import in_launch_order
+
+        return (all(in_launch_order(axes, 'prologue') for axes in self.prologue_axes)
+                and all(in_launch_order(axes, 'epilogue') for axes in self.epilogue_axes))
+
     def before(self):
         """The prologue as a kernel traces it: on the squeezed side tiles."""
         return _unsqueezing(self.prologue, self.prologue_broadcast)
@@ -329,18 +338,6 @@ def hook_lowers(hook, tiles: tuple, target) -> bool:
     hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
     dtype = tiles[0].dtype if tiles else jnp.bfloat16
     return _lowers(hook, tiles, (), target, dtype, epilogue=True)
-
-
-def sides_in_order(hooks: Hooks) -> bool:
-    """Whether each of `hooks`' side operands names the launch axes it follows in the order a Mosaic GPU
-    launch lays its own tile (`sides.in_launch_order`), which it loads the side's tile in and whose lowering
-    takes no transpose: an epilogue adding one on its columns before its rows found no layout in Mosaic GPU's
-    inference on wgmma (row 14207), so another route takes it (Triton's, which transposes a tile, or the
-    portable program)."""
-    from dew.nn.kernels.templates.gemm.sides import in_launch_order
-
-    return (all(in_launch_order(axes, 'prologue') for axes in hooks.prologue_axes)
-            and all(in_launch_order(axes, 'epilogue') for axes in hooks.epilogue_axes))
 
 
 def hooks_lower(ba, dtype, target) -> bool:

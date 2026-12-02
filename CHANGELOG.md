@@ -18,6 +18,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 - The native grouped kernel-gradient certificate checks fp32 promotions at the launch’s actual
   row boundaries, including Hopper groups that start between 64-row blocks.
+- Grouped Mosaic GEMM reuses the bound hook’s side-order check across tile candidates and pins.
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
 - A Blackwell GEMM can stage byte outputs in chunks that fit its 64-column accumulator reads.
