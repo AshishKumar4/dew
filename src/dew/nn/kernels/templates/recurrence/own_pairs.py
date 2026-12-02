@@ -866,8 +866,8 @@ def _own_finished(call: Call, outs: tuple, adds: tuple, at: tuple, keys: int, la
     tile lived through the queries' and keys' stores, an sm100's launch spilling 8 bytes a thread."""
     square = fp32_operand(call)
     floor = square.views(clamp[0], at[0], call.chunk, at[1], keys)[0] if clamp else None
-    finishing, reading = landing.get("summed", landing["block"]), read is not None
-    landings = (finishing,) * 2 + (landing["block"],) * call.decayed + (finishing,) * reading
+    finishing, reading = landing["summed"], read is not None
+    landings = (finishing,) * 2 + (landing.get("block", finishing),) * call.decayed + (finishing,) * reading
     forms = (summed, summed, *((square,) if call.decayed else ()), *((summed,) if reading else ()))
     finished = (None, None, *((functools.partial(suffix, floor),) if call.decayed else ()),
                 *((None,) if reading else ()))
@@ -895,9 +895,9 @@ def _key_own_staged(call: Call, keys: int, *, summed: Operand) -> tuple:
     (the fp32 one where it is not, each store waiting before the landing's next), what the launch allocates
     being what `key_block` fits (row 11953); natively, the decay gradient's suffix sums' tile."""
     square = fp32_operand(call)
-    landing = {"block": square.landing(call.chunk, keys)}
-    if summed.stored != square.stored:
-        landing["summed"] = summed.landing(call.chunk, keys)
+    landing = {"summed": summed.landing(call.chunk, keys)}
+    if call.decayed and summed.stored != square.stored:
+        landing["block"] = square.landing(call.chunk, keys)
     # The decay gradient's suffix sums' tile natively, its terms' rows and each column's start
     # (`scan.suffix_columns`).
     suffix = () if call.interpret or not call.decayed else (swizzling.plain((call.chunk + 1, keys),
