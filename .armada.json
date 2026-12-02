@@ -5,7 +5,8 @@
     "setup": "tools/armada/setup.sh",
     "install": "tools/armada/install.sh",
     "key": ["locks/cpu.txt", "tools/install_environment.sh", "tools/armada/install.sh",
-            "tools/armada/compiled.sh", "tools/fetched_fixtures.py", ".python-version"],
+            "tools/armada/compiled.sh", "tools/fetched_fixtures.py",
+      "tools/armada/fixtures.epoch", ".python-version"],
     "smoke": ".venv-3.12/bin/python -c 'import dew' && .venv-3.14/bin/python -c 'import dew'"
   },
   "history": "full",
