@@ -21,14 +21,16 @@ from test_data_mixtures import (
     checkpointed_trainer,
     ids as batch_ids,
     parameters,
+    pooled,
     taken,
 )
 
 from dew.batch import PHASE, VALID_ROWS, Phase
 from dew.data import Memory, Phase as DataPhase, Steps, mix, phases
 from dew.data.compile import compile
-from dew.data.dataset import Checkpointable, Closeable, DataPartition
+from dew.data.dataset import Checkpointable, Closeable, DataPartition, Ramp
 from dew.data.pipeline import Pipeline
+from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective
 from dew.training import Checkpoints, Layout, Trainer, TrainerAdvanced
@@ -870,3 +872,64 @@ def test_a_phase_continuing_a_corpus_under_a_repeat_its_phases_share_reads_it_on
     loader = compile(read_as, read=read, loading=READ)
     steps = taken(loader.train(DataPartition()), 3)
     assert all(1000 <= record < 1016 for step in steps[1:] for record in step), steps
+
+
+def tagged(row: dict) -> dict:
+    """`row` as the second phase reads it, its id ten thousand on, so a step says which phase made it."""
+    return {**row, "id": row["id"] + 10_000}
+
+
+@pytest.mark.parametrize(("until", "expected"), [
+    # Ending inside the ramp's first stage, two records into a batch of four its order read: the phase's
+    # last step cut out of that batch, the rest of it none of the run's; the second phase reads the corpus
+    # on from record six, two a step until the ramp's eighth record, then four.
+    (3, [[1000, 1001], [1002, 1003], [1004, 1005], [11006, 11007], [11008, 11009, 11010, 11011],
+         [11012, 11013, 11014, 11015]]),
+    # Ending where the ramp reaches the run's batch, at its eighth record.
+    (4, [[1000, 1001], [1002, 1003], [1004, 1005], [1006, 1007], [11008, 11009, 11010, 11011],
+         [11012, 11013, 11014, 11015]]),
+], ids=["inside a stage", "with the ramp"])
+def test_phases_under_a_ramp_end_after_the_ramps_steps(until, expected):
+    """Two phases reading one corpus in batches of four, the first until `until` steps, the second each record
+    tagged (`tagged`), ramped from two records a step to four over the first eight: the first phase ends after
+    its steps as the ramp cuts them, not after that many batches of four, and the second reads the corpus on
+    from the records the first read, at the ramp's own stage, no step reading two phases' records (row 5401).
+    One process or two read those steps; a read saved after any step resumes there exactly. A restart at a
+    step (the relaxed contract, `restarted`) reads the phase the run stands in again from its start, at the
+    ramp's own steps: each step the size and the phase of the run's, the phase after it as the run read it."""
+    corpus = Pipeline(Memory(Indexed(1, 64)), name="a")
+    loader = compile(phases(DataPhase(corpus.batch(4), until=Steps(until)),
+                            DataPhase(corpus.map(tagged).batch(4))),
+                     read="memory", loading=READ)
+    build = ramped(loader, Ramp(start=2, increment=2, samples=8)).train
+
+    def phase_of(step: list[int]) -> int:
+        return int(step[0] >= 10_000)
+
+    stream = build(DataPartition())
+    assert isinstance(stream, RampedStream)
+    read, saved = [], []
+    for _ in expected:
+        batch = next(stream)
+        read.append(([int(value) for value in batch["id"]], batch[PHASE].index))
+        saved.append(stream.get_state())
+    assert read == [(step, phase_of(step)) for step in expected]
+    assert pooled(build, 2, len(expected)) == expected
+    for steps, state in enumerate(saved[:-1], start=1):
+        assert pooled(build, 1, len(expected) - steps, state) == expected[steps:]
+        assert pooled(build, 2, len(expected) - steps, state) == expected[steps:]
+        restarting = build(DataPartition())
+        assert isinstance(restarting, RampedStream)
+        again = pooled(build, 1, len(expected) - steps, restarting.restarted(steps))
+        assert [(len(step), phase_of(step)) for step in again] == [(len(step), phase_of(step))
+                                                                   for step in expected[steps:]]
+        standing = phase_of(expected[steps - 1])
+        reread = [row for step in again if phase_of(step) == standing for row in step]
+        whole = [row for step in expected if phase_of(step) == standing for row in step]
+        assert reread == whole[:len(reread)]
+        assert ([step for step in again if phase_of(step) != standing]
+                == [step for step in expected[steps:] if phase_of(step) != standing])
+    other = compile(phases(DataPhase(corpus.batch(4), until=Steps(until)), DataPhase(corpus.batch(8))),
+                    read="memory", loading=READ)
+    with pytest.raises(TypeError):
+        ramped(other, Ramp(start=2, increment=2, samples=8)).train(DataPartition())

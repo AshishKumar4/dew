@@ -93,8 +93,9 @@ def test_a_compile_mid_fit_collects_before_the_steps_after_it():
 
     from dew.data import Loading, Memory
     from dew.data.compile import compile
-    from dew.data.dataset import Ramp, ramped
+    from dew.data.dataset import Ramp
     from dew.data.pipeline import Pipeline
+    from dew.data.ramp import ramped
 
     rng = np.random.default_rng(0)
     x = rng.normal(size=(128, 3)).astype(np.float32)

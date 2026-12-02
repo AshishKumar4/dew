@@ -166,7 +166,7 @@ def replicated(position: bytes) -> Mapping[str, object] | None:
 
 
 RAMPED = "dew_ramped_position"
-"""The key a batch ramp over an elastic read writes its position under (`dew.data.dataset.RampedStream`):
+"""The key a batch ramp over an elastic read writes its position under (`dew.data.ramp.RampedStream`):
 the read's own position where the ramp last read (`source`, an elastic read's, `REPLICATED`), the
 records of that read its steps had handed over (`skip`), and every record they had (`records`), all
 counted over the one order every reader reads, so every process writes the same one and any process

@@ -31,11 +31,11 @@ from dew.data.dataset import (
     DataPartition,
     Loader,
     PhasedStream,
-    RampedStream,
     StepPhases,
     rows_of,
     stream_identity,
 )
+from dew.data.ramp import RampedStream
 from dew.distributed.batches import Signature
 from dew.distributed.placement import Layout, Placement, link_topology, placed_shapes
 from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes
