@@ -9,7 +9,6 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
-from jax import lax
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
@@ -109,51 +108,55 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     issues_ahead = True
 
     def ahead_scoped[T](self, shape: tuple[int, int], walk: Callable[[], T]) -> T:
-        # Two warpgroup accumulators of the role's walk, in registers across its steps (FlashAttention 3's
-        # S_next beside S_cur); interpreted, two shared tiles a step writes and the next reads.
+        # One warpgroup accumulator across the role's walk, in registers: a step's logits are read out of it
+        # (`taken`) before the next step's are issued into it (`Issuer.scored`), so S_next shares S_cur's
+        # registers and its softmax reads a copy, FlashAttention 3's one S beside its O and P, where a second
+        # accumulator held 64 x 128 fp32 more a thread (a d128 consumer spilled 792 bytes at 240 registers).
+        # Interpreted, a shared tile.
         interpret = launches.interpreting()  # the launch's (`launches.interpreting`)
-        held = (plgpu.SMEM(shape, jnp.float32) if interpret else plgpu.WGMMAAccumulatorRef(shape, jnp.float32)
-                for _ in range(2))
+        held = plgpu.SMEM(shape, jnp.float32) if interpret else plgpu.WGMMAAccumulatorRef(shape, jnp.float32)
 
-        def scoped(*accumulators):
-            token = _AHEAD.set(accumulators)
+        def scoped(accumulator):
+            token = _AHEAD.set(accumulator)
             try:
                 return walk()
             finally:
                 _AHEAD.reset(token)
 
-        return swizzling.run_scoped(scoped, *held)
+        return swizzling.run_scoped(scoped, held)
 
     def issued_ahead(self, lhs, rhs, shape: tuple[int, int], buffer) -> None:
-        # Into accumulator `buffer`, zeroed, not awaited: one group a run, under the branch that names it
-        # (`mosaic.predicated`, so no wait counts it as sure).
-        interpret = launches.interpreting()  # the launch's (`launches.interpreting`)
+        # Into the walk's accumulator whatever `buffer` (its products' read before the next's issue), zeroed,
+        # not awaited: one group a run, counted as predicated (`mosaic.predicated`) as the branch issuing it
+        # (`Issuer.scored`'s first) is one a run decides.
+        del buffer
+        acc = _ahead_accumulator(shape)
+        if launches.interpreting():  # the launch's (`launches.interpreting`)
+            acc[...] = jnp.dot(lhs if isinstance(lhs, jax.Array) else lhs[...], rhs[...],
+                               preferred_element_type=jnp.float32)
+            return
 
-        def issue(acc) -> None:
-            if interpret:
-                acc[...] = jnp.dot(lhs if isinstance(lhs, jax.Array) else lhs[...], rhs[...],
-                                   preferred_element_type=jnp.float32)
-                return
+        def issue() -> None:
             mosaic.committed()
             acc[...] = jnp.zeros(shape, jnp.float32)
             plgpu.wgmma(acc, lhs, rhs)
 
-        for index, acc in enumerate(_ahead_accumulators(shape)):
-            pl.when(buffer == index)(functools.partial(mosaic.predicated, functools.partial(issue, acc)))
+        mosaic.predicated(issue)
 
     def taken(self, shape: tuple[int, int], buffer, *, pending: int, first) -> jax.Array:
         # Read once at most `pending` of the warpgroup's groups are in flight, the ones its walk committed
         # after it (groups retire in order, so it is done); its walk's first step's product, issued just
         # now with none after it, waited for whole.
-        accumulators = _ahead_accumulators(shape)
+        del buffer
+        acc = _ahead_accumulator(shape)
         if launches.interpreting():
-            return lax.switch(buffer, [functools.partial(lambda acc: acc[...], acc) for acc in accumulators])
+            return acc[...]
+
         @pl.when(first)
         def _():
             plgpu.wgmma_wait(0)
 
-        return lax.switch(buffer, [functools.partial(self.read, acc, pending=min(pending, WAIT_MOST))
-                                   for acc in accumulators])
+        return self.read(acc, pending=min(pending, WAIT_MOST))
 
     def summed_together(self, shapes: tuple[tuple[int, int], ...], issues: tuple, *, apart: bool = False,
                         then: tuple[Callable | None, ...] | None = None) -> tuple[Callable, ...]:
@@ -294,15 +297,15 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         return swizzling.run_scoped(run, *(plgpu.WGMMAAccumulatorRef(shape, jnp.float32) for shape in shapes))
 
 
-_AHEAD: contextvars.ContextVar[tuple | None] = contextvars.ContextVar("wgmma_ahead", default=None)
-"""The role's two accumulators of its products issued ahead (`WgmmaIssuer.ahead_scoped`)."""
+_AHEAD: contextvars.ContextVar = contextvars.ContextVar("wgmma_ahead", default=None)
+"""The role's accumulator of its products issued ahead (`WgmmaIssuer.ahead_scoped`)."""
 
 
-def _ahead_accumulators(shape: tuple[int, int]) -> tuple:
-    """The role's two accumulators of `shape` for its products issued ahead (`ahead_scoped`), refused where
-    its walk scoped none or another shape."""
+def _ahead_accumulator(shape: tuple[int, int]):
+    """The role's accumulator of `shape` for its products issued ahead (`ahead_scoped`), refused where its
+    walk scoped none or another shape."""
     held = _AHEAD.get()
-    if held is None or tuple(held[0].shape) != tuple(shape):
+    if held is None or tuple(held.shape) != tuple(shape):
         raise ValueError(f"wgmma issues a {shape} product ahead only within its walk's `ahead_scoped`")
     return held
 
