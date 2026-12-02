@@ -879,6 +879,36 @@ def test_a_bf16_querys_gradient_over_a_large_key_with_small_cotangents_is_exact(
         assert float(grads.query[0, 0, 0, 0]) == -(2.0 ** 116), name
 
 
+@pytest.mark.parametrize("mainloop", ["portable", "triton"])
+def test_a_bf16_querys_accurate_gradient_keeps_its_cotangents_below_2_to_the_minus_110(mainloop):
+    """bf16's accurate backward, a query of zeros over four keys of equal logits, its score hook's slopes
+    `(2^-112 + 2^-135, 2^-112, 2^127, 0)` against cotangents `(1, -1, 1, -1)` of values `(4, -4, 4, -4)`, its
+    keys' first column `(2^30, 2^30, 0, 0)` and second `(0, 0, 2^-30, 0)`: dQ is exactly `(2^-105, 2^97)`,
+    the first the cancellation of two cotangents below `2^-110` whose three bf16 parts lose `2^-135` under
+    bf16's least subnormal, so the portable and Triton mainloops' accurate form takes them in parts of their
+    own raised by `2^64` (`product.ranged_parts`, row 6639: `(0, 2^97)` before), the second beside them."""
+    width = 64
+    query = jnp.zeros((1, 1, 1, width), jnp.bfloat16)
+    key = jnp.zeros((1, 4, 1, width), jnp.bfloat16)
+    key = key.at[0, :2, 0, 0].set(2.0 ** 30).at[0, 2, 0, 1].set(2.0 ** -30)
+    value = jnp.zeros_like(key).at[0, :, 0, 0].set(jnp.asarray([4.0, -4.0, 4.0, -4.0]))
+    dout = jnp.zeros_like(query).at[..., 0].set(1.0)
+    slope = jnp.asarray([[[2.0 ** -112 + 2.0 ** -135, 2.0 ** -112, 2.0 ** 127, 0.0]]], jnp.float32)
+    hooks = template.Hooks(score=Hook(lambda s, q, k, t: s * t, (Side(slope, template.Kind.KEY),)))
+    spans = template.spans(1, 4, 1)
+    kwargs = {"scale": 1.0, "natural": True, "accurate": True}
+
+    def gradient(query, key, value, dout):
+        if mainloop == "portable":
+            return attention_portable.backward(attention_portable.Tiles(16, 16, 16), query, key, value, spans,
+                                               hooks, dout, **kwargs).query
+        return attention_triton.backward(query, key, value, spans, hooks, dout, interpret=True,
+                                         **kwargs).query
+
+    found = np.asarray(jax.jit(gradient)(query, key, value, dout), np.float64)[0, 0, 0, :2]
+    assert found.tolist() == [2.0 ** -105, 2.0 ** 97]
+
+
 @pytest.mark.parametrize("accurate", [False, True], ids=["default", "accurate"])
 def test_an_fp16_querys_gradient_over_equal_large_keys_whose_cotangents_cancel_is_finite(accurate):
     """fp16, a query of zeros over three equal keys of first entry 65504, values -65504, 16384 and 65504 there
