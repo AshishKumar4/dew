@@ -112,14 +112,14 @@ def _at_logits_value(probability: jax.Array, logits: jax.Array, moving: jax.Arra
 
 
 def _at_logits_derivative(primals, tangents, value):
-    """`tangent_at_logits`' derivative: along its direction the map again (`softmax_tangent`), along its
-    logits the second derivative (`_second`); the probabilities' own tangent is the logits' through the
-    softmax, which the second derivative takes whole."""
-    probability, _, moving = primals
+    """`tangent_at_logits`' derivative: along its direction the map again, at the logits still
+    (`tangent_at_logits`), along its logits the second derivative (`_second`); the probabilities' own tangent
+    is the logits' through the softmax, which the second derivative takes whole."""
+    probability, logits, moving = primals
     _, d_logits, d_moving = tangents
     parts = []
     if not isinstance(d_moving, SymbolicZero):
-        parts.append(softmax_tangent(probability, d_moving))
+        parts.append(tangent_at_logits(logits, probability, d_moving))
     if not isinstance(d_logits, SymbolicZero):
         parts.append(_second(probability, moving, d_logits))
     if not parts:
@@ -141,7 +141,8 @@ def _second(probability: jax.Array, moving: jax.Array, along: jax.Array) -> jax.
     direction is taken over its row's largest binade first and both binades are set back last
     (`binades.largest_binade`, `precision.power2`, exact), so neither the centered directions nor their
     product leaves the range where the result does not (row 14098); a row of a zero, an infinite or a NaN
-    direction at its own scale, its arithmetic IEEE's."""
+    direction at its own scale, its arithmetic IEEE's. Its own derivatives, a third order's, are JAX's of this
+    map in its residuals."""
     from dew.nn import sharding
     from dew.nn.kernels.generation import linear_map
 
@@ -150,12 +151,16 @@ def _second(probability: jax.Array, moving: jax.Array, along: jax.Array) -> jax.
 
 
 def _second_moved(residuals, along: jax.Array) -> jax.Array:
-    """`_second`'s map of `along` at its residuals, in at least float32 and returned in `along`'s dtype."""
+    """`_second`'s map of `along` at its residuals, in at least float32 and returned in `along`'s dtype: each
+    direction's entries at the classes no probability reaches held at zero, which no term reads, so its binade
+    is its reached entries' (a masked class's `2^127` beside a reached `2^-40` flushed the `2^-40`)."""
     from dew.nn.binades import largest_binade
     from dew.nn.precision import power2
 
     wide = at_least_fp32(jnp.result_type(*residuals, along))
     probability, moving, widened_along = (value.astype(wide) for value in (*residuals, along))
+    reached = probability != 0
+    moving, widened_along = (jnp.where(reached, value, 0) for value in (moving, widened_along))
     first, second = largest_binade(moving), largest_binade(widened_along)
     product = (_centered(probability, power2(moving, -first))
                * _centered(probability, power2(widened_along, -second)))

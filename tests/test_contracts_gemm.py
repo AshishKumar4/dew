@@ -792,6 +792,53 @@ def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(s
     assert_contract(_softmax(softmax), *args, truth_fn=plain, plain_fn=plain)
 
 
+def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probability_reaches():
+    """A softmax at logits `[0, -1, -inf]` differentiated twice, along `[1, 0, 0]` and along `[2^-40, 0, d]`:
+    the third class, which no probability reaches, moves nothing whatever its direction `d`, `2^127` and zero
+    alike, bit for bit, and the first class's second derivative `p0 (1 - p0) (1 - 2 p0) 2^-40` is no zero,
+    where the masked class's binade normalized the reached `2^-40` away."""
+    from dew.nn import categorical
+
+    logits = jnp.asarray([[0.0, -1.0, -jnp.inf]], jnp.float32)
+    moving = jnp.asarray([[1.0, 0.0, 0.0]], jnp.float32)
+
+    def tangent(z):
+        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
+
+    def second(along):
+        return jax.jvp(tangent, (logits,), (along,))[1]
+
+    large, still = (np.asarray(jax.jit(second)(jnp.asarray([[2.0 ** -40, 0.0, masked]], jnp.float32)))
+                    for masked in (2.0 ** 127, 0.0))
+    np.testing.assert_array_equal(large, still)
+    assert still[0, 0] != 0, still
+
+
+def test_a_softmaxs_tangent_differentiated_in_its_direction_keeps_its_logits_derivative():
+    """`probabilities`' tangent at logits `[0, -1]` differentiated in its direction along `C = [-3 2^126, 3
+    2^126]` and pulled back in the logits along the first: row 14098's reverse over reverse by another order
+    of the same second derivative, finite and bit for bit the pullback of `C`'s own gradient in the logits,
+    where the direction's derivative read the probabilities alone and their cotangent past the range made it
+    NaN."""
+    from dew.nn import categorical
+
+    logits = jnp.asarray([[0.0, -1.0]], jnp.float32)
+    seed = jnp.zeros((1, 2), jnp.float32)
+    large = jnp.asarray([[-3 * 2.0 ** 126, 3 * 2.0 ** 126]], jnp.float32)
+    first = jnp.asarray([[1.0, 0.0]], jnp.float32)
+
+    def directed(z):
+        return jax.jvp(lambda s: jax.jvp(categorical.probabilities, (z,), (s,))[1], (seed,), (large,))[1]
+
+    def pulled(z):
+        return jax.vjp(categorical.probabilities, z)[1](large)[0]
+
+    found = np.asarray(jax.jit(lambda z: jax.vjp(directed, z)[1](first)[0])(logits))
+    plain = np.asarray(jax.jit(lambda z: jax.vjp(pulled, z)[1](first)[0])(logits))
+    assert np.all(np.isfinite(found)), found
+    np.testing.assert_array_equal(found, plain)
+
+
 def test_a_softmax_tangents_derivative_in_its_probabilities_is_finite_where_a_centering_overflows():
     """`categorical.softmax_tangent`'s derivative in its probabilities, at `[0, -1]`'s probabilities and a
     direction `[A, -A]` (`A = 3 2^126`) whose second entry's centering overflows, which reverse over reverse

@@ -344,7 +344,9 @@ FOUR_CHANNELS = dict.fromkeys(range(4), 2.0 ** 62)
      {0: -1.125 * 2.0 ** 127, 1: 0.375 * 2.0 ** 127, 2: 0.375 * 2.0 ** 127, 3: 0.375 * 2.0 ** 127}),
     ({0: 2.0 ** 62, 1: 2.0 ** 42}, 2.0 ** 61, 1.0, {0: 1.0},
      {0: 2.0 ** -41 * (1 + 2.0 ** -22), 1: -(2.0 ** -21)}),
-], ids=["its-projection-past-the-range", "its-part-across-past-the-range", "its-part-across-near-an-axis"])
+    ({0: 2.0 ** 62}, 2.0 ** 61, 1.0, {1: 2.0 ** 127, 2: 2.0 ** -30}, {1: 2.0 ** 126, 2: 2.0 ** -31}),
+], ids=["its-projection-past-the-range", "its-part-across-past-the-range", "its-part-across-near-an-axis",
+        "a-small-seed-beside-a-large-one"])
 def test_a_giant_heads_derivative_holds_a_seed_of_any_size_and_its_part_across_near_an_axis(
         head, threshold, epsilon, seed, expected):
     """A giant head clipped to half its length moves a seed (a tangent forward, a cotangent back) to its
@@ -353,7 +355,9 @@ def test_a_giant_heads_derivative_holds_a_seed_of_any_size_and_its_part_across_n
     (d)); `[-7/4, 5/4, 5/4, 5/4] 2^127` to `[-9/8, 3/8, 3/8, 3/8] 2^127`, where its part across, `-9/4 2^127`
     at the first, overflowed before the gain brought it back (its (f)); and a unit seed along a head `[2^62,
     2^42]` near its first axis to `2^-41 (1 + 2^-22)` there, its part across `2^-40` the other channel's
-    square, where `1 - u_0^2` cancelled to leave epsilon's `2^-63` (its (g))."""
+    square, where `1 - u_0^2` cancelled to leave epsilon's `2^-63` (its (g)); and a seed `2^-30` across a
+    head beside one `2^127` to `2^-31`, its own part across kept at its scale where the large seed's binade
+    flushed it."""
     from dew.nn.attention_terms import clipped
 
     x, seeded, wanted = (np.zeros(8, np.float32) for _ in range(3))
@@ -368,6 +372,23 @@ def test_a_giant_heads_derivative_holds_a_seed_of_any_size_and_its_part_across_n
     np.testing.assert_array_equal(np.asarray(moved), wanted)
     pulled = jax.jit(lambda x, seed: jax.vjp(clip, x)[1](seed)[0])(jnp.asarray(x), jnp.asarray(seeded))
     np.testing.assert_array_equal(np.asarray(pulled), wanted)
+
+
+def test_a_giant_heads_second_derivative_at_its_tie_takes_half_the_gains():
+    """A giant head `[2^62, 0, ...]` whose length plus epsilon `2^62` is its threshold `2^63`, its gain one at
+    the tie: its tangent across the head (along the second channel), differentiated along the head, moves by
+    half the gain's derivative, `-2^-64` there, jitted, as JAX's minimum takes half its operand's derivative
+    at a tie."""
+    from dew.nn.attention_terms import clipped
+
+    x, across, along, expected = (np.zeros(8, np.float32) for _ in range(4))
+    x[0], across[1], along[0], expected[1] = 2.0 ** 62, 1.0, 1.0, -(2.0 ** -64)
+
+    def tangent(x):
+        return jax.jvp(lambda x: clipped(x, 2.0 ** 63, 2.0 ** 62), (x,), (jnp.asarray(across),))[1]
+
+    second = jax.jit(lambda x: jax.jvp(tangent, (x,), (jnp.asarray(along),))[1])(jnp.asarray(x))
+    np.testing.assert_array_equal(np.asarray(second), expected)
 
 
 def test_an_ordinary_heads_clip_differentiates_as_its_formula():
