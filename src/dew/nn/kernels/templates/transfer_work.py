@@ -77,3 +77,26 @@ def _literal(value) -> Hashable:
     hashes as none), an array's numbers in order."""
     held = np.asarray(value)
     return held.item() if held.ndim == 0 else tuple(held.ravel().tolist())
+
+
+def fragments_read(equation, layout) -> int:
+    """The bytes a load of an mma.sync operand's fragments (`plgpu.load` from shared memory into `MMALayouts`'
+    left or right layout, `layout` its value's) reads from shared memory: its value's, once for each warp
+    holding a copy of it (`Replicated` among the layout's warps: a right operand's every warp along its rows,
+    a left's every warp along its columns); none for any other load. A warpgroup's products count their
+    operands' reads themselves (`_product`); mma.sync's read registers, their loads uncounted, so an A100's
+    forward at 64 rows priced its K and V tiles' reads, four warps' each step, as free as at 128 rows, whose
+    each fragment two of a warp's products take (both 0.883 ms at d64 full where 128 rows ran 7% faster,
+    M-NA-87, FS-A100-PRICE2)."""
+    import jax.experimental.mosaic.gpu as mgpu
+    from jax._src.pallas.mosaic_gpu import core as gpu_core
+
+    ref, value = equation.invars[0].aval, equation.outvars[0].aval
+    if getattr(ref, "memory_space", None) != gpu_core.SMEM or not hasattr(layout, "warp_dims"):
+        return 0
+    operands = {getattr(mgpu.MMALayouts(value.dtype, m_warps=warps), side)
+                for warps in (1, 2, 4) for side in ("lhs", "rhs")}
+    if layout not in operands:
+        return 0
+    copies = math.prod(dim.times for dim in (*layout.warp_dims, *layout.lane_dims) if hasattr(dim, "times"))
+    return math.prod(value.shape) * value.dtype.itemsize * copies
