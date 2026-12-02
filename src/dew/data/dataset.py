@@ -2268,7 +2268,8 @@ class StepPhases(Forwarding):
         steps = integer(saved["steps"], "the saved steps")
         tokens = list(listed(saved.get("tokens", []), "saved phase tokens", read=integer,
                              what="a list of committed tokens"))
-        if own is None and not (0 < phase == len(ends) == len(identities) and steps == ends[-1]):
+        if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens)
+                                and steps == ends[-1]):
             # No reader's position stands only for a phase on the committed-token clock the run had read
             # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
             raise _position.MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no "
