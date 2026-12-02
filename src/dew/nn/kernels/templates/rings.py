@@ -773,10 +773,19 @@ class Slots:
                 self.release(name)
 
     def held(self) -> None:
-        """Every slot the step has not read acquired, none given back: a step whose products stay running
-        past it (`Family.walk`'s `in_flight`) gives its slots back a step later (`released`)."""
-        if self._released or self._ahead:
-            raise ValueError("a step whose products run past it gives back no slot early nor reads one ahead")
+        """Every slot the step has not read acquired, none given back but those of the streams it reads ahead:
+        a step whose products stay running past it (`Family.walk`'s `in_flight`) gives its slots back a step
+        later (`released`), but an ahead stream's own slot, whose product the step has read (`Issuer.taken`),
+        now, its next one the next step's."""
+        if self._released - set(self._ahead):
+            raise ValueError("a step whose products run past it gives back early no slot but one it reads "
+                             "ahead")
+        for name in self._ahead:
+            if any(other not in self._ahead for other in self._together[name]):
+                raise ValueError(f"{name}, read ahead, shares its barriers with a stream whose products run "
+                                 "past the step")
+            if name not in self._released:
+                self.release(name)
         self.acquire_all()
 
     def acquire_all(self) -> None:
@@ -788,8 +797,9 @@ class Slots:
                 self[name]
 
 
-def released(rings: dict[str, Ring], turn: Turn) -> None:
+def released(rings: dict[str, Ring], turn: Turn, given: tuple[str, ...] = ()) -> None:
     """Every ring's slot of `turn` given back, once a barrier pair (`held_together`): a step's slots its walk
-    held past it (`Slots.held`)."""
+    held past it (`Slots.held`), but the streams' `given` back by the step itself (those it read ahead)."""
     for group in held_together(rings):
-        _lead(group).release(turn)
+        if not any(name in given for name in group):
+            _lead(group).release(turn)
