@@ -11,6 +11,7 @@ from test_attention_mosaic import WGMMA, _pinned
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_algebra, attention_mosaic, product
 from dew.nn.kernels.templates.attention_mosaic_program import TileWalk, stated
+from dew.nn.kernels.templates.cost import SegmentSteps
 
 pytestmark = pytest.mark.kernel
 
@@ -153,8 +154,8 @@ def test_a_segmented_causal_walk_states_the_share_of_its_steps_it_sees_whole(que
     walk = TileWalk((256, 256), (64, 64), consumers)
     segmented = stated(spec, 2, 4, tile_walk=walk, segmented=True)
     # Aggregate over two rows and four heads, not an equal split across all warpgroups.
-    assert segmented.segments.counts == (8 * whole, 8 * (10 - whole))
-    assert segmented.segment_shares == pytest.approx((whole / 10, 1 - whole / 10))
+    assert segmented.segments == SegmentSteps((8 * whole, 8 * (10 - whole)))
+    assert segmented.segment_shares == (whole / 10, (10 - whole) / 10)
     assert stated(spec, 2, 4, tile_walk=walk).segments is None
 
 

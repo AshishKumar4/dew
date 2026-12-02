@@ -25,9 +25,9 @@ def _row_kernel(body, dtype=jnp.float32, elements: int = 128):
     row = jax.ShapeDtypeStruct((elements,), dtype)
     launch = plgpu.kernel(body, out_type=row, num_threads=1, thread_name="wg",
                           scratch_types=[plgpu.SMEM((elements,), dtype), plgpu.Barrier()])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
-                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
-    return kernel
+    # A warp_map is another mpmd_map nested inside the launch whose traffic is counted.
+    return next(equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
+                if equation.primitive in programs.NATIVE_KERNELS)
 
 
 def _read(source, staged, barrier, times: int = 1):
