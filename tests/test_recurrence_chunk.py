@@ -1773,13 +1773,14 @@ def test_the_ssd_port_refuses_a_forked_call_named_to_it():
     assert recurrence_chunk.SSD_PORT_FORKED in named.value.refusals
 
 
-def narrowed_draw(hooks, seed: int, *, entries: bool = False):
+def narrowed_draw(hooks, seed: int):
     """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
     recurrence template's fast backward trains it (`mainloop_backward.fast_backward_form`)."""
-    operands, seeded = entered_draw(hooks, seed, entries=entries)
+    operands, seeded = entered_draw(hooks, seed)
     return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
                                             for name in ('query', 'key', 'value', 'beta')
                                             if getattr(operands, name) is not None}), seeded
+
 
 FORKED_TEMPLATE = [HOOKS[4], HOOKS[8], FORMED[4], TURNED]
 """The forked call's forms on the template: the gated delta rule, Kimi delta attention, Mamba2's SSD and a

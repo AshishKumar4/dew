@@ -18,10 +18,11 @@ import numpy as np
 
 from dew.algebra import scan
 from dew.nn.derivatives import KernelGlue, contracted
-from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write
+from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
 from dew.nn.kernels.recurrence_algebra import suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add, compensated_difference
 from dew.nn.scatter import gather_positions
+from dew.nn.sharding import rows_like
 
 TWO_PI = (np.float32(2 * np.pi), np.float32(2 * np.pi - float(np.float32(2 * np.pi))))
 """2 pi as fp32's nearest and what it drops, a turn's whole in double float."""
@@ -106,8 +107,8 @@ def _first_tokens(firsts, length: int) -> jax.Array:
     """Each document's first token `[B, T]` of its first slots `firsts` `[B, D]` (one past a row's last,
     none)."""
     firsts = jnp.asarray(firsts, jnp.int32)
-    rows = jnp.arange(firsts.shape[0])[:, None]
-    return jnp.zeros((firsts.shape[0], length), bool).at[rows, firsts].set(True, mode='drop')
+    return scatter_rows(rows_like(jnp.zeros((firsts.shape[0], length), bool), firsts), firsts,
+                        jnp.ones_like(firsts, bool))
 
 
 def _turned_primal(launch, scale, group, held, query, key, value, g, beta, state, skip, entry, turn, starts,
