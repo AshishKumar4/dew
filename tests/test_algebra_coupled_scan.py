@@ -126,6 +126,17 @@ def test_scan_reader_preserves_weak_scalar_promotion(coupled, weak_first):
             np.testing.assert_array_equal(forms.replay(chunk, initial[1])[0], expected)
 
 
+def test_coupled_chunk_checks_its_length_after_a_short_chunk_with_the_same_token_types():
+    spec = declaration(1.0, STATE, WIDTH, jnp.float32, reset=False, bound=2.0 ** 120)
+    forms = scan.derive_scan(spec, saturation=SATURATION)
+    tokens = dict(zip(spec.operands, draws(packed=False)(0)[:-1], strict=True))
+    h = forms.init({})[1]
+    # The bound on the sum grows with length even when the same token program serves both.
+    forms.replay({name: value[:2] for name, value in tokens.items()}, h)
+    with pytest.raises(Refused):
+        forms.replay({name: jnp.concatenate([value] * 4) for name, value in tokens.items()}, h)
+
+
 def test_a_coupled_chunks_replay_is_its_token_scan():
     """A chunk's replay (`Derived.replay`, the adjoint's walk) from an entering pair: each output and the pair
     leaving it the token-by-token scan's from that pair, bit for bit."""

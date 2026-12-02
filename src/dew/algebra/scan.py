@@ -139,19 +139,20 @@ class Scan:
     readout_stride: int = 1
 
 
-def _traced(declaration: Scan, function: Callable, names: tuple[str, ...], chunk: Mapping):
-    """`function` (the declaration's update or readout) traced at one token of `chunk`: the state's type (a
-    pair's two, `paired`) and each operand's without its walked axis, jit disabled so a jitted library
-    function's equations are the declaration's own."""
-    def named(h, *xs):
-        return function(h, **dict(zip(names, xs, strict=True)))
-
+def _traces(declaration: Scan, names: tuple[str, ...], tokens: tuple[jax.ShapeDtypeStruct, ...]):
+    """Trace the update and readout over the same token types used to key their affine parts."""
     states = declaration.state
     typed = (tuple(jax.ShapeDtypeStruct(*state) for state in states) if paired(states)
              else jax.ShapeDtypeStruct(*states))
-    tokens = [token_type(declaration, chunk, name) for name in names]
-    with jax.disable_jit():
+
+    def trace(function):
+        def named(h, *xs):
+            return function(h, **dict(zip(names, xs, strict=True)))
+
         return jax.make_jaxpr(named)(typed, *tokens)
+
+    with jax.disable_jit():
+        return trace(declaration.update), trace(declaration.readout)
 
 
 def paired(states) -> bool:
@@ -160,11 +161,15 @@ def paired(states) -> bool:
         isinstance(state, tuple) and len(state) == 2 and isinstance(state[0], tuple) for state in states)
 
 
-def token_type(declaration: Scan, chunk: Mapping, name: str) -> jax.ShapeDtypeStruct:
-    """`chunk`'s operand `name` at one token: its type without the walked axis."""
-    axes = zip(chunk[name].shape, declaration.operands[name], strict=True)
-    return jax.ShapeDtypeStruct(tuple(extent for extent, axis in axes if axis != declaration.walked),
-                                chunk[name].dtype)
+def _token_types(declaration: Scan, names: Sequence[str], chunk: Mapping) -> tuple[jax.ShapeDtypeStruct, ...]:
+    """The operand types the token body sees, without their walked extents."""
+    def token(name):
+        value = chunk[name]
+        axes = zip(value.shape, declaration.operands[name], strict=True)
+        shape = tuple(size for size, axis in axes if axis != declaration.walked)
+        return jax.ShapeDtypeStruct(shape, value.dtype, weak_type=jax.typeof(value).weak_type)
+
+    return tuple(map(token, names))
 
 
 def derive_scan(declaration: Scan, *, saturation: program.Saturation,
@@ -203,7 +208,9 @@ def derive_scan(declaration: Scan, *, saturation: program.Saturation,
     if paired(declaration.state):
         if declaration.readout_stride != 1:
             raise Refused("a coupled pair's scan does not support readout_stride > 1")
-        return _coupled(declaration, saturation)
+        from dew.algebra.coupled_scan import derive_coupled
+
+        return derive_coupled(declaration, saturation=saturation)
     names = tuple(name for name in declaration.operands if name != declaration.reset)
     shape, dtype = _keyed_state(declaration)
 
@@ -213,10 +220,9 @@ def derive_scan(declaration: Scan, *, saturation: program.Saturation,
     decomposed: collections.OrderedDict = collections.OrderedDict()
 
     def affine_of(chunk: Mapping):
-        key = (tuple((tuple(chunk[name].shape), str(chunk[name].dtype)) for name in names), derive.context())
-        return _cache.holding(decomposed, key, lambda: linear_scan.parts(
-            _traced(declaration, declaration.update, names, chunk),
-            _traced(declaration, declaration.readout, names, chunk), saturation), derive.FORMS_HELD)
+        tokens = _token_types(declaration, names, chunk)
+        return _cache.holding(decomposed, (tokens, derive.context()), lambda: linear_scan.parts(
+            *_traces(declaration, names, tokens), saturation), derive.FORMS_HELD)
 
     # A walk's decay and state carried in its chunks' accumulation (`parts`' float32 at least; a float64
     # state's, float64), the state rounded to its declared dtype once, at the finish: a 16-bit state carried
@@ -253,10 +259,9 @@ def derive_scan(declaration: Scan, *, saturation: program.Saturation,
         return state[1].astype(dtype)
 
     def replay(chunk, h, walked=None):
-        if walked is None:
-            return _replayed(declaration, names, affine_of(chunk), chunk, h)
-        # A walk's hooks take its documents' memories up where a reset would have zeroed them.
-        return _replayed(_unreset(declaration), names, affine_of(chunk), chunk, h, walked)
+        # Hooks load the document's own memory where a reset would have zeroed it.
+        read = declaration if walked is None else _unreset(declaration)
+        return _replayed(read, names, affine_of(chunk), chunk, h, walked)
 
     return Derived(init, _stepped, merge, finish, mapped,
                    {"rounding": "compensated prefix", "walked": declaration.walked},
@@ -267,8 +272,11 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
                    saturation: program.Saturation, splits: collections.OrderedDict, splits_held: int,
                    issue, transition: bool, window) -> Prepared:
     """Prepare one chunk (or `window` segment) into its carry split and optional transition."""
-    (exponent, *values), held_scale = _segment_parts(declaration, names, affine, chunk, window)
     read = declaration if window is None else _unreset(declaration)
+    parts, held_scale = _token_parts(read, names, affine, chunk)
+    if window is not None:
+        parts = _windowed(parts, window, readout_stride=read.readout_stride)
+    exponent, *values = parts
     decays = _started(_decays(exponent, affine.base2), None if read.reset is None else chunk[read.reset])
     natural = _walked(exponent, affine.base2)
     tokens, entering = _read_entering(read, chunk, dict(zip(TOKENS, values, strict=True)))
@@ -287,11 +295,11 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
         held = _prepared(form, tokens, decays, issue or _issued)
         given = (*_flat_decays(decays), *(tokens[name] for name in TOKENS), *held.values())
         # A split is priced and traced in its own target, precision, numerics and mesh.
-        key = (derive.context(), affine.base2, corrected, affine.values_read, apart, extents.across,
-               extents.before, extents.erased, stride,
-               *((value.shape, str(value.dtype)) for value in given))
+        avals = tuple(jax.ShapeDtypeStruct(v.shape, v.dtype, weak_type=jax.typeof(v).weak_type)
+                      for v in given)
+        key = (derive.context(), affine.update, affine.readout, extents, avals)
         split = _cache.holding(splits, key, lambda: _split(
-            declaration, names, chunk, affine, form, tuple(held), given,
+            declaration, names, chunk, affine, form, tuple(held), avals,
             jax.ShapeDtypeStruct(shape, carried), extents.tokens, saturation), splits_held)
     across = _walked(tokens["E"], affine.base2) if extents.across else None
     prepared = Prepared((natural, split.prepare(*given, issue=issue or _issued)), split, corrected,
@@ -307,23 +315,6 @@ def _keyed_state(declaration: Scan) -> tuple:
     if len(shape) != 2:
         raise Refused("a state of rank other than two (keys by values) has no chunk form here")
     return shape, dtype
-
-
-def _coupled(declaration: Scan, saturation: program.Saturation) -> Derived:
-    """A pair's forms (`coupled_scan.derive_coupled`)."""
-    from dew.algebra.coupled_scan import derive_coupled
-
-    return derive_coupled(declaration, saturation=saturation)
-
-
-def _segment_parts(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, window=None):
-    """A chunk's token parts (`_token_parts`), or where `window` is given (`(origin, through)`) a document's
-    segment of it (`_windowed`, `_unreset`'s): every token before its origin the identity, so a token
-    reading the state entering it (`Scan.reads`) at the origin reads the memory the window enters with."""
-    if window is None:
-        return _token_parts(declaration, names, affine, chunk)
-    parts, unlanded = _token_parts(_unreset(declaration), names, affine, chunk)
-    return _windowed(parts, window, readout_stride=declaration.readout_stride), unlanded
 
 
 def _unreset(declaration: Scan) -> Scan:
@@ -420,7 +411,7 @@ def _at_token(declaration: Scan, names: Sequence[str], affine, token: Mapping, *
     narrower prefix loses a decay's digits to its partials' magnitude, and float16's overflows past six
     resets (65504); a reset token's decay `RESET_DECAY`."""
     extract = _update_token if update_only else _token
-    exponent, *values = extract(affine, tuple(token[name] for name in names))
+    exponent, *values = extract(affine, *token_terms(affine, tuple(token[name] for name in names)))
     exponent = exponent.astype(at_least_fp32(exponent.dtype))
     if declaration.reset is not None:
         exponent = jnp.where(token[declaration.reset], RESET_DECAY, exponent)
@@ -429,7 +420,7 @@ def _at_token(declaration: Scan, names: Sequence[str], affine, token: Mapping, *
 
 def _readout_at_token(names: Sequence[str], affine, token: Mapping) -> tuple:
     """One readout row's reader `Q` and free readout `R` (`_readout_token`)."""
-    return _readout_token(affine, tuple(token[name] for name in names))
+    return _readout_token(affine, *token_terms(affine, tuple(token[name] for name in names)))
 
 
 def _walked_tokens(declaration: Scan, chunk: Mapping) -> tuple[dict, dict]:
@@ -911,9 +902,9 @@ def _magnitude(bound: float | tuple[float, float] | None) -> float | None:
 
 
 def _split(declaration: Scan, names: Sequence[str], chunk: Mapping, affine, form: linear_scan.Form,
-           held: tuple, given: tuple, state: jax.ShapeDtypeStruct, chunk_size: int,
+           held: tuple, avals: tuple, state: jax.ShapeDtypeStruct, chunk_size: int,
            saturation: program.Saturation) -> carry.Split:
-    """The chunk function's split (`carry.split`) at the shapes of `given`, its decays, tokens and the form's
+    """The chunk function's split (`carry.split`) at its operand types, its decays, tokens and the form's
     values that read no state (`held`, prepared), its operands bounded as the declaration ranges them
     (`_ranges`), a solve's inverse by its bound."""
     if linear_scan.looped((form.outputs, form.state)):
@@ -922,7 +913,6 @@ def _split(declaration: Scan, names: Sequence[str], chunk: Mapping, affine, form
     bound = ranges.pop("inverse", None)
     ranges.update({DECAYS + len(TOKENS) + place: bound for place, node in enumerate(held)
                    if bound is not None and linear_scan.inverse(node)})
-    avals = [jax.ShapeDtypeStruct(value.shape, value.dtype) for value in given]
     return carry.split(functools.partial(_chunk, form, held, affine.values_read, affine.base2), state, avals,
                        (1,),
                        saturation=saturation, ranges=ranges,
@@ -979,12 +969,12 @@ def _ranges(declaration: Scan, names: Sequence[str], chunk: Mapping, affine,
     value's (`_token`'s) as the declared operands bound it (`terms.Region`'s magnitudes), and the solve's
     inverse's entries' bound under "inverse" (`prepare` places it); a value an unbounded operand's has
     none."""
-    tokens = [jax.ShapeDtypeStruct(tuple(extent for extent, axis in zip(chunk[name].shape,
-                                                                          declaration.operands[name],
-                                                                          strict=True)
-                                         if axis != declaration.walked), chunk[name].dtype)
-              for name in names]
-    closed = jax.make_jaxpr(lambda *xs: _with_reader_scale(affine, _token(affine, xs))[1:])(*tokens)
+    tokens = _token_types(declaration, names, chunk)
+
+    def scaled_parts(*xs):
+        return _with_reader_scale(affine, _token(affine, *token_terms(affine, xs)))[1:]
+
+    closed = jax.make_jaxpr(scaled_parts)(*tokens)
     declared = {index: declaration.ranges[name] for index, name in enumerate(names)
                 if name in declaration.ranges}
     region = terms.region(closed, declared)
@@ -1279,9 +1269,8 @@ def _substituted(lower, given):
     return lax.fori_loop(0, given.shape[0], row, jnp.zeros_like(given))
 
 
-def _update_token(parts: linear_scan.Parts, token: tuple) -> tuple:
+def _update_token(parts: linear_scan.Parts, shape: tuple, along: Callable) -> tuple:
     """One token's update-only parts: `(exponent, B, U, s, C, across, erase)`."""
-    shape, along = token_terms(parts, token)
     carried = at_least_fp32(aval(parts.update.jaxpr.invars[0]).dtype)
     keys, values = shape
     B, U = along(parts.left, keys), along(parts.right, values)
@@ -1295,21 +1284,20 @@ def _update_token(parts: linear_scan.Parts, token: tuple) -> tuple:
     return exponent, B, U, s, C, across, erase
 
 
-def _readout_token(parts: linear_scan.Parts, token: tuple) -> tuple:
+def _readout_token(parts: linear_scan.Parts, shape: tuple, along: Callable) -> tuple:
     """One token's readout-only parts: `(Q, R)`."""
-    shape, along = token_terms(parts, token)
     keys, values = shape
     reader, out = (values, keys) if parts.values_read else (keys, values)
     return along(parts.reader, reader), along(parts.free, out)
 
 
-def _token(parts: linear_scan.Parts, token: tuple) -> tuple:
+def _token(parts: linear_scan.Parts, shape: tuple, along: Callable) -> tuple:
     """One token's exponent, input vector `B` and values `U`, correction strength `s` and vector `C`, reader
     `Q`, free readout `R` (zeros where the readout has none) and exponent along the values `E` (zeros where
     its update decays none, `linear_scan.Parts.across`): the affine map's parts
     (`linear_scan.Parts`) at the token's values, each in float32 at least."""
-    exponent, B, U, s, C, across, erase = _update_token(parts, token)
-    Q, R = _readout_token(parts, token)
+    exponent, B, U, s, C, across, erase = _update_token(parts, shape, along)
+    Q, R = _readout_token(parts, shape, along)
     return exponent, B, U, s, C, Q, R, across, erase
 
 
@@ -1326,8 +1314,11 @@ def token_terms(parts, token: tuple, states: int = 1) -> tuple[tuple[int, ...], 
         traced, atom = parts.atoms[index]
         if isinstance(atom, jcore.Literal):
             return jnp.asarray(atom.val)
-        env = envs.setdefault(id(traced), environment(traced, (*(zero,) * states, *token), {}))
-        evaluate(traced, env, read_by(traced.jaxpr, {atom}))
+        env = envs.get(id(traced))
+        if env is None:
+            env = envs[id(traced)] = environment(traced, (*(zero,) * states, *token), {})
+        if atom not in env:
+            evaluate(traced, env, read_by(traced.jaxpr, {atom}))
         return env[atom].astype(at_least_fp32(env[atom].dtype))
 
     def along(term, extent: int | None):
