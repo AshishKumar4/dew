@@ -24,6 +24,7 @@ the law's path (`merged_split`)."""
 import collections
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Sequence
 from typing import ClassVar, NamedTuple
 
@@ -62,6 +63,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels.templates.inline_work import SECTOR
 
 _OUTPUT_KINDS = (Kind.HEAD, Kind.QUERY, Kind.OUTPUT)
 
@@ -340,6 +342,43 @@ def _chunks(slices: int, read: Callable[[jax.Array], tuple]) -> tuple[Callable, 
 
 
 
+def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], element_bytes: int) -> int:
+    """Distinct sector bytes in a dense array's origin-aligned rectangular slice. A gap in the
+    query or channel extent need not span a whole sector. Count a sector shared by adjacent runs
+    once. Only offsets modulo a sector differ, however many slices and heads the grid covers.
+    """
+    if not all(used):
+        return 0
+    pitch = extent = payload = element_bytes
+    stripes = []
+    for full, take in zip(reversed(shape), reversed(used), strict=True):
+        if take > 1 and pitch != payload:
+            stripes.append((take, pitch, extent))
+        elif not stripes:
+            payload *= take
+        extent += (take - 1) * pitch
+        pitch *= full
+
+    @functools.cache
+    def sectors(level: int, offset: int) -> int:
+        if not level:
+            return -(-(offset + payload) // SECTOR)
+        runs, stride, span = stripes[level - 1]
+        if stride % SECTOR == 0 and offset == 0:
+            return runs * sectors(level - 1, 0)
+        # All runs but the last: don't count a last sector that the following run also touches.
+        period = SECTOR // math.gcd(SECTOR, stride)
+        cycles, left = divmod(runs - 1, period)
+        count = sectors(level - 1, (offset + (runs - 1) * stride) % SECTOR)
+        for i in range(min(runs - 1, period)):
+            start = (offset + i * stride) % SECTOR
+            shared = (start + span - 1) // SECTOR == (start + stride) // SECTOR
+            count += (cycles + (i < left)) * (sectors(level - 1, start) - shared)
+        return count
+
+    return sectors(len(stripes), 0) * SECTOR
+
+
 def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
                       queries: int, width: int, block: int, target: generation.GpuTarget,
                       has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
@@ -401,39 +440,25 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
 
     passes = 3 * chunks
     padded_item, stacked_item = padded.dtype.itemsize, stacked.dtype.itemsize
-    init_reads = int(has_initial)
-    output_bytes = sum(
-        rows * (width if kind is Kind.OUTPUT else blocks) * spec.dtype.itemsize
-        for kind, spec in zip(output_kinds, output_specs, strict=True))
     if family is not None:
         row_work = (_role_work(block_roles[0]) + emission.repeated(_role_work(block_roles[1]), blocks - 1)
                     if blocks > 1 else _role_work(block_roles[0]))
         emitted_total = emission.repeated(row_work, rows)
-        # Every block's valid columns of each slice (each block's own, `merged_mosaic._columns`), and its
-        # maxima and totals.
-        load_bytes = 3 * slices * (min(width, read_width) * padded_item + blocks * 2 * stacked_item)
-        read_bytes = float(rows * (load_bytes
-                                   + init_reads * (width * padded_item + blocks * 2 * stacked_item)))
+        cols = min(width, read_width)  # Mosaic masks each lane past the logical width.
         single_writer = blocks == 1 or block_roles[0].fixed.device_bytes > block_roles[1].fixed.device_bytes
-        stats_writers = 0 if out_dtype is not None else (1 if single_writer else blocks)
-        out_item = padded_item if out_dtype is None else jnp.dtype(out_dtype).itemsize
-        total_device_bytes = float(
-            rows * (load_bytes + init_reads * (width * padded_item + blocks * 2 * stacked_item)
-                    + width * out_item + stats_writers * 2 * stacked_item) + output_bytes)
+        stats_writers = 1 if single_writer else blocks
     else:
         emitted_total = emission.repeated(_role_work(block_roles[0]), launched)
-        read_bytes = float(rows * ((3 * slices * read_width + init_reads * width) * padded_item
-                                   + blocks * (3 * slices + init_reads) * 2 * stacked_item))
-        if out_dtype is None:
-            total_device_bytes = float(
-                rows * ((3 * slices * read_width + (init_reads + 1) * width) * padded_item
-                        + (blocks * (3 * slices + init_reads) + 1) * 2 * stacked_item))
-        else:
-            out_item = jnp.dtype(out_dtype).itemsize
-            total_device_bytes = float(
-                rows * (3 * slices * read_width * padded_item + init_reads * width * padded_item
-                        + width * out_item + blocks * (3 * slices + init_reads) * 2 * stacked_item)
-                + output_bytes)
+        cols = min(channels, read_width)  # Triton's BlockSpec stops at its physical extent.
+        stats_writers = 1
+    pass_bytes = rows * slices * (cols * padded_item + blocks * 2 * stacked_item)
+    initial_bytes = rows * (width * padded_item + blocks * 2 * stacked_item) if has_initial else 0
+    read_bytes = 3 * pass_bytes + initial_bytes
+    side_bytes = sum(rows * (width if kind is Kind.OUTPUT else blocks) * spec.dtype.itemsize
+                     for kind, spec in zip(output_kinds, output_specs, strict=True))
+    out_item = padded_item if out_dtype is None else jnp.dtype(out_dtype).itemsize
+    written = rows * (width * out_item + (stats_writers * 2 * stacked_item if out_dtype is None else 0))
+    total_device_bytes = read_bytes + side_bytes + written
     # A program's passes each wait on its chunk's loads before the next (`means.merged_state_chunked`'s
     # joining, placing and summing passes, a chunk a trip): the copies its dependent path waits on, a
     # part's copy latency each, over a program's reads (its blocks read alike) and none of its stores. A
@@ -443,8 +468,26 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
     # A Triton launch's measured slope a slot (`_triton_slot_steps`), the copies' path's alternative, not
     # added to its waits: the launches' measured growth holds both.
     slots = () if family is not None else (cost.Chain(span=_triton_slot_steps(total_slices)),)
-    total = dataclasses.replace(emitted_total, device_bytes=total_device_bytes, span=float(passes),
-                                kernels=1.0, chains=(*emitted_total.chains, waited, *slots))
+    rereads = 0
+    if target.l2_rate and target.l2_bytes:
+        # Each partial value and stat is cold once; later passes and other channel blocks can reuse it
+        # if the touched slices, inputs and outputs fit the part's L2 together. This assumes locality,
+        # not guaranteed hits. No measured rate or insufficient capacity: keep all passes at DRAM.
+        values = _sector_bytes(padded.shape, (batch, slices, queries, heads, cols), padded_item)
+        stats = _sector_bytes(stacked.shape, (2, batch, heads, slices, queries), stacked_item)
+        other = whole(rows * width * out_item, SECTOR)
+        if out_dtype is None:
+            other += 2 * whole(rows * stacked_item, SECTOR)
+        other += sum(whole(math.prod(spec.shape) * spec.dtype.itemsize, SECTOR)
+                     for spec in (*extra_s, *output_specs))
+        if values + stats + other <= target.l2_bytes:
+            # Work.l2_bytes prices repeated payload only, not all L2 sector transfers: the cold fills
+            # also pass through L2. Leave side reads, initial-state reads and stores at their old price.
+            unique = rows * slices * (cols * padded_item + 2 * stacked_item)
+            rereads = 3 * pass_bytes - unique
+            total_device_bytes = values + stats + initial_bytes + side_bytes + written
+    total = dataclasses.replace(emitted_total, device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
+                                span=float(passes), chains=(*emitted_total.chains, waited, *slots))
     return total, launched
 
 
