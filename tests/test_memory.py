@@ -102,6 +102,7 @@ def test_a_linear_memory_on_the_recurrence_is_its_general_path(name):
                     seeds=MEMORY_SEEDS, truth_fn=written(module, dtype=jnp.float64, segments=segments))
 
 
+@pytest.mark.check1_shards(seeds=512, per_task=128)
 def test_a_self_generated_target_carries_the_outer_gradient():
     """The self-modifying memory trains through its own target: the gradients of its stream and of
     every parameter, the value projection's included, which reaches the output only through the target
@@ -770,7 +771,8 @@ def test_a_memory_recomputes_its_chunks_only_where_its_rung_names_them(name):
             with recomputing(names):
                 return jnp.sum(module.apply(params, x, PLAIN_CALL))
 
-        return jax.jit(jax.grad(loss)).lower(params, x).compile().cost_analysis()["flops"]
+        # The step as JAX states it, before XLA's passes: what the rung recomputes is in its program there.
+        return jax.jit(jax.grad(loss)).lower(params, x).cost_analysis()["flops"]
 
     assert flops(()) < flops(("memory_chunk",))
 
