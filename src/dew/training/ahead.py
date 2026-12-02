@@ -1299,25 +1299,24 @@ def stated_limit(devices: Sequence) -> int | None:
 
 def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, steps: int | None,
                                       examples: int | None = None, resume: Resume = "auto") -> Batch:
-    """The batch `trainer`'s first step takes from `loader`, as `fit` would start the run: an input its
-    objective names alone declared first (`Trainer._declare_input`), the loader read through its device
-    steps and the run's clock (its `steps`, or the `examples` it is bounded to, `Trainer._reading`), the
-    run checked (`Trainer.validate`), and the first batch of the stream of this process's share fit opens
+    """The batch `trainer`'s first step takes from `loader`, as `fit` would start the run: the loader read
+    through its device steps, each phase's, and the run's clock (its `steps`, or the `examples` it is
+    bounded to, `Trainer._reading`), the first batch of the stream of this process's share fit opens
     (`Trainer._stream_partition`, its ramp's stages beginning where updates do) from the position its
     checkpoint left a run resumed under `resume` at (`Checkpoints.position`), under the layout's rules,
     or started again where its plan changed and the run resumes its data relaxed, as the run's resume
-    reads it (`dew.training.startup.resume_admitted`, row 3917). A run its checkpoint
-    completes has no step to take, and is refused. What a step compiled ahead (`AheadTarget.compiled`)
-    and an offline view of a run (`dew.config.RunConfig.viewed`) start from."""
+    reads it (`dew.training.startup.resume_admitted`, row 3917), an input its objective names alone
+    declared from it, through its phase's device steps (`Trainer._declare_input`), and the run checked
+    (`Trainer.validate`). A run its checkpoint completes has no step to take, and is refused. What a step
+    compiled ahead (`AheadTarget.compiled`) and an offline view of a run (`dew.config.RunConfig.viewed`)
+    start from."""
     from flax import linen as nn
 
     from dew.data.dataset import DataPartition
     from dew.training._fit import data_resumed, first_batch
     from dew.training.startup import resumed_step
 
-    trainer._declare_input(lambda: first_batch(loader, trainer._stream_partition()))
     trainer._reading(loader, examples=examples, steps=steps)
-    trainer.validate(steps=steps)
     checkpoints = trainer.checkpoints
     resumed = resumed_step(trainer, resume)
     if resumed is not None and steps is not None and resumed >= steps:
@@ -1328,11 +1327,15 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     with nn.logical_axis_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition()
         if checkpoints is None or resumed is None:
-            return first_batch(loader, partition)
-        saved = DataPartition.of(trainer.device_mesh)
-        position, _ = data_resumed(loader, partition, lambda: checkpoints.position(resumed, saved),
-                                   resume=trainer.data_resume, step=resumed)
-        return first_batch(loader, partition, position)
+            batch = first_batch(loader, partition)
+        else:
+            saved = DataPartition.of(trainer.device_mesh)
+            position, _ = data_resumed(loader, partition, lambda: checkpoints.position(resumed, saved),
+                                       resume=trainer.data_resume, step=resumed)
+            batch = first_batch(loader, partition, position)
+    trainer._declare_input(lambda: batch)
+    trainer.validate(steps=steps)
+    return batch
 
 
 class CompiledAhead(SystemExit):

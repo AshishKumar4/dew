@@ -1008,10 +1008,11 @@ class Trainer(Generic[Loss, Effects]):
 
     def _builds_window(self, state: TrainState, candidate: Candidate, window: int) -> bool:
         """Whether a step of `window` microbatches over `state` builds its window first (`_window_of`): a
-        state that holds none, or a ramp's stage whose window replays other shapes."""
-        held, staged = state.window, self._shape.ramp or self._shape.stage_starts
+        state that holds none, or one whose window replays other shapes, as a ramp's stage's or a phase's
+        of other device steps does, each beginning where an update does."""
+        held = state.window
         return window > 1 and self.step is None and (
-            held is None or (bool(staged) and not held.replays(candidate.prepared.window)))
+            held is None or not held.replays(candidate.prepared.window))
 
     def _windowing(self, device: tuple[DeviceStep, ...]) -> Windowing:
         """What its runs' empty windows are built by (`empty_window`), the records its `device` steps make."""
@@ -1453,10 +1454,6 @@ class Trainer(Generic[Loss, Effects]):
                 # The step's pass count and device steps, the phase its batch was read in (`phase_passes`),
                 # which the state it steps is then trained in (`took`).
                 self.phase_passes.took(batch)
-                if self.phase_passes.key(batch_signature(device)) not in compiled and self.rollout is None:
-                    # Each batch of a shape the run has not stepped is checked against what the objective
-                    # declares, a later ramp's or schedule's stage as the first; a rollout writes its own.
-                    check_inputs(self, device)
                 known, began, before = compiled.made, time.perf_counter(), interval.compiling
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
@@ -1780,7 +1777,7 @@ class Trainer(Generic[Loss, Effects]):
                         else:
                             self._fitting(abstract, placed_first)
                     if fresh is not None:
-                        begun = self._compiled_fresh(run, fresh, first, placed_first)
+                        begun = self._compiled_fresh(run, fresh, placed_first)
             elif position is not None:
                 # Its first batch read, so its worker has restored the stream or started it again
                 # (`_prefetched`), which the run reports as it starts (`DataRestarted`).
@@ -1824,15 +1821,15 @@ class Trainer(Generic[Loss, Effects]):
             averaged=self.objective.ema is not None and not self.objective.ema_is_reference))
         return state, shardings, False
 
-    def _compiled_fresh(self, run: FitRun, fresh: Start, first: Batch, placed: Batch) -> Compiling | None:
-        """A fresh start's first step compiled over `placed`, its first batch's shapes, where the layout
+    def _compiled_fresh(self, run: FitRun, fresh: Start, placed: Batch) -> Compiling | None:
+        """A fresh start's first step compiled over `placed`, its first batch's shapes, at its phase
+        (`PhasePasses.at`, which the start's fit check took), where the layout
         choice planned none over them, its start's program compiling beside it (`_start_compiling`); None
         where it is not compiled here (`_compiles_beside`). A refusal of its planning, a failed compile or an
         interrupt stops the run as the start compiles; its exit then waits for it (`options.compiling`)."""
         if not self._compiles_beside():
             return None
         begun = self._start_compiling(run, fresh)
-        self.phase_passes.at(first)
         with run.startup.phase("compile", "compiling the step"), run.held():
             # As the loop hands its step the batch, planned once: where the layout's choice did, not again.
             if run.searched != planned_over(batch := handed(placed, self._shape.examples), self._shape):
@@ -2405,6 +2402,10 @@ class Trainer(Generic[Loss, Effects]):
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
         if signature not in compiled:
+            if self.rollout is None:
+                # Each step the run has not compiled checks its batch against what the objective declares, a
+                # later ramp's, schedule's or cooldown's as the first; a rollout writes its own.
+                check_inputs(self, batch)
             read_taken(self, run)
             # A process whose reader changed a field or a shape would compile
             # a program whose collectives its peers' never meet.
