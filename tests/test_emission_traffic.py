@@ -497,23 +497,25 @@ def test_a_split_between_two_data_dependent_walks_cannot_force_a_reread():
         lax.fori_loop(0, lax.cond(role == 0, lambda: 0, lambda: 3 - n), other, 0)
         pl.when(role == 1)(lambda: _stored(staged, out))
 
-    launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg",
-                          scratch_types=[plgpu.SMEM(row.shape, row.dtype), plgpu.SMEM(counts.shape, counts.dtype),
-                                         plgpu.Barrier(), plgpu.Barrier()])
+    scratch = [plgpu.SMEM(row.shape, row.dtype), plgpu.SMEM(counts.shape, counts.dtype),
+               plgpu.Barrier(), plgpu.Barrier()]
+    launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg", scratch_types=scratch)
     (kernel,) = [eq for eq in programs.equations(jax.make_jaxpr(launch)(row, counts).jaxpr)
                  if eq.primitive in programs.NATIVE_KERNELS]
     assert emission.launch_work(kernel, Stated(steps=4)).l2_bytes == 0
 
 
 @pytest.mark.parametrize("programs_per_grid", [1, 2])
-def test_walked_reads_match_the_minimum_over_feasible_loop_counts(programs_per_grid):
+@pytest.mark.parametrize("proofs", [((2, None, None, 0), (None, None, 1, 2)),
+                                    ((0, None, None, None), (None, None, 0, None))])
+def test_walked_reads_match_the_minimum_over_feasible_loop_counts(programs_per_grid, proofs):
     """A known read need not have a known neighbouring loop. Enumerate all small allocations of
     the remaining trips across two roles: unequal weights estimate issue, but only actual segment
     totals constrain which loops must read. A total upper bound cannot force even one extra read."""
     rates = ((3, 1, 2, 5), (2, 0, 4, 1))
-    proofs = ((2, None, None, 0), (None, None, 1, 2))
-    roles = tuple(emitted.Role(cost.Work(), tuple(cost.Work(device_reads=(rate,)) for rate in row), proven=known)
-                  for row, known in zip(rates, proofs, strict=True))
+    walks = [tuple(cost.Work(device_reads=(rate,)) for rate in row) for row in rates]
+    roles = tuple(emitted.Role(cost.Work(), row, proven=known)
+                  for row, known in zip(walks, proofs, strict=True))
     measured = emitted.Emitted(roles, segments=(0.25, 0.75))
     unknown = [(r, i) for r, role in enumerate(proofs) for i, count in enumerate(role) if count is None]
     by_segment, by_total = {}, {}
@@ -523,7 +525,7 @@ def test_walked_reads_match_the_minimum_over_feasible_loop_counts(programs_per_g
         counts = [[(count or 0) * programs_per_grid for count in role] for role in proofs]
         for (r, i), count in zip(unknown, allocation, strict=True):
             counts[r][i] = count
-        totals = tuple(sum(sum(row[i:i+2]) for row in counts) for i in (0, 2))
+        totals = tuple(sum(sum(row[i:i + 2]) for row in counts) for i in (0, 2))
         reads = sum(sum(c * r for c, r in zip(row, rate, strict=True))
                     for row, rate in zip(counts, rates, strict=True))
         by_segment[totals] = min(reads, by_segment.get(totals, reads))
