@@ -305,13 +305,16 @@ def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, pe
     return exponentials, weights, slopes, seen
 
 
-def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen):
+def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen, *, at_anchor=None):
     """Second half of `_scores` for undropped fast-form walks (row 11659): derived score cotangents from
     normalized `weights` and `dp`."""
     tiles = {"weights": weights, "products": dp, "anchor": _read(anchor), "delta": _read(delta)}
     if seen is not None:
         tiles["seen"] = seen
-    return derived_from_weights(keys_first=bool(coords.keys_first), masked=seen is not None).mapped(tiles)
+    if at_anchor is not None:
+        tiles["at_anchor"] = at_anchor
+    return derived_from_weights(keys_first=bool(coords.keys_first), masked=seen is not None,
+                                anchored=at_anchor is not None).mapped(tiles)
 
 
 def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak, total, anchor, delta,
@@ -325,7 +328,11 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
     if not walk.accurate and multiplier is None:
         exponentials, weights, slopes, seen = _score_weights(walk, coords, params, s, peak, total,
                                                              masked=masked)
-        cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen)
+        # On the MXU, dP from a tiled matmul and its centre from a row dot can round differently even
+        # when they are the very same inner product. Other keys keep their normal subtraction order.
+        at_anchor = (coords.k_pos == coords.queries(_read(chosen), coords.k_pos)
+                     if walk.program.family.copies_tiled_rows else None)
+        cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen, at_anchor=at_anchor)
         return exponentials, weights, cotangents, slopes, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     # A dropping anchor's centre can survive where its tile's product rounds to zero before the
