@@ -1672,15 +1672,15 @@ def _compile_phases(
 
     @functools.cache
     def resolved(index: int, ends: tuple[int, ...]) -> _Staged:
-        """Phase `index` staged where the phases before it ended at `ends`, in records: as staged (on the step
-        clock, at its steps of its batch; a batch ramp's steps end it elsewhere, `PhasedStream.ramp`), unless
-        a corpus it reads continues from what those phases, each resolved alike, trained of it."""
+        """Phase `index` staged where the phases before it ended at `ends`, in records: as staged where they
+        end as staged (a batch ramp's steps end them elsewhere, `PhasedStream.ramp`) or, on the token clock,
+        staged from its corpora's starts, where none was drawn; else past what those phases each trained."""
         if not index or (not tokens and ends == tuple(end for _, end in staged[:index] if end is not None)):
             return staged[index][0]
         consumed = _consumed_by([resolved(before, ends[:before]) for before in range(index)],
                                 source.pipelines[:index], ends, ordered)
-        if all(consumed.get(ordered(chain), _Trained()) == _Trained()
-               for _, chain in _placed(source.pipelines[index])):
+        if tokens and all(consumed.get(ordered(chain), _Trained()) == _Trained()
+                          for _, chain in _placed(source.pipelines[index])):
             return staged[index][0]
         return staged_at(index, consumed)
 
@@ -1702,7 +1702,8 @@ def _compile_phases(
 
         phases = [(functools.partial(global_reader, index), end) for index, (_, end) in enumerate(built)]
         return PhasedStream(phases, loading.stop_seconds, batches=batches, stages=stages,
-                            tokens=source.ends if tokens else None, steps=None if tokens else source.ends)
+                            tokens=source.ends if tokens else None, steps=None if tokens else source.ends,
+                            order_records=lambda ends: opened(len(built) - 1, ends).order_records)
 
     # Only the last phase's order can end, so its batch decides what an epoch's short batch does.
     def statistics() -> Mapping[str, float]:
