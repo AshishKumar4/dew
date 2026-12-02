@@ -611,9 +611,10 @@ def test_a_state_cut_under_a_vocabulary_whose_spellings_share_an_id_walks_every_
     aliased = _aliased(tmp_path)
     walked = _AliasedWalked(str(tmp_path), local_files_only=True)
     segments = (Text("S:"), State(render="state"), Text("Z"))
-    bare = len(_rows(aliased, segments, "", 1 << 16)[0].tokens)
-    [laid] = _rows(aliased, segments, "b" * 200 + "q", bare)
-    assert [laid] == _rows(walked, segments, "b" * 200 + "q", bare)
+    # The room of a row whose "b"s merge with the "Z" into one token: any run of up to 200 of them fits.
+    room = len(_rows(aliased, segments, "b", 1 << 16)[0].tokens)
+    [laid] = _rows(aliased, segments, "b" * 200 + "q", room)
+    assert [laid] == _rows(walked, segments, "b" * 200 + "q", room)
     assert laid.state_characters_cut == 1, laid
 
 
