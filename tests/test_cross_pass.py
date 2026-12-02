@@ -24,9 +24,10 @@ from model_support import (
     ids_beside,
     model_draw,
     prefixes_forward,
+    variables_vjp,
     with_logit_cotangent,
 )
-from reference_error import assert_as_exact, equations, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, equations, with_gradients
 
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -43,7 +44,8 @@ DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields
     'linear_value_head_dim': 8, 'linear_conv_kernel_dim': 4}}}}
 """Gated delta nets, a hybrid's recurrent layers, whose one input site their mixer reads."""
 
-SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "retrofitted": 8}
+SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "packed gradients": 8, "packed watched": 8,
+         "retrofitted": 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada (XP-SIZE, the most
 any of a site's cases asked)."""
 
@@ -430,35 +432,107 @@ def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
             np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=kept)
 
 
+def _packed_for_the_plain_decoder(looped):
+    """`looped`'s draw (`gated_draw`), and the groups a server packs a tree of the decoder without its loop in
+    (`pending`), which pack every layer's attention (`qkv_proj`)."""
+    from dew.nn.projections import pending
+
+    draw = gated_draw(looped, salt=0xC406)
+    variables, _ = draw(0)
+    groups = pending(decoder("attention"), {"params": _without_merges(variables["params"])})
+    assert {group.path[0] for group in groups if group.packed == "qkv_proj"} == {
+        f"layers_{index}" for index in range(4)}
+    return draw, groups
+
+
 @attending("reference")
-def test_a_packed_attention_projects_each_site_apart_as_its_own_projections_do():
+def test_a_packed_attention_projects_each_site_by_its_own_columns_as_its_own_projections_do():
     """A decoder passing messages packs none of its block's attention projections anew (`pending`: a later
-    pass would run the packed product once a site), the prelude's alone, its feed-forwards' as any; a
-    tree a server packed as the decoder without the loop packs (`qkv_proj`) runs each site's input apart
-    through the packed product (`ProjectionGroup.apart`), computing what its own three projections compute
-    at drawn gates (check 1 against them in float64), and unpacks back to them (`unpacked`)."""
+    pass's sites read inputs of their own), the prelude's alone, its feed-forwards' as any. A tree a server
+    packed as the decoder without the loop packs (`qkv_proj`), handed to its compiled call as stored, has
+    each later pass project each site's input by its own members' columns alone (`joined.members_apart`):
+    the products it traces are its own projections' (`forward_products`, the members' widths, as the counts
+    take them), its logits are theirs, and the packed kernel's gradient, split back to its members, is
+    theirs (check 1 against them in float64); it unpacks back to them (`unpacked`)."""
+    from test_model_flops import forward_products
+
     from dew.nn.projections import pack_projections, pending, unpacked
 
     looped = decoder("attention", steps=3)
-    draw = gated_draw(looped, salt=0xC406)
-    variables, _ = draw(0)
-    def attended_by(groups):
-        return {group.path[0] for group in groups if group.packed == "qkv_proj"}
-
-    assert attended_by(pending(looped, variables)) == {"layers_0"}
-    plain = decoder("attention")
-    groups = pending(plain, {"params": _without_merges(variables["params"])})
-    assert attended_by(groups) == {f"layers_{index}" for index in range(4)}
+    draw, groups = _packed_for_the_plain_decoder(looped)
+    variables, ids = draw(0)
+    attended = {group.path[0] for group in pending(looped, variables) if group.packed == "qkv_proj"}
+    assert attended == {"layers_0"}
     packed_tree = pack_projections(variables, groups)
     for one, other in zip(jax.tree.leaves(unpacked(looped, packed_tree)), jax.tree.leaves(variables),
                           strict=True):
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
+    assert forward_products(looped.apply, packed_tree, ids) == forward_products(looped.apply, variables, ids)
 
+    apply = jax.jit(looped.apply)
+
+    @as_given
     def packed(variables, ids):
-        return looped.apply(pack_projections(variables, groups), ids)
+        return apply(pack_projections(variables, groups), ids)
 
-    assert_as_exact(jax.jit(packed), jax.jit(looped.apply), draw, "packed attention",
-                    seeds=SEEDS["packed"], truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
+    # Its own projections are Dew's own path (`dew_path`): the packed tree's invariance.
+    assert_as_exact(packed, dew_path(apply), draw, "packed attention", seeds=SEEDS["packed"],
+                    truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
+    run = variables_vjp(looped.apply)
+
+    @as_given
+    def packed_gradients(variables, ids, cotangent):
+        out, gradients = run(pack_projections(variables, groups), ids, cotangent)
+        return out, unpacked(looped, gradients)
+
+    assert_as_exact(packed_gradients, dew_path(run), with_logit_cotangent(draw, VOCAB, 0xC407),
+                    "packed attention's gradients", seeds=SEEDS["packed gradients"],
+                    truth_fn=variables_vjp(looped.clone(dtype=jnp.float64).apply))
+
+
+def _doubled(next_fun, args, kwargs, context):
+    """A Flax method interceptor doubling every attention projection's output, packed or not (a wrapper
+    that changes its call's result), every other call as it is."""
+    out = next_fun(*args, **kwargs)
+    projected = context.method_name == "__call__" and context.module.name in (
+        "qkv_proj", "q_proj", "k_proj", "v_proj")
+    return 2 * out if projected else out
+
+
+def _watched(apply):
+    """`apply(variables, ids)` under an interceptor (`_doubled`)."""
+    def run(variables, ids):
+        with nn.intercept_methods(_doubled):
+            return apply(variables, ids)
+
+    return run
+
+
+@attending("reference")
+def test_a_packed_attention_a_wrapper_intercepts_runs_its_packed_call_on_each_site():
+    """Where a wrapper intercepts the packed projection's own call (a Flax method interceptor doubling its
+    output), no product of its columns stands in for that call: each later pass runs the packed layer's own
+    call, intercepted, on each site's input (`joined.members_apart`'s fallback), more products than its own
+    three projections trace, its logits theirs under the same wrapper, each doubled (check 1 against them
+    in float64)."""
+    from test_model_flops import forward_products
+
+    from dew.nn.projections import pack_projections
+
+    looped = decoder("attention", steps=3)
+    draw, groups = _packed_for_the_plain_decoder(looped)
+    variables, ids = draw(0)
+    packed_tree = pack_projections(variables, groups)
+    watched = _watched(looped.apply)
+    assert forward_products(watched, packed_tree, ids) > forward_products(watched, variables, ids)
+    apply = jax.jit(watched)
+
+    @as_given
+    def packed(variables, ids):
+        return apply(pack_projections(variables, groups), ids)
+
+    assert_as_exact(packed, dew_path(apply), draw, "watched packed attention", seeds=SEEDS["packed watched"],
+                    truth_fn=jax.jit(_watched(looped.clone(dtype=jnp.float64).apply)))
 
 
 @attending("reference")

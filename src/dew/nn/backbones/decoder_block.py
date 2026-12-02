@@ -1110,7 +1110,7 @@ class DecoderBlock(nn.Module):
         """The packed groups its mixer and its feed-forward declare (`ProjectionSites`). A mixer whose
         sites read inputs of their own, in a looped pass (`cross_pass`) or each from the depth state
         (`depth_sites`), declares its group only where its tree holds it packed already, so a server packs
-        none anew (each site would run the packed product, `ProjectionGroup.apart`) and a packed tree still
+        none anew (each site reads its members' columns, `joined.members_apart`) and a packed tree still
         unpacks and reloads."""
         mixer = declared_groups(self.self_attn)
         if (self.cross_pass is not None or self.depth_sites) and len(self._mixer_sites()) > 1:

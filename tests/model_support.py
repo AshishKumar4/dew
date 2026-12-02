@@ -117,6 +117,22 @@ def model_draw(model, shape: tuple[int, ...], vocab: int):
     return draw
 
 
+def variables_vjp(apply):
+    """`apply(variables, ids)` and its variables' gradients under a cotangent, compiled: a gradient site's arm
+    over a draw of variables, ids and a cotangent (`with_logit_cotangent`), the ids' own none."""
+    def run(variables, ids, cotangent):
+        out, pull = jax.vjp(lambda held: apply(held, ids), variables)
+        return out, pull(cotangent)[0]
+
+    return jax.jit(run)
+
+
+def draft_taps(model: nn.Module, variables, ids):
+    """A block drafter's context over `ids`: the taps its target's forward records (`draft_context`)."""
+    _, state = model.apply(variables, ids, mutable=["prediction_inputs"])
+    return model.apply(variables, state["prediction_inputs"], method="draft_context")
+
+
 def with_logit_cotangent(draw, vocab: int, salt: int):
     """`draw` (`model_draw`'s) with a cotangent on the logits drawn with each seed's variables and
     tokens, float32 normals, for a gradient site's `reference_error.with_gradients`; `salt` keeps one

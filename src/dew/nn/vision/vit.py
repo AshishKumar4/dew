@@ -284,8 +284,8 @@ def vit_block(layout: ViTLayout, index: int, *, dtype: Dtype | None,
                       rope_theta=layout.rope_theta,
                       branch_scale=layout.branch_scale, attention_bias=layout.attention_bias,
                       qk_norm=layout.qk_norm, scale_after_cast=layout.scale_after_cast, mixer=mixer,
-                      # Each depth site's input its own, a packed product would run once a site
-                      # (`ProjectionGroup.apart`): the sites project apart.
+                      # Each depth site's input its own: the sites project apart, as a packed one
+                      # reads its members' columns once a site (`joined.members_apart`).
                       packed=layout.packed and (depth is None or not depth.query_fed),
                       window=layout.band if band else None,
                       residual_site=None if depth is None else depth.site(index),
