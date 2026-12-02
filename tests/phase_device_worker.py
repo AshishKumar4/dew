@@ -239,8 +239,9 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
                        accumulation=accumulation, checkpoints=Checkpoints(str(directory / name), keep=16),
                        advanced=TrainerAdvanced(data_resume=resume))
 
-    def data(first: int, second: int, last: int = 3, between: int = 5):
-        return compile(token_phases(first, second, last, between), read="indexed", loading=READ)
+    def data(first: int, second: int, last: int = 3, between: int = 5, resume: DataResume = "relaxed"):
+        return compile(token_phases(first, second, last, between), read="indexed", loading=READ,
+                       resume=resume)
 
     measured = RecordingTracker()
     reach = 2 * accumulation
@@ -282,15 +283,16 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     # Stopped at the step whose commit ended its first two phases, the third read nothing of, and resumed
     # exactly: by phases whose third mixes another corpus, which reads the new third; by phases whose first
     # ends at other tokens, or whose second, which read nothing, mixes another, both of which it refuses.
-    trainer("swapped").fit(scheduled, steps=reach, log_every=100, checkpoint_every=accumulation)
+    trainer("swapped", resume="exact").fit(data(end - 1, end, resume="exact"), steps=reach, log_every=100,
+                                           checkpoint_every=accumulation)
     report["refused"] = []
-    for changed in (data(end - 2, end), data(end - 1, end, between=7)):
+    for changed in (data(end - 2, end, resume="exact"), data(end - 1, end, between=7, resume="exact")):
         try:
             trainer("swapped", resume="exact").fit(changed, steps=reach + accumulation, log_every=100)
         except _position.PlanChanged as refused:
             report["refused"].append(list(refused.differs))
-    swapped = trainer("swapped", resume="exact").fit(data(end - 1, end, last=6), steps=reach + accumulation,
-                                                      log_every=100)
+    swapped = trainer("swapped", resume="exact").fit(data(end - 1, end, last=6, resume="exact"),
+                                                      steps=reach + accumulation, log_every=100)
     report["swapped"] = [int(swapped.step), reach + accumulation]
     return report
 
