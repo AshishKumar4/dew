@@ -115,22 +115,20 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                       pair=tiles.consumers * tiles.block_q)
     # The queries taken by the call's power: the logits' operand of the two launches (`_dkv_step`).
     scaled = by_power(query, prescale)
-    if not query_only:
-        # The dK/dV launch on its own layout (`BackwardTiles.dkv`).
-        dkv_tiles = tiles.dkv
-        dkv_layout = bundles.named(dkv_tiles.family, query.dtype, generation.gpu_target())
-        dkv_walk = dataclasses.replace(walk, program=dataclasses.replace(
-            program, family=backward_family(dkv_layout, dkv_tiles),
-            tiles=dkv_tiles),
-            consumers=dkv_tiles.consumers)
-        # The dK/dV launch's readers by its own blocks where it has them (`BackwardTiles.dkv_blocks`).
-        dkv_spans = (spans if (dkv_tiles.block_q, dkv_tiles.block_k) == (tiles.block_q, tiles.block_k)
-                     else _spans_of(spec, padded, dkv_tiles.block_q, dkv_tiles.block_k, readers=True))
+    def key_gradient_walk():
+        # The full result alone reads the dK/dV program's backward spans and layout.
+        dkv = tiles.dkv
+        layout = backward_family(bundles.named(dkv.family, query.dtype, generation.gpu_target()), dkv)
+        key_walk = dataclasses.replace(walk, program=dataclasses.replace(program, family=layout, tiles=dkv),
+                                       consumers=dkv.consumers)
+        same = (dkv.block_q, dkv.block_k) == (tiles.block_q, tiles.block_k)
+        return (spans if same else _spans_of(spec, padded, dkv.block_q, dkv.block_k, readers=True)), key_walk
     if walk.fused:
         if tiles.shared_keys:
             dq, dk, dv = _coop_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
                                       spans, walk=walk)
         elif tiles.dkv_apart:
+            dkv_spans, dkv_walk = key_gradient_walk()
             # The fused launch keys first on its own layout (`BackwardTiles.dkv`): its consumers' shares of a
             # slot's queries each a warpgroup MMA's rows, dQ added a tile at a time.
             dq, dk, dv = _dkv_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
@@ -157,6 +155,7 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
         accurate=accurate)
     if query_only:
         return (jnp.swapaxes(dq, 1, 2)[..., :width],)
+    dkv_spans, dkv_walk = key_gradient_walk()
     dk, dv, *key_tile = _dkv_launch(query, key, value, dout, maximum, denominator, anchor, refined, chosen,
                                     dkv_spans, score_params, drop, scaled, walk=dkv_walk)
     summed_kinds = [kind for kind in score_kinds if kind in DQ_GRADS]
