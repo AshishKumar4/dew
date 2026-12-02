@@ -40,7 +40,7 @@ from dew.interop import decoder_parts, gguf, hf_decoders as decoders, mamba2, qu
 from dew.interop.codecs import SourceQuantization, source_quantization
 from dew.interop.composite import CompositeSource, NativeComponent
 from dew.interop.config_records import NativeFields
-from dew.interop.decoder_bindings import decoder_layouts, reading_layout
+from dew.interop.decoder_bindings import decoder_layouts
 from dew.interop.drawn import extension_drawn, initialized
 from dew.interop.generation_config import (
     audit_masked,
@@ -65,6 +65,7 @@ from dew.interop.pipeline_assembly import (
     text_components,
 )
 from dew.interop.processors import Processor, hosts
+from dew.interop.quantized_weights import QuantizedWeight, decoded_weights, stored_grid, weight_records
 from dew.interop.release import load_settings, with_rounding
 from dew.interop.routes import (
     DecoderRoute,
@@ -87,7 +88,9 @@ from dew.interop.saved_sources import (
     released_source,
 )
 from dew.interop.streaming import WeightLayout
+from dew.interop.towers import tower_layout
 from dew.interop.weights import AUTO, checkpoint_dtype, declared_dtype
+from dew.interop.wrapper_export import bundle_media_sections, unprepared_export, wrapper_layouts
 from dew.interop.wrappers import corrected
 from dew.nn.autoencoders import AutoEncoder
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -141,62 +144,6 @@ class Placing(Protocol):
                  axes: Mapping[tuple[str, ...], tuple[str | None, ...]] | None = None) -> Variables: ...
 
 
-def _in_language_model(path: tuple[str, ...]) -> tuple[str, ...]:
-    """Where a media wrapper holds its decoder's leaf: under `language_model` in the leaf's collection."""
-    return (path[0], "language_model", *path[1:])
-
-
-def _wrapper_layouts(tensors, record, variables, language: Sequence[decoder_parts.Reading],
-                     media: tuple[WeightLayout, ...]):
-    """Return one `WeightLayout` per wrapper source tensor, and the tensors no layout reads.
-
-    Each layout keeps the source's own tensor name and points at the leaf path
-    the loader built, so an export writes the names the source shipped. The
-    language model's tensors bind through the readings its load placed
-    (`language`, by its local names), an alias of a local name through the
-    same one; the media components' through the layouts their readers placed
-    them by (`media`). A media tensor no component computes with (SigLIP's
-    pooling head, auxiliary tensors the reference ignores) keeps its source
-    bytes for export.
-    """
-    readings = {reading.name: reading for reading in language}
-    # The decoder's own tree, each collection's `language_model` entry, which its readings index.
-    language_tree = {collection: tree["language_model"] for collection, tree in variables.items()
-                     if isinstance(tree, Mapping) and "language_model" in tree}
-    bindings = list(media)
-    placed = {layout.name for layout in media}
-    retained = {}
-    for name, tensor in tensors.items():
-        group, local = decoders.wrapper_route(name, record)
-        if group == "language_model":
-            layout = reading_layout(name, readings[local]._replace(stored=tensor), record["text"],
-                                    record["text_model_type"], language_tree, _in_language_model)
-            if layout is None:
-                retained[name] = tensor
-            else:
-                bindings.append(layout)
-        elif name not in placed:
-            retained[name] = tensor
-    return tuple(bindings), retained
-
-
-def _share_quantized_aliases(tensors: dict[str, unread.Stored], aliases: tuple[tuple[str, str], ...],
-                             quantized: tuple[str, ...]) -> None:
-    """Share only aliases verified on original values before codec narrowing.
-
-    A component may mix quantized and unquantized copies, or several MTP
-    copies of a tied head. Each group of spellings the checked pairs join
-    (`alias_groups`) reuses its quantized member's decoded storage: no
-    second cast or weight copy.
-    """
-    for group in decoders.alias_groups(aliases):
-        representative = next((name for name in quantized if name in group), None)
-        if representative is not None:
-            value = tensors[representative]
-            for name in group:
-                tensors[name] = value
-
-
 def on_default_device(variables: Variables, *, cast: Callable[[KeyPath, Leaf], Leaf] | None = None
                       ) -> Variables:
     """`variables` with each host leaf on JAX's default device as a `jnp` array is, uncommitted, so a
@@ -204,16 +151,37 @@ def on_default_device(variables: Variables, *, cast: Callable[[KeyPath, Leaf], L
     completes before the next starts, and its host copy is released (a memory-mapped one's pages
     evicted, `dew.distributed.pages.evict`) once its device copy is written back in its place. A leaf is
     as `cast(path, leaf)` makes it where given, cast as it is placed."""
-    from dew.distributed.host import placed_leaves
-
-    def placed(path: KeyPath, leaf: Leaf) -> Leaf:
-        if not isinstance(leaf, (np.ndarray, np.generic)):
-            return leaf
-        return jax.device_put(leaf if cast is None else cast(path, leaf))
+    from dew.distributed.host import onto_default_device
 
     # A freshly loaded tree's nodes are its own plain dicts, written in place so that no host leaf
     # outlives its device copy.
-    return placed_leaves(variables, placed, in_place=True)
+    return onto_default_device(variables, cast)
+
+
+def site_norms_started(added: Variables, loaded: Variables) -> Variables:
+    """`added` with each mixer input site's own input norm (a block's `site_norms`, under `depth_sites`)
+    that it draws beside its layer's loaded input norm holding that norm's loaded values: the site read
+    the layer's norm until the decoder gained sites of its own (DeepCrossAttention's query, key and value),
+    so a decoder that gains them computes what its source computes. Starting there is the retrofit's
+    choice, not the paper's, which states only that a gained decoder is the source at its start; a model
+    drawn whole draws every norm afresh."""
+    from flax.traverse_util import unflatten_dict
+
+    from dew.batch import at_path, thaw
+    from dew.nn.norms import NormSite
+
+    own = f"{NormSite.INPUT}_"
+    drawn: dict[tuple[str, ...], object] = dict(flatten_dict(dict(added.get("params", {}))))
+    sites = [(path, at) for path in drawn for at, part in enumerate(path) if part.startswith(own)]
+    if not sites:
+        return added
+    params = unboxed(thaw(loaded)).get("params", {})
+    for path, at in sites:
+        layer_norm = at_path(params, (*path[:at], str(NormSite.INPUT), *path[at + 1:]))
+        if layer_norm is not None:
+            drawn[path] = layer_norm
+    return {**added, "params": unflatten_dict(drawn)}
+
 
 
 @dataclass(frozen=True)
@@ -254,21 +222,16 @@ class Pretrained:
     export_adapter: Callable[..., Mapping[str, np.ndarray]] | None = field(default=None, repr=False)
     """The encoder `export` writes through, installed by the route that built the model, or None
     for `weight_layouts`."""
-    quantized_tensors: tuple[str, ...] = ()
+    quantized: Mapping[str, QuantizedWeight] = field(default_factory=dict, repr=False)
+    """Each weight a quantized source stored quantized, by its name, as the load holds it
+    (`QuantizedWeight`): the one record its views (`quantized_tensors`, `quantized_specs`,
+    `quantization_grid`, `quantized_dtypes`) read, and an export writes it back from."""
     quantized_scale_dtype: str | None = None
     """The dtype a quantized source stored its scales in, when its format leaves that to the checkpoint.
 
     DeepSeek-V4's `.scale`, for example, is float8_e8m0fnu, and float32 in the
     Base releases. `save` writes the scales back in this dtype.
     """
-    quantization_grid: Mapping[str, unread.Stored] = field(default_factory=dict, repr=False)
-    """The scales and zeros an integer format (AWQ, GPTQ) encodes a saved weight against.
-
-    They are kept as the source stored them.
-    """
-    quantized_specs: Mapping[str, jax.ShapeDtypeStruct] = field(default_factory=dict, repr=False)
-    """The stored tensors of each of `quantized_tensors` as the source's headers state them: the tensors
-    an export writes the weight back as, known before any is encoded (`SourceQuantization.requantize`)."""
     revision: str | None = None
     """The Hub commit the source resolved to, whatever branch or tag was requested.
 
@@ -352,6 +315,26 @@ class Pretrained:
             return task
         return replace(task, precision=task.precision if self.numerics is None else self.numerics,
                        kernels=self.kernels or task.kernels)
+
+    @property
+    def quantized_tensors(self) -> tuple[str, ...]:
+        """The names of the weights the source stored quantized (`quantized`)."""
+        return tuple(sorted(self.quantized))
+
+    @property
+    def quantized_specs(self) -> Mapping[str, jax.ShapeDtypeStruct]:
+        """Every quantized weight's stored tensors as the source's headers state them (`QuantizedWeight`)."""
+        return {part: spec for weight in self.quantized.values() for part, spec in weight.stored.items()}
+
+    @property
+    def quantization_grid(self) -> Mapping[str, unread.Stored]:
+        """The scales and zeros every quantized weight encodes against, as the source stored them."""
+        return stored_grid(self.quantized)
+
+    @property
+    def quantized_dtypes(self) -> Mapping[str, str | None]:
+        """How the load holds each quantized weight (`QuantizedWeight.decoded`)."""
+        return {name: weight.decoded for name, weight in self.quantized.items()}
 
     def packed(self) -> Self:
         """A serving view with packed projections, preserving this bundle's arrays for reuse."""
@@ -701,8 +684,10 @@ class Pretrained:
         holds none of drawn from its initializer under `key` (`extension_drawn`) and named among what it
         drew fresh (`fresh`), so a run trains it in its fresh group as it trains a module drawn beside the
         base: a transformation of a loaded model that gives its loaded modules parameters of their own (a
-        loop's) starts them as a fresh model would. A model that declares none is this source's own; one
-        that declares none of a parameter the source holds is refused, naming it, its weights unread."""
+        loop's) starts them as a fresh model would, but for a mixer input site's own input norm, which
+        starts as its layer's loaded one (`site_norms_started`). A model that declares none is this
+        source's own; one that declares none of a parameter the source holds is refused, naming it, its
+        weights unread."""
         from dew.batch import merge, thaw
         from dew.nn.cross_pass import MERGE_PREFIX
         from dew.optim import parameter_name
@@ -732,7 +717,8 @@ class Pretrained:
         if not named - held:
             return replace(self, model=model)
         shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(self.variables))
-        added = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
+        drawn_fresh = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
+        added = site_norms_started(drawn_fresh, self.variables)
         drawn = {parameter_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(added["params"])}
         return replace(self, model=model, variables=merge(self.variables, added),
                        fresh=tuple(sorted({*self.fresh, *drawn})))
@@ -821,21 +807,21 @@ class Pretrained:
         each layer's differential folded into its output projection (`dew.nn.dex.folded`).
         """
         from dew.batch import thaw
-        from dew.nn.backbones.layer_names import stored_layers
-        from dew.nn.projections import unpacked
+        from dew.nn.projections import model_tree
         from dew.nn.protocols import Differential
 
-        if (reason := unwritten_extension(self.model)) is not None:
+        family = decoders.families().get(str(self.config.get("model_type")))
+        if (reason := unwritten_extension(self.model, family)) is not None:
             raise ValueError(reason)
         # A tree enters plain: a draw's boxes are its model's table, which no export reads. A stage-local
         # fit's store, and a banked one, is read by its layers' names (`stored_layers`), a bank's rows read
         # home as they are written.
-        from dew.quantization import decoded_banks
+        from dew.quantization import deferred_packed
 
-        # A packed load's banks are written as the dense matrices they hold (`decoded_banks`),
-        # which the source's format encodes back.
-        held = unboxed(decoded_banks(self.variables if variables is None else variables))
-        values = unpacked(self.model, stored_layers(self.model, held, banks=True))
+        # A packed load's banks are written as the dense matrices they hold, each decoded as it is written
+        # (`deferred_packed`), which the source's format encodes back.
+        held = unboxed(deferred_packed(self.variables if variables is None else variables))
+        values = model_tree(self.model, held, banks=True)
         if self.adapter is not None:
             values = self.adapter.merge(values)
         if isinstance(self.model, Differential) and self.model.dex is not None:
@@ -864,8 +850,8 @@ class Pretrained:
         """The config's quantization format, refused when the loader
         recorded no tensors to write back in it."""
         quantization = source_quantization(self.config, scale_dtype=self.quantized_scale_dtype,
-                                           grid=self.quantization_grid)
-        if quantization is not None and not self.quantized_tensors:
+                                           grid=self.quantization_grid, loaded=self.quantized_dtypes)
+        if quantization is not None and not self.quantized:
             raise ValueError(
                 "this source's config declares a quantization_config and the loader recorded "
                 "no quantized tensors to write back in it")
@@ -916,7 +902,9 @@ class Pretrained:
 
         from huggingface_hub import HfApi
 
-        with tempfile.TemporaryDirectory() as staged:
+        with tempfile.TemporaryDirectory() as private_folder:
+            # The release written inside the private folder, its staging and lock there, removed with it.
+            staged = Path(private_folder) / "release"
             self.save(staged, variables=variables, max_shard_size=max_shard_size)
             api = HfApi()
             api.create_repo(repo_id, private=private, exist_ok=True)
@@ -1184,13 +1172,16 @@ class PretrainedPipeline(Pretrained):
     def save(self, directory: str | Path, *, variables: Mapping[str, object] | None = None,
              max_shard_size: int | str = MAX_SHARD_SIZE) -> None:
         """Write each component's tensors and config in the diffusers layout,
-        its weights in shards of at most `max_shard_size` where they exceed it.
+        its weights in shards of at most `max_shard_size` where they exceed it,
+        the whole pipeline one generation: a save that fails at any file leaves
+        the earlier pipeline at `directory` whole (`published_release`).
 
         An adapted bundle's factors are merged into the denoiser's kernels (PEFT's
         `merge_and_unload`), from its variables or a trainer's split of them;
         `adapter.save` writes the factors alone.
         """
         from dew.interop import diffusion
+        from dew.interop.releases import published_release
         from dew.nn.backbones.layer_names import stored_layers
 
         self._quantization()
@@ -1200,7 +1191,10 @@ class PretrainedPipeline(Pretrained):
         values = stored_layers(self.model, self.variables if variables is None else variables, banks=True)
         if self.adapter is not None:
             values = self.adapter.merge(values)
-        diffusion.save_source(self, values, Path(directory), max_shard_size)
+        # The whole pipeline one generation, its index and configs and weights published together, as a
+        # model's release is (`published_release`; train 1406's review: configs written before weights).
+        published_release(directory,
+                          lambda target: diffusion.save_source(self, values, target, max_shard_size))
 
     def _text_encoder(self, needed: str) -> None:
         """Refuse an operation the text encoder's weights take, on a pipeline
@@ -1215,14 +1209,27 @@ class PretrainedPipeline(Pretrained):
 class PretrainedFallback(Pretrained):
     """A causal LM run as transformers' PyTorch forward, lowered to JAX by torchax (tier 3).
 
-    It fine-tunes on next-token prediction, without Dew's kernels or sharding rules; train it like
-    any source, `LMObjective(fallback, seq_len)`. One whose attention runs on Dew's generates through
-    Dew's decode cache (`text_generation`, as a native decoder's, which `dew.pipeline` and the
-    server run); one on transformers' own refuses a cache (`TorchCausalLM`).
+    Fine-tune it like any source, `LMObjective(fallback, seq_len)`: weights placed by the model's
+    tensor-parallel plan (`TorchLayout`), the parts Dew knows on Dew's kernels (`kernel_parts`), the rest
+    on torchax. One on Dew's attention generates through Dew's decode cache (`text_generation`, as a
+    native decoder's); one on transformers' own refuses a cache (`TorchCausalLM`).
     """
 
     def pipeline(self):
         return self.text_generation()
+
+    def with_model(self, model: nn.Module, *, key: int | jax.Array) -> Self:
+        """This source with `model`, which runs its torch forward (`torchax_fallback.replaced`), in place."""
+        from dew.interop.torchax_fallback import replaced
+
+        return replace(self, model=replaced(self.model, model))
+
+    def export(self, variables: Mapping[str, object] | None = None) -> Mapping[str, np.ndarray]:
+        """`Pretrained.export`, refused for a model whose release would lose its loop (`unlooped`)."""
+        from dew.interop.torchax_fallback import unlooped
+
+        unlooped(self.model)
+        return super().export(variables)
 
     def text_generation(self, *, sampling: Sampling | None = None) -> TextGeneration:
         """The text generation task this source describes, as a native decoder's
@@ -1750,36 +1757,6 @@ def _source_config(name_or_dir: str | Path, directory: Path, commit: str | None,
     return config, None
 
 
-def _decoded(tensors: Mapping[str, unread.Stored], config: Mapping[str, object], param_dtype: str, *,
-             media: bool) -> tuple[Mapping[str, unread.Stored], tuple[str, ...], str | None,
-                                   dict[str, unread.Stored], decoders.Checked,
-                                   Mapping[str, jax.ShapeDtypeStruct]]:
-    """The tensors with a quantized source's weights decoded, and what `save`
-    needs to write them back: the quantized names, the scales' dtype and the
-    integer formats' grid; the spellings checked equal before a narrowing
-    cast, which the readers then take as equal (`decoders.Checked`); and the
-    stored tensors of each quantized weight as their headers state them, which
-    an export writes it back as (`SourceQuantization.requantize`). `media`
-    is whether the loader reads the source as a media wrapper (`media_wrapper`)."""
-    quantization = source_quantization(config)
-    if quantization is None:
-        return tensors, (), None, {}, decoders.NOTHING_CHECKED, {}
-    quantized_tensors, scale_dtype = quantization.names(tensors), quantization.scale_dtype(tensors)
-    specs = tensor_specs(tensors)
-    stored = {part: specs[part] for name in quantized_tensors for part in (name, *quantization.partners(name))
-              if part in specs}
-    grid = {part: tensors[part] for name in quantized_tensors for part in quantization.grid(name)
-            if part in tensors}
-    aliases: tuple[tuple[str, str], ...] = ()
-    if param_dtype != "float32":
-        aliases = decoders.validate_source_aliases(
-            quantization.tensor_names(tensors), partial(quantization.read, tensors, set(quantized_tensors)),
-            config, media=media)
-    tensors = quantization.dequantize(tensors, param_dtype=param_dtype)
-    _share_quantized_aliases(tensors, aliases, quantized_tensors)
-    return tensors, quantized_tensors, scale_dtype, grid, decoders.checked_groups(aliases), stored
-
-
 def _folders(config: Mapping[str, object]) -> tuple[str, ...]:
     """The folders of a bundle whose media read their own config and weights
     (`DecoderFamily.wrapper_folders`); none for any other source."""
@@ -1876,8 +1853,24 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
     # Every component the record builds holds every leaf it computes with: a tower, projector or
     # prediction-depth tensor the checkpoint lacks is refused here, as a decoder's is.
     axes = decoder_parts.check_decoder_tree(variables, model)
-    layouts, retained = _wrapper_layouts(tensors, record, variables, language, media)
-    return _Built(model, variables, record, wrapper, layouts, retained, axes=axes)
+    layouts, retained = wrapper_layouts(tensors, record, variables, language, media)
+    entry = decoders.family_entry(record["text_model_type"])
+    export_adapter = None
+    if entry.unprepare is not None:
+        local = {reading.name for reading in language}
+        # Each local name's every wrapper spelling the source stores (`wrapper_route`), which `unprepare`
+        # writes back under each: a checked alias (a head stored twice) as well as the name.
+        spelled: dict[str, tuple[str, ...]] = {}
+        for name in tensors:
+            group, held = decoders.wrapper_route(name, record)
+            if group == "language_model":
+                spelled[held] = (*spelled.get(held, ()), name)
+        tower = record["tower"]
+        layout = None if tower is None else tower_layout(
+            _records.text(_records.record(tower, "tower")["class"], "tower class"))
+        export_adapter = partial(unprepared_export, entry.unprepare, wrapper["text"], layouts, retained,
+                                 local, spelled, None if layout is None else layout.written_back, None)
+    return _Built(model, variables, record, wrapper, layouts, retained, export_adapter, axes=axes)
 
 
 def _spelled_source_weights(spelling: Mapping[str, str], model: CausalTransformer,
@@ -1943,7 +1936,12 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
     if media:
         retained = {**retained, **{name: held[name] for name in sorted(media)}}
     export_adapter = None
-    if verified is None and not entry.preserve_source_layout:
+    if entry.unprepare is not None:
+        # A bundle's language model alone checks its retained towers' sections against its load's.
+        export_adapter = partial(unprepared_export, entry.unprepare, built, layouts, retained,
+                                 {layout.name for layout in layouts} | set(retained), {}, None,
+                                 bundle_media_sections(config) if media else None)
+    elif verified is None and not entry.preserve_source_layout:
         # The family's own encoder, the inverse `PretrainedDecoder.from_model` writes
         # through too. A quantized source keeps its packed format by going back
         # over its source names (`weight_layouts`) where it binds them; a family
@@ -2221,10 +2219,8 @@ class _Translated(NamedTuple):
     quantized source back (`_decoded`)."""
 
     built: _Built
-    quantized_tensors: tuple[str, ...]
+    quantized: Mapping[str, QuantizedWeight]
     scale_dtype: str | None
-    grid: dict[str, unread.Stored]
-    stored: Mapping[str, jax.ShapeDtypeStruct]
 
 
 def _translated(config: Mapping[str, object],
@@ -2237,26 +2233,28 @@ def _translated(config: Mapping[str, object],
     the decoder, media wrapper or DiffusionGemma translated and checked against its tree, and any stored
     input scales bound. No processor, generation config or bundle is built."""
     banks: dict[str, NvFp4] = {}
+    packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
     placing, given = streaming, tensors
+    # The source's quantization, resolved once for every reader of it below.
+    codec = source_quantization(config)
     if packed_weights:
-        tensors, banks = quantized_loads.packed_banks(tensors, config)
+        if codec is None:
+            raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
+                             "source states no quantization")
+        tensors, banks = quantized_loads.packed_banks(tensors, codec)
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
         # load places none.
         streaming = streaming or bool(banks)
-    tensors, quantized_tensors, scale_dtype, grid, checked, stored = _decoded(
-        tensors, config, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
+        # The banks are the source's quantized weights, written back as stored, on their codec's grid,
+        # served packed, undecoded.
+        packed = (weight_records(codec, given, banks, None), codec.scale_dtype(given)) if banks else None
+    tensors, quantized, scale_dtype, checked = decoded_weights(
+        tensors, config, codec, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
         media=isinstance(route, WrapperRoute))
-    if banks:
-        # The banks are the source's quantized weights, written back as stored, on their codec's grid.
-        codec = source_quantization(config)
-        assert codec is not None, "packed banks are a quantized source's"
-        specs = tensor_specs(given)
-        quantized_tensors = tuple(sorted((*quantized_tensors, *banks)))
-        stored = {**stored, **{part: specs[part] for name in banks
-                               for part in (name, *codec.partners(name)) if part in specs}}
-        grid = {**grid, **{part: given[part] for name in banks for part in codec.grid(name) if part in given}}
-        scale_dtype = codec.scale_dtype(given)
+    if packed is not None:
+        quantized, scale_dtype = {**quantized, **packed[0]}, packed[1]
+    grid = stored_grid(quantized)
     match route:
         case DiffusionGemmaRoute():
             from dew.interop import diffusion_gemma
@@ -2280,8 +2278,8 @@ def _translated(config: Mapping[str, object],
             built = _decoder_source(
                 config, tensors, directory, route, dtype=dtype,
                 max_seq_len=max_seq_len, param_dtype=param_dtype, lazy=streaming,
-                quantized=source_quantization(config) is not None, checked=checked)
-    model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, config,
+                quantized=codec is not None, checked=checked)
+    model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, codec,
                                                           grid)
     variables = quantized_loads.with_banks(variables, built.layouts, banks)
     if banks and not placing:
@@ -2291,8 +2289,7 @@ def _translated(config: Mapping[str, object],
                                  variables, is_leaf=lambda leaf: isinstance(leaf, NvFp4))
     # A model the source's input scales changed holds none of the checked draw's axes: a bundle draws them.
     axes = built.axes if model is built.model else None
-    return _Translated(built._replace(model=model, variables=variables, axes=axes), quantized_tensors,
-                       scale_dtype, grid, stored)
+    return _Translated(built._replace(model=model, variables=variables, axes=axes), quantized, scale_dtype)
 
 
 def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping[str, object], Variables]:
@@ -2437,6 +2434,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
         tensors = sources.load_shards(directory)
     if mamba_ssm:
         tensors = mamba2.tensors_from_mamba_ssm(tensors)
+    tensors = sources.with_sidecars(tensors, decoders.sidecars(config), configured, root, weights=weights)
     if language is None and (isinstance(route, WrapperRoute) or decoders.bundles(config)):
         # A bundle's folders' tensors, read whole or, its language model alone, retained by name.
         tensors = _with_folder_tensors(tensors, config, configured, root, weights=weights)
@@ -2451,7 +2449,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
                              max_seq_len=max_seq_len, streaming=streaming,
                              packed_weights=packed_weights)
     model, variables, record, built, layouts, retained, export_adapter, drawn = translated.built
-    quantized_tensors, scale_dtype, grid, stored = translated[1:]
+    quantized, scale_dtype = translated[1:]
     resolved_commit = commit
     if component is None and commit is not None:
         resolved_commit = root.name
@@ -2470,8 +2468,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
         return kind(model, placed(variables, axes=axes),
                     processor, config,
                     directory, built, generation_config,
-                    layouts, retained, export_adapter, quantized_tensors=quantized_tensors,
-                    quantized_scale_dtype=scale_dtype, quantization_grid=grid, quantized_specs=stored,
+                    layouts, retained, export_adapter, quantized=quantized, quantized_scale_dtype=scale_dtype,
                     # The weights' commit: a pickle repo's may be its conversion's.
                     revision=resolved_commit,
                     tokenizer="byte" if named == "byte" else None,

@@ -14,11 +14,12 @@ import dataclasses
 import importlib.util
 import logging
 import os
+import re
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
 
-from dew import _pool
+from dew import _pool, _xla_flags
 from dew._builds import (
     CUDA_BUILDS,
     LEAST_CUBLAS_BESIDE_TENSOR_MEMORY,
@@ -45,8 +46,7 @@ def apply_xla_flags(flags: str | None) -> None:
     """
     if not flags:
         return
-    existing = os.environ.get('XLA_FLAGS', '')
-    os.environ['XLA_FLAGS'] = f"{existing} {flags}".strip()
+    os.environ['XLA_FLAGS'] = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
     _seen()
 
 
@@ -62,12 +62,21 @@ Dew was imported: flags a backend that opened since may have read."""
 
 def _seen() -> None:
     """Record XLA_FLAGS where no XLA runtime can have parsed them yet (`_UNPARSED`) and where no backend
-    has opened (`_UNOPENED`)."""
+    has opened (`_UNOPENED`), as the flags XLA reads (`_xla_flags.inline`): XLA_FLAGS naming a file of flags
+    is set to the file's flags here, read once, so a runtime loaded later reads the flags recorded, whatever
+    the file says by then. Where a backend has opened and jaxlib loaded, neither record can change: nothing
+    is read."""
     global _UNPARSED, _UNOPENED
-    flags = os.environ.get('XLA_FLAGS', '')
-    if "jaxlib" not in sys.modules:
+    unparsed, unopened = "jaxlib" not in sys.modules, not backend_open()
+    if not (unparsed or unopened):
+        return
+    given = os.environ.get('XLA_FLAGS', '')
+    flags = _xla_flags.inline(given)
+    if _xla_flags.names_file(given):
+        os.environ['XLA_FLAGS'] = flags
+    if unparsed:
         _UNPARSED = flags
-    if not backend_open():
+    if unopened:
         _UNOPENED = flags
 
 
@@ -99,18 +108,17 @@ def hold_xla_flags(flags: str | None) -> None:
     goes on as it is."""
     if not flags or flags_hold(flags) or _UNPARSED is None:
         return
-    existing = os.environ.get('XLA_FLAGS', '')
+    held = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
     sys.stdout.flush()
     sys.stderr.flush()
-    os.execve(sys.executable, sys.orig_argv, {**os.environ, 'XLA_FLAGS': f"{existing} {flags}".strip()})
+    os.execve(sys.executable, sys.orig_argv, {**os.environ, 'XLA_FLAGS': held})
 
 
 def _carries(loaded: str, flags: str) -> bool:
-    """Whether the XLA_FLAGS `loaded` carry every flag of `flags`, as `flags_hold` reads them."""
-    asked = {}
-    for token in flags.split():
-        name, equals, value = token.removeprefix("--").partition("=")
-        asked[name] = value if equals else "true"
+    """Whether the XLA_FLAGS `loaded` carry every flag of `flags`, both read as XLA reads them
+    (`dew._xla_flags`)."""
+    asked = {name.removeprefix("--"): _xla_flags.value(name, span) for name, span in _xla_flags.spans(flags)
+             if name}
     return all(_flag(loaded, name) == value for name, value in asked.items())
 
 
@@ -119,6 +127,31 @@ def deviceless(device) -> bool:
     compiles for without a device (`compile_only_runtime`, `jax.experimental.topologies`)."""
     return device.client.runtime_type == "compile_only_runtime"
 
+
+def _lowering_target(device) -> tuple[str | None, str | None]:
+    """JAX lowering platform and, only for CUDA, its numeric compute capability.
+
+    This is the PJRT boundary: concrete devices have a client; abstract devices do not.
+    Both can carry a backend-specific architecture: CUDA's ``major.minor`` or ROCm's ``gfx...``.
+    A generic GPU with neither fact has no identified lowering platform.
+    """
+    platform = device.platform
+    if platform not in ('gpu', 'cuda'):
+        return platform, None
+    if platform == 'gpu':
+        version = str(getattr(getattr(device, 'client', None), 'platform_version', '')).lower()
+        if 'rocm' in version:
+            return 'rocm', None
+        if 'oneapi' in version or 'sycl' in version:
+            return 'oneapi', None
+        platform = 'cuda' if 'cuda' in version else None
+    arch = getattr(device, 'compute_capability', None)
+    if isinstance(arch, str) and re.fullmatch(r'[0-9]+\.[0-9]+', arch):
+        return 'cuda', arch
+    if platform is None and ((isinstance(arch, str) and arch.startswith('gfx'))
+                             or device.device_kind.startswith('gfx')):
+        return 'rocm', None
+    return platform, None
 
 def xla_flag(name: str) -> str | None:
     """The value `--<name>` carries in XLA_FLAGS, or None when it is absent.
@@ -132,14 +165,9 @@ def xla_flag(name: str) -> str | None:
 
 
 def _flag(flags: str, name: str) -> str | None:
-    """The value `--<name>` carries in `flags`, as `xla_flag` reads it."""
-    value = None
-    for token in flags.split():
-        if token == f"--{name}":
-            value = 'true'
-        elif token.startswith(f"--{name}="):
-            value = token.split('=', 1)[1]
-    return value
+    """The value `--<name>` carries in `flags`, as `xla_flag` reads it: as XLA does (`dew._xla_flags`), a
+    quoted value naming another flag no flag of its own."""
+    return _xla_flags.flag(flags, name)
 
 
 def keep_roundings() -> None:

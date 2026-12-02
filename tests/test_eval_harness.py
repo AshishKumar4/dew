@@ -253,6 +253,30 @@ def test_a_harness_loads_a_run_sharded_and_stored_narrower(run):
 
 
 @attending("reference")
+def test_a_harness_over_a_run_saved_wider_than_it_decodes_scores_with_its_device_copy(run):
+    """A harness over an fp32 run loaded to decode in bf16, whose task holds the saved fp32 weights on the
+    host and their bf16 copy on the devices (`TextGeneration.placed`, row 14338), scores each request as a
+    harness over the same task built on the run's weights restored apart and cast to bf16 scores it."""
+    import dataclasses
+
+    import jax
+    import numpy as np
+
+    from dew.inference.tasks import SavedRun
+    from dew.interop.weights import decoding_storage
+    from dew.nn.projections import packed_owned, staged_owned
+
+    task = TextGeneration.from_run(str(run), dtype="bfloat16")
+    loaded = DewLM(task)
+    assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(task.variables))
+    saved = SavedRun.pinned(str(run)).variables(ema=None)
+    decoded = decoding_storage(task.model, staged_owned(task.model, packed_owned(task.model, saved)))
+    built = DewLM(dataclasses.replace(task, variables=decoded))
+    requests = [instance("the ", "quick"), instance("a brown ", "fox jumps")]
+    assert loaded.loglikelihood(requests) == built.loglikelihood(requests)
+
+
+@attending("reference")
 def test_generation_controls_shape_the_draws_as_they_shape_lm_evals_own_model():
     """On the same weights, a request that samples under `top_k=1` draws what
     lm-eval's own model draws there and what greedy decoding draws; a total

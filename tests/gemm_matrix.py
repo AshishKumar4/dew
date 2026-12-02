@@ -38,6 +38,7 @@ from reference_error import assert_as_exact, with_gradients
 
 from dew.mesh import DEFAULT_RULES
 from dew.nn.kernels import gemm, generation, grouped_cutlass, grouped_matmul, selection
+from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.sharding import placing
 
 ROWS, DEPTH, WIDTH = 256, 256, 384
@@ -90,12 +91,12 @@ def _operands(case: dict[str, str], extras: tuple) -> dict:
     grouped = case["form"] == "grouped"
     match case["hook"]:
         case "bias":
-            return {"epilogue": _biased,
-                    "epilogue_operands": ((extras[0], ("groups", "columns") if grouped else ("columns",)),)}
+            axes = ("groups", "columns") if grouped else ("columns",)
+            return {"epilogue": Hook(_biased, (Side(extras[0], axes),))}
         case "row-scale":
-            return {"epilogue": _scaled, "epilogue_operands": ((extras[0], ("rows",)),)}
+            return {"epilogue": Hook(_scaled, (Side(extras[0], ("rows",)),))}
         case "paired":
-            return {"epilogue": _gated, "paired": extras[0]}
+            return {"epilogue": Hook(_gated), "paired": extras[0]}
     return {}
 
 
@@ -248,15 +249,15 @@ CASES = (
     ('v5e', 'mosaic', 'grouped', 'k-major', 'bias', 'bfloat16'),
     ('sm90', 'triton', 'dense', 'k-major', 'bias', 'float16'),
     ('sm80', 'cutlass', 'grouped', 'k-major', 'plain', 'bfloat16'),
-    ('sm90', 'mosaic', 'grouped', 'n-major', 'paired', 'float16'),
+    ('sm80', 'mosaic', 'dense', 'n-major', 'paired', 'float16'),
     ('v5e', 'mosaic', 'dense', 'n-major', 'row-scale', 'bfloat16'),
-    ('sm80', 'mosaic', 'dense', 'n-major', 'bias', 'bfloat16'),
-    ('v5e', 'mosaic', 'dense', 'k-major', 'paired', 'bfloat16'),
+    ('sm90', 'mosaic', 'grouped', 'k-major', 'paired', 'bfloat16'),
     ('sm90', 'triton', 'dense', 'k-major', 'row-scale', 'bfloat16'),
     ('sm90', 'triton', 'dense', 'n-major', 'plain', 'float16'),
-    ('sm80', 'mosaic', 'grouped', 'n-major', 'paired', 'bfloat16'),
+    ('sm80', 'mosaic', 'dense', 'n-major', 'bias', 'bfloat16'),
     ('sm80', 'cutlass', 'grouped', 'n-major', 'plain', 'bfloat16'),
     ('v5e', 'mosaic', 'dense', 'n-major', 'plain', 'bfloat16'),
+    ('v5e', 'mosaic', 'dense', 'n-major', 'paired', 'bfloat16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gemm")`, regenerated where the axes or the route's support change)."""

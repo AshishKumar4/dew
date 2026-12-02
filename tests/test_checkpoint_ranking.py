@@ -17,6 +17,7 @@ import optax
 import pytest
 from affine_run import Counting, dataset, val_batches
 from model_support import attending
+from placement_parity import assert_same_leaf
 from recording import RecordingTracker
 
 from dew.artifacts import TokenScores
@@ -323,11 +324,6 @@ def test_each_suites_best_policy_ranks_that_suites_instance_of_a_metric_two_suit
     assert run.checkpoints.resolve('best:rare/value') == 1
 
 
-def leaf_values(leaf) -> np.ndarray:
-    """A state leaf's values, a random key's as its key data."""
-    return np.asarray(jax.random.key_data(leaf) if jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key) else leaf)
-
-
 def test_restore_best_without_checkpoints_returns_the_best_state_it_held(tmp_path):
     """A trainer that writes no checkpoints keeps its best state in host memory as it evaluates, so
     restore_best returns the state a checkpointed run restores as its best, every leaf of it: by the
@@ -340,7 +336,7 @@ def test_restore_best_without_checkpoints_returns_the_best_state_it_held(tmp_pat
             data(), steps=8, log_every=1, eval_every=1, restore_best=True, **policy)
         assert int(unsaved.step) == int(saved.step) == (3 if name == 'loss' else 8)
         for left, right in zip(jax.tree.leaves(unsaved), jax.tree.leaves(saved), strict=True):
-            np.testing.assert_array_equal(leaf_values(left), leaf_values(right))
+            assert_same_leaf(left, right)
 
 
 def test_a_run_ranks_and_stops_by_its_validation_loss_by_name_with_no_metric(tmp_path):
@@ -396,7 +392,7 @@ def test_restore_best_without_checkpoints_ranks_by_the_training_loss_without_val
         stream, steps=8, log_every=1, eval_every=1, restore_best=True)
     assert int(unsaved.step) == int(saved.step)
     for left, right in zip(jax.tree.leaves(unsaved), jax.tree.leaves(saved), strict=True):
-        np.testing.assert_array_equal(leaf_values(left), leaf_values(right))
+        assert_same_leaf(left, right)
 
 
 def test_a_held_best_no_evaluation_ranks_ends_the_run_failed():
@@ -1196,6 +1192,89 @@ def test_no_split_metric_or_summary_name_takes_the_summaries_namespace():
                            metrics=[Value(name, Shown(better='lower'))], split=split)
     with pytest.raises(ValueError):
         Summary('summary/board', {'val/value': 1.0}, better='lower')
+
+
+def test_a_resume_under_other_numerics_is_refused_whatever_its_objective_records_for_inference(tmp_path):
+    """A trainer built directly over a directory whose run traced its programs under other numerics than
+    it runs under (`TrainerAdvanced.numerics`: its unpinned products at "high" not "highest", its accurate
+    forms, its outputs in bfloat16, or none given, JAX's own; numerics at "default" under JAX's other
+    precision), which change no tree and no loss scale, refuses to resume, an objective that records
+    nothing for inference (no task) among them, as the run's training record holds them
+    (`PhasePasses.training_record`); the numerics that trained it resume (row 13537), its products'
+    precision as they computed it, declared or JAX's (row 13708)."""
+    import dataclasses
+
+    from affine_run import Regression, dataset
+    from flax import linen as nn
+
+    from dew.nn.precision import DTYPE_PRESETS, Numerics
+    from dew.training import TrainerAdvanced
+
+    class Stated(Regression):
+        """The affine regression, its layer stating the float32 it computes in."""
+
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Dense(2, dtype=jnp.float32, param_dtype=jnp.float32)
+
+    full = DTYPE_PRESETS["32-true"]
+
+    def trainer(numerics: Numerics | None, directory: str = "run") -> Trainer:
+        return Trainer(Stated(), optax.sgd(0.1), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path / directory)),
+                       advanced=TrainerAdvanced(numerics=numerics))
+
+    assert Stated().inference_record() is None
+    trained = Numerics(full, matmul="highest")
+    trainer(trained).fit(dataset(), steps=1)
+    for other in (Numerics(full, matmul="high"), Numerics(full, matmul="highest", forms="accurate"),
+                  Numerics(dataclasses.replace(full, output="bfloat16"), matmul="highest"), None):
+        with pytest.raises(ValueError):
+            trainer(other).fit(dataset(), steps=2)
+    assert int(trainer(trained).fit(dataset(), steps=2).step) == 2
+    # Numerics at "default" leave JAX's own precision, the run's then: resumed under another, refused.
+    ambient = Numerics(full, matmul="default")
+    with jax.default_matmul_precision("highest"):
+        trainer(ambient, "ambient").fit(dataset(), steps=1)
+    with pytest.raises(ValueError), jax.default_matmul_precision("default"):
+        trainer(ambient, "ambient").fit(dataset(), steps=2)
+    # Under another spelling of the same precision ('float32' is 'highest'), it resumes, and so does a resume
+    # that declares the precision its products computed at, which JAX's own setting gave them (row 13708).
+    with jax.default_matmul_precision("float32"):
+        assert int(trainer(ambient, "ambient").fit(dataset(), steps=2).step) == 2
+    assert int(trainer(Numerics(full, matmul="highest"), "ambient").fit(dataset(), steps=3).step) == 3
+    # A dot algorithm preset of JAX's default leaves JAX's own precision as "default" does: what its
+    # products computed at is JAX's then, refused where that moved.
+    preset = Numerics(full, matmul=jax.lax.DotAlgorithmPreset.DEFAULT)
+    with jax.default_matmul_precision("highest"):
+        trainer(preset, "preset").fit(dataset(), steps=1)
+    with pytest.raises(ValueError), jax.default_matmul_precision("high"):
+        trainer(preset, "preset").fit(dataset(), steps=2)
+    with jax.default_matmul_precision("highest"):
+        assert int(trainer(preset, "preset").fit(dataset(), steps=2).step) == 2
+
+
+def test_a_step_an_earlier_dew_wrote_is_held_to_its_declared_precision():
+    """A checkpoint's training record a Dew wrote before it stated the precision its products computed at
+    (`products`) is held to the precision it declared (`matmul`), JAX's own default spelled either way
+    ("default", `DotAlgorithmPreset.DEFAULT`) as one; one stating `products` is held to those, whatever it
+    declared (row 13708)."""
+    from dew.nn.precision import DTYPE_PRESETS, Numerics
+    from dew.training.distributed import under_numerics
+    from dew.training.phase_passes import numerics_record
+    from dew.training.startup import numerics_differs
+
+    def written(matmul: str) -> dict:
+        return {"numerics": {**numerics_record()["numerics"], "matmul": matmul}}
+
+    full = DTYPE_PRESETS["32-true"]
+    with under_numerics(Numerics(full, matmul="default")):
+        assert numerics_differs(written("default")) == []
+        assert numerics_differs(written("DEFAULT")) == []
+        assert numerics_differs(written("highest")) == ["training.numerics.matmul"]
+    with under_numerics(Numerics(full, matmul="highest")):
+        assert numerics_differs(written("float32")) == []
+        assert numerics_differs({**written("default"), "products": numerics_record()["products"]}) == []
 
 
 def test_a_resume_under_another_loss_setting_is_refused_as_a_fresh_run_beside_its_model_is(tmp_path):

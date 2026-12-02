@@ -20,7 +20,6 @@ from optax.contrib import _muon
 
 from dew import _cache
 from dew.mesh import STAGE_AXIS
-from dew.nn.kernels.gemm import batched_product, symmetric_gram, symmetric_polynomial
 from dew.nn.precision import configured_precision, iteration_dtype
 from dew.nn.sharding import constrained
 
@@ -284,6 +283,9 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
     where `a X + B X` summed after the product read and wrote the whole stack once more (row 5669: on a
     GH200 the 4B's stacks' Newton-Schulz 330.5 to 305.9 ms, its decision step at four rows 3,768 to
     3,753 ms, its peak 84.5 to 84.7 GB)."""
+    # The kernels' products load where an update orthogonalizes, not with the optimizer (row 5556).
+    from dew.nn.kernels.gemm import batched_product, symmetric_gram, symmetric_polynomial
+
     rows, columns = x.shape[-2:]
     tall = rows > columns
     last = x.ndim - 1

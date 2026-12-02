@@ -631,7 +631,8 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
     later one continuing the chain's last (a state and questions over it, `depth` one): the function of its
     layout (its coordinates) and operands, the layout as the call supplies it, its operands' shapes, its chunk
     and its table's stored elements a row (`Forks.held` memories)."""
-    from dew.nn.kernels.recurrence_chunk import CHUNK_SIZE, chunk_gated_delta_rule
+    from dew.nn.kernels.recurrence import CHUNK_SIZE
+    from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
     from dew.nn.linear import fork_start, forked_scan
     from dew.nn.mixers.mamba2 import CHUNK_SIZE as SSD_CHUNK, _chunked
 
@@ -660,6 +661,20 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
             return chunk_gated_delta_rule(query, key, value, jnp.where(kept, gate, 0.0),
                                           jnp.where(kept, beta, 0.0), state, starts=starts,
                                           max_segments=bound, write_bound=1.0, **table)
+    elif layer == "Mamba-1":
+        from functools import partial
+
+        from dew.nn.kernels.recurrence_chunk import selective_scan
+        from dew.nn.mixers.mamba import CHUNK_SIZE as MAMBA_CHUNK, selective_scan as portable
+
+        memory, chunk = (8, 4), MAMBA_CHUNK
+        operands = [shaped(length, 8), shaped(length, 8), shaped(length, 4), shaped(length, 4)]
+        rate, skip = -jnp.ones((8, 4)), jnp.ones((8,))
+
+        def run(x, dt, keys, queries, *, valid, starts, state=None, **table):
+            step = jnp.where(valid[:, :, None], jax.nn.softplus(dt), 0.0)
+            return selective_scan(x, step, rate, keys, queries, skip, state, starts,
+                                  portable=partial(portable, chunk_size=MAMBA_CHUNK), **table)
     else:
         memory, chunk = (4, 8, 8), SSD_CHUNK
         operands = [shaped(length, 4, 8), shaped(length, 4), shaped(length, 1, 8), shaped(length, 1, 8)]
@@ -701,24 +716,47 @@ def test_a_forked_recurrence_holds_its_documents_not_their_bound(layer, depth):
     assert temporaries[0] == temporaries[1], temporaries
 
 
-@pytest.mark.parametrize("counter", ["sm80", "sm90"], ids=["an A100's routes", "an H100's routes"])
 @pytest.mark.parametrize("depth", [1, 3], ids=["a state and its questions", "a chain three deep"])
+@pytest.mark.parametrize("bound", [6, 24, 2048], ids=["its documents' own bound", "four times it",
+                                                     "a document a token"])
+def test_mamba1s_forked_scan_holds_no_more_than_its_packed_row(bound, depth):
+    """Mamba-1's forked selective scan on the portable walk (`mamba._forked_row`) walks its documents in
+    place, each segment's scan checkpointed: its gradient's temporaries on the CPU at most its packed row's
+    (the same six documents, unforked), at its documents' own bound, at four times it and at a document a
+    token (4.0, 4.0 and 10.5 MB against the packed row's 13.5, where laid from chunks' edges they took 18.8
+    and 26.8, row 7380): its segments' reads laid into the row as they are read and each segment's scan
+    checkpointed over its indices, no trip keeping a chunk's operands, masks or reads (a train review of
+    75faf43ec: stacked a trip each, the row at a document a token held 210.7 MB). Its trips' residuals, each
+    segment's entering states, stay the bound's, where the gated delta net's and the SSD's adjoint walks the
+    table back (`test_a_forked_recurrence_holds_its_documents_not_their_bound`)."""
+    forked, packed = (_recurrence_call("Mamba-1", FORKED_LENGTH, 6, given, bound=bound if given else None)
+                      for given in (depth, 0))
+    temporaries = [_compiled_cost(call, layout, operands, "cpu")[0]
+                   for call, layout, operands, _, _ in (forked, packed)]
+    assert temporaries[0] <= temporaries[1], temporaries
+
+
+@pytest.mark.parametrize("counter", ["sm80", "sm90"], ids=["an A100's routes", "an H100's routes"])
 @pytest.mark.parametrize("documents", [6, 173], ids=["the windows' own", "a loose bound"])
 @pytest.mark.parametrize("layer", ["gated delta net", "SSD"])
-def test_a_forked_recurrence_on_a_gpu_costs_its_packed_row(layer, documents, depth, counter):
+def test_a_forked_recurrence_on_a_gpu_costs_its_packed_row(layer, documents, counter):
     """A forked call's recurrence (`forked_scan`) on a GPU's routes (the template's documents laid as its
     packed row, varlen) costs, in its gradient's temporaries and FLOPs, at most twice what its packed row
     costs laid one chunk longer a document, beside its table of stored finals and their cotangents, fp32, an
-    operation an element, whatever its depth: compiled with no device, every launch at the work it states
-    (`_compiled_cost`). The GPU's walk in place, each document taken up mid-chunk as the portable walk takes
-    it, is row 5353's remaining half."""
-    call, layout, operands, chunk, stored = _recurrence_call(layer, FORKED_LENGTH, documents, depth)
-    temporaries, flops = _compiled_cost(call, layout, operands, counter)
-    packed, packed_layout, packed_operands, _, _ = _recurrence_call(layer, FORKED_LENGTH + documents * chunk,
-                                                                    documents)
-    bound, work = _compiled_cost(packed, packed_layout, packed_operands, counter)
-    assert temporaries <= 2 * bound + 4 * 4 * stored, (temporaries, bound, flops, work, stored)
-    assert flops <= 2 * work + 4 * stored, (temporaries, bound, flops, work, stored)
+    operation an element, whatever its depth (a state and its questions, a chain three deep): compiled with
+    no device, every launch at the work it states (`_compiled_cost`), the packed row's compiled once for
+    both. The GPU's walk in place, each document taken up mid-chunk as the portable walk takes it, is row
+    5353's remaining half."""
+    bound = work = None
+    for depth in (1, 3):
+        call, layout, operands, chunk, stored = _recurrence_call(layer, FORKED_LENGTH, documents, depth)
+        temporaries, flops = _compiled_cost(call, layout, operands, counter)
+        if bound is None:
+            packed, packed_layout, packed_operands, _, _ = _recurrence_call(
+                layer, FORKED_LENGTH + documents * chunk, documents)
+            bound, work = _compiled_cost(packed, packed_layout, packed_operands, counter)
+        assert temporaries <= 2 * bound + 4 * 4 * stored, (depth, temporaries, bound, flops, work, stored)
+        assert flops <= 2 * work + 4 * stored, (depth, temporaries, bound, flops, work, stored)
 
 
 def test_a_forked_conv_reads_each_documents_real_tokens_past_its_holes():

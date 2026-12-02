@@ -296,6 +296,25 @@ def crossed_flops(decoder: CausalTransformer, lengths, context_lengths, *, held:
                for index in cross.layer_ids)
 
 
+def depth_read_flops(decoder: CausalTransformer, index: int, lengths, *, held: bool = False) -> float:
+    """One read of layer `index`'s depth state through its attention's site, as a cross-attention block before
+    the layer reads the stream (`DecoderBlock._crossed`'s mixture): the site's score and its weighted sources
+    (`DepthAttention.depth_flops`), or with `held` its score alone, the layer's own matrix
+    (`depth_parameter_flops`). None without a depth state, or where the layer takes its partial as it is
+    (`ResidualSite.reads_alone`)."""
+    from dew.nn.attention_residuals import DepthAttention
+
+    depth = decoder.attention_residuals
+    if depth is None:
+        return 0.0
+    site = depth.site(index)
+    if site.reads_alone():
+        return 0.0
+    read = DepthAttention(decoder.emb_features, rectified=site.rectified, parent=None)
+    counted = read.depth_parameter_flops if held else read.depth_flops
+    return counted(lengths, site.attention_sources)
+
+
 def named_layers(layer_ids) -> tuple[int, ...]:
     """The layers a cross-attention names as ints, refused unless one or more, each once: every
     `CrossBlocks` configuration's."""
@@ -371,17 +390,20 @@ class CrossAttention:
 
     def flops(self, decoder: CausalTransformer, index: int, lengths, context_lengths) -> float:
         """Layer `index`'s block's work (`GatedCrossAttention.cross_flops`), its gated norms' maps
-        included as the layer routes (`decoder_block.gate_flops`), as its norms are built (`block`)."""
+        included as the layer routes (`decoder_block.gate_flops`), as its norms are built (`block`), and
+        its two reads of a depth state, its attention's input and its feed-forward's (`depth_read_flops`)."""
         from .backbones.decoder_block import gate_flops
 
         gates = 0.0 if decoder.ngpt is not None else gate_flops(
             decoder.norms, GatedCrossAttention.norms, decoder.emb_features, lengths,
             routed=index in decoder.sparse_layers)
-        return self.block(decoder, index)(parent=None).cross_flops(lengths, context_lengths) + gates
+        return (self.block(decoder, index)(parent=None).cross_flops(lengths, context_lengths) + gates
+                + 2 * depth_read_flops(decoder, index, lengths))
 
     def held_flops(self, decoder: CausalTransformer, index: int, lengths, context_lengths) -> float:
-        """None: the block's matrices are its own, which train with it."""
-        return 0.0
+        """Its two depth reads' scores (`depth_read_flops`), the layer's own matrix; the block's own
+        matrices train with it."""
+        return 2 * depth_read_flops(decoder, index, lengths, held=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -431,13 +453,16 @@ class SharedCrossAttention:
         return ()
 
     def flops(self, decoder: CausalTransformer, index: int, lengths, context_lengths) -> float:
-        """Layer `index`'s attention's read of the context (`AttendsContext.context_flops`)."""
-        return self._attention(decoder, index).context_flops(lengths, context_lengths)
+        """Layer `index`'s attention's read of the context (`AttendsContext.context_flops`), and its read
+        of a depth state (`depth_read_flops`)."""
+        return (self._attention(decoder, index).context_flops(lengths, context_lengths)
+                + depth_read_flops(decoder, index, lengths))
 
     def held_flops(self, decoder: CausalTransformer, index: int, lengths, context_lengths) -> float:
         """Its read's projections, the layer's own matrices (`AttendsContext.context_projection_flops`):
-        all of its work but the attention between them."""
-        return self._attention(decoder, index).context_projection_flops(lengths, context_lengths)
+        all of its work but the attention between them; and its depth read's score, the layer's own."""
+        return (self._attention(decoder, index).context_projection_flops(lengths, context_lengths)
+                + depth_read_flops(decoder, index, lengths, held=True))
 
     @staticmethod
     def _attention(decoder: CausalTransformer, index: int) -> AttendsContext:
@@ -448,8 +473,10 @@ class SharedCrossAttention:
                              "DeepSeek V4 attention implement); name layers of those, or read the context "
                              "with CrossAttention's block")
         if not mixer.reads_context:
-            raise ValueError(f"layer {index} shares its keys and values with an earlier layer, so it "
-                             "projects none of its own to read a context with")
+            raise ValueError(f"layer {index}'s attention reads no context (its `reads_context`): it shares "
+                             "its keys and values with an earlier layer, so it projects none of its own, or "
+                             "each of its queries projects its own sinks, which a context's softmax takes "
+                             "none of")
         return mixer
 
 

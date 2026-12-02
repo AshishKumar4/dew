@@ -56,7 +56,6 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
-from jax.ad_checkpoint import checkpoint_name
 
 from dew.algebra.scan import RESET_DECAY
 from dew.mesh import SEQUENCE_AXIS
@@ -64,9 +63,9 @@ from dew.nn.activations import silu
 from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
-from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
+from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels import recurrence, recurrence_algebra
-from dew.nn.kernels.generation import triton_runs
+from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, compute_dtype
@@ -76,6 +75,7 @@ from dew.nn.linear import (
     decode_kernel,
     decode_step,
     fused_token,
+    held_call,
     held_scan,
     over_sequence,
     scan_cache,
@@ -84,15 +84,9 @@ from dew.nn.linear import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step, log_index
-from dew.nn.precision import (
-    accurate_exp,
-    at_least_fp32,
-    float32_dot_general,
-    rms_statistics,
-    rms_weighted,
-    softplus,
-)
-from dew.nn.residuals import Residual
+from dew.nn.norms import OutputNorm, gated_rows, weighted_rows
+from dew.nn.precision import accurate_exp, at_least_fp32, float32_dot_general, rms_statistics, softplus
+from dew.nn.residuals import Residual, recurrence_output
 
 CHUNK_SIZE = 256
 """The reference's default `chunk_size` (configuration_mamba2.py). The
@@ -199,7 +193,8 @@ class MambaRMSNormGated(nn.Module):
     cast-back values. `gate_after` norms first and gates the weighted norm, and `scale_wide` applies the
     weight in at least fp32 before the one cast, Falcon-H1's `FalconH1RMSNormGated` in either order
     (`norm_before_gate`, modeling_falcon_h1.py:256-282). The norm is the RMS norm's one arithmetic
-    (`rms_statistics`, `rms_weighted`) over each group, the gate broadcast over the norm's output."""
+    (`rms_statistics`, and the recurrence's output norm's `weighted_rows`) over each group, the gate
+    broadcast over the norm's output."""
 
     epsilon: float = 1e-5
     groups: int = 1
@@ -219,16 +214,18 @@ class MambaRMSNormGated(nn.Module):
         def grouped(value):
             return value.reshape(*value.shape[:-1], self.groups, -1)
 
-        y = x.astype(wide)
-        if not self.gate_after:
-            y = y * silu(gate.astype(wide))
-        # Weighted wide, or the normalized values cast back before the weight multiplies them.
-        weight, rounded = ((scale.astype(wide), None) if self.scale_wide
-                           else (scale.astype(dtype), lambda normalized: normalized.astype(dtype)))
-        y = rms_weighted(grouped(y), rms_statistics(grouped(y), self.epsilon)[1], weight=grouped(weight),
-                         rounded=rounded).reshape(y.shape)
+        # The recurrence's output norm's one arithmetic (`norms.gated_norm_rows`) over each group:
+        # weighted wide, or the normalized values cast back before the weight multiplies them.
+        # The gate first broadcasts the rows its product makes; after, the input's own features are normed and
+        # the gate broadcast over the weighted norm.
+        norm = OutputNorm(self.epsilon, gate_first=not self.gate_after, rounded=not self.scale_wide)
+        x, gate = x.astype(wide), gate.astype(wide)
+        y = gated_rows(norm, x, gate, activate=silu)
+        rows = grouped(y)
+        y = weighted_rows(norm, rows, rms_statistics(rows, self.epsilon)[1], grouped(scale),
+                          dtype).reshape(y.shape)
         if self.gate_after:
-            y = y.astype(wide) * silu(gate.astype(wide))
+            y = y.astype(wide) * silu(gate)
         return y.astype(dtype)
 
 
@@ -253,7 +250,8 @@ class Mamba2(nn.Module):
     (`linear.sequence_split`).
     """
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
     (`dew.batch.Forks`), each read from the state and the conv history its parent leaves
     (`dew.nn.linear.forked_conv`, `forked_scan`); no mask, runs or bias, which a recurrence reading every
@@ -396,12 +394,11 @@ class Mamba2(nn.Module):
 
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
-        decode, attention_metadata = call.decode, call.metadata
+        decode = call.decode
         batch, length, _ = x.shape
-        tokens = coordinates_of(attention_metadata, batch, length)
+        # A server's mixed call runs its rows' conv and scan apart, its projections and norm on its one row.
+        x, tokens, admitted = held_call(self, x, call, 'conv_state')
         valid = tokens.valid
-        if valid is not None:
-            x = jnp.where(valid[:, :, None], x, 0)
         projected = self._sectioned(self.in_proj(x))
         gate, mixed, dt = jnp.split(
             projected, [self.intermediate_size, self.intermediate_size + self.conv_features], axis=-1)
@@ -444,9 +441,15 @@ class Mamba2(nn.Module):
                 jax.ShapeDtypeStruct((batch, *state), wide), groups=self.n_groups, fuses=True,
                 normed=False) == 'fused':
             token = self._fused_token(taps, bias, dt, valid, tokens.starts, compute)
-        out = held_scan(self, mixed, taps, bias, functools.partial(scan, dt=dt, heads=heads), state,
-                        decode=decode, coordinates=tokens, spec=self.cache_spec(batch) if decode else None,
-                        state_dtype=wide, conv_dtype=wide, dtype=compute, token=token)
+
+        def scanned(convolved, *, sides, **given):
+            # Each token's step its own operand beside its convolved channels (`held_scan`'s `sides`).
+            return scan(convolved, sides, heads, **given)
+
+        out = held_scan(self, mixed, taps, bias, scanned, state, decode=decode, coordinates=tokens,
+                        spec=self.cache_spec(admitted.rows if admitted else batch) if decode else None,
+                        state_dtype=wide, conv_dtype=wide, dtype=compute, token=token, sides=dt,
+                        admitted=admitted)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
         return self.out_proj(self._gated(out, gate).astype(gate.dtype))
@@ -524,7 +527,7 @@ def _sequence_mix(xs, B, C, dt, segments, starts, valid, *weights, scan, state_s
                   num_heads=dt.shape[2], n_groups=B.shape[-1] // state_size)
     # The scan's output as `held_scan` names it, a mixer's 'context' and a recurrence's 'scan'
     # (a remat policy's `RESIDUALS`).
-    return checkpoint_name(checkpoint_name(out, Residual.SCAN), Residual.CONTEXT)
+    return recurrence_output(out)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -540,15 +543,18 @@ class Mamba2Mixer(MixerBase):
     reads_forks = True
     # Its cached prefill resets its state at each packed document's start (`dew.nn.linear`).
     packed_cache = True
+    # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
+    # on the call's one row.
+    mixed_step = True
     draws_init_std = True
 
     @property
     def keeps_triton_gemm(self) -> bool:
-        """Where the scan runs on XLA (no GPU Dew's Triton kernels run on, the
+        """Where the scan runs on XLA (no CUDA GPU Dew's Triton kernels run on, the
         port's, `recurrence_chunk.SCAN`), its small batched dots gain from the
         fusions, 7.7% on an A100; on the port a Mamba-2 130M step ran 3% faster
         without them."""
-        return not triton_runs()
+        return not cuda_at_least(8, 0)
 
     num_heads: int = 128
     head_dim: int = 64

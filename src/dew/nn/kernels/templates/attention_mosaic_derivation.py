@@ -11,7 +11,8 @@ import tokamax
 
 from dew._code import op_provenance
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import cost, mosaic, report, resources, swizzling
+from dew.nn.kernels.templates import band, cost, mosaic, report, resources, swizzling
+from dew.nn.kernels.templates.attention import Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
     Tiles,
@@ -26,6 +27,46 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 
 WARPGROUP_WARPS = 4
 """The warps of a consumer role, a warpgroup's."""
+
+
+def _pages_hold(page: int, tile: int, family: mosaic.Family) -> bool:
+    """Whether a paged call's key tiles of `tile` keys lie in its pages of `page`: whole tiles a page, each
+    read where it lies (`attention_mosaic_forward._paged_views`), or whole pages a tile, any page, its rows
+    gathered through the table where `family` gathers rows (`attention_mosaic_forward.paged_reads`)."""
+    return page % tile == 0 or (tile % page == 0 and family.gathers_rows)
+
+
+def _keys(ba: tokamax.BoundArguments) -> int:
+    """A call's keys, from its arrays: its key rows, or a paged call's table's slots, its pages a row times
+    its pools' page (`forward`'s `table`)."""
+    page = _page(ba)
+    return ba.arguments["key"].shape[1] if page is None else ba.arguments["table"].shape[1] * page
+
+
+def _computed(ba: tokamax.BoundArguments):
+    """The dtype a call's values are read in: the query's where they are quantized codes (their `scales`
+    given, `_codes_of`), their own otherwise."""
+    query, value = ba.arguments["query"], ba.arguments["value"]
+    return query.dtype if ba.arguments.get("scales") is not None else value.dtype
+
+
+def _page(ba: tokamax.BoundArguments) -> int | None:
+    """A paged call's keys a page, its pools' own (`forward`'s `table`); None for a call of rows of keys."""
+    return None if ba.arguments.get("table") is None else ba.arguments["key"].shape[2]
+
+
+def _band_held(kinds: tuple[Kind, ...], config: Tiles | BackwardTiles) -> bool:
+    """Whether every tile `config`'s launches read a band side of (`Kind.BAND`) lies within one of its
+    origins' groups and wholly within its band or wholly past it: a program's query rows (its consumers')
+    dividing `band.BAND_GROUP`, a tile's origin one scalar (`attention_mosaic_program._param`), and each key
+    tile dividing `band.BAND_ALIGN` (`band.band_column`: a 192-key tile from key 192 straddles an origin of
+    256, and read as past the band dropped keys 256 to 383's biases, head review), the forward's, the dQ
+    launch's and the dK/dV launch's own (`BackwardTiles.dkv`)."""
+    if Kind.BAND not in kinds:
+        return True
+    tiles = (config, config.dkv) if isinstance(config, BackwardTiles) else (config,)
+    return all(band.BAND_GROUP % (tile.consumers * tile.block_q) == 0 and band.BAND_GROUP % tile.block_q == 0
+               and band.BAND_ALIGN % tile.block_k == 0 for tile in tiles)
 
 
 def _column_blocks_of(family: mosaic.Family, dtype, value_width: int) -> list[int | None]:
@@ -66,13 +107,22 @@ def _priced(target: generation.GpuTarget) -> generation.GpuTarget:
     (`generation.TARGETS`) at `target`'s size (its multiprocessors and shared memory), as a launch's identity
     reads it (`report._identity`), so the config a priced choice takes on one part is the one every part of
     its generation and size takes (row 8372: a GH200's own prices took 64-key tiles where the H100's took 128
-    and named its kernels apart). Pricing alone: a launch's other schedule decisions that read a part's live
-    facts (`attention_mosaic_forward.rewalks_in_place`'s bandwidth and launch latency) still may differ."""
+    and named its kernels apart). A build of a stated part (`training.ahead.BuildTarget.device_kind`) prices
+    as one of its generation still: a run of a canonical build reads the part it runs on, and a part's own
+    facts priced there named a GH200's kernels apart from the H100 build it ran (row 13252, reopened).
+    Pricing alone: a launch's other schedule decisions that read a part's live facts
+    (`attention_mosaic_forward.rewalks_in_place`'s bandwidth and launch latency) still may differ. Its L2's
+    read plateau none: a part's own (`Measured.l2_bytes_per_second`), which no other part of its generation
+    reads (kernel-templates.md §6: a part no measurement names states none; Train 1508's F2, a Workstation
+    part priced at the Server Edition's L2). The canonical part's other measured facts it reads still (row
+    14210)."""
     canonical = generation.TARGETS.get(target.generation)
     if canonical is None:
         return target
+    measured = {kind: dataclasses.replace(part, l2_bytes_per_second=None)
+                for kind, part in canonical.measured.items()}
     return dataclasses.replace(canonical, multiprocessors=target.multiprocessors,
-                               shared_limit=target.shared_limit)
+                               shared_limit=target.shared_limit, measured=measured)
 
 
 def _choice_key(op, ba: tokamax.BoundArguments, candidates: tuple[Tiles, ...] | tuple[BackwardTiles, ...],
@@ -222,3 +272,33 @@ def _query_walk(rows: int | None) -> Callable[..., tuple[int, ...]]:
     """The query blocks a backward walks for a consumer of `rows` rows, largest first: a role's (None)
     `extents`, fewer rows' (`fewer_rows`) `_sides`; its derivation's walk and its ladder's (`ladder`)."""
     return extents if rows is None else functools.partial(_sides, rows)
+
+
+def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mosaic.Family, dtype) -> bool:
+    """Whether a backward config's consumers and programs split the call's widths as `family` stages them
+    (`MosaicBackward.legal`'s last part): a shared key block's consumers each their share of the columns, a
+    width split among programs its shares."""
+    if config.shared_keys:
+        # Every consumer's share of the keys whole rows of a swizzle the exchange stages them at
+        # (`swizzling.swizzle_for`), its share of the columns whole swizzled rows
+        # (`attention_mosaic_coop`).
+        share = _width(ba.arguments["query"].shape[-1], family, dtype) // config.consumers
+        narrowest = family.narrowest_columns(dtype)
+        return (config.fused and config.queries_first and config.consumers > 1 and config.columns == 1
+                and (config.block_k // config.consumers) % narrowest == 0
+                and share % family.column_unit(dtype) == 0)
+    # A width split among programs adds its dQ once, in no fused launch, each share whole swizzled rows
+    # and, where its family's products read their right operand's columns from a block staged at its
+    # whole width (`Family.operands_in_registers`), whole swizzle tiles of that block: an A100's accurate
+    # dQ under a score hook split 64 columns in two, its keys' 64-column tile sliced at 32, and failed to
+    # lower ("slice size (32) divisible by the tile size (64)", FS-A100CHECK1d, acchook3).
+    widths = [_width(ba.arguments[name].shape[-1], family, dtype) for name in ("query", "value")]
+    def unit(width: int) -> int:
+        if not family.operands_in_registers:
+            return family.column_unit(dtype)
+        tile = swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, width))
+        return max(family.column_unit(dtype), tile)
+
+    units = [unit(width) for width in widths]
+    return config.columns == 1 or (not config.fused and all(
+        (width / config.columns) % unit == 0 for width, unit in zip(widths, units, strict=True)))

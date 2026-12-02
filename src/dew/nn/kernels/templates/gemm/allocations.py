@@ -1,0 +1,298 @@
+"""Dew: what a GEMM launch allocates at its tile (`Allocations`): its streams' blocks, which of them a
+cluster's programs load once between them (`multicast`) and a producer gathers (`GATHERED_STREAMS`,
+`gathered_rings`), its side operands' staging, its outputs' tiles and the fp32 accumulators its products sum
+into: one statement its kernels scope (`mosaic_gpu.gmm`, `tgmm`, `linear_ce`, `syrk`) and its planner counts
+(`grouped_matmul._Mosaic.staged_bytes`)."""
+
+import dataclasses
+
+import jax
+from jax import numpy as jnp
+from jax.experimental.pallas import mosaic_gpu as plgpu
+
+from dew.nn.kernels.templates import axes, mosaic, mosaic_sm100, resources
+from dew.nn.kernels.templates.gemm import packed as packing, quantized, step_scales as scales_of
+from dew.nn.kernels.templates.gemm.pricing import tile_columns
+from dew.nn.kernels.templates.gemm.tiling import Tiles
+from dew.nn.kernels.templates.product import block_format
+
+JOINED = 'joined'
+"""The stream of a joined product's second rows (`gmm`'s `joined`), each step's block multiplied by the paired
+matrix's into the one accumulator."""
+
+GATHERED_STREAMS = ('rows',)
+"""The streams a gathered product's producer gathers (`gmm`'s `gather`): its rows'."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Allocations:
+    """Dew: a GEMM launch's shared memory at its tile, as its kernel scopes it (`gmm_allocations`,
+    `tgmm_allocations`): its streams' blocks `(shape, dtype)` by name (`mosaic.Family.streams`), what it
+    scopes beside them in the kernel's order (`staged`: side operands' staging, `mosaic.Transport.staging`,
+    a meeting's barriers, `mosaic.Transport.meeting`), its outputs' tiles `(shape, dtype)`, which the
+    family stages (`mosaic.Family.persist`), and the fp32 accumulators its products sum into."""
+    blocks: dict
+    staged: tuple
+    outputs: tuple
+    accumulators: tuple
+    """The fp32 tiles its products sum into, `(shape, dtype)` each: the one statement its kernel's walks
+    sum into (`Family.persist`'s `accumulators`, `held`'s shapes) and its planner counts, which a core
+    holding its values in scratch memory holds (`Issuer.value_scratch`'s `held`, or its `outputs` where
+    `carried`): a product's one whatever outputs its epilogue makes of it, a pair's or a joined product's two,
+    a guarded chained walk's one a product, a fused cross-entropy's logits, which it stores none of (row
+    14327: an epilogue's two outputs were planned two held tiles where its walk holds one)."""
+    shared: tuple = ()
+    """The streams a cluster's programs read alike, which they load once between them (`multicast`): `gmm`'s
+    matrices, each row tile's the same column block; `tgmm`'s cotangent, each depth tile's the same rows and
+    columns."""
+    gathered: tuple = ()
+    """The streams a producer gathers (`GATHERED_STREAMS`, a kernel gradient's `gathered_rings`;
+    `mosaic.Family.streams`' `gathered`): their load barriers its family's own (`gathered.ring`'s 8-byte
+    words at a 1024-byte alignment, which the planner counted as plain barriers: 976 bytes short of a B200's
+    gathered input gradient's, row 5358, and of its gathered kernel gradients')."""
+    summed: bool = False
+    """Whether its launch sums its products into its outputs' tiles in place across its steps (`tgmm`'s), so
+    a core holding its values in scratch memory holds each once more (`Issuer.value_scratch`'s `summed`)."""
+    copied: tuple = ()
+    """The streams whose blocks its products hold once more, which a core holding its values in scratch
+    memory counts (`Issuer.value_scratch`'s `blocks`): its products' left operand, read transposed (the MXU
+    contracts it over its columns alone) or as it lies (a v5e's matmul lowering's, gemm-40-v4)."""
+    carried: bool = False
+    """Whether its walk carries its sums as values (an exactly summed walk's running sums,
+    `mosaic_gpu._summed`), which a core holding its values in scratch memory holds beside each step's
+    product, not in place."""
+    whole: bool = False
+    """Whether every store its launch makes is a whole tile from its window's first row (`Family.persist`'s
+    and `output_staging`'s `whole`), as its tiling decides it (`stores_whole`): its planner's scope and its
+    kernel's persist read it alike, a family reading a store's window back first staging each output once."""
+    exchanged: bool = False
+    """Whether its launch's balanced tail moves its partials in bulk (`Family.persist`'s and
+    `persist_scratch`'s `exchanged`, `RingFamily.fixed_up`'s exchange): its planner's scope and its kernel's
+    persist read it alike, the exchange's barriers in both."""
+    apart: bool = False
+    """Whether a core holding its values in scratch memory holds a step's product beside its accumulators
+    (`Issuer.value_scratch`'s `summed`), not added into them in place: a kernel gradient whose stages its
+    walk rewrites (not read as loaded, `mosaic_gpu.rows_unstaged`), which on a v6e held one fp32 tile more
+    than one read as loaded at every tile, 1.0 MiB at 512 x 512, 2.0 at 1024 x 512, 0.25 at 256 x 256, its
+    step count traced alike in both (row 14327, probe/gemm-41g), for a reason not established."""
+
+    @property
+    def held(self) -> tuple:
+        """Its accumulators' shapes, as its kernel's persist states them (`Family.persist`'s
+        `accumulators`)."""
+        return tuple(shape for shape, _ in self.accumulators)
+
+    def scope(self, family: mosaic.Family, tiles: "Tiles", steps: int | None = None,
+              rewritten: bool = False, *, reduces: bool = False,
+              reducing_warpgroups: int = 0, epilogue_scratch: int = 0) -> resources.Scope:
+        """Its allocations by lifetime (`resources.shared_bytes`): its streams where its family places them
+        (`mosaic.Family.lifetimes`, in no more slots than a walk's `steps` where they are known), and each
+        output staged as its family stages it (`mosaic.Family.output_staging`, the allocations `persist`
+        makes), after the walks where the family scopes them apart, its pipeline's memory reused; with
+        `rewritten`, its streams' slots rewritten by its family's own role (`persist`'s `prepared`), whose
+        publish barriers `persist` scopes too."""
+        consumers = tiles.warpgroups
+        staging = tuple(family.output_staging(self.outputs, consumers, tiles.staging, whole=self.whole))
+        rewrites = tuple(tiles.stages for _ in self.blocks) if rewritten else ()
+        persisted, addresses = family.persist_scratch(consumers, rewrites, pingpong=tiles.pingpong,
+                                                      exchanged=self.exchanged)
+        streams = family.streams(self.blocks, tiles.stages, tiles.sharing,
+                                 multicast=multicast(tiles, family, self.shared), gathered=self.gathered,
+                                 joined=operand_streams(rewritten))
+        held, walks = family.lifetimes(streams, steps)
+        # A core holding its values in scratch memory holds them beside (`mosaic.Issuer.value_scratch`): its
+        # accumulators held in place by its persistent launch (`Family.persist`'s), or carried.
+        stepped = self.accumulators if self.apart and not self.carried else ()
+        values = family.value_scratch({name: self.blocks[name] for name in self.copied},
+                                      self.accumulators if self.carried else (),
+                                      summed=(*(self.outputs if self.summed else ()), *stepped),
+                                      held=() if self.carried else self.accumulators)
+        finish = (jax.ShapeDtypeStruct((epilogue_scratch,), jnp.uint8),) if epilogue_scratch else ()
+        if walks:
+            # CpAsync.persist finishes after its walk: one consumer scopes each store after the hook;
+            # multiple consumers enter one collective output scope before running the hook.
+            if finish:
+                walks = (*walks, (*staging, *finish) if consumers > 1 else finish)
+            return resources.Scope(program=(*held, self.staged, persisted, values), walks=walks,
+                                   after=tuple((buffer.shape, buffer.dtype) for buffer in staging),
+                                   addresses=addresses, reduces=reduces,
+                                   reducing_warpgroups=reducing_warpgroups)
+        return resources.Scope(program=(*held, self.staged, persisted, staging, values, *finish),
+                               addresses=addresses, reduces=reduces,
+                               reducing_warpgroups=reducing_warpgroups)
+
+
+def typed(dtype) -> jax.ShapeDtypeStruct:
+    """A stand-in for an operand of `dtype`, as `mosaic.Transport.staging` reads an operand's dtype."""
+    return jax.ShapeDtypeStruct((), dtype)
+
+
+def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, transpose_rhs: bool,
+                    prologue_axes: tuple, prologue_dtypes: tuple, epilogue_axes: tuple,
+                    epilogue_dtypes: tuple, dtypes: tuple, paired: bool = False,
+                    transpose_lhs: bool = False, packed: bool = False, step_scaled: bool = False,
+                    block_scaled: bool = False, interpret: bool = False, gathered: bool = False,
+                    packed_rows: bool = False, joined: bool = False,
+                    packed_format: str | None = None, forms: tuple = (), products: int | None = None,
+                    whole: bool = False) -> Allocations:
+    """Dew: `gmm`'s allocations at `tiles` (`Allocations`), for rows of `dtype` and a matrix of `rhs_dtype`
+    (two with `paired`), its side operands' axes and dtypes and its outputs' dtypes: a stream for the rows,
+    each matrix and each prologue side operand that follows the steps (`stepped_sides`), each epilogue side
+    operand's staging at a consumer's share of the tile, each prologue side operand without depth's at the
+    tile's rows; a `transpose_lhs` call's rows stream their `[depth, rows]` blocks. A `packed` matrix (an
+    NVFP4 one's, `scales`' in `gmm`, or a word-packed matrix's, `packed_format`) streams each group's
+    sixteen uint32 words (`words_{q}`, a 64-byte row, which cp.async's two-dimensional copies take and a
+    register tile loads whole) and (for NVFP4) its block scales K-major, decoded a stage at a time into
+    bfloat16 buffers (`packed.stage_decoded` / `packed.stage_decoded_words`), as a matrix of 8-bit codes
+    beside 16-bit rows is converted (`converted`). Its outputs stored as `forms`
+    states each (`quantized.outputs`: a tile, or one value a row each `divisor` columns, row 8547). Its
+    accumulators a consumer's share of the tile each, one a matrix it multiplies (a pair's or a joined
+    product's two), or one each of `products` where a guarded chained walk sums each apart
+    (`chained.guarded_walk`); `whole`, whether every store is a whole tile (`stores_whole`)."""
+    block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
+    # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
+    # span it (`tile_columns`); each stream's slot a multiprocessor's block.
+    part = (tiles.share, tile_columns(tiles, family))
+    stepped, _, fixed = stepped_sides(family, prologue_axes, 'depth')
+    extent = {'rows': block_m, 'depth': block_k}
+    rhs_block = (block_n, block_k) if transpose_rhs else (block_k, block_n)
+    lhs_block = (block_k, block_m) if transpose_lhs else (block_m, block_k)
+
+    def words(across: int) -> dict:
+        if packed_format is not None:
+            # Its blocks of sixteen words a column, and its meta halves where its format reads them.
+            desc = packing.weight_format(packed_format)
+            meta = {'scales': ((across, desc.meta_columns(block_k)), jnp.uint16)} if desc.meta else {}
+            return {**{f'words_{q}': ((across, 16), jnp.uint32)
+                       for q in range(packing.packed_blocks(packed_format, block_k))}, **meta}
+        return {**{f'words_{q}': ((across, 16), jnp.uint32) for q in range(block_k // 128)},
+                'scales': ((across, block_k // 16), jnp.float8_e4m3fn)}
+
+    is_packed = packed or packed_format is not None
+    converted = packing.converted(dtype, rhs_dtype)  # 8-bit codes beside 16-bit rows (row 8548)
+    matrix = words(block_n) if is_packed and not packed_rows else {'matrix': (rhs_block, rhs_dtype)}
+    blocks = {**(words(block_m) if packed_rows else {'rows': (lhs_block, dtype)}), **matrix,
+              **({'paired': (rhs_block, rhs_dtype)} if paired else {}),
+              **({JOINED: (lhs_block, dtype)} if joined else {}),
+              **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
+              # A block-scaled product's rows' and matrix's scales, a step's tiles of each (`gmm`'s
+              # `mx_scales`), four scales a tile's row (`product.block_format`).
+              **(_scale_tiles(block_m, block_n, block_k, dtype) if block_scaled else {}),
+              **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
+                 for i in stepped}}
+    sides = family.staging('side', [(axes.named(axes.held(side_axes), {'rows': part[0], 'columns': part[1]}),
+                                     typed(side))
+                                    for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)])
+    held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
+                                     typed(prologue_dtypes[i])) for i in fixed])
+    shared = packing.shared_decode(tiles, interpret=interpret)
+    # A swapped call's rows of codes beside a 16-bit matrix, each consumer's converted on its own (row 5387).
+    own_rows = packing.converted(rhs_dtype, dtype)
+    into = dtype if converted else rhs_dtype if own_rows else jnp.bfloat16
+    decoded = ([plgpu.SMEM((tiles.warpgroups, family.in_flight + 1, tiles.share, block_k), into)] if own_rows
+               else [] if not (is_packed or converted) or packed_rows
+               else [plgpu.SMEM((family.in_flight + 2, block_n, block_k), into)]
+               if shared else [plgpu.SMEM((tiles.warpgroups, family.in_flight + 1, block_n, block_k), into)])
+    count = (2 if paired or joined else 1) if products is None else products
+    return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
+                                held['fixed_barriers'], decoded),
+                       quantized.outputs(part, dtypes, forms), ((part, jnp.float32),) * count,
+                       tuple(name for name in ('matrix', 'paired') if name in blocks),
+                       GATHERED_STREAMS if gathered and not interpret else (),
+                       copied=tuple(name for name in ('rows', JOINED) if name in blocks), whole=whole,
+                       exchanged=True)
+
+
+def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:
+    """Dew: a block-scaled step's scale streams (`gmm_allocations`'): its rows' and its matrix's columns'
+    scales of its `block_k` depths, one a block (`product.block_format`), in their tiles
+    (`mosaic_sm100.scale_tiles`)."""
+    scale, per = block_format(dtype)
+    return {'a_scales': (mosaic_sm100.scale_tiles(block_m, block_k // per), scale),
+            'b_scales': (mosaic_sm100.scale_tiles(block_n, block_k // per), scale)}
+
+
+def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dtype,
+                     prologue_axes: tuple, prologue_dtypes: tuple, out_dtype, k_major: bool = False,
+                     step_scaled: bool = False, unstaged: bool = False,
+                     gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
+                     whole: bool = False) -> Allocations:
+    """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
+    prologue side operand with rows that follows the steps (`stepped_sides`), each side operand without rows'
+    staging, the consumers' meeting where they prepare their stages (not `unstaged`, `rows_unstaged`), and
+    its output's share of the tile; a cluster's depth tiles reading the cotangent's blocks alike, which they
+    load once between them (`Allocations.shared`), but where its rows are gathered; the rings a producer
+    gathers compiled (`gathered`: whether the rows' and the cotangent's are a table's, `gathered_rings`); its
+    one fp32 accumulator a consumer's share of the tile, held apart from a step's product where its stages
+    are rewritten (`unstaged` false, `Allocations.apart`), and `whole`, whether every store is a whole tile
+    (`stores_whole`)."""
+    block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
+    stepped, _, fixed = stepped_sides(family, prologue_axes, 'rows')
+    extent = {'rows': block_k, 'depth': block_m}
+    # A rows-contiguous call's blocks lie depth (or width) by rows, the rows their minor axis.
+    blocks = {'ring_0': ((block_m, block_k) if k_major else (block_k, block_m), lhs_dtype),
+              'ring_1': ((block_n, block_k) if k_major else (block_k, block_n), rhs_dtype),
+              **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
+              **{f'ring_{2 + position}': (axes.named(axes.held(prologue_axes[i]), extent),
+                                          prologue_dtypes[i]) for position, i in enumerate(stepped)}}
+    held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
+                                     typed(prologue_dtypes[i])) for i in fixed])
+    # Two consumers meet at their halves' boundaries (`_staged_halves`); one meets none, nor do two reading
+    # their stages as loaded.
+    meeting = (family.meeting(tiles.warpgroups),) if tiles.warpgroups > 1 and not unstaged else ()
+    # A consumer's share of the tile's rows by the columns its accumulators hold: a pair's both
+    # (`tile_columns`), each stream's slot a multiprocessor's block.
+    part = (tiles.share, tile_columns(tiles, family))
+    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
+                       ((part, jnp.dtype(out_dtype)),), ((part, jnp.float32),),
+                       () if gathered[1] else ('ring_1',), () if interpret else gathered_rings(gathered),
+                       summed=True, copied=('ring_0',), whole=whole, apart=not unstaged, exchanged=True)
+
+
+def stores_whole(rows: int, row_tile: int, *, dense: bool = True, scattered: bool = False) -> bool:
+    """Whether every store a launch makes of its outputs' `rows` (as it allocates them: a product's walked
+    rows, `row_tiles.output_rows`; a kernel gradient's depth) is a whole tile from its window's first row
+    (`Allocations.whole`): a dense call's, each tile from its own first row (a kernel gradient's every tile,
+    each group's gradient its own), whose rows are whole tiles of `row_tile` rows (a product's cluster's row
+    tiles side by side, `mosaic_gpu._stored_rows`; a kernel gradient's tile, `mosaic_gpu._tgmm_place`), its
+    rows landing where they are walked (no scatter); a grouped product's tiles store their group's rows from
+    wherever the group starts in them."""
+    return dense and not scattered and rows % row_tile == 0
+
+
+def stepped_sides(family: mosaic.Family, axes_of: tuple, stepping: str) -> tuple[tuple, tuple, tuple]:
+    """Dew: which side operands a launch streams with its steps (each with the `stepping` axis, but a vector a
+    family does not copy, `mosaic.Family.copies_vectors`, its tile's axes those it holds, `axes.held`), which
+    its step reads from global memory (such a vector), and which it loads once a tile (none with the
+    `stepping` axis)."""
+    stepped = tuple(i for i, side_axes in enumerate(axes_of)
+                    if stepping in side_axes and (len(axes.held(side_axes)) > 1 or family.copies_vectors))
+    read = tuple(i for i, side_axes in enumerate(axes_of) if stepping in side_axes and i not in stepped)
+    fixed = tuple(i for i, side_axes in enumerate(axes_of) if stepping not in side_axes)
+    return stepped, read, fixed
+
+
+def operand_streams(rewritten: bool) -> tuple[str, ...]:
+    """Dew: the streams of a product's operands, one barrier pair between them (`Family.streams`' `joined`,
+    CUTLASS's PipelineTmaAsync for A and B): `gmm`'s rows and matrices, `tgmm`'s rows (`ring_0`) and cotangent
+    (`ring_1`); a step's loads of them awaited once and their slots given back once, where two pairs a step
+    took the consumers two waits and two arrivals (row 5666: a GH200's grouped forward issued 391M
+    instructions to CUTLASS's 265M at equal HGMMA; a dense kernel gradient's two waits and arrivals a step,
+    M-NG-87); none where a role of the family's own `rewritten` rewrites a slot, its release its own."""
+    return () if rewritten else ('rows', JOINED, 'matrix', 'paired', 'ring_0', 'ring_1')
+
+
+def multicast(tiles: Tiles, family: mosaic.Family, matrices: tuple[str, ...]) -> tuple[str, ...]:
+    """Dew: the streams a cluster's programs share (`mosaic.Family.streams`' multicast): its `matrices`, the
+    group's blocks its row tiles load once between them, where its cluster's programs each run a tile of
+    their own; none on a family whose products span the pair (`mosaic.Transport.pairs_product`, each CTA
+    loading its half of the pair's block) or of one program a cluster. The one statement the kernel's
+    streams and the planner's (`Allocations.scope`) both read: the planner's multicast a pair's streams
+    refused, so no pair's tile was ever legal."""
+    return matrices if tiles.cluster > 1 and not family.pairs_product else ()
+
+
+def gathered_rings(gathered: tuple[bool, ...]) -> tuple[str, ...]:
+    """Dew: a kernel gradient's gathered rings, `ring_0` the rows', `ring_1` the cotangent's, of whether each
+    is a table's."""
+    return tuple(name for name, held in zip(('ring_0', 'ring_1'), gathered, strict=True) if held)

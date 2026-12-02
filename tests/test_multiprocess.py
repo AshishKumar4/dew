@@ -90,6 +90,7 @@ CLOCKED = 17
 one global order a last global batch of one row, which one share holds and the other does not."""
 
 LOG_WRITER = Path(__file__).with_name("log_writer_worker.py")
+PREVIEW_REFUSAL = Path(__file__).with_name("preview_refusal_worker.py")
 """The worker of the pool whose tracker fails off the step loop."""
 
 
@@ -716,19 +717,18 @@ host (armada, 11-06); a replica layout sums its rows across processes as data do
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("layout", POOLED_LAYOUTS)
 @pytest.mark.parametrize("model", ["dense", "moe"])
-def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes(model, layout,
-                                                                                         tmp_path):
+def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes(model, tmp_path):
     """The layout tool's dense decoder or mixture of experts over a pool of four processes of one device
     each, as the multi-host gang runs it over four hosts: each of POOLED_LAYOUTS, whose sums cross the
-    processes, on par with one device over POOLED_LAYOUT_SEEDS draws (check 1), each layout a pool of its
-    own, so the cells run apart (the four in one pool took 212 s dense and 269 s the mixture, CI 11-14). A
-    replica layout forms only across processes or slices, so its draws are judged here, where a draw takes a
-    fraction of its time across hosts."""
+    processes, on par with one device over POOLED_LAYOUT_SEEDS draws (check 1), in one pool that pays the
+    processes' start, the model's load and its one-device references once (212 s dense and 269 s the
+    mixture, where a pool a layout took 57 s and 100 s each, CI 11-14 and 11-30). A replica layout forms only
+    across processes or slices, so its draws are judged here, where a draw takes a fraction of its time
+    across hosts."""
     rows = tmp_path / "rows.json"
     command = [sys.executable, "tools/layout_parity.py", "--models", model,
-               "--seeds", str(POOLED_LAYOUT_SEEDS), "--out", str(rows), "--layouts", layout]
+               "--seeds", str(POOLED_LAYOUT_SEEDS), "--out", str(rows), "--layouts", *POOLED_LAYOUTS]
     pool = {"DEW_PROCESS_COUNT": "4", "JAX_COORDINATOR_ADDRESS": f"127.0.0.1:{coordinator_port()}"}
     with ProcessGroup() as group:
         group.running.extend(start_process(command, 1, environment={**pool, "DEW_PROCESS_ID": str(rank)})
@@ -738,7 +738,8 @@ def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_proc
         for process in group.running[1:]:
             output(process, 120)
     assert [process.returncode for process in group.running] == [0] * 4
-    assert [(row["layout"], row["status"]) for row in judged] == [(layout, "works")], judged
+    assert [(row["layout"], row["status"]) for row in judged] == [(layout, "works") for layout in
+                                                                     POOLED_LAYOUTS], judged
 
 
 @pytest.mark.distributed
@@ -767,6 +768,22 @@ def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
     assert pool[0]["sharding"]["fully_addressable"] == [False]
     assert_same_parameters(dumped_params(tmp_path / "pool" / "process0.json"),
                            worker.params_dict(whole_state.variables))
+
+
+@pytest.mark.distributed
+def test_a_local_saves_write_holds_no_array_it_was_handed_on_the_devices_while_it_is_pending(tmp_path):
+    """An array and a typed key, each process holding one diagonal of a 2 x 2 mesh, saved asynchronously
+    as the local tier writes them, each index a process holds once (`SubmeshArrays`' indexed write), its
+    write held from landing: once the save returns and the arrays it was handed are dropped, none remains
+    on either process's devices while the write is still pending, and once it lands each process reads its
+    shards back as written, the key under its own implementation (row 12132: the write held every array
+    it was handed until it landed, a save's own copies on the devices beside the state it copied)."""
+    pool = run_pool("pending_local", tmp_path / "pool", 2, devices=2, local_dir=tmp_path / "local",
+                    script=Path(__file__).with_name("stage_save_worker.py"))
+    for report in pool:
+        assert report["indexed"] == [True, True] and report["pending"], report
+        assert report["before"] == 2 and report["remaining"] == 0, report
+        assert report["held"] and report["key_held"] and report["key_impl"], report
 
 
 @pytest.mark.distributed
@@ -1482,6 +1499,43 @@ def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_w
         assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True}, report
 
 
+PACKED_CHECKPOINT = Path(__file__).with_name("packed_checkpoint_worker.py")
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("mode", ["local_packed", "local_packed_lost"], ids=["held", "lost"])
+def test_a_pools_local_step_restores_its_packed_matrices_and_refuses_a_foreign_form(tmp_path, mode):
+    """A pool's train state holding a frozen quantized collection (a bfloat16 window and an NVFP4 matrix,
+    each placed whole on the run's mesh) saved on the local tier alone at steps 1 and 2 and restored into
+    its template: each packed matrix its type, its form and every shard as written on every process, where
+    process 1 lost its local copy too (its matrices read from process 0's replica); the same step 2 with
+    its window under another encoder's form is refused by every process, each holding its digest, as it
+    reads it, where a control run's step 2 of the same matrices reads (row 13742; train 1431's review: the
+    refusal and its control differ in the digest alone)."""
+    reports = run_pool(mode, tmp_path / "out", 2, script=PACKED_CHECKPOINT, run_dir=tmp_path / "run",
+                       fsdp_size=2, local_dir=tmp_path / "local")
+    read = {"window": True, "nvfp4": True}
+    for report in reports:
+        assert report == {"read": read, "control": read, "first": read,
+                          "foreign": {"type": "ValueError", "phase": None, "named": None}}, report
+
+
+@pytest.mark.distributed
+def test_a_pipelines_stage_saves_and_restores_packed_matrices_its_other_rank_holds_none_of(tmp_path):
+    """A two-stage pipeline whose stages are each one process's devices, its frozen quantized collection on
+    the second stage's devices alone (process 0 holding no shard of its matrices or of their digests), saved
+    as a pipeline's rows held apart and restored into its template: each matrix as written where it is
+    held; a step whose window is under another encoder's form is refused on both processes, process 1 by
+    its digest's check and process 0, holding none of it, by the pool's agreement (row 13742)."""
+    reports = run_pool("stage_packed", tmp_path / "out", 2, script=PACKED_CHECKPOINT, devices=2,
+                       run_dir=tmp_path / "run")
+    assert [report["holds"] for report in reports] == [False, True], reports
+    assert [report["read"] for report in reports] == [{"window": True, "nvfp4": True}] * 2, reports
+    assert [report["foreign"] for report in reports] == [
+        {"type": "PeerFailure", "phase": "packed forms", "named": 1},
+        {"type": "ValueError", "phase": None, "named": None}], reports
+
+
 @pytest.mark.distributed
 def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
     """A process whose local checkpoint fails in orbax's background thread
@@ -1945,6 +1999,14 @@ def test_a_pool_draws_every_prompts_continuations_on_the_process_that_asked(tmp_
         assert report["global_rows"] == 24 and report["rows"] == 9
         assert len(report["tokens"]) == 9
         assert len(report["rejected"]) == 1 and "agree across processes" in report["rejected"][0]
+    # Each rank's rows fold from its own root by global row index (row 13493).
+    import jax
+
+    for rank, report in enumerate(reports):
+        root = jax.random.key(100 + rank)
+        expected = [jax.random.key_data(jax.random.fold_in(root, rank * report["rows_each"] + row)).tolist()
+                    for row in range(report["rows_each"])]
+        assert report["row_keys"] == expected, rank
     assert single["rows"] == 18 and single["global_rows"] == 18
     assert reports[0]["tokens"] + reports[1]["tokens"] == single["tokens"]
     assert reports[0]["lengths"] + reports[1]["lengths"] == single["lengths"]
@@ -2212,6 +2274,25 @@ def test_a_pools_reads_after_its_first_agree_nothing_where_no_share_can_run_out_
 
 
 @pytest.mark.distributed
+def test_a_preview_only_process_zeros_tracker_takes_is_refused_on_every_process(tmp_path):
+    """A preview asked of a model that cannot sample, at a validation of batches, with a tracker on process
+    0 alone and a checkpointer both share, is refused on both processes before either enters its
+    checkpoint's agreement, each with the model's own refusal, whether both ask it or process 0 alone; the
+    same fit asking none trains on both; one whose objective refuses on process 1 alone is refused on both,
+    process 0 with its peer's (train 1421's F1); and both pass the agreement after (audit P02: process 0
+    refused alone, its peer waiting in the checkpoint's)."""
+    reports = run_pool("preview_refusal", tmp_path, 2, devices=4, timeout=300, script=PREVIEW_REFUSAL)
+    own = {"refused": {"type": "ValueError", "phase": None, "named": None}, "step": None}
+    assert [report["every"] for report in reports] == [own, own], reports
+    assert [report["zero"] for report in reports] == [own, own], reports
+    assert [report["none"] for report in reports] == [{"refused": None, "step": 2}] * 2, reports
+    # An objective refusing on process 1 alone: process 1 with its own refusal, process 0 with its peer's,
+    # named, at the fit's preflight (train 1421's F1).
+    peer = {"type": "PeerFailure", "phase": "fit preflight", "named": 1}
+    assert [report["uneven"] for report in reports] == [{"refused": peer, "step": None}, own], reports
+
+
+@pytest.mark.distributed
 def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_path):
     """Each process opens its own stream over its own copy of the corpus, reads
     its batches on its own prefetch thread and lists the checkpoints itself.
@@ -2250,6 +2331,7 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
         assert report["eof"]["refused"] == {"type": "StreamsEnded", "phase": "training read", "named": 1}
         newest = {"type": "PoolDiffers", "phase": "newest checkpoint", "named": 1}
         assert report["stale"] == {"refused": newest, "restored": None}, report
+
 
 
 

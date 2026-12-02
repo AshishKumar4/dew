@@ -12,7 +12,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.nn.continuum import HeadTerms, HeadTransform, _head_growth, _squared_norm, continuum_modules
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, packed_ternary, watched_or_owned
 
 from ..activations import _SLOPES, UNGATED, ungated_activation
 from ..blocks import normal_kernel
@@ -42,7 +42,7 @@ HEAD_AXES: dict[str, LogicalAxes] = {"lm_head": ("embed", "vocab"), "head_bias":
 def build(decoder: CausalTransformer, projections) -> None:
     """The head's modules past the final norm, which the decoder's setup builds: `lm_head` where the
     embeddings are not tied, the continuum levels, the head transform's map and norm, and the head bias."""
-    if not decoder.tie_embeddings:
+    if not decoder.tie_embeddings and decoder.vocab_head:
         decoder.lm_head = Dense(
             features=projections['lm_head'][1], use_bias=False, dtype=at_least_fp32(decoder.dtype),
             precision=decoder.precision,
@@ -99,7 +99,35 @@ def bounds(decoder: CausalTransformer, states) -> HeadTerms:
 
 
 def head_logits(decoder: CausalTransformer, x):
-    """The fp32 head over states past the continuum levels (`continuum_states`), or final states."""
+    """The fp32 head over states past the continuum levels (`continuum_states`), or final states: its
+    scores (`head_scores`) under the final logit cap, in the run's output dtype."""
+    logits, computed = _scored_logits(decoder, x)
+    # Returned in the run's output dtype (`output_dtype`), past the fp32 gains, bias and cap.
+    return capped_logits(logits, decoder.final_logit_softcap).astype(
+        output_dtype(computed if decoder.dtype is None else decoder.dtype))
+
+
+def head_scores(decoder: CausalTransformer, x) -> jax.Array:
+    """The head's scores of `x` before the final logit cap, in at least fp32: what a drafter sums its own
+    scores with before it caps them (`dew.nn.block_draft.draft`)."""
+    return _scored_logits(decoder, x)[0]
+
+
+HEADLESS = ("this decoder keeps no vocabulary head (its release reads its final states by a readout of its "
+            "own, `CausalTransformer.vocab_head`): it scores no vocabulary")
+"""Why a decoder keeping no vocabulary head scores none, generates nothing and is written in no format."""
+
+
+def _headed(decoder: CausalTransformer) -> None:
+    """Refuse a decoder keeping no vocabulary head (`vocab_head`) whatever reads one."""
+    if not decoder.vocab_head:
+        raise ValueError(HEADLESS)
+
+
+def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]:
+    """The head's scores of `x` with its gains and bias, before the cap, and the dtype its product
+    computed in."""
+    _headed(decoder)
     # A stream-width transform reads the final states before `project_out` takes them to the table's.
     if decoder.head_transform is not None:
         x = decoder.head_norm(ungated_activation(decoder.head_transform, decoder.head_dense(x)))
@@ -107,28 +135,55 @@ def head_logits(decoder: CausalTransformer, x):
         x = decoder.project_out(x)
     # fp32 logits whose product follows the compute dtype
     # (`dew.nn.precision.head_product`, the chunked loss's arithmetic).
+    width = decoder.logits_width
     if decoder.tie_embeddings:
-        logits = head_product('...d,vd->...v', x, decoder.embed_tokens.embedding, decoder.precision)
+        logits = head_product('...d,vd->...v', x, decoder.embed_tokens.embedding[:width], decoder.precision)
+    elif decoder.lm_head.features == width or not _scored_alone(decoder):
+        # Every column the head stores, its first `width` scored (`output_vocab`).
+        logits = decoder.lm_head(x)[..., :width]
     else:
-        logits = decoder.lm_head(x)
+        # Its first `width` columns alone contracted, by the layer's own promotion and product (its
+        # `dot_general`): a stored column past them, finite in fp32 and inf in the bf16 product's operands,
+        # would meet its zero cotangent in the states' pullback as inf times zero (row 13135).
+        head = decoder.lm_head
+        states, kernel, _ = head.promote_dtype(x, decoder.applied_kernel("lm_head")[:, :width], None,
+                                               dtype=head.dtype)
+        logits = head.dot_general(states, kernel, (((states.ndim - 1,), (0,)), ((), ())),
+                                  precision=head.precision)
     # The head's own dtype stands for the compute's where the model states none (a float64 truth's).
     computed, logits = logits.dtype, logits.astype(at_least_fp32(logits.dtype))
-    # Returned in the run's output dtype (`output_dtype`), past the fp32 gains, bias and cap.
-    return capped_logits(scaled_logits(logits, token_gains(decoder),
-                                       decoder.head_bias_value if decoder.head_bias else None),
-                         decoder.final_logit_softcap).astype(
-        output_dtype(computed if decoder.dtype is None else decoder.dtype))
+    return scaled_logits(logits, _scored(token_gains(decoder), width),
+                         _scored(decoder.head_bias_value if decoder.head_bias else None, width)), computed
+
+
+def _scored_alone(decoder: CausalTransformer) -> bool:
+    """Whether the untied head's call is its kernel's plain product, which `head_logits` takes over the
+    scored columns alone: not at init, which creates the kernel, nor where the layer holds more than its
+    kernel (an adapter's factors, a packed kernel's codes, a recipe's amax history) or another computes or
+    watches the call (`watched_or_owned`: an adapter's or a checkpoint quantization's interceptor, Qwix, a
+    capture of its output), nor over rounded operands (`linear_product`)."""
+    if decoder.is_initializing():
+        return False
+    head = decoder.lm_head
+    held = {collection: set(leaves) for collection, leaves in head.variables.items()}
+    return (held == {"params": {"kernel"}} and not watched_or_owned(head)
+            and decoder.linear_product("lm_head"))
 
 
 def output_table(decoder: CausalTransformer) -> OutputTable | None:
     """Return the head as the matrix `logits_from_hidden` contracts, read from the bound variables
-    (`head_table`). None where no matrix alone is the head: past a `head_transform` or a continuum
+    (`head_table`). None where no matrix alone is the head: no head (`vocab_head`), past a `head_transform`
+    or a continuum
     level, or where `lm_head`'s or `project_out`'s parameters are not its kernel alone: `dew.lora`'s
-    factors beside it, which its interceptor adds, or no kernel, a frozen FP8 layer's."""
+    factors beside it, which its interceptor adds, or no kernel, a frozen FP8 layer's; or where it serves a
+    packed ternary kernel (`dense.packed_ternary`)."""
+    if not decoder.vocab_head:
+        return None
     layers = [*([] if decoder.tie_embeddings else [decoder.lm_head]),
               *([] if decoder.embedding_features is None else [decoder.project_out])]
     if (decoder.head_transform is not None or decoder.continuum is not None
-            or any(set(layer.variables.get("params", {})) != {"kernel"} for layer in layers)):
+            or any(set(layer.variables.get("params", {})) != {"kernel"} or packed_ternary(layer)
+                   for layer in layers)):
         return None
     return head_table(decoder)
 
@@ -137,6 +192,7 @@ def vocabulary_rows(decoder: CausalTransformer) -> jax.Array:
     """Each vocabulary token's `[features]` row of the head (`OutputTable.rows`) where no exact
     table is: past a `head_transform` the matrix's, with an adapter on the head as it updates them
     (`applied_kernel`), and past an embedding's own width in the stream's, through `project_out`."""
+    _headed(decoder)
     table = head_table(decoder)
     rows = table.rows()
     return rows if table.projection is None else rows @ table.projection.kernel.T.astype(rows.dtype)
@@ -149,15 +205,25 @@ def quantizer(decoder: CausalTransformer, layer: nn.Module):
 
 def head_table(decoder: CausalTransformer) -> OutputTable:
     """The head's matrix, as `lm_head`'s call multiplies by it (`applied_kernel`) or the tied
-    embeddings, with `logits_from_hidden`'s scale, bias, softcap, precision and compute dtype, a checkpoint's
-    quantizer of its input, and `project_out` before it past an embedding's own width (`Projection`)."""
+    embeddings, whole (`OutputTable.scored` its first `logits_width` rows where it scores fewer), with
+    `logits_from_hidden`'s scale, bias, softcap, precision and compute dtype, a checkpoint's quantizer of its
+    input, and `project_out` before it past an embedding's own width (`Projection`)."""
+    width = decoder.logits_width
     matrix = decoder.embed_tokens.embedding if decoder.tie_embeddings else decoder.applied_kernel("lm_head")
+    stored = matrix.shape[0 if decoder.tie_embeddings else 1]
     projection = None if decoder.embedding_features is None else Projection(
         decoder.applied_kernel("project_out"), decoder.precision, compute=decoder.dtype,
         input_quantizer=quantizer(decoder, decoder.project_out),
         path=projections.kernel_path(decoder.project_out))
-    return OutputTable(matrix, decoder.tie_embeddings, decoder.head_bias_value if decoder.head_bias else None,
+    return OutputTable(matrix, decoder.tie_embeddings,
+                       _scored(decoder.head_bias_value if decoder.head_bias else None, width),
                        decoder.final_logit_softcap, decoder.precision, compute=decoder.dtype,
                        input_quantizer=(None if decoder.tie_embeddings
                                         else quantizer(decoder, decoder.lm_head)),
-                       scale=token_gains(decoder), projection=projection)
+                       scale=_scored(token_gains(decoder), width), projection=projection,
+                       scored=None if width == stored else width)
+
+
+def _scored(per_token: jax.Array | None, width: int) -> jax.Array | None:
+    """A per-token term of the head (its bias, its gains) over the tokens it scores, its first `width`."""
+    return None if per_token is None else per_token[..., :width]

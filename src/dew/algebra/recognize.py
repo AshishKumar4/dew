@@ -41,10 +41,18 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, forms, fusion, normal_form, program, rules, terms
 from dew.algebra.forms import aval
-from dew.nn.derivatives import Protected, marked_call_p
+from dew.nn.derivatives import marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
-from dew.nn.programs import bodies, control_flow, entrywise, equations, purely_called, read_by
+from dew.nn.programs import (
+    bodies,
+    control_flow,
+    entrywise,
+    equations,
+    is_transparent_call,
+    purely_called,
+    read_by,
+)
 from dew.nn.sharding import sequence_shards
 
 REACH = 8
@@ -88,92 +96,99 @@ def recognized(jaxpr: jcore.Jaxpr, index: fusion.Index, families: Sequence[Famil
     a kernel of Dew's, written as that call (the module's account): `families` in order (`ATTENTION`,
     `RECURRENCES`, `NORMS`), an anchor's candidates in the order its family names them, the first equal one
     taken, no two regions sharing an equation nor one `held` (a product's epilogue's). Each region's choice
-    is held by its structure and its constants' values (`_HELD_REGIONS`), the body's whole recognition by its
-    structure and constants (`_HELD_BODIES`). A body binding none of the families' anchors, at any depth of
-    the programs it nests (`_bound`), has no region to find and is answered at once, before any key of it is
-    built: most bodies of a model built of Dew's own layers, whose kernels its selectors already call (a
-    Qwen3.5-4B training step's plan keyed and searched 7,034 bodies, half of one equation, for no region, 37
-    of its seconds, row 5556)."""
+    is held by its family, structure and constant values (`_HELD_REGIONS`). A body's recognition is
+    shared by a key its rewrite already proved safe and by its families, never their anchors alone
+    (`_HELD_BODIES`). Without that key, discover candidates and reuse their region decisions directly.
+    Nested control bodies are searched separately, not anchored at their enclosing equation."""
     if _bound(jaxpr).isdisjoint(family.anchor for family in families):
         return []
-    base = fusion.base_context() if _base is None else _base
-    key = (_keyed(jaxpr, index), held, tuple(family.anchor for family in families),
-           fusion.choice_context_of(base))
+    anchors = tuple(_anchors(index, family.anchor) for family in families)
+    if held:
+        anchors = tuple(tuple(place for place in places if place not in held) for places in anchors)
+    if not any(anchors):
+        return []
+    base = fusion.choice_context(_base)
+    body = terms.body_key(jaxpr, cached_only=True)
+    if body is None:
+        return _recognizing(jaxpr, index, held, families, anchors, _base=base)
+    key = (body, held, tuple(map(_family_key, families)), base)
+
+    values = None
+
     def recognizing() -> list:
-        return [_positioned(jaxpr, written)
-                for written in _recognizing(jaxpr, index, held, families, _base=base)]
+        nonlocal values
+        written = _recognizing(jaxpr, index, held, families, anchors, _base=base)
+        if not written:
+            return []
+        values = _values(jaxpr)
+        positions = {var: place for place, var in enumerate(values)}
+        return [_positioned(positions, region) for region in written]
+
     found = _cache.holding(_HELD_BODIES, key, recognizing, fusion.DECISIONS_HELD)
-    return [_placed(jaxpr, written) for written in found]
+    if not found:
+        return []
+    if values is None:
+        values = _values(jaxpr)
+    return [_placed(values, region) for region in found]
 
 
 _HELD_BODIES: collections.OrderedDict[Hashable, Held[list]] = collections.OrderedDict()
-"""Each body's recognition by its structure, its constants and the context it was weighed in
-(`recognized`), positioned (`_positioned`), with the facts its regions' probes read
-(`_cache.holding`): every retrace of a step, and every layer body of one structure, recognized once,
-the latest `fusion.DECISIONS_HELD` held."""
+"""Recognitions by an already keyed body's structure, its families and the context it was weighed in,
+positioned (`_positioned`) and held with the facts its probes read. Recognition never keys an entire
+body on its own: unrelated nested calls can dominate hashing even for a body with no candidates."""
 
 
-def _keyed(jaxpr: jcore.Jaxpr, index: fusion.Index) -> Hashable:
-    """`jaxpr`'s key (`_body_key`), built once a body however many family sets are asked of it (the
-    compile point asks attention's, then the norms'), held on its index."""
-    if index.key is None:
-        index.key = _body_key(jaxpr, index)
-    return index.key
+def _anchors(index: fusion.Index, primitive: jcore.Primitive) -> tuple[int, ...]:
+    """All syntactic anchors before a rung's selected products exclude some of them."""
+    cached = index.analysis.anchors
+    if (found := cached.get(primitive)) is None:
+        found = cached[primitive] = tuple(place for place, eqn in enumerate(index.jaxpr.eqns)
+                                          if eqn.outvars and _holds(eqn, primitive))
+    return found
 
 
-def _body_key(jaxpr: jcore.Jaxpr, index: fusion.Index) -> Hashable:
-    """A body's structure (`terms.jaxpr_digest` in-process) and its constants' values, which a call's static
-    arguments read (an epsilon, a mask)."""
-    held = tuple(_digest(index.consts[var]) if var in index.consts else None for var in jaxpr.constvars)
-    return terms.jaxpr_digest(jaxpr, in_process=True), held
+def _values(jaxpr: jcore.Jaxpr) -> list[jcore.Var]:
+    """Body values in positional order: constants, inputs, then outputs of each equation."""
+    return [*jaxpr.constvars, *jaxpr.invars, *(var for equation in jaxpr.eqns for var in equation.outvars)]
 
 
-def _positions(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, int]:
-    """Each value of a body by its position: its constants, inputs, then each equation's outputs in order."""
-    values = [*jaxpr.constvars, *jaxpr.invars, *(var for equation in jaxpr.eqns for var in equation.outvars)]
-    return {var: place for place, var in enumerate(values)}
-
-
-def _positioned(jaxpr: jcore.Jaxpr, written: fusion.Written) -> tuple:
-    """`written` with its values by their positions (`_positions`), for another body of one structure."""
-    at = _positions(jaxpr)
+def _positioned(at: dict[jcore.Var, int], written: fusion.Written) -> tuple:
+    """A recognized region with its values replaced by positions, for another body of the same structure."""
     return (written.places, tuple(at[var] for var in written.inputs),
             tuple(at[var] for var in written.outputs), written.at, written.call, written.key)
 
 
-def _placed(jaxpr: jcore.Jaxpr, held: tuple) -> fusion.Written:
-    """A positioned recognition (`_positioned`) in `jaxpr`'s own values."""
-    values = [*jaxpr.constvars, *jaxpr.invars, *(var for equation in jaxpr.eqns for var in equation.outvars)]
+def _placed(values: list[jcore.Var], held: tuple) -> fusion.Written:
+    """A positioned recognition (`_positioned`) in the current body's own values."""
     places, inputs, outputs, at, call, key = held
     return fusion.Written(places, tuple(values[place] for place in inputs),
                           tuple(values[place] for place in outputs), at, call, key)
 
 
-def _recognizing(jaxpr: jcore.Jaxpr, index: fusion.Index, held: frozenset[int],
-                 families: Sequence[Family], *,
+def _recognizing(jaxpr: jcore.Jaxpr, index: fusion.Index, held: frozenset[int], families: Sequence[Family],
+                 anchors: Sequence[tuple[int, ...]], *,
                  _base: tuple[Hashable, Hashable] | None = None) -> list[fusion.Written]:
     """`recognized`'s search."""
     accurate = generation.numerics().forms == "accurate"
     found: list[fusion.Written] = []
     claimed: set[int] = set(held)
-    for family in families:
-        for place, equation in enumerate(jaxpr.eqns):
-            # An anchor makes the value its region is read around: a launch writing refs in place, its body
-            # binding the anchor's primitive, makes none (an in-place rewalk, `attention_mosaic_forward`).
-            if place in claimed or not equation.outvars or not _holds(equation, family.anchor):
+    for family, local in zip(families, anchors, strict=True):
+        for place in local:
+            if place in claimed:
                 continue
             spans = [(candidate, places) for candidate in family.candidates(index, place)
                      if (places := _between(index, candidate.operands, candidate.outputs)) is not None
                      and not claimed & set(places)]
-            written = _first_equal(jaxpr, index, spans, accurate, _base=_base)
+            written = _first_equal(jaxpr, index, family, spans, accurate, _base=_base)
             if written is not None:
                 found.append(written)
                 claimed.update(written.places)
     return found
 
 
-def _first_equal(jaxpr: jcore.Jaxpr, index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int, ...]]],
-                 accurate: bool, *, _base: tuple[Hashable, Hashable] | None = None) -> fusion.Written | None:
+def _first_equal(jaxpr: jcore.Jaxpr, index: fusion.Index, family: Family,
+                 spans: Sequence[tuple[Candidate, tuple[int, ...]]], accurate: bool, *,
+                 _base: tuple[Hashable, Hashable] | None = None) -> fusion.Written | None:
     """The first of an anchor's candidates whose call takes a kernel of Dew's and whose region the e-graph
     proves computes it, written as its call; None where none is. Its regions are weighed in the order their
     first candidates come, each once: which of its candidates is equal and taken (`_chosen`), held by the
@@ -183,7 +198,8 @@ def _first_equal(jaxpr: jcore.Jaxpr, index: fusion.Index, spans: Sequence[tuple[
     for candidate, places in spans:
         regions.setdefault(places, []).append(candidate)
     for places, members in regions.items():
-        key = _region_key(jaxpr, index, places, members[0].outputs, accurate, members, _base=_base)
+        key = _region_key(jaxpr, index, family, places, members[0].outputs, accurate, members,
+                          _base=_base)
 
         def chose(places=places, members=members):
             # Its probes' routes are no program's: the routes a block collects are the kernels it runs.
@@ -204,18 +220,27 @@ _HELD_REGIONS: collections.OrderedDict[Hashable, Held[int | None]] = collections
 once."""
 
 
-def _region_key(jaxpr: jcore.Jaxpr, index: fusion.Index, places: tuple[int, ...],
+def _region_key(jaxpr: jcore.Jaxpr, index: fusion.Index, family: Family, places: tuple[int, ...],
                 outputs: Sequence[jcore.Var], accurate: bool, members: Sequence[Candidate], *,
                 _base: tuple[Hashable, Hashable] | None = None) -> Hashable:
-    """What a region's choice reads: its structure (`program.structure`, every value it reads an input), the
-    values of the constants among them (`_digest`: a statistic's divisor, an epsilon held as an array), the
-    ordered candidate identities (`Candidate.key`, distinguishing regions whose outer proofs drop candidates),
-    the numerics' forms, and the context its kernels are chosen in (`fusion.choice_context`)."""
+    """What a region's choice reads: the family its candidates are of (its choice an index into them), its
+    structure (`program.structure`, every value it reads an input), the values of the constants among them
+    (`_digest`: a statistic's divisor, an epsilon held as an array), the ordered candidate identities
+    (`Candidate.key`, distinguishing regions whose outer proofs drop candidates), the numerics' forms, and the
+    context its kernels are chosen in (`fusion.choice_context`)."""
     inputs = fusion.region_inputs(jaxpr, places)
-    window = jcore.Jaxpr([], list(inputs), list(outputs), [jaxpr.eqns[place] for place in places])
     held = tuple(_digest(index.consts[var]) if var in index.consts else None for var in inputs)
     candidate_keys = tuple(candidate.key for candidate in members)
-    return program.structure(window), held, candidate_keys, accurate, fusion.choice_context_of(_base)
+    structure = index.structure(inputs, places, outputs)
+    return _family_key(family), structure, held, candidate_keys, accurate, fusion.choice_context(_base)
+
+
+def _family_key(family: Family) -> Hashable:
+    """A family as a held recognition's key reads it (`recognized`, `_region_key`): its anchor and its
+    candidates' provider by identity (`_cache.Same`: a registered family's module-level function, the same
+    every trace; any callable, hashable or not)."""
+    return family.anchor, _cache.Same(family.candidates)
+
 
 def _digest(value) -> Hashable:
     """A constant by its type and bits (`terms.held_bits`: a typed PRNG key's its key data); a traced one (a
@@ -238,17 +263,21 @@ def _chosen(index: fusion.Index, places: tuple[int, ...], members: Sequence[Cand
             accurate: bool) -> int | None:
     """The first of one region's candidates whose call takes a kernel, which the e-graph proves equal to the
     region (`_equalities`, of the taken ones alone), and whose post-match training probe holds (`training_ok`,
-    checked only after equivalence is proven so rejected candidates stage no VJP); None where none is."""
+    checked only after equivalence is proven so rejected candidates stage no VJP); None where none is. A
+    candidate equal to the region as written is decided there, taken or refused by its probe; the e-graph
+    weighs only the rest, so one refused hides none equal only after saturation (row 14103)."""
+    undecided = []
     for number, candidate in enumerate(members):
-        if (candidate.taken()
-                and _equalities(index, [(candidate, places)], accurate, saturating=False)[0]
-                and _training_ok(candidate)):
+        if not candidate.taken():
+            continue
+        if not _equalities(index, [(candidate, places)], accurate, saturating=False)[0]:
+            undecided.append(number)
+        elif _training_ok(candidate):
             return number
-    taken = [number for number, candidate in enumerate(members) if candidate.taken()]
-    if not taken:
+    if not undecided:
         return None
-    equal = _equalities(index, [(members[number], places) for number in taken], accurate)
-    return next((number for number, same in zip(taken, equal, strict=True)
+    equal = _equalities(index, [(members[number], places) for number in undecided], accurate)
+    return next((number for number, same in zip(undecided, equal, strict=True)
                  if same and _training_ok(members[number])), None)
 
 
@@ -276,8 +305,8 @@ def _binds(equation: jcore.JaxprEqn, primitives: Sequence[jcore.Primitive]) -> b
 def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     """The operation `equation` is where it is one of Dew's, read as the normal form reads it
     (`normal_form.stated_primitive`): a marked span stating it, or Dew's own declaration of it, a declared
-    derivative whose primal is one span of the kind Dew's one logistic binds (`_logistic_kind`: its operation
-    and the rule it is declared with), whose rule is no barrier (`BARRIERS`): the call written in its place
+    derivative whose primal is a single span of the operation and tangent declared by Dew's logistic
+    (`activations.LOGISTIC_KIND`), whose rule is no barrier (`BARRIERS`): the call written in its place
     differentiates it alike (`precision.logistic_and_slope`). None for any other equation, one declared
     with another rule among them: a fused call would drop that rule. Train 1026's review: Dew's silu hid a
     SwiGLU's sigmoid from its anchor and barred its region."""
@@ -288,22 +317,12 @@ def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     primal = equation.params["call_jaxpr"].jaxpr
     if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
         return None
+    from dew.nn.activations import LOGISTIC_KIND
+
     (span,) = primal.eqns
-    if span.primitive is not marked_call_p or span.params["kind"] != _logistic_kind():
+    if span.primitive is not marked_call_p or span.params["kind"] != LOGISTIC_KIND:
         return None
     return normal_form.stated_primitive(span)
-
-
-@functools.cache
-def _logistic_kind() -> Protected:
-    """The kind Dew's one logistic binds its primal's span with (`activations.logistic`, traced once): the
-    operation it states and the rule it is declared with (`derivatives.declared_tangent`)."""
-    from dew.nn.activations import logistic
-
-    # Its abstract argument alone: no value made on a default device that computes nothing (a prepare's).
-    (declared,) = jax.make_jaxpr(logistic)(jax.ShapeDtypeStruct((), jnp.float32)).jaxpr.eqns
-    (span,) = declared.params["call_jaxpr"].jaxpr.eqns
-    return span.params["kind"]
 
 
 def _bound(jaxpr: jcore.Jaxpr) -> frozenset[jcore.Primitive]:
@@ -416,18 +435,20 @@ def _check_joint(closed: jcore.Jaxpr, widths: Sequence[int], accurate: bool, *,
     if not saturating:
         return shared
     region = terms.region(closed)
-    graph, _, _ = program.graphed(region)
-    program.saturate(graph, region, rules.admitted(accurate), SATURATION)
+    admitted = rules.admitted(accurate)
     # Each output's term, the program's results first, then each declaration's in the same order.
     terms_made = region.outputs
     equal, program_at = [], 0
     declared_at = sum(widths)
-    for width in widths:
-        pairs = [(terms_made[program_at + n], terms_made[declared_at + n]) for n in range(width)]
-        equal.append(all(ours is not None and theirs is not None and graph.check_bool(eq(ours).to(theirs))
-                         for ours, theirs in pairs))
-        program_at += width
-        declared_at += width
+    with program.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
+        program.graphed(region, graph)
+        program.saturate(graph, region, admitted, SATURATION, facts_settled=True)
+        for width in widths:
+            pairs = [(terms_made[program_at + n], terms_made[declared_at + n]) for n in range(width)]
+            equal.append(all(ours is not None and theirs is not None and graph.check_bool(eq(ours).to(theirs))
+                             for ours, theirs in pairs))
+            program_at += width
+            declared_at += width
     return equal
 
 
@@ -522,7 +543,11 @@ def _window(index: fusion.Index, places: Sequence[int], inputs: Sequence[jcore.V
     `outputs`, and those constants' values: its constants passed as its leading arguments, as a program
     closing over them computes them."""
     held = [var for var in index.consts if _reads(index, places, var)]
-    window = jcore.Jaxpr([], [*held, *inputs], list(outputs), [index.jaxpr.eqns[place] for place in places])
+    win_debug = (index.jaxpr.debug_info._replace(arg_names=None, result_paths=None)
+                 if index.jaxpr.debug_info is not None
+                 else jcore.DebugInfo("algebra_recognize", "window", None, None))
+    window = jcore.Jaxpr([], [*held, *inputs], list(outputs), [index.jaxpr.eqns[place] for place in places],
+                         debug_info=win_debug)
     return jcore.jaxpr_as_fun(jcore.Jaxpr(window, [])), [index.consts[var] for var in held]
 
 
@@ -653,11 +678,11 @@ def _constants(index: fusion.Index) -> frozenset[jcore.Var]:
 
 def _barriers(index: fusion.Index) -> frozenset[int]:
     """Places of equations no recognized region may hold (effects or `BARRIERS`), cached once on `index`."""
-    if index.barriers is None:
-        index.barriers = frozenset(
+    if index.analysis.barriers is None:
+        index.analysis.barriers = frozenset(
             place for place, equation in enumerate(index.jaxpr.eqns)
             if equation.effects or _binds(equation, BARRIERS))
-    return index.barriers
+    return index.analysis.barriers
 
 
 _UNIT_LAYOUTS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p)
@@ -691,17 +716,17 @@ def _entrywise_eqn(equation: jcore.JaxprEqn) -> bool:
         return False
     bound = _bound(body)
     return bool(bound) and all(
-        entrywise(p) or p.transparent_call or p in _UNIT_LAYOUTS for p in bound)
+        entrywise(p) or is_transparent_call(p) or p in _UNIT_LAYOUTS for p in bound)
 
 
 def _entrywise_places(index: fusion.Index) -> frozenset[int]:
     """Places of single-output, barrier-free elementwise equations (`_entrywise_eqn`), cached on `index`."""
-    if index.entrywise is None:
+    if index.analysis.entrywise is None:
         barriers = _barriers(index)
-        index.entrywise = frozenset(
+        index.analysis.entrywise = frozenset(
             place for place, equation in enumerate(index.jaxpr.eqns)
             if place not in barriers and _entrywise_eqn(equation))
-    return index.entrywise
+    return index.analysis.entrywise
 
 
 def _scalar_anchor(index: fusion.Index, place: int) -> bool:
@@ -841,8 +866,15 @@ def _swiglus(index: fusion.Index, place: int) -> Iterator[Candidate]:
     is made from and each value it makes of the gate's shape, the up projection the one other operand of
     that shape; or one packed projection `[..., 2, H]` both are read from, its two halves its operands'
     sources (`packed_gated_product`)."""
-    from dew.nn.activations import gated_product, packed_gated_product
+    from dew.nn.activations import gated_hook, gated_product, packed_gated_product
     from dew.nn.kernels import norm_swiglu
+
+    # The selected Pallas kernel rounds by narrowing casts, not XLA's reduce_precision.
+    def cast_pair(g, u, dtype):
+        return gated_hook("swiglu")(g, u).astype(dtype)
+
+    def cast_packed(gate_up, dtype):
+        return cast_pair(gate_up[..., 0, :], gate_up[..., 1, :], dtype)
 
     if place not in _entrywise_places(index):
         return
@@ -880,14 +912,14 @@ def _swiglus(index: fusion.Index, place: int) -> Iterator[Candidate]:
                     made = packed_gated_product("swiglu", implementation=implementation)(gate_up)
                     return made.astype(dtype)
 
-                yield Candidate((packed,), (output,), halves, functools.partial(halves, implementation='xla'),
+                yield Candidate((packed,), (output,), halves, functools.partial(cast_packed, dtype=dtype),
                                 lambda packed=packed: norm_swiglu.packed_swiglu_kernel(
                                     "auto", _shape(packed)) == "pallas")
 
             def product(g, u, implementation='auto', dtype=dtype):
                 return gated_product("swiglu", implementation=implementation)(g, u).astype(dtype)
 
-            yield Candidate((gate, up), (output,), product, functools.partial(product, implementation='xla'),
+            yield Candidate((gate, up), (output,), product, functools.partial(cast_pair, dtype=dtype),
                             lambda gate=gate, up=up: norm_swiglu.swiglu_kernel(
                                 "auto", _shape(gate), _shape(up)) == "pallas")
 
@@ -1065,9 +1097,14 @@ def _attention_candidates(q: jcore.Var, k: jcore.Var, v: jcore.Var, output: jcor
                           extra: jcore.Var | None, softcaps, fills, windows) -> Iterator[Candidate]:
     """`_attentions`' candidates over one query, keys, values and result (the module's account)."""
     from dew.nn.attention import AttentionImpl, scaled_dot_product_attention
+    from dew.nn.attention_masks import reaching_rows
 
     dtype = aval(output).dtype
     boolean = extra is not None and aval(extra).dtype == jnp.bool_
+    # Whether a causal window passes every key of a row: its last query past the rows that reach one
+    # (`attention_masks.reaching_rows`, a number: a recognition runs within a trace), once a window.
+    queries, keys = aval(q).shape[-3], aval(k).shape[-3]
+    hidden = {window: window is not None and queries > reaching_rows(keys, window) for window in windows}
     choices = itertools.product((False, True), softcaps, (True, False), (True, False), fills, windows)
     for causal, softcap, wide, after, fill, window in choices:
         if window is not None and not causal:
@@ -1083,8 +1120,24 @@ def _attention_candidates(q: jcore.Var, k: jcore.Var, v: jcore.Var, output: jcor
 
         operands = (q, k, v, *([extra] if extra is not None else []))
         options = (causal, softcap, wide, after, fill, window, boolean, dtype)
+        # The declaration the proof compares is the reference path's: a call is taken where its kernel reads
+        # each row as that does (`_attention_taken`), a row of no mass NaN whatever kernel then takes it.
+        # A row's hidden keys count where it can have no mass: a mask hides it wholly, a window passes every
+        # key a later row's than the keys hold, or a bias puts -inf on every key a causal or windowed row
+        # sees (a finite floor weighing the hidden keys there, where the reference excludes the row). An
+        # unbiased causal walk hides no row wholly (each row's reach holds the first key), nor a window that
+        # keeps every row within reach of the keys' last, however many queries it has (the reach
+        # `attention_masks.reaching_rows` states of every call: 129 queries over 128 keys at width 16, the
+        # last row sees keys 113-127), each key it sees a finite logit, as an unmasked call's are
+        # (`keeps_reference_rows`' contract: a product overflowing to -inf is no row of no mass any kernel
+        # answers for). A fill reaches a row only where one can have no mass. Plain programs' attention
+        # holds no sinks.
+        biased = extra is not None and not boolean
+        masked = boolean or hidden[window] or (biased and (causal or window is not None))
+        rows = {"masked": masked, "filled": fill is not None and (masked or biased), "sunk": False,
+                "biased": biased}
         yield Candidate(operands, (output,), attend, functools.partial(attend, implementation='reference'),
-                        functools.partial(_attention_taken, attend, operands, options))
+                        functools.partial(_attention_taken, attend, operands, options, rows))
 
 
 def _selections(index: fusion.Index, operands: Sequence[jcore.Var], places: Sequence[int],
@@ -1149,13 +1202,16 @@ def _band(mask: np.ndarray) -> int | None:
 KEPT = frozenset({"xla", "reference"})
 """The attention routes that are no kernel of Dew's."""
 
-
-def _attention_taken(attend: Callable, operands: Sequence[jcore.Var], options: Hashable) -> bool:
+def _attention_taken(attend: Callable, operands: Sequence[jcore.Var], options: Hashable,
+                     rows: Mapping[str, bool]) -> bool:
     """Whether Dew's selector gives the call a kernel of its own (the template, FlashAttention, cuDNN; none
-    of `KEPT`), asked once by what it reads (`_TAKEN`): its operands' shapes and dtypes, the call's
-    `options` and the context its kernels are chosen in (`fusion.choice_context`)."""
+    of `KEPT`) that reads each row as the program's softmax does, the call's reference path
+    (`attention_kernels.keeps_reference_rows` of the call's `rows`: whether it hides keys, fills a wholly
+    hidden row, or adds a bias; a row of no mass NaN, row 14116), asked once by what it reads (`_TAKEN`): its
+    operands' shapes and dtypes, the call's `options` and the context its kernels are chosen in
+    (`fusion.choice_context`)."""
     key = (tuple((aval(var).shape, aval(var).dtype) for var in operands), options, fusion.choice_context())
-    return _cache.holding(_TAKEN, key, lambda: _traced_taken(attend, operands), fusion.DECISIONS_HELD)
+    return _cache.holding(_TAKEN, key, lambda: _traced_taken(attend, operands, rows), fusion.DECISIONS_HELD)
 
 
 _TAKEN: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
@@ -1166,10 +1222,21 @@ each shape and option asked of the selector once, however many regions and progr
 recognition traced the call 832 times for 113 regions, 37 of its 46 s, row 6799)."""
 
 
-def _traced_taken(attend: Callable, operands: Sequence[jcore.Var]) -> bool:
+def _traced_taken(attend: Callable, operands: Sequence[jcore.Var], rows: Mapping[str, bool]) -> bool:
     """`_attention_taken`'s answer: the call traced over its operands' shapes, its attention route read
-    (`generation.routes`); not where a kernel a call names refuses it (`KernelRefused`)."""
-    from dew.nn.kernels.selection import KernelRefused
+    (`generation.routes`), a kernel of Dew's that keeps the reference's rows; not where a kernel a call names
+    refuses it (`KernelRefused`); where this host cannot lower the GPU's kernel (`Unlowerable`), as the GPU
+    takes it."""
+    from dew.nn.attention_kernels import keeps_reference_rows, reverse_only
+    from dew.nn.kernels.selection import KernelRefused, Unlowerable
+
+    # A kernel that defines its reverse-mode derivative alone takes the call only where no forward-mode
+    # derivative is taken past the rewritten program, or Dew's call supplies it
+    # (`fusion.LOWERED_AS_REWRITTEN`).
+    differentiable = fusion.LOWERED_AS_REWRITTEN.get() or _cache.FORWARD_MODE_ATTENTION.value
+
+    def keeps(kernel: str) -> bool:
+        return keeps_reference_rows(kernel, **rows) and (differentiable or not reverse_only(kernel))
 
     with generation.routes(alone=True) as found:
         try:
@@ -1177,7 +1244,13 @@ def _traced_taken(attend: Callable, operands: Sequence[jcore.Var]) -> bool:
         except KernelRefused:
             # A kernel a call names that does not take the call: the program's own math runs it.
             return False
-    return any(route.choice == Choice.ATTENTION and route.kernel not in KEPT for route in found)
+        except Unlowerable as unlowered:
+            # A kernel the GPU runs and this host cannot lower: the GPU's selector takes it, so a region its
+            # proof finds equal is the GPU's call, whose writing refuses the compile here (row 4616); one that
+            # reads a row otherwise the GPU does not take, the program as written there and here alike.
+            return keeps(unlowered.kernel)
+    return any(route.choice == Choice.ATTENTION and route.kernel not in KEPT and keeps(route.kernel)
+               for route in found)
 
 
 _QUERY_PASSTHROUGH = frozenset({
@@ -1250,12 +1323,12 @@ def _operand_precision(operand) -> tuple[jnp.dtype, int, int]:
 
 def _fla_layout(common) -> _KernelLayout:
     """`(inter_dtype, inter_nmant, stored_sub_exp, chunk_size)` for the `fla` recurrence kernel."""
-    from dew.nn.kernels import recurrence_chunk
+    from dew.nn.kernels import recurrence
 
     common_dt = jnp.dtype(common)
     limits = jnp.finfo(common_dt)
     nmant = 10 if common_dt == jnp.float32 else int(limits.nmant)
-    return common_dt, nmant, int(limits.minexp) - int(limits.nmant), recurrence_chunk.CHUNK_SIZE
+    return common_dt, nmant, int(limits.minexp) - int(limits.nmant), recurrence.CHUNK_SIZE
 
 
 def _lossless_in_layout(src_dtype, inter_dtype, inter_nmant: int, stored_sub_exp: int) -> bool:

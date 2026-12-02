@@ -14,6 +14,7 @@ from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.gated_mlp import fused_products
 from dew.nn.kernels import gemm, generation
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 ROWS, FEATURES, HIDDEN = 136, 128, 256
 """Rows no tile divides, the features a gated MLP reads and writes, its hidden width."""
@@ -54,14 +55,18 @@ def _apart(x, gate, up, down, *, truth: bool = False):
 
 
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
-def test_a_composed_mlp_holds_check_1_with_its_gradients(generation_name):
+@pytest.mark.parametrize("keep_hidden", [False, True], ids=["recomputed", "retained"])
+def test_a_composed_mlp_holds_check_1_with_its_gradients(generation_name, keep_hidden):
     """A gated MLP's three products composed on the template's hooks (`_composed`), interpreted as
     `generation_name`: its output, and the gradients of its rows and its three kernels through the template's
     reverse modes (the paired product's, and the down product's with the SwiGLU's VJP, JAX's of the traced
     hook, in its input gradient's epilogue where the launch takes it), each as exact as the products apart
     from float64 truth (check 1), every product on the template."""
     def composed(x, gate, up, down):
-        return _composed(x, gate, up, down, interpret=True)
+        from dew.nn.residuals import Residual, recomputing
+
+        with recomputing(() if keep_hidden else (Residual.GATED_PRODUCT,)):
+            return _composed(x, gate, up, down, interpret=True)
 
     truth = with_gradients(functools.partial(_apart, truth=True))
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
@@ -97,6 +102,29 @@ def test_a_composed_mlps_training_step_compiles_within_its_resources(generation_
     assert not failed, "\n".join(failed)
 
 
+@COMPILES_ON_CPU
+def test_the_single_accumulator_ampere_production_mlp_compiles_without_spills():
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.gated_mlp import wide_products
+
+    def step(x, gate, up, down, dy):
+        def layer(x, gate, up, down):
+            return wide_products(x, (gate, up, down), "swiglu")
+
+        value, pull = jax.vjp(layer, x, gate, up, down)
+        return value, pull(dy)
+
+    def tensors():
+        shapes = ((8192, 2560), (2560, 9216), (2560, 9216), (9216, 2560), (8192, 2560))
+        return step, tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)
+
+    with generation.chosen(grouped_matmul="mosaic"):
+        resources = compile_mosaic_kernels([KernelCase("wide gated MLP", tensors)], "sm80")
+    assert not (failures := mosaic_failures(resources)), "\n".join(failures)
+
+
 def test_a_higher_order_through_an_output_no_reverse_pass_reaches_holds_check_1():
     """A paired product's two outputs, a loss reading the first alone: its gradient and that gradient's own
     derivative (forward over reverse, `jax.jvp` of `jax.grad`), whose pullback takes the unreached output's
@@ -108,7 +136,7 @@ def test_a_higher_order_through_an_output_no_reverse_pass_reaches_holds_check_1(
                      for shape in ((16, 32), (32, 24), (32, 24), (16, 32)))
 
     def fused(x, gate, up):
-        return gemm.gemm(x, gate, paired=up, epilogue=lambda g, u: (g * u, u), out_dtype=x.dtype,
+        return gemm.gemm(x, gate, paired=up, epilogue=Hook(lambda g, u: (g * u, u)), out_dtype=x.dtype,
                          out_dtypes=(x.dtype, x.dtype))
 
     def portable(x, gate, up):
@@ -149,11 +177,11 @@ def test_a_formed_operand_is_its_prologues_value_and_derivative(generation_name)
     matrix = jnp.asarray(rng.normal(size=(FEATURES, FEATURES)) / 8, jnp.bfloat16)
 
     def through(x, side, matrix):
-        return gemm.gemm(x, matrix, prologue=_formed, prologue_operands=((side, ("rows", "depth")),),
+        return gemm.gemm(x, matrix, prologue=Hook(_formed, (Side(side, ("rows", "depth")),)),
                          out_dtype=jnp.bfloat16, interpret_on_cpu=True)
 
     def applied(x, side, matrix, formed):
-        return gemm.gemm(x, matrix, prologue=_formed, prologue_operands=((side, ("rows", "depth")),),
+        return gemm.gemm(x, matrix, prologue=Hook(_formed, (Side(side, ("rows", "depth")),)),
                          applied=formed, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
 
     def plain(formed, matrix):
@@ -193,7 +221,7 @@ def test_an_output_no_reverse_pass_reaches_costs_its_reverse_mode_nothing(genera
 
     def loss(outputs, x, gate, up):
         formed = outputs != "projections"
-        found = gemm.gemm(x, gate, paired=up, epilogue=functools.partial(projected, formed=formed),
+        found = gemm.gemm(x, gate, paired=up, epilogue=Hook(functools.partial(projected, formed=formed)),
                           out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * (3 if formed else 2),
                           interpret_on_cpu=True)
         total = jnp.sum(found[0].astype(jnp.float32) * found[1].astype(jnp.float32))
@@ -213,26 +241,112 @@ def test_an_output_no_reverse_pass_reaches_costs_its_reverse_mode_nothing(genera
     assert launches("held") == launches("projections") < launches("read")
 
 
-def test_a_remat_keeping_the_projections_forms_the_hidden_activation_by_no_product():
-    """A gated MLP's three products composed on the template's hooks (`_composed`), its training step under a
-    remat policy saving its named projections alone (`save_only_these_names`), lowers for a compile-only H100
-    as many kernel launches as the step with nothing rematerialized (`kernel_launches`, each the times it
-    runs): the formed hidden activation (`gemm`'s `applied`) is no residual of the reverse mode
-    (`linear_tangent`'s `unread`), so no paired product runs again to form it."""
+def test_a_rung_that_keeps_the_formed_activation_writes_one_less_hidden_matrix():
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.backbones.decoder_block import RematPolicy, recomputed_inside
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.residuals import Residual, recomputing
 
-    names = ("gate", "up", "down")
+    names = (Residual.GATE_PROJ, Residual.UP_PROJ, Residual.DOWN_PROJ)
 
-    def loss(x, gate, up, down):
-        return jnp.sum(_composed(x, gate, up, down, names=names).astype(jnp.float32))
+    def adjoint(keep_hidden):
+        policy = RematPolicy(save=(*names, Residual.GATED_PRODUCT) if keep_hidden else names)
 
-    policy = jax.checkpoint_policies.save_only_these_names(*names)
-    steps = {"saved": jax.grad(jax.checkpoint(loss, policy=policy), argnums=(0, 1, 2, 3)),
-             "whole": jax.grad(loss, argnums=(0, 1, 2, 3))}
-    shapes = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _draw(0)[:4])
+        def loss(x, gate, up, down):
+            with recomputing(recomputed_inside(policy)):
+                return jnp.sum(_composed(x, gate, up, down, names=names).astype(jnp.float32))
+
+        rested = jax.checkpoint(loss, policy=policy.checkpoint_policy())
+        return jax.value_and_grad(rested, argnums=(0, 1, 2, 3))
+
+    inputs = _draw(0)[:4]
+    shapes = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in inputs)
+    backward = {}
+    values = []
     with generation.chosen(grouped_matmul="mosaic"):
-        launched = {name: sum(times for _, times in kernel_launches(lowered_for(step, shapes, "sm90")))
-                    for name, step in steps.items()}
-    assert launched["saved"] == launched["whole"], launched
+        for keep in (False, True):
+            step = adjoint(keep)
+            calls = kernel_calls(lowered_for(step, shapes, "sm90"))
+            gated_writes = (call for call in calls if call.kind == "mosaic_gpu"
+                            and call.operands.count((1, FEATURES, HIDDEN)) == 2)
+            assert sum(all(shape == (ROWS, HIDDEN) for shape, _ in call.signature[1])
+                       for call in gated_writes) == 1
+            # Unlike gate/up forward this reads the transposed down matrix and both hidden side tiles.
+            (pull,) = [call for call in calls if (1, HIDDEN, FEATURES) in call.operands
+                       and call.operands.count((ROWS, HIDDEN)) >= 2 and call.kind == "mosaic_gpu"]
+            backward[keep] = sum(shape == (ROWS, HIDDEN) for shape, _ in pull.signature[1])
+            with generation.assumed("sm90", interpreted=True):
+                values.append(jax.jit(step)(*inputs))
+    assert backward == {False: 3, True: 2}
+    for left, right in zip(*map(jax.tree.leaves, values), strict=True):
+        np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
+
+
+@pytest.mark.parametrize("keep", [False, True], ids=["recomputed", "retained"])
+def test_a_grouped_gate_pullback_uses_its_launch_and_zeros_unrouted_sides(keep):
+    from dew.nn import activations
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.residuals import Residual
+
+    first, used = 69, ROWS - 8
+    sizes = jnp.asarray([first, used - first], jnp.int32)
+    hook = activations.gated_hook("swiglu")
+
+    def draw(seed):
+        rng = np.random.default_rng([1376, seed])
+        rows = np.asarray(rng.normal(size=(ROWS, HIDDEN)), jnp.bfloat16)
+        gate = np.asarray(rng.normal(size=rows.shape), jnp.bfloat16)
+        gate[used:] = jnp.nan
+        weight = rng.normal(size=(2, HIDDEN, FEATURES)) * HIDDEN ** -0.5
+        return tuple(jnp.asarray(x, jnp.bfloat16) for x in
+                     (rows, gate, weight, rng.normal(size=(ROWS, FEATURES))))
+
+    def apply(rows, gate, weight):
+        formed = hook(rows, gate)
+        return gemm.gemm(rows, weight, sizes, prologue=Hook(hook, (Side(gate, ("rows", "depth")),)),
+                         applied=formed, applied_name=Residual.GATED_PRODUCT if keep else None,
+                         out_dtype=rows.dtype,
+                         interpret_on_cpu=True)
+
+    def apart(rows, gate, weight):
+        used_rows = jnp.arange(rows.shape[0])[:, None] < used
+        formed = hook(rows, jnp.where(used_rows, gate, 0))
+        return gemm.gemm(formed, weight, sizes, out_dtype=rows.dtype, interpret_on_cpu=True)
+
+    def truth(rows, gate, weight):
+        rows, gate, weight = (x.astype(jnp.float64) for x in (rows, gate, weight))
+        hidden = jax.nn.silu(rows[:used]) * gate[:used]
+        return jnp.concatenate((hidden[:first] @ weight[0], hidden[first:] @ weight[1],
+                                jnp.zeros((ROWS - used, FEATURES), jnp.float64)))
+
+    args = draw(0)
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          grouped_matmul.weighed() as calls):
+        value, pull = jax.vjp(apply, *args[:-1])
+        dx, ds, _ = pull(args[-1])
+        assert_as_exact(with_gradients(apply), with_gradients(apart), draw, "grouped gated pullback",
+                        seeds=SEEDS, truth_fn=with_gradients(truth))
+    epilogues = [bound for call, _ in calls for _, bound in call.bound.values()
+                 if bound.arguments["hooks"].epilogue is not None]
+    assert any(bound.arguments["trans_rhs"] for bound in epilogues)
+    for result in (value, dx, ds):
+        np.testing.assert_array_equal(np.asarray(result[used:]), 0)
+
+
+def test_a_grouped_column_local_side_mean_still_differentiates_unrouted_rows():
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    sizes = jnp.asarray([1, 3], jnp.int32)
+    rows = jnp.zeros((8, 4), jnp.float32)
+    matrix = jnp.ones((2, 4, 1), jnp.float32)
+    hook = ColumnLocal(lambda x, side: x + side.mean(axis=0))
+
+    def loss(side):
+        forward = gemm.gemm(rows, matrix, sizes, prologue=Hook(hook, (Side(side, ("rows", "depth")),)),
+                            out_dtype=rows.dtype)
+        return forward.sum()
+
+    with generation.chosen(grouped_matmul="xla"):
+        gradient = jax.jit(jax.grad(loss))(rows)
+    np.testing.assert_array_equal(np.asarray(gradient), np.full((8, 4), 0.5, np.float32))

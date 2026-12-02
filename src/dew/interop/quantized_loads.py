@@ -14,7 +14,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew.interop import unread
-from dew.interop.codecs import source_quantization
+from dew.interop.codecs import SourceQuantization
 from dew.interop.streaming import WeightLayout
 from dew.nn.kernels.formats import NvFp4
 from dew.objectives.base import Variables
@@ -23,7 +23,7 @@ _log = logging.getLogger(__name__)
 
 
 def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[WeightLayout, ...],
-                        config: Mapping[str, object], grid: Mapping[str, unread.Stored]
+                        codec: SourceQuantization | None, grid: Mapping[str, unread.Stored]
                         ) -> tuple[nn.Module, Variables]:
     """Write each stored input scale into the `QUANTIZATION` variables of every Linear its source
     weight binds, and return the model computing under them.
@@ -32,11 +32,11 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
     Linear a member, each reading the fused projection's one input, so each takes its scale. An
     expert stack's members read their own tokens, and a split along the inputs reads parts of the
     input, which one stored scale does not quantize; those are refused before returning a model
-    with the wrong activation forward. Every stored scale must bind a Linear.
+    with the wrong activation forward. Every stored scale must bind a Linear. `codec` is the source's
+    quantization (`source_quantization`), None for a source of none.
     """
     from dew.quantization import INPUT_SCALES, QUANTIZATION, InputKind, InputQuantization, InputQuantizer
 
-    codec = source_quantization(config)
     if codec is None or codec.input_scale_dtype is None:
         return model, variables
     sites: dict[tuple[str, ...], tuple[InputKind, unread.Stored]] = {}
@@ -105,7 +105,7 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
-def packed_banks(tensors: Mapping[str, unread.Stored], config: Mapping[str, object]
+def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization
                   ) -> tuple[dict[str, unread.Stored], dict[str, NvFp4]]:
     """`tensors` with each 4-bit weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken
     out of the source's decoding, and those weights by their source names as NVFP4 banks
@@ -115,11 +115,8 @@ def packed_banks(tensors: Mapping[str, unread.Stored], config: Mapping[str, obje
     of its decoded shape and dtype, which the decoder's translation binds as it binds a load without weights
     (`unread.Unread`), and `with_banks` replaces. A weight its format reads as no NVFP4 (its reason: its
     depth no whole NVFP4 stages, `formats.unstaged`, among them) is decoded as the source states it, and
-    named in the load's log with why, once a load; a source of no quantized weights is refused."""
-    quantization = source_quantization(config)
-    if quantization is None:
-        raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
-                         "source states no quantization")
+    named in the load's log with why, once a load. `quantization` is the source's (`source_quantization`),
+    which `Pretrained.load` refuses a source of none for."""
     tensors, banks = dict(tensors), {}
     for name in quantization.names(tensors):
         packed = quantization.as_nvfp4(tensors, name)
@@ -154,8 +151,11 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
     layout reads as it stands (gpt-oss's experts, `[experts, in, out]`, which the expert layers read so,
     `dew.nn.dense.packed_matrix`) or a Linear's kernel its layout transposes from the source's
     `[out, in]` (a ModelOpt weight's, packed `[in, out]` already, which the layer reads so,
-    `dew.nn.dense.packed_matrix`); any other binding is refused, naming the weight, which a load
-    without `packed_weights` decodes."""
+    `dew.nn.dense.packed_matrix`); or, for a stack's members each its own matrix (a ModelOpt source's
+    `experts.<k>.<projection>`, row 11674), the members stacked in their experts' order into the one bank
+    `[experts, in, out]` their stacked leaf's layouts bind (`_stacked_members`), each member's tensor scale
+    its own; any other binding is refused, naming the weight, which a load without `packed_weights`
+    decodes."""
     if not banks:
         return variables
     from dew.quantization import QUANTIZATION
@@ -163,9 +163,25 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
     params = dict(flatten_dict(dict(variables["params"])))
     held = dict(flatten_dict(dict(variables.get(QUANTIZATION, {}))))
     bound = {layout.name: layout for layout in layouts}
+    members: dict[tuple[str, ...], dict[int, tuple[str, NvFp4]]] = {}
     for name, bank in banks.items():
         layout = bound.get(name)
-        dense = len(bank.scale.shape) == 0
+        if layout is not None and layout.expert_index is not None:
+            if (len(layout.paths) != 1 or layout.paths[0][0] != "params" or layout.concatenate is not None
+                    or layout.padded or layout.chunks or len(bank.shape) != 2
+                    or not _kernel_of(layout, bank)):
+                raise ValueError(f"{name} is expert {layout.expert_index} of {layout.paths}, which a packed "
+                                 "bank does not take whole: a stack's member binds one [in, out] slice of "
+                                 "its stacked kernel; load it without packed_weights")
+            members.setdefault(layout.paths[0][1:], {})[layout.expert_index] = (name, bank)
+            continue
+        # A Linear's kernel by its rank (`[in, out]`) beside a bank's (`[experts, in, out]`): a tensor scale
+        # one a column (`NvFp4.columned`, row 13743) holds a dense matrix's width as a bank's holds its
+        # experts.
+        if len(bank.shape) not in (2, 3):
+            raise ValueError(f"{name} is a packed matrix of shape {bank.shape}: a Linear's kernel [in, out] "
+                             "or a bank [experts, in, out]; load it without packed_weights")
+        dense = len(bank.shape) == 2
         if layout is None or len(layout.paths) != 1 or layout.paths[0][0] != "params" or (
                 layout.concatenate is not None or layout.expert_index is not None or layout.padded
                 or layout.chunks) or (
@@ -176,4 +192,34 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
         path = layout.paths[0][1:]
         del params[path]
         held[path] = bank
+    for path, stack in members.items():
+        held[path] = _stacked_members(path, params.pop(path), stack)
     return {**variables, "params": unflatten_dict(params), QUANTIZATION: unflatten_dict(held)}
+
+
+def _stacked_members(path: tuple[str, ...], leaf, stack: Mapping[int, tuple[str, NvFp4]]) -> NvFp4:
+    """The bank `[experts, in, out]` a stacked kernel at `path` (its unread `leaf`) holds of its members'
+    packed matrices (`stack`, by expert: each its source name and `[in, out]` matrix), in their experts'
+    order: every field stacked on a leading expert axis, each member's tensor scale its own (`NvFp4`'s
+    `scale` `[experts]`). Every expert of the leaf a member, of one shape and form; any other stack is
+    refused, naming the leaf, which a load without `packed_weights` decodes."""
+    experts, *_ = leaf.shape
+    if sorted(stack) != list(range(experts)):
+        raise ValueError(f"{'/'.join(path)} stacks {experts} experts, of which {sorted(stack)} are packed: "
+                         "a packed bank holds every expert's matrix; load it without packed_weights")
+    ordered = [stack[expert][1] for expert in range(experts)]
+    if len({(bank.shape, bank.form) for bank in ordered}) != 1:
+        raise ValueError(f"{'/'.join(path)}'s experts' packed matrices differ in shape or form, which one "
+                         "bank does not hold; load it without packed_weights")
+
+    def stacked(*fields):
+        if all(isinstance(field, np.ndarray) for field in fields):
+            return np.stack(fields)
+        # A load without values holds the bank's shapes, as it holds a weight's (`packed_banks`).
+        return jax.ShapeDtypeStruct((len(fields), *np.shape(fields[0])), fields[0].dtype)
+
+    bank = jax.tree.map(stacked, *ordered)
+    if tuple(bank.shape) != tuple(leaf.shape):
+        raise ValueError(f"{'/'.join(path)} is {tuple(leaf.shape)} and its experts' packed matrices "
+                         f"stack to {tuple(bank.shape)}; load it without packed_weights")
+    return bank

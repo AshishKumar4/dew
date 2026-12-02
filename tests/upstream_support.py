@@ -21,9 +21,11 @@ class UpstreamBlocks:
     their results in order, each draw found by its key's bytes (`keyed(*args)`, `digest`, the cotangents left
     out where they follow). A draw not yet run takes the next blocks from `first`, up to `most` seeds past it
     (none where None); one this arm drew itself (`drawn`, a recording's draws, asked in order) starts its
-    block at its own seed. `bounded`, one block's results held at a time: a recording's sizing draws whole
-    took every output of every block held. The live cells' arm (`upstream_arm`) and a recording's answers
-    (tools/matrix_reference.py) alike."""
+    block at its own seed, its seed noted when drawn and its bytes read only when the arm meets a draw no
+    block holds, so a draw its check traces (a GPU tier's prepare, `arm_store._first_draws`) reads none and
+    the arm holds seeds, never draws. `bounded`, one block's results held at a time: a recording's sizing
+    draws whole took every output of every block held. The live cells' arm (`upstream_arm`) and a
+    recording's answers (tools/matrix_reference.py) alike."""
 
     def __init__(self, run_block, draw, block: int, *, most: int | None = None, first: int = 0,
                  keyed=lambda *args: args, bounded: bool = False):
@@ -31,14 +33,19 @@ class UpstreamBlocks:
         self.keyed, self.bounded = keyed, bounded
         self.held: dict[str, object] = {}
         self.seeds: dict[str, int] = {}
+        self.noted: dict[int, None] = {}
         self.next = first
 
     def drawn(self, seed: int) -> tuple:
-        """Seed `seed`'s draw (`draw`'s), its seed kept by its key, so the block that answers it starts
-        there."""
-        args = self.draw(seed)
-        self.seeds[digest(self.keyed(*args))] = seed
-        return args
+        """Seed `seed`'s draw (`draw`'s), its seed noted, so the block that answers it starts there."""
+        self.noted[seed] = None
+        return self.draw(seed)
+
+    def _keyed_noted(self) -> None:
+        """The seeds `drawn` noted since, each by its draw's key, drawn again on the host."""
+        for seed in self.noted:
+            self.seeds[digest(self.keyed(*self.draw(seed)))] = seed
+        self.noted.clear()
 
     def _run(self, start: int) -> None:
         drawn = [self.draw(seed) for seed in range(start, start + self.block)]
@@ -50,6 +57,8 @@ class UpstreamBlocks:
 
     def __call__(self, *args):
         key = digest(self.keyed(*args))
+        if key not in self.held and key not in self.seeds:
+            self._keyed_noted()
         if key not in self.held and key in self.seeds:
             self._run(self.seeds[key])
         while key not in self.held and self.most is not None and self.next < self.first + self.most:
@@ -58,7 +67,11 @@ class UpstreamBlocks:
 
 
 def upstream_arm(run_block, draw, block: int, *, most: int, first: int = 0, keyed=lambda *args: args):
-    """An arm the gate runs as given whose results are an upstream's (`UpstreamBlocks`), run on a site's
-    seeds a `block` at a time from `first` (a verdict's from 0, its declared seeds and their redraw the first
-    block; a sizing's from `parity.SIZING_FROM`), up to `most` seeds past it."""
-    return as_given(UpstreamBlocks(run_block, draw, block, most=most, first=first, keyed=keyed))
+    """`(arm, drawn)`: an arm the gate runs as given whose results are an upstream's (`UpstreamBlocks`), run
+    on a site's seeds a `block` at a time from `first` (a verdict's from 0, its declared seeds and their
+    redraw the first block), up to `most` seeds past it; and the site's draw through it
+    (`UpstreamBlocks.drawn`), which the site's check takes, so each seed the gate draws starts its own block:
+    a qualification's sizing draws from `parity.SIZING_FROM` on (`reference_error._qualified`), which no
+    block from `first` reaches (row 14365: the arm raised KeyError there)."""
+    blocks = UpstreamBlocks(run_block, draw, block, most=most, first=first, keyed=keyed)
+    return as_given(blocks), blocks.drawn

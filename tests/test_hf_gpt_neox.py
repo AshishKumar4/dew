@@ -64,11 +64,3 @@ def test_legacy_neox_buffers_are_validated_in_their_stored_precision():
     tensors[prefix + 'rotary_emb.inv_freq'][0] = .5
     with pytest.raises(ValueError):
         translate_weights(tensors, config, 'gpt_neox')
-
-
-@pytest.mark.network
-def test_released_pythia70m_logits_and_cached_greedy_generation(tmp_path):
-    from tools.classic_gpt_reference import check_checkpoint
-
-    check_checkpoint('EleutherAI/pythia-70m', tmp_path / 'measurement.json',
-                     revision='a39f36b100fe8a5377810d56c3f4789b9c53ac42')

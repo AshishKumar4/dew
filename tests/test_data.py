@@ -290,9 +290,9 @@ def test_a_loader_explains_the_read_its_readers_run():
     reading = chosen.reading
     assert (reading.read, reading.chooser, reading.faster) == ("memory", "sources", None)
     made = batches(chosen)
-    assert reading.workers == len({int(pid) for batch in made for pid in batch["pid"]}) == 2
+    assert reading.workers.count == len({int(pid) for batch in made for pid in batch["pid"]}) == 2
     text = chosen.explain()
-    assert all(fact in text for fact in (reading.read, str(reading.workers), *chosen.plan.order))
+    assert all(fact in text for fact in (reading.read, str(reading.workers.count), *chosen.plan.order))
     assert compile(rows.read("memory"), seed=5, loading=auto).reading.chooser == "chain"
     indexed = compile(rows, seed=5, steps=10**6, loading=auto, read="indexed")
     assert (indexed.reading.chooser, indexed.reading.faster) == ("compile", "memory")
@@ -305,6 +305,19 @@ def test_a_loader_explains_the_read_its_readers_run():
                 for batch in made]
 
     assert drawn(batches(faster)) == drawn(batches(indexed))
+    # A worker stage the chain writes is read as its reader is built: its count and its buffer, which the
+    # loading's own does not state (row 13018).
+    from dew.data.pipeline import Workers
+
+    written = compile(rows.workers(2, buffer=4), seed=5, steps=10**6, loading=auto)
+    assert written.reading.workers == Workers(2, 4) and "each holding 4 batches" in written.explain()
+    # One read serves every phase: a later phase the memory read refuses names none (review of row 1563), a
+    # corpus of its own (24 records), which the phases share no stream of.
+    from dew.data.pipeline import Phase, Steps, phases
+
+    phased = phases(Phase(Pipeline(Memory(_Indexed(30), shard_rows=8)).repeat().batch(4), Steps(2)),
+                    Phase(Pipeline(Memory(_Indexed(24), shard_rows=8)).interleave(2).repeat().batch(4)))
+    assert compile(phased, steps=10**6, loading=Loading(workers=0), read="streamed").reading.faster is None
     interleaved = Pipeline(Memory(_Indexed(30), shard_rows=8)).interleave(2)
     plain = Pipeline(Memory(_Indexed(30), shard_rows=8)).repeat().batch(4)
     streamed = {"alone": compile(plain, steps=10**6, loading=Loading(workers=0), read="streamed"),
@@ -324,6 +337,23 @@ class _Spread:
 
     def __call__(self, record):
         return [{"index": record["index"], "part": part} for part in range(record["index"] % 3)]
+
+
+def test_automatic_loading_samples_one_batch_where_it_could_choose_no_worker():
+    """Automatic loading reads a sample of batches to size its workers by (`Loading.resolved`), which its
+    read's explanation states it was sized from; where it would read in the process whatever the sample
+    measured (a run whose length nothing states, one CPU, `max_workers` 0) it
+    samples the one batch whose bytes size its read-ahead (row 13540: nine decoded at startup and made
+    again), where a run of a stated length on a host of CPUs samples `SAMPLED_BATCHES`."""
+    from dew.data.dataset import SAMPLED_BATCHES
+
+    chain = Pipeline(Memory(_Indexed(30))).repeat().batch(4)
+    one_cpu = Host(1, 2**34, worker_start=1.0)
+    for host, steps, most, sampled in ((TWO_CPUS, None, None, 1), (one_cpu, 10**6, None, 1),
+                                       (TWO_CPUS, 10**6, 0, 1), (TWO_CPUS, 10**6, None, SAMPLED_BATCHES)):
+        loading = Loading(workers="auto", host=host, max_workers=most)
+        explained = compile(chain, seed=5, steps=steps, loading=loading).explain()
+        assert f"from {sampled} sampled:" in explained, (host, steps, most, explained)
 
 
 def test_automatic_workers_read_each_run_length_as_a_read_in_none_does_within_their_bounds():

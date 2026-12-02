@@ -177,11 +177,15 @@ def contents(name: str) -> bytes:
     it is downloaded here or not, so a planner that never fetches it keys it as a task does. An execution
     limit a run read (followed.py's `LIMITS`: "limit:cpu", "limit:memory") is the one binding this process
     (host.py's `limit`): a row green on 4 vCPUs is not reused on 8, nor on a planner, which reads its own (row
-    1998, 2026-10-28). A path a run probed (followed.py's `PROBED`: "probe:" and the path) is what a
-    probe answers of it (`probed`), never its bytes, which no probe reads. An import's search of a checkout
-    directory for a name (followed.py's `LOOKUP`) is what that search finds there (`looked_up`)."""
+    1998, 2026-10-28). A listing of the linker cache (followed.py's `LINKER_CACHE`) is the file its lister
+    resolves to, that file's bytes and the cache's (`linker_cache`). A path a run probed (followed.py's
+    `PROBED`: "probe:" and the path) is what a probe answers of it (`probed`), never its bytes, which no probe
+    reads. An import's search of a checkout directory for a name (followed.py's `LOOKUP`) is what that search
+    finds there (`looked_up`)."""
     if name.startswith("limit:"):
         return hashlib.sha256(host().limit(name).encode()).digest()
+    if name.startswith(followed.LINKER_CACHE):
+        return linker_cache(Path(name.removeprefix(followed.LINKER_CACHE)))
     if name.startswith(followed.PROBED):
         return probed(Path(name.removeprefix(followed.PROBED)))
     if name.startswith(followed.LOOKUP):
@@ -207,6 +211,23 @@ def contents(name: str) -> bytes:
                          and Path(os.path.normpath(entry)) != Path(fetched.LOCAL))
         return hashlib.sha256("\n".join(entries).encode()).digest()
     return MISSING
+
+
+LINKER_CACHE = Path("/etc/ld.so.cache")
+"""The linker cache `ldconfig -p` lists: the one its build left in the environment."""
+
+
+def linker_cache(program: Path) -> bytes:
+    """What a listing of the linker cache by the program `program` names answers from (followed.py's
+    `LINKER_CACHE`): the file it resolves to now, that file's bytes and the cache's (`LINKER_CACHE`), or
+    `MISSING` where any is unread. A planner, whose environment is not its tasks', reads its own, so it plans
+    such a row to run, and the task reuses it, as a `limit:` input."""
+    try:
+        resolved = program.resolve(strict=True)
+        return hashlib.sha256(str(resolved).encode() + hashlib.sha256(resolved.read_bytes()).digest()
+                              + hashlib.sha256(LINKER_CACHE.read_bytes()).digest()).digest()
+    except OSError:
+        return MISSING
 
 
 def probed(path: Path) -> bytes:

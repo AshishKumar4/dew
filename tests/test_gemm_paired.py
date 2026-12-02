@@ -20,6 +20,7 @@ from test_gemm_template import CASES, SEEDS, _dew, _draw, _drop, _rounded_throug
 from dew.nn.kernels import gemm, generation, grouped_launch, xla_products
 from dew.nn.kernels.templates import mosaic_sm90, resources
 from dew.nn.kernels.templates.gemm import chained, derivation, mosaic_gpu, tiling
+from dew.nn.kernels.templates.hooks import Hook
 
 
 def swiglu(gate, up):
@@ -51,7 +52,7 @@ def test_the_templates_paired_product_holds_check_1(generation_name, grouped):
     selector takes (its two accumulators recomputed, the input gradient's two products summed wide: the
     SwiGLU's fp32 cotangents multiply wide, which warpgroup MMA's 16-bit products do not take), each as
     exact as the unfused program's from float64 truth. On mma.sync too the paired product is one launch
-    (row 2100). The gradients run eagerly, as the Mosaic interpreters' ordered callbacks need."""
+    (row 2100)."""
     rows, depth, width = 136, 128, 256
     sizes = jnp.asarray([70, 66], jnp.int32) if grouped else None
     groups = 2 if grouped else 1
@@ -65,7 +66,7 @@ def test_the_templates_paired_product_holds_check_1(generation_name, grouped):
                 jnp.asarray(rng.normal(size=(rows, width)), jnp.bfloat16))
 
     def dew(x, gate, up):
-        return gemm.gemm(x, gate, sizes, paired=up, epilogue=swiglu, out_dtype=jnp.bfloat16,
+        return gemm.gemm(x, gate, sizes, paired=up, epilogue=Hook(swiglu), out_dtype=jnp.bfloat16,
                              interpret_on_cpu=True)
 
     def plain(x, gate, up, wide=jnp.float32, out=jnp.bfloat16):
@@ -111,7 +112,7 @@ def test_a_paired_products_epilogue_reads_its_fp32_accumulators_in_every_mode(ge
                 jnp.asarray(rng.normal(size=(rows, width)), jnp.float32))
 
     def dew(x, gate, up):
-        return gemm.gemm(x, gate, sizes, paired=up, epilogue=lambda g, u: g * u, compute=jnp.bfloat16,
+        return gemm.gemm(x, gate, sizes, paired=up, epilogue=Hook(lambda g, u: g * u), compute=jnp.bfloat16,
                              out_dtype=jnp.float32, precision="default", interpret_on_cpu=True)
 
     def plain(x, gate, up, dtype=jnp.bfloat16):
@@ -178,8 +179,7 @@ def test_the_templates_paired_product_without_an_epilogue_holds_check_1(generati
     """A paired product without an epilogue, each matrix's product an output of its own, on the route the
     selector takes: in bf16 on an sm90, and in XLA's program in fp32, whose fp32 cotangents its
     reverse mode keeps wide; its values and every gradient (the rows', both matrices') as exact as the
-    unfused program's from float64 truth. The gradients run eagerly, as the Mosaic interpreters' ordered
-    callbacks need."""
+    unfused program's from float64 truth."""
     rows, depth, width = 136, 128, 256
 
     def draw(seed):
@@ -249,8 +249,9 @@ def test_a_paired_products_input_gradient_is_one_launch_over_its_joined_depths()
           jax.default_matmul_precision("default"), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launches):
         jax.jit(jax.grad(loss)).trace(*shapes).lower(lowering_platforms=("cuda",))
-    input_gradients = [bound for _, bound in launches.taken
-                       if bound.arguments.get("trans_rhs") and bound.arguments.get("kernel") is not None]
+    input_gradients = [observed.arguments for observed in launches
+                       if observed.arguments.arguments.get("trans_rhs")
+                       and observed.arguments.arguments.get("kernel") is not None]
     assert len(input_gradients) == 1, len(input_gradients)
 
 
@@ -656,7 +657,7 @@ def _chained_overflow(dtype=jnp.bfloat16) -> tuple:
 def _chained_gradient(interpret: bool = False) -> Callable:
     """The rows' gradient through three projections side by side (`gemm.gemm`'s `beside`), the template
     named: a function of the rows, the query's, key's and value's matrices and their cotangents, its input
-    gradient's products one chained call where a launch takes it (`gemm._one_launch`, `_chained_taken`),
+    gradient's products one chained call where a launch takes it (`gemm_route._one_launch`, `_chained_taken`),
     interpreted where `interpret` asks on a CPU."""
     def chained(x, wq, wk, wv, dq, dk, dv):
         def projected(x):
@@ -683,17 +684,18 @@ def _chained_taken() -> Iterator[None]:
     """Within the block, the launches its gradient arms bind recorded (`tuning.seen`: where a GPU tier's
     prepare traces them in its target's scope, and where its run replays the records of the programs it
     prepared, `truths_ahead.CompiledTruths.ran`), their input gradient's products one chained call
-    (`gemm._one_launch`), not the products apart, on leaving it (base review d0bc7dee6 F2; 68e1f210f F1: a
-    trace before the prepare's scope saw no GPU generation)."""
+    (`gemm_route._one_launch`), not the products apart, on leaving it (base review d0bc7dee6 F2; 68e1f210f
+    F1: a trace before the prepare's scope saw no GPU generation)."""
     from dew.nn.kernels import tuning
 
     with tuning.seen() as launches:
         yield
     # Every input-gradient launch one of the three products with the other two chained to it: a product
     # run apart beside a chain of two passed where its sum cancelled (base review 5028c8148 F1).
-    transposed = [bound for _, bound in launches.taken if bound.arguments.get("trans_rhs")]
+    transposed = [observed.arguments for observed in launches
+                  if observed.arguments.arguments.get("trans_rhs")]
     assert transposed and all(len(bound.arguments.get("chained") or ()) == 2 for bound in transposed), (
-        launches.taken)
+        launches)
 
 
 CHAINED_CASES = ("projections", "unequal scales", "cancelling")
@@ -727,7 +729,7 @@ def _chained_draw(case: str):
 
 def a_chained_input_gradient_holds_check_1(case: str, interpret: bool = False) -> None:
     """Three projections side by side (`gemm.gemm`'s `beside`), their input gradient one launch over their
-    joined depths (`gemm._one_launch`, the template named), on par from float64 with the plain program's
+    joined depths (`gemm_route._one_launch`, the template named), on par from float64 with the plain program's
     (each projection apart, its cotangent through its matrix, their products added in its reverse pass's
     order: XLA's), over `CHAINED_CASES`' draws (check 1; base review c3b97e20f F7): on this GPU (the GEMM
     flows' Hopper and Blackwell cells), or interpreted (`interpret`). The chained launch's contract is a
@@ -869,8 +871,8 @@ def test_a_ping_pong_chained_launch_flags_its_tiles():
 
 
 def _chained_bound(depths: tuple, *, groups: int = 2, features: int = FEATURES, rows: int = 256):
-    """A grouped bf16 input gradient's chained call (`gemm._one_launch`'s chained binding) of products of
-    `depths`, in walk order: each its cotangent `[rows, depth]` by its matrix `[groups, features, depth]`,
+    """A grouped bf16 input gradient's chained call (`gemm_route._one_launch`'s chained binding) of products
+    of `depths`, in walk order: each its cotangent `[rows, depth]` by its matrix `[groups, features, depth]`,
     transposed."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     first, *rest = depths
@@ -1087,7 +1089,7 @@ def test_a_launch_pinned_at_a_tile_no_chain_holds_keeps_its_products_apart():
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
           tuning.pinned({grouped_matmul.MosaicGmm: pin}), tuning.seen() as launches):
         got = jax.vjp(projected, x)[1](tuple(cotangents))[0]
-    assert not any(bound.arguments.get("chained") for _, bound in launches.taken), launches.taken
+    assert not any(observed.arguments.arguments.get("chained") for observed in launches), launches
     group_of = np.repeat([0, 1], 128)
     expected = sum(np.einsum("rw,rfw->rf", np.asarray(d, np.float32), np.asarray(w, np.float32)[group_of])
                    for d, w in zip(cotangents, matrices, strict=True))
@@ -1131,8 +1133,9 @@ def test_a_chained_input_gradient_lowers_as_one_call(generation_name):
           jax.default_matmul_precision("default"), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launches):
         jax.jit(jax.grad(loss)).trace(*shapes).lower(lowering_platforms=("cuda",))
-    input_gradients = [bound for _, bound in launches.taken
-                       if bound.arguments.get("trans_rhs") and bound.arguments.get("kernel") is not None]
+    input_gradients = [observed.arguments for observed in launches
+                       if observed.arguments.arguments.get("trans_rhs")
+                       and observed.arguments.arguments.get("kernel") is not None]
     assert len(input_gradients) == 1 and input_gradients[0].arguments.get("chained"), input_gradients
 
 
@@ -1478,7 +1481,7 @@ def _paired_pullback(epilogue, names, x, gate, up, out_dtypes):
     sizes = jnp.asarray(_SIZES_1376, jnp.int32)
 
     def outputs(x, gate, up):
-        hidden, gate_out, *_ = gemm.gemm(x, gate, sizes, paired=up, epilogue=epilogue,
+        hidden, gate_out, *_ = gemm.gemm(x, gate, sizes, paired=up, epilogue=Hook(epilogue),
                                          out_dtype=out_dtypes[0], out_dtypes=out_dtypes, named=names)
         return hidden, gate_out
 
@@ -1633,3 +1636,80 @@ def test_a_paired_epilogue_returning_a_rounding_twice_reads_the_named_one():
 
     _assert_named_pullback(epilogue, _operands_1376(jnp.bfloat16), (jnp.bfloat16,) * 4, kept=True,
                            named=(None, None, "gate_proj", "up_proj"))
+
+
+def test_an_fp16_adapted_products_factor_gradient_past_fp16s_range_takes_wide_operands():
+    """An fp16 adapted product whose scaled update's cotangent passes fp16's largest (`scale` 2^12 times
+    cotangents of 2^6 through a factor of 2^3, 2^21 an entry): its rank factor's gradient is formed from
+    wide operands (`low_rank._backward`'s `held`), finite and its float64 value's to fp32's rounding, where
+    the narrow products every call in range takes would read infinity (row 1304): 2^13 an entry."""
+    from dew.nn.kernels import low_rank
+
+    rows, depth, width, rank = 16, 32, 16, 4
+    x = jnp.full((rows, depth), 2.0 ** -12, jnp.float16)
+    w = jnp.zeros((depth, width), jnp.float16)
+    a = jnp.full((depth, rank), 2.0 ** -8, jnp.float16)
+    b = jnp.full((rank, width), 2.0 ** -1, jnp.float16)
+    dy = jnp.full((rows, width), 2.0 ** 6, jnp.float16)
+
+    def adapted(a):
+        return low_rank.low_rank(x, w, a, b, 2.0 ** 12, out_dtype=jnp.float16)
+
+    _, pull = jax.vjp(adapted, a)
+    (d_a,) = pull(dy)
+    scaled = 2.0 ** 12 * (np.full((rows, width), 2.0 ** 6) @ np.full((width, rank), 2.0 ** -1))
+    truth = np.full((depth, rows), 2.0 ** -12) @ scaled
+    assert scaled.max() > np.finfo(np.float16).max
+    np.testing.assert_array_equal(np.asarray(d_a, np.float64), truth.astype(np.float16).astype(np.float64))
+
+
+def test_a_bf16_adapted_products_factor_gradient_keeps_a_cancellation_of_its_wide_cotangent():
+    """A bf16 adapted product whose rank factor's gradient sums two scaled cotangents that cancel below
+    bf16's rounding of either (rows of one, `b` [[1, 2^-8]], cotangents [1, 127/128] and [-1, -1], scale
+    129/128): the gradient is -2^-15 - 2^-22 exactly, the wide cotangent's sum, where rounding each scaled
+    term to bf16 first reads -2^-7 (row 1304's review)."""
+    from dew.nn.kernels import low_rank
+
+    bf16 = jnp.bfloat16
+    x, w = jnp.ones((2, 1), bf16), jnp.zeros((1, 2), bf16)
+    b = jnp.asarray([[1.0, 2.0 ** -8]], bf16)
+    dy = jnp.asarray([[1.0, 127 / 128], [-1.0, -1.0]], bf16)
+    _, pull = jax.vjp(lambda a: low_rank.low_rank(x, w, a, b, 129 / 128, out_dtype=bf16),
+                      jnp.ones((1, 1), bf16))
+    (d_a,) = pull(dy)
+    assert float(np.asarray(d_a, np.float64)[0, 0]) == -2.0 ** -15 - 2.0 ** -22
+
+
+
+def test_a_bf16_adapted_products_factor_gradient_rounds_its_one_fp32_sum():
+    """A bf16 adapted product's rank factor gradient rounds the one fp32 sum of its wide cotangent's products
+    to bf16: rows of one, `b` [[1, 1]], cotangents [1, 2^-8] and [2^-24, 2^-36], scale 1 sum to
+    1 + 2^-8 + 2^-24 + 2^-36, whose fp32 rounding lies above bf16's tie at 1 + 2^-8, so 1 + 2^-7, where
+    terms of it summed apart round to the tie and down to 1 (row 1304's review)."""
+    from dew.nn.kernels import low_rank
+
+    bf16 = jnp.bfloat16
+    x, w, b = jnp.ones((2, 1), bf16), jnp.zeros((1, 2), bf16), jnp.ones((1, 2), bf16)
+    dy = jnp.asarray([[1.0, 2.0 ** -8], [2.0 ** -24, 2.0 ** -36]], bf16)
+    _, pull = jax.vjp(lambda a: low_rank.low_rank(x, w, a, b, 1.0, out_dtype=bf16,
+                                                  precision=jax.lax.Precision.HIGHEST),
+                      jnp.zeros((1, 1), bf16))
+    (d_a,) = pull(dy)
+    assert float(np.asarray(d_a, np.float64)[0, 0]) == 1.0 + 2.0 ** -7
+
+
+def test_a_grouped_bf16_adapted_products_factor_gradient_rounds_its_one_fp32_sum():
+    """A grouped bf16 adapted product's rank factor gradient sums its wide cotangent's products in fp32 and
+    rounds once to bf16, as the dense one does: rows of one, `b` [[1, 2^-8]], cotangents [1, 2^-8] and
+    [2^-8, 0], scale 1 give 1 + 2^-7, where rounding each block first gives 1 (row 1304's review)."""
+    from dew.nn.kernels import low_rank
+
+    bf16 = jnp.bfloat16
+    x, w = jnp.ones((2, 1), bf16), jnp.zeros((1, 1, 2), bf16)
+    b = jnp.asarray([[[1.0, 2.0 ** -8]]], bf16)
+    dy = jnp.asarray([[1.0, 2.0 ** -8], [2.0 ** -8, 0.0]], bf16)
+    sizes = jnp.asarray([2], jnp.int32)
+    _, pull = jax.vjp(lambda a: low_rank.low_rank(x, w, a, b, 1.0, sizes, out_dtype=bf16),
+                      jnp.ones((1, 1, 1), bf16))
+    (d_a,) = pull(dy)
+    assert float(np.asarray(d_a, np.float64)[0, 0, 0]) == 1.0 + 2.0 ** -7

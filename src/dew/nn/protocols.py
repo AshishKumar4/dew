@@ -50,7 +50,7 @@ from jax.typing import DTypeLike
 
 from dew.batch import Coordinates
 from dew.nn.inputs import ModelKwarg
-from dew.nn.precision import capped_logits, head_product, scaled_logits
+from dew.nn.precision import EXACT_FLOAT32, capped_logits, head_product, scaled_logits
 
 if TYPE_CHECKING:
     from flax.linen.module import Interceptor
@@ -65,12 +65,10 @@ if TYPE_CHECKING:
     from dew.nn.cross_pass import CrossPass
     from dew.nn.dex import DifferentialExtension
     from dew.nn.dit import TextContext
-    from dew.nn.dspark import DSpark
     from dew.nn.flops import ConditionWork
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.inputs import DenoisingCondition
     from dew.nn.kv_cache import KVCache
-    from dew.nn.mla import MLAMixer
     from dew.nn.norms import NormBounds
     from dew.quantization import InputQuantizer
 
@@ -207,7 +205,10 @@ class OutputTable:
     Contracting the model's final states with it (`logits`) reproduces the
     model's own logits, scale, bias, softcap and any adapter on the head
     included. Where no matrix does, `output_table` returns None, and the
-    logits come from `logits_from_hidden` or `logits` instead.
+    logits come from `logits_from_hidden` or `logits` instead. A head scoring
+    the first `scored` of the matrix's rows alone (`CausalTransformer.output_vocab`)
+    keeps the matrix whole, the stored parameter itself, and contracts those rows
+    alone (`scored_matrix`); its `scale` and `bias` are theirs.
     """
 
     matrix: jax.Array
@@ -219,6 +220,7 @@ class OutputTable:
     input_quantizer: InputQuantizer | None = None
     scale: jax.Array | None = None
     projection: Projection | None = None
+    scored: int | None = struct.field(pytree_node=False, default=None)
 
     def states(self, hidden: jax.Array) -> jax.Array:
         """`hidden` as the product reads it: through the `projection` where the head has one, then the
@@ -233,7 +235,7 @@ class OutputTable:
         bias (`scaled_logits`), the softcap, then `temperature`, which a
         sampler applies to the head's logits."""
         logits = head_product('...d,vd->...v' if self.vocab_major else '...d,dv->...v',
-                              self.states(hidden), self.matrix, self.precision, compute=self.compute)
+                              self.states(hidden), self.scored_matrix(), self.precision, compute=self.compute)
         return capped_logits(scaled_logits(logits, self.scale, self.bias), self.softcap, temperature)
 
     def columns(self, hidden: jax.Array, ids: Sequence[int] | jax.Array, *, temperature: float = 1.0,
@@ -251,17 +253,17 @@ class OutputTable:
             index: jax.Array | np.ndarray = ids
         else:
             index = np.asarray(ids, np.int64)
-            vocab = self.matrix.shape[0 if self.vocab_major else 1]
+            vocab = self.vocab
             if index.size and (index.min() < 0 or index.max() >= vocab):
                 raise IndexError(f"columns {index.tolist()} reach past a vocabulary of {vocab}")
-        matrix = jnp.take(self.matrix, index, axis=0 if self.vocab_major else 1)
+        matrix = jnp.take(self.scored_matrix(), index, axis=0 if self.vocab_major else 1)
         states = self.states(hidden)
         subscripts = '...d,vd->...v' if self.vocab_major else '...d,dv->...v'
         if exact:
             wide = jnp.promote_types(states.dtype, jnp.float32)
             logits = head_product(subscripts, states.astype(wide),
                                   matrix.astype(jnp.promote_types(matrix.dtype, jnp.float32)),
-                                  jax.lax.Precision.HIGHEST, compute=wide)
+                                  EXACT_FLOAT32, compute=wide)
         else:
             logits = head_product(subscripts, states, matrix, self.precision, compute=self.compute)
         scale = None if self.scale is None else jnp.take(self.scale, index)
@@ -274,8 +276,21 @@ class OutputTable:
         it (`states`) is the token's logit before its bias and softcap, in the
         wider of the two dtypes. A reader
         of tokens' vectors (a decision head's lexical prior) takes these."""
-        rows = self.matrix if self.vocab_major else self.matrix.T
+        rows = self.scored_matrix() if self.vocab_major else self.scored_matrix().T
         return rows if self.scale is None else rows * self.scale[:, None]
+
+    def scored_matrix(self) -> jax.Array:
+        """The matrix over the tokens it scores (`vocab`), in its stored layout: the stored matrix itself
+        where it scores every row, its first rows (columns, `vocab_major` False) otherwise, which every
+        product takes, so no unscored row enters a product or its pullback."""
+        if self.scored is None:
+            return self.matrix
+        return self.matrix[:self.scored] if self.vocab_major else self.matrix[:, :self.scored]
+
+    @property
+    def vocab(self) -> int:
+        """The tokens it scores: its `scored` rows, else every row of its matrix."""
+        return self.matrix.shape[0 if self.vocab_major else 1] if self.scored is None else self.scored
 
 
 @runtime_checkable
@@ -789,6 +804,15 @@ class ExitPasses(NamedTuple):
 
 
 @runtime_checkable
+class Headed(Protocol):
+    """A decoder that may keep no vocabulary head (`CausalTransformer.vocab_head`): its release's readout
+    reads its final states, and no writer holds it without one."""
+
+    @property
+    def vocab_head(self) -> bool: ...
+
+
+@runtime_checkable
 class Looped(Protocol):
     """A decoder whose layer stack may run a block of its layers over its own output (`Loop`), None
     where it runs it once, and, where every pass of its loop exits (`Loop.exiting`), what a forward with
@@ -937,6 +961,26 @@ class Recomputing(Protocol):
     def restore_recompute(self, record: JSON) -> Self: ...
 
 
+HEAD_SCOPE = "dew_whole_head"
+"""The name scope of a language model head's whole logits and their cotangent (`chunked._whole_head`): the
+buffers a tiled head makes none of, its per-token results and gradients its own as much, which a fit
+search reads off a compile's live intervals by the `op_name` of the op that made each
+(`dew.training.planning.priced`)."""
+
+WHOLE_LOGITS = "dew_whole_logits"
+"""The checkpoint name of a language model head's whole logits (`chunked._whole_head_terms`), `[tokens,
+columns]` on a device: the buffer whose shape a fit search prices a tile of them by
+(`dew.training.planning.priced`)."""
+
+COPIES_SCOPE = "dew_narrow_copies"
+"""The name scope of a step's narrow copies of its parameters (`dew.training.narrow.narrowed`): the buffers a
+step reading none of them makes none of, read off a compile's live intervals as `HEAD_SCOPE`'s are."""
+
+UPDATE_SCOPE = "dew_update"
+"""The name scope a step's optimizer update runs under (`dew.training.transaction.optimizer_update`): the
+values its update makes (a Newton-Schulz iteration's joined stacks among them), read off a compile's live
+intervals as `COPIES_SCOPE`'s are (`dew.training.memory.LiveSet.updating`)."""
+
 RUNG_SCOPE = "dew_rung"
 """The name scope each decoder block's forward runs under at every rung, none included (`DecoderBlock`): the
 values a remat rung's checkpoint keeps or recomputes by its policy's names, which a compile's live set tells
@@ -961,11 +1005,11 @@ def fixed_remat[**Given, Value](function: Callable[Given, Value]) -> Callable[Gi
 @dataclasses.dataclass(frozen=True)
 class RecomputeStatement:
     """What a model's remat rung recomputes in place of keeping it, as a compile's live set names it
-    (`jax.stages.Compiled.peak_live`): within its blocks (`scope`, a part of the `op_name` of each value its
-    blocks' forward makes, `RUNG_SCOPE`), but under a checkpoint no rung sets (`FIXED_SCOPE`), every value
+    (`dew.training.live_buffers.peak_live`): within its blocks (`scope`, a part of the `op_name` of each value
+    its blocks' forward makes, `RUNG_SCOPE`), but under a checkpoint no rung sets (`FIXED_SCOPE`), every value
     `save` names none of where its rung keeps names (`save`, a checkpoint policy keeping those alone: the
-    unnamed ones too), else only the values it names `recompute` (a rung that recomputes those alone and
-    keeps the rest); no remat keeps all."""
+    unnamed ones too), else only the values it names `recompute` (a rung that recomputes those alone and keeps
+    the rest); no remat keeps all."""
 
     scope: str
     save: frozenset[str] | None
@@ -1025,20 +1069,6 @@ class ProjectionGroup:
     def held(self, params: Mapping) -> bool:
         """Whether `params`, the parameters at `path`, hold the group packed or every member."""
         return self.packed in params or all(member in params for member in self.members)
-
-    def apart(self, projection: Callable[[jax.Array], jax.Array],
-              inputs: Sequence[jax.Array]) -> tuple[jax.Array, ...]:
-        """Each member's output of its own input, `inputs` in member order, through the packed
-        `projection`: the projection run once on each distinct input, keeping that member's columns of it
-        (`split`). Exact under whatever wraps the projection (a bias, an adapter, a quantization), as one
-        product's columns are the members' own products, where slicing its kernel would read the wrapper's
-        parameters by hand."""
-        outputs: list[tuple[jax.Array, ...]] = []
-        for index, each in enumerate(inputs):
-            # An input an earlier member reads too is projected once.
-            same = next((at for at, before in enumerate(inputs[:index]) if before is each), None)
-            outputs.append(self.split(projection(each)) if same is None else outputs[same])
-        return tuple(output[index] for index, output in enumerate(outputs))
 
 
 type Routes = tuple[jax.Array, jax.Array | None]
@@ -1252,6 +1282,20 @@ class StatesVocabulary(Protocol):
 
 
 @runtime_checkable
+class LogitsWidth(Protocol):
+    """A model whose head scores fewer tokens than its table holds rows: its logits' width (Inkling 2's
+    200058 of 201024 rows, `CausalTransformer.output_vocab`)."""
+
+    @property
+    def logits_width(self) -> int: ...
+
+
+def logits_width(model: StatesVocabulary | LogitsWidth) -> int:
+    """The width of `model`'s logits: its own where it states one (`LogitsWidth`), else its vocabulary's."""
+    return model.logits_width if isinstance(model, LogitsWidth) else model.vocab_size
+
+
+@runtime_checkable
 class Bounded(StatesVocabulary, Protocol):
     """A model that declares its vocabulary and cache capacity, which the host
     checks read to refuse an id outside the vocabulary or a request that would
@@ -1327,12 +1371,12 @@ class Predicting(Protocol):
 
 @runtime_checkable
 class BlockDrafting(Protocol):
-    """A decoder that may carry a block drafter: DeepSeek's DSpark (V4.1, V4-Flash-0731),
-    which drafts a whole block per pass from the context its target layers
-    record instead of chaining prediction depths."""
+    """A decoder that may carry a block drafter: DeepSeek's DSpark (V4.1, V4-Flash-0731) or a Markov
+    block drafter (Inkling 2's, `dew.nn.block_draft`), which drafts a whole block per pass from the context
+    its target layers record instead of chaining prediction depths."""
 
     @property
-    def dspark(self) -> DSpark | None: ...
+    def drafts_blocks(self) -> bool: ...
 
 
 @runtime_checkable
@@ -1368,13 +1412,22 @@ class DecoderTraining(Predicting, Protocol):
     depths (arXiv 2412.19437, section 2.2; `apply`'s `method='mtp_hidden_states'`
     and `'mtp_logits'`, `Predicting`), which with `mtp_hyper_connections` set
     read the residual streams a forward sows under `prediction_inputs/states`,
-    and the MLA mixers it declares with DeepSeek's lightning indexer."""
+    and the mixers it declares with an indexer an objective trains (`IndexedMixer`)."""
 
     @property
     def mtp_hyper_connections(self) -> HyperConnections | None: ...
 
     @property
-    def indexed_mixers(self) -> tuple[MLAMixer, ...]: ...
+    def indexed_mixers(self) -> tuple[IndexedMixer, ...]: ...
+
+
+class IndexedMixer(Protocol):
+    """A mixer kind carrying an indexer an objective trains (`MixerBase.indexed_mixers`): DeepSeek's lightning
+    indexer (`MLAMixer`), MSA's index branch (`BlockSparseAttentionMixer`); `sparse` where its selection
+    picks the keys each query attends, its indexer trained beside dense attention where not."""
+
+    @property
+    def sparse(self) -> bool: ...
 
 
 @runtime_checkable
@@ -1503,3 +1556,11 @@ class Adapted(Protocol):
 
     _dew_lora_interceptor: ClassVar[Interceptor]
     _dew_lora_bound: ClassVar[_Bound]
+
+    @staticmethod
+    def _dew_layer_tree(variables: VariableDict) -> VariableDict:
+        """The adapted store a layer at a time with every group apart, its base's own tree (`model_tree`),
+        each factor beside its layer's projection: what a pass that calls the model's modules directly and
+        writes a tree of its own reads (a quantization's annotation, `dew.quantization`, whose rules name
+        each projection)."""
+        ...

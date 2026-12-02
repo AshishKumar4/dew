@@ -24,7 +24,7 @@ from pathlib import Path
 import jax
 
 from dew._builds import dew_cache_dir
-from dew._devices import cuda_builds, deterministic_ops_requested, xla_flag
+from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
 from dew._files import is_uri, write_atomically
 from dew._records import JSON
@@ -227,12 +227,11 @@ def enable_compilation_cache(path: str):
         jax.config.update('jax_persistent_cache_min_entry_size_bytes', -1)
     if 'JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS' not in os.environ:
         jax.config.update('jax_persistent_cache_min_compile_time_secs', 0.0)
-    flags = os.environ.get('XLA_FLAGS', '')
-    if '--xla_gpu_per_fusion_autotune_cache_dir' not in flags:
+    if xla_flag('xla_gpu_per_fusion_autotune_cache_dir') is None:
         picks = autotune_dir(path) if keeps_picks() else ''
         if picks:
             os.makedirs(picks, exist_ok=True)
-        os.environ['XLA_FLAGS'] = f"{flags} --xla_gpu_per_fusion_autotune_cache_dir={picks}".strip()
+        apply_xla_flags(f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
 
 
 def keep_lowerings(path: str) -> None:
@@ -408,6 +407,12 @@ outside any, keyed on as `WHOLE` is: a projection mapped per shard reads it as i
 identity states it with JAX's trace context, and a program traced under one placement is never run under
 another."""
 
+GATHERED = _context(default_value=False)
+"""Whether the step traced keeps each layer's gathered weights for its backward
+(`dew.nn.residuals.keeping_gathered`), keyed on as `PLACING` is: its remat policies and its products'
+routes read it as they trace, so a program traced keeping them is never run where the plan gathers them
+again, nor the other way, a jitted callee's trace among them."""
+
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
 (`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a
@@ -444,10 +449,26 @@ KERNEL_ASSUMED = _context(None)
 its generation and its facts where given them), keyed on as `KERNEL_TUNES` is, so a program traced for one
 device's launches traces again for another's."""
 
+KERNEL_JUDGED = _context(None)
+"""The CUDA build and the judge certification remakes its launches' kernels by in this thread
+(`dew.nn.kernels.templates.report.judging`), keyed on as `KERNEL_TUNES` is, so a program traced under one
+build's verdicts traces again under another's."""
+
 KERNEL_CHOICES = _context(())
 """The `(choice, kernel)` pairs `dew.nn.kernels.generation.chosen` holds in
 this thread, keyed on as `KERNEL_TUNES` is, so a program traced before a
 choice traces again within it."""
+
+FORWARD_MODE_ATTENTION = _context(0)
+"""1 where this thread traces attention for `jax.jvp` (`dew.nn.attention.forward_mode_attention`), else 0,
+keyed on as `KERNEL_CHOICES` is: a reverse-only kernel's call is written forward-differentiable there and
+plainly elsewhere, and a program's attention recognized there may take one (`dew.algebra.recognize`), so a
+program traced on either side traces again on the other."""
+
+DONATED_STATE = _context(0)
+"""1 where this thread traces a program that owns and donates the recurrent states it steps
+(`dew.nn.kernels.templates.recurrence.step.donated_state`), else 0, keyed on as `DRAWING` is: its steps
+update their states in place, so its trace is never a keeping caller's, nor theirs its."""
 
 DRAWING = _context(0)
 """1 where this thread traces a draw of a model's variables (`dew.nn.kernels.generation.drawing`), else 0,
@@ -475,25 +496,28 @@ cache would hand a later plain call of the same shapes, and a plain trace a
 quantized call. In this context their traces are kept apart."""
 
 
-def carried() -> Callable[[], contextlib.AbstractContextManager[None]]:
-    """This thread's trace-affecting states as they stand (every context of Dew's but those a trace records
-    into, `RECORDING`, and every setting of JAX's that holds
-    per thread, its matmul precision and x64 among them),
-    entered again by what this returns in another thread: a run's numerics and kernel choices
-    (`dew.config.RunConfig.traced`) among them, so a program it traces there is the one its loop traces,
-    under the same keys."""
+def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManager[None]], object], ...]:
+    """This thread's trace-affecting states as they stand, each beside its value: every context of Dew's but
+    those a trace records into (`RECORDING`), and every setting of JAX's that holds per thread, its matmul
+    precision, x64, PRNG implementation and default device among them. Two threads under equal states trace
+    one program alike; `carried` enters them again in another thread."""
     from jax._src import config
 
-    held = [(context, context.value) for context in _CONTEXTS if context not in RECORDING]
-    states = [(state, state.value) for name, state in config.config._value_holders.items()
-              if isinstance(state, config.State) and name not in UNCACHED]
+    return (*((context, context.value) for context in _CONTEXTS if context not in RECORDING),
+            *((state, state.value) for name, state in config.config._value_holders.items()
+              if isinstance(state, config.State) and name not in UNCACHED))
+
+
+def carried() -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """This thread's trace-affecting states as they stand (`trace_states`), entered again by what this
+    returns in another thread: a run's numerics and kernel choices (`dew.config.RunConfig.traced`) among
+    them, so a program it traces there is the one its loop traces, under the same keys."""
+    held = trace_states()
 
     @contextlib.contextmanager
     def entered() -> Iterator[None]:
         with contextlib.ExitStack() as stack:
-            for context, value in held:
-                stack.enter_context(context(value))
-            for state, value in states:
+            for state, value in held:
                 stack.enter_context(state(value))
             yield
 

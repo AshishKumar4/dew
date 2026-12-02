@@ -6,20 +6,20 @@ the evaluations' warming."""
 
 import contextlib
 import dataclasses
-import functools
 import logging
 import time
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Protocol
 
 import flax.linen as nn
+import jax
 
 from dew._records import JSON
 from dew.data.compile import fitted
 from dew.data.dataset import DataPartition, Loader
 from dew.data.handed import Handed
 from dew.data.pipeline import Dataset, ObjectiveData
-from dew.data.plan import DataResume
+from dew.data.plan import DataResume, PlanChanged
 from dew.telemetry.instrumentation import count_compilation_cache
 from dew.training._fit import data_resumed
 from dew.training.budget import Horizon, run_steps, run_tokens
@@ -130,24 +130,35 @@ def run_data(objective: DataObjective, dataset: Dataset | Loader | Handed,
 
 
 def resume_admitted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", loader: Loader,
-                                     resume: "Resume" = "auto") -> None:
-    """Refuse a resume under `resume` whose saved data position `loader` would not read on from, as
-    `trainer.fit` refuses it where it opens its data, before a run writes anything over what it resumes
-    (`RunConfig.train`): the data fit reads, compiled once as the run reads it (`RunConfig.readied`), the
-    position of this process's share at the step it continues (`Checkpoints.resumed`,
-    `Checkpoints.position`), and the stream of that share fit opens (`Trainer._stream_partition`), under
+                                     step: int | None) -> tuple[bytes | None, tuple[str, ...]]:
+    """Refuse a resume of `step` (`resumed_step`'s) whose saved data position `loader` would not read on
+    from, as `trainer.fit` refuses it where it opens its data, before a run writes anything over what it
+    resumes (`RunConfig.train`): the data fit reads, compiled once as the run reads it
+    (`RunConfig.readied`), the position of this process's share at the step it continues
+    (`Checkpoints.position`), and the stream of that share fit opens (`Trainer._stream_partition`), under
     the layout's rules, restored and closed (`_fit.data_resumed`). Nothing where it continues no step or
     saved no position; a relaxed resume (`Trainer.data_resume`) refuses no position whose data can start
-    again, the one decision fit makes too (`_fit.data_resumed`)."""
+    again, the one decision fit makes too (`_fit.data_resumed`). Returns its reading of the saved position
+    as fit's start reads it (`Trainer._resumed`): the position the step saved for this process's share, or
+    none and what changed where that read finds its plan changed."""
     checkpoints = trainer.checkpoints
-    step = resumed_step(trainer, resume)
     if checkpoints is None or step is None:
-        return
+        return None, ()
+    read: list[tuple[bytes | None, tuple[str, ...]]] = []
+
+    def position() -> bytes | None:
+        try:
+            saved = checkpoints.position(step, DataPartition.of(trainer.device_mesh))
+        except PlanChanged as changed:
+            read.append((None, tuple(changed.differs)))
+            raise
+        read.append((saved, ()))
+        return saved
+
     # The shares fit reads by, its layout placing the rows, the saved one's among them.
     with nn.logical_axis_rules(trainer.layout.axis_rules):
-        data_resumed(loader, trainer._stream_partition(),
-                     functools.partial(checkpoints.position, step, DataPartition.of(trainer.device_mesh)),
-                     resume=trainer.data_resume, step=step)
+        data_resumed(loader, trainer._stream_partition(), position, resume=trainer.data_resume, step=step)
+    return read[0]
 
 
 def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "Resume") -> int | None:
@@ -162,9 +173,10 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
         return None
 
     def continued() -> int | None:
-        step, held = checkpoints.resumed(resume), max(checkpoints.committed(), default=None)
-        if (step is None and held is not None and resume == "auto"
-                and computation_differs(trainer, checkpoints, held)):
+        step = checkpoints.resumed(resume)
+        # The steps held listed only where an "auto" run starts afresh beside them.
+        held = max(checkpoints.committed(), default=None) if step is None and resume == "auto" else None
+        if held is not None and computation_differs(trainer, checkpoints, held):
             raise ValueError(f"resume='auto' starts a run afresh here, and {checkpoints.directory} holds "
                              f"another run's model at step {held}, which no run resumes; give the new run a "
                              "directory of its own")
@@ -174,16 +186,104 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
 
 
 def computation_differs[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", checkpoints: "Checkpoints",
-                                         step: int) -> list[str]:
-    """Where the computation `checkpoints`' `step` trained and `trainer`'s differ (`differing_records`):
-    their inference records and what their steps compute beside the model (`PhasePasses.training_record`,
-    a pass count's sampled law among it, row 10783)."""
-    saved, now = checkpoints.training(step), trainer.phase_passes.training_record(trainer.objective)
-    # A law the checkpoint records binds a run that draws none: a fixed-pass resume would stop drawing (a
-    # checkpoint that records none, a fixed-pass run's, any run resumes).
-    dropped = (["training.sampled_passes"] if isinstance(saved, dict) and "sampled_passes" in saved
-               and "sampled_passes" not in now else [])
-    return differing_records(checkpoints.artifact(step), trainer._artifact(), saved, now) + dropped
+                                         step: int, *, numerics: bool = True) -> list[str]:
+    """Where the computation `checkpoints`' `step` trained and `trainer`'s differ: their inference records
+    (`differing_records`) and what their steps compute beside the model (`training_differs` of its
+    `PhasePasses.training_record`, a pass count's sampled law among it, row 10783), the numerics its programs
+    ran under among it, unless `numerics` is False (its run admitted them already,
+    `refuse_other_computation`)."""
+    return (differing_records(checkpoints.artifact(step), trainer._artifact(), None, None)
+            + training_differs(checkpoints.training(step),
+                               trainer.phase_passes.training_record(trainer.objective), numerics=numerics))
+
+
+def training_differs(training: JSON, now: dict[str, JSON], *, numerics: bool = True) -> list[str]:
+    """Where a checkpoint's training record `training` and a run's `now` differ
+    (`PhasePasses.training_record`, or its passes alone, `passes_record`, which a run states as it is built,
+    before its start is laid out):
+    each field both state, the passes over the phases its run trained alone, each law or count it binds that
+    `now` drops, and the numerics its programs ran under unless `numerics` is False."""
+    from dew.training.phase_passes import trained_counts
+
+    match training:
+        case dict():
+            # A law or a phase's passes the checkpoint records binds a run that states none: a fixed-pass
+            # resume would stop drawing, an unphased or a sampled one run other passes in the phase it lands
+            # in (row 14126; a checkpoint that records none, an older one's, or the passes of no phase, one
+            # of no step's, any run resumes).
+            dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
+                       if training.get(field) and field not in now]
+            # The passes of the phases its run trained alone, those the checkpoint records
+            # (`PhasePasses.trained`): a resume may append phases, or change one its run has not trained, as
+            # its data's position allows; one that changes or drops a phase its run trained computes another
+            # step (train 1490's P-F3, 1504's F4).
+            match training.get("phase_passes"), now.get("phase_passes"):
+                case list() as saved_counts, list() as counts:
+                    now = {**now, "phase_passes": trained_counts(saved_counts, counts)}
+            # Its numerics compared as they computed (`numerics_differs`, where they are), the rest of its
+            # record as it reads.
+            saved: JSON = {name: value for name, value in training.items()
+                           if name not in ("numerics", "products")}
+        case _:
+            dropped, saved = [], training
+    return (differing_records(None, None, saved, now) + dropped
+            + (numerics_differs(training) if numerics else []))
+
+
+def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]",
+                                               checkpoints: "Checkpoints", step: int, *,
+                                               training: JSON | None = None,
+                                               numerics_admitted: bool = False) -> None:
+    """Refuse `trainer`'s resume of `checkpoints`' `step` where they compute otherwise
+    (`computation_differs`), read under the numerics its steps trace under (`under_numerics`): the
+    trainer's own admission. A configured run takes the part its step's training record `training` states
+    of what a run states as it is built, its numerics and its passes (`training_differs` of its
+    `PhasePasses.passes_record`), before it replaces its record (`RunConfig.train`, row 13708; train 1504's
+    F3 review: a refused change of a trained phase's passes had replaced it), the rest once its start is laid
+    out as the checkpoint's, its numerics then not compared again (`numerics_admitted`)."""
+    from dew.training.distributed import under_numerics
+
+    with under_numerics(trainer.numerics):
+        differs = (training_differs(training, trainer.phase_passes.passes_record()) if training is not None
+                   else computation_differs(trainer, checkpoints, step, numerics=not numerics_admitted))
+    if differs:
+        raise ValueError(f"the checkpoint at step {step} in {checkpoints.directory} trained another "
+                         f"computation ({', '.join(differs)}); resume it with the objective, its settings "
+                         "and model it recorded, or train in another directory")
+
+
+def numerics_differs(saved: JSON | None) -> list[str]:
+    """Where a checkpoint's training record `saved` states numerics other than those its resume computes
+    under where it is read (`numerics_record`'s): their forms, recipe and outputs, and the
+    precision its products computed at (`products`), whatever precision it declared (row 13708). A record a
+    Dew wrote before it stated `products` states none: its declared precision (`matmul`) is held to the
+    resume's, JAX's own default named either way ("default", `DotAlgorithmPreset.DEFAULT`) as one."""
+    from dew.nn.kernels import generation
+    from dew.training.phase_passes import numerics_record
+
+    numerics = saved.get("numerics") if isinstance(saved, dict) else None
+    if not isinstance(saved, dict) or not isinstance(numerics, dict):
+        return []
+    now = numerics_record()
+    found = _differing({key: value for key, value in numerics.items() if key != "matmul"}, now["numerics"],
+                       "training.numerics")
+    if "products" in saved:
+        return found + _differing(saved["products"], now["products"], "training.products")
+    declared = generation.numerics().matmul
+    if "matmul" in numerics and _declared(numerics["matmul"]) != _declared(declared):
+        found.append("training.numerics.matmul")
+    return found
+
+
+def _declared(matmul: JSON | str | jax.lax.Precision | jax.lax.DotAlgorithmPreset) -> frozenset[str] | None:
+    """A declared product precision's canonical names (`precision_names`), None for JAX's own default."""
+    from dew.nn.precision import precision_names
+
+    name = matmul.name if isinstance(matmul, jax.lax.DotAlgorithmPreset | jax.lax.Precision) else matmul
+    if not isinstance(name, str) or name.lower() == "default":
+        return None
+    return frozenset(precision_names(jax.lax.DotAlgorithmPreset[name] if name in
+                                     jax.lax.DotAlgorithmPreset.__members__ else name))
 
 
 def differing_records(saved: JSON, now: JSON, trained: JSON, training: JSON) -> list[str]:

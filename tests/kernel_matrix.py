@@ -31,7 +31,8 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "attention_kernels": {
         "generation": ("sm90", "sm80", "v5e"),
-        "kernel": ("flash", "triton", "cudnn", "template", "inference", "tpu"),
+        "kernel": ("flash", "triton", "cudnn", "template", "inference", "flash_inference", "cudnn_inference",
+                   "tpu"),
         "width": ("64", "128", "256"),
         "heads": ("mha", "gqa-8-2"),
         "mask": ("causal", "full", "documents"),
@@ -81,6 +82,11 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "generation": ("sm90", "sm80"),
         "bias": ("none", "bias"),
     },
+    "head": {
+        "generation": ("sm90", "sm80"),
+        "rows": ("1", "8", "32"),
+        "layout": ("vocab-major", "depth-major"),
+    },
     "syrk": {
         "generation": ("sm90", "sm80"),
         "form": ("gram", "gram-transposed", "polynomial"),
@@ -110,6 +116,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "activation": ("swiglu", "geglu"),
         "limit": ("none", "clamped"),
         "dtype": ("bfloat16", "float16"),
+        "kernel": ("fused", "wide"),
     },
     "recurrence": {
         "generation": ("sm90", "sm80"),
@@ -161,6 +168,16 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "form": ("plain", "scanned"),
         "window": ("one", "accumulated", "split"),
     },
+    "router": {
+        "generation": ("sm90", "sm80"),
+        "experts": ("60", "128", "512"),
+        "top_k": ("2", "8"),
+        "weights": ("normalized", "scored"),
+    },
+    "memory": {
+        "memory": ("ttt_linear", "titans_linear"),
+        "rows": ("whole", "padded"),
+    },
 }
 """Each family's axes and their values. Attention's: the GPU; the head width; 8 query heads over 8 key heads,
 2, or 4; a causal, a full or a causal call over three documents and padding; no hook, two key or two tile
@@ -203,7 +220,12 @@ product; the norm's plain, stream (a residual stream and its norm) or gated form
 an up projection apart or of one packed projection; the operands' dtype; the feature width, narrower than a
 warp, ragged, a whole row of a program, or past the norm's register tile (4096 and 16384 features: the norm
 refuses the last). The narrow copies' (the choice `narrow_copies`): the GPU; the dtype the decoder computes
-in; its layers plain or scanned; one microbatch an update, two accumulated, or one batch read in two parts."""
+in; its layers plain or scanned; one microbatch an update, two accumulated, or one batch read in two parts.
+The MoE router's (the choice `router`): the GPU; its experts (Qwen1.5-MoE's 60, padded to a warpgroup's 128,
+Qwen3-MoE's 128, Qwen3-Next's 512); the experts a token chooses; their weights renormalized over the chosen or
+as scored.
+The in-context memories' (the choice `memory_form`): TTT-Linear's or Titans' linear memory; whole rows of one
+document or rows padded left and right of it (no GPU: its form is XLA's arithmetic, its cells the CPU's)."""
 
 SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
     "attention": (
@@ -262,6 +284,7 @@ CELLS: dict[str, tuple[str, str]] = {
     "blockwise_fp8": ("blockwise_matrix", "a_blockwise_fp8_product_is_on_par"),
     "mxfp8": ("mx_matrix", "an_mxfp8_product_is_on_par"),
     "linear_ce": ("linear_ce_matrix", "a_linear_ce_loss_is_on_par"),
+    "head": ("head_matrix", "a_heads_logits_are_on_par"),
     "syrk": ("syrk_matrix", "a_symmetric_product_is_on_par"),
     "recurrence": ("recurrence_matrix", "a_recurrences_training_step_is_on_par"),
     "recurrence_tpu": ("recurrence_matrix", "a_recurrences_training_step_on_a_tpu_is_on_par"),
@@ -271,6 +294,8 @@ CELLS: dict[str, tuple[str, str]] = {
     "delta_decode": ("delta_decode_matrix", "a_decode_token_is_on_par"),
     "norm_swiglu": ("norm_swiglu_matrix", "a_fused_entrys_training_step_is_on_par"),
     "narrow_copies": ("narrow_copies_matrix", "a_narrow_copy_training_run_is_on_par"),
+    "router": ("router_matrix", "a_routers_choice_is_on_par"),
+    "memory": ("memory_matrix", "a_memorys_training_step_is_on_par"),
 }
 """Each family's matrix cell function, by its module and name (`gpu_flow.cell`)."""
 
@@ -290,13 +315,16 @@ FLOWS: tuple[str, ...] = (
     "tests/test_gpu_gemm.py::test_the_gemm_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_fused_gemm_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_low_rank_matrix_holds_on_this_gpu",
+    "tests/test_gpu_gated_mlp.py::test_the_gated_mlp_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_nvfp4_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_blockwise_matrix_holds_on_this_gpu",
     "tests/test_gpu_recurrence.py::test_the_recurrence_matrix_holds_on_this_gpu",
+    "tests/test_gpu_recurrence.py::test_the_generated_recurrence_score_tile_holds_on_the_gpu",
     "tests/test_gpu_recurrence.py::test_the_short_conv_matrix_holds_on_this_gpu",
+    "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu",
 )
-"""The flows that run the matrices' seeded cases on the GPU tier (`seeded_cells`), by pytest node id: a
-family no GPU-only red seeded runs on the CPU alone."""
+"""GPU tier matrix flows by node id: seeded native cases, plus the gated MLP's and the router's native
+matrices."""
 
 TPU_FLOWS: tuple[str, ...] = (
     "tests/test_attention_splash.py::test_the_attention_kernels_matrix_holds_on_this_tpu",
@@ -306,31 +334,11 @@ TPU_FLOWS: tuple[str, ...] = (
 
 
 def ops() -> dict[str, list]:
-    """Every kernel op Dew's dispatches serve (`selection.Op`), by its choice, read from the production
-    modules under `dew.nn` as they define them, a module's own or held in a module's mapping or sequence (a
-    layer's selectors by choice, `joined.JOINS`): none is listed here."""
-    import pkgutil
+    """Every kernel op Dew's dispatches serve (`selection.Op`), by its choice (`tools/kernel_choices.ops`,
+    which writes `dew.kernels.Kernels` from them)."""
+    from tools import kernel_choices
 
-    import dew.nn
-    from dew.nn.kernels import selection
-
-    def held(value):
-        if isinstance(value, selection.Op):
-            yield value
-        elif isinstance(value, dict):
-            for item in value.values():
-                yield from held(item)
-        elif isinstance(value, list | tuple):
-            for item in value:
-                yield from held(item)
-
-    found: dict[str, list] = {}
-    for module in pkgutil.walk_packages(dew.nn.__path__, "dew.nn."):
-        for value in vars(importlib.import_module(module.name)).values():
-            for op in held(value):
-                if all(op is not seen for seen in found.get(op.choice, [])):
-                    found.setdefault(op.choice, []).append(op)
-    return found
+    return kernel_choices.ops()
 
 
 def head_shapes(case: dict[str, str], heads: dict[str, tuple[int, int]]) -> tuple:

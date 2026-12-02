@@ -3,9 +3,9 @@
 (`d_intermediate`, mamba_ssm's `GatedMLP`) the decoder's.
 
 mamba_ssm's own config.json reads through the one reader of its format (`mamba2.config_from_mamba_ssm`, by its
-`ssm_cfg` layer) into this family's record (`config_from_mamba_ssm`), and its tensor names through the same
-rename (`mamba2.tensors_from_mamba_ssm`). Mamba-3 has no transformers class: mamba_ssm's format is its one
-release, and Dew writes none, so an export refuses (`_written`)."""
+`ssm_cfg` layer) into this family's record (`layer_from_mamba_ssm` beside the envelope it reads), and its
+tensor names through the same rename (`mamba2.tensors_from_mamba_ssm`). Mamba-3 has no transformers class:
+mamba_ssm's format is its one release, and Dew writes none, so an export refuses (`_written`)."""
 
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ CONFIG = ConfigLayout(
                     mlp=integer('intermediate_size', 'mlp_features', 1536)),
     Nested('mixer', Mamba3Mixer, MIXER_FIELDS, _mixer, build=lambda fields: fields.value),
     ConfigPart(_read, _written))
-"""The family's record (`config_from_mamba_ssm`'s), read one way."""
+"""The family's record (`mamba2.config_from_mamba_ssm`'s), read one way."""
 
 _SSM_FIELDS = {"d_state": ("state_size", 128), "expand": ("expand", 2), "headdim": ("head_dim", 64),
                "ngroups": ("n_groups", 1), "rope_fraction": ("rope_fraction", 0.5),
@@ -87,12 +87,12 @@ _SSM_FIXED = {"fuse_pregate_headwise_norm": True}
 """Its arguments the layer computes at one value alone (a fused kernel's choice, the same computation)."""
 
 
-def config_from_mamba_ssm(config: Mapping[str, object], ssm: Mapping[str, object]) -> Mapping[str, object]:
-    """The family's record of a mamba_ssm config whose `ssm_cfg` (`ssm`) layer is Mamba3: the width, depth,
-    each block's gated MLP (`d_intermediate`), the tying and the vocabulary padded up to
-    `pad_vocab_size_multiple` carried over, and the layer's arguments; a MIMO layer's `mimo_rank` (one where
-    not `is_mimo`) and its `chunk_size` a chunk of that many ranks a token (`Mamba3Mixer.chunk_size`, the
-    chunked op's tokens). A model with attention layers, or whose norms are no RMSNorm, is refused."""
+def layer_from_mamba_ssm(config: Mapping[str, object], ssm: Mapping[str, object]) -> Mapping[str, object]:
+    """The family's own fields of a mamba_ssm config whose `ssm_cfg` (`ssm`) layer is Mamba3, beside the
+    envelope `mamba2.config_from_mamba_ssm` reads for both: the width, each block's gated MLP
+    (`d_intermediate`) and the layer's arguments; a MIMO layer's `mimo_rank` (one where not `is_mimo`) and its
+    `chunk_size` a chunk of that many ranks a token (`Mamba3Mixer.chunk_size`, the chunked op's tokens). A
+    model with attention layers, or whose norms are no RMSNorm, is refused."""
     for key, value in (("attn_layer_idx", []), ("rms_norm", True)):
         if config.get(key, value) != value:
             raise ValueError(f"{key}={config[key]!r}: the mamba3 family holds Mamba-3 layers under RMSNorm "
@@ -107,12 +107,6 @@ def config_from_mamba_ssm(config: Mapping[str, object], ssm: Mapping[str, object
                          "remove them if they change no forward")
     fields = {field: ssm.get(key, default) for key, (field, default) in _SSM_FIELDS.items()}
     rank = _records.integer(ssm.get("mimo_rank", 4), "mimo_rank") if ssm.get("is_mimo", False) else 1
-    vocab = _records.integer(config.get("vocab_size", 50277), "vocab_size")
-    multiple = _records.integer(config.get("pad_vocab_size_multiple", 8), "pad_vocab_size_multiple")
     return {"model_type": MODEL_TYPE, "hidden_size": config["d_model"],
-            "num_hidden_layers": config["n_layer"],
             "intermediate_size": config.get("d_intermediate", 0), **fields, "mimo_rank": rank,
-            "chunk_size": _records.integer(ssm.get("chunk_size", 64), "chunk_size") * rank,
-            "vocab_size": vocab + (-vocab % multiple),
-            "tie_word_embeddings": config.get("tie_embeddings", True),
-            "residual_in_fp32": config.get("residual_in_fp32", True)}
+            "chunk_size": _records.integer(ssm.get("chunk_size", 64), "chunk_size") * rank}

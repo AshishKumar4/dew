@@ -33,7 +33,7 @@ from dew.interop import Pretrained
 from dew.interop.hf_decoders import translate_config, translate_weights
 from dew.nn.inputs import ModelInputs, request_axes
 from dew.nn.progress import END, Progress
-from dew.nn.projections import unpacked
+from dew.nn.projections import model_tree
 from dew.nn.protocols import OutputTable
 from dew.objectives.base import Step
 from dew.objectives.diffusion.masked import MaskedDiffusionObjective
@@ -522,7 +522,7 @@ def test_masked_training_resume_publish_and_run_pipeline(masked_source, tmp_path
     np.testing.assert_array_equal(converted(prompt, key=7).host().tokens,
                                   reference(prompt, 8, key=7).host().tokens)
     assert converted.model.dtype == jnp.float32
-    held = unpacked(converted.model, converted.variables)
+    held = model_tree(converted.model, converted.variables)
     assert jax.tree.map(lambda leaf: leaf.dtype, held) == jax.tree.map(
         lambda leaf: leaf.dtype, reference.variables)
     expected_logits = jax.jit(lambda tokens: reference.model.apply(reference.variables, tokens))
@@ -586,7 +586,7 @@ def test_a_masked_task_packs_its_projections_as_a_decoder_does(masked_source, tm
     task = pipeline(str(tmp_path / "source"), dtype="float32")
     groups, _ = packed_layout(task.model, task.variables)
     assert groups, "the masked task holds its projections packed"
-    for ours, theirs in zip(jax.tree.leaves(unpacked(task.model, task.variables)),
+    for ours, theirs in zip(jax.tree.leaves(model_tree(task.model, task.variables)),
                             jax.tree.leaves(source.variables), strict=True):
         np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
     exported, canonical = source.export(task.variables), source.export()

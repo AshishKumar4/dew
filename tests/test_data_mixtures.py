@@ -1847,12 +1847,12 @@ def test_corpora_recurring_across_phases_continue_where_grains_weighted_mix_left
         assert mine == [step[0] for step in taken(alone.train(DataPartition()), len(mine))]
 
 
-def _ided(tag: int, *, endless: bool = True, text: bool = False) -> Pipeline:
+def _ided(tag: int, *, endless: bool = True, text: bool = False, name: str | None = None) -> Pipeline:
     """Corpus `tag`'s 400 records, each its id (and three tokens of `text`, where asked), read on past its
-    end where `endless`."""
+    end where `endless`, by `name` (`corpus-<tag>` where given none)."""
     rows = (Indexed(tag, 400) if not text else
             [{"id": np.int32(1000 * tag + index), "text": np.full(3, 3, np.int32)} for index in range(400)])
-    chain = Pipeline(Memory(rows), name=f"corpus-{tag}")
+    chain = Pipeline(Memory(rows), name=name or f"corpus-{tag}")
     return chain.repeat() if endless else chain
 
 
@@ -1868,6 +1868,11 @@ REORDERED = {
     "both": lambda: (mix([_ided(1), _ided(2)]).shuffle(5, window=16).batch(8),
                      mix([_ided(1), _ided(3)]).shuffle(6, window=8).batch(8)),
     "alone": lambda: (mix([_ided(1), _ided(2)]).shuffle(5, window=16).batch(8), _ided(1).batch(8)),
+    # Two stores of one name in its mix, each its own corpus by its place there (train 1504's F5 review: by
+    # name, the first's draws were credited to the second, and the next phase read the first again).
+    "named-alike": lambda: (
+        mix([_ided(1, name="same"), _ided(2, name="same")]).shuffle(5, window=16).batch(8),
+        _ided(1, name="same").batch(8)),
     "member": lambda: (mix([_ided(1).shuffle(2, window=8), _ided(2)]).batch(8),
                        mix([_ided(1), _ided(3)]).batch(8)),
     # Its batches shuffled within windows of four, of which the first phase trains three.

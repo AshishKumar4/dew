@@ -184,6 +184,15 @@ print(json.dumps("dew.training.trainer" in sys.modules))
     assert json.loads(run.stdout.splitlines()[-1]) is False
 
 
+
+STORES = ("gcsfs", "s3fs", "aiobotocore", "botocore", "aiohttp", "huggingface_hub", "pyarrow", "pandas")
+"""The stores' clients and Arrow, which a run's configuration, the data layer's types among it, imports none
+of (`FOREIGN`): a run imports them where it first reads a store of theirs (`dew.data.storage`'s
+`is_filesystem` asks of a filesystem stating its protocol alone), a file through Arrow
+(`dew.data.sources.files`) or a URL (`dew.data.sources.urls`) (row 5556: a second or more of `import
+dew.config` before any data is read)."""
+
+
 IMAGE_GENERATION = ("dew.data.images", "dew.data.audio", "dew.data.video", "dew.diffusion.presets",
                     "dew.nn.vision", "dew.nn.autoencoders", "dew.objectives.diffusion",
                     "dew.inference.images",
@@ -193,9 +202,14 @@ IMAGE_GENERATION = ("dew.data.images", "dew.data.audio", "dew.data.video", "dew.
 """Image generation's and media's modules: shared diffusion math (`dew.diffusion.process`, its schedules)
 and text encoders are any domain's."""
 
+LAUNCH_MACHINERY = ("tokamax", "dew.nn.kernels.tuning")
+"""What a kernel's launch runs on, tokamax's ops and Dew's launch base over them (`tuning.KernelOp`): loaded
+where a kernel first launches or derives its config, never by a run's configuration (row 5556: `import
+dew.config` loaded tokamax through ten launch modules, about 1.3 s of a start)."""
+
 FOREIGN = {
     "dew.config": (*IMAGE_GENERATION, "dew.objectives.lm", "dew.decision",
-                   "dew.nn.backbones.causal_transformer"),
+                   "dew.nn.backbones.causal_transformer", *LAUNCH_MACHINERY, *STORES),
     "dew.config.lm": IMAGE_GENERATION,
     "dew.config.diffusion": ("dew.nn.backbones.causal_transformer", "dew.nn.mla", "dew.objectives.lm",
                              "dew.data.chat"),

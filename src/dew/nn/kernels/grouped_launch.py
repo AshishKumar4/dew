@@ -13,12 +13,14 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import tiling
 
 from . import tuning
 from .templates import base
 from .templates.axes import held as held_axes
 from .templates.gemm.hooks import NO_HOOKS, Hooks
+from .templates.hooks import TRACED_TILE
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,16 +69,15 @@ def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array
     return jnp.asarray(sizes)
 
 
-TRACED_TILE = 16
-"""The square tile a launch's hooks are traced at to key its picks (`_GroupedLaunch.traced`), widened for an
-epilogue that narrows whole runs of columns to the least tile holding one (`quantized.Form.unit`)."""
-
-
 class _GroupedLaunch[Config: Hashable](base.Template[Config]):
-    """A grouped launch: its space is a declared tuple, its group sizes drawn as a step routes them."""
+    """A grouped launch: its config the one it derives (`base.Template.derived`), its group sizes drawn as a
+    step routes them."""
     # Annotations stay evaluated (no postponed annotations in this module):
     # tokamax serializes a launch's arguments into the program by their types.
     HOOKS: ClassVar[tuple[str, ...]] = ('hooks',)
+
+    # A direct call, like gemm's full route, reuses hook analyses between legality and emission.
+    __call__ = tuning.one_call(base.Template.__call__)
 
     def bind(self, *args, **kwargs):
         """tokamax's binding, its hooks stating the dtypes a kernel traces them at where the call left them
@@ -113,7 +114,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         if not ba.arguments.get('dense') or not isinstance(config, Tile | tiling.Tiles) or sides is None:
             return None
         rows, width = sides
-        grid = -(-rows // config.block_m) * config.block_m * -(-width // config.block_n) * config.block_n
+        grid = whole(rows, config.block_m) * whole(width, config.block_n)
         return 1 - rows * width / grid if grid else None
 
     def output_sides(self, ba) -> tuple[int, int] | None:
@@ -126,8 +127,12 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         epilogue each prepared, an explicit caller's and an inferred fusion's alike (`tuning.prepared`)."""
         if not isinstance(value, Hooks):
             return super().prepared(name, value)
-        return dataclasses.replace(value, prologue=tuning.prepared(value.prologue),
-                                   epilogue=tuning.prepared(value.epilogue))
+        def prepare(hook):
+            if hook is None or isinstance(hook, tuning.Prepared):
+                return hook
+            return tuning.once_a_call(hook, ("prepared_grouped_hook",), lambda: tuning.prepared(hook))
+
+        return dataclasses.replace(value, prologue=prepare(value.prologue), epilogue=prepare(value.epilogue))
 
     def traced(self, name: str, value: Callable | str | None) -> str | None:
         """The launch's `Hooks` as its picks key them (`tuning.KernelOp.traced`): each hook by what it

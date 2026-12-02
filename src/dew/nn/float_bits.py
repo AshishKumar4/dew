@@ -71,6 +71,23 @@ TWO_FACTOR_REACH = two_factor_reach(jnp.float32)
 """`two_factor_reach` of float32, 252: a caller whose `k` stays within it states it for two factors."""
 
 
+def _raw_word(x: jax.Array) -> jax.Array:
+    return jax.lax.bitcast_convert_type(x, jnp.dtype(f"uint{jnp.finfo(x.dtype).bits}"))
+
+
+def stored_zero(x: jax.Array) -> jax.Array:
+    """Whether an IEEE value stores either zero, rather than a subnormal a comparison may flush: its word read
+    past an optimization barrier, so no compiler sees the integer test of a float's bits it folds back to a
+    float compare, which a flushing CPU reads a subnormal as zero by (in one fused computation the masked
+    word's test, and the exponent and fraction fields' apart, read `2^-127` as zero: train 1466's head
+    review). A complex value's both parts."""
+    if jnp.iscomplexobj(x):
+        return stored_zero(jnp.real(x)) & stored_zero(jnp.imag(x))
+    words = jax.lax.optimization_barrier(_raw_word(x))
+    magnitude = (1 << (jnp.finfo(x.dtype).bits - 1)) - 1
+    return (words & words.dtype.type(magnitude)) == 0
+
+
 def raw_fields(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """A float `x`'s bits as the unsigned integer of its width (a format a byte or wider), and its raw fields
     in that type: its sign bit in place (0 in a format with none, E8M0), its biased exponent shifted down
@@ -78,14 +95,56 @@ def raw_fields(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array
     normalization (`float_bits`) and a result's rounding (`lowered_rounded`, `precision`'s division) are
     their callers'."""
     limits = jnp.finfo(x.dtype)
-    word = jnp.dtype(f"uint{limits.bits}")
-    bits = jax.lax.bitcast_convert_type(x, word)
+    bits = _raw_word(x)
+    word = bits.dtype
     signed = limits.bits - limits.nexp - limits.nmant
     # The exponent's field by its width (`nexp`): a format with no infinity (E4M3) holds finite values in
     # its top binade, past IEEE's `maxexp`.
     return (bits, bits & word.type(signed << (limits.bits - 1)),
             (bits >> word.type(limits.nmant)) & word.type((1 << limits.nexp) - 1),
             bits & word.type((1 << limits.nmant) - 1))
+
+
+def largest_magnitude(x: jax.Array, axis: int | tuple[int, ...] | None = None, *,
+                      keepdims: bool = False) -> jax.Array:
+    """`x`'s largest magnitude along `axis`, in `x`'s type and placement, as IEEE's maximum of `abs(x)` takes
+    it, reduced on its words (`raw_fields`' bits, the sign cleared), which order as their magnitudes do: a
+    NaN's above infinity's above every finite one's, -0's +0's. So it is exact at every width on every
+    platform, where a float maximum is not: a flushing platform's (XLA's CPU) reads a subnormal as zero, and
+    XLA:CPU's YNNPACK reduction drops a NaN as its neighbours' values fall (row 14083's train 1477: a NaN
+    among normal draws read 2.53, among ones NaN). The one block maximum a quantizer
+    (`fake_quant.fp8_scaled_blocks`, `projections.blocks_quantized`, `formats.MxFp8.quantized`,
+    `bits.nvfp4_coded`'s tensor) and the GEMM's
+    quantizing epilogue (`quantized._block_max`) read. Its derivative is a word's, zero: each reader takes it
+    into a scale read from its bits (`fake_quant.fp8_block_scale`'s power of two, `formats.mxfp8_scale_bytes`'
+    exponent), whose derivative is zero as the float maximum's was there, and `bits.nvfp4_coded`'s tensor
+    scale and `fake_quant.fp8_block_cast`'s block scales, quotients of it, keep the maximum's own
+    (`fake_quant.largest_peak`). A float64 one's words read in x64 whatever x64 scope it is called in
+    (outside one, a 64-bit word is two 32-bit ones)."""
+    with jax.enable_x64(new_val=True) if x.dtype == np.dtype(np.float64) else contextlib.nullcontext():
+        peak = jnp.max(magnitude_words(x), axis=axis, keepdims=keepdims)
+        return jax.lax.bitcast_convert_type(peak, x.dtype)
+
+
+def magnitude_words(x: jax.Array) -> jax.Array:
+    """Each of `x`'s magnitudes as an unsigned word of its width that orders as the magnitude does
+    (`raw_fields`' bits, the sign cleared): a NaN's above infinity's above every finite one's, -0's +0's; an
+    FNUZ format's NaN, its sign bit alone, kept whole, above every magnitude's. Any reduction of them by
+    integer maximum (`largest_magnitude`'s, a kernel's row reduction, `quantized._block_max`) bitcast back is
+    the largest magnitude; a float64 `x`'s read in x64 (its caller's scope)."""
+    words, sign, _, _ = raw_fields(x)
+    magnitude = words ^ sign
+    if _sign_bit_nan(x.dtype):
+        nan = words.dtype.type(1 << (jnp.finfo(x.dtype).bits - 1))
+        magnitude = jnp.where(words == nan, words, magnitude)
+    return magnitude
+
+
+def _sign_bit_nan(dtype) -> bool:
+    """Whether a float format's word of its sign bit alone is a NaN (the FNUZ formats', which hold no -0),
+    read off its own encoding."""
+    bits = jnp.finfo(dtype).bits
+    return bool(np.isnan(np.asarray(1 << (bits - 1), f"uint{bits}").view(dtype).astype(np.float32)))
 
 
 def split_bits(dtype) -> tuple[type, int, int]:
@@ -142,6 +201,68 @@ def raised_exactly(x: jax.Array, k: jax.Array) -> jax.Array:
     return jnp.where(kept, x.astype(jnp.float32), jax.lax.bitcast_convert_type(raised, jnp.float32))
 
 
+def significand_product(left: jax.Array, right: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The exact product of two significands under `2**24` each (int32 or uint32, the halves of their own
+    dtype), as its high and low 24-bit halves (`high * 2**24 + low`), from 12-bit pieces whose every partial
+    product and sum stays under `2**31`: the one exact float32 significand multiply, an owed product's
+    (`owed_product`) and a GEMM rescue's (`templates.gemm.factored`)."""
+    a_l, b_l, a_r, b_r = left >> 12, left & 0xFFF, right >> 12, right & 0xFFF
+    middle = a_l * b_r + b_l * a_r
+    low = b_l * b_r + ((middle & 0xFFF) << 12)
+    high = a_l * a_r + (middle >> 12) + (low >> 24)
+    return high, low & 0xFFFFFF
+
+
+def owed_product(left: jax.Array, right: jax.Array, owed: jax.Array | int) -> jax.Array:
+    """`left * right * 2**owed` (`left` bfloat16 or float32, `right` float32, broadcast; `owed` int32, either
+    sign, past `EXPONENT_REACH` held at it) rounded once to nearest even into float32, however far below the
+    least normal, and past the largest finite an infinity of the product's sign: the exact product of their
+    significands formed in integer arithmetic on their fields, its exponents carried apart, and rounded once
+    (`rounded_binary`), so a process whose float32 arithmetic flushes a subnormal operand or result (XLA's
+    CPU, row 4023) still returns it; a non-finite operand's product IEEE's, read off the operands' bits.
+    The one rule of an owed scaled product: a stored bfloat16 decode times its scale (`dew.quantization`'s,
+    row 11807) and a GEMM product times its factor (`templates.gemm.factored`'s). A float32 multiply
+    rounds a result below the least normal twice where its operands' significands are wider than the
+    result's (to 24 bits, then to the subnormal's), or flushes it: 1.5 times 0.25 times 2^-126 (1 + 7
+    2^-23) is 3145730.625 2^-149, `0x00300003` once rounded, `0x00300002` twice; and the owed power applied
+    to a factor alone first overflows a finite product's (row 11740's review). A bfloat16 operand's product
+    (8 bits times 24) is under 2^32 whole; a float32's, of significands normalized (a subnormal's leading
+    bit raised to the implicit bit's place: train 1437's review), is carried as its 32 leading bits and the
+    sign of the rest, which decides a tie alone (`rounded_binary`'s `tail`)."""
+    left, right = jnp.broadcast_arrays(left, jnp.asarray(right, jnp.float32))
+    owed = jnp.clip(owed, -EXPONENT_REACH, EXPONENT_REACH)
+    _, sign_l, biased_l, fraction_l = (field.astype(jnp.uint32) for field in raw_fields(left))
+    _, sign_r, biased_r, fraction_r = raw_fields(right)
+    if jnp.finfo(left.dtype).nmant <= 8:
+        # Each a whole significand times a power of two, a subnormal's at the least normal's exponent.
+        whole_l = jnp.where(biased_l > 0, fraction_l | np.uint32(1 << 7), fraction_l)
+        whole_r = jnp.where(biased_r > 0, fraction_r | np.uint32(1 << 23), fraction_r)
+        significand, tail = whole_l * whole_r, 0
+        exponent = ((jnp.maximum(biased_l.astype(jnp.int32), 1) - 134)
+                    + (jnp.maximum(biased_r.astype(jnp.int32), 1) - 150) + owed)
+    else:
+        # Each significand normalized to 24 bits at its binade (`float_bits`); their 48-bit product's 32
+        # leading bits kept and the rest's sign its tail.
+        (*_, normalized_l, exponent_l), (*_, normalized_r, exponent_r) = float_bits(left), float_bits(right)
+        whole_l, whole_r = (np.uint32(1 << 23) | each.astype(jnp.uint32)
+                            for each in (normalized_l, normalized_r))
+        high, low = significand_product(whole_l, whole_r)
+        significand = (high << np.uint32(8)) | (low >> np.uint32(16))
+        tail = ((low & np.uint32(0xFFFF)) != 0).astype(jnp.int32)
+        exponent = exponent_l.astype(jnp.int32) + exponent_r.astype(jnp.int32) - 46 + 16 + owed
+    special_l = np.uint32((1 << jnp.finfo(left.dtype).nexp) - 1)
+    infinite_l = (biased_l == special_l) & (fraction_l == 0)
+    infinite_r = (biased_r == 0xFF) & (fraction_r == 0)
+    zero_l, zero_r = (biased_l == 0) & (fraction_l == 0), (biased_r == 0) & (fraction_r == 0)
+    nan = (((biased_l == special_l) & ~infinite_l) | ((biased_r == 0xFF) & ~infinite_r)
+           | (infinite_l & zero_r) | (infinite_r & zero_l))
+    # A zero operand's product a zero of the product's sign (its normalized significand reads one).
+    significand = jnp.where(zero_l | zero_r, np.uint32(0), significand)
+    sign = (sign_l << np.uint32(32 - jnp.finfo(left.dtype).bits)) ^ sign_r
+    return rounded_binary(sign, significand, exponent, jnp.float32, tail=tail,
+                          infinite=infinite_l | infinite_r, nan=nan)
+
+
 def rounded_float32(sign: jax.Array, significand: jax.Array, exponent: jax.Array, *,
                     last: jax.Array | None = None, infinite: jax.Array | bool = False,
                     nan: jax.Array | bool = False) -> jax.Array:
@@ -157,29 +278,119 @@ def rounded_float32(sign: jax.Array, significand: jax.Array, exponent: jax.Array
     found (`_bit_length`). An exponent past float32's every place, either way, holds as one at its edge
     (`EXPONENT_REACH`: no int32 sum of it wraps). The one rounding of an exact value into float32
     (`lowered_rounded`'s, `dew.quantization.packed_values`'s, row 11807)."""
+    return rounded_binary(sign, significand, exponent, jnp.float32, last=last, infinite=infinite, nan=nan)
+
+
+def rounded_binary(sign: jax.Array, significand: jax.Array, exponent: jax.Array, dtype: DTypeLike, *,
+                   tail: jax.Array | int = 0, last: jax.Array | None = None,
+                   infinite: jax.Array | bool = False, nan: jax.Array | bool = False) -> jax.Array:
+    """Round an unsigned significand times a binary power to the nearest IEEE value, ties to even.
+
+    The significand and sign use uint32 for destinations through float32 and uint64 for float64,
+    with the sign at the top of that word. A tail smaller than half an input unit can only break a
+    midpoint when bits are discarded; its sign is relative to the magnitude.
+    """
+    limits = jnp.finfo(dtype)
+    mantissa = limits.nmant
+    bias = 1 - limits.minexp
+    least = limits.minexp - mantissa
+    special = 2 * bias + 1
+    width = max(32, limits.bits)
+    word = np.uint64 if width == 64 else np.uint32
+    infinity = word(special << mantissa)
     exponent = jnp.clip(exponent, -EXPONENT_REACH, EXPONENT_REACH)
-    last = (jnp.maximum(exponent + _bit_length(significand) - 24, -149) if last is None
-            else jnp.clip(last, -149, EXPONENT_REACH))
+    last = (jnp.maximum(exponent + _bit_length(significand) - (mantissa + 1), least) if last is None
+            else jnp.clip(last, least, EXPONENT_REACH))
     drop = last - exponent
-    shift = jnp.clip(drop, 1, 31).astype(jnp.uint32)
-    kept = jnp.where(drop <= 0, significand << jnp.clip(-drop, 0, 31).astype(jnp.uint32),
-                     jnp.where(drop <= 31, significand >> shift, np.uint32(0)))
-    rest = significand & ((np.uint32(1) << shift) - np.uint32(1))
-    half = np.uint32(1) << (shift - np.uint32(1))
-    odd = (kept & np.uint32(1)) == np.uint32(1)
-    up = (((drop >= 1) & (drop <= 31) & ((rest > half) | ((rest == half) & odd)))
-          | ((drop == 32) & (significand > np.uint32(1 << 31))))
-    kept = kept + up.astype(jnp.uint32)
-    # `kept` at its last place: a normal's 24 bits (its leading one carried into the exponent where rounding
-    # filled it, the largest binade's carry the infinity), a subnormal's fewer at the least normal's
-    # exponent, whose biased field the sum's carry sets; a last place past the largest binade's, infinity.
-    biased = last + 150
-    magnitude = jnp.where(biased >= 255, np.uint32(0x7F800000),
-                          (jnp.clip(biased, 1, 254).astype(jnp.uint32) << np.uint32(23)) + kept
-                          - np.uint32(1 << 23))
-    bits = sign | jnp.where(significand == 0, np.uint32(0), magnitude)
-    bits = jnp.where(nan, np.uint32(0x7FC00000), jnp.where(infinite, sign | np.uint32(0x7F800000), bits))
-    return jax.lax.bitcast_convert_type(bits, jnp.float32)
+    shift = jnp.clip(drop, 1, width - 1).astype(word)
+    kept = jnp.where(drop <= 0, significand << jnp.clip(-drop, 0, width - 1).astype(word),
+                     jnp.where(drop < width, significand >> shift, word(0)))
+    rest = significand & ((word(1) << shift) - word(1))
+    half = word(1) << (shift - word(1))
+    odd = (kept & word(1)) == word(1)
+    midpoint = (tail > 0) | ((tail == 0) & odd)
+    far_half = word(1 << (width - 1))
+    up = (((drop >= 1) & (drop < width) & ((rest > half) | ((rest == half) & midpoint)))
+          | ((drop == width) & ((significand > far_half) | ((significand == far_half) & (tail > 0)))))
+    kept = kept + up.astype(word)
+    # A rounded significand's carry becomes the next binade, including from subnormal to normal,
+    # or from the last finite binade to infinity.
+    biased = last + bias + mantissa
+    magnitude = jnp.where(biased >= special, infinity,
+                          (jnp.clip(biased, 1, special - 1).astype(word) << word(mantissa)) + kept
+                          - word(1 << mantissa))
+    if limits.bits != width:
+        sign = sign >> word(width - limits.bits)
+    bits = sign | jnp.where(significand == 0, word(0), magnitude)
+    bits = jnp.where(nan, word(quiet_nan_bits(dtype)), jnp.where(infinite, sign | infinity, bits))
+    return jax.lax.bitcast_convert_type(bits.astype(f"uint{limits.bits}"), dtype)
+
+
+def narrowed_float32(x: jax.Array) -> jax.Array:
+    """A float64 `x` rounded once to the nearest float32, ties to even, below the least normal on the
+    subnormal grid (`rounded_binary` on its bits), where a flushing platform's convert (XLA's CPU) drops a
+    subnormal to zero; past the largest finite an infinity, an infinity its own, a NaN a quiet one. The
+    narrowing is a linear map (`generation.linear_map`), as `widened_exactly`'s widening is: its tangent
+    the tangent narrowed alike, a cast's derivative (an NVFP4 tensor scale's at a float64 truth's width:
+    row 14083's review), its transpose the cotangent widened exactly (`widened_exactly`, whose transpose from
+    float64 to float32 is this narrowing), so every order of reverse mode rounds on the bits. It reads `x`
+    in x64 whatever x64 scope it is called in."""
+    from dew.nn.kernels.generation import linear_map
+
+    def apply(_, moving):
+        # Traced where JAX evaluates the map, which may lie outside its caller's x64 scope; a reduced or
+        # unreduced placement's each device's part (train 1455's review: no bit operation has its rule).
+        return _bitwise(_narrowed_bits, moving, wide=True)
+
+    def pullback(_, cotangent):
+        # The cotangent widened from its bits, a subnormal float32 one kept, which a flushing convert zeroes
+        # (train 1455's review), placed as it is, into float64 whatever scope a pullback runs in. A batch's
+        # cotangents each widened before they are summed, in float64 (no `summed_first`: two of 2^127 summed
+        # in float32 first were an infinity, not 2^128; train 1468's review).
+        with jax.enable_x64(new_val=True):
+            return widened_exactly(cotangent, jnp.float64)
+
+    # Outside x64 a float64 array asked for as float64 is converted to float32 first, whose bits the
+    # narrowing then reads as a float64's (train 1461's review: 1.0 made in x64 and narrowed after it, 0).
+    with jax.enable_x64(new_val=True):
+        x = jnp.asarray(x, jnp.float64)
+        narrowed = jax.typeof(x).update(dtype=jnp.dtype(jnp.float32), weak_type=False)
+        return linear_map(apply, pullback, (), x, out_aval=narrowed)
+
+
+def _narrowed_bits(x: jax.Array) -> jax.Array:
+    """`narrowed_float32`'s rounding of float64 `x` on its bits."""
+    _, sign, biased, fraction = raw_fields(x)
+    significand = fraction | jnp.where(biased > 0, np.uint64(1 << 52), np.uint64(0))
+    # Its 32 leading bits of 53 and whether any below them is set, which decides a tie alone.
+    top = (significand >> np.uint64(21)).astype(jnp.uint32)
+    tail = ((significand & np.uint64((1 << 21) - 1)) != 0).astype(jnp.int32)
+    exponent = jnp.maximum(biased.astype(jnp.int32), 1) - 1075 + 21
+    special = biased == 0x7FF
+    # A normal's leading bit is bit 31 of `top`, its last place 23 below it, or the least subnormal's (no
+    # float64 subnormal rounds to a nonzero float32): no search for it.
+    limits = jnp.finfo(jnp.float32)
+    last = jnp.maximum(exponent + 31 - limits.nmant, limits.minexp - limits.nmant)
+    return rounded_binary((sign >> np.uint64(32)).astype(jnp.uint32), top, exponent, jnp.float32, tail=tail,
+                          last=last, infinite=special & (fraction == 0), nan=special & (fraction != 0))
+
+
+def quiet_nan_bits(dtype: DTypeLike) -> int:
+    """The bits of `dtype`'s positive quiet NaN, an IEEE binary format: its exponent all ones and its
+    mantissa's leading bit alone (`0x7FC00000` for float32), the NaN a cast of one gives."""
+    limits = jnp.finfo(dtype)
+    return (((1 << limits.nexp) - 1) << limits.nmant) | (1 << (limits.nmant - 1))
+
+
+def quiet_nan(negative: jax.Array, dtype: DTypeLike) -> jax.Array:
+    """`dtype`'s quiet NaN (`quiet_nan_bits`) signed where `negative` holds, for each of its entries: the one
+    constructor of a signed NaN a stored decoder lands (a minifloat's NaN codes, a scale's, an MXFP8
+    block's); which NaN carries a sign is its caller's policy."""
+    limits = jnp.finfo(dtype)
+    word = jnp.dtype(f"uint{limits.bits}")
+    signs = jnp.asarray(negative).astype(word) << word.type(limits.bits - 1)
+    bits = word.type(quiet_nan_bits(dtype)) | signs
+    return jax.lax.bitcast_convert_type(bits, dtype)
 
 
 EXPONENT_REACH = 1 << 16
@@ -189,12 +400,13 @@ review: `last + 150` wrapped at 2^31 - 1, a minimal normal in place of an infini
 
 
 def _bit_length(x: jax.Array) -> jax.Array:
-    """The position of `x`'s leading one (uint32; 0 for a zero), int32, by halving searches of its bits: the
-    shifts and compares every kernel's lowering takes (a Triton kernel's has no count of leading zeros)."""
+    """Number of significant bits of an unsigned word (zero for zero), using only shifts and compares:
+    some kernel lowerings, including Triton, have no count of leading zeros."""
     length = jnp.zeros(x.shape, jnp.int32)
-    for width in (16, 8, 4, 2, 1):
-        high = (x >> np.uint32(width)) != 0
-        x = jnp.where(high, x >> np.uint32(width), x)
+    word = x.dtype.type
+    for width in ((32, 16, 8, 4, 2, 1) if x.dtype == jnp.uint64 else (16, 8, 4, 2, 1)):
+        high = (x >> word(width)) != 0
+        x = jnp.where(high, x >> word(width), x)
         length = length + jnp.where(high, width, 0).astype(jnp.int32)
     return length + (x != 0).astype(jnp.int32)
 
@@ -234,35 +446,54 @@ def widened_exactly(x: jax.typing.ArrayLike, dtype: DTypeLike) -> jax.Array:
 
     The widening is a linear map (`generation.linear_map`). Its transpose casts the cotangent back to `x`'s
     type (`cast_back`), so a product's linear map that widens its operands transposes it however JAX
-    reaches it. Its result is strongly typed, as an explicit conversion's is."""
+    reaches it; a float32's from float64 through the exact narrowing first (`narrowed_float32`, whose own
+    transpose is this widening), so every order of reverse mode rounds on the bits, a subnormal kept where a
+    flushing convert zeroed it (row 14083's review; train 1468's: one exact widening, the pair's). Its
+    result is strongly typed, as an explicit conversion's is."""
     if not isinstance(x, jax.Array | np.ndarray) or not _widens(jnp.dtype(x.dtype), jnp.dtype(dtype)):
         return jnp.asarray(x, dtype)
     # The destination as JAX resolves an explicit request (x64, or its explicit dtypes allowed without it).
     resolved = np.dtype(jax.eval_shape(lambda: jnp.zeros((), dtype)).dtype)
     if not _widens(jnp.dtype(x.dtype), resolved):
         return jnp.asarray(x, resolved)
+    # Put the linear rule *inside* the device map: a pending sum's cotangent has the dual placement,
+    # which JAX's linear transpose of a global custom map would compare to its primal placement.
+    return _bitwise(lambda part: _widened_array(part, resolved), jnp.asarray(x),
+                    wide=resolved == np.dtype(np.float64))
+
+
+def _widened_array(x: jax.Array, resolved: np.dtype) -> jax.Array:
     from dew.nn.kernels.generation import linear_map
 
-    x = jnp.asarray(x)
     source = jax.typeof(x)
 
     def apply(_, moving):
         # Traced where JAX evaluates the map, which may lie outside its caller's x64 scope (`float64_sum`'s).
-        with jax.enable_x64(new_val=True) if resolved == np.dtype(np.float64) else contextlib.nullcontext():
-            sharding = jax.typeof(moving).sharding
-            if isinstance(sharding, jax.sharding.NamedSharding) and (
-                    sharding.spec.reduced or sharding.spec.unreduced):
-                axes = frozenset(sharding.spec.reduced) | frozenset(sharding.spec.unreduced)
-                spec = sharding.spec.update(partitions=())
-                with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
-                    return jax.shard_map(
-                        lambda part: _widened_bits(part, resolved),
-                        mesh=sharding.mesh, in_specs=spec, out_specs=spec,
-                        axis_names=axes, check_vma=False)(moving)
+        with jax.enable_x64() if resolved == np.dtype(np.float64) else contextlib.nullcontext():
             return _widened_bits(moving, resolved)
+    exact = source.dtype == np.dtype(np.float32) and resolved == np.dtype(np.float64)
+
+    def pullback(_, cotangent):
+        return cast_back(narrowed_float32(cotangent) if exact else cotangent, source)
     # Its type strong, as an explicit conversion's: a weak one would yield to a strong float32 it meets.
-    return linear_map(apply, lambda _, cotangent: cast_back(cotangent, source), (), x,
-                      out_aval=source.update(dtype=resolved, weak_type=False), summed_first=True)
+    return linear_map(apply, pullback, (), x, out_aval=source.update(dtype=resolved, weak_type=False),
+                      summed_first=True)
+
+
+def _bitwise(fn, moving: jax.Array, *, wide: bool) -> jax.Array:
+    """`fn(moving)`, a map on its bits (`widened_exactly`'s, `narrowed_float32`'s), in x64 where `wide`
+    whatever x64 scope a map is traced in; over an Explicit placement holding reduced or unreduced axes,
+    each device's own part (`shard_map`), as no bit operation has a rule for them."""
+    with jax.enable_x64(new_val=True) if wide else contextlib.nullcontext():
+        sharding = jax.typeof(moving).sharding
+        if isinstance(sharding, jax.sharding.NamedSharding) and (
+                sharding.spec.reduced or sharding.spec.unreduced):
+            axes = frozenset(sharding.spec.reduced) | frozenset(sharding.spec.unreduced)
+            spec = sharding.spec.update(partitions=())
+            with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
+                return jax.shard_map(fn, mesh=sharding.mesh, in_specs=spec, out_specs=spec, axis_names=axes,
+                                     check_vma=False)(moving)
+        return fn(moving)
 
 
 def cast_back(cotangent: jax.Array, source: ShapedArray) -> jax.Array:
@@ -292,8 +523,17 @@ def _widens(source: np.dtype, target: np.dtype) -> bool:
 
 def _widened_bits(x: jax.Array, dtype: jnp.dtype) -> jax.Array:
     """`widened_exactly`'s map: a subnormal `x` placed in `dtype` from `float_bits`' reading, a normal one
-    converted."""
+    converted. Where every subnormal of `x`'s format is a normal number of `dtype` (float32's and fp16's in
+    float64, fp16's in float32), it is its fraction, an integer converted exactly, times the format's least
+    subnormal, a power of two `dtype` holds normally: no step of it a subnormal, which a flushing process
+    would drop, and a fifth of the operations of setting its bits (row 13308: 121 operations a sum's two
+    operands, 33k of a GLM-5 cell's 104k)."""
     source, target = jnp.finfo(x.dtype), jnp.finfo(dtype)
+    least = int(source.minexp) - int(source.nmant)
+    if least >= int(target.minexp):
+        _, sign, biased, fraction = raw_fields(x)
+        magnitude = fraction.astype(dtype) * np.asarray(2.0 ** least, dtype)
+        return jnp.where(biased == 0, jnp.where(sign != 0, -magnitude, magnitude), x.astype(dtype))
     word = jnp.dtype(f"uint{target.bits}")
     sign, biased, fraction, normalized, exponent = float_bits(x)
     normal = (((exponent + (1 << (target.nexp - 1)) - 1).astype(word) << word.type(target.nmant))

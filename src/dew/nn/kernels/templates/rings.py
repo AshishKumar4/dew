@@ -7,16 +7,18 @@ them). The families and walks that compose them are `mosaic`'s."""
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import jax
 from jax import lax, numpy as jnp
+from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew.nn import derivatives
 from dew.nn.kernels.templates import axes, swizzling
 
 Ref = state_types.AbstractRef | state_types.TransformedRef
@@ -224,13 +226,19 @@ def _lead(group: dict) -> "Ring":
     return next(iter(group.values()))
 
 
-def loads(rings: dict, counter, active, steps, views: dict, tile, done) -> None:
-    """A producer's loads of one persistent tile (`persistent.tiled`'s visit): each of its steps' blocks
-    into its stream's ring at the step the rings are at (`counter`), none where it streams nothing; a ring
-    whose views read memory to address a step (`reads_ahead`) given the next step's view (`Ahead`), so it
-    reads that step's addresses under this one's copies (an emulated B200's gathered kernel gradient waited
-    805 cycles of its load warps' 1,700-1,900 a step for its table entries, its slot's release 72: em7x-3)."""
-    del tile, done
+def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None) -> None:
+    """A producer's loads of one persistent tile (`persistent.tiled`'s visit of its `Scheduled`): its once
+    streams' blocks first (`Scheduled.once`), each into its one-deep ring at the tile's turn (`done`, the
+    active tiles before it), then each of its steps' blocks into its stream's ring at the step the rings are
+    at (`counter`), none where it streams nothing; a ring whose views read memory to address a step
+    (`reads_ahead`) given the next step's view (`Ahead`), so it reads that step's addresses under this one's
+    copies (an emulated B200's gathered kernel gradient waited 805 cycles of its load warps' 1,700-1,900 a
+    step for its table entries, its slot's release 72: em7x-3). A tile's once blocks load before its steps':
+    its consumers wait for them before their first step, and a once slot is free once every consumer has
+    walked the tile before."""
+    active, steps, views = scheduled.active, scheduled.steps, scheduled.views
+    if once:
+        pl.when(active)(lambda: loaded_once(once, scheduled.once, done))
     walked = jnp.where(active, steps, 0)
 
     @pl.loop(0, walked)
@@ -254,19 +262,32 @@ def loads(rings: dict, counter, active, steps, views: dict, tile, done) -> None:
                    lambda name, ring: ring.viewed(fixed[name], step), ahead)
 
 
-def loaded_once(rings: dict, views: dict) -> None:
+def loaded_once(rings: dict, views: Mapping, counter=0) -> None:
     """A producer's loads of a walk's once streams (`Walk.once`): each its block, which every step reads,
-    into its one-deep ring's slot."""
-    for name, ring in rings.items():
-        ring.load(ring.turn(0), ring.viewed(views[name], 0))
+    into its one-deep ring's slot at `counter` (a persistent tile's turn, `loads`; a walk's one, 0), a barrier
+    pair at a time (`stepped_in`: a joined pair's slot freed once, the review of K01-87)."""
+    stepped_in(rings, lambda name, ring: ring.turn(counter), lambda name, ring: ring.viewed(views[name], 0))
+
+
+def released_once(rings: dict, counter) -> None:
+    """A walk's once streams' slots at `counter` given back after its last step (`loaded_once`'s), once a
+    barrier pair (`released`: a joined pair's one release barrier arrived at once, the review of K01-87)."""
+    if rings:
+        released(rings, next(iter(rings.values())).turn(counter))
+
+
+stream_index = derivatives.marked(derivatives.Streamed(), lambda index: index)
+"""A producer's streamed step's index through its mark (`derivatives.Streamed`), the identity inlined as it
+lowers: what a count of its work reads as one step of the stream its consumers share (`streamed`)."""
 
 
 def streamed(rings: tuple, views, lo, hi, *, counted=0) -> None:
     """A producer's loads of steps `lo` to `hi` into `rings`, each ring's step counted from `lo`, `counted`
     turns past the ring's first (a walk of the same steps again, its rotation continuing), and loaded from
-    its view of `views(step)`, then each ring drained."""
+    its view of `views(step)`, then each ring drained; each step marked (`stream_index`)."""
     @pl.loop(lo, hi)
     def _(index):
+        index = stream_index(index)
         given = dict(zip(_keyed(rings), views(index), strict=True))
         stepped_in(_keyed(rings), lambda key, ring: ring.turn(index - lo + counted),
                    lambda key, ring: given[key])
@@ -458,12 +479,17 @@ class Ring:
         row by its address (a 128-byte-aligned row swizzled as the pattern's row it lies at), so it lands as
         its tile's row."""
         rows, smem = piece.shape[0], self.smem
-        cells = piece_cells(self.block, smem.dtype, swizzling.swizzle_of(smem), rows)
-        if cells is None or not isinstance(smem, state_types.TransformedRef):
+        swizzle = swizzling.swizzle_of(smem)
+        cells = piece_cells(self.block, smem.dtype, swizzle, rows)
+        if cells is None:
             return [(piece, smem.at[slot, pl.ds(start, rows)])]
-        unswizzled = next(transform for transform in smem.transforms
-                          if isinstance(transform, plgpu_core.UnswizzleRef))
-        physical, width = state_types.TransformedRef(smem.ref, (unswizzled,)), cells[0]
+        # Copied whole, the piece would make one arrival of the copies its barrier counts (`piece_copies`),
+        # and slice its slot's tiles.
+        if (physical := _physical(smem)) is None:
+            raise NotImplementedError(f"a piece of {rows} rows copied into a slot staged at {swizzle} bytes "
+                                      f"is copied a tile's row at a time, which a ref that states no staging "
+                                      f"(JAX 0.12.1's) gives no physical view to address")
+        width = cells[0]
         return [(piece.at[pl.ds(row, 1), pl.ds(column * width, width)],
                  physical.at[slot, (start + row) // swizzling.TILE_ROWS, column,
                              pl.ds((start + row) % swizzling.TILE_ROWS, 1)])
@@ -485,6 +511,17 @@ class Ring:
     def release(self, turn: Turn) -> None:
         """A consumer's release of `turn`'s slot, whose reads (and MMAs) are done."""
         plgpu.barrier_arrive(self.consumed.at[opaque(turn.slot)])
+
+
+def _physical(smem) -> state_types.TransformedRef | None:
+    """`smem`'s rows as they lie (`Ring.parts`): unswizzled through the staging the ref states itself (JAX
+    0.12.0's), over its base, the physical buffer, its tiles not undone; None for a ref that states none (JAX
+    0.12.1's, its staging noted apart, `swizzling.staging_of`), which gives no physical view to address."""
+    if not isinstance(smem, state_types.TransformedRef):
+        return None
+    unswizzled = next((transform for transform in smem.transforms
+                       if isinstance(transform, plgpu_core.UnswizzleRef)), None)
+    return None if unswizzled is None else state_types.TransformedRef(smem.ref, (unswizzled,))
 
 
 def piece_cells(block: tuple, dtype, swizzle: int | None, rows: int
@@ -675,7 +712,13 @@ class Slots:
     sooner (a slot its last product has read). A stream the walk reads a step `ahead` the step reads through
     the next step's slot (`following`, where `more` steps follow in its range): its own slot was acquired by
     the step before it, or by itself where it is its range's `first` (`opened`), and it gives that slot
-    back as any other."""
+    back as any other.
+
+    A slot is held from a read in the step's own trace, which every read after it is within. One read first
+    in a trace inside it (a branch's, a loop body's) is acquired there and not held: its wait passes none of
+    the step's reads outside it, and its slot's index is a value of that trace alone, which a read past it
+    would carry out of its trace (an sm120 attention backward's branch did, and its kernel failed to lower,
+    row 13106). A read after it acquires again, and a wait again for the same turn returns at once."""
 
     def __init__(self, rings: dict[str, Ring], turn: Turn, ahead: tuple[str, ...] = (), *, more=False,
                  first=True):
@@ -685,16 +728,20 @@ class Slots:
         # Each stream's barrier pair's streams (`held_together`): one wait and one release a step for them.
         self._together = {name: tuple(group) for group in held_together(rings) for name in group}
         self._ahead, self.more, self.first = ahead, more, first
+        self._trace = jax_core.find_top_trace(())
 
     def __getitem__(self, name: str):
         if name in self._ahead:
             raise ValueError(f"{name}'s slot is read a step ahead: the step before read it (`following`), or "
                              "the range's first step reads its own (`opened`)")
-        if name not in self._held:
-            ring = self._rings[name]
-            awaited = any(other in self._held for other in self._together[name])
-            self._held[name] = ring.slot(self._turn) if awaited else ring.acquire(self._turn)
-        return self._held[name]
+        if name in self._held:
+            return self._held[name]
+        ring = self._rings[name]
+        awaited = any(other in self._held for other in self._together[name])
+        slot = ring.slot(self._turn) if awaited else ring.acquire(self._turn)
+        if jax_core.find_top_trace(()) is self._trace:
+            self._held[name] = slot
+        return slot
 
     def opened(self, name: str):
         """Stream `name`'s own slot where the walk reads it ahead and no step before this one did: the range's
@@ -733,11 +780,9 @@ class Slots:
         self.acquire_all()
 
     def acquire_all(self) -> None:
-        """Every slot the step has not read acquired in the step's own trace: a slot first acquired inside a
-        loop's body (a rolled `lax.fori_loop`) is kept by its first read, which would carry that body's slot
-        index past it, a scalar the kernel then takes as an input (the Mosaic GPU lowering fails on it); a
-        step that reads its slots in a loop acquires them before it. A stream read ahead is not its own to
-        acquire."""
+        """Every slot the step has not read acquired in the step's own trace, so its reads inside a loop's
+        body (a rolled `lax.fori_loop`) or a branch take the step's slot: a read first made there acquires
+        within it, a wait each trip of the loop. A stream read ahead is not its own to acquire."""
         for name in self._rings:
             if name not in self._ahead:
                 self[name]

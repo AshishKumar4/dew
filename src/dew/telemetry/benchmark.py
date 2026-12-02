@@ -20,21 +20,28 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import dataclasses
+import functools
 import html
 import math
 import os
+import re
+import runpy
 import select
 import statistics
 import threading
 import time
+import uuid
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
-from typing import ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+if TYPE_CHECKING:
+    from dew.telemetry import hlo
 
 
 @dataclasses.dataclass(frozen=True)
@@ -205,7 +212,11 @@ H100's 50 MB, a B200's 126 MB), so a read of them leaves none of a timed call's 
 
 
 def eviction() -> jax.Array:
-    """The buffer an eviction reads: `EVICTION_BYTES` of zeros, on the default device."""
+    """The buffer an eviction reads: `EVICTION_BYTES` of zeros, on the default device; on a TPU none (an
+    empty buffer): an eviction empties a GPU's L2, and Dew states no TPU cache a call's operands stay warm in
+    between its runs, so a TPU's call runs as it is (`behind`)."""
+    if jax.default_backend() == "tpu":
+        return jnp.zeros(0, jnp.float32)
     return jnp.zeros(EVICTION_BYTES // 4, jnp.float32)
 
 
@@ -241,6 +252,8 @@ def behind(call: Callable) -> Callable:
     cache times this program and leaves the read's kernel out (`DeviceTime.behind`): CUPTI reads a call
     after an untimed run of it, which refills a cache an eviction run before the call emptied."""
     def run(evicting, args):
+        if not evicting.size:  # a TPU's (`eviction`)
+            return evicting, call(*args)
         evicted, args = jax.lax.optimization_barrier((evicting_read(evicting), args))
         return evicted, call(*args)
     return run
@@ -267,6 +280,14 @@ loads into a timing worker beside any tree's Dew (tools/timing.py's `instrument`
 program's options read too (`options_of`)."""
 
 
+@functools.cache
+def _lexer() -> dict:
+    """Dew's XLA flag lexer (src/dew/_xla_flags.py) beside this file, its names as running it leaves them
+    (`runpy.run_path`): the instrument loads by its path into an arm's process, whose Dew may be a checkout
+    that states none (row 12063)."""
+    return runpy.run_path(str(Path(__file__).resolve().parents[1] / "_xla_flags.py"))
+
+
 def options_of(flags: str) -> dict[str, str]:
     """The XLA options `flags`, in XLA_FLAGS' form, name: a program compiled with them runs as a process
     given them does (`UNGRAPHED_FLAG`'s, `dew.nn.kernels.options.UNGRAPHED_OPTIONS`)."""
@@ -281,10 +302,10 @@ def graphs() -> bool:
     a checkout that states none of its own reader (row 12063: an older baseline raised ImportError)."""
     name = UNGRAPHED_FLAG.removesuffix("=")
     kinds: set[str] | None = None
-    for token in os.environ.get("XLA_FLAGS", "").split():
-        named, _, value = token.partition("=")
+    for named, span in _lexer()["spans"](os.environ.get("XLA_FLAGS", "")):
         if named != name:
             continue
+        value = _lexer()["value"](named, span)
         listed = [kind.strip().upper() for kind in value.split(",") if kind.strip()]
         if not (listed and all(kind[0] in "+-" for kind in listed)):
             kinds = set(listed)
@@ -385,12 +406,303 @@ def _nothing() -> None:
     """A call that launches no kernel, which a session's finalizing read runs (`DeviceTime._detach`)."""
 
 
+class CaptureHeld(CuptiHeld):
+    """The profiler's one capture is another's (a run's `jax.profiler` trace), so a TPU's call is read
+    nowhere (`TpuTime`): a TPU's `CuptiHeld`, which the kernel tuner and a benchmark take alike."""
+
+
+class AmbiguousCapture(NoKernels):
+    """A TPU call whose ops a capture does not tell apart (`tpu_ops`): its program ran more than once while
+    it ran, or which program or devices it ran on cannot be named. It times nothing, as a call of no kernel
+    does (`NoKernels`)."""
+
+
+def tpu_ops(directory: str | Path, devices: Iterable[int], module: str, *, annotation: str,
+            instructions: Mapping[str, str]) -> tuple[KernelTime, ...]:
+    """The ops one call of the program `module` names ran on the TPU `devices` (their ids), as the newest
+    capture under `directory` holds them (`dew.telemetry.trace.device_events`): its one run on each device
+    (an `XLA Modules` event of its name, `jit_run` or `jit_run(7)`, a TPU's run naming its program so), the
+    one the host enqueued within the call's `annotation` (`trace.enqueued`: its run id, which no identity of
+    an executable JAX states gives, M-FS-102, and a same-named executable's run does not carry), and
+    every op within that run's span on the device's `XLA Ops` line, each its device milliseconds. A TPU core
+    runs one program at a time, so the ops inside a run's span are its own: a v5e's XProf names a run's
+    program in its name alone and its ops state none (M-FS-90); a run stating its program by stat takes the
+    ops stating it, no host transfer. Either way, each op inside the run is read as the instruction of the
+    call's module it names (`instructions`, each instruction's opcode by name as it runs, `_opcodes`: a
+    generic async op's its wrapped op's; an op's name the instruction's, or its HLO text, `%name = ...`,
+    `_opcode_of`): one no instruction of the module names is
+    another's, refused (`AmbiguousCapture`), and a run of ops that move data alone (`trace.moves_only`:
+    copies, infeeds, outfeeds and collectives that reduce nothing, async or not) times no kernel of the
+    call's (`NoKernels`), never scored as its kernels' time. A capture whose runs name no program, or not
+    one program on every device, or where another program's run overlaps the call's on a device, or an op
+    inside it states another program, is refused (`AmbiguousCapture`). A run its call did not enqueue is no
+    run of the call's, whatever its name, so none stands in for one the capture lacks; two runs the call
+    enqueued on one device, or another run overlapping the call's, are ambiguous (`AmbiguousCapture`). The
+    call ran on every one of `devices`, so a capture holding no run of it, or no op of its run, on any one
+    of them holds part of the call and is refused (`NoKernels`), never read as the whole."""
+    from dew.telemetry import trace
+
+    # One read of the capture: its runs, its ops and the host's enqueues, each a view of it.
+    capture = trace.newest(directory)
+    modules, _ = trace.planes_of(capture, "XLA Modules")
+    own = re.compile(re.escape(module) + r"(\.\d+)?(\((\d+)\))?")
+    launched = trace.enqueued(capture, annotation)
+    runs = {device: [run for run in modules.get(f"/device:TPU:{device}", [])
+                     if own.fullmatch(run.name) and trace.run_of(run) in launched.get(device, ())]
+            for device in sorted(set(devices))}
+    if not runs:
+        raise NoKernels(f"a call of {module} names no TPU its run is read on")
+    if missing := [device for device, each in runs.items() if not each]:
+        raise NoKernels(f"the capture under {directory} holds no run of {module} on TPU {missing} of the "
+                        f"call's {sorted(runs)}")
+    if any(len(each) > 1 for each in runs.values()):
+        raise AmbiguousCapture(f"the capture under {directory} holds {module} run more than once on a device "
+                               f"of TPU {sorted(runs)}, which no one call's own are told apart from")
+    programs = {device: trace.program_of(run) or (found[3] if (found := own.fullmatch(run.name)) else None)
+                for device, (run,) in runs.items()}
+    if None in programs.values() or len(set(programs.values())) > 1:
+        raise AmbiguousCapture(f"{module}'s runs under {directory} name programs {programs}, not the one "
+                               "program one call runs on each of its devices")
+    planes, _ = trace.planes_of(capture)
+    timed = []
+    for device, (run,) in runs.items():
+        plane = f"/device:TPU:{device}"
+        if beside := [other.name for other in modules[plane]
+                      if other is not run and other.start_ns < run.end_ns and run.start_ns < other.end_ns]:
+            raise AmbiguousCapture(f"{module}'s run under {directory} overlaps {beside} on TPU {device}, so "
+                                   "the ops within it are not told apart")
+        within = [op for op in planes.get(plane, [])
+                  if run.start_ns <= op.start_ns and op.end_ns <= run.end_ns]
+        if foreign := [op.name for op in within if trace.program_of(op) not in (None, programs[device])]:
+            raise AmbiguousCapture(f"{module}'s run under {directory} holds ops {foreign} of another program "
+                                   f"on TPU {device}")
+        # A run stating its program by stat has ops stating it too, a host transfer none; a v5e's names it in
+        # its name alone, its ops none, each op within its span its own, as the instruction it names.
+        stated = trace.program_of(run) is not None
+        inside = [op for op in within if not stated or trace.program_of(op) == programs[device]]
+        if not inside:
+            raise NoKernels(f"{module}'s run under {directory} holds no op on TPU {device} of the call's "
+                            f"{sorted(runs)}")
+        # Each op the instruction it names, whichever way its run states its program (row 14120: a run of
+        # ops stating it by stat was timed whole, transfers alone among them).
+        named = [_opcode_of(op.name, instructions) for op in inside]
+        opcodes = [opcode for opcode in named if opcode is not None]
+        if len(opcodes) < len(named):
+            unnamed = [op.name for op, opcode in zip(inside, named, strict=True) if opcode is None]
+            raise AmbiguousCapture(f"{module}'s run under {directory} holds ops on TPU {device} no "
+                                   f"instruction of its module names: {unnamed}")
+        if all(trace.moves_only(opcode) for opcode in opcodes):
+            raise NoKernels(f"{module}'s run under {directory} holds transfers alone on TPU {device}: "
+                            f"{[op.name for op in inside]}")
+        timed += [KernelTime(op.name, op.duration_ns / 1e6) for op in inside]
+    return tuple(timed)
+
+
+def _opcode_of(op: str, instructions: Mapping[str, str]) -> str | None:
+    """The opcode of the instruction of `instructions` (opcodes by name) a TPU op's name states: the name
+    whole, or, where it is an instruction's HLO text (`%name = ...`, a v5e's XProf's), the name it assigns;
+    None for any other label, though its first word name an instruction."""
+    if op in instructions:
+        return instructions[op]
+    assigned = HLO_ASSIGNMENT.match(op)
+    return instructions.get(assigned.group(1)) if assigned else None
+
+
+HLO_ASSIGNMENT = re.compile(r"%([^\s=]+) = ")
+"""An HLO instruction's text, its name assigned (`%name = ...`)."""
+
+
+class TpuTime:
+    """The device time of each TPU call `device_time`'s session reads, as `DeviceTime` reads a GPU's: the
+    ops its program ran on its devices in its one run, as one profiler capture of the call holds them
+    (`tpu_ops`, through Dew's one reading of a capture), each its duration on the device, which no host
+    dispatch enters. The call runs once untimed before it, warm as CUPTI reads a GPU's; a capture starts and
+    stops a call, a second or so a read. A TPU's call runs unevicted (`eviction`). A call is a compiled
+    program called with its dynamic operands, or the one Dew's `OuterProgram` runs (`_program_of`), whose
+    module names its runs, read once for a program read again in turn (the tuner's repeats of one config),
+    its run the one its call enqueued
+    within an annotation of its own (`tpu_ops`' `annotation`); a call of another kind, or whose devices its
+    arrays do not name, is refused (`AmbiguousCapture`)."""
+
+    def __init__(self):
+        # The last program read and its module's name: no earlier program held past its reads.
+        self._named: tuple[jax.stages.Compiled, str, dict[str, str]] | None = None
+
+    def kernels(self, fn: Callable, *args, evicted: bool = False) -> tuple[KernelTime, ...]:
+        """The ops one call of `fn(*args)` ran (`tpu_ops`); `evicted` is a GPU's (`DeviceTime.kernels`), whose
+        L2 a TPU has none of."""
+        del evicted
+        return self._read(fn, *args)
+
+    def behind(self, program: Callable, evicting: jax.Array, *args) -> tuple[KernelTime, ...]:
+        """The ops of one call of `program`, compiled by its caller to run behind `evicting` (`behind`, which
+        a TPU's empty eviction leaves out), called as `DeviceTime.behind` calls it, its arguments one
+        tuple."""
+        return self._read(program, evicting, args)
+
+    def seconds(self, fn: Callable, *args, evicted: bool = False) -> float:
+        """One call's device seconds, its ops' summed (`kernels`)."""
+        return sum(op.milliseconds for op in self.kernels(fn, *args, evicted=evicted)) / 1e3
+
+    def _read(self, fn: Callable, *args) -> tuple[KernelTime, ...]:
+        """One capture of `fn(*args)` after an untimed call, by Dew's profiler (`dew.telemetry.profile
+        .Profiler`: no reports and no HLO, its trace alone read), on the devices the untimed call's output
+        is on (its arguments' where it holds no array), its program named by its module."""
+        import tempfile
+
+        from dew.telemetry.profile import CaptureOptions, Profiler
+
+        program, call = _program_of(fn, args)
+        if self._named is None or self._named[0] is not program:
+            self._named = (program, *_module_of(program))
+        module, instructions = self._named[1:]
+        warm = jax.block_until_ready(call())
+        devices = (_devices_of(warm) or _devices_of(args))
+        if not devices:
+            raise AmbiguousCapture(f"{fn}'s call names no device its arrays are on, so its ops are not told "
+                                   "apart from another device's")
+        with tempfile.TemporaryDirectory() as directory:
+            options = CaptureOptions().profile_options()
+            # Its trace alone read: no live executable's HLO exported beside it.
+            options.enable_hlo_proto = False
+            profiler = Profiler(directory, options=options, reports=False)
+            try:
+                profiler.start()
+            except RuntimeError as error:
+                raise CaptureHeld(str(error)) from error
+            # The call's enqueue named apart from any other's in the capture (`tpu_ops`' `annotation`).
+            annotation = f"dew.tpu_read.{uuid.uuid4().hex}"
+            try:
+                with profiler.region(annotation):
+                    jax.block_until_ready(call())
+            finally:
+                profiler.stop()
+            (capture,) = profiler.captures
+            return tpu_ops(capture, devices, module, annotation=annotation, instructions=instructions)
+
+
+def _devices_of(tree) -> set[int]:
+    """The ids of the devices the arrays of `tree` are on."""
+    return {device.id for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.Array)
+            for device in leaf.devices()}
+
+
+def _program_of[R](fn: Callable[..., R], args: tuple) -> tuple[jax.stages.Compiled, Callable[[], R]]:
+    """The one executable a TPU call of `fn(*args)` is timed as, and the call that runs it, so the program its
+    module names is the one that runs: `fn` itself, compiled (`jax.stages.Compiled`, the kernel tuner's),
+    called with its dynamic operands; or the executable Dew's `OuterProgram` `fn` runs for `args`
+    (`OuterProgram.resolved`), called on their dynamic part as its own call is (`OuterProgram.invoked`;
+    row 14249: tools/benchmark_recurrence.py's jax arms on a TPU). Any other callable is refused
+    (`AmbiguousCapture`): a jitted function's call may run no program (under `jax.disable_jit`), and its
+    compile takes other operands than its call (static arguments)."""
+    from dew.nn.kernels.options import OuterProgram
+
+    if isinstance(fn, jax.stages.Compiled):
+        return fn, lambda: fn(*args)
+    if isinstance(fn, OuterProgram):
+        if jax.config.jax_disable_jit:
+            # Its call runs its Python body, no program a capture names.
+            raise AmbiguousCapture(f"{fn} runs no program with JIT disabled, so no TPU run of it is timed")
+        # The executable its call runs and the operands it takes, its static arguments dropped as its own
+        # call drops them (`OuterProgram.resolved`; row 14273).
+        executable, dynamic, named = fn.resolved(*args)
+        return executable, lambda: fn.invoked(executable, args, {}, *dynamic, **named)
+    raise AmbiguousCapture(f"{fn} is no compiled program: a TPU call is timed as one (`jax.stages.Compiled`, "
+                           "or the executable an `OuterProgram` runs), called with its dynamic operands")
+
+
+def _module_of(program: jax.stages.Compiled) -> tuple[str, dict[str, str]]:
+    """The module name `program`'s runs carry in a TPU capture (`tpu_ops`), its executable's module's own
+    (`instrumentation.hlo_module`, read typed, never printed), and each of its instructions' opcodes by name
+    (`dew.telemetry.hlo.instructions`), which its ops name."""
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import hlo_module
+
+    module = hlo_module(program)
+    if module is None:
+        raise AmbiguousCapture(f"{program} holds no module")
+    return module.name, _opcodes(list(hlo.instructions(module)))
+
+
+def _opcodes(instructions: Sequence[hlo.Instruction]) -> dict[str, str]:
+    """Each instruction's opcode by its name as it runs: a generic async op's (`async-start`, `async-update`
+    or `async-done`, over a computation holding the op itself, as XLA wraps some collectives,
+    `trace.COLLECTIVES`) its wrapped op's, as `<op>-start` or `<op>-done`: the root of the computation it
+    calls, as XLA reads it first, else, an update's or a done's that names none, the op of the async
+    instruction whose handle it reads (`_Handles`: through tuples, their elements and a loop's state, a
+    handle a loop carries); so a run of a generic async all-to-all is the transfer it is
+    (`trace.moves_only`). Every other its own."""
+    handles = _Handles(instructions)
+
+    def wrapped(each: hlo.Instruction) -> str | None:
+        if each.opcode not in _ASYNC:
+            return None
+        roots = handles.roots
+        if (own := next((roots[called] for called in each.called if called in roots), None)) is not None:
+            return own.opcode
+        producer = handles.made(each.operands[0]) if each.opcode != "async-start" and each.operands else None
+        return None if producer is None else wrapped(producer)
+
+    found = {}
+    for each in instructions:
+        op = wrapped(each)
+        found[each.name] = (each.opcode if op is None
+                            else f"{op}-start" if each.opcode == "async-start" else f"{op}-done")
+    return found
+
+
+class _Handles:
+    """Where a module's values come from (`made`), read through the instructions that only move them, as
+    XLA's own async-chain reader follows them (`HloAsyncInstruction`'s): a tuple's elements, an element
+    taken from one (`get-tuple-element`), a copy and an optimization barrier of a value (`_FORWARDING`), a
+    while loop's state, its body's parameter its initial state and its result its body's root: the async
+    instruction an `async-done`'s handle is, however a loop carries it there. Each computation's root by its
+    name (`roots`), which a callee's op is read from too (`_opcodes`)."""
+
+    def __init__(self, instructions: Sequence[hlo.Instruction]):
+        self.named = {each.name: each for each in instructions}
+        self.roots = {each.computation: each for each in instructions if each.root}
+        # Each while loop's body by the loop running it (`HloInstruction::while_body`, its first callee).
+        self.loops = {each.called[0]: each for each in instructions if each.opcode == "while" and each.called}
+
+    def made(self, name: str, path: tuple[int, ...] = ()) -> hlo.Instruction | None:
+        """The instruction whose result `name` is, at its tuple elements' `path` (each a tuple index), or
+        None where no instruction that only moves values leads to one."""
+        for _ in range(len(self.named) + 1):
+            each = self.named.get(name)
+            if each is None:
+                return None
+            if each.opcode == "get-tuple-element" and each.operands:
+                name, path = each.operands[0], (each.proto.tuple_index, *path)
+            elif each.opcode == "tuple" and path and path[0] < len(each.operands):
+                name, path = each.operands[path[0]], path[1:]
+            elif each.opcode in _FORWARDING and each.operands:
+                name = each.operands[0]
+            elif each.opcode == "while" and each.called and each.called[0] in self.roots:
+                name = self.roots[each.called[0]].name
+            elif each.opcode == "parameter" and each.computation in self.loops:
+                name = self.loops[each.computation].operands[0]
+            else:
+                return each if not path else None
+        return None
+
+
+_FORWARDING = ("copy", "opt-barrier")
+"""The instructions whose result is their one operand, element for element (`_Handles.made`)."""
+
+_ASYNC = ("async-start", "async-update", "async-done")
+"""XLA's generic async ops, each over a computation holding the op it runs (`_opcodes`)."""
+
+
 @contextlib.contextmanager
-def device_time() -> Iterator[DeviceTime]:
-    """A session of GPU device timing (`DeviceTime`): CUPTI subscribed for each call it reads and
+def device_time() -> Iterator[DeviceTime | TpuTime]:
+    """A session of device timing: on a GPU `DeviceTime`, CUPTI subscribed for each call it reads and
     detached from the process when it ends, however it ends, so a profile capture or Nsight can
-    subscribe after. CUPTI takes one subscriber; where another holds it, a read raises `CuptiHeld`.
-    Dew's one reader of CUPTI (Mosaic GPU's profiler's `Cupti`)."""
+    subscribe after (CUPTI takes one subscriber; where another holds it, a read raises `CuptiHeld`), Dew's
+    one reader of CUPTI (Mosaic GPU's profiler's `Cupti`); on a TPU `TpuTime`, a capture a call."""
+    if jax.default_backend() == "tpu":
+        yield TpuTime()
+        return
     from jax.experimental.mosaic.gpu import profiler
 
     session = DeviceTime(profiler.Cupti(finalize=False))

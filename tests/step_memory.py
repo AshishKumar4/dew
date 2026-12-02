@@ -32,13 +32,13 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
     them (`chosen(narrow_copies='off')`): what its buffers hold beside its arguments at its peak, as XLA's
     heap simulation states it (`AheadOfTime.live_bytes`), its temporaries' one allocation (that, with the
     room their packing takes), its arguments and outputs; what its forward saves for its reverse
-    (`saved_residuals`, its arguments aside: each block's input, the residual stream and any state a block
+    (`model_support.saved_past_arguments`: each block's input, the residual stream and any state a block
     passes the next), a device's share of its rows; and its gradients' bytes as the update reads them, each
     parameter's shard where the layout places it (`Layout.shardings`) in the dtype its gradient takes (its
     narrow copy's, `narrowed_paths`, or its own), which a step whose update runs after its backward holds
     until the update reads them. Its fields beyond the defaults are test_mixers' (`KIND_FIELDS`), but its
     heads' width the model's (`MIXER_HEAD`), a QSA indexer's turned by the layer's rotary."""
-    from jax._src.ad_checkpoint import saved_residuals
+    from model_support import saved_past_arguments
     from test_mixers import KIND_FIELDS
     from token_support import token_rows
 
@@ -76,7 +76,11 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
         return jnp.sum(jnp.asarray(model.apply({"params": params, **constants}, tokens), jnp.float32))
 
     constants = {key: value for key, value in variables.items() if key != "params"}
-    with generation.assumed("sm90"), nn.logical_axis_rules(DEFAULT_RULES):
+    # Traced for the GPU the step was compiled for (`AheadOfTime.target`: the generation's at the memory its
+    # compile-only devices state, any GPU of it, `portable`), whose derivations and launches the step's trace
+    # keyed: the generation's canonical target (an H100 of 80 GB) built each of them again (rows 6766, PF03:
+    # twelve derivations, about 8 s of a sparse case).
+    with generation.assumed(ahead.target or "sm90", portable=True), nn.logical_axis_rules(DEFAULT_RULES):
         # The model traced once, its program replayed for both reads: what its backward saves and what
         # it casts narrower (a decoder's trace is seconds of a case, rows 6766 on).
         closed = jax.make_jaxpr(loss)(variables["params"], constants, tokens)
@@ -86,8 +90,7 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
                                        *jax.tree.leaves((params, constants, tokens)))[0]
 
         saved = sum(aval.size * aval.dtype.itemsize
-                    for aval, source in saved_residuals(replayed, variables["params"], constants, tokens)
-                    if not source.startswith("from the argument"))
+                    for aval in saved_past_arguments(replayed, variables["params"], constants, tokens))
         paths = program_reads(closed, variables["params"]).casts if copies else {}
     placement = STEP_LAYOUT.shardings(trainer.device_mesh, {"params": variables["params"]})["params"]
     leaves = jax.tree_util.tree_leaves_with_path(variables["params"])

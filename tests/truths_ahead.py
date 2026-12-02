@@ -35,11 +35,13 @@ import hashlib
 import inspect
 import io
 import json
+import linecache
 import logging
 import os
 import pickle
 import shutil
 import types
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,12 @@ import numpy as np
 from store_wire import COMPILED, SITE_IN_PROGRESS
 from tier_wire import UNPREPARED, PastCap
 from tool_support import load
+
+
+class SiteCollision(ValueError):
+    """A second check-1 site of one label in one store of compiled truths (`CompiledTruths.compile_site`),
+    which would replace the first's programs, so a run read either site's as the other's: a test defect,
+    refused where its prepare meets it, never deferred to the run (`gpu_flow._deferred`, row 13030)."""
 
 
 class MissingTruth(AssertionError):
@@ -164,6 +172,15 @@ class CompiledTruths:
             # Stopped by its cap between draws (`tier_wire.stop_past_cap`): untried, its run prepares it.
             self.tried.difference_update(labels)
             raise
+        except BaseException as error:
+            # The innermost site an error escapes names it (`stopped_in`), whatever outer site it escapes too:
+            # its label kept with the innermost entry of the traceback it escaped with, which stays in its
+            # traceback on its way out (each frame it leaves prepended); an error caught and raised again with
+            # a traceback of its own holds that entry no more.
+            held = getattr(error, SITE_OF_ERROR, None)
+            if held is None or not _within(held[1], error.__traceback__):
+                setattr(error, SITE_OF_ERROR, (labels[0], _innermost(error.__traceback__)))
+            raise
         self.done.update(labels)
 
     def judged_its_zeros(self, error: BaseException, before: frozenset[str] = frozenset()) -> bool:
@@ -204,13 +221,13 @@ class CompiledTruths:
         stored = json.loads(site.read_text())
         return stored.get("at_run") if stored["stamp"] == self.stamp else None
 
-    def unprepared(self, why: str, record: str = UNPREPARED) -> None:
+    def unprepared(self, why: str, record: str = UNPREPARED, *, site: str) -> None:
         """Records in the store that its test ran a site, or an arm, unprepared (`unprepared`), where in its
-        file this process stands; under `AT_RUN`, that its run compiled it on its GPU as its prepare
-        declared."""
+        file this process stands, and which (`site`: its Check 1 label, an arm's role beside it); under
+        `AT_RUN`, that its run compiled it on its GPU as its prepare declared."""
         test = os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0]
         unprepared(self.directory, test, [(frame.filename, frame.lineno) for frame in inspect.stack(0)], why,
-                   record)
+                   record, site=site)
 
     def device(self):
         """A device of the ones the store's programs compute on, whose platform picks a branch its platform
@@ -267,10 +284,11 @@ class CompiledTruths:
         (`report.CompiledOnDevice`: a choice its GPU makes at run time) is left unbegun, its refusal raised
         for its caller to place it otherwise."""
         from dew._cache import uncached
+        from dew.nn.kernels.selection import Unlowerable
         from dew.nn.kernels.templates import report
 
         if label in self.begun:
-            raise ValueError(f"{label}: two sites of one label in one store of compiled truths, where the "
+            raise SiteCollision(f"{label}: two sites of one label in one store of compiled truths, where the "
                              "second would replace the first's: each needs its own")
         self.begun.add(label)
         site = self.path(label)
@@ -288,8 +306,15 @@ class CompiledTruths:
             # (`compiled_memory`).
             memory = {}
             if not calls_the_host:
-                with uncached():
-                    read = self._compiled(programs, compiled, host, memory_only=True)
+                try:
+                    with uncached():
+                        read = self._compiled(programs, compiled, host, memory_only=True)
+                except Unlowerable:
+                    # A program refused as it lowers (`attention.unlowered_launch`): the site undone, so
+                    # its compile of the arms it holds is the label's (`arm_store._compile_arms`).
+                    self.begun.discard(label)
+                    shutil.rmtree(site)
+                    raise
                 memory = {name: executable.memory._asdict() for name, executable in read.programs.items()
                           if executable.memory is not None}
             (site / SITE).write_text(json.dumps({"stamp": self.stamp, "label": label, "memory": memory,
@@ -300,7 +325,9 @@ class CompiledTruths:
         try:
             with uncached():
                 built = self._compiled(programs, compiled, host)
-        except report.CompiledOnDevice:
+        except (report.CompiledOnDevice, Unlowerable):
+            # The site undone, its label free for the compile its caller retries (the site's arms at run,
+            # or its others ahead, `arm_store._compile_arms`).
             self.begun.discard(label)
             shutil.rmtree(site)
             raise
@@ -386,43 +413,113 @@ class CompiledTruths:
             if stored["stamp"] != self.stamp:
                 raise MissingTruth(f"{label}: its programs were compiled at {stored['stamp']}, not this "
                                    f"run's {self.stamp}")
-            self.read[label] = (AheadPrograms.load(site / PROGRAMS).loaded(),
-                                pickle.loads((site / HELD).read_bytes()))
+            programs = AheadPrograms.load(site / PROGRAMS).loaded()
+            held = pickle.loads((site / HELD).read_bytes())
+            for name, record in held.items():
+                # A library arm's executable, the one this run loads, held to its library's call where it runs
+                # on the platform that makes it (row 14096).
+                if (mark := record.get("library_call")) is not None:
+                    library_checked(programs[name], mark, f"{label}: {name}")
+            self.read[label] = (programs, held)
         return self.read[label]
 
 
-def compiled_memory(directory: Path, *, arms: bool = False) -> list[dict[str, int]]:
+_LIBRARY_CALLS: weakref.WeakKeyDictionary[Callable, tuple[str, str]] = weakref.WeakKeyDictionary()
+"""Each library arm's call and the platform it makes it on (`library_arm`), by its program."""
+
+
+def library_arm[Fn: Callable](fn: Fn, call: str, platform: str = "gpu") -> Fn:
+    """`fn`, a library arm's program (`generation_support.cublas_compiled`), marked as one whose executable
+    calls the library's `call` where it runs on `platform` (a GPU's cuBLAS; elsewhere its dots are XLA's
+    own), which the gate checks it by where it runs there (`library_checked`): a prepared executable as its
+    run loads it (`CompiledTruths._site`), else the run's own compile (`arm_forms._LibraryChecked`)."""
+    _LIBRARY_CALLS[fn] = (call, platform)
+    return fn
+
+
+def library_call(fn) -> tuple[str, str] | None:
+    """The library call `fn`'s executable makes and the platform it makes it on, where it is a library arm
+    (`library_arm`); None otherwise, a value no weak reference holds (a partial, a builtin) among them, which
+    no arm marks. Read where an arm is prepared, whatever the host, and checked where its executable runs on
+    that platform (`library_checked`)."""
+    return next((marked for arm, marked in _LIBRARY_CALLS.items() if arm is fn), None)
+
+
+class NotTheLibrary(AssertionError):
+    """A library arm's executable that makes no call of its library's, or runs a dot of XLA's own
+    (`library_checked`)."""
+
+
+def library_checked(executable: jax.stages.Compiled, mark: tuple[str, str], label: str) -> None:
+    """`executable`, a library arm's (`library_arm`'s `mark`, its call and the platform that makes it) as it
+    runs, read by its instructions as XLA's own schema reads them
+    (`dew.telemetry.instrumentation.hlo_instructions`) where it runs on that platform (its placements'
+    devices', not the process's default: a GPU host's CPU-placed call runs on its CPU): it calls the
+    library's call (cuBLASLt's `__cublas$lt$matmul`) and runs no dot of XLA's own, fused or not, so no lane
+    flag or fusion choice gives it another GEMM; refused otherwise, naming what it calls. Checked on the
+    executable that runs, a prepared one as its run loads it (`CompiledTruths._site`) or the run's own
+    (`arm_forms._LibraryChecked`), never on a compile of its own beside it (row 14096)."""
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    call, platform = mark
+    if _platform(executable) != platform:
+        return
+    instructions = hlo_instructions(executable).values()
+    targets = {each.target for each in instructions} - {""}
+    if call not in targets:
+        raise NotTheLibrary(f"{label}: the library arm calls {sorted(targets)}, no {call}")
+    if any(each.op == "dot" or "dot" in each.fused for each in instructions):
+        raise NotTheLibrary(f"{label}: the library arm runs a dot of XLA's own")
+
+
+def _platform(executable: jax.stages.Compiled) -> str:
+    """The platform `executable` runs on (`telemetry.compiles.executable_platform`), 'gpu' for CUDA's and
+    ROCm's, as a library arm's mark names it."""
+    from dew.telemetry.compiles import executable_platform
+
+    platform = executable_platform(executable)
+    return "gpu" if platform in ("cuda", "rocm") else platform
+
+
+def compiled_memory(directory: Path, *, arms: bool = False) -> list[dict[str, int | str]]:
     """Every program of a store's sites (`compiled_truths`, prepared), its truths' or, with `arms`, its
     arms' (`CompiledTruths.compile_site`), as its compile analysed its memory
     (`dew.telemetry.instrumentation.CompiledMemory`, as its fields name it), its sites' record's; none for
     a program whose backend stated none, nor for one compiled for the host's CPU (`compile_site`'s `host`),
     which holds none of the devices' memory, nor for a site calling the host (`CALLS_THE_HOST`), which no
     lowering here can read: the needs filed of its unit are a floor (tools/armada/ci.py's `gpu_needs`), its
-    measured share, its run's, the rest, as for any program whose compile states none."""
+    measured share, its run's, the rest, as for any program whose compile states none. Each names its site
+    and program (`label`, `<site label>: <program>`), which its admission keeps (`admitted_needs`), so a
+    unit's needs say which of its programs asks for what (row 13580: a 40.37 GiB need no file could name)."""
     records = (json.loads(site.read_text()) for site in Path(directory).glob(f"*/{SITE}"))
-    return [memory for record in records
+    return [{**memory, "label": f"{record.get('label')}: {program}"} for record in records
             if record.get("arms", False) == arms and not record.get("host", False)
-            for memory in record.get("memory", {}).values()]
+            for program, memory in record.get("memory", {}).items()]
 
 
-def admitted_needs(arms: Sequence[dict[str, int]], truths: Sequence[dict[str, int]]) -> list[dict[str, int]]:
+def admitted_needs(arms: Sequence[dict[str, int | str]], truths: Sequence[dict[str, int | str]]
+                   ) -> list[dict[str, int | str]]:
     """A run's programs as the allocator admits them (`dew.training.memory.admitted`), each its compile's
     memory (`compiled_memory`'s, `CompiledMemory`'s fields) in the admission's own terms
     (`dew.training.memory.admission`): an arm's alone, a float64 truth's or terms program's with the arms'
     state held beside it (the most any arm takes as arguments, which the run keeps while its truths compute;
     every program's outputs are fetched to the host, `CompiledTruths.called`). A part's worker fits a slot
-    where every program of its units is admitted there (`tier_wire.unit_needs`)."""
+    where every program of its units is admitted there (`tier_wire.unit_needs`). Each admission keeps its
+    program's `label` where it has one (`compiled_memory`'s)."""
     from dew.telemetry.instrumentation import CompiledMemory
     from dew.training.memory import admission
 
-    arms_memory = [CompiledMemory(**memory) for memory in arms]
-    state = max((memory.argument for memory in arms_memory), default=0)
+    def compiled(memory) -> CompiledMemory:
+        return CompiledMemory(**{name: value for name, value in memory.items() if name != "label"})
 
-    def admitted_as(memory: CompiledMemory, held: int) -> dict[str, int]:
-        return dict(zip(("resident", "beside", "temporaries"), admission(memory, held), strict=True))
+    state = max((compiled(memory).argument for memory in arms), default=0)
 
-    return [*(admitted_as(memory, 0) for memory in arms_memory),
-            *(admitted_as(CompiledMemory(**memory), state) for memory in truths)]
+    def admitted_as(memory, held: int) -> dict[str, int | str]:
+        terms = admission(compiled(memory), held)
+        admitted = dict(zip(("resident", "beside", "temporaries"), terms, strict=True))
+        return {**admitted, **({"label": memory["label"]} if "label" in memory else {})}
+
+    return [*(admitted_as(memory, 0) for memory in arms), *(admitted_as(memory, state) for memory in truths)]
 
 
 READ: list[Path] = []
@@ -510,7 +607,7 @@ def reading() -> tuple[CompiledTruths, str] | None:
     if store is None or store.prepare or label is None:
         return None
     if not store.holds(label):
-        store.unprepared(f"{label}: its prepare did not reach this site")
+        store.unprepared(f"{label}: its prepare did not reach this site", site=label)
         return None
     return store, label
 
@@ -543,32 +640,71 @@ def running() -> tuple[CompiledTruths, str] | None:
     GPU, their float64 on its FP64 units, as a site outside a part does, named (`AT_RUN`)."""
     ran = reading()
     if ran is not None and (why := ran[0].at_run(ran[1])) is not None:
-        ran[0].unprepared(f"{ran[1]}: its truths: {why}", AT_RUN)
+        ran[0].unprepared(f"{ran[1]}: its truths: {why}", AT_RUN, site=ran[1])
         return None
     return ran
 
 
+SITE_OF_ERROR = "_dew_check1_site"
+"""The attribute an error escaping a site's prepare carries its label in (`CompiledTruths.preparing`, the
+innermost site's), which the suite's failure recorder names it by (tests/conftest.py's
+`recorded_unprepared`): no site an earlier failure, caught, left unfinished."""
+
+
+def _innermost(traceback):
+    """The last entry of `traceback`'s chain: the frame its error was raised in."""
+    while traceback is not None and traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    return traceback
+
+
+def _within(inner, traceback) -> bool:
+    """Whether traceback entry `inner` is one of `traceback`'s chain: the error it was taken from still on its
+    way out, not caught and raised again since."""
+    while traceback is not None:
+        if traceback is inner:
+            return True
+        traceback = traceback.tb_next
+    return False
+
+
+def stopped_in(error: BaseException) -> str | None:
+    """The Check 1 site `error` escaped on its way out (`SITE_OF_ERROR`), None where it escaped none, or was
+    caught and raised again since it did."""
+    held = getattr(error, SITE_OF_ERROR, None)
+    return held[0] if held is not None and _within(held[1], error.__traceback__) else None
+
+
 def unprepared(directory: Path, test: str, frames: Sequence[tuple[str, int]], why: str,
-               record: str = UNPREPARED, cell: str | None = None) -> None:
+               record: str = UNPREPARED, cell: str | None = None, *, site: str | None = None) -> None:
     """The writer of a test's record that it ran unprepared (`UNPREPARED`, in its store `directory`),
     compiling a site or an arm on its devices with every site judged: its node id and each reason it gives,
     where (`frames`, innermost first, `(file, line)`: the first of the test's own file, else the test's file)
-    and why (`reasoned`). Under `tier_wire.DEFERRED`, a GPU flow's cell its prepare deferred to its run
-    (`gpu_flow.run_cells`), which its run's store still serves, and which the run names unprepared
-    (tests/conftest.py's `compiled_ahead`); `cell` its label, so the flow's cells deferred at one line are
-    each their own."""
+    and why (`reasoned`), and which site it is (`site`: its Check 1 label, an arm's role beside it, with the
+    source text of that line beside, else that text alone), which an edit above it does not move as it moves
+    its line, nor share with another site of one opening line (prepares.py's `knowing`). Under
+    `tier_wire.DEFERRED`, a GPU flow's cell its prepare deferred to its run (`gpu_flow.run_cells`), which its
+    run's store still serves, and which the run names unprepared (tests/conftest.py's `compiled_ahead`);
+    `cell` its label, so the flow's cells deferred at one line are each their own."""
     # The test's file as CI's grading reads a node id (`tools/armada/grading.py`'s `owning`).
     path = Path(load("grading", "tools/armada").owning(test))
-    lines = [line for file, line in frames if Path(file).name == path.name]
-    reasoned(directory / record, test, f"{path}:{lines[0]}" if lines else str(path), why, cell)
+    lines = [(file, line) for file, line in frames if Path(file).name == path.name]
+    # The site's Check 1 label its own field (`check`) beside its line's text, which a record kept before
+    # labels compares by (prepares.py's `knowing`).
+    text = linecache.getline(lines[0][0], lines[0][1]).strip() if lines else ""
+    reasoned(directory / record, test, f"{path}:{lines[0][1]}" if lines else str(path), why, cell,
+             site=text or None, check=site)
 
 
-def reasoned(record: Path, test: str, where: str, why: str, cell: str | None = None) -> None:
+def reasoned(record: Path, test: str, where: str, why: str, cell: str | None = None,
+             site: str | None = None, check: str | None = None) -> None:
     """Into a test's `record` (`UNPREPARED`, `tier_wire.DEFERRED`), a reason it ran unprepared, `where` and
     `why`, each reason once in the order given, its first's its record's own `where` and `error` (a
     prepare's, before its run's): a test with three unprepared arms names three (Main); `cell` a flow's cell's
-    label, where the reason is one."""
-    reason = {"where": where, "error": why, **({"cell": cell} if cell else {})}
+    label, where the reason is one; `site` the source text of the line `where` names and `check` the Check 1
+    site's label (`unprepared`)."""
+    reason = {"where": where, "error": why, **({"cell": cell} if cell else {}),
+              **({"site": site} if site else {}), **({"check": check} if check else {})}
     if record.exists():
         held = json.loads(record.read_text())
         if reason not in held["reasons"]:

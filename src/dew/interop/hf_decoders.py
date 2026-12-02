@@ -29,13 +29,14 @@ import operator
 import os
 import re
 import tempfile
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+from flax import linen as nn
 
 from dew import _records
 from dew._files import write_atomically
@@ -823,11 +824,16 @@ def _wrapper_sources(names: Collection[str], read: Callable[[str], Stored], reco
     The table retains names, not decoded arrays, so read can be a codec accessor. A name of a component
     Dew has no port of refuses the whole load (`refuse_unported`).
     """
+    return _sourced([(name, *wrapper_route(name, record)) for name in names], read, record, checked)
+
+
+def _sourced(routed: Iterable[tuple[str, str, str]], read: Callable[[str], Stored], record,
+             checked: Checked) -> tuple[dict[str, dict[str, str]], tuple[tuple[str, str], ...]]:
+    """`_wrapper_sources` over names already routed, each `(name, group, local)` (`wrapper_route`)."""
     sources: dict[str, dict[str, str]] = {name: {} for name in (
         "language_model", "tower", "projector", "audio_tower", "audio_projector")}
     aliases: list[tuple[str, str]] = []
-    for name in names:
-        group, local = wrapper_route(name, record)
+    for name, group, local in routed:
         if group == "unported":
             refuse_unported(record)
         previous = sources[group].get(local)
@@ -957,18 +963,29 @@ def language_model_names(names: Collection[str], read: Callable[[str], Stored], 
     name of it (`wrapper_route`). The media towers' names are not among them, nor read, nor a bundle's
     decoder tensors that serve its media alone (`DecoderFamily.wrapper_media_suffixes`): only the
     language model's spellings of one tensor are compared."""
-    own = [name for name in names if language_reads(name, record)]
-    return _wrapper_sources(own, read, record, checked)[0]["language_model"]
+    # Each name routed once, its language model's local name read off that route, every name routed (an
+    # unknown one refused) before any payload is read.
+    own = [(name, "language_model", local) for name in names
+           if (local := _language_local(name, record)) is not None]
+    return _sourced(own, read, record, checked)[0]["language_model"]
 
 
 def language_reads(name: str, record: WrapperFields) -> bool:
-    """Whether a wrapper's language model reads its tensor `name`: one it routes to the language model
-    (`wrapper_route`) that serves no media alone (a bundle's `DecoderFamily.wrapper_media_suffixes`). The
-    one owner of that line, which a wrapper's language model reads by (`language_model_names`) and a
-    bundle's language model alone keeps the rest by (`bundle_media`)."""
+    """Whether a wrapper's language model reads its tensor `name` (`_language_local`), which a bundle's
+    language model alone keeps the rest by (`bundle_media`)."""
+    return _language_local(name, record) is not None
+
+
+def _language_local(name: str, record: WrapperFields) -> str | None:
+    """The language model's own name of a wrapper's tensor `name` where it reads it: one it routes to the
+    language model (`wrapper_route`) that serves no media alone (a bundle's
+    `DecoderFamily.wrapper_media_suffixes`); None where it does not. The one owner of that line, which a
+    wrapper's language model reads by (`language_model_names`) and a bundle's language model alone keeps
+    the rest by (`language_reads`)."""
     bundled = _bundled(record["model_type"])
     media = () if bundled is None else bundled.wrapper_media_suffixes
-    return wrapper_route(name, record)[0] == "language_model" and not name.endswith(media)
+    group, local = wrapper_route(name, record)
+    return local if group == "language_model" and not name.endswith(media) else None
 
 
 def _text_aliases(names: Collection[str], read: Callable[[str], Stored], config,
@@ -1521,7 +1538,7 @@ NUMERICS_FIELDS = frozenset(field.name for field in dataclasses.fields(CausalTra
 decoder's, and every part of a wrapper's (its towers, projections), which no export's config reads back
 as fields."""
 
-_RESOLVED: Mapping[str, Callable[[CausalTransformer], object]] = {
+_RESOLVED: Mapping[str, Callable[[nn.Module], object]] = {
     "num_kv_heads": lambda model: model.kv_heads,
     # Each layer's width, which an unstated width (four times the residual's) and its export state alike
     # (ledger 3065).
@@ -1541,7 +1558,7 @@ _RESOLVED: Mapping[str, Callable[[CausalTransformer], object]] = {
 the loop without `backprop_steps`, which says how it trains."""
 
 
-def refuse_lossy_export(model: CausalTransformer, config: Mapping[str, object]) -> None:
+def refuse_lossy_export(model: nn.Module, config: Mapping[str, object]) -> None:
     """Refuse an exported config that reads back as a different computation.
 
     The config is translated again by the family it names, which is the
@@ -1562,7 +1579,7 @@ def refuse_lossy_export(model: CausalTransformer, config: Mapping[str, object]) 
     refuse_rebuilt(model, rebuilt, str(config['model_type']))
 
 
-def refuse_rebuilt(model: CausalTransformer, rebuilt: CausalTransformer, model_type: str) -> None:
+def refuse_rebuilt(model: nn.Module, rebuilt: nn.Module, model_type: str) -> None:
     """Refuse a decoder whose written config reads back as `rebuilt`, another computation than `model`,
     naming the fields that differ."""
     # Each field that says what the model computes (`registry.computing_fields`), read as `_RESOLVED` does.
@@ -1588,6 +1605,15 @@ def _bundled(model_type: str) -> DecoderFamily | None:
 
 _BUNDLE_MEDIA = ("vision_config", "audio_config")
 """The sections a media bundle's config names its towers in (`bundles`)."""
+
+
+def sidecars(config: Mapping[str, object]) -> Mapping[str, str]:
+    """The files beside a source's weights holding more of its registered family's tensors, each by the
+    prefix its tensors are read under (`DecoderFamily.sidecars`); none for another source."""
+    model_type = config.get("model_type")
+    if not isinstance(model_type, str) or model_type not in families():
+        return {}
+    return family_entry(model_type).sidecars(config)
 
 
 def bundles(config: Mapping[str, object]) -> bool:
@@ -1641,11 +1667,14 @@ def bundle_media(config: Mapping[str, object], names: Collection[str]) -> frozen
 
 def bundle_text_config(config: Mapping[str, object]) -> Mapping[str, object]:
     """A media bundle's config as its family's text checkpoint states it: the same record without its
-    towers' sections (`_BUNDLE_MEDIA`) and its folders' configs (`DecoderFamily.wrapper_folders`),
-    which its decoder family reads as text alone."""
+    towers' sections (`_BUNDLE_MEDIA`), the keys its towers alone read (`DecoderFamily.wrapper_placeholders`)
+    and its folders' configs (`DecoderFamily.wrapper_folders`), which its decoder family reads as text
+    alone."""
     family = _bundled(_records.text(config["model_type"], "model_type"))
-    folders = () if family is None else tuple(folder_config(folder) for folder in family.wrapper_folders)
-    return {name: value for name, value in config.items() if name not in (*_BUNDLE_MEDIA, *folders)}
+    own = () if family is None else (*family.wrapper_placeholders,
+                                     *(folder_config(folder) for folder in family.wrapper_folders))
+    left_out = (*_BUNDLE_MEDIA, *own)
+    return {name: value for name, value in config.items() if name not in left_out}
 
 
 @functools.cache

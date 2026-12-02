@@ -48,9 +48,12 @@ from dew.mesh import (
     mesh_axes,
     spec_axes,
 )
+from dew.nn import categorical
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_tangents_formed_at
-from dew.nn.residuals import Residual
+from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
+from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.residuals import GATHERED_WEIGHTS, RECOMPUTED, RETAINED, Residual, recomputing
 
 from .activations import (
     GatedActivation,
@@ -64,8 +67,10 @@ from .activations import (
 )
 from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, projection_flops
+from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
-from .kernels.templates.gemm.hooks import hook_lowers
+from .kernels.router import ROUTER, RouterCase, routed
+from .kernels.selection import select
 from .precision import (
     at_least_fp32,
     capped_logits,
@@ -80,7 +85,7 @@ from .precision import (
     softplus,
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
-from .sharding import declared
+from .sharding import automatic_axes, declared
 
 # 'softmax' normalizes a token's affinities over the experts (Mixtral,
 # Qwen3.5); 'sigmoid' scores each expert on its own (DeepSeek V3, GLM, Kimi,
@@ -211,9 +216,28 @@ def expert_softmax(logits: jax.Array) -> jax.Array:
     (`compensated_sum`) and divided by IEEE division (`divided`). A float32 sum of the exponentials in one
     running order left a softmax router's weights 1.74 times as far from float64 as torch's softmax, whose
     vectorized sum rounds less, over vLLM's grouped_topk (tests/test_router_source.py's `softmax`); summed
-    so, 0.66 times."""
+    so, 0.66 times. Differentiated as a softmax is (`categorical.softmax_tangent`), as PyTorch's softmax
+    backward takes it, never through its division, whose derivatives were most of a sparse decoder's
+    programs (row 12805: 258k of the 376k operations its test's programs held)."""
+    return _expert_softmax(logits)
+
+
+def _expert_probabilities(logits: jax.Array) -> jax.Array:
+    """`expert_softmax`'s value."""
     shifted = jnp.exp(logits - jax.lax.stop_gradient(jnp.max(logits, axis=-1, keepdims=True)))
     return divided(shifted, compensated_sum(shifted, (shifted.ndim - 1,))[..., None])
+
+
+def _expert_tangent(primals, tangents):
+    (logits,), (d_logits,) = primals, tangents
+    probability = _expert_softmax(logits)
+    return probability, categorical.softmax_tangent(probability, d_logits)
+
+
+_expert_softmax = contracted("test_an_expert_softmax_holds_every_order")(
+    declared_tangent(Protected(), _expert_probabilities, _expert_tangent))
+"""`expert_softmax`'s value with a softmax's tangent (`categorical.softmax_tangent`), its rule reading the
+probabilities again, so a second order meets the rule."""
 
 
 def renormalized_softmax(logits: jax.Array, indices: jax.Array) -> jax.Array:
@@ -490,22 +514,24 @@ class Router(nn.Module):
 
     def __call__(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None):
         logits = self.logits(x)
-        scores = self._activated(logits)
-        indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
-                                 (*scores.shape[:-1], self.top_k), routes)
-        # The load each expert took, for the step that balances the bias:
-        # written only when a caller opens the 'router' collection, and never
-        # into the tree init returns, where it is not a variable.
-        if not self.is_initializing():
-            self.sow(ROUTER_COLLECTION, ROUTER_INDICES, indices)
-            self.sow(ROUTER_COLLECTION, ROUTER_RAN, jnp.ones(indices.shape[:1], bool))
-            # The V2 balance loss reads the scores beside the choices.
-            self.sow(ROUTER_COLLECTION, ROUTER_SCORES, scores)
-            # The router z-loss squares each position's log partition.
-            self.sow(ROUTER_COLLECTION, ROUTER_LOG_Z, jax.nn.logsumexp(logits, axis=-1))
         if weighs_one(self.top_k, self.normalize_weights, self.weight_sum_min,
                       single_softmax=self.num_experts == 1 and self.score_function == 'softmax'):
             fixed_router(self.path, self.kernel)
+        case = RouterCase(whole=not automatic_axes(), plain=self._plain(tokens, media, routes, blocks),
+                          experts=self.num_experts, top_k=self.top_k, dtype=jnp.dtype(logits.dtype))
+        if select(ROUTER, case).kernel == 'fused':
+            # The softmax router's choice and weights in one launch (`kernels.router`).
+            weights, indices, scores = routed(logits, top_k=self.top_k, normalized=self.normalize_weights)
+            # What it chose by, stated as the unfused router states it (`selection`, a plain router's scores
+            # themselves): a capture of its choice reads that call (tests/selection_margins.py, train 1536's
+            # review), and a program computes nothing of it.
+            self.selection(scores)
+            self._sown(logits, scores, indices)
+            return weights * self.routed_scaling_factor, indices
+        scores = self._activated(logits)
+        indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
+                                 (*scores.shape[:-1], self.top_k), routes)
+        self._sown(logits, scores, indices)
         if (self.normalize_weights and self.score_function == 'softmax' and not self.bias_in_weights
                 and not self.weight_sum_min):
             weights = renormalized_softmax(logits, indices)
@@ -518,6 +544,28 @@ class Router(nn.Module):
                     total = jnp.maximum(total, self.weight_sum_min)
                 weights = weights / total
         return weights * self.routed_scaling_factor, indices
+
+    def _plain(self, tokens, media, routes: Routes | None, blocks) -> bool:
+        """Whether this call chooses as a softmax's top-k over its own scores and weighs the chosen by their
+        scores or renormalized over them, which the fused router computes (`kernels.router.ROUTER`): no
+        balancing bias (a media token's among them), expert groups, hash table, routing blocks, floor on a
+        renormalization or replayed choice."""
+        return (self.score_function == 'softmax' and not self.expert_bias and self.expert_groups == 1
+                and self.hash_vocab is None and self.routing_block is None
+                and not (self.normalize_weights and self.weight_sum_min) and routes is None
+                and tokens is None and media is None and blocks is None)
+
+    def _sown(self, logits, scores, indices) -> None:
+        """The load each expert took, for the step that balances the bias: written only when a caller opens
+        the 'router' collection, and never into the tree init returns, where it is not a variable; the V2
+        balance loss reads the scores beside the choices, and the router z-loss squares each position's log
+        partition."""
+        if self.is_initializing():
+            return
+        self.sow(ROUTER_COLLECTION, ROUTER_INDICES, indices)
+        self.sow(ROUTER_COLLECTION, ROUTER_RAN, jnp.ones(indices.shape[:1], bool))
+        self.sow(ROUTER_COLLECTION, ROUTER_SCORES, scores)
+        self.sow(ROUTER_COLLECTION, ROUTER_LOG_Z, jax.nn.logsumexp(logits, axis=-1))
 
     def _selected(self, scores, tokens, media, blocks):
         """The experts this router chooses on its own: `[..., top_k]`."""
@@ -708,8 +756,7 @@ def _streamed(x: jax.Array | Gathered, compute, *, hooked: bool = True
         return x.tokens, x.rows, {}
     if x.tokens.dtype != compute or not hooked:
         return gathered(x), None, {}
-    return x.tokens, x.rows, {'prologue': _scaled,
-                              'prologue_operands': ((x.scales.astype(x.tokens.dtype), ('rows',)),)}
+    return x.tokens, x.rows, {'prologue': Hook(_scaled, (Side(x.scales.astype(x.tokens.dtype), ('rows',)),))}
 
 
 def _scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:
@@ -790,7 +837,7 @@ def _biased(bias: jax.Array | None, compute) -> dict:
         return {}
     work = jnp.result_type(bias.dtype, compute, jnp.float32)
     held = jnp.asarray(rounded_operand(bias, compute)).astype(work)
-    return {'epilogue': _plus_bias, 'epilogue_operands': ((held, ('groups', 'columns')),)}
+    return {'epilogue': Hook(_plus_bias, (Side(held, ('groups', 'columns')),))}
 
 
 def _plus_bias(acc: jax.Array, bias: jax.Array) -> jax.Array:
@@ -829,33 +876,49 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     product its epilogue (`activations.gated_hook`: the product's arithmetic on the tile, no launch of its
     own), the gate's and up's kept under the names a remat policy reads (`Residual.GATE_PROJ`,
     `Residual.UP_PROJ`); the down projection's prologue that gated product of the kept roundings, the
-    epilogue's output its formed value (`gemm.gemm`'s `applied`). So neither backward recomputes the pair: the
-    paired product's reads its kept roundings, the down projection's its prologue's operands, which a policy
-    saving the two names keeps. The gated product's gradient is `gated_hook`'s portable one (its activation
-    rounded to the compute dtype, as `GatedMLP`'s fused products take it), check 1 against float64 and bitwise
-    the unfused hook's; a dense layer's standalone `norm_swiglu` launch multiplies by the unrounded fp32
-    activation, a bf16 ulp apart where they differ. Where the pair runs apart (`paired_projections`) or the
-    down projection takes
-    no prologue (a packed bank's NVFP4 product, a run's recipe that takes the experts, `expert_projection`)
-    or the gated product's hook lowers on no launch's epilogue (a `Situ`, an exact GELU's erfc), each
-    projection runs on its own and the gated
-    product between them (`gated_product`), as before. Every arm's output the compute dtype's. `scatter`,
-    `expert_projection`'s. `scales`, the gate's, up's and down's delayed-scaling NVFP4 tensor scales
-    (`ExpertLinear.history`, row 12721) where a run's delayed recipe takes the experts, which runs them apart,
-    and `noted`, what takes the down projection's rows (their gated product) as its recipe reads them."""
+    epilogue's output its formed value (`gemm.gemm`'s `applied`). So neither backward recomputes the pair:
+    the paired product's reads its kept roundings, the down projection's its prologue's operands, which a
+    policy saving the two names keeps. The gated product's gradient is `gated_hook`'s portable one (its
+    activation rounded to the compute dtype, as `GatedMLP`'s fused products take it), check 1 against
+    float64 and bitwise the unfused hook's; a dense layer's standalone `norm_swiglu` launch multiplies by
+    the unrounded fp32 activation, a bf16 ulp apart where they differ. It runs so where the gated MLP's
+    selector chooses its fused kernel for the grouped call (`gated_mlp.fuses_grouped`, `GATED_MLP`'s
+    `(dtype, 'grouped')` cell, row 12847): where a receipt declares it faster or the block names it
+    (`generation.chosen(gated_mlp='fused')`) and its requirements hold. Where the selector takes it apart,
+    or a requirement hands it off (the pair runs apart, `paired_projections`; the down projection takes no
+    prologue, a packed bank's NVFP4 product or a run's recipe that takes the experts, `expert_projection`;
+    the gated product's hook lowers on no launch's epilogue, a `Situ`, an exact GELU's erfc), each
+    projection runs on its own and the gated product between them (`gated_product`). Every arm's output the
+    compute dtype's. `scatter`, `expert_projection`'s. `scales`, the gate's, up's and down's
+    delayed-scaling NVFP4 tensor scales (`ExpertLinear.history`, row 12721) where a run's delayed recipe
+    takes the experts, which runs them apart, and `noted`, what takes the down projection's rows (their
+    gated product) as its recipe reads them."""
     compute, paired = _paired(x, gate, up, dtype)
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
-    fusable = (paired is not None and down_layer is paired[-1] and not isinstance(down_stack, formats.NvFp4)
-               and not _recipe_takes_experts(down_stack))
-    # The gated product's hook where a launch's epilogue and prologue take its operations (`hook_lowers`, as
-    # `dew.nn.gated_mlp` asks: an exact GELU's erfc lowers on no Mosaic launch), else None; asked of a
-    # compute dtype a launch takes (float32 or narrower), a wider one's products XLA's, whose hook is its own.
-    hook = None if isinstance(activation, Situ) or not fusable else gated_hook(activation, limit)
-    if (hook is not None and jnp.dtype(compute).itemsize <= 4
-            and not hook_lowers(hook, (jax.ShapeDtypeStruct((128, 128), compute),) * 2,
-                                generation.gpu_target())):
-        hook = None
-    if paired is None or hook is None:
+    hook = None if isinstance(activation, Situ) else gated_hook(activation, limit)
+    gate_stack = gate.stack if isinstance(gate, Layered) else gate
+    # Fused where the gated MLP's selector chooses it (`gated_mlp.GATED_MLP`, its grouped cell, row 12847):
+    # the pair one product of a layer the down projection's, which takes the gated product as its prologue
+    # (no NVFP4 bank's, no recipe's that takes the experts), the hook lowering on the template's launches.
+    packed = isinstance(gate_stack, formats.NvFp4) or isinstance(down_stack, formats.NvFp4)
+    with _named(implementation):
+        # Asked of every call, one whose pair runs apart among them, so the selector reports each grouped
+        # MLP's route. A packed bank's matrices are its codes, of no product's shape a launch reads (`None`).
+        # Asked of the calls the chain makes: its tokens and the gathered rows' indices, its group sizes, the
+        # down projection's scatter and the layer of a stack of layers (`_paired_call`'s); whole where those
+        # launches read every operand whole as placed (`launched_whole`), which their shapes cannot say: the
+        # pair's streamed rows, scales and stacks (`_paired`), the down stack, the sizes and the scatter.
+        tokens = x.tokens if isinstance(x, Gathered) else x
+        fused = fuses_grouped(
+            jax.ShapeDtypeStruct(tokens.shape, compute),
+            None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
+                                 jax.ShapeDtypeStruct(down_stack.shape, compute)),
+            precision, hook, paired=paired is not None and down_layer is paired[-1],
+            down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
+            whole=launched_whole(paired, down_stack, group_sizes, scatter), group_sizes=group_sizes,
+            gather=x.rows if isinstance(x, Gathered) else None, scatter=scatter, layer=down_layer)
+    # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
+    if paired is None or hook is None or not fused:
         gate_scale, up_scale, down_scale = scales or (None, None, None)
         gate_rows, up_rows = (_apart(x, (gate, up), group_sizes, compute, implementation, precision,
                                      (gate_scale, up_scale))
@@ -863,7 +926,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
                               _paired_call(paired, group_sizes, compute, implementation, precision))
         gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                               checkpoint_name(up_rows, Residual.UP_PROJ))
-        hidden = gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit))
+        hidden = named_gated_product(gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit)))
         if noted is not None:
             noted(hidden)
         return _computed(expert_projection(hidden, down, group_sizes, compute, implementation, precision,
@@ -876,8 +939,9 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
                           checkpoint_name(up_rows, Residual.UP_PROJ))
     with _named(implementation):
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
-                        precision=precision, layer=down_layer, scatter=scatter, prologue=hook,
-                        prologue_operands=((up_rows, ('rows', 'depth')),), applied=hidden)
+                        precision=precision, layer=down_layer, scatter=scatter,
+                        prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
+                        applied_name=kept_gated_product(explicit=scatter is not None))
     return _computed(out, compute)
 
 
@@ -898,7 +962,7 @@ def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implemen
     or what `epilogue` makes of their accumulators, `named` naming them (`gemm.gemm`'s)."""
     tokens, rows, prologue, first_stack, second_stack, layer = paired
     count = len(named) if named else 2
-    hooks = {} if epilogue is None else {"epilogue": epilogue, "named": named}
+    hooks = {} if epilogue is None else {"epilogue": Hook(epilogue), "named": named}
     with _named(implementation):
         outputs = gemm.gemm(tokens, first_stack, group_sizes, compute=compute, out_dtype=compute,
                             out_dtypes=(compute,) * count, precision=precision, paired=second_stack,
@@ -1129,7 +1193,15 @@ def expert_dispatch[Parameters](
         # pipeline trains, so its forward has nothing to save by reading
         # the kernels as stored.
         return run(x, indices, _widened(parameters), input_weights)
-    return _stored_primal(run, x, indices, parameters, input_weights)
+    at_rung = functools.partial(_at_rung, run, RECOMPUTED.get(), RETAINED.get())
+    return _stored_primal(at_rung, x, indices, parameters, input_weights)
+
+
+def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...], *operands):
+    """Trace the launch and its delayed JVP under the same immutable residual policy. A checkpoint
+    can linearize the stored primal after the layer that requested its expert activations has returned."""
+    with recomputing(recomputed, retained=retained):
+        return run(*operands)
 
 
 def _stored(run, x, indices, parameters, input_weights):
@@ -1283,9 +1355,11 @@ def _dispatched[Parameters](
                 # A gathered kernel is a new array whatever is read: its layer's alone is gathered.
                 parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
                 spec = layer_spec
-            for dimension, axes in gathers(spec):
+            if not (taken := gathers(spec)):
+                return parameter
+            for dimension, axes in taken:
                 parameter = jax.lax.all_gather(parameter, axes, axis=dimension, tiled=True)
-            return parameter
+            return checkpoint_name(parameter, GATHERED_WEIGHTS)
 
         projected, observed = inner(x, indices, jax.tree.map(gathered, parameters, held, is_leaf=_layered),
                                     input_weights)
@@ -1365,7 +1439,9 @@ def _exchange_shard[Parameters](
     order = jnp.argsort(indices.ravel())
     experts = indices.ravel()[order]
     rows = order // top_k
-    send = tokens[rows]
+    # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and a
+    # token's routes sum wide (`rows_gathered_wide`, as a gathered product's do, row 12396).
+    send = rows_gathered_wide(tokens, rows)
     if input_weights is not None:
         send = send * input_weights.ravel()[order][:, None].astype(send.dtype)
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last

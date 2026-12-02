@@ -7,8 +7,9 @@ one process (`gpu_flow`), each cell its own file's property:
   check 1, on an H100 (test_gemm_template).
 - CUTLASS runs the grouped projection as exactly as XLA wherever it is chosen, over every grouping that
   routes a row (test_grouped_gemm).
-- The blockwise FP8 kernel gradient (rows contiguous, step scales) holds check 1 on an H100
-  (test_gemm_blockwise).
+- The blockwise FP8 kernel gradient (rows contiguous, step scales) holds check 1 on an H100, and the
+  products a receipt timed (a routed gate's forward and its input gradient's launch) hold check 1 unnamed
+  at their own extents (test_gemm_blockwise).
 - The template takes gpt-oss's 2880-wide projection, its ragged stores' one-row rungs, as exactly as XLA's
   (test_grouped_gemm; row 4474).
 - A ring streams tiles of their own trip counts, consumers feeding their own ring split a step, and every
@@ -19,9 +20,13 @@ one process (`gpu_flow`), each cell its own file's property:
   accumulator width and on a two-CTA pair, the pair also on extents no tile divides (test_gemm_tcgen05).
 - The NVFP4 product's packed kernel (its mainloop decoding each stage in place) holds every order on an
   H100 and an A100 (test_contracts_gemm).
+- The quantize epilogue's E4M3 and E5M2 encodes, `bits.encode_form`'s PTX inline in the compiled epilogue,
+  are `bits.encoded` bit for bit on an H100 and an A100 (test_gemm_nvfp4; row 14105).
 - A delayed NVFP4 MLP's chain on a Blackwell, its up projection's block-scaled epilogue storing the down
   projection's rows as codes two a byte and transposed block scales, is bitwise its projections apart,
-  value and every gradient, gated and ungated (test_gemm_nvfp4_chain; rows 12721, 12743).
+  value and every gradient, gated and ungated (test_gemm_nvfp4_chain; rows 12721, 12743); and a blockwise
+  FP8 MLP's chain on an H100, its epilogue's gelu rounded as traced, none of its multiplies contracted into
+  an add (test_gemm_blockwise; rows 8547, 15029).
 - A grouped product whose producer gathers its rows from the tokens by a table (cp.async, row 1376) holds
   check 1 on an H100, plain and paired, the paired one's rows stored where a permutation says; a kernel
   gradient reading its tokens and its cotangent through tables is bitwise its gathered rows' on an H100;
@@ -44,6 +49,8 @@ one process (`gpu_flow`), each cell its own file's property:
 - The fused linear cross-entropy's check-1 matrix (tests/linear_ce_matrix.py), each cell on a GPU of its
   generation: an LM head's loss and gradients through the template's fused kernel on par with the chunked
   XLA program's.
+- The vocabulary head's check-1 matrix (tests/head_matrix.py), each cell on a GPU of its generation: a decode
+  step's fp32 states over its bf16 table through the head's launch on par with XLA's widened product.
 """
 
 import functools
@@ -55,22 +62,28 @@ import numpy as np
 import pytest
 import syrk_matrix
 import test_contracts_gemm as contracts_gemm
+import test_declared_cells_memory as declared_cells_memory
 import test_fed_walks as fed_walks
 import test_gemm_blockwise as gemm_blockwise
+import test_gemm_converted as gemm_converted
 import test_gemm_gather as gemm_gather
+import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
 import test_gemm_paired as gemm_paired
 import test_gemm_tcgen05 as gemm_tcgen05
 import test_gemm_template as gemm_template
+import test_gemm_ternary as gemm_ternary
 import test_gemm_widths as gemm_widths
 import test_grouped_gemm as grouped_gemm
 import test_mosaic_toolkit as mosaic_toolkit
 import test_warpgroup_scan as warpgroup_scan
 from gpu_flow import Cell, cells_of, covering, in_parts, parted, run_cells, when
 from jax.experimental.pallas import fuser
+from kernel_compile import gate_generations
 from reference_error import ahead_arm, assert_as_exact
 from test_gemm_template import rms_norm as template_rms_norm
 
+from dew.algebra import bits
 from dew.nn.kernels import fused_gemm, generation
 from dew.nn.kernels.templates.gemm import tiling
 from dew.nn.norms import rms_normalized
@@ -193,6 +206,121 @@ def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
                     seeds=8, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
 
+def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
+    """A dense bf16 product the template leaves to XLA, no derivative taken, stores bf16 directly
+    (`gemm_xla.direct_dtype`, row 12898): check 1 against XLA's own dense dot (Dense's, the reference's bf16
+    product) from float64 truth, over draws whose rows cancel to below a bf16 ulp of their terms."""
+    from dew.nn.kernels import gemm
+
+    def draw(seed):
+        rng = np.random.default_rng(12898 + seed)
+        x = rng.normal(size=(512, 1024))
+        w = rng.normal(size=(1024, 768)) / np.sqrt(1024)
+        x[:, 512:] = -x[:, :512] * (1 + 2.0 ** -9)  # each row's second half nearly cancels its first
+        w[512:] = w[:512]
+        return x.astype(jnp.bfloat16), w.astype(jnp.bfloat16)
+
+    def dew_fn(x, w):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
+
+    def plain(x, w, *, wide=None, out=jnp.bfloat16):
+        return jax.lax.dot(x.astype(wide or x.dtype), w.astype(wide or w.dtype),
+                           preferred_element_type=wide).astype(out)
+
+    assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw, "xla fallback dense bf16 512x1024x768", seeds=8,
+                    truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+
+
+def _converted_cells() -> tuple[Cell, ...]:
+    """The converting FP8 codes product's check 1 on an A100, each format's (row 8548): its first native
+    run qualifies the accuracy its receipt's timing rests on."""
+    on_par = gemm_converted.an_fp8_codes_product_through_the_converting_template_is_on_par
+    return tuple(Cell(f"an fp8 codes product through the converting template is on par ({name}, {form})",
+                      functools.partial(on_par, name, orientation=form), "sm80", mosaic=True,
+                      native={"launch": "converted fp8 gmm", "format": name, "orientation": form})
+                 for name in gemm_converted.FORMATS for form in gemm_converted.ORIENTATIONS)
+
+
+def _scale_edge_cells() -> tuple[Cell, ...]:
+    """The blockwise FP8 template's exact witnesses at its scales' ends (rows 13257, 13274, 13291), each an
+    exact value its run reads through the template's route."""
+    return (
+        Cell("a blockwise FP8 product at far-apart scales is exact",
+             gemm_blockwise.a_blockwise_fp8_product_at_far_apart_scales_is_exact, "sm90",
+             at_run=EXACT_OVERFLOW, native={"launch": "blockwise fp8 gmm", "pass": "subnormal scale"}),
+        Cell("a blockwise FP8 product at large finite scales is finite",
+             gemm_blockwise.a_blockwise_fp8_product_at_large_finite_scales_is_finite, "sm90",
+             at_run=EXACT_OVERFLOW, native={"launch": "blockwise fp8 gmm", "pass": "step scaling"}),
+        *(Cell(f"a blockwise FP8 receipt cell holds check 1 unnamed ({name})",
+               functools.partial(gemm_blockwise.a_receipt_cells_blockwise_product_holds_check_1_unnamed,
+                                 name),
+               "sm90", mosaic=True, native={"launch": "blockwise fp8 gmm", "pass": f"receipt cell, {name}"})
+          for name in gemm_blockwise.RECEIPT_CELLS),
+        *(Cell(f"an E5M2 blockwise {name} at fp32's largest is finite ({edge})",
+               functools.partial(witness, edge), "sm90", at_run=EXACT_OVERFLOW,
+               native={"launch": launch, "pass": f"e5m2 step scaling, {edge}"})
+          for name, witness, launch in (
+              ("product", gemm_blockwise.an_e5m2_blockwise_product_at_fp32s_largest_is_finite,
+               "blockwise fp8 gmm"),
+              ("kernel gradient", gemm_blockwise.an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite,
+               "blockwise fp8 tgmm"))
+          for edge in gemm_blockwise.E5M2_EDGES),
+        Cell("fake_quant's E4M3 codes convert as their rounding does",
+             gemm_blockwise.fp8_codes_convert_as_the_rounding_does, "sm90", at_run=EXACT_CODES,
+             native={"launch": "fp8 codes", "pass": "convert"}),
+        Cell("an int8-row ternary finish rounds once below the normals",
+             gemm_ternary.an_int8_rows_finish_rounds_once_below_the_normals, "sm90", at_run=EXACT_OVERFLOW,
+             native={"launch": "int8 finish", "pass": "subnormal product"}),
+        Cell("an owed product's native fold rounds once below the normals",
+             gemm_nvfp4.an_owed_products_native_fold_rounds_once_below_the_normals, "sm90",
+             at_run=EXACT_OVERFLOW, native={"launch": "owed fold", "pass": "subnormal product"}),
+        Cell("a gathered packed NVFP4 bank is its values' product",
+             gemm_nvfp4.a_gathered_packed_nvfp4_bank_is_its_values_product, "sm90", mosaic=True,
+             at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "gathered rows"}),
+        Cell("a packed NVFP4 call placed on its host's CPU keeps a subnormal column scale",
+             gemm_nvfp4.a_packed_nvfp4_call_placed_on_its_hosts_cpu_keeps_a_subnormal_scale, "sm90",
+             at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "host-placed finish"}),
+        Cell("a packed NVFP4 prefill's finish is its products finished apart",
+             gemm_nvfp4.a_packed_nvfp4_prefills_finish_is_its_products_finished_apart, "sm90",
+             at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "native finish"}),
+    )
+
+
+def _chain_cells() -> tuple[Cell, ...]:
+    """Compare the fused value and gradients with the projections apart on each recipe's GPU."""
+    at_run = "bitwise output and gradient comparisons need the compiled chain and separate projections to run"
+    return (
+        *(Cell(f"a blockwise GELU chain holds Check 1 with exact gradients: {rows} rows",
+               functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
+                                 interpret=False), "sm90",
+               native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
+                       "rows": "whole row tiles" if rows == 256 else "a partial last share"})
+          for rows in (256, 384)),
+        *(Cell(f"a quantizing epilogue rounds before subtraction on {gpu}",
+               functools.partial(gemm_blockwise.a_quantizing_epilogue_rounds_before_subtraction, gpu), gpu,
+               at_run=EXACT_CODES, fault="the compiled epilogue can contract its activation's multiply-add")
+          for gpu in ("sm90", "sm100")),
+        *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
+               functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
+                                 interpret=False),
+               "sm100", at_run=at_run, native={"launch": "nvfp4 chain", "epilogue": "packed codes and scales",
+                                               "activation": "swiglu" if gated else "gelu"})
+          for gated in (False, True)),
+    )
+
+
+def _encode_cells() -> tuple[Cell, ...]:
+    """The quantize epilogue's FP8 encodes compiled, each `bits.encode_form`'s PTX inline in the epilogue
+    (`inline_forms.registers`), which the interpreter runs as the form's evaluation instead (algebra.md §7.3,
+    row 14105): on an H100's warpgroup MMA and an A100's mma.sync, each `bits.encoded` bit for bit."""
+    return tuple(
+        Cell(f"the quantize epilogue's {name} encode is bits.encoded's on {gpu}",
+             functools.partial(gemm_nvfp4.the_quantize_epilogue_encodes_as_bits_encoded, minifloat), gpu,
+             mosaic=gpu == "sm80", fault=INLINE_ENCODE, at_run=EXACT_CODES)
+        for gpu in ("sm90", "sm80") for name, minifloat in (("E4M3", bits.E4M3), ("E5M2", bits.E5M2)))
+
+
 def _syrk_and_tail_cells():
     return [
         # The family's cells as its own grid states them, each pinned to its GPU (`gpu_flow.cells_of`).
@@ -200,6 +328,14 @@ def _syrk_and_tail_cells():
                   native=lambda case: {"launch": "syrk", "form": case[1]},
                   fault=lambda case: ("native SYRK upper-triangle mirror store (row 11941)"
                                       if case[1] == "gram" else None)),
+        Cell("an XLA fallback's dense bf16 product holds check 1 against XLA's own dot",
+             an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot, "sm90",
+             fault=CUBLAS_BF16, native={"launch": "xla fallback", "pass": "forward"}),
+        *(Cell(f"an XLA fallback's {product} tangent sums its terms before rounding",
+               functools.partial(TANGENT_SUMS, product),
+               "sm90", fault=CUBLAS_BF16, at_run=EXACT_TANGENT,
+               native={"launch": "xla fallback", "pass": f"{product} tangent"})
+          for product in ("gemm", "gemm_t")),
         Cell("native Hopper cluster=2 balanced tail holds check 1",
              native_hopper_cluster2_balanced_tail_holds_check_1, "sm90", fault=BALANCED_TAIL,
              native={"launch": "cluster2 tail", "pass": "forward"}),
@@ -216,10 +352,37 @@ RING = "a ring's asynchronous slots, which the interpreter walks in one order"
 """Why the toolkit's rings stay on the GPU (the GEMM lane, 11-11)."""
 
 SHARED = "a collective cp.async pipeline's meets, which the interpreter takes as no-ops (row 5272)"
+
+MMA_SYNC = "mma.sync's products, which the interpreter sums by a dot (`mosaic_sm80.MmaIssuer.products`)"
+
+CONVERTED = ("a quantized stage's conversion in registers (its cvt, its packed int8 assembly), which the "
+             "interpreter computes in fp32 (row 8549)")
 """Why two mma.sync consumers' shared walk stays on an A100 (row 12652)."""
 
 CLUSTER = "a cluster's multicast of a shared block, which the interpreter loads whole in each program"
 """Why a pair of multiprocessors' cooperative tile stays on the GPU (the GEMM lane, 11-12)."""
+
+TANGENT_SUMS = declared_cells_memory.a_dense_bf16_products_tangent_sums_its_terms_before_rounding
+"""The tangent's cancellation check (tests/test_declared_cells_memory.py), run on CUDA's fallback."""
+
+EXACT_TANGENT = "an exact value its run compiles and reads, no check-1 site for a prepare to compile ahead"
+"""Why the fallback's tangent cells run their programs at run (`Cell.at_run`): each asserts one exact
+tangent, bitwise, where a compile-only prepare's program has no device to run on (main f37f47cdf's sm90
+prepare: 'Executable' object has no attribute 'local_devices')."""
+
+EXACT_OVERFLOW = "an exact finite value its run compiles and reads, no check-1 site for a prepare to compile"
+"""Why the blockwise FP8 overflow witness runs at its run (`Cell.at_run`): it asserts one exact value of a
+native launch, which a compile-only prepare's device cannot run (row 13257)."""
+
+INLINE_ENCODE = "an encode's PTX inline in a compiled epilogue, which the interpreter runs as its evaluation"
+"""Why the quantize epilogue's encode cells stay on the GPU (`_encode_cells`, row 14105)."""
+
+EXACT_CODES = "exact codes its run compiles and reads, no check-1 site for a prepare to compile ahead"
+"""Why the encode cells run their programs at run (`Cell.at_run`): each asserts every code bit for bit, a
+native launch's, which a compile-only prepare's device cannot run."""
+
+CUBLAS_BF16 = "cuBLASLt's dense bf16 product stored in bf16, which no CPU dot computes"
+"""Why the XLA fallback's direct bf16 product stays on the GPU (the GEMM lane, 11-25)."""
 
 BALANCED_TAIL = "a balanced tail's partials fixed up across programs, which the interpreter runs in one order"
 """Why a dense kernel gradient's balanced tail stays on the GPU (the GEMM lane, 11-12)."""
@@ -232,7 +395,9 @@ balances: a 128 x 128 tile holds no merge (280 registers a thread, `MosaicTgmm.b
 
 def _toolkit_cells() -> list[Cell]:
     """The toolkit's rings and walks on the GPUs whose waits the interpreter takes as no-ops: an H100's rings
-    and reads, an A100's shared cp.async pipeline (each kept by name for its fault)."""
+    and reads, an A100's shared cp.async pipeline; and the products and conversions the interpreter computes
+    by a dot and in fp32: mma.sync's chained and row-bounded products, each generation's quantized stage
+    (each kept by name for its fault)."""
     return [
         *(Cell(f"a ring streams tiles of their own trip counts: {consumers} consumers",
                functools.partial(mosaic_toolkit.a_ring_streams_tiles_of_their_own_trip_counts_on_an_h100,
@@ -248,14 +413,31 @@ def _toolkit_cells() -> list[Cell]:
           for consumers, lo in ((1, 0), (2, 0), (2, 3))),
         *(Cell(f"consumers sharing one cp.async pipeline: {consumers} consumers{', split' * split}",
                functools.partial(fed_walks.consumers_sharing_one_pipeline_on_an_a100, consumers, split),
-               "sm80", fault=SHARED)
+               # Its cp.async copies, which Mosaic GPU lowers for the process's own device and refuses on a
+               # GPU copying by TMA (`lowers_as`; train 1378's sm90 prepare).
+               "sm80", mosaic=True, fault=SHARED)
           for consumers, split in ((1, False), (2, False), (2, True))),
+        *(Cell(f"an accumulator feeds the next product: {rows} rows, {m_warps} warps",
+               functools.partial(mosaic_toolkit.an_accumulator_feeds_the_next_product_on_a_gpu, rows,
+                                 m_warps),
+               "sm80", fault=MMA_SYNC)
+          for rows, m_warps in mosaic_toolkit.CHAINED),
+        *(Cell(f"mma.sync products within a row bound: {m_warps} warps",
+               functools.partial(mosaic_toolkit.mma_sync_products_within_a_row_bound_on_a_gpu, m_warps),
+               "sm80", fault=MMA_SYNC)
+          for m_warps in mosaic_toolkit.BOUND_WARPS),
+        *(Cell(f"a quantized stage converts natively: {name}, {jnp.dtype(dtype).name}, scaled {scaled}",
+               functools.partial(mosaic_toolkit.a_quantized_stage_converts_natively, name, dtype, scaled),
+               name, fault=CONVERTED)
+          for name in gate_generations() for dtype in mosaic_toolkit.QUANTIZED for scaled in (True, False)),
     ]
 
 
-KERNEL_PARTS = 4
+KERNEL_PARTS = 6
 """The kernels flow's parts (`in_parts`): its prepare alone 164 s warm on a GH200's host (MAINGPU-63d4814e1),
-and with the join matrix's 665 s cold in a train's prepare group (row 12759), past the train's bound."""
+and with the join matrix's 665 s cold in a train's prepare group (row 12759), past the train's bound; six
+since its native tail and fallback cells, whose sm90 prepare group took 647 s against a 606 s bound
+(row 13037), so a group packs smaller parts under it."""
 
 JOIN_PARTS = 2
 """The join matrix's parts (`in_parts`): its prepare 153 s warm on a GH200's host (MAINGPU-63d4814e1)."""
@@ -300,7 +482,9 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                functools.partial(gemm_template.a_dense_kernel_gradients_balanced_tail_holds_check_1, rows,
                                  depth, width, jnp.bfloat16, "sm80",
                                  tiling.Tiles(*tile, warpgroups=1, cluster=1, family="mma.sync", programs=2)),
-               "sm80", fault=BALANCED_TAIL)
+               # An A100's cp.async pipelines, which a GPU copying by TMA lowers as another kernel and refuses
+               # (`lowers_as`; main's GH200 tier, rows 13127, 13129, 13130).
+               "sm80", mosaic=True, fault=BALANCED_TAIL)
           for rows, depth, width, tile in A100_BALANCED_TAILS),
         *(Cell(f"a chained input gradient holds check 1: {case}",
                functools.partial(gemm_paired.a_chained_input_gradient_holds_check_1, case), name,
@@ -310,6 +494,8 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                gemm_paired.a_chained_input_gradient_is_as_finite_as_its_products_sum, name,
                native={"launch": "chained", "generation": name, "case": "overflow"})
           for name in ("sm90", "sm100")),
+        *_scale_edge_cells(), *_encode_cells(),
+        *_converted_cells(),
         Cell("the blockwise FP8 kernel gradient is on par",
              gemm_blockwise.a_blockwise_kernel_gradient_is_on_par, "sm90", fault="red at 475913063"),
         Cell("the blockwise FP8 kernel gradient's portable arm sums exactly",
@@ -352,11 +538,7 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                                 "k_major": k_major})
           for name, dtype in (("float32", jnp.float32), ("bfloat16", jnp.bfloat16))
           for k_major in (False, True)),
-        *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
-               functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
-                                 interpret=False),
-               "sm100", native={"launch": "nvfp4 chain", "epilogue": "packed codes and scales"})
-          for gated in (False, True)),
+        *_chain_cells(),
         *(Cell(f"a pair's partial extents hold check 1: {rows}x{depth}x{width}{' transposed' * transposed}",
                functools.partial(gemm_tcgen05.a_pairs_partial_extents_hold_check_1_on_blackwell, rows, depth,
                                  width, transposed), "sm100", native={"launch": "tcgen05 pair partial"})
@@ -364,7 +546,8 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         *(Cell(f"the NVFP4 product's packed kernel holds every order: {name} {edge}",
                functools.partial(contracts_gemm.test_an_nvfp4_products_kernels_hold_every_order, edge,
                                  "packed"), name,
-               fault=("the NVFP4 packed decode's PTX form" if edge == next(iter(contracts_gemm.EDGES))
+               fault=("the NVFP4 packed decode compiled (its traced form, row 3733)"
+                      if edge == next(iter(contracts_gemm.EDGES))
                       else None),
                native={"launch": "nvfp4 packed"})
           for name in ("sm90", "sm80") for edge in contracts_gemm.EDGES),
@@ -462,6 +645,14 @@ def test_the_linear_ce_matrix_holds_on_this_gpu():
     run_cells(cells_of(kernel_matrix.check("linear_ce")))
 
 
+def test_the_vocabulary_head_matrix_holds_on_this_gpu():
+    """The vocabulary head's check-1 matrix (tests/kernel_matrix.py): fp32 states over a bf16 table through
+    the head's Triton launch on par with XLA's widened fp32 product, its logits and both cotangents, each cell
+    on a GPU of its generation (its pin): the launch's native dots, which the CPU only interprets
+    (tests/test_head_product.py), on the GPU tier alone."""
+    run_cells(cells_of(kernel_matrix.check("head")))
+
+
 def test_the_blockwise_matrix_holds_on_this_gpu():
     """The blockwise-scaled FP8 product's check-1 matrix (tests/kernel_matrix.py): its forward through the
     template's step-scaled walk on par with the scaled blocks summed in XLA, at each case a GPU-only red
@@ -531,5 +722,7 @@ def test_an_adapted_products_backward_keeps_a_narrow_presets_fp32_products_wide(
         label = f"an adapted product's rows gradient into {np.dtype(out_dtype)}"
         gradients.append((scale, out_dtype, ahead_arm(jax.jit(rows_gradient), label)(x, kernel, a, b, dy)))
     for scale, out_dtype, d_x in gradients:
-        assert np.all(np.isfinite(np.asarray(d_x, np.float32))), (out_dtype, d_x[0])
-        assert np.asarray(d_x[0, 0], np.float32) == 64.0 * (4.0 if scale > 1 else 1.0), (out_dtype, d_x[0])
+        # Every feature of the cotangent's row 64 (or 256 through the scale), every other row zero: exact.
+        want = np.zeros((8, 16), np.float32)
+        want[0] = 64.0 * (4.0 if scale > 1 else 1.0)
+        np.testing.assert_array_equal(np.asarray(d_x, np.float32), want, err_msg=str(out_dtype))

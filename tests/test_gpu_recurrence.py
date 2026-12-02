@@ -5,8 +5,12 @@ cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its
   (test_recurrence_template_stability).
 - The portable backward as a GPU compiles it, and the SSD port's forward and gradient, finite and on par
   under every regime (test_recurrence_stability).
+- An A100's Nemotron-H 30B SSD training on the template, natively as exact as interpreted at its production
+  widths, forward and every gradient: its cutover's check (BIBLE section 7; test_mamba_ssd).
 - A Mamba layer under the template's selective scan, packed and from a held state, as exact as under the
-  portable scan, on an H100 (test_selective_template).
+  portable scan, on an H100; the template against mamba_ssm run live, one sequence, packed documents and its
+  backward's hardest regimes, and over a forked call against the portable scan, on an H100 and an A100
+  (test_selective_template).
 - A two-role walk's training on an H100, its two consumers a launch no flow's widths reach
   (test_recurrence_mosaic_gradient).
 - The template over a forked call, its walks taking each document's memory from the call's table and storing
@@ -23,6 +27,10 @@ cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its
   state and output alone, bit for bit; the fused step's bits the same however its launches are timed; and
   a layer choosing the fused step decoding over two GPUs, its rows or its heads split, as on one device.
 
+- The gated delta net's solve on mma.sync (an A100's, an RTX PRO 6000's), its merges issued of their
+  supports' instructions alone: a merge bit for bit the whole product (test_supported_products), and the
+  template's training step at Qwen3.5-27B's widths on par with fla's (recurrence_matrix).
+
 - The check-1 matrices of the recurrence's choices (tests/kernel_matrix.py): the chunked op on each kernel
   against its form's port (recurrence_matrix), the short conv against XLA's (short_conv_matrix), the
   selective scan against recorded mamba_ssm (selective_matrix), and the decode tokens on each decode kernel
@@ -36,12 +44,14 @@ set); their shapes and hooks past these are the CPU's, interpreted and through t
 
 import functools
 
+import generation_support
 import gpu_flow
 import jax
 import jax.numpy as jnp
 import kernel_matrix
 import numpy as np
 import pytest
+import recurrence_matrix
 import test_fla_gdn as fla_gdn
 import test_lightning_template as lightning
 import test_mamba_ssd as mamba_ssd
@@ -51,6 +61,7 @@ import test_recurrence_mosaic_gradient as gradient
 import test_recurrence_stability as stability
 import test_recurrence_template_stability as template_stability
 import test_selective_template as selective_template
+import test_supported_products as supported_products
 from delta_rule_support import fused_step
 from gpu_flow import Cell, covering, run_cells, when
 from jax.sharding import NamedSharding, PartitionSpec
@@ -63,7 +74,8 @@ from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.linear import GatedDeltaNet, decode_gated_delta_rule
+from dew.nn.kernels.templates.recurrence.step import donated_state
+from dew.nn.linear import GatedDeltaNet, decode_gated_delta_rule, recurrent_gated_delta_rule
 from dew.training import MeshSpec
 
 pytestmark = pytest.mark.gpu(reason="each recurrence route's native kernel no model flow reaches: the ports, "
@@ -99,6 +111,21 @@ def named(fn, **kernels: str):
     return run
 
 
+def _port_draw(layer):
+    """Draw `(params, x, cotangent)` for `trains_on_its_port` with a jitted `layer.init`: eager init ran the
+    whole XLA recurrence forward pass every seed and left ~291 MiB/seed of cyclic-ref buffers in Python GC,
+    exhausting the 6.98 GiB A100 lane before KDA ran (row 14212); jitting DCEs the unused forward pass."""
+    init = jax.jit(named(layer.init, gated_delta_rule="xla"))
+
+    def draw(seed):
+        x = jax.random.normal(jax.random.key(seed), (ROWS, TOKENS, WIDTH)).astype(jnp.bfloat16)
+        params = init(jax.random.key(1000 + seed), x)
+        cotangent = jax.random.normal(jax.random.key(2000 + seed), x.shape).astype(jnp.bfloat16)
+        return params, x, cotangent
+
+    return draw
+
+
 def trains_on_its_port(make):
     """A layer over two rows of two packed documents each, its forward and the gradients of its input and
     every parameter under a drawn cotangent on its port (`PORT_KERNELS`, named), on par from float64 with
@@ -114,20 +141,13 @@ def trains_on_its_port(make):
     def apply(params, x):
         return layer.apply(params, x, packed())
 
-    def draw(seed):
-        x = jax.random.normal(jax.random.key(seed), (ROWS, TOKENS, WIDTH)).astype(jnp.bfloat16)
-        params = named(layer.init, gated_delta_rule="xla")(jax.random.key(1000 + seed), x)
-        cotangent = jax.random.normal(jax.random.key(2000 + seed), x.shape).astype(jnp.bfloat16)
-        return params, x, cotangent
-
     def truth(params, x, cotangent):
         wide = layer.clone(dtype=jnp.float64)
         return with_gradients(lambda params, x: wide.apply(params, x, packed()))(params, x, cotangent)
 
     assert_as_exact(named(with_gradients(apply), gated_delta_rule="fla"),
-                    named(with_gradients(apply), gated_delta_rule="xla"), draw,
+                    named(with_gradients(apply), gated_delta_rule="xla"), _port_draw(layer),
                     f"{type(layer).__name__} trained on its port", seeds=FEWEST_SEEDS, truth_fn=truth)
-
 
 TEMPLATE_REFUSES = {("gated_delta_net", "sm80"): 6860}
 """A layer's training step the recurrence template refuses on a GPU generation, by the open row tracking it:
@@ -143,7 +163,7 @@ def repeats_bit_for_bit(make, kernel: str):
     KernelRefused in its first run (row 8356)."""
     layer = make()
     x = jax.random.normal(jax.random.key(5), (ROWS, TOKENS, WIDTH)).astype(jnp.bfloat16)
-    params = named(layer.init, gated_delta_rule="xla")(jax.random.key(6), x)
+    params = jax.jit(named(layer.init, gated_delta_rule="xla"))(jax.random.key(6), x)
     step = jax.jit(named(jax.grad(lambda params, x: jnp.sum(layer.apply(params, x).astype(jnp.float32) ** 2),
                                   argnums=(0, 1)), gated_delta_rule=kernel))
     if kernel == "mosaic_gpu" and (make.__name__, generation.gpu_target().generation) in TEMPLATE_REFUSES:
@@ -154,20 +174,58 @@ def repeats_bit_for_bit(make, kernel: str):
     gpu_flow.repeats_bit_for_bit(step, params, x)
 
 
+IDLE_ROWS = np.asarray([True, False, True, True, False, False, True, False])
+"""The decode step's drawing rows beside idle ones (`the_decode_kernel_leaves_an_idle_row_alone`)."""
+
+
+def _drawing_rows(step):
+    """`step`'s output and state at the drawing rows (`IDLE_ROWS`) alone."""
+    def rows(*operands):
+        out, final = step(*operands)
+        return out[IDLE_ROWS], final[IDLE_ROWS]
+    return rows
+
+
+def _idle_draw(seed: int) -> tuple:
+    """A decode token's operands at Qwen3.5-0.8B's 16 heads 128 wide (`decode_operands`) and the rows that
+    draw (`IDLE_ROWS`), the mask an operand: the masked program reads it at run time."""
+    drawn = decode_operands(np.random.default_rng(1 + seed), IDLE_ROWS.size, 16, 128)
+    return (*drawn, jnp.asarray(IDLE_ROWS))
+
+
 def the_decode_kernel_leaves_an_idle_row_alone():
     """A serving step holds every slot, drawing or not: a row the step kernel (`decode_gated_delta_rule`)
     marks idle, at Qwen3.5-0.8B's 16 heads 128 wide, keeps its state bit for bit, unread and unwritten, and
-    outputs zeros; the drawing rows step to the bits they take with every row active."""
-    query, key, value, g, beta, state = decode_operands(np.random.default_rng(1), 8, 16, 128)
-    held = np.asarray(state)
-    active = jnp.asarray([True, False, True, True, False, False, True, False])
-    every, every_state = jax.jit(decode_gated_delta_rule)(query, key, value, g, beta, state)
-    got, got_state = jax.jit(decode_gated_delta_rule)(query, key, value, g, beta, state, active)
-    drawing = np.asarray(active)
-    np.testing.assert_array_equal(np.asarray(got)[drawing], np.asarray(every)[drawing])
-    np.testing.assert_array_equal(np.asarray(got_state)[drawing], np.asarray(every_state)[drawing])
-    np.testing.assert_array_equal(np.asarray(got)[~drawing], 0)
-    np.testing.assert_array_equal(np.asarray(got_state)[~drawing], held[~drawing])
+    outputs zeros."""
+    *operands, active = _idle_draw(0)
+    got, got_state = jax.jit(decode_gated_delta_rule)(*operands, active)
+    np.testing.assert_array_equal(np.asarray(got)[~IDLE_ROWS], 0)
+    np.testing.assert_array_equal(np.asarray(got_state)[~IDLE_ROWS], np.asarray(operands[-1])[~IDLE_ROWS])
+
+
+def the_donated_decode_kernel_steps_in_place_as_apart():
+    """The step kernel (`decode_gated_delta_rule`) in a program that donates its state (`donated_state`: its
+    launch reads and writes the state in place), at Qwen3.5-0.8B's 16 heads 128 wide with idle rows beside
+    drawing ones, gives the output and state bits of the same step whose next state is an output of its own:
+    an idle row's state untouched, a drawing row's stepped alike (row 14174)."""
+    *operands, active = _idle_draw(0)
+    apart = jax.tree.map(np.asarray, jax.jit(decode_gated_delta_rule)(*operands, active))
+    with donated_state():
+        stepped = jax.jit(decode_gated_delta_rule, donate_argnums=(5,))
+        in_place = jax.tree.map(np.asarray, stepped(*operands[:5], jnp.array(operands[5]), active))
+    for got, want in zip(in_place, apart, strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+def the_decode_kernels_drawing_rows_step_beside_idle_ones_as_with_none():
+    """The step kernel's (`decode_gated_delta_rule`) drawing rows beside idle ones, at Qwen3.5-0.8B's 16
+    heads 128 wide, on par (check 1) with the same step's every row active, the recurrence in float64 the
+    truth: a runtime mask's program and the unmasked one's, whose arithmetic need not round alike, so no
+    bits are compared (row 13548)."""
+    masked = jax.jit(decode_gated_delta_rule)
+    assert_as_exact(_drawing_rows(masked), _drawing_rows(lambda *given: masked(*given[:-1])), _idle_draw,
+                    "the decode step's drawing rows beside idle ones", seeds=FEWEST_SEEDS,
+                    truth_fn=_drawing_rows(lambda *given: recurrent_gated_delta_rule(*given[:-1])))
 
 
 def the_fused_decode_step_gives_the_same_bits_however_its_launches_are_timed():
@@ -198,10 +256,11 @@ def a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis: str
     # The data axis takes the devices the others leave.
     mesh = MeshSpec(**({} if axis == "data" else {axis: 2})).build(jax.devices()[:2])
 
+    init = jax.jit(module.init)
+
     def draw(seed):
         hidden = jax.random.normal(jax.random.key(13 + 2 * seed), (2, 12, 64), jnp.float32)
-        return module.init(jax.random.key(14 + 2 * seed), hidden[:, :1]), hidden
-
+        return init(jax.random.key(14 + 2 * seed), hidden[:, :1]), hidden
     def decoded(variables, hidden):
         return decode_through(module, variables, hidden, prefill=3)[0]
 
@@ -249,14 +308,14 @@ owner's "tf32 default") and its exponentials are ex2.approx's, which the interpr
 recurrence lane, 11-11): a cell each GPU kind runs, its family's own."""
 
 
-def template_stability_cells(site: str) -> list[Cell]:
-    """The template finite and on par where chunked forms break, one form's (`site`) every regime and
-    product."""
+def template_stability_cells(site: str, product: str) -> list[Cell]:
+    """The template finite and on par where chunked forms break, one form's (`site`) every regime, its
+    forward or its gradient (`product`)."""
     finite = template_stability.the_template_stays_finite_and_on_par_where_chunked_forms_break
     return [Cell(f"the template stays finite and on par where chunked forms break: {name} {regime} {product}"
                  f"{'' if forms is None else f' ({forms} forms)'}",
                  functools.partial(finite, name, regime, product, forms), fault=STRESS)
-            for name, regime, product, forms in template_stability.CASES if name == site]
+            for name, regime, taken, forms in template_stability.CASES if (name, taken) == (site, product)]
 
 
 def kimi_floor_cells() -> list[Cell]:
@@ -285,6 +344,12 @@ def ssd_port_cells() -> list[Cell]:
           for regime in stability.REGIMES),
         Cell("the SSD on the template under the fast forms is as exact as mamba_ssm",
              mamba_ssd.the_template_is_as_exact_as_mamba_ssm, native={"launch": "ssd template"}),
+        Cell("the SSD's training on the template at Nemotron-H 30B's widths is as exact natively as "
+             "interpreted on an A100",
+             mamba_ssd.the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_on_an_a100,
+             "sm80", mosaic=True, native={"launch": "ssd template"},
+             fault="an A100's Nemotron-H 30B SSD training cut over to the template (BIBLE section 7, "
+                   "row 13995)"),
         *(Cell(f"the SSD port's gradient is as exact as the recurrence's: {regime}",
                functools.partial(stability.the_ssd_ports_gradient_is_as_exact_as_the_recurrences, regime),
                fault=STRESS)
@@ -301,11 +366,29 @@ def selective_cells() -> list[Cell]:
                "sm90", native={"documents": "packed" if packed else "one", "state": str(held)})
           for packed, held in ((False, None), (True, None), (False, "through the template"))),
         # A forked call: its documents' states taken from and stored to its table across a program's chunks,
-        # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`).
-        *(Cell(f"the selective template is as exact over a forked call: {layout}",
+        # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`), held to the
+        # portable scan, as no upstream forks a call; its decays libdevice's expf
+        # (`selective.Scan.approx_math`: the hardware's ex2.approx put its gradients 2.5-2.8x the portable
+        # scan's distance on both, M-JS-332, row 14282). Kept by name on an H100 and an A100, as no
+        # covering's axis holds a fork.
+        *(Cell(f"the selective template is as exact over a forked call on an {target}: {layout}",
                functools.partial(selective_template.the_template_is_as_exact_over_a_forked_call, layout),
-               "sm90")
-          for layout in selective_template.FORKED),
+               target, mosaic=True, fault=FORKED)
+          for target in ("sm90", "sm80") for layout in selective_template.FORKED),
+        # An unforked call natively, its decays mamba_ssm's own ex2.approx, held to mamba_ssm run live
+        # (`selective_template.held_to`, a packed row's documents each a call from a zero state): one
+        # sequence, packed documents and the backward's hardest regimes in fp32, on an H100 and an A100
+        # (row 14282).
+        *(Cell(f"the selective template is as exact as mamba_ssm on an {target}: "
+               f"{'packed documents' if packed else 'one sequence'}",
+               functools.partial(selective_template.the_template_is_as_exact_as_its_reference, "interpreted",
+                                 packed),
+               target, mosaic=True, fault=NATIVE_ROUNDING)
+          for target in ("sm90", "sm80") for packed in (False, True)),
+        *(Cell(f"the selective template holds its hardest regime as mamba_ssm does on an {target}: {regime}",
+               functools.partial(selective_template.the_template_holds_its_hardest_regime, regime),
+               target, mosaic=True, fault=NATIVE_ROUNDING)
+          for target in ("sm90", "sm80") for regime in selective_template.REGIMES),
     ]
 
 
@@ -314,27 +397,39 @@ BITWISE = ("a bitwise check of its programs' runs on its GPU, no check-1 site: a
 """Why a cell compiles at its run (`Cell.at_run`): its property its programs' bits on its GPU."""
 
 
+def _port_layer_cells(make, port: str, label: str, repeat_kernels: tuple[str, ...]) -> list[Cell]:
+    """One recurrence layer trained on its port's kernels and repeating bit for bit on `repeat_kernels`."""
+    return [
+        Cell(f"{label} trains on its port on par with the portable rule ({PORT_KERNELS[port]})",
+             functools.partial(trains_on_its_port, make), fault=PACKED_PORT),
+        *(Cell(f"a {make.__name__} training step on {kernel} repeats bit for bit",
+               functools.partial(repeats_bit_for_bit, make, kernel), fault=RACES, at_run=BITWISE)
+          for kernel in repeat_kernels),
+    ]
+
+
+def gdn_port_cells() -> list[Cell]:
+    """GatedDeltaNet trained on its port and repeating bit for bit on fla and mosaic_gpu."""
+    return _port_layer_cells(gated_delta_net, "fla", "a gated delta net", ("fla", "mosaic_gpu"))
+
+
+def kda_port_cells() -> list[Cell]:
+    """KimiDeltaAttention trained on its port and repeating bit for bit on fla."""
+    return _port_layer_cells(kimi_delta_attention, "kda", "a Kimi delta attention layer", ("fla",))
+
+
+def fla_port_cells() -> list[Cell]:
+    """The GDN and KDA ports held directly against fla's own implementation across dtypes."""
+    return [Cell(f"the port is as exact as fla's own: {'kda' if per_key else 'gdn'} {dtypes}",
+                 functools.partial(fla_gdn.the_port_is_as_exact_as_fla, per_key, dtypes),
+                 native={"kernel": "kda" if per_key else "gdn", "dtypes": dtypes})
+            for per_key in (False, True) for dtypes in fla_gdn.FLA_DTYPES]
+
+
 def port_training_cells() -> list[Cell]:
     """Each recurrence layer trained on its port's kernels, its step repeating bit for bit, and the ports
     against fla's own."""
-    return [
-        Cell(f"a gated delta net trains on its port on par with the portable rule ({PORT_KERNELS['fla']})",
-             functools.partial(trains_on_its_port, gated_delta_net), fault=PACKED_PORT),
-        Cell(f"a Kimi delta attention layer trains on its port on par with the portable rule "
-             f"({PORT_KERNELS['kda']})", functools.partial(trains_on_its_port, kimi_delta_attention),
-             fault=PACKED_PORT),
-        # Kimi delta attention trains on its port alone: the template's fast backward takes no decay a key
-        # dimension.
-        *(Cell(f"a {make.__name__} training step on {kernel} repeats bit for bit",
-               functools.partial(repeats_bit_for_bit, make, kernel), fault=RACES, at_run=BITWISE)
-          for make, kernels in ((gated_delta_net, ("fla", "mosaic_gpu")), (kimi_delta_attention, ("fla",)))
-          for kernel in kernels),
-        *(Cell(f"the port is as exact as fla's own: {'kda' if per_key else 'gdn'} {dtypes}",
-               functools.partial(fla_gdn.the_port_is_as_exact_as_fla, per_key, dtypes),
-               native={"kernel": "kda" if per_key else "gdn", "dtypes": dtypes})
-          for per_key in (False, True) for dtypes in fla_gdn.FLA_DTYPES),
-    ]
-
+    return [*gdn_port_cells(), *kda_port_cells(), *fla_port_cells()]
 
 TURNED_TAKEN = ("sm90", "sm100")
 """The generations whose template takes a turned state's forked training (jsf-turnroute at main 079c0949c:
@@ -387,8 +482,16 @@ def walk_cells() -> list[Cell]:
 def decode_cells() -> list[Cell]:
     """The decode launches as a server runs them."""
     return [
+        # Each its rows' check, so the covering keeps both (`gpu_flow.covering`: a cell no native value
+        # distinguishes is dropped).
         Cell("the decode kernel leaves an idle row alone", the_decode_kernel_leaves_an_idle_row_alone,
-             native={"launch": "decode step"}, at_run=BITWISE),
+             native={"launch": "decode step", "rows": "idle"}, at_run=BITWISE),
+        Cell("the donated decode kernel steps in place as apart",
+             the_donated_decode_kernel_steps_in_place_as_apart,
+             native={"launch": "decode step", "rows": "donated"}, at_run=BITWISE),
+        Cell("the decode kernel's drawing rows step beside idle ones as with none",
+             the_decode_kernels_drawing_rows_step_beside_idle_ones_as_with_none,
+             native={"launch": "decode step", "rows": "drawing"}),
         Cell("the fused decode step gives the same bits however its launches are timed",
              the_fused_decode_step_gives_the_same_bits_however_its_launches_are_timed, fault=RACES,
              at_run=BITWISE),
@@ -398,6 +501,27 @@ def decode_cells() -> list[Cell]:
                fault="two GPUs")
           for axis in ("data", "tensor")),
     ]
+
+
+SKIPPED_PRODUCTS = "mma.sync's instructions a product's support skips, which an interpreter issues whole"
+"""Why the gated delta net's solve on mma.sync stays on the GPU: its merges issue the instructions their
+supports' terms fall in alone natively (`operands.Issuer.supports`); interpreted, every product is whole."""
+
+MMA_SYNC = ("sm80", "sm120")
+"""The generations whose solve issues its merges of their supports (mma.sync's): an A100's, an RTX PRO
+6000's."""
+
+
+def mma_sync_solve_cells() -> list[Cell]:
+    """The gated delta net's solve on each mma.sync GPU: a merge of its support bit for bit the whole
+    product, and the template's training step at a model's widths on par with fla's (check 1)."""
+    on_par = recurrence_matrix.a_gated_delta_nets_training_step_at_a_models_widths_is_on_par
+    return [each for name in MMA_SYNC for each in (
+        Cell(f"a product of its support is the whole product bit for bit on an {name}",
+             supported_products.a_product_of_its_support_is_the_whole_product_bit_for_bit, name, mosaic=True,
+             fault=SKIPPED_PRODUCTS, at_run=BITWISE),
+        Cell(f"a gated delta net's training step on the template at Qwen3.5-27B's widths is on par with fla's"
+             f" on an {name}", functools.partial(on_par, name), name, mosaic=True, fault=SKIPPED_PRODUCTS))]
 
 
 def lightning_cells() -> list[Cell]:
@@ -411,19 +535,26 @@ def lightning_cells() -> list[Cell]:
 
 
 FAMILIES = {"two-role walk": walk_cells,
-            **{f"template stability: {site}": functools.partial(template_stability_cells, site)
-               for site in dict.fromkeys(name for name, *_ in template_stability.CASES)},
+            **{f"template stability: {site} {product}":
+               functools.partial(template_stability_cells, site, product)
+               for site, product in dict.fromkeys((name, product) for name, _, product, _ in
+                                                  template_stability.CASES)},
             "template stability: Kimi at the floor": kimi_floor_cells, "lightning": lightning_cells,
+            "solve on mma.sync": mma_sync_solve_cells,
             "portable": portable_cells, "SSD port": ssd_port_cells, "selective scan": selective_cells,
             "forked template": forked_cells, "fp32 template": fp32_template_cells,
-            "port training and decode": lambda: [*port_training_cells(), *decode_cells()]}
+            "port training: gdn": gdn_port_cells, "port training: kda": kda_port_cells,
+            "port against fla": fla_port_cells, "decode": decode_cells}
 """The recurrence cells by family, each family a test of its own: the planner times and packs each, and one
 family's failure hides no other's (a single flow of every family ran past a GPU job's 50 minutes). The
-template's stability a family a form: every form's in one held 10 GiB and 1431 s of an sm90 tier's dry
-prepare, past its container's memory (train 1269). A
-layer's port training and its decode run as one flow. The Mosaic mainloop's forward and gradient on a GPU are
-the model flows' (tests/test_gpu_flows.py: Kimi's delta attention, Qwen3-Next's gated delta net, MiniMax's
-lightning attention), its cases the CPU's, interpreted and through the compile gate (row 5461)."""
+template's stability a family a form and product: every form's in one held 10 GiB and 1431 s of an sm90
+tier's dry prepare, past its container's memory (train 1269); a form's forward and gradient together up to
+706 s (the gated delta net's, scratch jsf-drytime-3 at eb9189cfc), two such in a prepare group 1,650 s (row
+12429). Port training (GDN, KDA, fla-port) and decode run as separate families so `conftest.release()` frees
+compiled executables and device memory between layers (row 14212). The Mosaic mainloop's forward and
+gradient on a GPU are the model flows' (tests/test_gpu_flows.py: Kimi's delta attention, Qwen3-Next's gated
+delta net, MiniMax's lightning attention), its cases the CPU's, interpreted and through the compile gate
+(row 5461)."""
 
 USERS = {"portable", "fp32 template", "forked template"}
 """The families whose claim is what a user's process computes, run in a process computing as a user's does
@@ -458,6 +589,47 @@ def test_the_recurrence_matrix_holds_on_this_gpu():
     GPU-only red seeded (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other pairs are the
     CPU's."""
     run_cells(kernel_matrix.seeded_cells("recurrence"))
+
+
+@pytest.mark.gpu(reason="the generated score tile has to hold on the native compiler, not only the CPU")
+@pytest.mark.generations("sm90")
+@generation_support.pinned("sm90")
+def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.algebra import recurrence_cases, recurrence_cases_derived
+    from dew.nn.kernels.templates import bundles
+
+    form = recurrence_cases.SCORES
+    assert bundles.of("sm90", jnp.bfloat16) is not None
+    shape = (64, 64)
+
+    def call(component):
+        def scores(products, decays, scales, out, product_tile, decay_tile, column, staged, ready):
+            # The family taken where the kernel is traced: a bundle instance has no statement, and an arm
+            # closing over one runs unprepared (M-AL-4's native run compiled all three arms on its GPU).
+            family = bundles.of("sm90", jnp.bfloat16)
+            for source, tile in ((products, product_tile), (decays, decay_tile), (scales, column)):
+                plgpu.copy_gmem_to_smem(source, tile, ready)
+            plgpu.barrier_wait(ready)
+            values = component(family.tile_of(product_tile), family.tile_of(decay_tile),
+                               family.columns_of(column))
+            plgpu.store(staged, values, optimized=False)
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(staged, out)
+            plgpu.wait_smem_to_gmem(0)
+
+        tile = plgpu.SMEM(shape, jnp.float32)
+        scratch = (tile, tile, plgpu.SMEM((64,), jnp.float32), tile, plgpu.Barrier(num_arrivals=3))
+        return jax.jit(plgpu.kernel(scores, out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+                                   num_threads=1, thread_name="wg", scratch_types=scratch))
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return tuple(rng.uniform(-0.5, 0.5, dims).astype(np.float32) for dims in (shape, shape, (64,)))
+
+    assert_as_exact(call(recurrence_cases_derived.scores), call(form.function), draw,
+                    "Mosaic recurrence scores, generated or traced", seeds=8, truth_fn=jax.jit(form.truth))
 
 
 def test_the_short_conv_matrix_holds_on_this_gpu():

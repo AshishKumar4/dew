@@ -24,6 +24,7 @@ Each lane moves its sites onto them (rows 4026 to 4030); then the slop check ref
 from __future__ import annotations
 
 import collections
+import contextvars
 import dataclasses
 import functools
 import inspect
@@ -53,12 +54,15 @@ _log = logging.getLogger(__name__)
 
 __all__ = [
     "Algebra",
+    "Issued",
     "KernelGlue",
     "Kind",
     "Protected",
     "Rare",
+    "Streamed",
     "Surrogate",
     "TangentKind",
+    "TileVisit",
     "WalkStep",
     "bound_span",
     "contracted",
@@ -68,6 +72,7 @@ __all__ = [
     "marked",
     "marked_call_p",
     "portable_formed",
+    "straight_through",
     "surrogate",
     "with_gradients_formed",
     "with_gradients_formed_at",
@@ -268,8 +273,8 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
     fixed = tuple(nondiff_argnums)
     rule = contracted("test_a_declared_derivative_holds_every_order")(
         jax.custom_vjp(bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
-    rule.defvjp(bound_span(kind, forward, static=fixed), bound_span(kind, backward, static=range(len(fixed))),
-                symbolic_zeros=symbolic_zeros)
+    rule.defvjp(bound_span(kind, forward, static=fixed, saving=True),
+                bound_span(kind, backward, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
     return rule
 
 
@@ -314,11 +319,12 @@ def custom_rule(value) -> tuple[str, dict] | None:
 
 
 def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
-                       static: Sequence[int] = ()) -> Callable[..., Result]:
+                       static: Sequence[int] = (), saving: bool = False) -> Callable[..., Result]:
     """`function` as one marked call of `kind` (`marked`) over its arrays, passed by position or by name: its
     other arguments (a static factor, a dtype, a Python number, an option) and those at its `static` positions
     (a custom derivative's `nondiff_argnums`, arrays among them, which its rule takes as constants) bound in,
-    so a constant still splits where it is known; a call of no array, `function` itself."""
+    so a constant still splits where it is known; a call of no array, `function` itself. A rule `saving`
+    residuals is marked so (`marked`)."""
     signature = inspect.signature(function)
     fixed = frozenset(static)
 
@@ -342,7 +348,7 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
             tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held),
             tuple((position, arg) for position, arg in enumerate(bound.args) if position in fixed),
             len(bound.args))
-        return marked(kind, span)(*map(_array, held))
+        return marked(kind, span, saving=saving)(*map(_array, held))
     return call
 
 
@@ -414,6 +420,27 @@ class WalkStep:
     or unrolled rotation holds it; inlined, it lowers to its index."""
 
 
+class TileVisit:
+    """A persistent kernel's visit of an output tile (`dew.nn.kernels.templates.persistent.tiled`): its
+    counter through a marked call, which a count of the kernel's work by emission reads as one tile, a role's
+    work in a trip of no walk step its tile's (`templates.emission`); inlined, it lowers to its counter."""
+
+
+class Streamed:
+    """A producer's load of one step of the stream its consumers share (`dew.nn.kernels.templates.rings.
+    streamed`): its index through a marked call, which a count of the kernel's work by emission reads as one
+    streamed step, a walking consumer's share of the steps its launch states (`templates.emission`); inlined,
+    it lowers to its index."""
+
+
+class Issued:
+    """Whether a consumer's share of a tile issues its products (`Issuer.issued_unless` in
+    `dew.nn.kernels.templates.mosaic`: none past its group's rows), through a marked call, which a count of
+    the kernel's work by emission reads as the predicate its launch states the steps of
+    (`cost.Stated.issued`): the work under it counted at those steps (`templates.emission`); inlined, it
+    lowers to its value."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Activation:
     """An activation's region (`dew.nn.activations`): `name`'s activation of its operand, or where `gated` a
@@ -432,14 +459,15 @@ class Rare:
     work, as a rare call's scaled launch states none; inlined, it lowers to its value."""
 
 
-type Kind = Protected | Surrogate | KernelGlue | Algebra | WalkStep | Activation | Rare
+type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued
+             | Activation | Rare)
 """What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
 
 type TangentKind = Protected | KernelGlue | Algebra
 """The kinds a tangent rule is declared as (`declared_tangent`): a surrogate's forward mode is `surrogate`'s
 alone, the one route whose rule reads the surrogate's own value."""
 
-marked_call_p = create_call_primitive("marked_call")
+marked_call_p = programs.register_call(create_call_primitive("marked_call"))
 """A marked span: a call of its body's jaxpr (`call_jaxpr`) under its `kind`, whose JVP, linearization,
 transpose, batching, partial evaluation and checkpointing are JAX's call primitive's, each a marked call of
 the same kind; lowered by inlining its body, so it costs nothing compiled, inside a Pallas kernel's body too
@@ -570,7 +598,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import report
 
-    if report.launch_tracing():
+    if report.launch_tracing() or any(variable.get() is not None for variable in _UNHELD_WHILE):
         # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds
         # (`tuning.lowered_once`); keyed here, its pending launch would miss at every launch and pin its
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
@@ -585,9 +613,26 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
             tuple(sorted(np.geterr().items())))
 
 
-def marked[Result](kind: Kind, function: Callable[..., Result]) -> Callable[..., Result]:
+_UNHELD_WHILE: list[contextvars.ContextVar] = []
+"""The contexts within which no marked span is held (`unheld_while`)."""
+
+
+def unheld_while(variable: contextvars.ContextVar) -> contextvars.ContextVar:
+    """`variable`, a context a trace reads that no trace's key states (`dew._cache.untraced`), registered so
+    that no marked span traced while it holds a value is held or taken from `_SPANS` (`_span_key`): a span
+    held there would carry what the context made it trace into every later trace of the same key, the
+    context set or not, a span enclosing one that reads it among them, whose key states only its own kind
+    (`dew.nn.in_backward`'s plan and gates, row 12980's review)."""
+    _UNHELD_WHILE.append(variable)
+    return variable
+
+
+def marked[Result](kind: Kind, function: Callable[..., Result], *,
+                   saving: bool = False) -> Callable[..., Result]:
     """`function` as one marked call of `kind` (`marked_call_p`) over its arguments, a tree of arrays: it
-    computes what `function` does, and every transform of it keeps a marked call of `kind`. An eager call
+    computes what `function` does, and every transform of it keeps a marked call of `kind`. A rule `saving`
+    residuals (`declared_derivative`'s forward) returns each output that is one of its operands, a residual
+    its backward reads as given, as that operand beside the call (`_forwarded`). An eager call
     (`_evaluating`), which no program records, is `function`'s own: traced, every such call traced a program
     a step's steady state paid each step (a decision task's eager scores, train 586). A traced call takes
     the program a call in the same state traced (`_SPANS`, `_span_key`)."""
@@ -620,13 +665,38 @@ def marked[Result](kind: Kind, function: Callable[..., Result]) -> Callable[...,
                         *closed.invars],
                 consts=[const for const, is_held in zip(closed.consts, held, strict=True) if not is_held])
             flat = [*lifted, *flat]
-        outputs = iter(marked_call_p.bind(*flat, call_jaxpr=closed, kind=kind))
+        plan = _forwarded(closed) if saving else None
+        if plan is None:
+            outputs = iter(marked_call_p.bind(*flat, call_jaxpr=closed, kind=kind))
+        else:
+            pruned, forwarded = plan
+            made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=kind))
+            outputs = iter([flat[forwarded[index]] if index in forwarded else next(made)
+                            for index in range(len(closed.outvars))])
         zeros = returned["zeros"]
         return jax.tree.unflatten(returned["structure"], [
             zeros[index] if index in zeros else next(outputs)
             for index in range(returned["structure"].num_leaves)])
     return call
 
+
+@jax_util.weakref_lru_cache
+def _forwarded(closed: jax_core.Jaxpr) -> tuple[jax_core.Jaxpr, dict[int, int]] | None:
+    """A saving rule's span (`marked`'s `saving`) without the outputs that are its own operands, and where
+    each was (its output's position, its operand's), None where none is: such an output, a residual the rule
+    saves as given (a layer's weight its backward reads), is that operand, as a call's output is a value it
+    makes, so a scan over layers took it for a step's own and stacked a copy of every layer's where it
+    forwards the scanned operand itself (row 14222). Held weakly by the span's program, so a span taken
+    again takes the same program and JAX's transforms of it hold theirs; no result holds the program it is
+    held by, so a program no held span keeps (`_holdable`) goes with its trace."""
+    operands = {var: index for index, var in enumerate(closed.invars)}
+    forwarded = {index: operands[var] for index, var in enumerate(closed.outvars)
+                 if isinstance(var, jax_core.Var) and var in operands}
+    if not forwarded:
+        return None
+    debug = closed.debug_info._replace(result_paths=None) if closed.debug_info is not None else None
+    return closed.replace(outvars=[var for index, var in enumerate(closed.outvars) if index not in forwarded],
+                          debug_info=debug), forwarded
 
 def _together_value[Input, Parameters](value: Input, parameters: Parameters) -> tuple[Input, Parameters]:
     """`formed_together`'s value: its operands as they are."""
@@ -654,3 +724,22 @@ def formed_together_at(operands: tuple, parameters: Collection[int]) -> tuple:
     leave only with the parameters' formed, every operand back at its position (`_apart`, `_together`)."""
     inputs, held = formed_together(*_apart(operands, parameters))
     return _together(inputs, held, parameters)
+
+
+def _rounded_value(x, rounded):
+    """`rounded` in `x`'s dtype, bit for bit, a negative zero included, which the kernels keep."""
+    return rounded.astype(x.dtype)
+
+
+def rounded_tangent(primals, tangents, value):
+    """The straight-through quantizer propagates only the written input's tangent."""
+    return tangents[0]
+
+
+straight_through = contracted("test_a_straight_through_rounding_holds_every_order")(
+    surrogate(_rounded_value, rounded_tangent))
+"""`rounded` forward, bit for bit in `x`'s dtype (`_rounded_value`), and the identity's derivative, `x`'s
+tangent, at every order, declared (`surrogate`): `x + (rounded - x)` would re-round wherever `rounded` lies
+far from `x` (a quantizer's clamp in bf16, a compensated value beside its plain form,
+`dew.diffusion.schedules.karras`), and turn a -0 into +0. A quantizer's estimator is Dew's choice
+(`dew.nn.fake_quant`)."""

@@ -76,11 +76,16 @@ CASES = (
 
 
 def _step(matrix: formats.NvFp4, out_dtype: str, kernel: str):
-    """The product's training step as `run(rows, cotangent)`, `nvfp4` named `kernel`."""
-    def product(rows):
+    """The product's training step as `run(rows, cotangent)`, `nvfp4` named `kernel` and `grouped_matmul` XLA
+    over the whole step: its reverse pass is traced where the cotangent is pulled back, after the forward's
+    scope, so a choice named around the forward alone left the rows' gradient to the selector's own default
+    (row 13736: the template's launch on an sm90)."""
+    stepped = with_gradients(lambda rows: gemm.nvfp4_product(rows, matrix, out_dtype=out_dtype))
+
+    def run(rows, cotangent):
         with generation.chosen(**XLA, nvfp4=kernel):
-            return gemm.nvfp4_product(rows, matrix, out_dtype=out_dtype)
-    return with_gradients(product)
+            return stepped(rows, cotangent)
+    return run
 
 
 def _truth(values: np.ndarray):

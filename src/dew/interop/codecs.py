@@ -136,9 +136,18 @@ def encode_e2m1(quotients: np.ndarray, *, ties: Literal['even', 'away']) -> np.n
     between two E2M1 values goes to the even code under 'even', the IEEE
     rounding of ml_dtypes' float4_e2m1fn cast (which has no infinity and
     saturates, measured, ml_dtypes 0.6), and to the larger magnitude under
-    'away'. The even element goes in the low nibble.
+    'away'. The even element goes in the low nibble. Float64 quotients round
+    as they are, against E2M1's midpoints in float64, once: no float32 cast
+    first, which can land a quotient just off a midpoint on it.
     """
-    if ties == 'even':
+    if ties == 'even' and quotients.dtype == np.float64:
+        magnitudes = np.minimum(np.abs(quotients), E2M1_MAX)
+        codes = np.zeros(magnitudes.shape, np.uint8)
+        for lower, midpoint in enumerate(np.asarray(E2M1_MIDPOINTS, np.float64)):
+            # Past the midpoint the upper code; on it the even of the two, the upper where the lower is odd.
+            codes += (magnitudes > midpoint) | ((magnitudes == midpoint) & bool(lower % 2))
+        codes |= np.signbit(quotients).astype(np.uint8) << 3
+    elif ties == 'even':
         codes = quotients.astype(ml_dtypes.float4_e2m1fn).view(np.uint8)
     else:
         magnitudes = np.searchsorted(E2M1_MIDPOINTS, np.abs(quotients), side='right')
@@ -359,9 +368,11 @@ class SourceQuantization:
     read from its stored shape before any of its values (`dew.nn.kernels.formats.unstaged`). The one
     statement of a format's packing (row 11644)."""
 
-    def tensor_names(self, tensors: Mapping[str, Stored]) -> tuple[str, ...]:
-        """The names left once every quantized weight is decoded."""
-        names = self.names(tensors)
+    def tensor_names(self, tensors: Mapping[str, Stored], *,
+                     names: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        """The names left once every quantized weight (`names`, the format's `names` of `tensors`, which a
+        caller that holds them hands over) is decoded."""
+        names = self.names(tensors) if names is None else names
         stored = {partner for name in names for partner in self.partners(name)}
         return (tuple(name for name in tensors if name not in stored)
                 + tuple(name for name in names if name not in tensors))
@@ -373,14 +384,16 @@ class SourceQuantization:
         format's partners are defined only for the weights it quantizes."""
         return self.decode(tensors, name) if name in quantized else tensors[name]
 
-    def dequantize(self, tensors: Mapping[str, Stored], *,
+    def dequantize(self, tensors: Mapping[str, Stored], *, names: tuple[str, ...] | None = None,
                    param_dtype: str = "float32") -> dict[str, Stored]:
-        """Each quantized weight in the dtype `param_dtype` keeps it in, its parts dropped: decoded in
-        float32 and cast, or straight into that dtype where the format decodes so (`decode_kept`), under
-        `AUTO` in the dtype the format decodes to (MXFP4's bf16). `read` and `decode` give a weight's
-        float32 value; this gives its storage. Every other tensor passes through unchanged."""
+        """Each quantized weight (`names`, the format's `names` of `tensors`, which a caller that holds them
+        hands over) in the dtype `param_dtype` keeps it in, its parts dropped: decoded in float32 and cast,
+        or straight into that dtype where the format decodes so (`decode_kept`), under `AUTO` in the dtype
+        the format decodes to (MXFP4's bf16). `read` and `decode` give a weight's float32 value; this gives
+        its storage. Every other tensor passes through unchanged."""
         out = dict(tensors)
-        names = self.names(tensors)
+        names = self.names(tensors) if names is None else names
+        quantized = frozenset(names)
         for name in names:
             out[name] = (checkpoint_array(self.decode(tensors, name), param_dtype) if self.decode_kept is None
                          else self.decode_kept(tensors, name, param_dtype))
@@ -389,7 +402,7 @@ class SourceQuantization:
                 out.pop(partner, None)
         # Each format finds its weights by their scales, so a weight that lost its
         # scale would load its codes as values; a dense weight is never stored so.
-        lost = [name for name, tensor in out.items() if name not in names and _encoded(name, tensor)]
+        lost = [name for name, tensor in out.items() if name not in quantized and _encoded(name, tensor)]
         if lost:
             raise ValueError(f"{', '.join(lost)} arrive encoded and the checkpoint holds no scale for them")
         return out
@@ -1128,7 +1141,7 @@ def _encoded_codes(
             "libraries' packing would spill or clamp; save dense instead, with "
             "dataclasses.replace(pretrained, "
             "config={k: v for k, v in pretrained.config.items() if k != 'quantization_config'}, "
-            "quantized_tensors=()).save(directory)"
+            "quantized={}).save(directory)"
         )
     return codes.astype(np.int32)
 
@@ -1761,14 +1774,12 @@ def _modelopt_as_nvfp4(tensors: Mapping[str, Stored], name: str, *, method: str 
     `[in / 16, out]`, its global scale the tensor's, decoding to the stored `[out, in]`; for a load that
     reads no values (`weights=False`), their shapes and dtypes (`jax.ShapeDtypeStruct`), so it holds the tree
     a load of values holds. Dense for an FP8 or NVFP4 weight, whose stored input scale its product quantizes
-    its input under (`dew.interop.quantized_loads.input_quantization`), and for an expert's (`experts.<k>.`
-    in its name, `v_experts.<k>.` among them, a stack's member, which Dew packs as a bank whole or not at
-    all; a shared expert's stays packable)."""
+    its input under (`dew.interop.quantized_loads.input_quantization`). An expert's (`experts.<k>.` in its
+    name) is its own matrix under its own tensor scale, which a load stacks with its stack's other members
+    into one bank, each member's tensor scale its own (`quantized_loads.with_banks`, row 11674)."""
     algo = _modelopt_algo(name, method, layers)
     if algo != 'W4A16_NVFP4':
         return f"it is stored as {algo}, whose product quantizes its input"
-    if re.search(r'experts\.\d+\.', name):
-        return "it is one expert's of a stack"
     from dew.nn.kernels.formats import unstaged
 
     stored = (unread.held(tensors[part]) for part in (name, *_modelopt_layer_parts(name, 'W4A16_NVFP4')))
@@ -1900,6 +1911,147 @@ CODEC_FIELDS = frozenset({QUANTIZATION_CONFIG, EXPERT_DTYPE})
 weights they name and refuses a format it cannot, before a family translator sees the config."""
 
 
+# --------------------------------------------------------------------------
+# Inkling 2's experts (quant_method modelopt under model_type inkling2_loop)
+# --------------------------------------------------------------------------
+#
+# thinkingmachines/Inkling-2-Mini states `{quant_method: modelopt, quant_algo: NVFP4}` and stores its
+# routed experts alone quantized, in no ModelOpt export's names: each layer's `w13_weight` and `w2_weight`
+# `[experts, rows, columns]` beside `_scale`, either NVFP4 (U8 packed E2M1 pairs, the even element in the
+# low nibble, an F8_E4M3 scale per 16 values and a per-expert factor `_amax` [experts] over
+# `_outer_scale_denominator` [1], layers 0-19) or MXFP8 (F8_E4M3 values under a U8 power-of-two exponent
+# per 32, layers 20-23; read off the release's shard headers). transformers dequantizes them so
+# (core_model_loading.py `Inkling2LoopDequantizeExperts` at 3a96649): every product in float32, the
+# group's scale first and the expert's factor after.
+
+INKLING2_TYPES = ("inkling2_loop", "inkling2_loop_text")
+"""The model types whose `modelopt` quantization is Inkling 2's own expert storage."""
+
+_INKLING2_PARTS = ("_scale", "_amax", "_outer_scale_denominator")
+
+
+def _inkling2_names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
+    names = tuple(sorted(name.removesuffix("_scale") for name in tensors
+                         if name.endswith((".w13_weight_scale", ".w2_weight_scale"))))
+    for name in names:
+        held = [part for part in ("", "_amax", "_outer_scale_denominator") if name + part in tensors]
+        if held not in ([""], ["", "_amax", "_outer_scale_denominator"]):
+            raise ValueError(f"{name} holds {held} beside its scale: MXFP8 its values alone, NVFP4 its "
+                             "codes, amax and outer_scale_denominator")
+    return names
+
+
+def _decode_inkling2(tensors: Mapping[str, Stored], name: str) -> Stored:
+    """One expert bank, float32 `[experts, rows, columns]`, as transformers dequantizes it."""
+    stored, scales = unread.held(tensors[name]), unread.held(tensors[name + "_scale"])
+    if name + "_amax" not in tensors:
+        if stored.dtype != ml_dtypes.float8_e4m3fn or stored.shape[-1] != scales.shape[-1] * 32:
+            raise ValueError(f"{name} is MXFP8, F8_E4M3 values under one exponent per 32, got {stored.dtype} "
+                             f"{stored.shape} under {scales.shape}")
+        values = stored.astype(np.float32).reshape(*scales.shape, 32) * e8m0_scales(scales)[..., None]
+        return values.reshape(stored.shape)
+    codes = _bytes(stored, _CODE_DTYPES)
+    if scales.dtype != ml_dtypes.float8_e4m3fn or codes.shape[-1] * 2 != scales.shape[-1] * 16:
+        raise ValueError(f"{name} is NVFP4, packed E2M1 pairs under an F8_E4M3 scale per 16, got "
+                         f"{codes.shape} under {scales.dtype} {scales.shape}")
+    factor = (unread.held(tensors[name + "_amax"], np.float32)
+              / unread.held(tensors[name + "_outer_scale_denominator"], np.float32))
+    groups = unread.lookup(_E2M1_BYTES, codes).reshape(*scales.shape, 16)
+    values = groups * scales.astype(np.float32)[..., None]
+    values = values * factor.reshape(-1, *(1,) * (values.ndim - 1))
+    return values.reshape(*codes.shape[:-1], 2 * codes.shape[-1])
+
+
+def _encode_inkling2(name: str, weight: np.ndarray, *, grid: Mapping[str, Stored] | None,
+                     loaded: Mapping[str, str | None]) -> dict[str, np.ndarray]:
+    """One expert bank `[experts, rows, columns]` written back as its release stored it, against the scales
+    its source shipped (`grid`, as ModelOpt's encoder writes against its own, `_modelopt_encode`). A value
+    equal to its stored code's decode as the load kept it (`_decode_inkling2`'s arithmetic, rounded to the
+    dtype the load decoded the bank into, `loaded`) keeps that code, whatever dtype the export hands the
+    value in (a bfloat16 load's tree, or that tree widened to float32), so a bank its training left as
+    loaded writes its codes back bit for bit, whatever its scales round (a zero scale, an expert factor a
+    group scale's product underflows, a decode the load's dtype rounds to zero); any other value, as it is
+    given, over its group's scale and its expert's factor, taken in float64, rounds to the nearest code,
+    saturating at E2M1's +-6 (NVFP4) or E4M3's +-448 (MXFP8). A value no code of a zero scale holds is
+    refused, as is a bank the load recorded no dtype of."""
+    if name not in loaded:
+        raise ValueError(f"{name}: its load recorded no dtype it decoded the bank into, which a value left "
+                         "as loaded is told apart in")
+    given = np.asarray(weight)
+    # A bank served packed (None) reaches the export decoded exactly in float32
+    # (`quantization.packed_values`).
+    kept_as = np.dtype(np.float32 if loaded[name] is None else loaded[name])
+    # Both sides held exactly in one dtype: float64 where either is, else float32, which holds bfloat16's,
+    # float16's and float32's values alike (NumPy joins no two 16-bit floats); no copy where they match.
+    common = np.dtype(np.float64 if np.float64 in (kept_as, given.dtype) else np.float32)
+
+    bits = np.dtype(f"uint{8 * common.itemsize}")
+
+    def unchanged(decoded) -> np.ndarray:
+        # Each value as given against its code's decode as the load kept it, bit for bit in the one dtype: a
+        # zero's sign and a NaN's payload (an E8M0 0xff scale's group decodes to NaN) among them.
+        as_loaded = np.asarray(decoded, np.float32).astype(kept_as, copy=False).astype(common, copy=False)
+        return as_loaded.view(bits) == given.astype(common, copy=False).view(bits)
+
+    if grid is not None and name + "_amax" in grid:
+        scale, amax, denominator, original = _gridded(
+            grid, name, (name + "_scale", name + "_amax", name + "_outer_scale_denominator", name))
+        stored = np.asarray(_bytes(original, _CODE_DTYPES))
+        kept = unchanged(_decode_inkling2({name: original, name + "_scale": scale, name + "_amax": amax,
+                                           name + "_outer_scale_denominator": denominator}, name))
+        packed = stored
+        if not kept.all():
+            factor = (np.asarray(amax, np.float32) / np.asarray(denominator, np.float32)).astype(np.float64)
+            effective = (np.repeat(np.asarray(scale).astype(np.float64), 16, axis=-1)
+                         * factor.reshape(-1, *(1,) * (given.ndim - 1)))
+            wide = given.astype(np.float64)
+            # Under a zero scale every code decodes to a zero, of the code's sign times the scale's: a
+            # changed zero takes the code of its own sign so; any other changed value none holds.
+            zeroed = (effective == 0) & ~kept
+            if np.any(zeroed & (wide != 0)):
+                raise ValueError(f"{name} has a zero NVFP4 scale and trained values outside its grid")
+            # A zero scale's quotient a zero of the value's sign over the scale's, which the encoder packs.
+            signed = np.where(zeroed & (np.signbit(wide) ^ np.signbit(effective)), -0.0, 0.0)
+            quotients = np.divide(wide, effective, out=signed, where=effective != 0)
+            fresh = encode_e2m1(quotients, ties='even')
+            # Each byte's half the stored code keeps from the stored byte, the other from the fresh one.
+            low = np.where(kept[..., 0::2], stored & 0x0f, fresh & 0x0f)
+            high = np.where(kept[..., 1::2], stored & 0xf0, fresh & 0xf0)
+            packed = (low | high).astype(np.uint8)
+        return {name: packed.view(np.asarray(original).dtype), name + "_scale": np.asarray(scale),
+                name + "_amax": np.asarray(amax), name + "_outer_scale_denominator": np.asarray(denominator)}
+    exponents, original = _gridded(grid, name, (name + "_scale", name))
+    kept = unchanged(_decode_inkling2({name: original, name + "_scale": exponents}, name))
+    codes = np.asarray(original).view(np.uint8)
+    if not kept.all():
+        # A group whose E8M0 scale is 0xff decodes every code of it to NaN, so no other value is one any code
+        # of it holds: an edit to anything but a NaN there is refused, not written back as NaN (audit
+        # 2026-11-27 P04); its untouched values are kept bit for bit above.
+        # The fresh codes of a bank its training changed alone: each group of 32 over its own power.
+        powers = e8m0_scales(np.asarray(exponents)).astype(np.float64)[..., None]
+        grouped = given.astype(np.float64).reshape(*powers.shape[:-1], 32)
+        unscaled = np.isnan(powers)
+        if unscaled.any():
+            edited = ~kept.reshape(grouped.shape) & unscaled & ~np.isnan(grouped)
+            if edited.any():
+                raise ValueError(f"{name} has {int(edited.sum())} values edited in MXFP8 groups whose scale "
+                                 "is NaN (E8M0 0xff), which no code of theirs holds")
+        fresh = np.clip(grouped / powers, -E4M3_MAX, E4M3_MAX).astype(ml_dtypes.float8_e4m3fn)
+        codes = np.where(kept, codes, fresh.view(np.uint8).reshape(codes.shape))
+    return {name: codes.view(ml_dtypes.float8_e4m3fn), name + "_scale": np.asarray(exponents)}
+
+
+def inkling2_experts(grid: Mapping[str, Stored] | None = None,
+                     loaded: Mapping[str, str | None] | None = None) -> SourceQuantization:
+    """Inkling 2's NVFP4 and MXFP8 expert banks (the section above), read as transformers dequantizes them
+    and written back against the scales the source shipped (`grid`), each bank's values told apart from
+    its load's in the dtype the load decoded it into (`loaded`, `_encode_inkling2`)."""
+    return SourceQuantization(
+        _inkling2_names, lambda name: tuple(name + part for part in _INKLING2_PARTS), _decode_inkling2,
+        partial(_encode_inkling2, grid=grid, loaded={} if loaded is None else loaded),
+        grid=lambda name: (name, *(name + part for part in _INKLING2_PARTS)))
+
+
 def quantization_record(config: Mapping[str, object]) -> Mapping[str, object] | None:
     """A config's `quantization_config`, or its text_config's where it declares it there alone (KimiK3Config
     lifts `text_config.quantization_config` onto itself, configuration_kimi_k3.py:282-283); None for
@@ -1914,15 +2066,18 @@ def quantization_record(config: Mapping[str, object]) -> Mapping[str, object] | 
 
 
 def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None = None,
-                        grid: Mapping[str, Stored] | None = None) -> SourceQuantization | None:
+                        grid: Mapping[str, Stored] | None = None,
+                        loaded: Mapping[str, str | None] | None = None) -> SourceQuantization | None:
     """Return the format a config's `quantization_config` declares, or None.
 
     A wrapper may declare it on its text_config alone (`quantization_record`).
     An fp8 config that declares `expert_dtype`, in quantization_config or
     beside it, is DeepSeek-V4's `.scale` storage; `scale_dtype` is the dtype
-    the source stored those scales in, which the codec writes back, and
+    the source stored those scales in, which the codec writes back,
     `grid` the scales and zeros an integer format encodes against
-    (`SourceQuantization.grid`).
+    (`SourceQuantization.grid`), and `loaded` the dtype a load decoded each
+    quantized weight into (`Pretrained.quantized_dtypes`), against which a
+    format whose writer keeps a value left as loaded tells it apart.
     """
     _refuse_mlx(config)
     quantization = quantization_record(config)
@@ -1975,6 +2130,11 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
     if method == "gptq":
         return gptq(_integer_bits(quantization, "gptq"),
                     v1=quantization.get("checkpoint_format", "gptq") == "gptq", grid=grid)
+    if method == "modelopt" and config.get("model_type") in INKLING2_TYPES:
+        if quantization.get("quant_algo") != "NVFP4":
+            raise ValueError(f"Inkling 2's release states quant_algo 'NVFP4' over its experts, got "
+                             f"{quantization.get('quant_algo')!r}")
+        return inkling2_experts(grid, loaded)
     if method == "modelopt":
         return modelopt_nvfp4(config, quantization, grid)
     raise ValueError(

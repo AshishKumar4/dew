@@ -38,6 +38,7 @@ from dew.nn.kernels.options import (
     compiler_options,
     program as outer_program,
 )
+from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kernels.tuning import tune
 from dew.nn.kv_cache import (
     PER_TOKEN_HEAD,
@@ -444,11 +445,9 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
     budget, so a row that stops or spends its budget goes inactive while the
     rest keep drawing; an inactive row's cache is not written. A grammar
     guides the draws as `strategies.Sample` does. The step runs the model
-    before it draws, so no device check comes before the model call: jax's
-    checkify cannot carry a check into a shard_map (jax-ml/jax#40907), and a
-    model on a mesh runs its expert dispatch in one. A token is therefore fed
-    in the step after the one that drew it, and a row that feeds nothing,
-    one seated this step, keeps the logits its prompt left. A server drawing
+    before it draws: a token is fed in the step after the one that drew it,
+    and a row that feeds nothing, one seated this step, keeps the logits its
+    prompt left. A server drawing
     speculative blocks runs `_speculated` instead.
     """
     if placement.plan is not None:
@@ -469,7 +468,11 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
         decoder = _mixed_step(model, params, pad_id, placement, state.decoder, last, fed, admission, progress)
     else:
         ops = decode_ops(model, params, pad_id, None, progress)
-        decoder = ops.advance(state.decoder, last, fed)
+        # The step owns the resident state and donates it (`_compiled`), and the token's next state replaces
+        # it: each recurrent state steps in place (`donated_state`), where written apart the donated cache
+        # copied it back, 4 MiB a gated delta layer a step at Qwen3.5's widths (row 14174).
+        with donated_state():
+            decoder = ops.advance(state.decoder, last, fed)
     if admission is not None and not mixed:
         # Only a row seated this step draws without feeding; with no admission
         # every drawing row fed, and the step's logits replace the held ones
@@ -553,7 +556,8 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
         image_groups=grouped("image_groups"), block_groups=grouped("block_groups"),
         admitted=Admitted(slots=admission.slots, cursors=admission.cursors,
                           tables=admission.tables if isinstance(placement, Paged) else None,
-                          continuing=placement.continuing),
+                          continuing=placement.continuing,
+                          keys=rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng))),
         mutable=["cache"],
         method="states_and_logits_at", **progressed(model, progress))
     held = jnp.where(fed[:, None], logits[0, :rows], decoder.logits)
@@ -620,11 +624,9 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     iteration), and the host throws the error when it reads them, one call
     later. The state comes back split as it went in.
 
-    Each iteration checks its own draws. jax's checkify cannot carry a check
-    into a shard_map (jax-ml/jax#40907), and every iteration after the first
-    calls the model, which may run one, after the checks of the iteration
-    before it; so the iterations' errors come out of the loop as values and
-    meet in one after it, the first iteration's ahead of the rest.
+    Each iteration checks its own draws; the iterations' errors come out of
+    the loop as values and meet in one after it, the first iteration's ahead
+    of the rest, so the host reads the earliest failure.
     """
 
     def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:

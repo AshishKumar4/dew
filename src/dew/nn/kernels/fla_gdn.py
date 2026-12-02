@@ -1164,6 +1164,12 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
     if keep:
         w, h, corrected = memory
     else:
+        # Recomputed once this call's cotangents are formed (its output's, or its final memory's alone where
+        # a caller reads only that), as jax.checkpoint's recompute waits on its own: read off the forward's
+        # residuals alone, XLA schedules it wherever those stand, and an unrolled stack held every layer's
+        # recomputed memory at its forward's peak (row 15043: the rung that recomputes it saved nothing).
+        (k, v, beta, a, g, g_lo, h0), (do, dht) = jax.lax.optimization_barrier(
+            ((k, v, beta, a, g, g_lo, h0), (do, dht)))
         w, u = recompute_w_u(k, v, beta, a, g, g_lo=g_lo, **kernels)
         h, corrected, _ = chunk_fwd_h(k, w, u, g, h0, g_lo=g_lo, **kernels)
     dv = chunk_bwd_dv_local(q, k, g, do, scale=scale, g_lo=g_lo, **kernels)

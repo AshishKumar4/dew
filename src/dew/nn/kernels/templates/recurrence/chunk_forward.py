@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew.nn import norms
 from dew.nn.kernels import chunked_launch, generation, recurrence, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, product
@@ -32,7 +33,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     padded_widths,
     per_key_refusal,
 )
-from dew.nn.kernels.templates.recurrence.output import output_launch
+from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
 from dew.nn.kernels.templates.recurrence.table import Table, turning_rows
 
 _OBSERVED: contextvars.ContextVar[list[Call] | None] = contextvars.ContextVar(
@@ -103,7 +104,8 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
                                                          mode="drop")
 
     def laid(x):
-        flat = x.reshape(tokens, *x.shape[2:])
+        # A host array taken as JAX's (a cotangent given as one), whose rows the traced index gathers.
+        flat = jnp.reshape(x, (tokens, *x.shape[2:]))
         kept = real.reshape((-1,) + (1,) * (flat.ndim - 1))
         return jnp.where(kept, flat[jnp.minimum(index, tokens - 1)], jnp.zeros((), x.dtype))
 
@@ -164,7 +166,8 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
             rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
             decay_bound: float | None = None,
                 ranged: bool = False, skip=None,
-            forked: ForkedTable | None = None, reads=None):
+            forked: ForkedTable | None = None, reads=None, normed: norms.OutputNorm | None = None,
+            gate=None, weight=None):
     """The chunked rule's forward on this mainloop: `(o [B, T, HV, Dv], final [B, HV, Dk, Dv])` for `q`, `k`
     `[B, T, H, Dk]`, `v` `[B, T, HV, Dv]`, the natural log decay `g`, a head's `[B, T, HV]` (the gated delta
     rule) or a key dimension's `[B, T, HV, Dk]` (Kimi delta attention), the write gate `beta` `[B, T, HV]` and
@@ -193,14 +196,16 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
     given (`recurrence.Hooks.erase` 'read', the preconditioned delta rules'): `S' = (I - beta k b^T) D S +
     beta k v^T`, the system's rows and the weights the reads' (`beta b k^T`, `w = X (b beta exp g)`), the
     memory's writes and the scores the keys' (`_solved`; under a decay a key dimension `_paired` and
-    `_key_weighted`)."""
+    `_key_weighted`). Where `normed` (`norms.OutputNorm`) is given, the output leaves through the gated
+    RMS norm in the output launch's epilogue (`output.Normed`), its gate `gate` `[B, T, HV, Dv]` and `weight`
+    `[Dv]`, in the operands' dtype."""
     out, final, _ = kept_forward(q, k, v, g, beta, h0, starts=starts, firsts=firsts,
                                  max_segments=max_segments, scale=scale, delta=delta, tiles=tiles, wide=wide,
                                  family=family, interpret=interpret, keeps=False,
                                  rounded=rounded, apart=apart, values_gated=values_gated,
                                  unit_pairs=unit_pairs,
                                  decay_bound=decay_bound, ranged=ranged, skip=skip, forked=forked,
-                                 reads=reads)
+                                 reads=reads, normed=normed, gate=gate, weight=weight)
     return out, final
 
 
@@ -213,7 +218,8 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                  decay_bound: float | None = None,
                      ranged: bool = False,
                  skip=None, forked: ForkedTable | None = None,
-                 reads=None) -> tuple[jax.Array, jax.Array, tuple]:
+                 reads=None, normed: norms.OutputNorm | None = None, gate=None,
+                 weight=None) -> tuple:
     """`forward`'s `(o, final)` and what the fast backward takes rather than compute again
     (`mainloop_backward.gradients`' `inverse` and `kept`): each chunk's inverse under a decay a head
     (`_solved`'s, None otherwise or where the call `keeps` none, `forward`'s), as fla's backward keeps its
@@ -221,7 +227,10 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     a decay a key dimension its prefix, `(w, h, corrected, stored, prefix)`, which the port keeps unless a
     remat rung recomputes them (`residuals.RECOMPUTED`), the caller's choice: the prefix, kept as fla_kda
     keeps its decay's cumulative sum, spares the backward's intra walk its launch, Kimi Linear's 162 us of an
-    A100's 8056 us training (M-JS-212)."""
+    A100's 8056 us training (M-JS-212). Where `normed` is given (`forward`'s, a forward without a gradient's:
+    a training call's norm follows its launches, `recurrence_chunk._normed`), the output is the
+    epilogue's."""
+    assert normed is None or skip is None or not delta, "an epilogue follows a skip the output launch adds"
     run = prepared(q, k, v, g, beta, h0, starts=starts, max_segments=max_segments, scale=scale, delta=delta,
                    tiles=tiles, family=family, interpret=interpret, keeps=keeps, firsts=firsts,
                    rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
@@ -232,10 +241,42 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     # The skip in the launch that holds the values as given (`Call.gated_keys`); where they hold them gated,
     # added to the output after it, landed fp32 (the output rounded once).
     fused = skip if call.gated_keys else None
+    epilogue, sides = None, ()
+    # The epilogue normalizes a row whole across its value blocks; a chunk walked a block of rows at a time
+    # (`Call.pair`) stores its rows a block at a time, so there the layers' norm follows the launch.
+    after = normed if normed is not None and call.pair_blocks > 1 else None
+    if normed is not None and after is None:
+        # The norm a row hook over the head's real values (`norms.norm_row_hook`): its gate laid as the
+        # output's rows and heads are, its weight every head's, each padded to the launch's value width.
+        columns = call.value_width
+        assert gate is not None and weight is not None, "an epilogue reads its gate and weight"
+        hook = norms.norm_row_hook(normed, run.value_width, out_dtype,
+                                        run.laid(zero_padded(gate, 3, columns)).reshape(call.rows, call.heads,
+                                                                                         columns),
+                                        zero_padded(weight, 0, columns).astype(jnp.float32))
+        epilogue = Normed.of(hook, jnp.dtype(normed.read_in or jnp.float32).name)
+        sides = tuple(side.value for side in hook.sides)
+    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
+    # Read back by the norm after the launch, its rows land in the norm's read dtype, as the epilogue reads
+    # the launch's fp32 sums.
+    landed = jnp.dtype(after.read_in or jnp.float32) if after is not None else out_dtype
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
-                      scale=run.scale, out_dtype=out_dtype, scores=run.scores, skip=fused)
+                      scale=run.scale, out_dtype=landed, scores=run.scores, skip=fused, normed=epilogue,
+                      sides=sides, turn_loads=turn_loads)
     final = run.final
-    o = run.unlaid(o.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
+
+    def unlaid(o):
+        return run.unlaid(o.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
+
+    if epilogue is not None:
+        assert fused is not None or skip is None, "the epilogue follows the skip"
+        return unlaid(o), final, (run.a, (run.w, run.h, run.corrected, run.stored,
+                                          run.prefix if call.per_key else None))
+    if after is not None:
+        read = unlaid(o).astype(after.read_in or jnp.float32)
+        return norms.output_normed(after, read, gate, weight, out_dtype, jnp.float32), final, (
+            run.a, (run.w, run.h, run.corrected, run.stored, None))
+    o = unlaid(o)
     if fused is None and skip is not None:
         o = recurrence.skip_added(o, skip, v, jnp.float32).astype(jnp.float32 if wide else run.dtype)
     assert final is not None, "a forward runs its states launch"
@@ -326,7 +367,7 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
         raise NotImplementedError(refused)
     if skipped and delta:
         raise NotImplementedError("the template takes the skip of a call without the delta rule alone, its "
-                                  "reverse walk the skip's gradient (`mainloop_backward._reverse`); the "
+                                  "local backward the skip's gradient (`mainloop_backward._local_back`); the "
                                   "delta rule's is added after it (`recurrence_chunk.chunk`)")
     return family
 
@@ -393,12 +434,12 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # port is its reference). Without it, a `rounded` call's (the SSD's under the run's fast forms, which its
     # route resolves, `recurrence_chunk.fast_rounding`) in the operands' dtype too, as mamba_ssm rounds its
     # scores and entered memories for its products (`_chunk_scan_fwd`'s `cb` and `prev_states`), its memory
-    # summed and passed in fp32: on an H100 Nemotron-H 4B's SSD forward took 0.581 ms against fp32's three
-    # parts' 2.031 and the port's 0.606, 30B's 0.249 against 0.593 and 0.229 (ssd-held-h100-fdab2424c); and
-    # fla's simple GLA's, its write gated on the values (`values_gated`, `Call.values_gated`). Else,
-    # and under the accurate forms, fp32's three parts, as the portable math holds them (a 16-bit call's
-    # rounded put the output 1.7 times and the final memory up to 540 times the portable math's distance from
-    # float64).
+    # summed and passed in fp32, a training call's boundaries in two limbs (`Call.limbed`): on an H100
+    # Nemotron-H 4B's SSD forward took 0.581 ms against fp32's three parts' 2.031 and the port's 0.606, 30B's
+    # 0.249 against 0.593 and 0.229 (ssd-held-h100-fdab2424c); and fla's simple GLA's, its write gated on the
+    # values (`values_gated`, `Call.values_gated`). Else, and under the accurate forms, fp32's three parts, as
+    # the portable math holds them (a 16-bit call's rounded put the output 1.7 times and the final memory up
+    # to 540 times the portable math's distance from float64).
     held = given if delta or rounded else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32))
     if apart and (delta or per_key or tiles.chunk % apart):
         raise NotImplementedError("the mainloop reads a token's state apart from its group's writes under a "
@@ -410,7 +451,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     call = Call(heads, heads // k.shape[2], width, columns, rows, given, held, per_key, delta, family,
                 interpret, target, tiles.chunk, ranged=ranged, apart=apart, values_gated=values_gated,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
-                residents=tiles.residents, alone=not keeps)
+                residents=tiles.residents, keys=tiles.keys, alone=not keeps)
     _record_observed(call)
     table = None if forked is None else tabled(forked, width, columns)
     # A skip reads the values a launch holds as given (`Call.gated_keys`); else it is added after them.

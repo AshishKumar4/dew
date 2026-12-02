@@ -13,7 +13,6 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .accumulation_template(self, step: int)
   .artifact(self, step: int | str | None = None) -> JSON
   .best: property -> int | None
-  .boxed(self, step: int | str | None = None) -> dict[tuple[str, ...], LogicalAxes]
   .close(self) -> None
   .committed(self) -> list[int]
   .control(self, step: int) -> dict
@@ -23,9 +22,11 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .kept(self) -> list[Kept]
   .latest: property -> int | None
   .local_path: property -> str
-  .materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *, step: int, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *, step: int, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
   .path(self, step: int) -> str
   .pinned(self, step: int | str | None = None) -> int
+  .placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .placement(self, step: int | str | None, *, mesh=None, layout=None, unread: tuple[tuple[str, ...], ...] = ()) -> HostPlacement
   .position(self, step: int, share: DataPartition) -> bytes | None
   .posthoc_ema(self, std: float, step: int | None = None) -> Variables
   .profile_metadata(self, step: int) -> tuple[int, tuple[float, ...]]
@@ -36,13 +37,12 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .restore_profiles(self, step: int) -> tuple[Variables, ...]
   .resumed(self, resume: Resume = 'auto') -> int | None
   .rollout_state(self, step: int, template: Mapping[str, object]) -> dict | None
-  .rung(self, step: int) -> JSON
-  .save(self, step: int, state: TrainState | Mapping[str, object], saved: bytes | None = None, metrics: Mapping[str, float] | None = None, *, share: DataPartition | None = None, ranking: Ranking | Sequence[Ranking] | None = None, control: dict | None = None, weights_only: bool = False, primary: str | None = None, artifact: JSON = None, rollout: Mapping[str, object] | None = None, tokenizer: Tokenizer | None = None, _laid: _Laid = _Laid(rung=None, training=None, boxed=None, held_apart=False)) -> None
-  .save_local(self, step: int, state: TrainState, saved: bytes | None, *, share: DataPartition | None = None, control: dict | None = None, artifact: JSON = None, rollout: Mapping[str, object] | None = None, _laid: _Laid = _Laid(rung=None, training=None, boxed=None, held_apart=False)) -> None
+  .save(self, step: int, state: TrainState | Mapping[str, object], saved: bytes | None = None, metrics: Mapping[str, float] | None = None, *, share: DataPartition | None = None, ranking: Ranking | Sequence[Ranking] | None = None, control: dict | None = None, weights_only: bool = False, primary: str | None = None, artifact: JSON = None, rollout: Mapping[str, object] | None = None, tokenizer: Tokenizer | None = None, _laid: _Laid = _Laid(rung=None, training=None, boxed=None, held_apart=False, staging=None)) -> None
+  .save_local(self, step: int, state: TrainState, saved: bytes | None, *, share: DataPartition | None = None, control: dict | None = None, artifact: JSON = None, rollout: Mapping[str, object] | None = None, _laid: _Laid = _Laid(rung=None, training=None, boxed=None, held_apart=False, staging=None)) -> None
   .source(self, step: int) -> str
   .stored(self, step: int | str | None = None) -> Variables
   .training(self, step: int) -> JSON
-  .variables(self, *, step: int | str | None = None, ema: bool | None = None, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',)), unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables
+  .variables(self, *, step: int | str | None = None, ema: bool | None = None, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',)), unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables
   .wait(self) -> None
   .window_size(self, step: int) -> int
   .would_keep(self, ranking: Ranking | Sequence[Ranking]) -> bool
@@ -171,6 +171,7 @@ class Objective()  [dew.objectives.base]
   .predict(self, params: Variables, batch: Batch, step: Step, *, train: bool, layers: Sequence[int] = (), logits: bool = True) -> tuple[Loss, Aux[Effects], Prediction]
   .predicts_by_head: property -> bool
   .preview(self, params: Variables, batch: Batch, step: Step, *, scored: Artifacts | None = None) -> Artifacts | None
+  .preview_refusal(self) -> str | None
   .program(self, name: Hashable, function: Callable, *, static_argnames: tuple[str, ...] = (), donate_argnames: tuple[str, ...] = (), holds: tuple[DeviceStep | AutoEncoder | Guidance | Stepping, ...] = (), modules: tuple[nn.Module, ...] = (), step: Mapping[str, Option] | None = None)
   .program_key(self) -> tuple[ProgramModule, ...]
   .progress(self, step: Step) -> Progress
@@ -280,6 +281,7 @@ class Supervised(model: nn.Module | Source[nn.Module], loss: Criterion, metrics:
   .predict(self, params: Variables, batch: Batch, step: Step, *, train: bool, layers: Sequence[int] = (), logits: bool = True) -> tuple[Loss, Aux[Effects], Prediction]
   .predicts_by_head: property -> bool
   .preview(self, params: Variables, batch: Batch, step: Step, *, scored: Artifacts | None = None) -> Artifacts | None
+  .preview_refusal(self) -> str | None
   .program(self, name: Hashable, function: Callable, *, static_argnames: tuple[str, ...] = (), donate_argnames: tuple[str, ...] = (), holds: tuple[DeviceStep | AutoEncoder | Guidance | Stepping, ...] = (), modules: tuple[nn.Module, ...] = (), step: Mapping[str, Option] | None = None)
   .program_key(self) -> tuple[ProgramModule, ...]
   .progress(self, step: Step) -> Progress
@@ -352,10 +354,7 @@ class Trainer(objective: Objective[Loss, Effects], optimizer: OptimizerSpec | Op
   .optimizer: property -> optax.GradientTransformation
   .place(self) -> tuple[TrainState, Placement[TrainState], bytes | None]
   .plan: property -> JSON
-  .reading(self, loader: Loader, prefetch: int = 2, *, examples=None, steps=None) -> None
-  .scheduled(self, updates: int | None) -> None
   .shardings(self, state: TrainState) -> Placement[TrainState]
-  .staged(self, state: TrainState) -> TrainState
   .state_mesh: cached property -> Mesh
   .step_flops: property -> StepFlops | None
   .stored(self, state: TrainState) -> TrainState
@@ -374,9 +373,9 @@ def jit(function: Callable[P, R], **arguments: Unpack[JitArguments]) -> OuterPro
 module kernels  [dew.kernels]
   class KernelRefused(choice: str, kernel: str, first: Refusal, rest: Iterator[Refusal]) -> None  [dew.nn.kernels.selection]
     .refusals: property -> list[Refusal]
-  class Kernels(attention: Literal['cudnn', 'flash', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None, attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None, blockwise_fp8: Literal['mosaic', 'xla'] | None = None, decode: Literal['cudnn', 'decode', 'reference', 'template', 'xla'] | None = None, delta_decode: Literal['fused', 'step', 'xla'] | None = None, delta_gates: Literal['apart', 'joined'] | None = None, diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None, gate_up: Literal['apart', 'joined'] | None = None, gated_delta_rule: Literal['fla', 'mosaic_gpu', 'xla'] | None = None, gated_mlp: Literal['apart', 'fused'] | None = None, gemm_epilogue: Literal['fused', 'xla'] | None = None, gemm_prologue: Literal['fused', 'xla'] | None = None, grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'triton', 'xla'] | None = None, layer_scan: Literal['plain', 'scanned'] | None = None, linear_ce: Literal['mosaic', 'xla'] | None = None, low_rank: Literal['fused', 'xla'] | None = None, mxfp8: Literal['mosaic', 'xla'] | None = None, narrow_copies: Literal['off', 'on'] | None = None, nvfp4: Literal['packed', 'xla'] | None = None, nvfp4_block: Literal['mosaic', 'xla'] | None = None, paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None, qkv: Literal['apart', 'joined'] | None = None, rms_norm: Literal['pallas', 'xla'] | None = None, selective_scan: Literal['mosaic_gpu', 'xla'] | None = None, short_conv: Literal['mosaic_gpu', 'xla'] | None = None, sparse_attention: Literal['template', 'xla'] | None = None, ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None, swiglu: Literal['pallas', 'xla'] | None = None, syrk: Literal['mosaic', 'xla'] | None = None, wkv4: Literal['mosaic_gpu', 'xla'] | None = None) -> None  [dew.kernels]
+  class Kernels(attention: Literal['cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None, attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None, blockwise_fp8: Literal['mosaic', 'xla'] | None = None, decode: Literal['cudnn', 'decode', 'reference', 'template', 'xla'] | None = None, delta_decode: Literal['fused', 'step', 'xla'] | None = None, delta_gates: Literal['apart', 'joined'] | None = None, diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None, gate_up: Literal['apart', 'joined'] | None = None, gated_delta_rule: Literal['fla', 'mosaic_gpu', 'xla'] | None = None, gated_mlp: Literal['apart', 'fused', 'wide'] | None = None, gemm_epilogue: Literal['fused', 'xla'] | None = None, gemm_prologue: Literal['fused', 'xla'] | None = None, grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'triton', 'xla'] | None = None, layer_scan: Literal['plain', 'scanned'] | None = None, linear_ce: Literal['mosaic', 'xla'] | None = None, low_rank: Literal['fused', 'xla'] | None = None, mxfp8: Literal['mosaic', 'xla'] | None = None, narrow_copies: Literal['off', 'on'] | None = None, nvfp4: Literal['packed', 'xla'] | None = None, nvfp4_block: Literal['mosaic', 'xla'] | None = None, paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None, qkv: Literal['apart', 'joined'] | None = None, rms_norm: Literal['pallas', 'xla'] | None = None, selective_scan: Literal['mosaic_gpu', 'xla'] | None = None, short_conv: Literal['mosaic_gpu', 'xla'] | None = None, sparse_attention: Literal['template', 'xla'] | None = None, ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None, swiglu: Literal['pallas', 'xla'] | None = None, syrk: Literal['mosaic', 'xla'] | None = None, wkv4: Literal['mosaic_gpu', 'xla'] | None = None, *, head: Literal['pallas', 'xla'] | None = None, memory_form: Literal['derived', 'form', 'general'] | None = None, merge: Literal['mosaic', 'triton'] | None = None, router: Literal['fused', 'xla'] | None = None) -> None  [dew.kernels]
     .named(self) -> dict[str, str]
-  choices = frozenset({'attention', 'attention_mainloop', 'blockwise_fp8', 'decode', 'delta_decode', 'delta_gates', 'diagonal_scan', 'gate_up', 'gated_delta_rule', 'gated_mlp', 'gemm_epilogue', 'gemm_prologue', 'grouped_matmul', 'layer_scan', 'linear_ce', 'low_rank', 'mxfp8', 'narrow_copies', 'nvfp4', 'nvfp4_block', 'paged_decode', 'qkv', 'rms_norm', 'selective_scan', 'short_conv', 'sparse_attention', 'ssd', 'swiglu', 'syrk', 'wkv4'})
+  choices = frozenset({'attention', 'attention_mainloop', 'blockwise_fp8', 'decode', 'delta_decode', 'delta_gates', 'diagonal_scan', 'gate_up', 'gated_delta_rule', 'gated_mlp', 'gemm_epilogue', 'gemm_prologue', 'grouped_matmul', 'head', 'layer_scan', 'linear_ce', 'low_rank', 'memory_form', 'merge', 'mxfp8', 'narrow_copies', 'nvfp4', 'nvfp4_block', 'paged_decode', 'qkv', 'rms_norm', 'router', 'selective_scan', 'short_conv', 'sparse_attention', 'ssd', 'swiglu', 'syrk', 'wkv4'})
   def use(kernels: dew.kernels.Kernels | None = None, /, **names: str) -> collections.abc.Iterator[None]  [dew.kernels]
 def pipeline(source: str, *, mesh: MeshSpec | Mesh | None = None, layout: Layout | None = None, dtype: DTypeLike | None = None, param_dtype: DTypeLike | Literal['auto'] | None = None, ema: bool | None = None, step: int | str | None = None, revision: str | None = None, trust: Sequence[str] = (), options: SourceOptions | None = None, precision: Numerics | str | None = None) -> TextToImage | TextGeneration | BlockGeneration | MaskedGeneration | SavedTask  [dew.inference.loading]
 def register(name: str, /) -> Callable[[M], M]  [dew.registry]
@@ -413,12 +412,10 @@ dew.config.DecoderRunConfig
   loop: Annotated[dew.nn.backbones.decoder_stack.Loop | None, Suppress] = None
   passes: Annotated[PassPolicy | None, Suppress] = None
 dew.config.MetricConfig
-  name: str
-  fields: JsonDict = builtins.dict()
+  bound: functools.partial[Any]
   defaults: JsonRecords = builtins.dict()
 dew.config.ObjectiveConfig
-  name: str
-  fields: JsonDict = builtins.dict()
+  bound: functools.partial[Any]
   defaults: JsonRecords = builtins.dict()
 dew.config.Prepared
   run: RunConfig
@@ -448,7 +445,7 @@ dew.config.Suite
   metrics: tuple[dew.config.MetricConfig, ...] | None = None
   every: int | str | None = None
 dew.config.diffusion.DiffusionRunConfig
-  model: ModelConfig = (lambda: ModelConfig('unet', dict(DEFAULT_MODEL_CONFIG)))()
+  model: ModelConfig = (lambda: ModelConfig(_unet()))()
   data: Annotated[dew.data.pipeline.Dataset | None, Suppress] = None
   validation: Annotated[dew.data.pipeline.Dataset | collections.abc.Mapping[str, dew.data.pipeline.Dataset] | None, Suppress] = None
   data_seed: int = 0
@@ -457,7 +454,7 @@ dew.config.diffusion.DiffusionRunConfig
   source: dew.interop.source_options.SourceOptions = dew.interop.source_options.SourceOptions()
   optim: dew.optim.OptimConfig = dew.optim.OptimConfig()
   trainer: dew.config.trainer.TrainerConfig = dew.config.trainer.TrainerConfig()
-  objective: ObjectiveConfig = (lambda: ObjectiveConfig('diffusion', {'solver': to_record(EulerAncestral(), Solver)}))()
+  objective: ObjectiveConfig = (lambda: ObjectiveConfig(functools.partial(DiffusionObjective, solver=EulerAncestral())))()
   lora: Annotated[dew.lora.LoRA, _SubcommandConfig] | None = None
   val_metrics: Annotated[tuple[dew.config.MetricConfig, ...], PrimitiveConstructorSpec] | None = None
   suites: Annotated[collections.abc.Mapping[str, dew.config.Suite], PrimitiveConstructorSpec] = builtins.dict()
@@ -475,14 +472,13 @@ dew.config.diffusion.FlowRolloutConfig
   steps: int = 11
   train_steps: int | None = None
 dew.config.env.EnvConfig
-  name: str
-  fields: JsonDict = builtins.dict()
+  bound: functools.partial[Any]
   defaults: JsonRecords = builtins.dict()
   count: int | None = None
   episode_length: int | None = None
   action_repeat: int = 1
 dew.config.env.EnvRunConfig
-  model: ModelConfig = (lambda: ModelConfig('dew.objectives.rl.dreamer:WorldModel'))()
+  model: ModelConfig = (lambda: ModelConfig(functools.partial(WorldModel)))()
   data: Annotated[dew.data.pipeline.Dataset | None, Suppress] = None
   validation: Annotated[dew.data.pipeline.Dataset | collections.abc.Mapping[str, dew.data.pipeline.Dataset] | None, Suppress] = None
   data_seed: int = 0
@@ -491,7 +487,7 @@ dew.config.env.EnvRunConfig
   source: dew.interop.source_options.SourceOptions = dew.interop.source_options.SourceOptions()
   optim: dew.optim.OptimConfig = dew.optim.OptimConfig()
   trainer: TrainerConfig = (lambda: TrainerConfig(eval_every=None, checkpoint_every=None))()
-  objective: ObjectiveConfig = (lambda: ObjectiveConfig('dew.objectives.rl.dreamer:DreamerV3Objective'))()
+  objective: ObjectiveConfig = (lambda: ObjectiveConfig(functools.partial(DreamerV3Objective)))()
   lora: Annotated[dew.lora.LoRA, _SubcommandConfig] | None = None
   val_metrics: Annotated[tuple[dew.config.MetricConfig, ...], PrimitiveConstructorSpec] | None = None
   suites: Annotated[collections.abc.Mapping[str, dew.config.Suite], PrimitiveConstructorSpec] = builtins.dict()
@@ -507,15 +503,14 @@ dew.config.env.EpisodesConfig
   reached: tuple[str, ...] = ()
   drawn: bool = False
 dew.config.env.RolloutConfig
-  name: str = 'dreamer'
-  fields: JsonDict = builtins.dict()
+  bound: functools.partial[Any] = (lambda: functools.partial(DreamerRollout))()
   defaults: JsonRecords = builtins.dict()
 dew.config.env.TeacherConfig
   run: str
   step: int | str | None = None
   demonstrates: bool = False
 dew.config.jepa.JepaRunConfig
-  model: ModelConfig = (lambda: ModelConfig('jepa_encoder', {'precision': 'default'}))()
+  model: ModelConfig = (lambda: ModelConfig(functools.partial(JepaEncoder, precision='default')))()
   data: Annotated[dew.data.pipeline.Dataset | None, Suppress] = None
   validation: Annotated[dew.data.pipeline.Dataset | collections.abc.Mapping[str, dew.data.pipeline.Dataset] | None, Suppress] = None
   data_seed: int = 0
@@ -524,19 +519,19 @@ dew.config.jepa.JepaRunConfig
   source: dew.interop.source_options.SourceOptions = dew.interop.source_options.SourceOptions()
   optim: OptimConfig = (lambda: OptimConfig(lr=0.001))()
   trainer: dew.config.trainer.TrainerConfig = dew.config.trainer.TrainerConfig()
-  objective: ObjectiveConfig = (lambda: ObjectiveConfig('jepa'))()
+  objective: ObjectiveConfig = (lambda: ObjectiveConfig(functools.partial(JepaObjective)))()
   lora: Annotated[dew.lora.LoRA, _SubcommandConfig] | None = None
   val_metrics: Annotated[tuple[dew.config.MetricConfig, ...], PrimitiveConstructorSpec] | None = None
   suites: Annotated[collections.abc.Mapping[str, dew.config.Suite], PrimitiveConstructorSpec] = builtins.dict()
   val_summaries: Annotated[tuple[dew.scores.Summary, ...], PrimitiveConstructorSpec] = ()
-  predictor: JsonDict = builtins.dict()
+  predictor: Annotated[functools.partial[JepaPredictor], record_argument(functools.partial[JepaPredictor])] = (lambda: functools.partial(JepaPredictor))()
   num_target_blocks: int = 4
   target_scale: tuple[float, float] = (0.15, 0.2)
   target_aspect: tuple[float, float] = (0.75, 1.5)
   probe_classes: int | None = None
   knn_k: int = 20
 dew.config.lm.LMRunConfig
-  model: ModelConfig = (lambda: ModelConfig('causal_transformer', {}))()
+  model: ModelConfig = dew.config.DecoderRunConfig.transformer_model()
   data: Annotated[dew.data.pipeline.Dataset | None, Suppress] = None
   validation: Annotated[dew.data.pipeline.Dataset | collections.abc.Mapping[str, dew.data.pipeline.Dataset] | None, Suppress] = None
   data_seed: int = 0
@@ -545,7 +540,7 @@ dew.config.lm.LMRunConfig
   source: dew.interop.source_options.SourceOptions = dew.interop.source_options.SourceOptions()
   optim: OptimConfig = (lambda: OptimConfig(lr=0.0006, optimizer=AdamW(weight_decay=0.1), clip=1.0))()
   trainer: dew.config.trainer.TrainerConfig = dew.config.trainer.TrainerConfig()
-  objective: ObjectiveConfig = (lambda: ObjectiveConfig('lm'))()
+  objective: ObjectiveConfig = (lambda: ObjectiveConfig(functools.partial(LMObjective)))()
   lora: Annotated[dew.lora.LoRA, _SubcommandConfig] | None = None
   val_metrics: Annotated[tuple[dew.config.MetricConfig, ...], PrimitiveConstructorSpec] | None = None
   suites: Annotated[collections.abc.Mapping[str, dew.config.Suite], PrimitiveConstructorSpec] = builtins.dict()
@@ -632,7 +627,7 @@ dew.config.world_model.TokenizerConfig
   run: str
   step: int | str | None = None
 dew.config.world_model.WorldModelRunConfig
-  model: ModelConfig = (lambda: ModelConfig('dew.objectives.world_model:CausalTokenizer'))()
+  model: ModelConfig = (lambda: ModelConfig(functools.partial(CausalTokenizer)))()
   data: Annotated[dew.data.pipeline.Dataset | None, Suppress] = None
   validation: Annotated[dew.data.pipeline.Dataset | collections.abc.Mapping[str, dew.data.pipeline.Dataset] | None, Suppress] = None
   data_seed: int = 0
@@ -641,7 +636,7 @@ dew.config.world_model.WorldModelRunConfig
   source: dew.interop.source_options.SourceOptions = dew.interop.source_options.SourceOptions()
   optim: dew.optim.OptimConfig = dew.optim.OptimConfig()
   trainer: dew.config.trainer.TrainerConfig = dew.config.trainer.TrainerConfig()
-  objective: ObjectiveConfig = (lambda: ObjectiveConfig('dew.objectives.world_model:TokenizerObjective'))()
+  objective: ObjectiveConfig = (lambda: ObjectiveConfig(functools.partial(TokenizerObjective)))()
   lora: Annotated[dew.lora.LoRA, _SubcommandConfig] | None = None
   val_metrics: Annotated[tuple[dew.config.MetricConfig, ...], PrimitiveConstructorSpec] | None = None
   suites: Annotated[collections.abc.Mapping[str, dew.config.Suite], PrimitiveConstructorSpec] = builtins.dict()
@@ -663,7 +658,7 @@ dew.decision.config.CrossContext
   text: TextCondition | None = None
   form: Literal['idefics', 'shared'] = 'idefics'
 dew.decision.config.DecisionRunConfig
-  model: ModelConfig = (lambda: ModelConfig('causal_transformer', {}))()
+  model: ModelConfig = dew.config.DecoderRunConfig.transformer_model()
   data: Annotated[dew.data.pipeline.Dataset | None, Suppress] = None
   validation: Annotated[dew.data.pipeline.Dataset | collections.abc.Mapping[str, dew.data.pipeline.Dataset] | None, Suppress] = None
   data_seed: int = 0
@@ -672,7 +667,7 @@ dew.decision.config.DecisionRunConfig
   source: dew.interop.source_options.SourceOptions = dew.interop.source_options.SourceOptions()
   optim: OptimConfig = (lambda: OptimConfig(lr=2.5e-05))()
   trainer: dew.config.trainer.TrainerConfig = dew.config.trainer.TrainerConfig()
-  objective: ObjectiveConfig = (lambda: ObjectiveConfig('decision'))()
+  objective: ObjectiveConfig = (lambda: ObjectiveConfig(functools.partial(DecisionObjective)))()
   lora: Annotated[dew.lora.LoRA, _SubcommandConfig] | None = None
   val_metrics: Annotated[tuple[dew.config.MetricConfig, ...], PrimitiveConstructorSpec] | None = None
   suites: Annotated[collections.abc.Mapping[str, dew.config.Suite], PrimitiveConstructorSpec] = builtins.dict()
@@ -751,6 +746,12 @@ dew.decision.layout.OptionLines
   marker: Literal['none', 'before', 'after'] = 'none'
   noul_first: Literal['true', 'false'] = 'true'
   values: dew.decision.layout.Values = Values(indexed=None, item='[{index}] {value}', start=0, empty=None, names='as_is')
+  alike: bool = False
+  unnamed: str | None = None
+  exact: bool = False
+  kind_render: collections.abc.Mapping[str, Render] = builtins.dict()
+  falsy_criteria: bool = False
+  rstrip: bool = False
 dew.decision.layout.Reads
   table: tuple[tuple[str, str, How], ...]
 dew.decision.layout.RequestSummary
@@ -760,6 +761,7 @@ dew.decision.layout.RequestSummary
   options_join: str = ', '
   render: Render = 'entry'
   values: dew.decision.layout.Values = Values(indexed=None, item='[{index}] {value}', start=0, empty=None, names='as_is')
+  kinds: collections.abc.Mapping[str, str] | None = None
 dew.decision.layout.Schema
   stream: str = 'row'
 dew.decision.layout.Special
@@ -783,6 +785,7 @@ dew.decision.layout.Values
   start: int = 0
   empty: str | None = None
   names: Literal['as_is', 'words', 'lower'] = 'as_is'
+  positions: int | None = None
 dew.diffusion.discrete.MDLM
   mask_id: int
   eps: float = 0.001
@@ -899,7 +902,7 @@ dew.interop.source_options.SourceOptions
   step: int | str | None = None
   ema: bool | None = None
 dew.kernels.Kernels
-  attention: Literal['cudnn', 'flash', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None
+  attention: Literal['cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None
   attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None
   blockwise_fp8: Literal['mosaic', 'xla'] | None = None
   decode: Literal['cudnn', 'decode', 'reference', 'template', 'xla'] | None = None
@@ -908,13 +911,16 @@ dew.kernels.Kernels
   diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None
   gate_up: Literal['apart', 'joined'] | None = None
   gated_delta_rule: Literal['fla', 'mosaic_gpu', 'xla'] | None = None
-  gated_mlp: Literal['apart', 'fused'] | None = None
+  gated_mlp: Literal['apart', 'fused', 'wide'] | None = None
   gemm_epilogue: Literal['fused', 'xla'] | None = None
   gemm_prologue: Literal['fused', 'xla'] | None = None
   grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'triton', 'xla'] | None = None
+  head: Literal['pallas', 'xla'] | None = None  [keyword-only]
   layer_scan: Literal['plain', 'scanned'] | None = None
   linear_ce: Literal['mosaic', 'xla'] | None = None
   low_rank: Literal['fused', 'xla'] | None = None
+  memory_form: Literal['derived', 'form', 'general'] | None = None  [keyword-only]
+  merge: Literal['mosaic', 'triton'] | None = None  [keyword-only]
   mxfp8: Literal['mosaic', 'xla'] | None = None
   narrow_copies: Literal['off', 'on'] | None = None
   nvfp4: Literal['packed', 'xla'] | None = None
@@ -922,6 +928,7 @@ dew.kernels.Kernels
   paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None
   qkv: Literal['apart', 'joined'] | None = None
   rms_norm: Literal['pallas', 'xla'] | None = None
+  router: Literal['fused', 'xla'] | None = None  [keyword-only]
   selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
   short_conv: Literal['mosaic_gpu', 'xla'] | None = None
   sparse_attention: Literal['template', 'xla'] | None = None
@@ -952,6 +959,30 @@ dew.nn.backbones.decoder_stack.Loop
   theta_passes: int | None = None
   messages: dew.nn.cross_pass.CrossPass | None = None
   gathered: bool = False
+  exit_at: Literal['coda', 'block'] = 'coda'
+  exit_by: Literal['token', 'row'] = 'token'
+  blocks: tuple[tuple[int, int], ...] | None = None
+  euler: bool = False
+dew.nn.backbones.jepa.JepaPredictor
+  mlp_ratio: int = 4  [keyword-only]
+  dtype: str | type[Any] | numpy.dtype | jax._src.typing.SupportsDType | Any | None = None  [keyword-only]
+  precision: None | str | jax._src.lax.lax.Precision | tuple[str, str] | tuple[jax._src.lax.lax.Precision, jax._src.lax.lax.Precision] = None  [keyword-only]
+  force_fp32_for_softmax: bool = True  [keyword-only]
+  norm_epsilon: float = 1e-05  [keyword-only]
+  dropout_rate: float = 0.0  [keyword-only]
+  qk_norm: bool = False  [keyword-only]
+  num_heads: int = 6
+  ssm_attention_ratio: str = 'all-attn'  [keyword-only]
+  ssm_state_dim: int = 64  [keyword-only]
+  bidirectional_ssm: bool = True  [keyword-only]
+  grid: tuple[int, int] = (14, 14)
+  emb_features: int = 384
+  predictor_features: int = 192
+  num_layers: int = 6
+  scan_order: str = 'raster'
+  factorized: bool = False
+  parent: flax.linen.module.Module | flax.core.scope.Scope | flax.linen.module._Sentinel | None = <flax.linen.module._Sentinel object>
+  name: str | None = None
 dew.nn.cross_pass.CrossPass
   block_size: int = 4
   rank: int = 64
@@ -959,6 +990,9 @@ dew.nn.cross_pass.CrossPass
   normalize_values: bool = True
   scale_by_input_rms: bool = True
   norm_eps: float | None = None
+  normalize_message: bool = True
+  scaled: bool = False
+  gained: bool = True
 dew.nn.dex.DifferentialExtension
   layers: tuple[tuple[int, tuple[int, ...]], ...]
   lambda_init: float | None = None
@@ -1136,8 +1170,7 @@ dew.quantization.Quantization
   bwd_qtype: QuantizedDtype | None = None
   bwd_stochastic_rounding: Rounding | None = None
 dew.registry.ModelConfig
-  name: str = 'simple_dit'
-  fields: JsonDict = builtins.dict()
+  bound: functools.partial[Any] = dew.registry._simple_dit()
   defaults: JsonRecords = builtins.dict()
   wrappers: tuple[Wrapper, ...] = ()
 dew.sampling.text.Sampling
@@ -1446,4 +1479,4 @@ dew.telemetry.records.TrialFinished
   overrides: Mapping[str, JSON]
   value: float
 dew.data.generation.GENERATION_SCHEMA = 2
-dew.training.rungs.RECORD_VERSION = 3
+dew.training.rungs.RECORD_VERSION = 4

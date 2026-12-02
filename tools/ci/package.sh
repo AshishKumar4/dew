@@ -6,6 +6,15 @@
 # which Dew carries fixes; and the accelerator extras resolve against the indexes constraints.txt names. GitHub's CI
 # runs it for a pull request and a release on a hosted runner (.github/workflows/ci.yml).
 #
+# The package is built from the checkout's committed tree staged apart (git archive HEAD), never from the
+# checkout: its ignored package data (src/dew/algebra/derived, which a catalogue run writes) reaches no wheel,
+# and nothing here writes to it. A release's package carries the template derivations its CI derived
+# (DEW_DERIVED: a directory holding one directory a generation, named for it, each holding that generation's
+# entries, as tools/ci/derived.sh writes them; DEW_GENERATIONS: the generations it must hold, each with one
+# entry at least): their union, one name one content whichever generation derived it (an entry is named by its
+# key), staged in the package's place, and its wheel refused unless it holds exactly them. Any other build
+# ships none.
+#
 # Usage: sh tools/ci/package.sh [dist directory]   from the checkout's top, with uv on PATH; the directory (dist by
 #                                                   default) is left holding the sdist and wheel it checked.
 set -eu
@@ -18,8 +27,27 @@ trap 'rm -rf "$work"' EXIT
 uv venv -q --seed -p "$python" "$work/build"
 "$work/build/bin/python" -m pip install -q -r tools/pip.txt
 "$work/build/bin/python" -m pip install -q build twine
+tree=$work/tree
+mkdir "$tree"
+git archive HEAD | tar -x -C "$tree"
+into=$tree/src/dew/algebra/derived
+mkdir -p "$into"
+if [ -n "${DEW_DERIVED:-}" ]; then
+  [ -n "${DEW_GENERATIONS:-}" ] || { echo "package: DEW_DERIVED names no DEW_GENERATIONS it must hold"; exit 1; }
+  # The generations' union staged and weighed by the one rule of what a package may carry (tools/derived_weight.py).
+  # shellcheck disable=SC2086 # Each generation its own word.
+  "$work/build/bin/python" tools/derived_weight.py stage "$into" "$DEW_DERIVED" $DEW_GENERATIONS ||
+    { echo "package: the release's derivations could not be staged"; exit 1; }
+fi
+(cd "$into" && ls) | sort > "$work/derived.txt"
 rm -rf "$dist"
-"$work/build/bin/python" -m build --outdir "$dist"
+dist=$(mkdir -p "$dist" && cd "$dist" && pwd)
+(cd "$tree" && "$work/build/bin/python" -m build --outdir "$dist")
+# The wheel's derivations are exactly the staged ones: every one, and none else.
+"$work/build/bin/python" -m zipfile -l "$dist"/*.whl | sed -n 's|.*dew/algebra/derived/\([^/ ]*\.json\) .*|\1|p' \
+  | sort > "$work/shipped.txt"
+cmp -s "$work/derived.txt" "$work/shipped.txt" || {
+  echo "package: the wheel's derivations are not the staged ones:"; diff "$work/derived.txt" "$work/shipped.txt"; exit 1; }
 "$work/build/bin/python" -m twine check --strict "$dist"/*
 "$work/build/bin/python" tools/check_distribution.py "$dist"/*
 "$work/build/bin/python" tools/smoke_wheel.py "$dist"/*.whl

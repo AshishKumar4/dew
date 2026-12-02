@@ -13,7 +13,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import launches
-from dew.nn.kernels.templates import fed, mosaic, resources, ring_family
+from dew.nn.kernels.templates import fed, mosaic, resources, ring_family, swizzling
+
+WAIT_MOST = 7
+"""The most product groups a warpgroup's wait leaves in flight: `wgmma.wait_group`'s immediate, 0 to 7 (PTX
+ISA, wgmma.wait_group; CUTLASS's `warpgroup_wait` asserts the same range)."""
 
 
 class WgmmaLayout:
@@ -85,16 +89,20 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         accumulator = min(widest, self.widest_product or widest) * self.rows // resources.THREADS
         return accumulator + self.assembled if widest else 0
 
-    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T], *,
-                        pending: int = 0) -> tuple[T, jax.Array]:
+    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T]
+                        ) -> tuple[T, jax.Array]:
 
         def scores(acc_ref):
             plgpu.wgmma(acc_ref, lhs, rhs)
             mosaic.committed()
-            value = between()
+            with mosaic.committed_here() as committed:
+                value = between()
+            # The groups `between` committed run on past the product's read (`committed_here`), no more than
+            # a wait's immediate holds (`WAIT_MOST`): one leaving fewer in flight waits on the product still.
+            pending = min(committed(), WAIT_MOST)
             return value, (acc_ref[...] if pending == 0 else self.read(acc_ref, pending=pending))
 
-        return pl.run_scoped(scores, plgpu.WGMMAAccumulatorRef(shape, jnp.float32))
+        return swizzling.run_scoped(scores, plgpu.WGMMAAccumulatorRef(shape, jnp.float32))
 
     def summed_together(self, shapes: tuple[tuple[int, int], ...], issues: tuple, *, apart: bool = False,
                         then: tuple[Callable | None, ...] | None = None) -> tuple[Callable, ...]:
@@ -118,7 +126,8 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
                 value = self.read(acc, pending=mosaic.sure_commits() - end)
                 values.append(value if each is None else each(value))
             return tuple(values)
-        values = pl.run_scoped(scoped, *(plgpu.WGMMAAccumulatorRef(shape, jnp.float32) for shape in shapes))
+        values = swizzling.run_scoped(scoped, *(plgpu.WGMMAAccumulatorRef(shape, jnp.float32)
+                                                for shape in shapes))
         return tuple(functools.partial(lambda value: value, value) for value in values)
 
     def registers_product(self, lhs: jax.Array, rhs) -> jax.Array:
@@ -127,7 +136,8 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             return jnp.dot(lhs, rhs[...], preferred_element_type=jnp.float32)
         return self.product(lhs, rhs, (lhs.shape[0], rhs.shape[1]))
 
-    def products(self, acc, lhs, rhs, *, accumulate: bool = True):
+    def products(self, acc, lhs, rhs, *, accumulate: bool = True, support=None):
+        mosaic.whole_products(self, support)
         interpret = launches.interpreting()  # the launch's (`launches.interpreting`)
         mosaic.committed()
         if interpret and isinstance(acc, jax.Array):
@@ -192,7 +202,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             issue(acc_ref)
             return acc_ref[...]
 
-        return pl.run_scoped(run, plgpu.WGMMAAccumulatorRef(shape, jnp.float32))
+        return swizzling.run_scoped(run, plgpu.WGMMAAccumulatorRef(shape, jnp.float32))
 
     def added_into(self, acc, value: jax.Array, interpret: bool):
         """`Family.added_into` for a warpgroup accumulator ref: its value read once its products are done,
@@ -230,7 +240,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             plgpu.wgmma_wait(0)
             return carry, tuple(acc[...] for acc in accumulators)
 
-        return pl.run_scoped(run, *(plgpu.WGMMAAccumulatorRef(shape, jnp.float32) for shape in shapes))
+        return swizzling.run_scoped(run, *(plgpu.WGMMAAccumulatorRef(shape, jnp.float32) for shape in shapes))
 
 
 class Wgmma(WgmmaIssuer, ring_family.RingFamily):
@@ -243,6 +253,7 @@ class Wgmma(WgmmaIssuer, ring_family.RingFamily):
     # program takes.
     consumers = 3
     cluster = 2  # TMA multicast to a pair, CUTLASS's grouped GEMM's and cuBLASLt's on an H100
+    bulk_exchange = True
 
 
 WGMMA = Wgmma()

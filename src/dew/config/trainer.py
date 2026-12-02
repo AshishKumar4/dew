@@ -334,6 +334,11 @@ class TrainerConfig:
         if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in ('epoch', PASSES)
                 and not is_share(self.checkpoint_every)):
             object.__setattr__(self, 'checkpoint_every', duration(self.checkpoint_every))
+        if self.stop is not None and not isinstance(self.stop, Pause | Plateau):
+            # A record's stop no class reads (`registry._unnamed` keeps it as written) would train to the
+            # full budget, neither paused nor stopped (row 12115).
+            raise TypeError(f"trainer.stop is a Pause (fraction) or a Plateau (metric, evals), not "
+                            f"{self.stop!r}")
         if self.keep.where is not None:
             raise TypeError("Keep.where is code-only; a recorded retention policy contains no callable")
         if self.best is not None and (not isinstance(self.best, Best) or self.best.score is not None):
@@ -417,7 +422,7 @@ class TrainerConfig:
         records a step early and a pass over the data is that many steps longer. Its updates are the steps
         over the accumulation, an update of tokens read against the loader's token batches
         (`accumulation`): the config stays as authored, which its record holds and its trainer resolves as
-        it reads the loader (`Trainer.reading`)."""
+        it reads the loader (`Trainer._reading`)."""
         dataset = dataset if self.batch_ramp is None else ramped(dataset, self.batch_ramp)
         return dataset, self.total_steps(dataset)
 

@@ -12,7 +12,9 @@ import pytest
 from reference_error import equations
 
 from dew.nn.kernels import gemm, generation, grouped_cutlass
+from dew.nn.kernels.templates.gemm import sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import Hooks
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 @pytest.mark.mesh(devices=2)
@@ -67,8 +69,8 @@ def test_a_call_naming_cutlass_takes_its_rows_through_a_prologue(monkeypatch):
     sizes = jnp.asarray([64, 64], jnp.int32)
 
     def loss(x, w, weights):
-        out = gemm.gemm(x, w, sizes, prologue=lambda rows, scale: rows * scale[:, None],
-                        prologue_operands=((weights, ("rows",)),), out_dtype=jnp.bfloat16)
+        out = gemm.gemm(x, w, sizes, prologue=Hook(lambda rows, scale: rows * scale[:, None],
+                                                   (Side(weights, ("rows",)),)), out_dtype=jnp.bfloat16)
         return jnp.sum(out.astype(jnp.float32))
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="cutlass"):
@@ -92,8 +94,59 @@ def test_a_cutlass_launch_forms_a_singleton_sides_rows_as_xla_forms_them():
     def prologue(x, s):
         return x * s.sum(axis=1, keepdims=True)
 
-    squeezed, axes, positions = gemm._launchable((scale,), (("rows", None),))
+    squeezed, axes, positions = hook_sides.launchable((scale,), (("rows", None),))
     hooks = Hooks(prologue, axes, prologue_broadcast=positions)
     formed = grouped_cutlass._formed(rows, squeezed, hooks)
     want = prologue(rows, scale).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(formed).view(np.uint16), np.asarray(want).view(np.uint16))
+
+
+def test_a_steps_reach_holds_its_live_cutlass_launch_and_not_its_dead_one(monkeypatch):
+    """A step lowered for an sm90 running CUTLASS's grouped product at two shapes, one in its own flow and
+    one in a loop no run enters: its FFI calls carry their launches' digests (`instrumentation.LAUNCH`), so a
+    tuning run's reach holds the live launch alone (`tuning.reach`, what `tune` settles and
+    tools/kernel_picks.py counts), though both traced, and names no foreign kernel. Traced on the CPU, the
+    library's targets named as a stand-in (no CPU runs its kernels)."""
+    from kernel_compile import live_and_dead, lowered_for
+
+    from dew.nn.kernels import tuning
+
+    _stand_in_cutlass(monkeypatch)
+    sizes = jnp.asarray([64, 64], jnp.int32)
+
+    def product(x, w):
+        return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16)
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    shapes = [bf16((128, 64)), bf16((2, 64, 128)), bf16((128, 128)), bf16((2, 128, 128))]
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="cutlass"):
+        with tuning.seen() as found:
+            lowered = lowered_for(live_and_dead(product), shapes, "sm90")
+        # The live launch's own step, its key the one a reach holds.
+        with tuning.seen() as alone:
+            lowered_for(product, shapes[:2], "sm90")
+    reached = tuning.reach(found, lowered)
+    assert len(tuning._distinct(found)) == 2 and reached.foreign == ()
+    assert [observed.keyed.autotuning_cache_key for observed in reached.launches] == [
+        observed.keyed.autotuning_cache_key for observed in tuning._distinct(alone)]
+
+
+def test_a_b200_builds_pair_kernel_is_recorded_as_dews_paired_bundle(monkeypatch):
+    """A dew_cutlass build's sm100 kernel, a 256 x 256 tile of one warpgroup over a pair of multiprocessors
+    (its 2-SM tcgen05 MMA, dew-cutlass-cu13 0.2.4's), is recorded at Dew's bundle whose products span the
+    pair (`grouped_cutlass.PAIRED`, `tcgen05.pair`), its tile the pair's 256 x 256, for the product and the
+    kernel gradient alike: a tile `Tiles` holds, where its instructions' own name raised as the route was
+    offered."""
+    import types
+
+    from dew.nn.kernels.templates import bundles
+    from dew.nn.kernels.templates.gemm import pricing
+
+    kernel = types.SimpleNamespace(tile=(256, 256, 64), stages=6, consumers=128, cluster=2,
+                                   instructions="tcgen05")
+    wheel = types.SimpleNamespace(KERNELS={("sm100", "bfloat16"): kernel})
+    monkeypatch.setitem(sys.modules, "dew_cutlass", wheel)
+    tile = grouped_cutlass.cutlass_tile("sm100", jnp.bfloat16)
+    family = bundles.named(tile.family, jnp.bfloat16, None)
+    assert (tile.family, tile.cluster, tile.warpgroups) == ("tcgen05.pair", 2, 1)
+    assert (pricing.tile_rows(tile, family), pricing.tile_columns(tile, family)) == (256, 256)

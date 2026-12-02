@@ -1,0 +1,9 @@
+HloModule m, entry_computation_layout={(f32[2]{0})->(f32[2]{0}, f32[2]{0})}
+
+ENTRY e {
+  a = f32[2]{0} parameter(0)
+  viewed = f32[2]{0} bitcast(a)
+  n = f32[2]{0} negate(a), metadata={op_name="jit(f)/jvp(g)/neg"}
+  f = f32[2]{0} exponential(viewed), metadata={op_name="jit(f)/transpose(jvp(g))/exp"}
+  ROOT t = (f32[2]{0}, f32[2]{0}) tuple(n, f)
+}

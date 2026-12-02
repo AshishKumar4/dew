@@ -14,7 +14,9 @@ from egglog import (
     EGraph,
     Expr,
     StringLike,
+    constant,
     get_callable_args,
+    get_callable_fn,
     get_literal_value,
     i64Like,
     union,
@@ -152,3 +154,29 @@ def test_a_root_the_graph_does_not_hold_yet_is_extracted_exactly():
     form, price = extract.extracted(graph, Toy.two(Toy.leaf("small"), Toy.leaf("big")), MODEL)
     assert price == Cost(16.5)
     assert str(form) == str(Toy.two(Toy.leaf("small"), Toy.leaf("big")))
+
+
+CONSTANT_A = constant("constant_a", Toy)
+CONSTANT_B = constant("constant_b", Toy)
+
+
+def test_a_constant_table_unioned_in_a_child_class_is_extracted_exactly():
+    """Zero-ary `egglog.constant` tables map to their e-class in `extract.recorded`, so exact extraction
+    picks the cheaper constant in a child e-class regardless of which constant is canonical."""
+    fn_a, fn_b = get_callable_fn(CONSTANT_A), get_callable_fn(CONSTANT_B)
+    for cheap, dear, cheap_fn, dear_fn in ((CONSTANT_A, CONSTANT_B, fn_a, fn_b),
+                                           (CONSTANT_B, CONSTANT_A, fn_b, fn_a)):
+        def priced_constants(graph: EGraph, node, *, _cheap=cheap_fn, _dear=dear_fn) -> Cost:
+            fn = get_callable_fn(node)
+            if fn == _cheap:
+                return Cost(1.0)
+            if fn == _dear:
+                return Cost(10.0)
+            return priced(graph, node)
+
+        graph = EGraph()
+        root = Toy.one("f", dear)
+        graph.register(root, cheap, union(dear).with_(cheap))
+        model = DagCostModel(marginal_cost=priced_constants, identity=Cost(0.0))
+        form, price = extract.extracted(graph, root, model)
+        assert price == Cost(2.0) and str(form) == str(Toy.one("f", cheap))

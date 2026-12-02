@@ -37,12 +37,19 @@ def test_gemma4_unshared_layers_ignore_the_double_width_flag(tmp_path):
                                   original.model.apply(original.variables, ids))
 
 
+PUBLISHED = {'Gemma4': ('trl-internal-testing/tiny-Gemma4ForConditionalGeneration',
+                        '0dc1746b7f9f623b748e735ed5a4302eb4baf346'),
+             'Qwen3.5 MoE': ('trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6',
+                             '57faabc3b49ec3ae69b8d6158130ce19496bc2d3')}
+"""The published tiny wrappers at their pinned revisions, by the name their checks report."""
+
+
 @pytest.mark.network
-def test_published_gemma4_tiny_logits_and_cached_generation():
-    """The revision-pinned published tiny Gemma 4's text and image logits on par with the reference's fp32
-    run over drawn prompts, and its cached greedy continuation the reference's where no step is near
-    a tie (`assert_published_checkpoint`)."""
+@pytest.mark.parametrize('name', sorted(PUBLISHED))
+def test_a_published_tiny_wrappers_logits_and_cached_generation(name):
+    """A revision-pinned published tiny wrapper's text and image logits on par with the reference's fp32
+    run over drawn prompts, and its cached greedy continuation the reference's where no step is near a tie
+    (`assert_published_checkpoint`)."""
     from interop_support import assert_published_checkpoint
 
-    assert_published_checkpoint('trl-internal-testing/tiny-Gemma4ForConditionalGeneration',
-                                '0dc1746b7f9f623b748e735ed5a4302eb4baf346', 'Gemma4')
+    assert_published_checkpoint(*PUBLISHED[name], name)

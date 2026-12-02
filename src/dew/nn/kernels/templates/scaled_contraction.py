@@ -3,9 +3,9 @@ binades (`scaled_contraction_p`, rows 2654 and 12388).
 
 `contract(form, *arrays)` is `sum_t sign_t einsum(groups_t -> out)` (`Form.terms`): a term's group the
 product of its operands, each to the power `+1` or `-1`, each operand over its own subscript
-(`Form.subscripts`). Each operand is split into a significand in `[1, 2)` and an integer exponent from its
-bits (`_split`, so a subnormal keeps its value where a process flushes subnormal arithmetic); each group is
-held at its exponent's largest over the letters it sums (`Form.out` lacks them), so every operand a
+(`Form.subscripts`). Algebra's `scaled.scaled` splits each factor into its significand and integer
+exponent, including subnormals on flush-to-zero backends. Each group is held at its largest exponent
+over the letters it sums (`Form.out` lacks them), so every operand a
 contraction reads lies within `[2^-n, 2^n]` of one, `n` its factors' count; and the terms are joined at
 their exponents' largest before the one power of two that lands the result (`power2`). So a sum of values
 near the format's largest, a quotient of `2^126` by a total of `2^62` moved by `2^62`, or a product rule's
@@ -42,8 +42,9 @@ from jax._src.interpreters import partial_eval as pe
 from jax.extend import core as jcore
 from jax.interpreters import ad, batching, mlir
 
-from dew.algebra import windows
-from dew.nn.float_bits import binade_of, float_bits
+from dew.algebra import scaled, windows
+from dew.nn.float_bits import binade_of
+from dew.nn.kernels.templates.axes import laid
 from dew.nn.precision import at_least_fp32, exact_float32, power2, two_sum
 from dew.nn.sharding import varied_alike
 
@@ -82,32 +83,14 @@ class Form:
     divisor: tuple[Term, ...] = ()
     divided: str = ""
     narrowed: tuple[tuple[int, int, str], ...] = ()
+    units: tuple[int, ...] = ()
+    """The operands of ones a transpose adds along letters no other factor of a term reads, each a factor of
+    the cotangent's group: held apart from the group's other factors (`_parts`), whose product over their
+    letters it would form, and counted in its group as the factor it is (`_band`)."""
 
     def letters(self, group: tuple[Factor, ...]) -> str:
         """`group`'s letters, each once, in the order its factors' subscripts name them."""
         return "".join(dict.fromkeys("".join(self.subscripts[index] for index, _ in group)))
-
-
-def _laid(array: jax.Array, subscript: str, letters: str) -> jax.Array:
-    """`array` over `subscript` laid over `letters`, a letter it lacks of extent one."""
-    ordered = [letter for letter in letters if letter in subscript]
-    moved = jnp.transpose(array, [subscript.index(letter) for letter in ordered])
-    return moved.reshape([array.shape[subscript.index(letter)] if letter in subscript else 1
-                          for letter in letters])
-
-
-def _split(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`x` as its significand in `[1, 2)` (signed; zero a zero's, a non-finite `x` itself) and its exponent
-    `floor(log2 |x|)` (int32; zero's and a non-finite's 0), read from its bits (`float_bits`): a subnormal's
-    by its leading bit, where a process flushing subnormal arithmetic reads none of it."""
-    limits = jnp.finfo(x.dtype)
-    sign, biased, fraction, normalized, exponent = float_bits(x)
-    unit = (limits.maxexp - 1) << limits.nmant
-    significand = jax.lax.bitcast_convert_type(sign | unit | normalized, x.dtype)
-    zero = (biased == 0) & (fraction == 0)
-    finite = biased < (2 * limits.maxexp - 1)
-    significand = jnp.where(zero, jnp.zeros((), x.dtype), jnp.where(finite, significand, x))
-    return significand, jnp.where(zero | ~finite, 0, exponent).astype(jnp.int32)
 
 
 def _held(form: Form, group: tuple[Factor, ...], arrays: Sequence[jax.Array], dtype):
@@ -118,11 +101,11 @@ def _held(form: Form, group: tuple[Factor, ...], arrays: Sequence[jax.Array], dt
     significand, exponent = jnp.ones((), dtype), jnp.int32(0)
     for index, power in group:
         if power == 0:
-            exponent = exponent + _laid(arrays[index].astype(jnp.int32), form.subscripts[index], letters)
+            exponent = exponent + laid(arrays[index].astype(jnp.int32), form.subscripts[index], letters)
             continue
-        part, binade = _split(_laid(arrays[index].astype(dtype), form.subscripts[index], letters))
-        significand = significand * part if power > 0 else significand / part
-        exponent = exponent + binade if power > 0 else exponent - binade
+        part = scaled.scaled(laid(arrays[index].astype(dtype), form.subscripts[index], letters))
+        significand = significand * part.significand if power > 0 else significand / part.significand
+        exponent = exponent + part.exponent if power > 0 else exponent - part.exponent
     significand = jnp.broadcast_to(significand, jnp.broadcast_shapes(significand.shape, jnp.shape(exponent)))
     summed = tuple(axis for axis, letter in enumerate(letters) if letter not in form.out)
     live = (significand != 0) & jnp.isfinite(significand)
@@ -130,6 +113,18 @@ def _held(form: Form, group: tuple[Factor, ...], arrays: Sequence[jax.Array], dt
     largest = jnp.max(jnp.where(live, exponent, FLOOR), axis=summed, keepdims=True, initial=FLOOR)
     largest = jnp.where(jnp.any(live, axis=summed, keepdims=True), largest, 0)
     return letters, significand, jnp.where(live, exponent - largest, 0), jnp.squeeze(largest, summed)
+
+
+def _parts(form: Form, group: tuple[Factor, ...], arrays: Sequence[jax.Array], dtype) -> list:
+    """`group` held (`_held`) as its factors other than its units and each unit apart (`Form.units`): a
+    unit's significand one and its exponent zero, so the parts' product is the group's, each part's
+    offsets the group's, with no product over the unit's letters formed."""
+    units = [factor for factor in group if factor[0] in form.units]
+    if not units:
+        return [_held(form, group, arrays, dtype)]
+    rest = tuple(factor for factor in group if factor[0] not in form.units)
+    parts = ((rest,) if rest else ()) + tuple((unit,) for unit in units)
+    return [_held(form, part, arrays, dtype) for part in parts]
 
 
 WINDOW = 24
@@ -162,10 +157,11 @@ def _sum(arrays, form: Form, terms: tuple[Term, ...], out: str, dtype):
     group's values span more than a band (`_band`) the sum taken again a band pair at a time into exponent
     bins (`_banded`), so a part beneath terms that cancel survives them. A non-finite output IEEE's, as one
     exponent lands it; a float64 sum's one exponent spans the float32 operands it takes."""
-    precision = PRECISION if dtype == jnp.float32 else jax.lax.Precision.HIGHEST
-    shaped = Form(form.subscripts, terms, out)
-    held = [[_held(shaped, group, arrays, dtype) for group in groups] for _, groups in terms]
-    scales = [sum((_laid(largest, "".join(letter for letter in letters if letter in out), out)
+    precision = PRECISION
+    shaped = Form(form.subscripts, terms, out, units=form.units)
+    held = [[part for group in groups for part in _parts(shaped, group, arrays, dtype)]
+            for _, groups in terms]
+    scales = [sum((laid(largest, "".join(letter for letter in letters if letter in out), out)
                    for letters, _, _, largest in groups), jnp.zeros((1,) * len(out), jnp.int32))
               for groups in held]
 
@@ -339,8 +335,8 @@ def _value(*arrays: jax.Array, form: Form) -> jax.Array:
     if form.divisor:
         below, exponent = _sum(arrays, form, form.divisor, form.divided, dtype)
         none = below == 0
-        total = total / _laid(jnp.where(none, 1, below), form.divided, form.out)
-        joined = joined - _laid(jnp.where(none, 0, exponent), form.divided, form.out)
+        total = total / laid(jnp.where(none, 1, below), form.divided, form.out)
+        joined = joined - laid(jnp.where(none, 0, exponent), form.divided, form.out)
     return power2(total, joined)
 
 
@@ -428,13 +424,14 @@ def _jvp(primals, tangents, *, form: Form):
         if below:
             # A zero divisor read as one is a constant: its moved terms none there.
             total, _ = _sum(_held_out(primals), form, form.divisor, form.divided, _dtype(primals))
-            none = _laid(total == 0, form.divided, form.out)
+            none = laid(total == 0, form.divided, form.out)
             operands.append(jnp.where(none, jnp.zeros((), out.dtype), out))
             subscripts.append(form.out)
             terms += [(-sign, (*groups, ((len(operands) - 1, 1),))) for (sign, groups), _, _ in below]
     if not terms:
         return out, ad.Zero(jax.typeof(out).to_tangent_aval())
-    tangent = Form(tuple(subscripts), tuple(terms), form.out, form.divisor, form.divided, narrowed)
+    tangent = Form(tuple(subscripts), tuple(terms), form.out, form.divisor, form.divided, narrowed,
+                   form.units)
     return out, contract(tangent, *operands)
 
 
@@ -450,6 +447,7 @@ def _transpose(cotangent, *arrays, form: Form):
     below: tuple[Factor, ...] = ()
     shared = [arrays[index] for index in known]
     shared_subscripts = [form.subscripts[index] for index in known]
+    kept_units = tuple(place[index] for index in form.units if index in place)
     if form.divisor:
         if any(index not in place for _, groups in form.divisor for group in groups for index, _ in group):
             raise NotImplementedError("a scaled contraction is linear in no divisor's operand")
@@ -458,14 +456,16 @@ def _transpose(cotangent, *arrays, form: Form):
         # The divisor carried apart from its binades, as the forward keeps it unlanded: its significand at
         # its exponent `e` held out of the graph (a contraction of the primals again, its derivatives with it)
         # and `2^-e` an exponent operand, so a divisor past the format divides finite (`y + z` at 2^127).
-        unlanded, joined = _sum(_held_out(shared), Form(tuple(shared_subscripts), divisor, form.divided),
+        unlanded, joined = _sum(_held_out(shared), Form(tuple(shared_subscripts), divisor, form.divided,
+                                                         units=kept_units),
                                 divisor, form.divided, _dtype(shared))
         exponent = jax.lax.stop_gradient(jnp.where(unlanded == 0, 0, joined + binade_of(unlanded)))
         shared.append(-exponent)
         shared_subscripts.append(form.divided)
         lowering = len(shared) - 1
         lowered = tuple((sign, (*groups, ((lowering, 0),))) for sign, groups in divisor)
-        significand = contract(Form(tuple(shared_subscripts), lowered, form.divided), *shared)
+        significand = contract(Form(tuple(shared_subscripts), lowered, form.divided, units=kept_units),
+                               *shared)
         shared.append(jnp.where(significand == 0, jnp.ones((), significand.dtype), significand))
         shared_subscripts.append(form.divided)
         below = ((len(shared) - 1, -1), (lowering, 0))
@@ -474,6 +474,7 @@ def _transpose(cotangent, *arrays, form: Form):
             continue
         subscript = form.subscripts[linear]
         operands, subscripts = list(shared), list(shared_subscripts)
+        units = list(kept_units)
         operands.append(cotangent)
         subscripts.append(form.out)
         pulled = len(operands) - 1
@@ -503,16 +504,18 @@ def _transpose(cotangent, *arrays, form: Form):
                 operands.append(jnp.ones([array.aval.shape[subscript.index(letter)] for letter in unread],
                                          array.aval.dtype))
                 subscripts.append(unread)
+                units.append(len(operands) - 1)
                 extra = ((len(operands) - 1, 1),)
             pulled_term = (sign, (*(group for group in rest if group), ((pulled, 1), *below, *extra)))
             (rounded.setdefault(marks[t], []) if t in marks else terms).append(pulled_term)
         if not terms and not rounded:
             # An operand no term reads (a sum's operand its own transpose carried along): no cotangent.
             continue
-        landed = (contract(Form(tuple(subscripts), tuple(terms), subscript), *operands) if terms
+        pulled_form = functools.partial(Form, tuple(subscripts), out=subscript, units=tuple(units))
+        landed = (contract(pulled_form(tuple(terms)), *operands) if terms
                   else jnp.zeros(array.aval.shape, _dtype(operands)))
         for dtype, apart in rounded.items():
-            alone = contract(Form(tuple(subscripts), tuple(apart), subscript), *operands)
+            alone = contract(pulled_form(tuple(apart)), *operands)
             landed = landed + alone.astype(dtype).astype(alone.dtype)
         out[linear] = landed.astype(array.aval.dtype)
     return out
@@ -551,8 +554,8 @@ def _batched(arrays, dims, *, form: Form):
     terms = spanned(form.terms)
     divisor = spanned(form.divisor) if form.divisor else ()
     divided = letter + form.divided if form.divisor else ""
-    return contract(Form(tuple(subscripts), terms, letter + form.out, divisor, divided, form.narrowed),
-                    *operands), 0
+    return contract(Form(tuple(subscripts), terms, letter + form.out, divisor, divided, form.narrowed,
+                         form.units), *operands), 0
 
 
 batching.primitive_batchers[scaled_contraction_p] = _batched

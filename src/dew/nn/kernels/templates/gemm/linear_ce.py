@@ -22,33 +22,24 @@ from dew.nn.kernels.templates import (
     cost as unit_cost,
     mosaic,
     outputs,
-    report,
     resources,
     rings,
     tail as tail_of,
 )
-from dew.nn.kernels.templates.gemm import derivation
-from dew.nn.kernels.templates.gemm.mosaic_gpu import (
-    APPROX_MATH,
-    MOVES,
-    Allocations,
-    _oriented,
-    _typed,
-    _walked_products,
-    multicast,
-    pair_takes,
-)
+from dew.nn.kernels.templates.axes import whole
+from dew.nn.kernels.templates.gemm import derivation, launched_whole
+from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
+from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, _oriented, _walked_products
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
-    granular_tile,
     tile_columns,
     tile_rows,
+    tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 from dew.nn.precision import exact_products
-from dew.nn.sharding import automatic_axes
 
 LINEAR_CE = "dew_linear_ce"
 """Kernel name for GEMM-fused linear cross-entropy launches."""
@@ -69,12 +60,13 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     columns = tile_columns(tiles, family)
     rhs_block = (block_n, block_k) if transpose_rhs else (block_k, block_n)
     blocks = {"rows": ((block_m, block_k), dtype), "matrix": (rhs_block, dtype)}
-    side_specs = [((tiles.share,), _typed(jnp.int32))]
+    side_specs = [((tiles.share,), typed(jnp.int32))]
     if has_bias:
-        side_specs.append(((columns,), _typed(jnp.float32)))
+        side_specs.append(((columns,), typed(jnp.float32)))
     sides = family.staging("side", side_specs)
     row_stage = tuple(family.vector_stage((tiles.warpgroups, tiles.share), jnp.float32))
-    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"], row_stage), (), ("matrix",), ())
+    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"], row_stage), (),
+                       (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
 
 
 def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target) -> int | None:
@@ -117,7 +109,7 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
 
 
 def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers, row_stage,
-                           out_m, out_l, out_t, out_r, vocab: int, softcap: float | None, columns: int,
+                           out_m, out_l, out_t, out_r, vocab: int, columns: int,
                            family: mosaic.Family, tiles: Tiles, round_logits: bool = False) -> None:
     """Reduce one `[share, columns]` fp32 logit tile into per-row `(m, l, target_logit, rest)` summaries
     through the toolkit's native side-operand staging (`family.loaded`/`side_tile`) and vector store
@@ -141,9 +133,6 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
             bias_col = family.side_tile(side_smems[1].at[wg].at[slice(start, start + z.shape[1])],
                                         ("columns",)).astype(jnp.float32)
             z = z + jax.lax.broadcast_in_dim(bias_col, z.shape, (1,))
-        if softcap is not None:
-            cap = jnp.float32(softcap)
-            z = cap * jnp.tanh(z / cap)
         col_global = col_tile + start + family.iota(z.shape, 1)
         in_vocab = col_global < vocab
         z_masked = jnp.where(in_vocab, z, jnp.float32(-jnp.inf))
@@ -188,7 +177,7 @@ def _merge_summaries(out_m: jax.Array, out_l: jax.Array, out_t: jax.Array, out_r
 
 
 def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Tiles,
-              transpose_rhs: bool = True, bias: jax.Array | None = None, softcap: float | None = None,
+              transpose_rhs: bool = True, bias: jax.Array | None = None,
               round_logits: bool = False, multiprocessors: int,
               interpret: bool | plgpu.InterpretGPUParams = False, registers: int | None = None,
               shared: int | None = None) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -212,9 +201,9 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
 
     family = family_of(tiles, x.dtype)
     m_unit, n_unit, k_unit = tile_rows(tiles, family), tile_columns(tiles, family), tiles.block_k
-    m_pad = -(-m // m_unit) * m_unit
-    v_pad = -(-v // n_unit) * n_unit
-    k_pad = -(-k // k_unit) * k_unit
+    m_pad = whole(m, m_unit)
+    v_pad = whole(v, n_unit)
+    k_pad = whole(k, k_unit)
     if m_pad != m or k_pad != k:
         x = jnp.pad(x, ((0, m_pad - m), (0, k_pad - k)))
     if v_pad != v or k_pad != k:
@@ -228,7 +217,7 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
         bias_f32 = jnp.pad(bias_f32, ((0, v_pad - v),))
     out_m, out_l, out_t, out_r = _linear_ce_mainloop(
         x, weight, targets_i32, bias_f32, (m_pad, v_pad, k_pad, v), tiles=tiles,
-        transpose_rhs=transpose_rhs, softcap=softcap, round_logits=round_logits,
+        transpose_rhs=transpose_rhs, round_logits=round_logits,
         multiprocessors=multiprocessors, interpret=interpret, has_bias=bias_f32 is not None,
         registers=registers, shared=shared)
     if m_pad != m:
@@ -236,18 +225,18 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
     return _merge_summaries(out_m, out_l, out_t, out_r)
 
 
-@tuning.lowered_once(("shape", "tiles", "transpose_rhs", "softcap", "round_logits", "multiprocessors",
+@tuning.lowered_once(("shape", "tiles", "transpose_rhs", "round_logits", "multiprocessors",
                       "interpret", "has_bias", "registers", "shared"))
 def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None,
                         shape: tuple[int, int, int, int], *, tiles: Tiles, transpose_rhs: bool,
-                        softcap: float | None, round_logits: bool = False, multiprocessors: int, interpret,
+                        round_logits: bool = False, multiprocessors: int, interpret,
                         has_bias: bool = False, registers: int | None = None, shared: int | None = None
                         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Compiled/interpreted persistent Mosaic GEMM + online-softmax summary mainloop."""
     m, v_pad, k, vocab = shape
     family = family_of(tiles, x.dtype)
     block_m, block_n, block_k = tiles.block_m, tile_columns(tiles, family), tiles.block_k
-    consumers, pair, part = tiles.warpgroups, tiles.cluster, (tiles.share, block_n)
+    consumers, pair = tiles.warpgroups, tiles.cluster
     steps = k // block_k
     grid = (m // (block_m * pair), v_pad // block_n)
     total_tiles = grid[0] * grid[1]
@@ -293,17 +282,17 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                     oriented = _oriented({"matrix": slots["matrix"]}, {"matrix": "rows"}, transpose_rhs)
                     lhs_ref = slots["rows"].at[mine_rows]
                     return carry, (family.products(accs[0], lhs_ref, oriented["matrix"]),)
-                return _walked_products(family, walk, step, part, 1, exact_sums=False, prefetch=None)
+                return _walked_products(family, walk, step, allocations.held, exact_sums=False, prefetch=None)
             def finish(wg, tile, accs, store, *, active):
                 del store, active
                 _linear_ce_finish_tile(
                     wg, tile, accs, targets_gmem=targets_gmem, bias_gmem=bias_gmem,
                     side_smems=side_smems, side_barriers=side_barriers, row_stage=row_stage,
-                    out_m=out_m, out_l=out_l, out_t=out_t, out_r=out_r, vocab=vocab, softcap=softcap,
+                    out_m=out_m, out_l=out_l, out_t=out_t, out_r=out_r, vocab=vocab,
                     columns=block_n, family=family, tiles=tiles, round_logits=round_logits)
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
-                           in_flight=family.in_flight, unrolled=True, accumulators=(part,),
+                           in_flight=family.in_flight, unrolled=True, accumulators=allocations.held,
                            producer=tiles.producers.of(LINEAR_CE))
 
         side_specs = [((tiles.share,), targets_gmem)]
@@ -324,7 +313,9 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                            cluster=pair, resident=tiles.programs, scalars=0, registers=registers,
                            reduces=True, reducing_warpgroups=consumers,
                            producer=tiles.producers.of(LINEAR_CE), shared=shared, moves=MOVES,
-                           cost=unit_cost.estimate(flops, *operands, *summary_type))
+                           model_flops=flops,
+                           cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands,
+                                                                                     *summary_type))
     return kernel(*operands)
 
 
@@ -345,16 +336,16 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
         ba = MOSAIC_LINEAR_CE.bind(jax.ShapeDtypeStruct((m, k), dtype),
                                    jax.ShapeDtypeStruct(w_shape, dtype),
                                    jax.ShapeDtypeStruct((m,), jnp.int32), bias_spec,
-                                   transpose_rhs=transpose_rhs, softcap=None, interpret=interpret)
+                                   transpose_rhs=transpose_rhs, interpret=interpret)
     multiprocessors = target.multiprocessors or 1
     for tried in (tried for layouts in groups for tried in derivation.paired_first(layouts, m)):
         family0 = tried[0]
         row_unit = family0.role_rows * min(family0.consumers, CONSUMERS) * family0.cluster
         col_unit = family0.column_unit(dtype) * (family0.cluster if family0.pairs_product else 1)
         step_unit = family0.depths(dtype)[-1]
-        aligned_m = -(-m // row_unit) * row_unit
-        aligned_v = -(-v // col_unit) * col_unit
-        aligned_k = -(-k // step_unit) * step_unit
+        aligned_m = whole(m, row_unit)
+        aligned_v = whole(v, col_unit)
+        aligned_k = whole(k, step_unit)
 
         def candidate(tile: Tiles) -> bool:
             if refused is not None and refused(tile):
@@ -368,7 +359,7 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
 
         tile = derivation.derived(tried, rows=aligned_m, depth=aligned_k, width=aligned_v, dtype=dtype,
                                   multiprocessors=multiprocessors, target=target, candidate=candidate,
-                                  launch_of=launch_of, grouped=False, dense=True, ragged=True)
+                                  launch_of=launch_of, grouped=False, dense=True, ragged=True, walked_rows=m)
         if tile is not None:
             return tile
     return None
@@ -404,42 +395,30 @@ class MosaicLinearCE(TilesTemplate):
 
     def candidate(self, ba, config: Tiles, target) -> bool:
         x, weight = ba.arguments["x"], ba.arguments["weight"]
-        if (not supports_dtype(x.dtype) or jnp.dtype(x.dtype) != jnp.dtype(weight.dtype)
-                or report.refused(self, ba, config, target)):
-            return False
-        groups = bundles.groups(target.generation, x.dtype, stated=True, tpu=generation.tpu(target))
-        family = next((b for group in groups for b in group if b.name == config.family), None)
-        if family is None or config.cluster > family.cluster or not pair_takes(config, family):
-            return False
-        if (config.splits != 1 or config.pingpong or config.swapped
-                or (family.pairs_product and ba.arguments["interpret"])):
-            return False
-        return granular_tile(
-            family, config, x.dtype, target=target,
-            stream_blocks=lambda: linear_ce_allocations(
-                config, family, dtype=x.dtype, transpose_rhs=ba.arguments["transpose_rhs"],
-                has_bias=ba.arguments["bias"] is not None,
-                interpret=ba.arguments["interpret"]).blocks)
+        return (supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
+                and self._plain_family(ba, config, target, lambda family: linear_ce_allocations(
+                    config, family, dtype=x.dtype, transpose_rhs=ba.arguments["transpose_rhs"],
+                    has_bias=ba.arguments["bias"] is not None, interpret=ba.arguments["interpret"]).blocks)
+                is not None)
 
     def derived(self, ba, target) -> Tiles | None:
         return derive_linear_ce(self._shape(ba), ba.arguments["x"].dtype, target,
                                 transpose_rhs=ba.arguments["transpose_rhs"],
                                 has_bias=ba.arguments["bias"] is not None,
-                                interpret=ba.arguments["interpret"],
-                                refused=lambda candidate: report.refused(self, ba, candidate, target), ba=ba)
+                                interpret=ba.arguments["interpret"], ba=ba)
 
     def _fwd(self, x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None = None, *,
-             transpose_rhs: bool = True, softcap: float | None = None, round_logits: bool = False,
+             transpose_rhs: bool = True, round_logits: bool = False,
              interpret: bool = False, config: Tiles, return_residuals: bool = False):
         del return_residuals
         target = generation.gpu_target()
-        bound = self.bind(x, weight, targets, bias, transpose_rhs=transpose_rhs, softcap=softcap,
-                          round_logits=round_logits, interpret=interpret)
+        bound = self.bind(x, weight, targets, bias, transpose_rhs=transpose_rhs, round_logits=round_logits,
+                          interpret=interpret)
         mp = config.cluster if interpret else unit_cost.wave(target.multiprocessors, config.programs)
         regs = self.registers(bound, config, target)
         shared = regs and self.staged_bytes(bound, config, target)
         out = linear_ce(x, weight, targets, tiles=config, transpose_rhs=transpose_rhs, bias=bias,
-                        softcap=softcap, round_logits=round_logits, multiprocessors=mp,
+                        round_logits=round_logits, multiprocessors=mp,
                         interpret=grouped_launch.INTERPRETED if interpret else False,
                         registers=regs, shared=shared)
         return out, None
@@ -520,10 +499,10 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                 jax.ShapeDtypeStruct(x.shape, x.dtype), jax.ShapeDtypeStruct(weight.shape, weight.dtype),
                 jax.ShapeDtypeStruct(targets.shape, jnp.int32),
                 None if bias is None else jax.ShapeDtypeStruct(bias.shape, bias.dtype),
-                transpose_rhs=transpose_rhs, softcap=None, round_logits=round_logits, interpret=False))
+                transpose_rhs=transpose_rhs, round_logits=round_logits, interpret=False))
 
-        case = LinearCECase(not automatic_axes(), exact, dtype_ok, plan)
+        case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan)
         if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":
             return None
-        return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs, softcap=None,
+        return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
                                 round_logits=round_logits, interpret=interpreting)

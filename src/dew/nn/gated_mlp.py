@@ -18,24 +18,26 @@ otherwise, as `GatedMLP` ran them.
 import dataclasses
 import math
 from collections.abc import Callable, Sequence
-from typing import TypeGuard
 
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
-from flax.core import meta
-from flax.linen.dtypes import canonicalize_dtype
+from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
+from jax.custom_derivatives import SymbolicZero
 
 from dew.nn import activations
-from dew.nn.dense import Dense, _promoted
+from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import INHERENT, Choice, device_generation, gpu_target
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
+from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
-from dew.nn.sharding import automatic_axes, on_shards
+from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
+from dew.nn.sharding import on_shards
 
 FUSION_ROW = 'ledger 1958'
 """The row tracking the fused MLP's reach: a projection it does not reproduce, and its receipts."""
@@ -71,6 +73,9 @@ class GatedCase:
     gather: jax.ShapeDtypeStruct | None = None
     scatter: jax.ShapeDtypeStruct | None = None
     layer: jax.ShapeDtypeStruct | None = None
+    names: tuple[str, str, str] | None = None
+    placement: tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None = dataclasses.field(
+        default=None, compare=False)
 
     @property
     def dtype(self) -> jnp.dtype:
@@ -79,34 +84,75 @@ class GatedCase:
 
     @property
     def cell(self) -> tuple[str, jnp.dtype | tuple[jnp.dtype, str]]:
-        """The cell a receipt measures (`selection.Celled`): the device's generation and the products'
-        dtype (or `(dtype, 'grouped')` for grouped expert MLPs, whose receipts are measured apart)."""
+        """The registry is empty until the measured route, geometry, and rung are known."""
         return device_generation(), (self.dtype, 'grouped') if self.grouped else self.dtype
 
     def launched(self) -> bool:
-        """Whether the template launches the up product and the down product (`projections.launches` for
-        dense, or the paired-epilogue and down-prologue grouped launches via `_grouped_launched` for grouped
-        experts), asked only where the fused MLP is being chosen (its last requirement), so a call that runs
-        its products apart reports no route of a product it never launches."""
-        from dew.nn.kernels.selection import KernelRefused
-
+        """Check the paired gate/up and down launches themselves, not the two plain products.
+        In particular, a paired epilogue can exhaust a family's tile resources even where each
+        projection separately takes a native launch."""
         if self.kernels is None or self.hook is None:
             return False
+        return _paired_launched(
+            self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
+            dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
+            scatter=self.scatter, layer=self.layer)
+
+    def wide_launched(self) -> bool:
+        """Whether the GEMM template launches the wide split-epilogue product (`wide.gated_product`) and
+        plain down product (`projections.launches`) on this device, asked only where `wide` is chosen."""
+        from dew.nn.kernels import generation, grouped_matmul, selection
+        from dew.nn.kernels.selection import KernelRefused
+
+        if self.grouped or self.kernels is None or self.hook is None or not self.whole:
+            return False
         gate, down = self.kernels
-        if self.grouped:
-            return _grouped_launched(
-                self.rows, gate, down, self.dtype, self.precision, self.hook, whole=self.whole,
-                group_sizes=self.group_sizes, gather=self.gather, scatter=self.scatter, layer=self.layer)
+        if gate.shape[-1] % wide.GROUP:
+            return False
+        wide_kernel = jax.ShapeDtypeStruct((1, gate.shape[0], 2 * gate.shape[-1]), self.dtype)
+        sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
-        try:
-            launched = all(projections.launches(rows, kernel, self.dtype, self.precision, whole=self.whole)
-                           for rows, kernel in ((self.rows, gate), (hidden, down)))
-        except KernelRefused:
-            return False
-        if not launched:
-            return False
+        epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names))
+        with generation.routes(alone=True):
+            try:
+                call, product = gemm._gemm_call(
+                    self.rows, wide_kernel, sizes, None, (), (), epilogue, (), (),
+                    (self.dtype,) * (1 + epilogue.saved), several=True, transpose_rhs=False, interpret=False,
+                    precision=self.precision, dense=True, paired=None, first=None, gather=None,
+                    scatter=None, summed_as=())
+                case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
+                if selection.selected(grouped_matmul.GROUPED, case).name != grouped_matmul.MOSAIC.name:
+                    return False
+                if not projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole):
+                    return False
+            except KernelRefused:
+                return False
         tile = jax.ShapeDtypeStruct((128, 128), self.dtype)
         return hook_lowers(self.hook, (tile, tile), gpu_target())
+
+
+def _recomputes_gate_up() -> bool:
+    """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
+    recomputed = RECOMPUTED.get() or ()
+    return Residual.GATE_PROJ in recomputed or Residual.UP_PROJ in recomputed
+
+
+def _wide_labels(names: tuple[str, str, str] | None) -> tuple[str, ...]:
+    """Checkpoint labels under which `wide_products` names its gate+up residual."""
+    return names[:2] if names is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
+
+
+def _exposes_wide_residual(labels: tuple[str, ...]) -> bool:
+    """Whether an enclosing remat rung retains a gate/up label while recomputing `Residual.GATED_PRODUCT`."""
+    recomputed = RECOMPUTED.get() or ()
+    return (not _recomputes_gate_up()
+            and Residual.GATED_PRODUCT in recomputed
+            and any(label in RETAINED.get() for label in labels))
+
+
+def _wide_epilogue(hook: Callable, dtype: jnp.dtype, labels: tuple[str, ...]) -> wide.Gated:
+    """The `wide.Gated` epilogue shared by `GatedCase.wide_launched` and `wide_products`."""
+    return wide.Gated(hook, dtype, saved=not _recomputes_gate_up(), returned=_exposes_wide_residual(labels))
 
 
 def _grouped_stack(matrix: jax.ShapeDtypeStruct, dtype: jnp.dtype,
@@ -117,27 +163,28 @@ def _grouped_stack(matrix: jax.ShapeDtypeStruct, dtype: jnp.dtype,
     return matrix if matrix.ndim == 3 else None
 
 
-def _grouped_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct,
-                      dtype: jnp.dtype, precision: PrecisionLike,
-                      hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool,
-                      group_sizes: jax.ShapeDtypeStruct | None = None,
-                      gather: jax.ShapeDtypeStruct | None = None,
-                      scatter: jax.ShapeDtypeStruct | None = None,
-                      layer: jax.ShapeDtypeStruct | None = None) -> bool:
-    """Whether `grouped_matmul.GROUPED` selects Mosaic's fused launch (`MOSAIC`, never CUTLASS/XLA which
-    form the down prologue in XLA) for both the paired gate+up epilogue and down-projection prologue,
-    building each call through `gemm._gemm_call` with the actual group sizes, gather/scatter tables, and
-    layer offset (row 12847)."""
+def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct,
+                     dtype: jnp.dtype, precision: PrecisionLike,
+                     hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
+                     group_sizes: jax.ShapeDtypeStruct | None, gather: jax.ShapeDtypeStruct | None,
+                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None) -> bool:
+    """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables.
+    Dense down reads the pair's formed value. Grouped admission checks the side hook as well, so a
+    grouped target without the needed prologue will not enter the fused chain."""
     from dew.nn.kernels import generation, grouped_matmul, selection
     from dew.nn.kernels.selection import KernelRefused
 
     layered = layer is not None
-    gate_3d = _grouped_stack(gate, dtype, layered)
-    down_3d = _grouped_stack(down, dtype, layered)
+    if dense:
+        gate_3d = jax.ShapeDtypeStruct((1, *gate.shape), dtype)
+        down_3d = jax.ShapeDtypeStruct((1, *down.shape), dtype)
+    else:
+        gate_3d = _grouped_stack(gate, dtype, layered)
+        down_3d = _grouped_stack(down, dtype, layered)
     if gate_3d is None or down_3d is None:
         return False
-    sizes = (jax.ShapeDtypeStruct((gate.shape[1 if layered and gate.ndim == 4 else 0],), jnp.int32)
-             if group_sizes is None else jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32))
+    groups = gate.shape[1 if layered else 0] if not dense else 1
+    sizes = jax.ShapeDtypeStruct((groups,) if group_sizes is None else group_sizes.shape, jnp.int32)
     if sizes.ndim != 1:
         return False
     sorted_rows = rows.shape[0] if gather is None else gather.shape[0]
@@ -151,14 +198,15 @@ def _grouped_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, do
     def pair_name(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None) -> str:
         call, product = gemm._gemm_call(
             lhs, gate_3d, sizes, None, (), (), activations.rounded_gated(hook, dtype), (), (), (dtype,) * 3,
-            several=True, transpose_rhs=False, interpret=False, precision=precision, dense=False,
+            several=True, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
             paired=gate_3d, first=first, gather=table, scatter=None, summed_as=())
         return selected_name(call, product)
 
     def down_name(table: jax.ShapeDtypeStruct | None) -> str:
+        prologue, operands, axes = (None, (), ()) if dense else (hook, (hidden,), (('rows', 'depth'),))
         call, product = gemm._gemm_call(
-            hidden, down_3d, sizes, hook, (hidden,), (('rows', 'depth'),), None, (), (), (dtype,),
-            several=False, transpose_rhs=False, interpret=False, precision=precision, dense=False,
+            hidden, down_3d, sizes, prologue, operands, axes, None, (), (), (dtype,),
+            several=False, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
             paired=None, first=first, gather=None, scatter=table, summed_as=())
         return selected_name(call, product)
 
@@ -206,46 +254,74 @@ FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 them runs its projections apart even where the fused MLP is named."""
 
 FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS)
-"""The three products on the template's hooks (`gated_mlp`)."""
+"""The three products on the template's hooks (`fused_products`)."""
+
+WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
+    *projection_requirements(lambda case: case.projections, "the wide fused MLP"),
+    Requirement('dense', lambda case: not case.grouped,
+                "the wide split-epilogue product takes dense projections alone", row=FUSION_ROW,
+                kind='handoff'),
+    Requirement('uniform', lambda case: case.uniform,
+                "the projections differ in dtype, precision or promotion", row=INHERENT, kind='handoff'),
+    Requirement('biased', lambda case: not case.biased,
+                "a projection adds a bias, which no hook of the fused MLP adds yet", row=FUSION_ROW,
+                kind='handoff'),
+    Requirement('aligned_hidden', lambda case: (
+                    case.kernels is not None and case.kernels[0].shape[-1] % wide.GROUP == 0),
+                f"the hidden width is not a multiple of {wide.GROUP} columns", row=FUSION_ROW,
+                kind='handoff'),
+    Requirement('hook', lambda case: case.hook is not None,
+                "the gated activation has no elementwise hook to lower on the template", row=FUSION_ROW,
+                kind='handoff'),
+    Requirement('wide_launched', lambda case: case.wide_launched(),
+                "no launch of the GEMM template stores the narrowed wide gated product or takes the down "
+                "product here", row=FUSION_ROW, kind='handoff'),
+)
+"""What the wide split-epilogue MLP needs to stand in for the projections' own calls."""
+
+WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
+"""One wide interleaved gate+up product with a narrowed split-epilogue and plain down (`wide_products`)."""
 
 FUSED_CELLS: dict[tuple[str | None, jnp.dtype | tuple[jnp.dtype, str]], tuple[Kernel[GatedCase], str]] = {}
-"""The fused MLP's declared cells, `(device generation, dtype)` for dense or `(device generation, (dtype,
-'grouped'))` for grouped experts to the fused kernel and its receipt: none yet. Where the fused Pallas SiLU
-product holds a cell (`norm_swiglu.SWIGLU_CELLS`), a cell here is declared only from the fused MLP's own
-receipt on that generation."""
+"""No qualified full MLP cell yet. Admission needs its own exact route, geometry, retention and native
+receipt; the old paired form loses in training (M-NG-23), and the Ampere wide candidate is unmeasured."""
 
-GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, Kernel('apart', (), generic=True)),
+GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)),
                               lambda case: 'apart', declared=FUSED_CELLS)
-"""The fused MLP's selector: the projections apart, but fused where a receipt declares it faster
-(`FUSED_CELLS`) or the block names it, and its requirements hold."""
+"""The fused MLP's selector: the projections apart, or `fused`/`wide` where a receipt declares it on par or
+faster (`FUSED_CELLS`) or the block names it, and its requirements hold."""
 
 
 def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
-               limit: float | None = None) -> GatedCase:
+               limit: float | None = None, *, names: tuple[str, str, str] | None = None) -> GatedCase:
     """The `GatedCase` of a gated MLP's `projections_` (gate, up, down) over its input `x`, its gated product
     `activation`'s clamped at `limit`."""
     gate = projections_[0]
     found = projections_of(projections_)
     # A kernel a wrapper owns the products of (a served model's quantized kernel, `found.intercepted`) is
     # the wrapper's to read, never an array of the products' dtype.
-    kernels = (tuple(meta.unbox(projection.get_variable('params', 'kernel')) for projection in projections_)
-               if found.held and not found.intercepted else None)
-    # The gate's and the down projection's kernels promote with the rows, as `gated_mlp` promotes them.
-    dtype = canonicalize_dtype(x, *(() if kernels is None else (kernels[0], kernels[2])), dtype=gate.dtype)
+    kernels = found.leaves.kernels if found.leaves is not None and not found.intercepted else None
+    dtype = canonicalize_dtype(x, *(() if kernels is None else (kernels[0],)), dtype=gate.dtype)
+    uniform = all((p.dtype, p.precision, p.promote_dtype) == (gate.dtype, gate.precision, promote_dtype)
+                  for p in projections_)
+    if uniform and kernels is not None and gate.dtype is None:
+        # An apart down projection takes the gated product's dtype, not the original input's.
+        up = canonicalize_dtype(x, kernels[1])
+        uniform = up == dtype and jnp.result_type(dtype, kernels[2].dtype) == dtype
     # Where the rows run per shard (`_placement`), the products are each shard's, of its rows and the
     # kernels gathered whole in the map.
     placement = None if kernels is None else _placement(x, projections_, kernels)
-    rows = (x.size // x.shape[-1], x.shape[-1]) if placement is None else placement[2].shape
+    rows = (math.prod(x.shape[:-1]), x.shape[-1]) if placement is None else placement[2].shape
     return GatedCase(
         projections=found,
-        uniform=len({(projection.dtype, projection.precision, projection.promote_dtype)
-                     for projection in projections_}) == 1,
+        uniform=uniform,
         biased=any(projection.use_bias for projection in projections_),
         rows=jax.ShapeDtypeStruct(rows, dtype),
         kernels=None if kernels is None else (jax.ShapeDtypeStruct(kernels[0].shape, dtype),
                                               jax.ShapeDtypeStruct(kernels[2].shape, dtype)),
-        whole=placement is not None or not automatic_axes(),
-        precision=gate.precision, hook=activations.gated_hook(activation, limit))
+        whole=placement is not None or launched_whole(x, kernels),
+        precision=gate.precision, hook=activations.gated_hook(activation, limit), names=names,
+        placement=placement)
 
 
 def _placement(x: jax.Array, projections_: Sequence[nn.Module], kernels: tuple[jax.Array, ...]):
@@ -254,17 +330,6 @@ def _placement(x: jax.Array, projections_: Sequence[nn.Module], kernels: tuple[j
     map from where the traced program's layout places it, as a projection's product maps its rows
     (`projections.mapped_shards`); None elsewhere."""
     return projections.shard_placement(x, kernels, tuple(map(projections.kernel_path, projections_)))
-
-
-def fuses(projections_: Sequence[nn.Module], rows: jax.Array, activation: str,
-          limit: float | None = None) -> TypeGuard[Sequence[Dense]]:
-    """Whether a gated MLP's projections (gate, up, down) of `rows`, its gated product `activation`'s clamped
-    at `limit`, run fused (`gated_mlp`), as the fused MLP's selector reports it (`GATED_MLP`), so each a
-    bare `Dense` (its `dense` requirement), which the answer states of them for `gated_mlp`. Initialization
-    creates each projection's parameters through its own call."""
-    if projections_[0].is_initializing():
-        return False
-    return select(GATED_MLP, gated_case(rows, projections_, activation, limit)).kernel == 'fused'
 
 
 _GROUPED_PROJECTIONS = Projections(
@@ -294,7 +359,9 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
     """The `GatedCase` of a grouped gated expert MLP (`moe.gated_experts`, row 12847) over `rows` in its
     compute dtype and `(gate, down)` expert kernel shapes (`[experts, in, hidden]` / `[experts, hidden, out]`
     or stacked `[layers, experts, ...]` with `layer`, None where unavailable), plus optional `group_sizes`,
-    `gather`, `scatter`, and `layer` launch descriptors."""
+    `gather`, `scatter`, and `layer` launch descriptors. `whole`, whether the launches read their operands
+    whole on every device (`launched_whole`); unnamed, as these describe them, which a caller holding the
+    operands themselves names from theirs (`moe.gated_experts`)."""
     dtype = jnp.dtype(rows.dtype)
     flat_rows = jax.ShapeDtypeStruct((math.prod(rows.shape[:-1]), rows.shape[-1]), dtype)
     typed_kernels = (None if kernels is None else (
@@ -306,7 +373,7 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
         biased=False,
         rows=flat_rows,
         kernels=typed_kernels,
-        whole=not automatic_axes() if whole is None else whole,
+        whole=launched_whole(rows, kernels, group_sizes, gather, scatter) if whole is None else whole,
         precision=precision,
         hook=hook,
         grouped=True,
@@ -335,28 +402,116 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
         group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer)).kernel == 'fused'
 
 
-def gated_mlp(x: jax.Array, projections_: Sequence[nn.Dense], activation: str, *,
-              limit: float | None = None, names: tuple[str, str, str] | None = None) -> jax.Array:
-    """A gated MLP's output of `x` through its projections (gate, up, down), fused (`fused_products`), each
-    kernel read and cast as its projection's call casts it."""
-    promoted = [_promoted(projection, x, meta.unbox(projection.get_variable('params', 'kernel')), None)
-                for projection in projections_]
-    inputs = promoted[0][0]
-    kernels = tuple(kernel for _, kernel, _ in promoted)
+def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, *,
+              limit: float | None = None, names: tuple[str, str, str] | None = None) -> jax.Array | None:
+    """Select and run the gated MLP once. None leaves the projections to their own calls; a fused route
+    uses the kernels, dtype and placement already read for its admission. Empty contractions belong
+    to the projections themselves; the templates don't flatten or launch them."""
+    if not x.size or projections_[0].is_initializing():
+        return None
+    case = gated_case(x, projections_, activation, limit, names=names)
+    form = select(GATED_MLP, case).kernel
+    leaves = case.projections.leaves
+    if form == 'apart' or leaves is None:
+        return None
+    runner = wide_products if form == 'wide' else fused_products
+    # Both kernels admit only the standard uniform promotion. Cast the common input once.
+    inputs = jnp.asarray(x, dtype=case.dtype)
+    kernels = tuple(jnp.asarray(kernel, dtype=case.dtype) for kernel in leaves.kernels)
 
     def products(inputs, gate, up, down):
-        out = fused_products(inputs.reshape(-1, inputs.shape[-1]), (gate, up, down), activation, limit=limit,
-                             precision=projections_[0].precision, names=names)
+        out = runner(inputs.reshape(-1, inputs.shape[-1]), (gate, up, down), activation, limit=limit,
+                     precision=case.precision, names=names)
         return out.reshape(*inputs.shape[:-1], out.shape[-1])
 
-    # On a mesh splitting its rows alone, each device's rows are its own products' (`_placement`, as
-    # `fuses` read them), its kernels gathered whole there, so each one's gradient leaves the map
-    # reduce-scattered back to its placement.
-    placement = _placement(x, projections_, kernels)
+    # Each device reads its own rows and gathers the kernels, so gradients are reduce-scattered back.
+    placement = case.placement
     if placement is None:
         return products(inputs, *kernels)
     split, gathered, _ = placement
     return on_shards(products, split, (inputs, *kernels), gathered=gathered)
+
+
+@dataclasses.dataclass(frozen=True)
+class _WideMinimalSpec:
+    """Static specification of a minimal-remat wide MLP call (`_wide_minimal_rule`)."""
+
+    hook: Callable
+    epilogue: wide.Gated
+    labels: tuple[str, ...]
+    dtype: jnp.dtype
+    precision: PrecisionLike
+    interpret_on_cpu: bool
+
+
+def _wide_minimal_primal(spec: _WideMinimalSpec, rows: jax.Array, combined: jax.Array,
+                         down: jax.Array) -> jax.Array:
+    """Forward-only primal of minimal-remat `wide_products`: writes only the narrowed hidden output."""
+    hidden = wide.gated_product(rows, combined, spec.hook, out_dtype=spec.dtype, saved=False, name=None,
+                                precision=spec.precision, interpret_on_cpu=spec.interpret_on_cpu)
+    return gemm.gemm(hidden, down, out_dtype=spec.dtype, precision=spec.precision,
+                     interpret_on_cpu=spec.interpret_on_cpu)
+
+
+def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
+    """Differentiated path of minimal-remat `wide_products`: writes `(rounded, hidden)` once, names `rounded`
+    under `spec.labels`, and feeds formed `hidden` into `down` so `jax.checkpoint` keeps `rounded` only."""
+    live = [index for index, tangent in enumerate(tangents) if not isinstance(tangent, SymbolicZero)]
+    if not live:
+        out = _wide_minimal_primal(spec, *primals)
+        return out, SymbolicZero(jax.typeof(out))
+
+    def differentiated(*moving):
+        args = list(primals)
+        for index, value in zip(live, moving, strict=True):
+            args[index] = value
+        rows, combined, down = args
+        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(spec.epilogue), out_dtype=spec.dtype,
+                                    out_dtypes=(spec.dtype, spec.dtype), precision=spec.precision,
+                                    interpret_on_cpu=spec.interpret_on_cpu)
+        for label in spec.labels:
+            rounded = checkpoint_name(rounded, label)
+        gate, up = wide.deinterleaved(rounded)
+        return gemm.gemm(gate, down, prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)),
+                         applied=hidden, applied_name=None, out_dtype=spec.dtype, precision=spec.precision,
+                         interpret_on_cpu=spec.interpret_on_cpu)
+
+    return jax.jvp(differentiated, tuple(primals[index] for index in live),
+                   tuple(tangents[index] for index in live))
+
+
+_wide_minimal_rule = contracted("test_a_minimal_remat_wide_mlp_holds_every_order")(
+    declared_tangent(KernelGlue(), _wide_minimal_primal, _wide_minimal_jvp, nondiff_argnums=(0,),
+                     symbolic_zeros=True))
+
+
+def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
+                  limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
+                  interpret_on_cpu: bool = False) -> jax.Array:
+    """`rows`' output through a gated MLP's kernels (gate, up, down; `[in, hidden]`, `[in, hidden]`,
+    `[hidden, out]`), using one wide interleaved gate+up product with a narrowed split-epilogue
+    (`wide.gated_product`, formulation (C), docs/design/kernel-templates.md §3) and a plain down product
+    (`gemm.gemm`). Recomputes the gate+up residual (`saved=False`) when an enclosing remat rung names
+    `Residual.GATE_PROJ` or `Residual.UP_PROJ` (`RECOMPUTED`). When gate/up are saved and
+    `Residual.GATED_PRODUCT` is recomputed (e.g. `minimal` remat), keeps the wide product under its
+    checkpoint names and passes the formed hidden rows via `applied` so backward reconstructs the hidden
+    activation from the saved wide product without recomputing the wide GEMM."""
+    dtype = rows.dtype
+    hook = activations.gated_hook(activation, limit)
+    if hook is None:
+        raise ValueError(f"gated activation {activation!r} has no elementwise hook for wide_products")
+    labels = _wide_labels(names)
+    epilogue = _wide_epilogue(hook, dtype, labels)
+    combined = wide.interleaved(kernels[0], kernels[1])
+    if epilogue.returned:
+        spec = _WideMinimalSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu)
+        out = _wide_minimal_rule(spec, rows, combined, kernels[2])
+    else:
+        hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
+                                    precision=precision, interpret_on_cpu=interpret_on_cpu)
+        out = gemm.gemm(named_gated_product(hidden), kernels[2], out_dtype=dtype, precision=precision,
+                        interpret_on_cpu=interpret_on_cpu)
+    return out if names is None else checkpoint_name(out, names[2])
 
 
 def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
@@ -371,11 +526,28 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
     dtype = rows.dtype
     hook = activations.gated_hook(activation, limit)
     gate, up, hidden = gemm.gemm(rows, kernels[0], paired=kernels[1],
-                                 epilogue=activations.rounded_gated(hook, dtype), out_dtype=dtype,
+                                 epilogue=Hook(activations.rounded_gated(hook, dtype)), out_dtype=dtype,
                                  out_dtypes=(dtype,) * 3, precision=precision,
                                  interpret_on_cpu=interpret_on_cpu)
     if names is not None:
         gate, up = checkpoint_name(gate, names[0]), checkpoint_name(up, names[1])
-    out = gemm.gemm(gate, kernels[2], prologue=hook, prologue_operands=((up, ('rows', 'depth')),),
-                    applied=hidden, out_dtype=dtype, precision=precision, interpret_on_cpu=interpret_on_cpu)
+    out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
+                    applied=hidden, applied_name=kept_gated_product(), out_dtype=dtype, precision=precision,
+                    interpret_on_cpu=interpret_on_cpu)
     return out if names is None else checkpoint_name(out, names[2])
+
+
+def kept_gated_product(*, explicit: bool = False) -> Residual | None:
+    """The formed residual in a retaining rung, optionally requiring a policy's explicit request."""
+    recomputed = RECOMPUTED.get(None)
+    name = Residual.GATED_PRODUCT
+    if recomputed is None or name in recomputed or (explicit and name not in RETAINED.get()):
+        return None
+    return name
+
+
+def named_gated_product(hidden: jax.Array) -> jax.Array:
+    """The rounded hidden rows at the down-input seam, named only for a retaining rung."""
+    if Residual.GATED_PRODUCT in RETAINED.get():
+        return checkpoint_name(hidden, Residual.GATED_PRODUCT)
+    return hidden

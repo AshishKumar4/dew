@@ -47,11 +47,13 @@ def staged(call: Issuing, value: jax.Array, buffers: Sequence[mosaic.Ref], *,
 
 def staged_all(call: Issuing, operands: Sequence[tuple[jax.Array, Sequence[mosaic.Ref]]]) -> list["Parts"]:
     """Each value of `operands` staged in shared memory as the parts its products take, one a buffer of its
-    `buffers` (`staged`'s), every part written in one batch (`Family.staged_all`: an mma.sync issuer's one
-    pair of barriers for all)."""
+    `buffers` (`staged`'s), every part stored before any is published, all of them once
+    (`Family.staged_together`)."""
     parts = [(formed(call, value, len(buffers)), buffers, value.dtype) for value, buffers in operands]
-    call.family.staged_all([(part, buffer) for values, buffers, _ in parts
-                            for part, buffer in zip(values, buffers, strict=True)])
+    with call.family.staged_together():
+        for values, buffers, _ in parts:
+            for part, buffer in zip(values, buffers, strict=True):
+                call.family.staged(part, buffer)
     return [Parts(buffers, dtype) for _, buffers, dtype in parts]
 
 
@@ -303,6 +305,27 @@ class Issuer:
             # A shared tile (`Parts`), or an operand staged its own way (`product.Exact`, `Transposed`).
             return None
         return formed(self.call, value, count)
+
+    @property
+    def supports(self) -> bool:
+        """Whether its products issue a support's terms alone (`supported`): its family's instructions each
+        take a tile of their own (`Family.term_tile`, mma.sync's), natively (an interpreter's product is
+        whole). A caller forms a support only where it does (`mainloop._solved`)."""
+        return self.call.family.term_tile is not None and not self.call.interpret
+
+    def supported(self, name: str, lhs, rhs, support: product.Support) -> jax.Array:
+        """`self(name, lhs, rhs)` of `support`'s terms alone (`Family.products`'), where it `supports` them
+        and its operands stage in shared memory as at most two parts each (`Family.issued`'s); else the whole
+        product, the same where its operands are finite."""
+        family = self.call.family
+        if not self.supports or self._registered(name, lhs) is not None:
+            return self(name, lhs, rhs)
+        left = self._operand(lhs, name, rhs)
+        right = self._operand(rhs, name, lhs)
+        if max(len(left), len(right)) > 2:
+            return family.apart((lhs.shape[0], rhs.shape[1]), left, right, self.call.interpret)
+        return family.summed((lhs.shape[0], rhs.shape[1]), lambda acc: family.issued(
+            acc, left, right, self.call.interpret, support=support))
 
     def __call__(self, name: str, lhs, rhs) -> jax.Array:
         """The product `lhs @ rhs`: its operands' parts' products (`product.terms`), each into its own

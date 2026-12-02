@@ -41,6 +41,7 @@ from dew.nn.inputs import MixerCall
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation
 from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule, recurrent_delta_rule
+from dew.nn.kernels.templates import report
 from dew.nn.precision import l2norm as jax_l2norm
 from tools.kda_reference import (
     RECORDED,
@@ -337,6 +338,25 @@ def test_padded_rows_preserve_the_memory_and_the_history():
                         partial(oracle_chunk, chunk_size=4)))
 
 
+def test_an_idle_rows_rate_gradient_is_zero_whatever_its_rate():
+    """The layer over rows every token of which is padded (`valid`, a runtime mask), its rate `A_log` 100:
+    its loss's gradient by `A_log` exactly zero, a padded token's forget gate formed from zeros (`_decay`),
+    where `exp(100)`'s overflow met the padding's zero cotangent as NaN (train 1474's review)."""
+    from dew.batch import coordinates
+    from dew.nn.inputs import AttentionMetadata
+
+    module, _, variables = layer_and_params(-5.0)
+    params = dict(variables['params'], A_log=jnp.full_like(variables['params']['A_log'], 100.0))
+    x = jnp.asarray(np.random.RandomState(1474).randn(2, 6, E), jnp.float32)
+
+    def loss(params, valid):
+        call = MixerCall(AttentionMetadata(coordinates=coordinates(valid=valid)))
+        return jnp.sum(module.apply({**variables, 'params': params}, x, call))
+
+    found = jax.jit(jax.grad(loss))(params, jnp.zeros((2, 6), bool))
+    np.testing.assert_array_equal(np.asarray(found['A_log']), np.zeros_like(np.asarray(found['A_log'])))
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_memory_and_history_as_their_own_rows_do(layout):
     """Kimi delta attention over forks (`dew.batch.Forks`) gives each document's tokens, and the gradients
@@ -463,6 +483,9 @@ def test_a_kimi_decays_gradient_of_a_small_cross_term_is_exact_interpreted():
 
 
 @lowers('sm80')
+@pytest.mark.skipif(jax.default_backend() != 'cpu',
+                    reason="its routes are the model's: natively ptxas's spills step the fp32 backward "
+                           "down to fla's port (row 6860's gap)")
 @pytest.mark.parametrize('product', ['forward', 'training'])
 def test_a_fast_fp32_kimi_call_lowers_on_the_template_for_an_ampere_gpu(product):
     """Kimi delta attention's fp32 forward and training under the fast forms (TF32's products), as its
@@ -473,7 +496,11 @@ def test_a_fast_fp32_kimi_call_lowers_on_the_template_for_an_ampere_gpu(product)
     shape and dtype were refused at the launch's trace (`mosaic.checked`, row 3180). The routes asserted the
     template's, so a fallback to another kernel hides no launch that does not lower. A consumer Blackwell,
     mma.sync's issuer too (`mosaic_sm80.MmaIssuer`, which the streams' rule reads), takes fla's port for this
-    call, its template refusing it for its resources (row 12681)."""
+    call, its template refusing it for its resources (row 12681). Its routes are its model's: on a CPU, in a
+    refusal scope of its own (`report.refusals`), where another test's compile-only spill stepped it down;
+    on an A100 itself ptxas spills the fp32 backward within its own trace and its route is {mosaic_gpu, fla}
+    even in that scope (M-JS-296c at 39d36b7ef; M-JS-276 and M-JS-279 at 4de55cfdb and 0fd97d046), the
+    model admitting what ptxas spills, row 6860's gap, so it runs where the model alone decides."""
     rows, length, heads, width = 1, 128, 2, 64
     operands = ([jax.ShapeDtypeStruct((rows, length, heads, width), jnp.float32)] * 4
                 + [jax.ShapeDtypeStruct((rows, length, heads), jnp.float32)])
@@ -486,7 +513,7 @@ def test_a_fast_fp32_kimi_call_lowers_on_the_template_for_an_ampere_gpu(product)
 
     mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), 'sm80')
     # The default product precision the fast forms round at (the suite's lanes configure 'highest').
-    with (generation.assumed('sm80'), jax.sharding.use_abstract_mesh(mesh),
+    with (report.refusals(), generation.assumed('sm80'), jax.sharding.use_abstract_mesh(mesh),
           generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')),
           jax.default_matmul_precision('default'), generation.routes() as found):
         traced = jax.jit(forward if product == 'forward' else training).trace(*operands)

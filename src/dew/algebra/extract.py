@@ -26,14 +26,10 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
-from typing import Protocol
+from typing import Protocol, Self
 
 import numpy as np
-from egglog import BaseExpr, DagCostModel, EGraph, get_callable_args, get_callable_fn
-from egglog.egraph import ComparableAdd
-from scipy.optimize import milp
-from scipy.sparse import coo_array, csr_array
-from scipy.sparse.csgraph import connected_components
+from egglog import BaseExpr, DagCostModel, EGraph, get_callable_fn
 
 from dew.algebra import terms
 
@@ -48,11 +44,16 @@ class Level:
     added: float = 0.0
 
 
-class Linear(ComparableAdd, Protocol):
+class Linear(Protocol):
     """A price extraction composes from its nodes' and compares level by level, in order (`levels`): a DAG's
     price at a level is the largest of its nodes' summed pieces and of their peaks, plus their additions
-    (`valued`); egglog's comparable addition (`ComparableAdd`) beside."""
+    (`valued`), with comparable addition as `DagCostModel` requires."""
 
+    def __lt__(self, other: Self) -> bool: ...
+    def __le__(self, other: Self) -> bool: ...
+    def __gt__(self, other: Self) -> bool: ...
+    def __ge__(self, other: Self) -> bool: ...
+    def __add__(self, other: Self) -> Self: ...
     def levels(self) -> tuple[Level, ...]: ...
 
 
@@ -140,16 +141,20 @@ def recorded[Price: Linear, Root: BaseExpr](graph: EGraph, root: Root, model: Da
     # The root first, so its constructors' tables are among those read: on a graph that does not hold it
     # yet, its rows are made by the extraction, after the tables were listed.
     graph.register(root)
-    tables = {function for function, _ in graph.all_function_sizes()}
+    tables = {
+        table
+        for function, _ in graph.all_function_sizes()
+        if (table := get_callable_fn(function) if isinstance(function, BaseExpr) else function) is not None
+    }
     nodes: dict[Hashable, Node[Price]] = {}
 
     def marginal(egraph: EGraph, node: BaseExpr) -> Price:
         price = model.marginal_cost(egraph, node)
-        function = get_callable_fn(node)
-        found = egraph.lookup_function_value(node) if function in tables else None
+        found = (egraph.lookup_function_value(node)
+                 if (fn := get_callable_fn(node)) is not None and fn in tables else None)
         key = terms.key(node)
         nodes[key] = Node(key, key if found is None else terms.key(found),
-                          tuple(terms.key(argument) for argument in get_callable_args(node) or ()), price)
+                          tuple(terms.key(argument) for argument in terms.arguments(node)), price)
         return price
 
     form, greedy = graph.extract(root, include_cost=True, extractor="greedy-dag",
@@ -215,6 +220,11 @@ def _cyclic(classes: Mapping[Hashable, Sequence[Node]]) -> dict[Hashable, int]:
     """Each class in a cycle of the graph of classes and their nodes' reads, by its strongly connected
     component (`scipy.sparse.csgraph.connected_components`); a class in no cycle is absent, as no order need
     hold it."""
+    # SciPy's graph and solver modules, read where an exact extraction runs alone (half a second a process's
+    # import, which a greedy extraction, the default, never reads: armada t17).
+    from scipy.sparse import csr_array
+    from scipy.sparse.csgraph import connected_components
+
     owners = list(classes)
     place = {owner: number for number, owner in enumerate(owners)}
     edges = {(place[owner], place[child]) for owner, nodes in classes.items() for node in nodes
@@ -306,6 +316,9 @@ class _Program:
 
     def _least(self, objective: Mapping[int, float]) -> float:
         """The least value of `objective` under the program's rows, its choice kept (`chosen`)."""
+        from scipy.optimize import milp
+        from scipy.sparse import coo_array
+
         cost = np.zeros(self.width)
         for column, value in objective.items():
             cost[column] = value

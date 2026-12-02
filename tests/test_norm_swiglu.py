@@ -34,6 +34,28 @@ from dew.training import TrainerAdvanced
 pytestmark = pytest.mark.kernel
 
 
+@pytest.mark.parametrize("platform", ["gpu", "rocm"])
+def test_rocm_lowers_the_portable_silu_product_but_not_the_ptx_norm(platform):
+    from jax.experimental.pallas import triton
+
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.selection import KernelRefused
+
+    device = jax.sharding.AbstractDevice('gfx942', None, platform, 'gfx942')
+    mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=device)
+    rows = jax.ShapeDtypeStruct((16, 128), jnp.bfloat16)
+    scale = jax.ShapeDtypeStruct((128,), jnp.float32)
+    with jax.sharding.use_abstract_mesh(mesh):
+        with generation.chosen(rms_norm='pallas'), pytest.raises(KernelRefused) as exc:
+            norm_swiglu.rms_kernel('auto', rows, scale, rows.dtype, fp32_statistics=True)
+        assert exc.value.first.code == 'capability'
+        # A native AMD execution is not implied by the compiler frontend emitting this call.
+        assert norm_swiglu.swiglu_kernel('auto', rows, rows) == 'xla'
+        with generation.chosen(swiglu='pallas'):
+            lowered = jax.jit(gated_product('swiglu')).trace(rows, rows).lower(lowering_platforms=('rocm',))
+        assert any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered))
+
+
 def evaluated(function, operands, seed):
     """`function`'s output and its operands' gradients under the cotangent `seed`, pulled back through
     the gate (`reference_error.with_gradients`)."""
@@ -536,9 +558,9 @@ def each_config_holds(kernel, functions, draw, labels, seeds):
     # Each config's site its own: a GPU flow's cells share their test's store, which holds one site a label
     # (the norm cells' "y x scale" at every kernel, dtype, row shape and config collided there).
     over = ", ".join(f"{np.shape(leaf)} {np.dtype(leaf.dtype).name}" for leaf in jax.tree.leaves(operands))
-    for config in configs:
+    for pin, config in configs:
         try:
-            with tuning.pinned({kernel: config}):
+            with tuning.pinned({pin: config}):
                 compare(functions, draw, labels, seeds, site=f", {kernel.__name__} at {config} over {over}")
         except AssertionError as error:
             error.add_note(f"{kernel.__name__} at {config}")
@@ -781,6 +803,28 @@ def test_other_gates_keep_their_arithmetic(name):
     assert_as_exact(jax.jit(gated_product(name, implementation="pallas")), jax.jit(product),
                     functools.partial(fused_operands, "swiglu", jnp.float32), name, seeds=SEEDS["gates"],
                     truth_fn=product)
+
+
+@pytest.mark.mesh(devices=2)
+def test_replicated_bf16_norm_scale_rounds_only_after_shard_gradients_cancel():
+    """Two shard partials, 257 and -256. Rounding either partial to the stored BF16 dtype before
+    summing would turn the true scale gradient of one into zero."""
+    from jax.sharding import AxisType
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    rows = PartitionSpec("data")
+    ones = jnp.ones((4, 16), jnp.bfloat16)
+    upstream = jnp.broadcast_to(jnp.array([256, 1, -256, 0], jnp.bfloat16)[:, None], ones.shape)
+    x, weight, dy = placed_on((ones, ones[0], upstream), (rows, PartitionSpec(), rows), mesh)
+    seam = fused_seam(0.0, x.dtype, offset=False, after_cast=False)
+
+    def weight_gradient(x, w, dy):
+        return jax.vjp(lambda s: seam(x, None, s)[1], w)[1](dy)[0]
+
+    with jax.set_mesh(mesh):
+        result = jax.jit(weight_gradient)(x, weight, dy)
+    assert result.dtype == weight.dtype
+    np.testing.assert_array_equal(result, np.ones((16,), np.float32))
 
 
 @pytest.mark.mesh(devices=2)
@@ -1321,8 +1365,8 @@ def test_a_swiglu_past_two_to_the_31_elements_compiles_for_an_h100():
 
 def test_each_norm_and_swiglu_launch_states_its_outputs_dimensions():
     """Every RMSNorm and SwiGLU Triton launch (forward, backward, packed) lowered for an H100 declares
-    its outputs' dimensions (`outputs.OUTPUT_DIMS`, rows 10816, 10817), so `Compiled.peak_live` reads
-    which operand axes each buffer scales with."""
+    its outputs' dimensions (`outputs.OUTPUT_DIMS`, rows 10816, 10817), so
+    `dew.training.live_buffers.peak_live` reads which operand axes each buffer scales with."""
     from jax.sharding import NamedSharding
     from kernel_compile import stated_outputs
 

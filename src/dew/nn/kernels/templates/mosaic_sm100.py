@@ -562,12 +562,13 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
                 loop.then()
         return state[0], accumulators
 
-    def products(self, acc: Accumulator, lhs, rhs, *, accumulate: bool = True, released=None
-                 ) -> Accumulator:
+    def products(self, acc: Accumulator, lhs, rhs, *, accumulate: bool = True, released=None,
+                 support=None) -> Accumulator:
         """`Issuer.products`: the left operand from shared memory, or from tensor memory (an `Accumulator` a
         role wrote, tcgen05's TS form: FlashAttention 4's P·V), the right from shared memory, issued over its
         `topology`'s CTAs; `released`, where given, a barrier the product arrives at once it has read its
         operands (a stage's release, which a walk of its own gives back by it: attention's on Blackwell)."""
+        mosaic.whole_products(self, support)
         mosaic.issuing()
         left = _tensor_memory(lhs) if isinstance(lhs, Accumulator) else lhs
         plgpu.tcgen05_mma(_tensor_memory(acc), left, rhs, released,
@@ -614,9 +615,9 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
     def added_into(self, acc, value, interpret: bool):
         raise NotImplementedError(f"{self._HOME}; nothing adds a register tile into one")
 
-    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T], *,
-                        pending: int = 0) -> tuple[T, jax.Array]:
-        del lhs, rhs, shape, between, pending
+    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T]
+                        ) -> tuple[T, jax.Array]:
+        del lhs, rhs, shape, between
         raise NotImplementedError(f"{self._HOME}; a fresh product takes the launch's, not its own")
 
     def registers_product(self, lhs, rhs):
@@ -728,7 +729,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             ("epilogue",)),), floor=producer)
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False) -> tuple[tuple, int]:
+                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
+        del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         # Its accumulator turns' barriers, filled and drained (`persist`), each rewritten ring's slots'
         # publish barriers (`prepared`), and its tensor memory's address.
@@ -740,7 +742,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), summed: int = 0,
                 prepared: Callable | None = None, producer: int | None = None,
-                pingpong: bool = False, chunks: tuple[int, int] | None = None) -> None:
+                pingpong: bool = False, chunks: tuple[int, int] | None = None,
+                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
         """`mosaic.Family.persist`, its tiles' accumulators turning in tensor memory, no ping-pong
         (`takes_pingpong`). With `prepared`, `prepared(tile, index, slots)` rewrites each step's slots before
         its products read them (a kernel gradient's neighbouring groups' rows zeroed), run by a role of its
@@ -753,8 +756,15 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         tensor memory (`promoted`: each chunk of the partial and the running sum out, an IEEE add, the sum
         back) once their commit arrives, freeing the turn for the window after next; the tile's store reads
         the running sums. Each window is a turn (`persistent.tiled`'s `turns`), so the products of a window
-        run while the epilogue promotes the one before."""
+        run while the epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is
+        its product warp's and its epilogue's apart, its accumulators in tensor memory, so no one role walks a
+        tile's plan whole (`mosaic.Walk.persisted`)."""
+        del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
+        if once is not None:
+            raise NotImplementedError(f"{self.name}'s tiles hold no once streams: a tile's products and its "
+                                      f"read are two roles'")
+        del whole  # its stores read no window back
         if not accumulators:
             raise ValueError(f"{self._HOME}: a persistent launch states their shapes (`accumulators`)")
         if self.topology.paired and (summed or prepared is not None):
@@ -832,15 +842,17 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
         (accumulated,) = roles.scratch(generation.gpu_target())
         # Each ring's slots' rewrites published, a barrier of the ring's own (`prepared`).
-        pl.run_scoped(scoped, accumulated, *_publish_barriers(rewrites), *staging, collective_axes="wg")
+        swizzling.run_scoped(scoped, accumulated, *_publish_barriers(rewrites), *staging,
+                             collective_axes="wg")
 
     def _read_out(self, store: Callable, index, tensor: "Tensor", held: Callable, running: tuple,
                   issue: Callable, finish: Callable, *, summed: int, accumulators: tuple) -> Callable:
         """`persist`'s epilogue warpgroup's visit of a tile (`persistent.tiled`'s): an active tile's
         accumulators awaited (`_awaited`), its template's `finish` storing them by `store`, its turn then
         given back; an inactive tile finished from a walk of no steps."""
-        def visit(counter, active, steps, views, tile, done_turns):
-            del counter, views
+        def visit(counter, scheduled: persistent.Scheduled, done_turns):
+            del counter
+            active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
 
             @pl.when(active)
             def _():
@@ -853,7 +865,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                         raise ValueError(f"a tile walks {shapes}, its launch stated {accumulators}")
                     return start, into
 
-                finish(index, tile, issue(index, tile, walk, active=True), store, active=True)
+                finish(index, tile, issue(index, tile, persistent.PersistentWalk(walk, whole=False),
+                                          active=True), store, active=True)
                 if turn is not None:
                     tensor.release(turn)
                 else:
@@ -869,8 +882,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         """`persist`'s product warp's visit of a tile (`persistent.tiled`'s): each active tile's windows (its
         steps, where not `summed`) into a turn's accumulators once the window `turns` back has been read out
         of them, each window then a commit the epilogue waits on."""
-        def products(counter, active, steps, views, tile, done_turns):
-            del views
+        def products(counter, scheduled: persistent.Scheduled, done_turns):
+            active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
 
             @pl.when(active)
             def _():
@@ -879,25 +892,26 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 if turn is not None:
                     tensor.freed(turn)
 
-                def walked(lo, hi, start, shapes, accumulators: tuple, step):
-                    def stepped(at, slots, carry, accs):
-                        return step(at - counter, slots, carry, accs)
-
-                    return self.walk(opened, ((stepped, lo, hi),), start, shapes, interpret,
-                                     initial=accumulators, unrolled=unrolled)
+                def walked(segments, start, shapes, accumulators: tuple):
+                    return self.walk(opened, persistent.at_counter(segments, counter), start, shapes,
+                                     interpret, initial=accumulators, unrolled=unrolled)
 
                 def walk(step, start, shapes, *, initial=None):
                     if initial is not None:
                         raise NotImplementedError(f"{self._HOME}; a walk starts it from no value")
+                    segments = persistent.segmented(step, steps)
                     if turn is not None:
-                        return walked(counter, counter + steps, start, shapes, held(turn), step)
+                        return walked(segments, start, shapes, held(turn))
+                    if len(segments) != 1:
+                        raise NotImplementedError("an exactly summed tile's windows walk its one step")
+                    step = segments[0][0]
 
                     def window(index, carry):
                         each = tensor.turn(done_turns + index)
                         tensor.freed(each)
-                        lo = counter + index * summed
-                        carry, _ = walked(lo, jnp.minimum(lo + summed, counter + steps), carry, shapes,
-                                          held(each), step)
+                        lo = index * summed
+                        carry, _ = walked(((step, lo, jnp.minimum(lo + summed, steps)),), carry, shapes,
+                                          held(each))
                         tensor.issued(each)
                         return carry
 
@@ -907,7 +921,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 # product warp waits for its own turn's read, so both keep the read barrier's phases.
                 @pl.when(self.topology.leads())
                 def _():
-                    issue(0, tile, walk, active=True)
+                    issue(0, tile, persistent.PersistentWalk(walk, whole=False), active=True)
                     if turn is not None:
                         tensor.issued(turn)
 
@@ -993,12 +1007,12 @@ def _publish_barriers(rewrites: tuple[int, ...]) -> tuple:
     return tuple(plgpu.Barrier(num_barriers=stages) for stages in rewrites)
 
 
-def _rewritten(opened: dict, masked: dict, prepared: Callable, counter, active, steps, views, tile,
-               done) -> None:
+def _rewritten(opened: dict, masked: dict, prepared: Callable, counter, scheduled, done) -> None:
     """A rewriting role's visit of a persistent tile (`Tcgen05Rings.persist`'s `prepared`): each of its steps'
     slots, once loaded, rewritten (`prepared(tile, index, slots)`), published to the tensor cores and each
     ring's `masked` barrier of the step arrived at; none where the tile streams nothing."""
-    del views, done
+    del done
+    active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
 
     @pl.when(active)
     def _():
@@ -1330,8 +1344,9 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         found = found if shape[1] >= PADDED else found[:, :shape[1]]
         return found if carried is None or onto else carried + found
 
-    def products(self, acc: Accumulator | jax.Array, lhs, rhs, *, accumulate: bool = True
+    def products(self, acc: Accumulator | jax.Array, lhs, rhs, *, accumulate: bool = True, support=None
                  ) -> Accumulator | jax.Array:
+        mosaic.whole_products(self, support)
         if not isinstance(acc, Accumulator):
             # A sum the walk carries in registers: the product in a fresh accumulator, added to it.
             return self._summed((acc.shape[0], acc.shape[1]), lambda fresh: self.products(fresh, lhs, rhs),
@@ -1396,10 +1411,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         return self.summed((lhs.shape[0], rhs.shape[1]), lambda acc: self.register_products(
             acc, (lhs,), rhs))
 
-    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T], *,
-                        pending: int = 0) -> tuple[T, jax.Array]:
-        if pending:
-            raise ValueError(f"{type(self).__name__}.product_with takes pending=0, got {pending}")
+    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T]
+                        ) -> tuple[T, jax.Array]:
         held: list[T] = []
 
         def issue(acc: Accumulator) -> Accumulator:
@@ -1440,10 +1453,9 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # its step's last wait is its product of the weights' on the role's `done` (`register_products`), and
         # a commit there right behind it, with nothing pending and no warpgroup barrier between, completes
         # the next phase before a lagging warp of the role has polled the last; that warp reads the phase
-        # after as the one it awaits, and the role waits on it for good (the 4B forward with its sums kept, a
-        # priority schedule of nvgpu-lean's B200 at its 31st query tile, 4 of 4 seeds,
-        # hang-20261114035236). Each barrier's own commits are a step apart, a warpgroup barrier between
-        # (the step's read of its logits).
+        # after as the one it awaits, and the role waits on it for good (a 4B forward with its sums kept hung
+        # so on a B200's simulated schedule). Each barrier's own commits are a step apart, a warpgroup
+        # barrier between (the step's read of its logits).
         del pending
         if _PRODUCTS.get() is None:
             return

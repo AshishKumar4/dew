@@ -8,6 +8,7 @@ not the ones we meant.
 
 
 import dataclasses
+import json
 
 import jax
 import jax.numpy as jnp
@@ -155,7 +156,7 @@ def test_a_restored_run_places_its_boxed_parameters_by_their_names(tmp_path):
                 Loader(lambda partition: batches(), None, batch=BATCH, records=None), steps=1)
 
     checkpoints = Checkpoints(str(tmp_path))
-    assert checkpoints.boxed() == {("params", "readout", "kernel"): (None, "vocab"),
+    assert checkpoints._boxed() == {("params", "readout", "kernel"): (None, "vocab"),
                                    ("params", "foreign", "kernel"): ("foreign_a", "foreign_b")}
     params = checkpoints.variables(mesh=MeshSpec(fsdp=2), layout=layout)["params"]
     assert params["readout"]["kernel"].sharding.spec == P(None, "fsdp")
@@ -274,6 +275,46 @@ def test_prefetch_iterator_tracks_checkpointable_source_state():
         with DevicePrefetchIterator(iter(loader), mesh, depth=2,
                                     source_state=state) as resumed:
             assert np.array_equal(np.asarray(next(resumed)), expected)
+
+
+def test_a_prefetch_keeps_the_position_a_dew_streams_subclass_writes(tmp_path):
+    """A compiled loader's stream whose subclass writes its own position (the base's beside an offset of its
+    own) is saved and resumed by that position through the prefetch, its next batch the one the run would
+    have read, where the prefetch took the base's typed place and lost the subclass's own (row 5556's
+    cursor review)."""
+    from dew.data import presets
+    from dew.data.compile import compile
+    from dew.data.sources.tokens import TokenFiles
+
+    corpus = write_token_corpus(tmp_path / "tokens", np.concatenate([np.arange(1, 9), [0]] * 40), eos_id=0)
+    packed = TokenFiles(corpus.train).pipe(presets.lm, None, seq_len=8, batch=None, bins=2).shuffle(
+        0).repeat().batch(jax.device_count())
+    data = compile(packed, read="memory", seed=0, loading=Loading(workers=0))
+
+    def offset(stream):
+        base = type(stream)
+
+        class Offset(base):
+            def get_state(self):
+                return json.dumps({"base": base.get_state(self).decode(), "offset": 7}).encode()
+
+            def set_state(self, state):
+                held = json.loads(state)
+                assert held["offset"] == 7, held
+                base.set_state(self, held["base"].encode())
+
+        stream.__class__ = Offset
+        return stream
+
+    mesh = MeshSpec().build()
+    with DevicePrefetchIterator(offset(data.train(DataPartition())), mesh, depth=2) as it:
+        next(it)
+        state = it.source_state
+        expected = np.asarray(next(it)["text"])
+    assert json.loads(state)["offset"] == 7, state
+    with DevicePrefetchIterator(offset(data.train(DataPartition())), mesh, depth=2,
+                                source_state=state) as resumed:
+        np.testing.assert_array_equal(np.asarray(next(resumed)["text"]), expected)
 
 
 def test_prefetch_iterator_resumes_a_packed_dataset_iterator(tmp_path):
@@ -718,3 +759,48 @@ def test_a_run_places_no_training_batch_while_it_evaluates():
 # --------------------------------------------------------------------------
 # Sharding invariants at every fsdp width
 # --------------------------------------------------------------------------
+
+def test_a_window_pooling_other_statistics_is_refused_as_the_step_compiles():
+    """A held window pooling other statistics than the step traces, its batches laid out alike (a window an
+    earlier Dew saved, before its objective's statistics gained a term: an indexer's KL beside its
+    prediction, row 13705), is refused as the step over it compiles (`kept_window`),
+    by its shapes alone, whatever it holds, not reused and failing the step's pooling; the window as the
+    step pools it is taken."""
+    trainer = make_accumulating(accumulation=4)
+    batch = next(batches())
+    state = trainer.initial_state()
+    state, *_ = trainer.compile(state, batch)(state, batch)
+    window = state.window
+    assert window is not None
+    stale = state.with_window(dataclasses.replace(window, statistics=(*window.statistics,
+                                                                       window.statistics[0])))
+    with pytest.raises(ValueError):
+        make_accumulating(accumulation=4).compile(stale, batch)
+    make_accumulating(accumulation=4).compile(state, batch)
+    # Emptied, its batches still the step's, it is refused all the same: the step would take it as its own.
+    cleared = stale.with_window(dataclasses.replace(stale.window, fill=jnp.zeros_like(window.fill)))
+    with pytest.raises(ValueError):
+        make_accumulating(accumulation=4).compile(cleared, batch)
+
+
+def test_a_window_pooling_a_shared_mean_is_refused_where_the_step_replays_its_batches():
+    """A held window that pooled a shared mean (a gradient and mass, no replayed batches), as an earlier Dew
+    pooled a sparse indexer's lone ratio, is no window a step that replays its batches continues, nor the
+    other way, refused by its shapes alone whatever it holds (`kept_window`, row 13705); one replaying the
+    step's batches but pooling stale statistics is refused too."""
+    from dew.state import Accumulation, kept_window
+
+    def window(*, shared: bool, statistics: int = 2) -> Accumulation:
+        leaf = jax.ShapeDtypeStruct((), jnp.float32)
+        return Accumulation(gradient={"w": leaf} if shared else None, mass=leaf if shared else None,
+                            statistics=tuple(leaf for _ in range(statistics)), effects=(), qk_stats=None,
+                            batches=None if shared else {"x": jax.ShapeDtypeStruct((2, 4), jnp.float32)},
+                            variables=None, attempts=None, fill=jax.ShapeDtypeStruct((), jnp.int32))
+
+    replaying, sharing = window(shared=False), window(shared=True)
+    assert kept_window(replaying, replaying, read=False) and kept_window(sharing, sharing, read=False)
+    for held, pending in ((sharing, replaying), (replaying, sharing), (window(shared=False, statistics=1),
+                                                                       replaying)):
+        with pytest.raises(ValueError):
+            kept_window(held, pending, read=False)
+

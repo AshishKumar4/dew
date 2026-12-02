@@ -17,6 +17,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dense import Dense
 from dew.nn.diffusion_gemma import soft_embeddings
+from dew.nn.division import _rounded_significand
 from dew.nn.dsa_kpool import KPoolSparseAttention
 from dew.nn.float_bits import (
     TWO_FACTOR_REACH,
@@ -36,7 +37,6 @@ from dew.nn.mlp import GatedMLP
 from dew.nn.precision import (
     ACCURATE,
     Numerics,
-    _rounded_significand,
     compensated_add,
     compensated_difference,
     exact_products,
@@ -426,6 +426,35 @@ def test_a_constant_factor_splits_on_the_host_outside_its_protected_span():
     np.testing.assert_array_equal(np.asarray(low, np.float64), truth - np.asarray(high, np.float64))
 
 
+def test_a_bfloat16_host_factor_leaves_a_bfloat16_product_residual():
+    factor = np.asarray(1 + 2 ** -7, jnp.bfloat16)
+    left = jnp.asarray(1 - 2 ** -7, jnp.bfloat16)
+    high, low = jax.jit(lambda x: two_product(x, factor, bit_split=True))(left)
+    assert high.dtype == low.dtype == left.dtype
+    np.testing.assert_array_equal(np.asarray([high, low], np.float32), [1, -(2 ** -14)])
+
+
+@pytest.mark.parametrize("literal", [False, True], ids=["traced", "host"])
+def test_two_product_splits_a_mixed_operand_in_its_promoted_format(literal):
+    scale, factor = np.float32(2.0 ** -8), np.float16(65504)
+
+    def product(a, b):
+        value = factor if literal else b
+        return two_product(a, value, bit_split=True), two_product(value, a, bit_split=True)
+
+    for high, low in jax.jit(product)(scale, factor):
+        assert high.dtype == low.dtype == jnp.float32
+        np.testing.assert_array_equal(np.asarray([high, low]), [float(scale) * float(factor), 0.0])
+
+
+def test_two_product_promotes_a_python_literal_without_double_rounding():
+    # The final bit is below the fp32 precision at this fp16 midpoint.
+    factor = 1 + 2.0 ** -11 + 2.0 ** -30
+    x = np.ones((2,), np.float16)
+    high, _ = jax.jit(lambda a: two_product(a, factor))(x)
+    np.testing.assert_array_equal(np.asarray(high), np.full_like(x, 1 + 2.0 ** -10))
+
+
 def test_bf16_logits_round_as_rounded_to_and_are_held_as_bf16_under_cuda():
     """The head's logits take `rounded_to`'s values and cotangents, bitwise;
     under CUDA the program holds them as bf16 instead of rounding fp32 in a
@@ -655,25 +684,27 @@ EDGES = "a correctly rounded division's edges"
 """The label of `divides_as_ieee_division_at_its_edges`'s arm over the edges, before its divider's."""
 
 
-def divides_as_ieee_division_at_its_edges(divider: str = ""):
-    """`correctly_rounded_divide` over `division_edges`, compiled for this backend: each quotient of normal
+def divides_as_ieee_division_at_its_edges(divider: str = "", divide=None):
+    """`divide` (`correctly_rounded_divide`, this backend's lowering of it, where none is given) over
+    `division_edges`, compiled for this backend: each quotient of normal
     operands IEEE division's, bit for bit (NumPy's float64 quotient rounded once to float32, which rounds as
     once: 53 >= 2 x 24 + 2), its overflows infinite and its subnormal quotients on their grid, ties to even,
-    over divisors given as arrays and as constants (which the backend's division approximates); and each
-    quotient of a zero, subnormal, infinite or NaN operand the backend's own division. Its arms' labels end in
-    `divider`, a process's divider of its own (`APPROXIMATELY`), so one test's store holds both processes'."""
+    over divisors given as arrays and as constants (which the backend's division approximates), a subnormal
+    operand's quotient its value's (row 13163); and each quotient of a zero, infinite or NaN operand IEEE
+    division's, beside a subnormal one too. Its arms' labels end in
+    `divider`, a process's divider of its own (`APPROXIMATELY`) or a form's, so one test's store holds
+    each's."""
     from reference_error import ahead_arm
 
     from dew.nn.precision import correctly_rounded_divide
 
+    correctly_rounded_divide = divide or correctly_rounded_divide
     numerator, denominator = division_edges()
-    normal = (np.abs(numerator) >= np.finfo(np.float32).tiny) & np.isfinite(numerator) & (
-        np.abs(denominator) >= np.finfo(np.float32).tiny) & np.isfinite(denominator)
+    # A finite nonzero operand, a subnormal one too: its quotient its value's (row 13163).
+    valued = (numerator != 0) & np.isfinite(numerator) & (denominator != 0) & np.isfinite(denominator)
     # Programs with no check-1 site, each prepared as an arm is in a GPU tier part (`ahead_arm`), every one
     # run before any is judged: a prepare's arm gives zeros.
     actual = np.asarray(ahead_arm(jax.jit(correctly_rounded_divide), EDGES + divider)(numerator, denominator))
-    past = f"the plain division of the edges past the normals{divider}"
-    plain = np.asarray(ahead_arm(jax.jit(jnp.divide), past)(numerator[~normal], denominator[~normal]))
     # A constant divisor, which XLA takes as a product by its rounded reciprocal (on a CPU and a GPU alike),
     # so the first quotient is off and the correction and the last move decide: the edges' normal numerators
     # over divisors just below a power of two, odd ones and the ones the callers divide by.
@@ -685,8 +716,11 @@ def divides_as_ieee_division_at_its_edges(divider: str = ""):
         for divisor in divisors]
     with np.errstate(divide="ignore", invalid="ignore", over="ignore", under="ignore"):
         expected = (numerator.astype(np.float64) / denominator.astype(np.float64)).astype(np.float32)
-    np.testing.assert_array_equal(actual[normal].view(np.uint32), expected[normal].view(np.uint32))
-    np.testing.assert_array_equal(actual[~normal], plain)
+    np.testing.assert_array_equal(actual[valued].view(np.uint32), expected[valued].view(np.uint32))
+    # A zero, infinite or NaN operand's is IEEE division's, beside a subnormal one too, its sign included.
+    special = ~valued & ~np.isnan(expected)
+    np.testing.assert_array_equal(actual[~valued], expected[~valued])
+    np.testing.assert_array_equal(np.signbit(actual[special]), np.signbit(expected[special]))
     for divisor, quotient in zip(divisors, quotients, strict=True):
         with np.errstate(over="ignore", under="ignore"):
             wanted = (held.astype(np.float64) / np.float64(divisor)).astype(np.float32)
@@ -747,9 +781,49 @@ def approximately_divided():
                 raise
 
 
-def test_a_correctly_rounded_division_is_ieee_divisions_at_its_edges():
-    """On this CPU (`divides_as_ieee_division_at_its_edges`); the GPU tiers hold it there."""
-    divides_as_ieee_division_at_its_edges()
+@pytest.mark.parametrize("software", [False, True], ids=["this backend's lowering", "in software"])
+def test_a_correctly_rounded_division_is_ieee_divisions_at_its_edges(software):
+    """On this CPU (`divides_as_ieee_division_at_its_edges`): the primitive as this backend lowers it (in
+    float64), and its software form (`division.software_divide`), which every other backend and a Mosaic GPU
+    kernel lower it to; the GPU tiers hold it there."""
+    from dew.nn import division
+
+    if software:
+        divides_as_ieee_division_at_its_edges(", in software", division.software_divide)
+    else:
+        divides_as_ieee_division_at_its_edges()
+
+
+def test_a_batched_correctly_rounded_division_rounds_each_quotient_once():
+    """A division batched over its numerators' rows beside one row of divisors (its batching rule hands the
+    divisors of a unit axis) or beside one constant divisor, or over its divisors beside one numerator, and
+    one run eagerly, rounds each quotient once, IEEE division's (NumPy's float64 quotient rounded once to
+    float32): quotients
+    on a midpoint of the subnormal grid, `49 (2k + 1) 2^-149 / 98`, tie to even, where a division by a
+    broadcast taken as a product by the divisor's rounded reciprocal, even in float64, misses a third of the
+    ties (`147 * 2^-149 / 98` is `1.5 * 2^-149`, which rounds to `2^-148`)."""
+    from dew.nn.precision import correctly_rounded_divide
+
+    odd = 2 * np.arange(1 << 12) + 1
+    numerators = np.ldexp(49.0 * odd, -149).astype(np.float32)
+    numerators = np.concatenate([numerators, np.nextafter(numerators, np.float32(np.inf))])
+    divisor = np.float32(98)
+    expected = (numerators.astype(np.float64) / np.float64(divisor)).astype(np.float32)
+    rows = numerators.reshape(64, -1)
+    divided_by = {
+        "a row of divisors": jax.jit(jax.vmap(correctly_rounded_divide, in_axes=(0, None)))(
+            rows, np.full(rows.shape[1], divisor)),
+        "a constant": jax.jit(jax.vmap(lambda value: correctly_rounded_divide(value, divisor)))(numerators),
+        "eagerly": correctly_rounded_divide(numerators, divisor)}
+    for name, quotients in divided_by.items():
+        np.testing.assert_array_equal(np.asarray(quotients).reshape(-1).view(np.uint32),
+                                      expected.view(np.uint32), err_msg=name)
+    fifteen = np.float32(15 * 2.0 ** -149)
+    divisors = np.ldexp(np.asarray([2.0, 6.0, 10.0, 30.0, 3.0, 5.0]), np.arange(-2, 4)[:, None])
+    divisors = divisors.ravel().astype(np.float32)
+    over = jax.jit(jax.vmap(correctly_rounded_divide, in_axes=(None, 0)))(fifteen, divisors)
+    wanted = (np.float64(fifteen) / divisors.astype(np.float64)).astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(over).view(np.uint32), wanted.view(np.uint32))
 
 
 def test_quantizer_division_rounds_midpoint_neighbours_as_ieee_division():
@@ -794,6 +868,130 @@ def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
     first, second = denominator[:2]
     over_both = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(lambda d: divided(x, d))(denominator[:2]))))(six)
     np.testing.assert_array_equal(np.asarray(over_both), np.float32(1) / first + np.float32(1) / second)
+
+
+def test_a_correctly_rounded_division_of_subnormal_operands_is_their_values_quotient():
+    """A subnormal operand divides as its value, which XLA's division on a flushing CPU reads as zero:
+    `2^-149 / 2^-126` is `2^-23` and `2^-126 / 2^-149` is `2^23`, `3 * 2^-149 / 2^-148` is `1.5`, bit for bit,
+    where the division gave 0, an infinity and 0 (row 13163)."""
+    from dew.nn.precision import correctly_rounded_divide
+
+    numerator = np.float32([2.0 ** -149, 2.0 ** -126, 3 * 2.0 ** -149])
+    denominator = np.float32([2.0 ** -126, 2.0 ** -149, 2.0 ** -148])
+    np.testing.assert_array_equal(np.asarray(jax.jit(correctly_rounded_divide)(numerator, denominator)),
+                                  np.float32([2.0 ** -23, 2.0 ** 23, 1.5]))
+
+
+@pytest.mark.parametrize(("numerator", "denominator", "tangent", "cotangent", "moved", "pulled"), [
+    (2.0 ** 20, 2.0 ** -60, 2.0 ** -60, 2.0 ** -60, -(2.0 ** 80), -(2.0 ** 80)),
+    (2.0 ** -149, 2.0 ** -140, 2.0 ** -12, 2.0 ** -145, -(2.0 ** 119), -(2.0 ** -14)),
+    (4.0, 2.0 ** -128, 2.0 ** -149, 2.0 ** -149, -(2.0 ** 109), -(2.0 ** 109)),
+    (2.0 ** -100, 2.0 ** 30, 2.0 ** 100, 2.0 ** 100, -(2.0 ** -60), -(2.0 ** -60)),
+], ids=["its-twice-quotient-overflows", "a-subnormal-numerator-either-order-overflows",
+        "its-quotient-overflows-under-a-subnormal-seed", "its-quotient-underflows-under-a-large-seed"])
+def test_a_correctly_rounded_divisions_denominator_derivative_is_finite_where_its_value_is(
+        numerator, denominator, tangent, cotangent, moved, pulled):
+    """The derivative of `n / d` in `d`, `-t n / d^2`, where `(n / d) / d` overflows: a tangent and a
+    cotangent are moved and pulled back to their exact values, `-2^80` (`2^20 / 2^-60` under `2^-60`) and,
+    for `2^-149 / 2^-140`, `-2^119` under `2^-12` and `-2^-14` under `2^-145`, where `t / d` overflowed one
+    way and `t q` flushed the other (row 13163)."""
+    from dew.nn.precision import divided
+
+    numerator, denominator = np.float32(numerator), np.float32(denominator)
+    _, forward = jax.jvp(lambda d: divided(numerator, d), (denominator,), (np.float32(tangent),))
+    assert float(forward) == moved
+    _, pull = jax.vjp(lambda d: divided(numerator, d), denominator)
+    assert float(pull(np.float32(cotangent))[0]) == pulled
+
+
+def test_a_balanced_denominator_derivative_keeps_its_mixed_derivatives():
+    """`2^-100 / d` at `d = 2^30` under a denominator seed `2^100`, whose tangent `-2^-60` the balanced order
+    computes (PyTorch's coefficient `2^-160` flushes): its derivative in the numerator is `-2^40`, bit for
+    bit, forward over forward and reverse over forward, jitted, as PyTorch's order differentiates it through
+    its normal `2^-30` and `2^-60`, where the balanced order held its operands constant and gave 0 (row
+    13261)."""
+    from dew.nn.precision import divided
+
+    fixed, denominator = np.float32(2.0 ** 100), np.float32(2.0 ** 30)
+
+    def tangent(n):
+        return jax.jvp(lambda d: divided(n, d), (denominator,), (fixed,))[1]
+
+    numerator = np.float32(2.0 ** -100)
+    assert float(jax.jit(tangent)(numerator)) == -(2.0 ** -60)
+    assert float(jax.jit(lambda n: jax.jvp(tangent, (n,), (np.float32(1),))[1])(numerator)) == -(2.0 ** 40)
+    assert float(jax.jit(jax.grad(tangent))(numerator)) == -(2.0 ** 40)
+
+
+def test_a_correctly_rounded_divisions_denominator_derivative_of_a_special_is_ieees():
+    """`0 / 0`'s tangent in its denominator is IEEE's NaN, both ways, not a finite value of the operands' bits
+    (row 13163's review)."""
+    from dew.nn.precision import divided
+
+    zero = np.float32(0)
+    assert np.isnan(float(jax.jvp(lambda d: divided(zero, d), (zero,), (np.float32(1),))[1]))
+    assert np.isnan(float(jax.vjp(lambda d: divided(zero, d), zero)[1](np.float32(1))[0]))
+
+
+def test_a_correctly_rounded_divisions_zero_seed_is_zero_beside_an_overflowing_coefficient():
+    """Differentiating only the second of `[2^20, 1] / [2^-60, 1]` leaves the first denominator's gradient
+    zero, not the NaN of `0` times an infinite `(n / d) / d` (row 13163's review)."""
+    from dew.nn.precision import divided
+
+    gradient = jax.grad(lambda d: divided(np.float32([2.0 ** 20, 1]), d)[1])(np.float32([2.0 ** -60, 1]))
+    np.testing.assert_array_equal(np.asarray(gradient), np.float32([0, -1]))
+
+
+def test_a_correctly_rounded_divisions_denominator_derivative_keeps_its_derivative_in_the_numerator():
+    """`n / 16` at `n = 2^-126`, its quotient subnormal and its tangent in the denominator under `2^40`
+    normal (`2^-94`): that tangent's derivative in the numerator is `-2^40 / 16^2 = -2^32`, bit for bit,
+    forward over forward and reverse over forward, as PyTorch's order differentiates it, where the
+    balanced order, holding its operands constant, gave 0 (row 13247)."""
+    from dew.nn.precision import divided
+
+    fixed, denominator = np.float32(2.0 ** 40), np.float32(16)
+
+    def tangent(n):
+        return jax.jvp(lambda d: divided(n, d), (denominator,), (fixed,))[1]
+
+    # Jitted, as a CPU that flushes subnormal operands lowers them; a numerator seed of 2^90 and a
+    # cotangent of 2^-110 too, whose derivatives PyTorch's order keeps normal (row 13247's review).
+    numerator = np.float32(2.0 ** -126)
+    assert float(jax.jit(tangent)(numerator)) == -(2.0 ** -94)
+    for moving, expected in ((1.0, -(2.0 ** 32)), (2.0 ** 90, -(2.0 ** 122))):
+        moved = jax.jit(lambda n, m=moving: jax.jvp(tangent, (n,), (np.float32(m),))[1])(numerator)
+        assert float(moved) == expected, moving
+    # An infinite numerator's lane, PyTorch's own: its tangent's derivative in the numerator is `-1 / d^2`
+    # under a fixed seed, its constant seed adding no `0 * inf` term.
+    def unit(n):
+        return jax.jvp(lambda d: divided(n, d), (np.float32(1),), (np.float32(1),))[1]
+
+    assert float(jax.jit(lambda n: jax.jvp(unit, (n,), (np.float32(1),))[1])(np.float32(np.inf))) == -1.0
+    # A zero seed's tangent keeps its sign: `-0` in, the negated `+0` out, as the plain product gives.
+    zero = jax.jit(lambda: jax.jvp(lambda d: divided(numerator, d), (denominator,), (np.float32(-0.0),))[1])()
+    assert float(zero) == 0.0 and not np.signbit(np.asarray(zero))
+    for cotangent, expected in ((1.0, -(2.0 ** 32)), (2.0 ** -110, -(2.0 ** -78))):
+        pulled = jax.jit(lambda n, c=cotangent: jax.vjp(tangent, n)[1](np.float32(c))[0])(numerator)
+        assert float(pulled) == expected, cotangent
+
+
+@pytest.mark.parametrize("lowered", [0, 3], ids=["plain", "lowered"])
+def test_a_subnormal_beside_a_special_divides_as_ieee_division(lowered):
+    """A subnormal operand beside a zero, an infinity or a NaN gives IEEE division's result, either order
+    and sign, lowered or not: `-0 / 2^-149` is -0, `2^-149 / -0` is -inf, `-2^-149 / inf` is -0, `inf /
+    -2^-149` is -inf, a NaN's is NaN, where a flushing division read the subnormal as zero, 0 / 0 (row
+    13163's review)."""
+    from dew.nn.precision import lowered_divide
+
+    tiny = np.float32(2.0 ** -149)
+    numerator = np.float32([-0.0, tiny, -tiny, np.inf, np.nan, tiny])
+    denominator = np.float32([tiny, -0.0, np.inf, -tiny, tiny, np.nan])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        expected = numerator / denominator
+    got = np.asarray(jax.jit(lowered_divide)(numerator, denominator, np.int32(lowered)))
+    np.testing.assert_array_equal(got, expected)
+    signed = ~np.isnan(expected)
+    np.testing.assert_array_equal(np.signbit(got[signed]), np.signbit(expected[signed]))
 
 
 @pytest.mark.mesh(devices=2)
@@ -1105,12 +1303,12 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         assert recurrence_chunk.chunk_rounding(delta=True, dtype=jnp.bfloat16)
     with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
         assert not recurrence_chunk.fast_rounding(jnp.bfloat16)
-        # Where Triton runs the ports, their fp32 products are TF32; off a GPU they interpret, exact under
+        # Where CUDA Triton runs the ports, their fp32 products are TF32; off one they interpret, exact under
         # any declaration (`recurrence_chunk._port_precision`).
         with generation.assumed("sm90"):
             assert not any(admits(supports, np.float32) for supports in ports)
             assert all(admits(supports, jnp.bfloat16) for supports in ports)
-        assert generation.triton_runs() or all(admits(supports, np.float32) for supports in ports)
+        assert generation.cuda_at_least(8, 0) or all(admits(supports, np.float32) for supports in ports)
         assert admits(recurrence_chunk.TEMPLATE_SUPPORTS, np.float32)
     with generation.run_precision(Numerics("32-true", matmul="TF32_TF32_F32")):
         assert reference_only(query, None, None, force_fp32_for_softmax=True)
@@ -1180,6 +1378,37 @@ def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
         if kernels == {"mosaic_gpu"} and fast == {"mosaic_gpu"}:
             assert flops == [held * whole_terms / rounded_terms for held in fast_flops], matmul
     assert routed("TF32_TF32_F32") == ({"xla"}, [])
+
+
+def test_an_unsigned_64_bit_word_rounds_once_to_binary64():
+    """Exact dyadic values on either side of a rounding midpoint, including when the whole
+    input word is discarded. Compare the encoded bits, so a negative zero cannot pass as zero."""
+    from fractions import Fraction
+
+    from dew.nn.float_bits import rounded_binary
+
+    cases = [(1 << 63, -1138), (1 << 63 | 1, -1138), (1 << 63, -1139),  # at/below half a subnormal
+             (3, -1075), (5, -1075), ((1 << 53) - 1, -1075),  # odd/even ties, carry into normal
+             ((1 << 54) - 1, -53), ((1 << 54) - 1, 970)]  # carry/overflow
+    words, exponents, tails, signs, truth = [], [], [], [], []
+    for word, exponent in cases:
+        for tail in (-1, 0, 1):
+            exact = (word + Fraction(tail, 4)) * Fraction(2) ** exponent
+            try:
+                nearest = float(exact)
+            except OverflowError:
+                nearest = np.inf
+            for negative in (False, True):
+                words.append(word)
+                exponents.append(exponent)
+                tails.append(tail)
+                signs.append(int(negative) << 63)
+                truth.append(-nearest if negative else nearest)
+    with jax.enable_x64(new_val=True):
+        found = jax.jit(lambda s, w, e, t: rounded_binary(s, w, e, jnp.float64, tail=t))(
+            jnp.asarray(signs, jnp.uint64), jnp.asarray(words, jnp.uint64),
+            jnp.asarray(exponents, jnp.int32), jnp.asarray(tails, jnp.int32))
+    np.testing.assert_array_equal(np.asarray(found).view(np.uint64), np.asarray(truth).view(np.uint64))
 
 
 def test_a_float64_value_asked_for_without_x64_fails_rather_than_computing_in_float32():
@@ -1365,6 +1594,18 @@ def test_a_wide_products_cotangent_widens_exactly(monkeypatch):
     _, pullback = jax.vjp(lambda lhs: accumulated(jnp.matmul, lhs, rhs), jnp.ones((1, 1), jnp.float32))
     (gradient,) = pullback(jnp.asarray(np.asarray([[1]], np.uint32).view(np.float32)))
     np.testing.assert_array_equal(np.asarray(gradient), np.float32([[2.0 ** -22]]))
+
+
+def test_an_integer_compensated_sum_includes_a_supplied_residual():
+    from dew.nn.precision import compensated_sum
+
+    def summed(values, residual):
+        return compensated_sum(values, (0,), residual=residual)
+
+    with jax.enable_x64():
+        values = np.asarray([[1, 2 ** 31 - 1], [2, -2 ** 31]], np.int32)
+        residual = np.asarray([[2, 2 ** 31 - 1], [2, 3]], np.int32)
+        np.testing.assert_array_equal(jax.jit(summed)(values, residual), [7, 2 ** 31 + 1])
 
 
 def test_a_compensated_sum_over_axes_of_one_element_is_its_values():
@@ -1844,6 +2085,18 @@ def test_a_sum_of_products_rounded_once_keeps_its_residuals_apart_from_its_runni
     overflowing = jax.jit(lambda values: summed_once(tuple(values)))(
         jnp.asarray([largest, big, big, -largest], jnp.float32))
     assert float(overflowing) == 2.0 ** 103
+    # Of -3U/2, M and -(M - U) (U = 2^104) it is -U/2: the first sum lands at M - U from an operand of the
+    # other sign, where TwoSum's `total - left` overflows; the larger operand first, its residual -U/2 is
+    # exact and kept (train 1419's P0).
+    unit = np.float32(2.0 ** 104)
+    near = jax.jit(lambda values: summed_once(tuple(values)))(
+        jnp.asarray([-1.5 * unit, largest, -(largest - unit)], jnp.float32))
+    assert float(near) == -(2.0 ** 103)
+    # A complex sum's parts each kept: of 2^25, 1 + 2^26 i and -2^25 - 2^26 i it is 1, the real part's
+    # residual, where ordering the terms by modulus dropped it (train 1423's P0).
+    parts = jax.jit(lambda values: summed_once(tuple(values)))(
+        jnp.asarray([2.0 ** 25, 1 + 2.0 ** 26 * 1j, -(2.0 ** 25) - 2.0 ** 26 * 1j], jnp.complex64))
+    assert complex(parts) == 1 + 0j
     t = np.float32(1 + 2.0 ** -12)
 
     @jax.jit
@@ -1890,3 +2143,21 @@ def test_a_raise_and_lowering_by_powers_of_two_are_ieee_from_the_bits_on_a_flush
     np.testing.assert_array_equal(binades[nonzero],
                                   np.floor(np.log2(np.abs(values[nonzero].astype(np.float64)))).astype(np.int32))
     np.testing.assert_array_equal(binades[~nonzero], -1024)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64])
+def test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed(dtype):
+    """`float_bits.quiet_nan`, the one signed quiet NaN a stored decoder lands (row 13450), is each format's
+    canonical quiet NaN bit for bit, its sign where asked: the bits numpy's NaN casts to, and its
+    negation's; and the E4M3 block scale's two NaN codes decode to float32's, signed as their code
+    (`bits.scales_decoded`, 0x7F and 0xFF)."""
+    from dew.algebra import bits
+    from dew.nn.float_bits import quiet_nan
+
+    with jax.enable_x64(dtype == jnp.float64):
+        formed = np.asarray(quiet_nan(jnp.asarray([False, True]), dtype))
+    word = f"uint{np.dtype(dtype).itemsize * 8}"
+    canonical = np.copysign(np.asarray([np.nan, np.nan]), [1.0, -1.0]).astype(dtype)
+    np.testing.assert_array_equal(formed.view(word), canonical.view(word))
+    scales = np.asarray(bits.scales_decoded(jnp.asarray([0x7F, 0xFF], jnp.uint32)))
+    np.testing.assert_array_equal(scales.view(np.uint32), np.asarray([0x7FC00000, 0xFFC00000], np.uint32))

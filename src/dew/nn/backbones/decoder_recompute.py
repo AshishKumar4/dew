@@ -11,7 +11,14 @@ from dew._records import JSON
 from ..mixers import AttentionMixer
 from ..protocols import RUNG_SCOPE, RecomputeStatement
 from ..residuals import MLP_RESIDUALS, RESIDUALS
-from .decoder_block import DECODER_REMAT, REMAT_POLICIES, RematPolicy, recomputed_inside, remat_record
+from .decoder_block import (
+    DECODER_REMAT,
+    REMAT_POLICIES,
+    RETIRED_RUNGS,
+    RematPolicy,
+    recomputed_inside,
+    remat_record,
+)
 
 if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
@@ -21,7 +28,11 @@ def more[D: CausalTransformer](decoder: D) -> D | None:
     these layers mark than the rung above it (`MixerBase.marks`), whose step would
     compile the same; None at the top, off the ladder, or where the top keeps what
     this rung keeps, so no rung above holds less."""
-    if decoder.remat not in DECODER_REMAT[:-1]:
+    # A rung an earlier ladder climbed to (`restored`) stands where the rung that took its place stands, each
+    # rung above compared with what it keeps itself.
+    own = decoder.remat
+    standing = own if own is None or own not in RETIRED_RUNGS else RETIRED_RUNGS[own]
+    if standing not in DECODER_REMAT[:-1]:
         return None
     marked = marked_residuals(decoder)
 
@@ -35,11 +46,11 @@ def more[D: CausalTransformer](decoder: D) -> D | None:
             return None
         return frozenset(policy.save) & marked, frozenset(policy.offload) & marked, inside
 
-    index = DECODER_REMAT.index(decoder.remat) + 1
+    index = DECODER_REMAT.index(standing) + 1
     while (index < len(DECODER_REMAT) - 1
-           and kept(DECODER_REMAT[index]) in (kept(decoder.remat), kept(DECODER_REMAT[index + 1]))):
+           and kept(DECODER_REMAT[index]) in (kept(own), kept(DECODER_REMAT[index + 1]))):
         index += 1
-    if kept(DECODER_REMAT[index]) == kept(decoder.remat):
+    if kept(DECODER_REMAT[index]) == kept(own):
         return None
     return decoder.clone(remat=DECODER_REMAT[index])
 
@@ -85,9 +96,21 @@ def marked_residuals(decoder: CausalTransformer) -> frozenset[str]:
 
 def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
     """The decoder at the rung `record` names (`remat_record`) where it lies above the decoder's own on the
-    ladder, as a checkpoint's recorded climb resumes; else the decoder as it is."""
+    ladder, as a checkpoint's recorded climb resumes; else the decoder as it is. A rung an earlier ladder
+    climbed to (`RETIRED_RUNGS`) is restored as itself, so the resumed run computes what the run it continues
+    did, and placed where the rung that took its place stands, on either side: a record naming it, or the
+    decoder at it as a shape's earlier record left it."""
     records = [remat_record(remat) for remat in DECODER_REMAT]
-    here = remat_record(decoder.remat)
-    if here in records and record in records and records.index(record) > records.index(here):
-        return decoder.clone(remat=DECODER_REMAT[records.index(record)])
+
+    def rank(policy: RematPolicy | None) -> int | None:
+        # Its place on the ladder: a retired rung at its successor's.
+        if policy is not None and (successor := RETIRED_RUNGS.get(policy)) is not None:
+            policy = successor
+        found = remat_record(policy)
+        return records.index(found) if found in records else None
+
+    named = next((rung for rung in (*DECODER_REMAT, *RETIRED_RUNGS) if remat_record(rung) == record), None)
+    here, there = rank(decoder.remat), None if named is None and record is not None else rank(named)
+    if here is not None and there is not None and there > here:
+        return decoder.clone(remat=named)
     return decoder

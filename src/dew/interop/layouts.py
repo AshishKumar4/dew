@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     import numpy as np
     from flax import linen as nn
 
-    from dew.interop.decoder_parts import SourceCode
+    from dew.interop.decoder_parts import DecoderFamily, SourceCode
     from dew.nn.backbones.causal_transformer import CausalTransformer
 
 type Config = Mapping[str, object]
@@ -727,24 +727,53 @@ CROSSING_UNWRITTEN = ("the source's format holds no cross-attention layers; a ru
 """Why a decoder that reads a context through cross-attention is written in no family's layout."""
 
 
-def unwritten_extension(model: nn.Module) -> str | None:
+LOOPED_UNWRITTEN = ("no family's format holds a loop over several blocks or of damped Euler passes (fastino "
+                    "GLiDE's recurrence, which its release states beside its config); a run's checkpoint "
+                    "keeps it")
+"""Why a decoder looping several blocks or by Euler passes is written in no family's layout."""
+
+
+def _unheld(decoder: nn.Module) -> str | None:
+    """Why no family's format holds `decoder`'s head or loop (`unwritten_extension`): it keeps no vocabulary
+    head (`HEADLESS`), or loops several blocks or by Euler passes (`LOOPED_UNWRITTEN`)."""
+    from dew.nn.backbones.decoder_head import HEADLESS
+    from dew.nn.protocols import Headed, Looped
+
+    if isinstance(decoder, Headed) and not decoder.vocab_head:
+        return HEADLESS
+    if isinstance(decoder, Looped) and decoder.loop is not None and (decoder.loop.blocks is not None
+                                                                     or decoder.loop.euler):
+        return LOOPED_UNWRITTEN
+    return None
+
+
+def unwritten_extension(model: nn.Module, family: DecoderFamily | None = None) -> str | None:
     """Why no family's format holds `model`, where it extends its source with what none does, read off the
     model alone: cross-attention (`CROSSING_UNWRITTEN`), a loop's cross-pass messages
-    (`dew.nn.cross_pass.MESSAGES_UNWRITTEN`), or attention residuals whose values it normalizes
-    (`dew.nn.attention_residuals.NORMALIZED_UNWRITTEN`); None where it extends it with none. `source_layout`
-    answers it as `Unwritable`, and an export refuses it before it converts a weight."""
-    from dew.nn.attention_residuals import NORMALIZED_UNWRITTEN
+    (`dew.nn.cross_pass.MESSAGES_UNWRITTEN`), attention residuals whose values it normalizes
+    (`dew.nn.attention_residuals.NORMALIZED_UNWRITTEN`), or DeepCrossAttention's residual, which no family
+    holds (`CROSSED_UNWRITTEN`); None where it extends it with none. `source_layout` answers it as
+    `Unwritable`, and an export refuses it before it converts a weight. `family`, the source's own a save
+    writes it back as, holds the messages and the normalized residuals where its format does
+    (`DecoderFamily.holds_extensions`, Inkling 2's)."""
+    from dew.nn.attention_residuals import CROSSED_UNWRITTEN, NORMALIZED_UNWRITTEN
     from dew.nn.cross_pass import MESSAGES_UNWRITTEN
     from dew.nn.protocols import CrossAttending, Looped, MediaWrapper, MixesDepth
 
     decoder = model.language_model if isinstance(model, MediaWrapper) else model
+    if (reason := _unheld(decoder)) is not None:
+        return reason
     if any(isinstance(each, CrossAttending) and each.cross_attention is not None
            for each in (model, decoder)):
         return CROSSING_UNWRITTEN
+    residuals = decoder.attention_residuals if isinstance(decoder, MixesDepth) else None
+    if residuals is not None and (residuals.rectified or residuals.window is not None or residuals.query_fed):
+        return CROSSED_UNWRITTEN
+    if family is not None and family.holds_extensions:
+        return None
     if isinstance(decoder, Looped) and decoder.loop is not None and decoder.loop.messages is not None:
         return MESSAGES_UNWRITTEN
-    residuals = decoder.attention_residuals if isinstance(decoder, MixesDepth) else None
-    if residuals is not None and residuals.normalize_values:
+    if residuals is not None and (residuals.normalize_values or residuals.scaled or not residuals.gained):
         return NORMALIZED_UNWRITTEN
     return None
 

@@ -27,20 +27,24 @@ from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocated_bytes, placed_bytes, placed_shapes
 from dew.nn.kernels import tuning
-from dew.nn.kernels.generation import assumed, gpu_mesh
+from dew.nn.kernels.generation import GpuTarget, assumed, gpu_mesh
 from dew.nn.kernels.options import (
+    compiler_options,
     held_context,
     held_until_release,
     known_program_key,
     owned_program,
     program_key,
 )
+from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
+from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
+from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training.diloco import group_of, windowed
 from dew.training.distributed import microbatch, microbatch_shapes
-from dew.training.memory import resident_on
+from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
 from dew.training.model_flops import batch_consumed, batch_tokens
 from dew.training.narrow import holds_copies, narrow_copies, narrowed, state_reads
 from dew.training.planning import Candidate, splits
@@ -52,6 +56,7 @@ if TYPE_CHECKING:
 
     from dew.distributed.placement import Layout, Placement
     from dew.objectives.base import Objective
+    from dew.optim import OptimConfig
     from dew.training.diloco import DiLoCo
     from dew.training.inspection import Inspection
 
@@ -105,7 +110,7 @@ class StepSettings[LossT, EffectsT]:
     inspection: Inspection | None
     microbatches: int
     record: bool
-    lower_for: str | None
+    lower_for: str | GpuTarget | None
     state_mesh: Mesh
     skip_nonfinite: bool = False
     """Whether a step with no loss scale that is not finite is skipped (`TrainerAdvanced(skip_nonfinite=)`),
@@ -113,6 +118,14 @@ class StepSettings[LossT, EffectsT]:
     ns_group: int | None = None
     """The stacks of one shape the step's Newton-Schulz joins at a time where the run states none, its plan's
     (`dew.newton_schulz.released`, `FitSearch`'s release): None joins them all."""
+    optimizer_source: OptimConfig | optax.GradientTransformation | None = None
+    """What the run's optimizer was made from: its config (`OptimConfig`), which states its code by the
+    classes it holds, or the transformation a run handed in, whose code its functions are
+    (`dew.training.rungs`)."""
+    gathered: bool = False
+    """Whether the step keeps each layer's gathered compute weights from its forward for its backward and
+    recompute (`dew.nn.residuals.keeping_gathered`), its plan's choice (`Rung.gathered`): gathered once a
+    step, not again in the recompute (row 14441)."""
 
     @property
     def optimizer(self) -> optax.GradientTransformation:
@@ -242,6 +255,38 @@ def as_placed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     return placed_shapes(state, shardings)
 
 
+def copies_narrow(settings: StepSettings, state: TrainState) -> bool:
+    """Whether a narrow rung's step over `state` under `settings` reads narrow copies at all: none where its
+    loss is scaled, nor under DiLoCo, whose groups read their own parameters, which no copy shadows, nor in
+    a custom step, which traces no loss to read its casts from (train 1437), nor where the device or the
+    state reads none (`narrow_copies`). The same on every process (its settings, its backend and its
+    state's collections), so a search may read a rung and its copy-free form as one."""
+    return (settings.step is None and not settings.dynamic_scale and settings.diloco is None
+            and narrow_copies(state))
+
+
+def step_weights(executable: jax.stages.Compiled) -> Origins:
+    """The origins of a compiled step's entry parameters (`entry_weights`), read off the arguments it traced
+    (`_candidate`: the state apart from its frozen trees, those trees, the batch and the microbatch's part):
+    the model's variables are the state's own (`variables`), its narrow copies (`compute`), its replicas'
+    (`ReplicaState.variables`) and its frozen trees; its optimizer's state, averages, sums, counters, key
+    and scale, the batch and the part are not. Every origin unknown for an executable over other
+    arguments."""
+    arguments, keywords = jax.tree.unflatten(executable.in_tree, range(executable.in_tree.num_leaves))
+    if keywords or len(arguments) != 4 or not isinstance(arguments[0], TrainState):
+        return lambda number, element: None
+    moving, held, batch, part = arguments
+    marks = jax.tree.map(lambda _: False, moving)
+    variables = {"variables": jax.tree.map(lambda _: True, moving.variables),
+                 "compute": jax.tree.map(lambda _: True, moving.compute)}
+    if moving.inner is not None:
+        variables["inner"] = dataclasses.replace(marks.inner, variables=jax.tree.map(lambda _: True,
+                                                                                     moving.inner.variables))
+    leaves = [*jax.tree.leaves(dataclasses.replace(marks, **variables)), *[True] * len(jax.tree.leaves(held)),
+              *[False] * len(jax.tree.leaves((batch, part)))]
+    return entry_weights(executable, leaves)
+
+
 def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
                                    schedule: Schedule, placement, replicated, split: int, narrow: bool, *,
                                    mesh: Mesh | AbstractMesh | None = None,
@@ -264,7 +309,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     # its kernels' derivation reads (a relowering after a spill reads its proposal's), and the context.
     key = None if stated is None else (
         stated, _shaped(shaped), _shaped(rows), _shaped(placement), replicated, split, narrow,
-        stepping.settings.ns_group, mesh,
+        stepping.settings.ns_group, stepping.settings.gathered, mesh,
         platforms, stepping.shape.rows,
         stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
     if key is not None:
@@ -274,9 +319,11 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
                 # Its links decide as its trace decided them: the key holds their figures (`held_context`).
                 spread_over(kept.spread)
                 sampled = _sampled(stepping, kept, batch, placement, replicated, split, platforms)
-                return dataclasses.replace(kept, sampled=sampled, resident=resident)
-    candidate = dataclasses.replace(_candidate(stepping, shaped, rows, schedule, placement, replicated, split,
-                                               narrow, mesh=mesh, platforms=platforms), resident=resident)
+                return dataclasses.replace(kept, sampled=sampled, resident=resident,
+                                           arguments=_arguments(kept, rows, mesh))
+    candidate = _candidate(stepping, shaped, rows, schedule, placement, replicated, split, narrow, mesh=mesh,
+                           platforms=platforms)
+    candidate = dataclasses.replace(candidate, resident=resident, arguments=_arguments(candidate, rows, mesh))
     if key is not None:
         # Kept detached from this trainer: its batch as shapes, its inspection's step none (`_sampled`
         # builds the reader's own).
@@ -334,6 +381,16 @@ def _sampled[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Ca
                              *apart(candidate.prepared), given, part)
 
 
+def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | None) -> dict[Hashable, int]:
+    """The bytes `candidate`'s step's arguments (its prepared state's trees and the batch, `rows`, as
+    placed) take of each of this process's devices' own memory, as XLA counts them; none for a step lowered
+    for other devices (`mesh`)."""
+    if mesh is not None:
+        return {}
+    arguments = [*apart(candidate.prepared), rows]
+    return {device: placed_bytes(arguments, device=device, memory="device") for device in jax.local_devices()}
+
+
 def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
                                 schedule: Schedule, placement, replicated, split: int, narrow: bool, *,
                                 mesh: Mesh | AbstractMesh | None = None,
@@ -371,12 +428,15 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     # arguments, their shardings among them, telling its functions apart in the module.
     given = placed_shapes(batch, placement)
     # What its updates' joined stacks a plan's release would part hold by count, each trace's summed over
-    # its Muon transforms (`newton_schulz.joined_held`); a trace JAX's cache answered notes none.
+    # its Muon transforms (`newton_schulz.joined_held`), and the product its head took (`head_products`),
+    # each trace's; a trace JAX's cache answered notes neither.
     joined: list[int] = []
+    products: list[jax.lax.PrecisionLike | None] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        traced, count = newton_schulz.joined_held(trace)
+        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
         joined.append(count)
+        products.append(product)
         return traced
 
     lower = Routed(functools.partial(
@@ -391,7 +451,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
-                          joined=max(joined, default=0))
+                          joined=max(joined, default=0), head_product=products[-1] if products else None)
     return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
                                                            split, platforms))
 
@@ -421,10 +481,9 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
     prepared = windowed(lambda state, rows, *, shape_only: stepping.initialize_accumulation(
         state, rows, shapes, window=window, split=split, shape_only=shape_only), state, batch)
-    # DiLoCo's groups read their own parameters, which no narrow copy shadows.
     # A step the trainer composes narrows, from the loss it traced; a custom step's traces none (`traced`
-    # None), and a scaled loss's copies none.
-    narrows = narrow and not settings.dynamic_scale and settings.diloco is None and narrow_copies(state)
+    # None).
+    narrows = narrow and copies_narrow(settings, state)
     reads = state_reads(state, traced) if traced is not None and narrows else None
     copies = reads.casts if reads is not None else {}
     prepared = dataclasses.replace(prepared, compute=jax.eval_shape(
@@ -451,7 +510,7 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     moving, frozen = apart(shardings)
 
     def step(current, held, batch, part):
-        with newton_schulz.released(settings.ns_group):
+        with newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered):
             return stepped(current, held, batch, part)
 
     def stepped(current, held, batch, part):
@@ -476,19 +535,32 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
                          out_shardings=returned, donate_argnums=0)
 
 
-def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
-                                 generation: str, narrow: bool) -> jax.stages.Lowered:
+def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective: Objective[LossT, EffectsT],
+                                 state: TrainState, batch: Batch, generation: str | GpuTarget, narrow: bool,
+                                 xla_defaults: bool = False
+                                 ) -> tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]:
     """The step `compile` builds first, traced as on a GPU of the CUDA `generation` and lowered for one
     (`dew.training._lowering`) on this process's devices. It traces on an abstract mesh of that GPU's
     devices, from which JAX's Pallas lowering reads the GPU, at the base rung its trainer put the
     objective at (`StepCompiler.at_base_rung`), its narrow copies where that rung keeps them (`narrow`), and
     the plan's first split: a run that does not fit splits its batch or recomputes more, no other kernel.
-    A step whose state the host holds lowers its programs apart (`StepCompiler._lowered_host`)."""
+    A step whose state the host holds lowers its programs apart (`StepCompiler._lowered_host`). Beside it,
+    the XLA options its plan compiles it under, a compile's limit aside (`unlimited`): the step's own
+    (`step_options`), or at a rung of XLA's defaults (`xla_defaults`) those its modules need alone
+    (`compiler_options`), as `FitSearch.compiled_options` chooses them; a step's fingerprint is its program
+    under them (`dew.training.ahead._fingerprint`)."""
     settings = stepping.settings
     mesh = gpu_mesh(settings.device_mesh, generation)
     with assumed(generation), stepping.traced_on(mesh) as schedule:
         state, batch = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (state, batch))
         split = splits(stepping.shape.rows, batch, mesh, settings.microbatches, stepping.shape.split)[0]
         placement, replicated = batch_shardings(mesh, batch), NamedSharding(mesh, P())
-        return candidate_for(stepping, state, batch, schedule, placement, replicated, split, narrow,
-                             mesh=mesh, platforms=('cuda',)).lowered
+        candidate = candidate_for(stepping, state, batch, schedule, placement, replicated, split, narrow,
+                                  mesh=mesh, platforms=('cuda',))
+        # The plan's sizing of its largest layer over the variables as the target's mesh places them, as a
+        # run's search sizes it over its placed ones (`StepCompiler`'s `gathered`).
+        variables = candidate.prepared.variables
+        gathered = layer_gathers(objective, variables, mesh.size)
+        options = (compiler_options() or None if xla_defaults
+                   else step_options(objective, candidate.micro, variables, mesh, gathered))
+        return candidate.lowered, unlimited(options)

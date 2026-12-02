@@ -35,7 +35,14 @@ import tier_wire
 from delta_rule_support import fla_layer_side
 from gpu_flow import cell
 from kernel_matrix import AXES
-from reference_error import FEWEST_SEEDS, assert_as_exact, indexed_recording, recording, with_gradients
+from reference_error import (
+    FEWEST_SEEDS,
+    assert_as_exact,
+    indexed_recording,
+    recorded_names,
+    recording,
+    with_gradients,
+)
 from ssd_support import MAMBA_SSM, mamba_side
 from test_recurrence_chunk import (
     FORMED,
@@ -53,7 +60,7 @@ from test_recurrence_chunk import (
 )
 from upstream_support import upstream_arm
 
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.selection import KernelRefused
 from dew.parity import MOST_SEEDS
 from dew.parity_stages import REDRAW
@@ -94,14 +101,15 @@ def _fla(named: dict[str, str], leaves: dict, cotangents: tuple, starts) -> dict
 def _mamba(named: dict[str, str], leaves: dict, cotangents: tuple, starts) -> dict:
     """mamba_ssm's own scan on stacked draws (`mamba_side`), in the chunks the cell's call takes."""
     del named
-    return mamba_side(leaves, cotangents, starts, recurrence_chunk.CHUNK_SIZE)
+    return mamba_side(leaves, cotangents, starts, recurrence.CHUNK_SIZE)
 
 
 UPSTREAMS = {"fla": _fla, "mamba_ssm": _mamba}
 """Each upstream library a form's family has a release of (`FORM_RELEASES`), run on a cell's stacked draws in
 its GPU tier reference interpreter."""
 
-RECORDED = {"fla": Path(__file__).resolve().parent / "fixtures" / "fla" / "matrix_seeded.npz"}
+RECORDED = {"fla": Path(__file__).resolve().parent / "fixtures" / "fla" / "matrix_seeded.npz",
+            "mamba_ssm": Path(__file__).resolve().parent / "fixtures" / "mamba2" / "matrix_seeded.npz"}
 """Each upstream's recording of the cells a host without its GPU tier reference judges (a CPU lane's
 interpreted cells; tools/matrix_reference.py), the same upstream at its pinned release as a live run's."""
 
@@ -135,19 +143,30 @@ def _op(hooks) -> generation.Choice:
 
 
 
-FP32_HEADS = 16
-"""The value heads an fp32 cell draws (`_drawn`): its per-head parameters' gradients (a gate's `log_a` and
-`bias`, a rate) an element a head, which at the draw's two left three fp32 cells' paired ratios unresolved
-within 512 seeds (M-JS-75d); a 16-bit cell's rounding resolves at two."""
+PARAMETER_HEADS = 16
+"""The value heads an fp32 cell and a TPU cell draw (`_drawn`): its per-head parameters' gradients (a
+gate's `log_a` and `bias`, a rate) an element a head, which at the draw's two left three fp32 cells' paired
+ratios unresolved within 512 seeds (M-JS-75d), and a v6e's bf16 rated scan's rate's its reference against
+itself (M-JS-298); a GPU's 16-bit cell's rounding resolves at two."""
+
+
+MODEL_WIDTHS = {"Qwen3.5-27B": {"key_heads": 16, "value_heads": 48, "key_width": 128, "value_width": 128,
+                                "length": 256, "rows": 1}}
+"""A model's gated delta net widths a cell may draw at (`_drawn`'s `widths`): Qwen3.5-27B's 16 key heads
+and 48 value heads of 128 (tools/benchmark_recurrence.py's shape, its fixture's config.json) over 256
+tokens, four of its template's chunks, one row. Its float64 truth a token at a time and that truth's terms
+keep a memory a token: two rows over 1,024 tokens asked 40.37 GiB of an A100's 40 (row 13580), a row over
+256 an eighth of it."""
 
 
 def _drawn(case: dict[str, str], seed: int):
     """`case`'s operands from `seed` (`draw`, its queries, keys and values and write gate in the case's
-    dtype; an fp32 cell's over `FP32_HEADS` value heads) and fp32 cotangents of its output and final
-    memory."""
+    dtype; an fp32 cell's and a TPU cell's over `PARAMETER_HEADS` value heads; a case naming `widths` at a
+    model's, `MODEL_WIDTHS`) and fp32 cotangents of its output and final memory."""
     hooks = FORMS[case["form"]]
-    heads = FP32_HEADS if case["dtype"] == "float32" else VALUE_HEADS
-    (operands,) = draw(hooks, packed=case["documents"] == "packed", seed=seed, value_heads=heads)
+    heads = PARAMETER_HEADS if case["dtype"] == "float32" or case["kernel"] == "tpu" else VALUE_HEADS
+    widths = MODEL_WIDTHS[case["widths"]] if "widths" in case else {"value_heads": heads}
+    (operands,) = draw(hooks, packed=case["documents"] == "packed", seed=seed, **widths)
     narrow = jnp.dtype(case["dtype"])
     operands = dataclasses.replace(operands, starts=None, **{
         name: getattr(operands, name).astype(narrow) for name in ("query", "key", "value", "beta")
@@ -284,7 +303,7 @@ SEEDS = {
 }
 """Each cell's declared seeds, sized by `seeds_for` on its own GPU, paired against its oracle (`_reference`,
 the upstream run live or the token recurrence; an H100 and an A100, M-JS-75d at b44df0fea0e, and the fp32
-cells over `FP32_HEADS` on an A100 and a GH200, M-JS-77 and M-JS-77b at 89af07e0eda); a cell the covering
+cells over `PARAMETER_HEADS` on an A100 and a GH200, M-JS-77 and M-JS-77b at 89af07e0eda); a cell the covering
 took for its red row at fdb49a44d0a its form, kernel and dtype's sized cell's until its own GPU sizes it, and
 the write gate's on the template (its bf16 training on it since 55cd6a126de) and the rated scan's fp32 one
 (row 7673) its form and dtype's on the portable math's until an H100 sizes it."""
@@ -314,7 +333,7 @@ def upstream_block(named: dict[str, str], starts, operands: list[dict],
 def _upstream(named: dict[str, str], block: int, *, first: int = 0):
     """The upstream's own computation of `named`'s cell at its dtype (`upstream_support.upstream_arm`,
     `upstream_block`) on the cell's draws, read back a draw at a time, the same tree as the cell's own step,
-    up to `UPSTREAM_SEEDS` past `first`."""
+    up to `UPSTREAM_SEEDS` past `first`, and the cell's draw through it: `(arm, drawn)`."""
     starts = _starts(named)
 
     def run_block(drawn):
@@ -331,16 +350,18 @@ def _upstream(named: dict[str, str], block: int, *, first: int = 0):
                         keyed=lambda operands, cotangents: operands)
 
 
-def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS) -> None:
+def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, widths: str | None = None
+            ) -> None:
     """The chunked op's training step of `case` on its GPU, its kernel named, on par with its reference's
     (`_reference`; check 1, the recurrence a token at a time in float64 the truth) over `seeds` draws: the
-    output, the final memory and every operand's gradient. Its routes are its family's (`CHOICES`). A cell
-    reports its distance from Dew's own chunk math and the forms its call took."""
-    named = dict(zip(AXES[family], case, strict=True))
-    hooks, starts = FORMS[named["form"]], _starts(named)
-
-    def truth(operands):
-        return _wide(token_by_token(hooks, dataclasses.replace(operands, starts=starts)))
+    output, the final memory and every operand's gradient, drawn at a model's `widths` where named
+    (`MODEL_WIDTHS`). Its routes are its family's (`CHOICES`). A cell reports its distance from Dew's own
+    chunk math and the forms its call took."""
+    named = dict(zip(AXES[family], case, strict=True)) | ({} if widths is None else {"widths": widths})
+    # One label for its recording, its compiled truths and its verdict: a model's widths' cell its own beside
+    # the drawn widths' cell of the same axes (`truths_ahead` refuses two sites of one label).
+    site = "-".join(named.values())
+    truth = _truth(named)
 
     step = jax.jit(_step(named, named["kernel"]))
     # A GPU tier part's prepare compiles the cell's sites on a device that computes nothing: the routes' run
@@ -356,28 +377,46 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS) -> No
         assert any(route.kernel == named["kernel"] for route in found)
     reference = _reference(named)
     upstream = reference.removeprefix("upstream ") if reference.startswith("upstream ") else None
-    if _held_to_a_recording(upstream):
+    if _held_to_a_recording(upstream, site):
         _on_par_recorded(named, step, with_gradients(truth), upstream, seeds)
         return
-    held_to = jax.jit(with_gradients(truth)) if upstream is None else _upstream(named, (1 + REDRAW) * seeds)
+    held_to, drawn = ((jax.jit(with_gradients(truth)), functools.partial(_drawn, named)) if upstream is None
+                      else _upstream(named, (1 + REDRAW) * seeds))
     if run and named["kernel"] != "xla" and (distance := against_the_portable_math(
-            "-".join(case), _step(named, named["kernel"]), _step(named, "xla"),
+            site, _step(named, named["kernel"]), _step(named, "xla"),
             functools.partial(_drawn, named), with_gradients(truth), FEWEST_SEEDS)) is not None:
-        print(f"{'-'.join(case)} under the {generation.numerics().forms} forms, its distance against Dew's "
+        print(f"{site} under the {generation.numerics().forms} forms, its distance against Dew's "
               f"own chunk math's: {distance}", flush=True)
-    assert_as_exact(step, held_to, functools.partial(_drawn, named), "-".join(case), seeds=seeds,
-                    truth_fn=with_gradients(truth))
+    assert_as_exact(step, held_to, drawn, site, seeds=seeds, truth_fn=with_gradients(truth))
 
 
-def _held_to_a_recording(upstream: str | None, environ: Mapping[str, str] = os.environ) -> bool:
-    """Whether a cell of `upstream` (None: none) is held to its recording (`_on_par_recorded`): on a host of
-    `environ` without its GPU tier reference interpreter (`INTERPRETERS`), but in a GPU tier part's prepare
-    of an upstream with no recording (`RECORDED`), which prepares the site its run, where the interpreter
-    runs, holds it at (`_upstream`, an arm the gate runs as given): asserted against a recording there, a
-    mamba_ssm cell left its site unprepared and its run red (train 1282, `sm90-rated scan-pallas`)."""
+def _truth(case: dict[str, str]):
+    """`case`'s truth: its recurrence a token at a time (`token_by_token`) on its documents, its output and
+    final memory at least fp32 (`_wide`)."""
+    hooks, starts = FORMS[case["form"]], _starts(case)
+
+    def truth(operands):
+        return _wide(token_by_token(hooks, dataclasses.replace(operands, starts=starts)))
+
+    return truth
+
+
+def _held_to_a_recording(upstream: str | None, site: str, environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether a cell of `upstream` (None: none) at `site` is held to its recording (`_on_par_recorded`): on
+    a host of `environ` without its GPU tier reference interpreter (`INTERPRETERS`), but in a GPU tier part's
+    prepare of a site no recording holds (`RECORDED`, `_recorded`), which prepares the site its run, where
+    the interpreter runs, holds it at (`_upstream`, an arm the gate runs as given): asserted against a
+    recording there, a mamba_ssm cell left its site unprepared and its run red (train 1282, `sm90-rated
+    scan-pallas`)."""
     if upstream is None or environ.get(INTERPRETERS[upstream]):
         return False
-    return upstream in RECORDED or not tier_wire.preparing(environ)
+    return _recorded(upstream, site) or not tier_wire.preparing(environ)
+
+
+def _recorded(upstream: str, site: str) -> bool:
+    """Whether `upstream`'s recording (`RECORDED`) holds `site` (`indexed_recording`'s `<site>.` arrays)."""
+    return upstream in RECORDED and any(
+        name.startswith(f"{site}.") for name in recorded_names(RECORDED[upstream]))
 
 
 def _on_par_recorded(named: dict[str, str], step, truth, upstream: str, seeds: int) -> None:
@@ -387,9 +426,9 @@ def _on_par_recorded(named: dict[str, str], step, truth, upstream: str, seeds: i
     float64 truth held to the recorded truth's sketch; a recording of another release than the tier's pin
     is stale, refused."""
     site = "-".join(named.values())
-    # Only the recorded upstreams' cells are held here: another's is its GPU tier's alone.
-    assert upstream in RECORDED, (f"{site}: no recording of {upstream}; its cells run where "
-                                  f"{INTERPRETERS[upstream]} names its reference interpreter")
+    # Only the recorded sites are held here: another's is its GPU tier's alone.
+    assert _recorded(upstream, site), (f"{site}: no recording of it on {upstream}; its cell runs where "
+                                       f"{INTERPRETERS[upstream]} names its reference interpreter")
     stored = recording(RECORDED[upstream])
     recorded = json.loads(str(stored["provenance"]))["revision"]
     pinned = tier_release(upstream)
@@ -416,28 +455,64 @@ def a_recurrences_training_step_on_a_tpu_is_on_par(case: tuple[str, ...]) -> Non
     """`_on_par` of a TPU's case (the TPU tier's flow, tests/test_ssd_kernel.py)."""
     _on_par("recurrence_tpu", case)
 
+def a_gated_delta_nets_training_step_at_a_models_widths_is_on_par(generation_name: str) -> None:
+    """`_on_par` of the gated delta net's 16-bit training step on the template, on `generation_name`'s GPU,
+    at Qwen3.5-27B's widths (`MODEL_WIDTHS`): on mma.sync (an A100's, an RTX PRO 6000's) its solve's merges
+    issue their supports' instructions alone (`recurrence_algebra.doubled`), which an interpreter issues
+    whole (row 13234)."""
+    _on_par("recurrence", (generation_name, "gated delta net", "mosaic_gpu", "bfloat16", "one"),
+            widths="Qwen3.5-27B")
+
+
 SHARDED_SEEDS = 8
 """The per-shard cells' declared draws (check 1, `sharded.assert_runs_per_shard`)."""
 
 
 def per_shard(choice: str, kernel: str) -> dict:
     """`kernel`'s per-shard cells (`sharded.Shard`, tests/test_per_shard.py): `choice`'s form (the delta
-    rule's Qwen3.5 gated delta net, the scan's Mamba-2 rated scan) over packed bf16 rows, through the chunked
-    op on `kernel` (`chunk_on`) over the rows a two-device mesh splits as data or fsdp parallelism does,
-    every operand led by its rows split (queries, keys, values, gates, steps, cotangents) and each per-head
-    parameter whole: the output, the final memory and every operand's gradient on par with one device's from
-    the recurrence a token at a time in float64, as an H100's, a TPU's as a v6e's over fp32."""
+    rule's Qwen3.5 gated delta net, the turned forked call for `gated_delta_rule` on TPU, the scan's Mamba-2
+    rated scan) over packed rows, through the chunked op on `kernel` (`chunk_on`) over the rows a two-device
+    mesh splits as data or fsdp parallelism does, every operand led by its rows split (queries, keys, values,
+    gates, steps, entries, cotangents) and each per-head parameter whole: the output, the final memory and
+    every operand's gradient on par with one device's from the recurrence a token at a time in float64, as an
+    H100's, a TPU's as a v6e's over fp32."""
     from jax.sharding import PartitionSpec
     from sharded import Shard
+
+    if choice == recurrence_chunk.GATED_DELTA.choice and kernel == "tpu":
+        from test_recurrence_chunk import TURNED, document_by_document, entered_draw, entering_documents
+
+        target, hooks = "v6e", TURNED
+
+        def turned_step(operands, cotangents):
+            return with_gradients(
+                lambda given: _wide(chunk_on(kernel, hooks, entering_documents(given), chunk_size=64))
+            )(operands, cotangents)
+
+        def turned_truth(operands, cotangents):
+            return with_gradients(
+                lambda given: _wide(document_by_document(hooks, given))
+            )(operands, cotangents)
+
+        def turned_specs(axis: str):
+            def placed(leaf) -> PartitionSpec:
+                return PartitionSpec(axis) if leaf.ndim >= 2 else PartitionSpec()
+
+            def laid(mesh) -> list:
+                del mesh
+                operands, cotangents = entered_draw(hooks, 0, entries=True)
+                return [jax.tree.map(placed, operands), jax.tree.map(placed, cotangents)]
+
+            return laid
+
+        return {axis: Shard(turned_step, functools.partial(entered_draw, hooks, entries=True),
+                            turned_specs(axis), turned_truth, SHARDED_SEEDS, axis, target=target)
+                for axis in ("data", "fsdp")}
 
     form = "rated scan" if choice == recurrence_chunk.SCAN.choice else "gated delta net"
     # A TPU's scan over fp32, as its cases run it (`TPU_CASES`).
     target, dtype = ("v6e", "float32") if kernel == "tpu" else ("sm90", "bfloat16")
     case = {"generation": target, "form": form, "kernel": kernel, "dtype": dtype, "documents": "packed"}
-    hooks, starts = FORMS[form], _starts(case)
-
-    def truth(operands):
-        return _wide(token_by_token(hooks, dataclasses.replace(operands, starts=starts)))
 
     def specs(axis: str):
         def placed(leaf) -> PartitionSpec:
@@ -451,5 +526,5 @@ def per_shard(choice: str, kernel: str) -> dict:
         return laid
 
     return {axis: Shard(_step(case, kernel), functools.partial(_drawn, case), specs(axis),
-                        with_gradients(truth), SHARDED_SEEDS, axis, target=target)
+                        with_gradients(_truth(case)), SHARDED_SEEDS, axis, target=target)
             for axis in ("data", "fsdp")}

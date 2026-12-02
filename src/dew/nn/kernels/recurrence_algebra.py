@@ -29,9 +29,9 @@ import numpy as np
 
 from dew.nn import derivatives
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2, raised_exactly
-from dew.nn.kernels.generation import linear_map, unbroadcast
+from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
-from dew.nn.kernels.templates.product import Blocks, Exact, Transposed
+from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
 from dew.nn.precision import (
     at_least_fp32,
     compensated_add,
@@ -40,9 +40,13 @@ from dew.nn.precision import (
     float32_einsum,
     float32_matmul,
     power2,
+    renormalized_add,
+    rounding_alone,
     two_product,
     two_sum,
+    uncontracted,
 )
+from dew.nn.sharding import unbroadcast
 
 Issue = Callable[[str, "Operand", "Operand"], jax.Array]
 """A mainloop's product: `issue(name, left, right)` is `left @ right` over the last two axes, in the
@@ -111,14 +115,15 @@ def prefix(g):
     """The decay's prefix within each chunk, compensated, in base 2: `g` `[..., C, H]` (natural log) to `(hi,
     lo)`, each token's `g log2(e)` an exact pair (its product with log2(e)'s fp32 rounding error-free,
     `precision.two_product`, plus its product with the rounding's remainder) summed compensated
-    (`precision.compensated_add`), so a difference of two positions is as precise as its own range. One
-    variadic reduce-window over each position's chunk so far, which XLA fuses into the launches' layout of the
-    pair: as an associative scan its log-depth levels were XLA launches of their own, fourteen of the gated
-    delta net's 364 us forward on a GH200, 45 us of it (LF-GDN-NCU-gh200; four fusions in all compiled for an
-    sm90 with the window, jsf-prefix-rw), the pair as precise either way (1.2e-14 to 1.5e-14 relative from
-    float64 over decays of 1e-3 to 30 a token). One program JAX traces once for `g`'s type: its exact sums
-    traced afresh, each layer's forward, its kept forward in the backward and its gradient's preparation each
-    paid them, 226 s of Qwen3.5-4B's 1208 s ahead-of-time compile (row 3142, FS2440-4B-STACKS)."""
+    (`precision.renormalized_add` over the terms fenced once), so a difference of two positions is as precise
+    as its own range. One variadic reduce-window over each position's chunk so far, which XLA fuses into the
+    launches' layout of the pair: as an associative scan its log-depth levels were XLA launches of their own,
+    fourteen of the gated delta net's 364 us forward on a GH200, 45 us of it (LF-GDN-NCU-gh200; four fusions
+    in all compiled for an sm90 with the window, jsf-prefix-rw), the pair as precise either way (1.2e-14 to
+    1.5e-14 relative from float64 over decays of 1e-3 to 30 a token). One program JAX traces once for `g`'s
+    type: its exact sums traced afresh, each layer's forward, its kept forward in the backward and its
+    gradient's preparation each paid them, 226 s of Qwen3.5-4B's 1208 s ahead-of-time compile (row 3142,
+    FS2440-4B-STACKS)."""
     scale = np.float32(LOG2_E)
     scaled, error = two_product(g, jnp.full_like(g, scale), bit_split=True)
     error = error + g * float(np.float32(LOG2_E - float(scale)))
@@ -126,8 +131,14 @@ def prefix(g):
     window = tuple(size if dim == axis else 1 for dim in range(g.ndim))
     padding = tuple((size - 1, 0) if dim == axis else (0, 0) for dim in range(g.ndim))
     zero = jnp.zeros((), g.dtype)
-    return jax.lax.reduce_window((scaled, error), (zero, zero), compensated_add, window, (1,) * g.ndim,
-                                 padding)
+    # As the one compensated pair reduction sums (`precision.summed_pairs`): each term's hi read as one value
+    # where it is made (`uncontracted`), the window's additions marked to round alone, and the pairs combined
+    # by `renormalized_add`, where a combine fencing its operands at every step (`compensated_add`) was a
+    # second way of the same sum (row 10722).
+    with rounding_alone():
+        (scaled,) = uncontracted(scaled)
+        return jax.lax.reduce_window((scaled, error), (zero, zero), renormalized_add, window,
+                                     (1,) * g.ndim, padding)
 
 
 def prefix_terms(g) -> tuple:
@@ -451,12 +462,12 @@ def apart(rows, rows_lo, columns, columns_lo):
 def _lags(shape) -> jax.Array:
     """A tile's row index less its column index `[R, C]`, how far each column's token lags its row's (its
     column 0 the row index): the one int tile a mask comparing a row with its column holds (`lag > 0` strictly
-    lower), where `_grid`'s two stay live."""
-    rows, cols = _grid(shape)
+    lower), where `tile_indices`'s two stay live."""
+    rows, cols = tile_indices(shape)
     return rows - cols
 
 
-def _grid(shape) -> tuple[jax.Array, jax.Array]:
+def tile_indices(shape) -> tuple[jax.Array, jax.Array]:
     """A tile's row and column indices `[R, C]` each, two iotas, so a mainloop lays each as its tile (a vector
     broadcast both ways is one value Mosaic GPU's layout inference cannot lay twice)."""
     return jax.lax.broadcasted_iota(jnp.int32, shape, 0), jax.lax.broadcasted_iota(jnp.int32, shape, 1)
@@ -510,12 +521,14 @@ def pairs_of(products, decays, scales):
     return jnp.where(_lags(products.shape) > 0, products * decays * scales[:, None], 0.0)
 
 
-def scores_of(products, decays, scales, apart: int = 0):
-    """A chunk's own pairs' scores `tril(products decays scales_t)` `[C, C]` (theme A's tile declaration of
+def scores_of(products, decays, scales, apart: int = 0, behind: int = 0):
+    """A chunk's own pairs' scores `tril(products decays scales_t)` `[R, C]` (theme A's tile declaration of
     the readout's scores, `derived_tile`): each pair's product times its decay and its column's token's scale
-    (the keys' side's write gate, or 1), zero above the diagonal; a readout `apart` from its group's writes
-    (`chunk_scores`') keeps the pairs of later groups of `apart` tokens alone (`_later_groups`)."""
-    kept = _later_groups(products.shape, apart) if apart else _lags(products.shape) >= 0
+    (the keys' side's write gate, or 1), zero above the diagonal, the tile's rows `behind` rows past its
+    columns' first (a block of a chunk's pairs, `mainloop.Call.pair`: zero on the diagonal block, the whole
+    tile kept below it); a readout `apart` from its group's writes (`chunk_scores`') keeps the pairs of later
+    groups of `apart` tokens alone (`_later_groups`)."""
+    kept = _later_groups(products.shape, apart) if apart else _lags(products.shape) + behind >= 0
     return jnp.where(kept, products * decays * scales[None, :], 0.0)
 
 
@@ -534,12 +547,12 @@ def _later_groups(shape, group: int, *, columns_later: bool = False) -> jax.Arra
     shift = group.bit_length() - 1
     if group != 1 << shift:
         raise ValueError(f"a group of {group} tokens is no power of two")
-    rows, cols = (index >> shift for index in _grid(shape))
+    rows, cols = (index >> shift for index in tile_indices(shape))
     return cols > rows if columns_later else rows > cols
 
 
 @functools.cache
-def derived_tile(name: str, apart: int = 0):
+def derived_tile(name: str, apart: int = 0, behind: int = 0):
     """The derived forms of the tile declaration `name` (`TILES`, the fast class), the template's: a mainloop
     forms the products and its compensated prefix's decays (representations it keeps) and takes the tile's
     algebra over them from these forms, the hand forms' own arithmetic in their order (FS-DERIVED-ID1/2). A
@@ -553,37 +566,70 @@ def derived_tile(name: str, apart: int = 0):
         if "apart" not in inspect.signature(declared).parameters:
             raise ValueError(f"the {name} tile declares no readout apart from its group's writes")
         declared = functools.partial(declared, apart=apart)
+    if behind:
+        declared = functools.partial(declared, behind=behind)
     return derive.derive(derive.Reduction(declared, axes, walked="columns", exponent="e"), accurate=False,
                          saturation=SATURATION)
 
 
-def doubled(a, issue: Issue):
-    """`factor`'s doubling on one tile: `(I - A)^-1` `[C, C]` of a strictly lower `a`, every level's blocks
-    held in place in the tile, for a mainloop whose products take whole tiles (Mosaic GPU's, a warpgroup's 64
-    rows, which hold no block of their own, and whose element-wise steps take 32 of a tile's entries a
-    thread, so a forward substitution's 16 steps over its 16-row blocks cost a 64-row tile more than the
-    three levels of products they replace). From the two-wide blocks `[[1, 0], [a, 1]]`, each level joins
-    pairs of `s`-blocks as `X_2s = X_s + (M_s * (X_s A)) X_s` ('merge' twice), `M_s` each pair's lower block:
-    the block-diagonal `X_s` against the whole tile, masked there, is its odd blocks' rows of `A` over the
-    even ones', so the join is `factor`'s `X2 A21 X1` there and zero elsewhere, the same terms, and a
-    mainloop stages `A` once."""
-    size = a.shape[-1]
-    rows, cols = _grid(a.shape)
+Supported = Callable[[str, "Operand", "Operand", Support], jax.Array]
+"""A product of a `Support`'s terms alone (`operands.Issuer.supported`): `doubled`'s merges, whose terms lie
+in its blocks."""
+
+
+def doubled_level(a, inverse, rows, cols, level, issue: Issue, *, supported: Supported | None = None):
+    """Join the width-`s` blocks of `X_s` at `s = 2**level`: `X_2s = X_s + (M_s * (X_s A)) X_s`.
+
+    `M_s` takes each odd block's rows over the preceding block's columns: `factor`'s `X2 A21 X1` there,
+    zero elsewhere. The two `"merge"` products use the cached supports when `supported`: `X_s` block
+    diagonal, `A` strictly lower, and joins inside their blocks.
+    """
+    row_block, col_block = rows >> level, cols >> level
+    lower = ((row_block & 1) == 1) & (col_block == row_block - 1)
+    if supported is None:
+        return inverse + issue("merge", jnp.where(lower, issue("merge", inverse, a), 0.0), inverse)
+    joining, joined = _merges_support(a.shape[-1], 1 << level)
+    joins = jnp.where(lower, supported("merge", inverse, a, joining), 0.0)
+    return inverse + supported("merge", joins, inverse, joined)
+
+
+def doubled(a, issue: Issue, *, supported: Supported | None = None):
+    """`factor`'s whole-tile inverse `(I - A)^-1` of a strictly lower `A`, starting at two-wide blocks and
+    calling `doubled_level` until they span the tile. A mainloop stages `A` once. A Mosaic warpgroup's 64
+    rows hold no block of their own; elementwise steps take 32 entries a thread, so the 16 steps of
+    forward substitution within each 16-row block cost more than the three product levels that replace
+    those steps. Each level uses `factor`'s same terms.
+    """
+    rows, cols = tile_indices(a.shape)
     inverse = jnp.where(rows == cols, 1.0, 0.0) + jnp.where((rows % 2 == 1) & (cols == rows - 1), a, 0.0)
-    width = 2
-    while width < size:
-        lower = ((rows // width) % 2 == 1) & (cols // width == rows // width - 1)
-        inverse = inverse + issue("merge", jnp.where(lower, issue("merge", inverse, a), 0.0), inverse)
-        width *= 2
+    for level in range(1, (a.shape[-1] - 1).bit_length()):
+        inverse = doubled_level(a, inverse, rows, cols, level, issue, supported=supported)
     return inverse
 
 
-def solved(system, issue: Issue):
+@functools.cache
+def _merges_support(size: int, width: int) -> tuple[Support, Support]:
+    """`doubled`'s two merges' supports at blocks of `width` (`Support`): the inverse `X_s` lower-triangular
+    in its `width`-blocks, `A` strictly lower, the joins `M_s * (X_s A)` read in each odd block's rows over
+    the block before's columns; then those joins against the inverse, every output read (the sum's). Formed
+    once a size and width, so every trace and part of a merge reads one support and its tiles
+    (`Support.tiles`)."""
+    rows, cols = np.indices((size, size))
+    held = (rows // width == cols // width) & (rows >= cols)
+    joins = ((rows // width) % 2 == 1) & (cols // width == rows // width - 1)
+    masks = (held, rows > cols, joins, np.ones((size, size), bool))
+    for mask in masks:
+        mask.setflags(write=False)
+    held, lower, joins, every = masks
+    return Support(held, lower, joins), Support(joins, held, every)
+
+
+def solved(system, issue: Issue, *, supported: Supported | None = None):
     """`(I + A)^-1 - I` `[C, C]` of a chunk's strictly lower system `A`: `doubled`'s inverse of `-A`, its unit
     diagonal taken off after the last level, as `weighted` takes it (it adds the diagonal outside its
-    product)."""
-    rows, cols = _grid(system.shape)
-    return doubled(-system, issue) - jnp.where(rows == cols, 1.0, 0.0)
+    product), its merges of their supports alone where `supported` (`doubled`'s)."""
+    rows, cols = tile_indices(system.shape)
+    return doubled(-system, issue, supported=supported) - jnp.where(rows == cols, 1.0, 0.0)
 
 
 def inverted(blocks: dict, issue: Issue, *, neighbours_first: bool = False) -> dict:
@@ -621,15 +667,16 @@ def weighted(name: str, lower, tile, beta, issue: Issue, decay=None):
     return scaled.astype(jnp.float32) + issue(name, lower, scaled.astype(tile.dtype))
 
 
-def corrected(values, weights: Load | None, state, dtype, issue: Issue):
+def corrected(values, weights: Load | None, state, dtype, issue: Issue, *, state_scale=None):
     """A chunk's corrected values `u - w S` `[C, BV]`, fp32: `values` its `u`, `weights(i)` its `w`'s key
     slice `i` of the memory's (`state`, fp32), each slice cast to `w`'s `dtype` for its product; without the
-    delta rule (`weights` None) `u` itself."""
+    delta rule (`weights` None) `u` itself. `state_scale`, where given, restores a power-of-two load scale."""
     if weights is None:
         return values.astype(jnp.float32)
     predicted = sum(issue("corrected", weights(i), part.astype(dtype)) for i, part in enumerate(state))
+    if state_scale is not None:
+        predicted = predicted * state_scale
     return values.astype(jnp.float32) - predicted
-
 
 def carried(state, keys: Load, values, decay, dtype, issue: Issue, last: tuple | None = None) -> list:
     """The memory leaving a chunk, slice by key slice: `state[i] decay[i] + keys(i)^T values` ('write'), the
@@ -642,20 +689,36 @@ def carried(state, keys: Load, values, decay, dtype, issue: Issue, last: tuple |
     if last is None:
         return [part * decay[i] + issue("write", keys(i).T, values) for i, part in enumerate(state)]
     key_rows, value_row, row = last
-    rows, _ = _grid(values.shape)
+    rows, _ = tile_indices(values.shape)
     earlier = jnp.where(rows != row, values, jnp.zeros((), values.dtype))
     return [part * decay[i] + (issue("write", keys(i).T, earlier) + key_rows(i)[:, None] * value_row[None, :])
             for i, part in enumerate(state)]
 
 
-def keys_gated_carried(state, keys: TileLoad, values, gate, decay, dtype, issue: Issue) -> list:
-    """`carried` with the write's gate on the keys' side: `state[i] decay[i] + (keys(i) gate)^T values`, each
-    key row scaled by its token's `gate` `[C]` (its write gate and its decay to the chunk's end) in fp32 and
-    rounded to `dtype` for the product, the values (`values`, a tile) as they are: mamba_ssm's state write,
-    `(B dt exp(dA_last - dA))^T x` (`_chunk_state_fwd`), whose rounding a 16-bit call's takes."""
-    return [part * decay[i] + issue("write", Transposed(
-        (keys(i).value().astype(jnp.float32) * gate[:, None]).astype(dtype)), values)
-        for i, part in enumerate(state)]
+def keys_gated_carried(state, keys: Callable[[int, int], Tile], values: Callable[[int], Tile],
+                       gates: Sequence, decay, dtype, issue: Issue,
+                       summed: Callable[..., jax.Array] | None = None) -> list:
+    """`carried` with the write's gate on the keys' side: `state[i] decay[i] + sum_b (keys(i, b) gates[b])^T
+    values(b)` over the chunk's blocks of rows `b` (`mainloop.Call.pair`; one where the chunk is one), each
+    key row scaled by its token's gate (`gates[b]` `[P]`: its write gate and its decay to the chunk's end) in
+    fp32 and cast to `dtype` for its block's product, the values as they are: mamba_ssm's state write,
+    `(B dt exp(dA_last - dA))^T x` (`_chunk_state_fwd`), whose rounding a 16-bit call's takes where `dtype`
+    is its own; fp32, the product takes the gated keys in the parts its issue stages (a training call's
+    limbs, `mainloop.Call.write_keys`). One block's product as its issue takes it (its parts apart); several
+    blocks' into one accumulator (`summed`, each block's gated keys formed as it is staged): an accumulator a
+    block put a Mamba-2 4B forward's states launch 476 bytes past an H100's 255 registers at a 256-token
+    chunk."""
+    def gated(i, b):
+        return Transposed((keys(i, b).value().astype(jnp.float32) * gates[b][:, None]).astype(dtype))
+
+    def written(i, part):
+        if len(gates) == 1:
+            return issue("write", gated(i, 0), values(0))
+        assert summed is not None, "several blocks' writes sum into one accumulator"
+        return summed([("write", functools.partial(gated, i, b), values(b)) for b in range(len(gates))],
+                      part.shape)
+
+    return [part * decay[i] + written(i, part) for i, part in enumerate(state)]
 
 
 def scalar_write(corrected_values, last, gate, last_lo, gate_lo):
@@ -664,7 +727,7 @@ def scalar_write(corrected_values, last, gate, last_lo, gate_lo):
 
 
 def chunk_scores(queries: Load, keys: Load, columns: int, gate, low, dtype, issue: Issue, *,
-                 laid: tuple | None = None, column_scale=None, apart: int = 0):
+                 laid: tuple | None = None, column_scale=None, apart: int = 0, behind: int = 0):
     """A chunk's own pairs' scores `[C, C]` under a decay a head, `tril((q k^T) exp2(g_s - g_t))`, the key
     column blocks `queries(c)` and `keys(c)` summed into fp32 ('scores'), in `dtype` for `chunk_output`'s
     'local', which every value block of the chunk takes. `laid` is the prefix's halves `(gate, low)` as a
@@ -673,29 +736,43 @@ def chunk_scores(queries: Load, keys: Load, columns: int, gate, low, dtype, issu
     `column_scale` `[C]`, where given, scales each key token's column before the scores are rounded (the
     write gate on the keys' side, mamba_ssm's `CB exp(dA_i - dA_j) dt_j`, `_chunk_scan_fwd`). A readout
     `apart` from its token's own writes (`recurrence.Hooks.reads` 'apart', its token's ranks `apart`
-    consecutive tokens) keeps the pairs of later tokens alone (`_later_groups`)."""
-    decay = decayed(gate, low, *((gate, low) if laid is None else laid))
-    scores = jnp.zeros((gate.shape[0], gate.shape[0]), jnp.float32)
+    consecutive tokens) keeps the pairs of later tokens alone (`_later_groups`). A block of a chunk's pairs
+    (`mainloop.Call.pair`) takes its rows' prefix and its columns' (`laid`), its rows `behind` rows past its
+    columns' first (`scores_of`)."""
+    laid = (gate, low) if laid is None else laid
+    decay = decayed(gate, low, *laid)
+    scores = jnp.zeros((gate.shape[0], laid[0].shape[0]), jnp.float32)
     for c in range(columns):
         scores += issue("scores", queries(c), keys(c).T)
-    scales = jnp.ones((gate.shape[0],), jnp.float32) if column_scale is None else column_scale
-    # The tile's algebra over its products and decays its declaration's derived forms (`scores_of`).
-    tile = derived_tile("scores", apart)
-    return tile.mapped({"products": scores, "decays": decay, "scales": scales}).astype(dtype)
+    scales = jnp.ones((laid[0].shape[0],), jnp.float32) if column_scale is None else column_scale
+    return scores_tile(scores, decay, scales, apart, behind).astype(dtype)
 
 
-def chunk_output(queries: Load, entered: Load, columns: int, gate, low, scores, value, scale: float,
-                 issue: Issue):
-    """A chunk's output `[C, BV]`, fp32, a decay a head: `scale ((q S) exp2(g) + scores v)`, the key column
-    blocks `queries(c)` and `entered(c)` (the memory the chunk entered) summed into fp32 ('memory'), and the
-    chunk's own pairs' `scores` (`chunk_scores`, registers or a tile in the values' dtype) against the value
-    block ('local')."""
+def scores_tile(products, decays, scales, apart: int = 0, behind: int = 0) -> jax.Array:
+    """The scores tile's algebra over a chunk's products, their decays and the key columns' scales, its
+    declaration's derived forms (`derived_tile("scores", apart)`, `scores_of`); the algebra's generated and
+    checked twin's declaration (`dew.algebra.recurrence_cases.SCORES`)."""
+    return derived_tile("scores", apart, behind).mapped({"products": products, "decays": decays,
+                                                        "scales": scales})
+
+
+def chunk_output(queries: Load, entered: Load, columns: int, gate, low, local: Sequence[tuple], scale: float,
+                 issue: Issue, summed: Callable[[list], jax.Array], *, memory_scale=None):
+    """A block of a chunk's rows' output `[P, BV]`, fp32, a decay a head: `scale ((q S) exp2(g) + scores v)`,
+    the key column blocks `queries(c)` and `entered(c)` (the memory the chunk entered) summed into fp32
+    ('memory'), and its own pairs' scores against the value block, each of `local`'s `(scores, values)` a
+    block of the chunk's columns and its rows of the values (`chunk_scores`, registers or a tile in the
+    values' dtype; 'local'), several blocks' into one accumulator (`summed`). `memory_scale`, where given,
+    folds a power-of-two load scale into `exp2(g)`."""
+    value = local[0][1]
     out = jnp.zeros((gate.shape[0], value.shape[-1]), jnp.float32)
     for c in range(columns):
         out += issue("memory", queries(c), entered(c))
-    out = out * raised(gate, low)[:, None]
-    return out * scale + issue("local", scores, value) * scale
-
+    decays = raised(gate, low) if memory_scale is None else raised(gate, low) * memory_scale
+    out = out * decays[:, None]
+    pairs = (issue("local", *local[0]) if len(local) == 1
+             else summed([("local", scores, values) for scores, values in local]))
+    return out * scale + pairs * scale
 
 def _laid_references(at: Callable[[int], tuple], index: jax.Array, chunk: int, sub: int) -> tuple:
     """The sub-chunks' common points laid over their rows, each half `[C, BK]` (`separated`): sub-chunk
@@ -743,7 +820,7 @@ def key_block_pairs(rows: Sequence[Callable[[], jax.Array]], keys: jax.Array, pr
     launch on an A100 (1508 us against 356, M-JS-144-a100). A sub-chunk's own pairs factored too, taken on
     the tensor cores, put a packed document's first token's output, a row of 2.5e-5 where `q . k` cancels,
     at 0.83 of its size from float64 on an A100 against 7e-3 taken each its own decay (row 5194, M-JS-48w)."""
-    index, _ = _grid(prefix[0].shape)
+    index, _ = tile_indices(prefix[0].shape)
     # Every row gated down to its own sub-chunk's first token.
     down = decay(prefix, _laid_references(lambda s: at(s * sub), index, chunk, sub))
     # Scaled once gated down, so a large row its decay attenuates stays finite.
@@ -782,7 +859,7 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *, sub
     the row times the key first, which loses no term in range to the decay (row 7299; a decayed row lost
     2^-100 against a key of 2^60, base review 6ce025bc7 F1; a decayed key 2^-160 against a row of 2^100,
     #3703 review)."""
-    index, _ = _grid(rows[0].shape)
+    index, _ = tile_indices(rows[0].shape)
     lane = jax.lax.broadcasted_iota(jnp.int32, (index.shape[0], sub), 1)
     token = jax.lax.broadcasted_iota(jnp.int32, lane.shape, 0)
 
@@ -821,10 +898,80 @@ def token_decays(prefix: tuple, earlier: tuple, *, sub: int = SUB) -> jax.Array:
     (`separated`) and `earlier`, each row `i` holding token `i - 1`'s: a sub-chunk's own pairs' factors
     (`key_diagonal_bands`, `key_diagonal_pairs_back`), its exponent at most zero (`decay`). A sub-chunk's
     first token's is one, no pair of its own sub-chunk spanning it, whatever `earlier` holds there."""
-    index, _ = _grid(prefix[0].shape)
+    index, _ = tile_indices(prefix[0].shape)
     first = index % sub == 0
     return decay(prefix, tuple(jnp.where(first, half, before) for half, before in zip(prefix, earlier,
                                                                                        strict=True)))
+
+
+OWN_REACH = 112
+"""The most whole powers of two an anchored factor's exponent spans (`own_anchored`): within it `between` is
+exact, past 120 it holds its scale and below -124 it may flush."""
+
+OWN_BAND = 100
+"""The magnitudes, as powers of two, every anchored operand's elements keep within or are zero as given
+(`own_out_of_band`): both of an element's two bf16 parts normal, its narrowing losing no more of it than its
+parts' 16 bits."""
+
+MIDDLE = SUB // 2
+"""A sub-chunk's token its own pairs' anchor is taken at (`own_anchors`): both factors within half a
+sub-chunk's decays."""
+
+
+def own_anchors(at: Callable[[int], tuple], shape: tuple[int, ...], sub: int = SUB) -> tuple:
+    """Each row's sub-chunk's anchor, the separated prefix at its `MIDDLE` token (`at(token)`, a column's
+    vectors), laid over its rows, each half `shape` `[C, BK]` (`_laid_references`): the point both factors of
+    a sub-chunk's own pair are taken against (`own_anchored`), fla_kda's safe gate's shifted first token."""
+    index, _ = tile_indices(shape)
+    return _laid_references(lambda s: at(s * sub + MIDDLE), index, shape[0], sub)
+
+
+def own_anchored(prefix: tuple, anchors: tuple) -> tuple[jax.Array, jax.Array]:
+    """A key block's anchored factors `(exp2(g_i - A), exp2(A - g_i))` `[C, BK]` of its separated prefix
+    `prefix` against its rows' anchors (`own_anchors`): a sub-chunk's own pair `(i, j)` decays by the first's
+    on row `i` times the second's on key `j`, `exp2(g_i - g_j)` (`between`, its exponent either sign), so the
+    own pairs are one product of rows and keys each scaled once (fla_kda's safe-gate diagonal, chunk_intra.py
+    at 413ad2c), where `key_diagonal_bands` forms each pair's decay apart. The pairs past a token (`j > i`)
+    take factors past one, which every caller masks."""
+    return between(prefix, anchors), between(anchors, prefix)
+
+
+def own_reach_exceeded(prefix: tuple, anchors: tuple) -> jax.Array:
+    """Where a key block's anchored factors pass `OWN_REACH` (`own_anchored`), bool `[C, BK]`: a token's
+    prefix more whole powers of two from its anchor than the reach, or a prefix not finite."""
+    (whole, fraction), (other, its_fraction) = prefix, anchors
+    return (jnp.abs(whole - other) > OWN_REACH) | ~jnp.isfinite(fraction + its_fraction)
+
+
+def own_out_of_band(given: jax.Array, scaled: jax.Array) -> jax.Array:
+    """Where an anchored operand's elements leave its band, bool, each its `scaled` value of its `given` one:
+    not finite, or given nonzero and its magnitude past `2^OWN_BAND` or below `2^-OWN_BAND` (a value its two
+    bf16 parts take less exactly, or a fast-math flush to zero, of a term whose pair may keep it)."""
+    size = jnp.abs(scaled)
+    return ~jnp.isfinite(scaled) | ((given != 0) & ((size < 2.0 ** -OWN_BAND) | (size > 2.0 ** OWN_BAND)))
+
+
+def own_rows_failed(reached: jax.Array | None, operands: Sequence[tuple[jax.Array, jax.Array]] = ()
+                    ) -> jax.Array:
+    """The rows whose anchored products leave their guard, a row's vector `[C]` fp32, one where they do: an
+    element of `reached` (`own_reach_exceeded`, `[C, BK]`; None: none) or of an operand `(given, scaled)` of
+    `operands` out of its band (`own_out_of_band`), reduced along its row (a warp's own); a caller takes
+    their largest across the warps once (a row's vector's share of scratch, where the whole tile's took a
+    tile's)."""
+    flags = ([] if reached is None else [reached]) + [own_out_of_band(*operand) for operand in operands]
+    return jnp.max(jnp.where(functools.reduce(jnp.logical_or, flags), 1.0, 0.0), axis=1)
+
+
+def own_compact(square: jax.Array, *, sub: int = SUB) -> jax.Array:
+    """A chunk's `[C, C]` product's own sub-chunks' blocks compact `[C, sub]` (`key_diagonal_bands`' form, a
+    row's column its earlier token's place in its sub-chunk's block): each row's pairs at or before it in its
+    own block, zero past it (selected: an anchored pair past its row may be any value, `own_anchored`), the
+    rest of the product unread."""
+    rows, lanes = tile_indices((square.shape[0], sub))
+    found = jnp.zeros(rows.shape, jnp.float32)
+    for s in range(square.shape[1] // sub):
+        found = jnp.where((rows // sub == s) & (lanes <= rows % sub), square[:, s * sub:(s + 1) * sub], found)
+    return found
 
 
 def own_bands(pairs: jax.Array, *, chunk: int, sub: int = SUB) -> jax.Array:
@@ -875,7 +1022,7 @@ def columns_before(found: jax.Array, start: int) -> jax.Array:
     on) strictly below the chunk's diagonal across sub-chunks: its columns before `start`, zero from it on.
     `key_block_pairs`' are zero there as formed, but for a row whose write gate overflows, a NaN where it
     meets a zero factor."""
-    return jnp.where(_grid(found.shape)[1] < start, found, 0.0)
+    return jnp.where(tile_indices(found.shape)[1] < start, found, 0.0)
 
 
 def block_masked(block: jax.Array, *, strict: bool, scale: float, sub: int = SUB) -> jax.Array:
@@ -894,12 +1041,12 @@ def key_decayed_write(key, gates: tuple, last: tuple):
     return key * range_decay(last, gates)
 
 
-def key_gated(query, gates: tuple, scale: float):
+def key_gated(query, gates: tuple, scale: float, *, memory_scale=None):
     """A key block's queries gated by their decays to the chunk's start and scaled, `scale q exp2(g)`
     (`gates` the prefix's limbs, `raised`; `Call.prefix_limbs`), rounded to the queries'
     dtype: `key_decayed_output`'s left operand, as fla's chunk_gla output kernel scales its gated queries."""
-    return (query * raised(*gates) * scale).astype(query.dtype)
-
+    decays = raised(*gates) if memory_scale is None else raised(*gates) * memory_scale
+    return (query * decays * scale).astype(query.dtype)
 
 def key_decayed_output(gated: Load, entered: Load, columns: int, scores, value,
                        summed: Callable[[list], jax.Array]):
@@ -921,50 +1068,87 @@ def key_decayed_output(gated: Load, entered: Load, columns: int, scores, value,
 # and `summed_ranges` sum token by token.
 
 
-def local_gradient(keys: TileLoad, queries: TileLoad, columns: int, gate, low, out_grads: TileLoad,
-                   blocks: int, scale: float, dtype, issue: Issue, summed: Callable[[list], jax.Array], *,
-                   emit: Callable[[int, jax.Array], None], laid: tuple | None = None,
+def local_gradient(keys: TileLoad, columns: int, gate, low, pairs: Sequence[tuple],
+                   out_grads: Callable[[int, int], Tile], blocks: int, scale: float, dtype, issue: Issue,
+                   summed: Callable[[list], jax.Array], *, emit: Callable[[int, jax.Array], None],
                    apart: int = 0) -> None:
-    """The corrected values' gradient from the chunk's own output, each value block `j`'s `[C, BV]` fp32 to
-    `emit(j, dv)`: `A^T do` for `chunk_output`'s scores `A[t, s] = scale (q_t . k_s) exp2(g_t - g_s)`
-    (`s <= t`), its transpose taken as `k q^T` ('local_t', the key blocks' sum in one accumulator,
-    `summed`) and cast to the gradient's `dtype` once for every block's product with `out_grads(j)`
-    ('local_dv'); `laid` and `apart` as `chunk_output`'s and `chunk_scores`'. The pairs' decays come before
-    the products, as `chunk_scores`'."""
-    column_gate, column_low = (gate, low) if laid is None else laid
-    decay = decayed(-gate, -low, -column_gate, -column_low)
-    product = summed([("local_t", keys(c), queries(c).T) for c in range(columns)]) * decay
-    lag = _lags(product.shape)
-    kept = _later_groups(product.shape, apart, columns_later=True) if apart else lag <= 0
-    scores = jnp.where(kept, product * scale, 0.0).astype(dtype)
+    """The corrected values' gradient from the chunk's own output at a block of its key rows (the chunk's
+    one, or a block of `mainloop.Call.pair` rows), each value block `j`'s `[P, BV]` fp32 to `emit(j, dv)`:
+    `A^T do` for `chunk_output`'s scores `A[t, s] = scale (q_t . k_s) exp2(g_t - g_s)` (`s <= t`), its
+    transpose taken a block of query rows at a time, each of `pairs` `(queries, laid, ahead)` a block's
+    query tiles, its prefix halves as a column's vectors (`laid()`, read where its scores take them) and how
+    many rows its queries lie ahead of the keys (`ahead`): `k q^T` ('local_t', the key blocks' sum in one
+    accumulator, `summed`) cast to the gradient's `dtype` once for every value block's product with that
+    block's rows of the output's gradient `out_grads(j, r)` ('local_dv'), several blocks' products summed in
+    one accumulator; `apart` as `chunk_scores`'. The pairs' decays come before the products, as
+    `chunk_scores`'."""
+    scores = []
+    for queries, laid, ahead in pairs:
+        column_gate, column_low = laid()
+        decay = decayed(-gate, -low, -column_gate, -column_low)
+        product = summed([("local_t", keys(c), queries(c).T) for c in range(columns)]) * decay
+        lag = _lags(product.shape) - ahead
+        kept = _later_groups(product.shape, apart, columns_later=True) if apart else lag <= 0
+        scores.append(jnp.where(kept, product * scale, 0.0).astype(dtype))
     for j in range(blocks):
-        emit(j, issue("local_dv", scores, out_grads(j)))
+        # One block's product as its issue takes it (an operand of three parts apart, each its own sum,
+        # `Issuer.__call__`); a paired call's blocks, one part each, into one accumulator.
+        emit(j, issue("local_dv", scores[0], out_grads(j, 0)) if len(scores) == 1
+             else summed([("local_dv", tile, out_grads(j, r)) for r, tile in enumerate(scores)]))
 
 
-def reverse_carried(grad: list, keys: TileLoad, weights: TileLoad | None, queries: TileLoad, out_grad, local,
-                    gate, low, last, last_low, kept: list, scale: float, dtype, issue: Issue
-                    ) -> tuple[list, jax.Array]:
-    """One chunk of the memory's reverse recurrence (fla's dhu) under a decay a head: from the gradient of
-    the memory leaving the chunk `grad`, its key slices `[K_i, BV]` fp32, the corrected values' gradient
-    `dv = (k grad) exp2(g_last - g) + local` ('values_dv', the gradient cast to `dtype`) and the gradient of
-    the memory the chunk entered, `grad exp2(g_last) + scale q^T (do exp2(g)) - w^T dv` ('reads', the
-    decayed `do` fp32; 'weights_dv', `dv` cast to `dtype`). `last` and `last_low` are the chunk's last prefix
-    halves as a row's vectors, `kept[i]` the memory's decay across the chunk as key slice `i`'s rows'
-    (`exp2(g_last)` `[K_i, 1]`), `queries(i)` and `weights(i)` key slice `i`'s tiles. Without the delta rule
-    (`weights` None) nothing was corrected, and the memory entered takes no `w^T dv`."""
-    dv = functools.reduce(jnp.add, (issue("values_dv", keys(i), part.astype(dtype))
-                                    for i, part in enumerate(grad)))
-    dv = dv * range_decay((last, last_low), (gate, low))[:, None] + local
-    read = out_grad.astype(jnp.float32) * raised(gate, low)[:, None]
+def reverse_carried(grad: list, keys: Callable[[int, int], Tile] | None, weights: TileLoad | None,
+                    queries: Callable[[int, int], Tile], out_grads: Callable[[int], jax.Array],
+                    local: Callable[[int], jax.Array] | None, prefixes: Sequence[tuple[jax.Array, jax.Array]],
+                    last, last_low, kept: list, scale: float, dtype, issue: Issue,
+                    emit: Callable[[int, jax.Array], None] | None) -> list:
+    """One chunk of the memory's reverse recurrence (fla's dhu) under a decay a head, a block of its rows at
+    a time (`mainloop.Call.pair`; the chunk's one where it is one block): from the gradient of the memory
+    leaving the chunk `grad`, its key slices `[K_i, BV]` fp32, each block `b`'s corrected values' gradient
+    `dv = (k grad) exp2(g_last - g) + local` ('values_dv', the gradient cast to `dtype` once for every block;
+    `local(b)` its own output's, fp32, read in its turn) to `emit(b, dv)` as it is formed, and the gradient
+    of the memory the chunk entered, `grad exp2(g_last) + scale sum_b q_b^T (do_b exp2(g_b)) - w^T dv`
+    ('reads', each block's decayed `do` fp32 formed as its product reads it, a slice's blocks summed before
+    the decayed carry joins them; 'weights_dv', `dv` cast to `dtype`), no block's registers held past its
+    own. `prefixes[b]` is block `b`'s prefix
+    halves as its rows' vectors, `last` and `last_low` the chunk's last prefix halves as a block's rows'
+    vectors, `kept[i]` the memory's decay across the chunk as key slice `i`'s rows' (`exp2(g_last)`
+    `[K_i, 1]`), `keys(i, b)`, `queries(i, b)` and `weights(i)` key slice `i`'s tiles (block `b`'s rows).
+    Without the delta rule (`weights` None) nothing was corrected, and the memory entered takes no `w^T dv`;
+    with it the chunk is one block. Without `keys` the walk forms no `dv` (`mainloop.Call.walks_values`).
+    Returns the memory entered's gradient."""
+    cast = [part.astype(dtype) for part in grad]
+    formed = []
+    if keys is not None and local is not None and emit is not None:
+        for b, (gate, low) in enumerate(prefixes):
+            dv = functools.reduce(jnp.add, (issue("values_dv", keys(i, b), part)
+                                            for i, part in enumerate(cast)))
+            formed.append(dv * range_decay((last, last_low), (gate, low))[:, None] + local(b))
+            emit(b, formed[-1])
+
+    def read(b):
+        gate, low = prefixes[b]
+        return out_grads(b).astype(jnp.float32) * raised(gate, low)[:, None]
+
+    # A chunk of one block's read formed once for every key slice; a paired call's each block's in its
+    # product's turn, no block's held past it.
+    formed_reads = [read(0)] if len(prefixes) == 1 else None
 
     def slice_entered(i, part):
         # A slice's terms in one expression, so each slice's products are live alone (formed slice by slice
         # into a list first, every slice's partial sum stayed live past the products: 128 bytes spilled in
-        # an H100's reverse walk of Qwen3.5-27B's gated delta net).
-        entered = part * kept[i] + issue("reads", queries(i).T, read) * scale
-        return entered if weights is None else entered - issue("weights_dv", weights(i).T, dv.astype(dtype))
+        # an H100's reverse walk of Qwen3.5-27B's gated delta net); its blocks' reads summed before the
+        # decayed carry joins them, as the port sums them (a carry added first is lost to cancelling reads).
+        reads = functools.reduce(jnp.add, (issue("reads", queries(i, b).T,
+                                                 read(b) if formed_reads is None else formed_reads[b])
+                                           for b in range(len(prefixes))))
+        entered = part * kept[i] + reads * scale
+        if weights is None:
+            return entered
+        # The delta rule's one block's.
+        return entered - issue("weights_dv", weights(i).T, formed[0].astype(dtype))
 
-    return [slice_entered(i, part) for i, part in enumerate(grad)], dv
+    return [slice_entered(i, part) for i, part in enumerate(grad)]
 
 
 def key_scores_back(scores: Tile, out_grads: TileLoad, corrected: TileLoad, blocks: int, issue: Issue, *,
@@ -1054,7 +1238,8 @@ def key_memory_sums(out_grads: TileLoad, corrected: TileLoad, value_grads: TileL
 def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tuple, lower: Tile, betas,
                      system, scale: float, dtype, issue: Issue, *, emit: Callable[[str, jax.Array], None],
                      columns: Callable[[jax.Array], jax.Array] | None = None,
-                     read: Tile | None = None) -> tuple[jax.Array, jax.Array]:
+                     read: Tile | None = None, memory_scale=None,
+                     decayed: bool = True) -> tuple[jax.Array, jax.Array]:
     """One key block's part of a decay a key dimension's backward (`templates.recurrence.key_backward`), its
     queries `query` and keys `key` `[C, BK]`, their prefix from the chunk's start `gates` `[C, BK]` and the
     chunk's last token's `last` as a row's vectors (each its limbs, `Call.prefix_limbs`), and its memory
@@ -1080,19 +1265,19 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     # Each sum in turn, the log decay's terms gathered as each one's term is formed, so one sum and its
     # terms are live at a time: the three sums at once, beside the terms every one fed, spilled 240 bytes a
     # thread on an H100 (kda-gate5 at db546905d); the weights' first, 232 (kda-gate8 at b1e1fcb9b).
-    d_query = query_sum() * decays * scale
+    d_query = query_sum() * (decays if memory_scale is None else decays * memory_scale) * scale
     emit("dq", d_query)
-    d_decay = query.value().astype(jnp.float32) * d_query
+    d_decay = query.value().astype(jnp.float32) * d_query if decayed else None
     keys = key.value().astype(jnp.float32)
     d_key = key_sum() * to_last
-    # The chunk's last prefix's term on its last token through the gated keys' `exp2(g_last - g)` every
-    # token's.
-    keyed = keys * d_key
-    at_last = jnp.sum(keyed, axis=0) if columns is None else columns(keyed)
-    rows, _ = _grid(d_key.shape)
-    d_decay = d_decay - keyed + jnp.where(rows == rows.shape[0] - 1, at_last[None, :], 0.0)
-    d_weight = weight_sum()
-    # `d(kg beta) = (I + L)^T dw` of `dw = -dv h^T`: cast `dw` once before both the diagonal and off-diagonal
+    if decayed:
+        # The chunk's last prefix's term on its last token through the gated keys' `exp2(g_last - g)` every
+        # token's.
+        keyed = keys * d_key
+        at_last = jnp.sum(keyed, axis=0) if columns is None else columns(keyed)
+        rows, _ = tile_indices(d_key.shape)
+        d_decay = d_decay - keyed + jnp.where(rows == rows.shape[0] - 1, at_last[None, :], 0.0)
+    d_weight = weight_sum() if memory_scale is None else weight_sum() * memory_scale
     # terms (and `d_system`) so its narrow rounding cancels across `(I + L)^T` and between `dbeta_m` and
     # `dbeta_p` as fla's `dw = -dw.astype(dtype)` does (row 8716).
     d_weight_narrow = d_weight.astype(dtype)
@@ -1106,7 +1291,8 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     gated = (keys if read is None else read.value().astype(jnp.float32)) * decays
     gated_rows = Transposed(write_gated(gated, betas).astype(dtype))
     system = system - issue("weights_merge", d_weight_narrow, gated_rows)
-    emit("dg", d_decay + gated * d_gated * betas[:, None])
+    if decayed:
+        emit("dg", d_decay + gated * d_gated * betas[:, None])
     d_betas = jnp.sum(d_gated * gated, axis=1)
     return system, d_betas
 
@@ -1157,7 +1343,7 @@ def key_decayed_pairs_back(d_pairs: list, rows: list, keys: Callable[[int], jax.
     (`key_block_pairs`); each sub-chunk's own pairs' gradients are `key_diagonal_pairs_back`'s."""
     for c in range(columns):
         prefix = separated(*gates(c))
-        index, _ = _grid(prefix[0].shape)
+        index, _ = tile_indices(prefix[0].shape)
         down = decay(prefix, _laid_references(lambda s, c=c: separated(*reference(s, c)), index, chunk, sub))
         gated_rows = [staged(row(c) * down) for row in rows]
 
@@ -1210,7 +1396,7 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
     reads not its keys: no projection, which bounds the tied update's cotangents), the pairs' terms summed
     before their decay where their sum is finite, else each decayed first: cotangents about `2^127` summed
     to `2^128` where their decay takes them to `2^67` (head review of a84db53d5)."""
-    index, _ = _grid(d_keys.shape)
+    index, _ = tile_indices(d_keys.shape)
 
     def offset(e, carried):
         d_rows, d_keys, pair, following = carried
@@ -1242,7 +1428,8 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
 def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
                     blocks: int, gate, low, scale: float, dtype, summed: Callable[[list], jax.Array], *,
                     laid: tuple | None = None, column_scale=None,
-                    apart: int = 0) -> tuple[jax.Array, jax.Array]:
+                    apart: int = 0, behind: int = 0,
+                    paired: bool = True) -> tuple[jax.Array, jax.Array | None]:
     """A chunk and value head's scores' gradient under a decay a head, `ds = do v^T` over the value blocks
     `j` gated by its pairs' decays, causal and scaled, in `dtype` (which `memory_gradients`' `dq += ds k`
     and `dk += ds^T q` take), and the decay's pair terms `ds (q k^T)` (strictly lower, fp32,
@@ -1257,24 +1444,27 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     token's column in fp32 after the products: the write gate on the keys' side (`chunk_scores`'), mamba_ssm's
     `dCB = (dout x^T) dt` (`_chunk_scan_bwd_dcb`). A readout `apart` from its token's own writes keeps the
     pairs of later tokens alone, as `chunk_scores`' (the pairs' terms of a token's own are zero either way:
-    within a token no decay)."""
-    scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)])
+    within a token no decay). A block of the chunk's pairs (`mainloop.Call.pair`) takes its rows `behind`
+    rows past its columns' first, as `chunk_scores`'. Without `paired` no pair terms (a call taking no
+    decay gradient, `mainloop.Call.decayed`): no scores' product, None in their place."""
+    scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)]) if paired else None
     ds = summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)])
     if column_scale is not None:
         ds = ds * column_scale[None, :]
     column_gate, column_low = (gate, low) if laid is None else laid
-    lag = _lags(ds.shape)
+    lag = _lags(ds.shape) + behind
     kept = _later_groups(ds.shape, apart) if apart else lag >= 0
     ds = jnp.where(kept, ds * decayed(gate, low, column_gate, column_low), 0.0) * scale
-    return ds.astype(dtype), jnp.where(lag > 0, ds * scores, 0.0)
+    return ds.astype(dtype), None if scores is None else jnp.where(lag > 0, ds * scores, 0.0)
 
 
 def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
                      value_grads: TileLoad | None, entered: TileLoad, leaving: TileLoad, blocks: int, ds,
                      gate, low, last, last_low, memory_decay, scale: float,
                      summed: Callable[[list], jax.Array], emit: Callable[[str, int, jax.Array], None],
-                     row_scale=None, summed_all: Callable[[list], tuple] | None = None
-                     ) -> tuple[jax.Array, jax.Array]:
+                     row_scale=None, summed_all: Callable[[list], tuple] | None = None,
+                     scored: tuple | None = None, ranged: bool = True,
+                     memory_scale=None) -> tuple[jax.Array | None, jax.Array | None]:
     """The queries', keys' and weights' gradients of a chunk and value head (fla's dqkwg's memory products)
     under a decay a head, given its scores' gradient `ds` (`scores_gradient`'s, a tile its products read as
     they are, in the operands' dtype): over the value blocks `j`, `dq = do S^T`, `dk = v dS^T` and
@@ -1291,8 +1481,12 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
     of products over the value blocks issued into one accumulator (`summed`, the mainloop's: a list of
     `(name, left, right)`), as `scores_gradient`'s are; a key block's sums, none reading another's, issued
     together where the mainloop gives `summed_all` (a list of such lists, each its own accumulator, one wait
-    for all, each read where it is used: a reader a sum), each issued where it is read where not."""
-    row_decay = raised(gate, low)[:, None]
+    for all, each read where it is used: a reader a sum), each issued where it is read where not. A block of
+    a chunk's rows (`mainloop.Call.pair`) takes its scores' gradient's products as `scored` `(dq's, dk's)`
+    gives them (its row against the blocks of keys up to its own, its column against the blocks of queries
+    from its own on, `mainloop_backward._query_key`'s), each sum one accumulator's. Without `ranged` (no
+    decay gradient, `mainloop.Call.decayed`) no range terms: `(None, None)`."""
+    row_decay = (raised(gate, low) if memory_scale is None else raised(gate, low) * memory_scale)[:, None]
     gathered = summed_all or (lambda groups: tuple(functools.partial(summed, group) for group in groups))
     leaving_decay = range_decay((last, last_low), (gate, low))[:, None]
     leaving_terms, after = [], []
@@ -1301,19 +1495,25 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
                   [("memory_dk", values(j), leaving(c, j).T) for j in range(blocks)]]
         if value_grads is not None:
             groups.append([("memory_dw", value_grads(j), entered(c, j).T) for j in range(blocks)])
-        if ds is not None:
+        if ds is not None and scored is None:
             groups += [[("scores_dq", ds, keys(c))], [("scores_dq", Transposed(ds), queries(c))]]
+        elif ds is not None and scored is not None:
+            groups += [list(scored[0]), list(scored[1])]
         read_dq, read_dk, *reads = gathered(groups)
         read_dw = reads.pop(0) if value_grads is not None else None
         dq = read_dq() * row_decay * scale
-        after.append(jnp.sum(dq * queries(c).value().astype(jnp.float32), axis=1))
+        if ranged:
+            after.append(jnp.sum(dq * queries(c).value().astype(jnp.float32), axis=1))
         emit("dq", c, dq if ds is None else dq + reads[0]())
         dk = read_dk()
         dk = dk * leaving_decay if row_scale is None else dk * (leaving_decay * row_scale[:, None])
-        leaving_terms.append(jnp.sum(dk * keys(c).value().astype(jnp.float32), axis=1))
+        if ranged:
+            leaving_terms.append(jnp.sum(dk * keys(c).value().astype(jnp.float32), axis=1))
         emit("dk", c, dk if ds is None else dk + reads[1]())
         if read_dw is not None:
-            emit("dw", c, -read_dw())
+            emit("dw", c, -read_dw() if memory_scale is None else -read_dw() * memory_scale)
+    if not ranged:
+        return None, None
     after = _summed(after)
     if memory_decay is not None:
         lag = _lags((after.shape[0],) * 2)
@@ -1349,16 +1549,19 @@ def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, block
 
 
 def selective_decay(step, rate, kept=None):
-    """Mamba's selective scan's decay of a state by a token, `exp(dt A)` of its `rate` `A`, as `exp2((dt A)
-    log2(e))`, zero at a document's first token (`kept` 0, where given): the one decay form of the scan's
-    every path (the template's forward and backward, the portable scan), the token and adjoint functions'
-    `a` (`selective_token`, `selective_adjoint`), which the scan's schedules take a token or a block of
-    tokens at a time (`templates.recurrence.selective`). The rate is taken to base 2 after the step
-    multiplies it, so a rate past float32's range times a padded token's zero step is zero, not `0 * -inf`
-    (row 8491: A = -3 2^126 made `A log2(e)` -inf and a padded token's decay NaN), and a step past it times
-    a small rate its decay: the step taken to base 2 first, `dt = 3 2^126` overflowed, `A = -2^-126`
-    decaying to 0 for `exp(-3)` and `A = 0` to NaN for 1 (mamba1b's review)."""
-    decay = jnp.exp2((step * rate) * LOG2_E)
+    """Mamba's selective scan's decay of a state by a token, `exp(dt A)` of its `rate` `A`, zero at a
+    document's first token (`kept` 0, where given): the one decay form of the scan's every path (the
+    template's forward and backward, the portable scan), the token and adjoint functions' `a`
+    (`selective_token`, `selective_adjoint`), which the scan's schedules take a token or a block of tokens at
+    a time (`templates.recurrence.selective`). The step multiplies the rate before the exponential reads it,
+    so a rate past float32's range times a padded token's zero step is zero, not `0 * -inf` (row 8491: A = -3
+    2^126 made `A log2(e)` -inf and a padded token's decay NaN), and a step past it times a small rate its
+    decay (`dt = 3 2^126` with `A = -2^-126` is `exp(-3)`, mamba1b's review). Natural `exp`, not `exp2` of
+    `dt A log2(e)`, whose rounded argument put a decay the same at every token 2.3 times the recurrence's
+    distance from float64 where `exp2` is exact (JAX 0.12.1.post4's CPU, train 1533); a Mosaic GPU kernel
+    compiled with approx_math lowers both to the hardware's `ex2.approx` of `x log2(e)` alike, and one without
+    to libdevice's expf (`selective.Scan.approx_math`: a forked call's, row 14282)."""
+    decay = jnp.exp(jnp.multiply(step, rate))
     return decay if kept is None else decay * kept
 
 
@@ -1432,6 +1635,22 @@ def skipped_back(out_grad, values, skip) -> tuple[jax.Array, jax.Array]:
     return skip * out_grad, jnp.sum(out_grad * values, axis=-1)
 
 
+def skipped_bands(out_grad, values, skip) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`skipped_back` with its skip sum split along the last axis into two magnitude bands `(hi, lo)`
+    (`|v do| >= 0.125 * max(|v do|)` vs below), so wide value blocks preserve small terms before
+    `compensated_sum` reduces across blocks and tokens without layout-specific column slicing. Rows whose peak
+    magnitude cannot bound a band sum within fp32 range or is nonfinite stay unbanded in `hi` so neither band
+    overflows nor hides a NaN."""
+    prod = out_grad * values
+    mag = jnp.abs(prod)
+    peak = jnp.max(mag, axis=-1)
+    safe = peak <= jnp.float32(np.finfo(np.float32).max / prod.shape[-1])
+    threshold = jnp.where(safe, peak * jnp.float32(0.125), jnp.float32(-1.0))
+    big = ~(mag < threshold[..., None])
+    return (skip * out_grad, jnp.sum(jnp.where(big, prod, 0.0), axis=-1),
+            jnp.sum(jnp.where(big, 0.0, prod), axis=-1))
+
+
 def values_gradient(lower, values: TileLoad, blocks: int, u_grads: TileLoad, beta, dtype, issue: Issue, *,
                     emit: Callable[[str, int, jax.Array], None]) -> jax.Array:
     """The WY representation's backward under a decay a head, its values' part: each value block's gradient
@@ -1449,7 +1668,8 @@ def values_gradient(lower, values: TileLoad, blocks: int, u_grads: TileLoad, bet
 
 def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, beta, gate, low, dtype,
                   issue: Issue, *, emit: Callable[[str, int, jax.Array], None],
-                  reads: TileLoad | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+                  reads: TileLoad | None = None,
+                  decayed: bool = True) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """The WY representation's backward under a decay a head, its keys' part, given the system's gradient
     `d_l` (`system_gradient`'s, a tile its products read as they are, in `dtype`): each key block's gradient,
     through `w` (`X^T dw` scaled, 'inverse_t') and through the system (`dL k` and `dL^T (k beta)`,
@@ -1471,7 +1691,8 @@ def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, b
         # `X^T dw` decayed, then its sum with `dL k` (each term's own beta its row's): one tile of them live.
         through_w = (w_grad + issue("inverse_t", lower.T, w_grad.astype(dtype))) * decay[:, None]
         read_value = read.value().astype(jnp.float32)
-        d_gate = _added(d_gate, beta * jnp.sum(through_w * read_value, axis=1))
+        if decayed:
+            d_gate = _added(d_gate, beta * jnp.sum(through_w * read_value, axis=1))
         combined = through_w + issue("keys_dl", d_l, key)
         d_betas.append(jnp.sum(combined * read_value, axis=1))
         # `dL^T (b beta)` as `(beta dL)^T b`: one operand in registers, the reads a tile.
@@ -1481,6 +1702,8 @@ def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, b
         else:
             emit("reads", c, combined * beta[:, None])
             emit("keys", c, columned)
+    if not decayed:
+        return _summed(d_betas), None, None
     # The system's own pairs once every block's gradient is out: a tile not live beside theirs.
     products = None
     for c in range(columns):
@@ -1524,13 +1747,21 @@ def decay_gradient(pairs, after, leaving, memory, ending):
     return pairs + summed_ranges(after, leaving) + (memory * jnp.exp2(ending))[..., None]
 
 
-def summed_pairs(pairs, issue: Issue = portable, columns: Callable[[jax.Array], jax.Array] | None = None):
+def summed_pairs(pairs, issue: Issue = portable, columns: Callable[[jax.Array], jax.Array] | None = None, *,
+                 before=None, diagonal: bool = True):
     """A chunk's per-token decays' gradient from the terms through ranges of its prefix, its pairs' part
-    (beside `summed_ranges`): `pairs` `[C, C]` fp32, each `(i, j)` a term through `(j, i]` (strictly lower),
+    (beside `summed_ranges`): `pairs` `[R, C]` fp32, each `(i, j)` a term through `(j, i]` (strictly lower),
     each token summing only those whose range holds it, `sum_{j < t <= i} pairs`: each row's pairs before
     `t` a product with the strictly upper ones ('summed', an `Exact` triangle: no pair added and taken back),
     and each token's sum its column's (`columns`, a mainloop's own reduction across its rows' warps, where
-    given)."""
+    given). A block of a chunk's rows' terms against a block of its columns (`mainloop.Call.pair`) takes each
+    row's terms before the block's first column (`before` `[R]`, the earlier column blocks' row sums; none at
+    the first), and keeps its rows at or past each column (`diagonal`) or every row (a block of rows past its
+    columns')."""
     lag = _lags(pairs.shape)
-    terms = jnp.where(lag >= 0, issue("summed", pairs, Exact(jnp.where(lag < 0, 1.0, 0.0))), 0.0)
+    terms = issue("summed", pairs, Exact(jnp.where(lag < 0, 1.0, 0.0)))
+    if before is not None:
+        terms = terms + before[:, None]
+    if diagonal:
+        terms = jnp.where(lag >= 0, terms, 0.0)
     return jnp.sum(terms, axis=0) if columns is None else columns(terms)

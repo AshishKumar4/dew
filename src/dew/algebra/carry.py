@@ -29,7 +29,6 @@ from egglog import (
     Vec,
     eq,
     function,
-    get_callable_args,
     i64,
     rule,
     ruleset,
@@ -68,14 +67,7 @@ def swap_of(params: i64) -> i64: ...
 def _carrying():
     """Which values read the state (`reads`): a term of the language (`terms.LANGUAGE`, every constructor) any
     of whose operands reads it, a reduction's among them."""
-    t = var("t", Term)
-    one = i64(1)
-    marked = []
-    for index, constructor in enumerate(terms.LANGUAGE):
-        made, children = terms.pattern(constructor, f"c{index}")
-        marked += [rule(eq(t).to(made), eq(reads(child)).to(one)).then(set_(reads(t)).to(one))
-                   for child in children]
-    return ruleset(*marked, name="carrying")
+    return ruleset(*terms.propagated(Term, terms.LANGUAGE, reads, "c"), name="carrying")
 
 
 def _carried():
@@ -109,7 +101,7 @@ def _carried():
     facts, power = rules.product_magnitude(rules.magnitude(x, "x"), rules.magnitude(y, "y"), length)
     inner = var("inner", Vec[i64])
     outer = rules.product_magnitude(([], power), rules.magnitude(z, "z"), var("outer_length", i64))
-    sets.append(rule(eq(t).to(x.dot(y.dot(z, m), m)), rules.matrix_product(m), rules.matrix(x),
+    sets.append(rule(eq(t).to(x.dot(y.dot(z, m), m)), eq(rules.matrix_product(m)).to(i64(1)), rules.matrix(x),
                      rules.matrix(y), rules.matrix(z), eq(reads(z)).to(one), *contracted, *facts,
                      *rules.dominated(power, "new"),
                      eq(inner).to(shape(y)),
@@ -118,7 +110,8 @@ def _carried():
                      *rules.dominated(outer[1], "outer")).then(
         union(t).with_(x.dot(y, m).dot(z, m)), *rules.made(x.dot(y, m), power)))
     for combined in ("add", "sub"):
-        plain = (rules.matrix_product(m), rules.plain(q), rules.matrix(x), rules.matrix(y), rules.matrix(z))
+        plain = (eq(rules.matrix_product(m)).to(i64(1)), rules.plain(q),
+                 rules.matrix(x), rules.matrix(y), rules.matrix(z))
         # x @ (y +- z) as x @ y +- x @ z: both new.
         with_y = rules.product_magnitude(rules.magnitude(x, "x"), rules.magnitude(y, "y"), length)
         with_z = rules.product_magnitude(rules.magnitude(x, "x2"), rules.magnitude(z, "z"), length)
@@ -169,14 +162,13 @@ def _carry_priced(region: terms.Region, schedule) -> DagCostModel[Priced]:
     the extractor hands the callback, which alone it may look up), its span the carry's loop's one iteration
     (spans on one path compose to their peak), parallel otherwise."""
     none = cost.Seconds(Work(), schedule)
+    held: dict = {}
 
     def marginal(graph: EGraph, node) -> Priced:
-        work = cost.work(graph, node, region, on=schedule.facts)
-        operands = next((args for constructor in terms.LANGUAGE
-                         if (args := get_callable_args(node, constructor)) is not None), ())
-        if any(isinstance(operand, Term) and graph.lookup_function_value(reads(operand)) is not None
+        work = cost.work(graph, node, region, held, on=schedule.facts)
+        operands = terms.args_of(node, terms.LANGUAGE_REFS) or ()
+        if any(isinstance(operand, Term) and cost.fact_holds(graph, reads, operand, "reads", held)
                for operand in operands):
-            # The carry is a loop XLA lowers, a chunk an iteration: its work that reads the state is a step
             # of it, its span at least the loop's one iteration, priced at that loop's step (`Priced`).
             return Priced(cost.Seconds(dataclasses.replace(work, span=max(work.span, 1.0)), schedule), none)
         return Priced(none, cost.Seconds(work, schedule))
@@ -208,38 +200,41 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     declared = {1 + index: bound for index, bound in (ranges or {}).items()}
     region = terms.region(closed, declared if state_range is None else {**declared, 0: state_range})
     first = len(closed.jaxpr.constvars)
-    graph = EGraph()
-    program.stated(graph, region)
-    _products(graph, region)
     reading = {first}
     for opaque in region.opaque:
         if any(term is not None and _reads(term, reading) for term in opaque.inputs):
             raise Refused(f"{opaque.equation.primitive.name}: an equation outside the language reads the "
                           "carried state")
-    graph.register(set_(reads(Term.leaf(i64(first)))).to(i64(1)))
     outputs = list(region.outputs)
     if any(output is None for output in outputs):
         raise Refused("a literal output of a carried function")
     roots = [term for term in outputs if term is not None]
-    sequential = Term.bundle(Vec[Term](*(roots[index] for index in carried)))
     emitted = [index for index in range(len(roots)) if index not in carried]
-    others = Term.bundle(Vec[Term](*(roots[index] for index in emitted)) if emitted else Vec[Term].empty())
-    graph.register(sequential, others)
     facts = seq(rules.FACTS.saturate(), CARRYING.saturate())
-    # Its saturation recorded as a region's rewrite is (`program.reported`): the sets it admitted and fired.
-    began, sized = time.perf_counter(), program.node_count(graph)
     admitted = (CARRIED,) if rules.admits(CARRIED) else ()
-    saturated = program.saturate(graph, region, admitted, saturation, facts)
     schedule = cost.fused(cost.target())
     # The extractor oracle where it is on (`Passes.checked`), as every derivation's (`derive._derived`).
     checked = ALGEBRA.value.checked
-    carry_forms, carried_price = program.extracted(graph, sequential, _carry_priced(region, schedule),
-                                                   checked=checked)
-    emit_forms, _ = program.extracted(graph, others, cost.model(region, schedule), checked=checked)
-    # Recorded with its carry's price, its extraction's (each value it shares once): the work that reads the
-    # state in sequence and the rest, a chunk's; the emitted outputs, extracted apart, are none of it.
-    after = carried_price.sequential.value + carried_price.parallel.value
-    kernel_report.record_rewrite(program.reported(graph, sized, saturated, began, after))
+    # Its saturation's rule sets declared once a thread (`program.fresh_graph`).
+    with program.fresh_graph(rules.FACTS, CARRYING, CARRIED.ruleset) as graph:
+        bound = program.stated(graph, region)
+        _products(graph, region)
+        state_leaf = Term.leaf(i64(first))
+        sequential = Term.bundle(Vec[Term](*(bound.get(terms.key(roots[index]), roots[index])
+                                             for index in carried)))
+        others = Term.bundle(Vec[Term](*(bound.get(terms.key(roots[index]), roots[index])
+                                         for index in emitted)) if emitted else Vec[Term].empty())
+        graph.register(set_(reads(bound.get(terms.key(state_leaf), state_leaf))).to(i64(1)),
+                       sequential, others)
+        began, sized = time.perf_counter(), program.node_count(graph)
+        saturated = program.saturate(graph, region, admitted, saturation, facts)
+        carry_forms, carried_price = program.extracted(graph, sequential, _carry_priced(region, schedule),
+                                                       checked=checked)
+        emit_forms, _ = program.extracted(graph, others, cost.model(region, schedule), checked=checked)
+        # Recorded with its carry's price, its extraction's (each value it shares once): the work that reads
+        # the state in sequence and the rest, a chunk's; the emitted outputs, extracted apart, are none of it.
+        after = carried_price.sequential.value + carried_price.parallel.value
+        kernel_report.record_rewrite(program.reported(graph, sized, saturated, began, after))
     prepared = list({terms.key(term): term for form in (*carry_forms, *emit_forms)
                      for term in _free(form, reading)}.values())
     # Each prepared value's products named by the forms that read it: an emitted output's a local readout's,
@@ -248,7 +243,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     consts = list(closed.consts)
 
     def operand(term: Term) -> bool:
-        return get_callable_args(term, Term.leaf) is not None
+        return terms.args_of(term, Term.leaf) is not None
 
     def prepare(*values, issue=None):
         leaves = [*consts, None, *values]
@@ -300,7 +295,7 @@ def _products(graph: EGraph, region: terms.Region) -> None:
     plain = (((1,), (0,)), ((), ()))
     transposed = (((0,), (0,)), ((), ()))
     for term, _ in region.shapes:
-        if (args := get_callable_args(term, Term.dot)) is None:
+        if (args := terms.args_of(term, Term.dot)) is None:
             continue
         index = terms.integer(args[2])
         primitive, params = region.params[index]
@@ -314,14 +309,14 @@ def _products(graph: EGraph, region: terms.Region) -> None:
         # The plain product multiplies the transposed one's operands (`terms.Region.products`).
         made = region.interned(primitive, {**params, "dimension_numbers": plain}, region.products.get(index))
         swapped = region.interned(jax.lax.transpose_p, {"permutation": (1, 0)})
-        graph.register(rules.plain(i64(made)), rules.matrix_product(i64(made)),
+        graph.register(rules.plain(i64(made)), set_(rules.matrix_product(i64(made))).to(i64(1)),
                        set_(rules.mode_power(i64(made))).to(i64(slack)),
                        set_(plain_of(i64(index))).to(i64(made)), set_(swap_of(i64(index))).to(i64(swapped)))
 
 
 def _reads(term: Term, reading: set[int]) -> bool:
     """Whether `term` reads one of the `reading` leaves."""
-    return any((args := get_callable_args(sub, Term.leaf)) is not None and terms.integer(args[0])
+    return any((args := terms.args_of(sub, Term.leaf)) is not None and terms.integer(args[0])
                in reading for sub in terms.subterms(term))
 
 
@@ -336,15 +331,14 @@ def _free(form: Term, reading: set[int]) -> list[Term]:
         term, ready = pending.pop()
         named = terms.key(term)
         if ready:
-            leaf = get_callable_args(term, Term.leaf)
+            leaf = terms.args_of(term, Term.leaf)
             reads[named] = (leaf is not None and terms.integer(leaf[0]) in reading) or any(
                 reads[terms.key(operand)] for operand in operands[named])
             continue
         if named in operands:
             continue
-        operands[named] = [arg for constructor in terms.LANGUAGE
-                           if (args := get_callable_args(term, constructor)) is not None
-                           for arg in args if isinstance(arg, Term)]
+        operands[named] = [arg for arg in terms.args_of(term, terms.LANGUAGE_REFS) or ()
+                           if isinstance(arg, Term)]
         pending.append((term, True))
         pending.extend((operand, False) for operand in operands[named])
     found: dict[Hashable, Term] = {}
@@ -356,6 +350,6 @@ def _free(form: Term, reading: set[int]) -> list[Term]:
         walked.add(named)
         if reads[named]:
             below.extend(reversed(operands[named]))
-        elif get_callable_args(term, Term.literal) is None:
+        elif terms.args_of(term, Term.literal) is None:
             found.setdefault(named, term)
     return list(found.values())

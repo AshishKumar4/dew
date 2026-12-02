@@ -93,6 +93,7 @@ from dew.nn.protocols import (
     CrossAttending,
     DecoderTraining,
     ForkedCalls,
+    Generating,
     Lacks,
     LayerStates,
     Looped,
@@ -169,9 +170,17 @@ class IndexerTraining:
       selected keys alone trains the indexer, whose inputs are detached so that
       neither loss reaches the other's weights.
 
-    `weight` scales the KL term (MaxText's `indexer_loss_scaling_factor`). The
-    reference sets the indexer's pace with its learning rate: 1e-3 for the 1000
-    warm-up steps and 7.3e-6 for the sparse stage.
+    `weight` scales the KL term (MaxText's `indexer_loss_scaling_factor`), the KL
+    per counted query, which the loss adds beside the cross entropy per counted
+    target, each over its own count (row 13705). The reference sets the
+    indexer's pace with its learning rate: 1e-3 for the 1000 warm-up steps and
+    7.3e-6 for the sparse stage.
+
+    MSA's index branch (block-selected attention, `selection="msa"`, arXiv
+    2606.13392) trains in the sparse phase alone, by the same KL over the
+    tokens it selected, its main branch the detached target
+    (`block_sparse.msa_query_kls`, the paper's auxiliary loss); `weight` is that
+    loss's coefficient. It has no dense warm-up.
     """
 
     phase: Literal["warmup", "sparse"]
@@ -192,12 +201,17 @@ def _check_reads(model: nn.Module) -> None:
     """Refuse a model next-token scoring cannot read.
 
     A state may see only the tokens up to its own, so a model that says its
-    states attend both ways (`TokenModel`) is refused. The loss scores the
+    states attend both ways (`TokenModel`) is refused, and so is a loop whose
+    row's exit pools its tokens (`Loop.exit_by='row'`). The loss scores the
     final states through the head (`chunked.reads_states`), or else the
     logits a model gives from its tokens (`Logits`).
     """
     if isinstance(model, TokenModel) and not model.causal:
         raise Lacks("causal", "LMObjective requires a causal model for next-token likelihoods")
+    loop = model.loop if isinstance(model, Looped) else None
+    if loop is not None and loop.exit_gate and loop.exit_by == "row":
+        raise ValueError("a row's exit pools its later tokens into its earlier tokens' passes, and an LM "
+                         "scores each token causally: exit by token (Loop.exit_by='token')")
     refuse_without_logits(model, "LMObjective")
 
 
@@ -243,8 +257,8 @@ def _check_indexer(model: nn.Module, indexer: IndexerTraining,
     mixers = model.indexed_mixers if isinstance(model, DecoderTraining) else ()
     if not mixers:
         raise ValueError(
-            "indexer training needs an mla mixer with the indexer's "
-            "index_n_heads and index_head_dim")
+            "indexer training needs a mixer that carries an indexer: an mla mixer with the indexer's "
+            "index_n_heads and index_head_dim, or block-selected attention by MSA's selection")
     sparse = {mixer.sparse for mixer in mixers}
     if indexer.phase == "warmup" and sparse != {False}:
         raise ValueError(
@@ -465,9 +479,8 @@ the level moved (`CARRIED`)."""
 class _Scored(NamedTuple):
     """One scoring of a batch (`LMObjective._scored_loss`): the loss's statistics and reports, the
     token scores they came from, and each token's share of the prediction's total, `[B, seq_len]`,
-    before its row's weight: its counted cross entropy and z-loss, the prediction depths' terms at
-    the position that predicts them and the indexer's KL at its query, each weighted as the total
-    weighs it."""
+    before its row's weight: its counted cross entropy and z-loss and the prediction depths' terms at
+    the position that predicts them, each weighted as the total weighs it."""
 
     statistics: Ratio | RoutedStatistics
     aux: Aux[Variables]
@@ -1343,6 +1356,14 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 f"{self.context}-token context of the objective's seq_len and the model's max_seq_len")
         return tokens[:, :-finals], tokens[:, 1:]
 
+    def preview_refusal(self) -> str | None:
+        """The model's generation refusal (`generation_refusal`, a block-sparse selection reading a row's own
+        tokens uncached) where the preview samples (`samples`, a token budget), None otherwise."""
+        settings = self.samples
+        if settings is None or settings.max_new_tokens <= 0:
+            return None
+        return self.model.generation_refusal() if isinstance(self.model, Generating) else None
+
     def preview(self, params, batch, step: Step, *, scored=None):
         """Sample the configured prompt once, then decode only on process zero.
 
@@ -1387,14 +1408,15 @@ class LMObjective(TokenScorer):
     `head_tile` is the head's backward tile (`chunked_cross_entropy`'s
     `tile`), or 'whole' or 'tiled'. None, the default, is 'whole' on an
     objective that keeps the whole logits (`keeps_whole_logits`) and
-    the generation's tile on one that does not. Whole logits are the
-    fastest head where they fit: on one A100, a Qwen3-0.6B step at 4 x 1024
-    tokens took 142 ms against 163 ms tiled, at the cost of 5.3 GiB more
-    peak memory. A trainer whose compiled step does not fit the devices
-    moves it to the generation's tile (`chunked.chunked_tile`) before it
-    recomputes any block. A pass with no backward (evaluation, scoring)
-    runs the tiled forward either way, so it never holds the logits
-    whole.
+    the generation's tile on one that does not. Whole logits save the
+    backward's recomputation at the cost of their memory: on one A100, a
+    Qwen3-0.6B step at 4 x 1024 tokens took 142 ms against 163 ms tiled, at
+    5.3 GiB more peak memory, where an RTX 4080's step at 4096 tokens ran
+    faster tiled under XLA's Triton GEMM fusions (`chunked_cross_entropy`).
+    A trainer whose compiled step does not fit the devices moves it to the
+    generation's tile (`chunked.chunked_tile`) before it recomputes any block.
+    A pass with no backward (evaluation, scoring) runs the tiled forward
+    either way, so it never holds the logits whole.
 
     `head_chunks` is the number of vocabulary slices a tiled head scores in.
     Four slices cost 2.2% of the step and save 1.2 GiB of peak memory at
@@ -1722,17 +1744,18 @@ class LMObjective(TokenScorer):
 
     def fuses_head(self) -> bool:
         """The training loss takes a tiled head's gradient in its forward (`token_scores`' `z_loss`),
-        outside an indexer's warm-up, which scores no head."""
-        return not self._warmup
+        outside an indexer's warm-up, which scores no head, and where it reads no looped decoder's passes
+        apart (`_reads_exits`: their per-token terms the unfused head's), as `loss` decides it."""
+        return not self._warmup and not self._reads_exits(self.model)
 
     def scored_units(self, variables: Variables, batch: Batch,
                      step: Step) -> tuple[Ratio | RoutedStatistics, jax.Array] | None:
         """The loss's statistics, scored as `loss` scores them (its mode, its draws, its configured
         terms), with each token's share of the prediction's total, `[B, seq_len]`: its counted cross
-        entropy and z-loss, the prediction depths' terms at the position that predicts them, and the
-        indexer's KL at its query, each weighted as the total weighs it. The router terms of a routed
-        decoder are statistics of their own. None in an indexer's warm-up, whose KL is no token's
-        prediction: its whole statistics credit every unit."""
+        entropy and z-loss and the prediction depths' terms at the position that predicts them, each
+        weighted as the total weighs it. The router terms of a routed decoder and an indexer's KL are
+        statistics of their own mass (`RoutedStatistics`). None in an indexer's warm-up, whose KL is no
+        token's prediction: its whole statistics credit every unit."""
         if self._warmup:
             return None
         scored = self._scored_loss(variables, batch, step, train=step.training)
@@ -1853,19 +1876,16 @@ class LMObjective(TokenScorer):
                 shares(depth_losses, depth_weights) for depth_losses, depth_weights, _ in depths)
             reported["mtp_ce"] = Ratio(mtp_total, mass)
             prediction = Ratio(prediction.total + self.mtp_weight * mtp_total, mass)
+        indexed = None
         if self.indexer is not None:
-            # The KL shares the cross entropy's denominator, as the depths
-            # do, so one Ratio carries the step: the queries counted differ
-            # from the targets only by the documents' last tokens. The
-            # report is the KL per counted query, the paper's quantity.
+            # The KL per counted query, the paper's quantity, which the loss weighs by its own count: the
+            # queries a step reads, every real token's, not the targets its role counts (row 13705: one
+            # assistant target among a hundred queries weighed the KL a hundredfold). A term of its own
+            # mass, beside the prediction (`RoutedStatistics.auxiliary`), no token's share of it (`units`).
             assert kls is not None, "an indexer's scores hold its KL"
             total, queries = self._indexer_term(kls, prepared, batch)
-            counted = _indexer_kls(kls)
-            kl_queries = self._query_weights(prepared, width)
-            units = units + self.indexer.weight / len(counted) * sum(
-                shares(kl, kl_queries[:, :kl.shape[1]]) for kl in counted)
             reported["indexer_kl"] = Ratio(total, queries)
-            prediction = Ratio(prediction.total + self.indexer.weight * total, mass)
+            indexed = Ratio(self.indexer.weight * total, queries)
         statistics: Ratio | RoutedStatistics = prediction
         effects = None
         if balance is not None:
@@ -1874,6 +1894,9 @@ class LMObjective(TokenScorer):
             statistics, effects, metrics = balance.compose(
                 params, prediction, routing or {}, batch, queries, prepared.token_fields)
             reported.update(metrics)
+        if indexed is not None:
+            statistics = (RoutedStatistics(statistics, auxiliary=(indexed,)) if isinstance(statistics, Ratio)
+                          else dataclasses.replace(statistics, auxiliary=(*statistics.auxiliary, indexed)))
         if scores.moved is not None:
             # What a carried level moved (a run that carries it, `Adapted.moved`), beside the router counts,
             # which an update sums and carries on.

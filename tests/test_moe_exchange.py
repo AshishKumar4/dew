@@ -140,7 +140,9 @@ def test_a_config_built_runs_step_exchanges_on_an_expert_mesh_by_default(tmp_pat
 
     run = lm(tmp_path, drawn=False)
     fields = {**run.model.fields, "mixture": {"experts": 8, "top_k": 2, "expert_features": 16}}
-    run = dataclasses.replace(run, model=dataclasses.replace(run.model, fields=fields))
+    run = dataclasses.replace(run, model=dataclasses.replace(run.model,
+                                                             bound=functools.partial(
+                                                                 run.model.member, **fields)))
     with pytest.raises(Lowered) as lowered:
         trained(run, tmp_path, "lowered", lowering=LowerFor("sm90"),
                 trainer={"mesh": MeshSpec(expert=expert, fsdp=8 // expert)})
@@ -368,8 +370,20 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, spec):
                     seeds=CAPACITY_SEEDS, truth_fn=as_given(truth))
 
 
+def test_the_exchanges_route_bound_refuses_a_route_two_ulps_off():
+    """The two-process check's bound on the input's bfloat16 cotangent (`routes_rounded_bound`: a rounding a
+    route on the wire and each side's one rounding of the sum) holds a route's one rounding and refuses its
+    cotangent moved two of its ulps: one route of 1 + 2**-7 beside a zero one."""
+    from moe_exchange_worker import routes_rounded_bound
+
+    route = 1.0 + 2.0 ** -7
+    bound = routes_rounded_bound(np.asarray([[route], [0.0]]), 2.0 ** -8)
+    assert 2.0 ** -8 * route <= bound[0]
+    assert bound[0] < 2 * 2.0 ** -7
+
+
 def test_exchange_collectives_work_across_two_real_processes(tmp_path):
-    assert_exchange_across_processes(Path(__file__).with_name('moe_exchange_worker.py'), tmp_path, 3e-5)
+    assert_exchange_across_processes(Path(__file__).with_name('moe_exchange_worker.py'), tmp_path, 1.0)
 
 
 @pytest.mark.mesh(devices=4)

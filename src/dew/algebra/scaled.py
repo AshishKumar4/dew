@@ -25,9 +25,10 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import importlib
 import math
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 
 import jax
@@ -43,6 +44,7 @@ from dew.nn import float_bits
 from dew.nn.derivatives import contracted
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import correctly_rounded_divide, power2, two_product, two_sum
+from dew.nn.programs import register_entrywise
 from dew.nn.sharding import varied_alike, varying as sharding_varying  # the union; `varying` types by it
 
 
@@ -182,23 +184,36 @@ MADE: dict[core.Primitive, tuple[Callable, bool]] = {}
 """Every operation of the construct's own (`primitive`), the law's in `dew.algebra.means` among them: its
 value, the function its default lowering runs, and whether it returns several values, by the primitive,
 so a lowering of a launch that runs the construct's functions (a kernel template's) holds each as it is
-made."""
+made. Read whole through `made`."""
 _TRITON_REGISTERED: set[core.Primitive] = set()
 
 
+def made() -> Mapping[core.Primitive, tuple[Callable, bool]]:
+    """Every operation of the construct's own (`MADE`), whatever the process has imported: each module making
+    one (`means`' merge, `ratios`' ratio) imported first. A kernel registers their lowerings from it at its
+    first launch (`dew.nn.kernels.launches`), every one a later kernel reaches among them, so no registry a
+    lowering is keyed by changes once a kernel has lowered (the Pallas Mosaic GPU lowering cache's identity,
+    made again and read by thread timing where a rule was registered at a later launch: row 13752)."""
+    # The modules making the construct's operations beside this one, each as it is imported.
+    importlib.import_module("dew.algebra.means")
+    importlib.import_module("dew.algebra.ratios")
+    return MADE
+
+
 def triton_lowerings() -> None:
-    """Register Pallas Triton lowerings for every primitive in `MADE` not yet registered (row 9794).
-    Called lazily on Pallas launch (`dew.nn.kernels.launches.pallas_call`) so importing `scaled` loads no
-    Pallas Triton lowering machinery."""
-    if len(_TRITON_REGISTERED) == len(MADE):
+    """Register Pallas Triton lowerings for every primitive of the construct (`made`) not yet registered (row
+    9794). Called lazily on Pallas launch (`dew.nn.kernels.launches.pallas_call`) so importing `scaled` loads
+    no Pallas Triton lowering machinery."""
+    operations = made()
+    if len(_TRITON_REGISTERED) == len(operations):
         return
     from jax._src.pallas.triton import lowering as triton_lowering
 
-    for made, (value, several) in MADE.items():
-        if made not in _TRITON_REGISTERED:
-            triton_lowering.register_lowering(made)(triton_lowering.lower_fun(value,
-                                                                              multiple_results=several))
-            _TRITON_REGISTERED.add(made)
+    for operation, (value, several) in operations.items():
+        if operation not in _TRITON_REGISTERED:
+            triton_lowering.register_lowering(operation)(triton_lowering.lower_fun(value,
+                                                                                   multiple_results=several))
+            _TRITON_REGISTERED.add(operation)
 
 
 def _alike(value: Callable) -> Callable:
@@ -210,7 +225,12 @@ def _alike(value: Callable) -> Callable:
     manual axes to match"); outside one, every operand varies along none, and nothing changes. The union is
     `dew.nn.sharding`'s, as every value's that varies alike (`varied_alike`, row 10571)."""
     def computed(*operands, **params):
-        return value(*varied_alike(operands), **params)
+        held = varied_alike(operands)
+        # Lowering is deferred past a caller's local x64 context; the staged operand types still hold it.
+        if not jax.config.x64_enabled and any(x.dtype == jnp.float64 for x in held):
+            with jax.enable_x64():
+                return value(*held, **params)
+        return value(*held, **params)
     return computed
 
 
@@ -222,18 +242,18 @@ def primitive(name: str, value: Callable, typed: Callable, batched: Callable | N
     named), returning `several` values; a derivative and a transpose, where it has them, registered beside
     it (`ratios.ratio_p`). Its parameters are values, held at bind (`_Primitive`); it is recorded with its
     value (`MADE`)."""
-    made = _Primitive(name)
-    made.multiple_results = several
-    made.def_impl(partial(dispatch.apply_primitive, made))
-    made.def_abstract_eval(typed)
-    mlir.register_lowering(made, mlir.lower_fun(_alike(value), multiple_results=several))
+    operation = _Primitive(name)
+    operation.multiple_results = several
+    operation.def_impl(partial(dispatch.apply_primitive, operation))
+    operation.def_abstract_eval(typed)
+    mlir.register_lowering(operation, mlir.lower_fun(_alike(value), multiple_results=several))
     if batched is None:
-        batching.defbroadcasting(made)
-        made.elementwise = True
+        batching.defbroadcasting(operation)
+        register_entrywise(operation)
     else:
-        batching.primitive_batchers[made] = batched
-    MADE[made] = (value, several)
-    return made
+        batching.primitive_batchers[operation] = batched
+    MADE[operation] = (value, several)
+    return operation
 
 
 def along_axis(bound: Callable[..., core.Primitive]) -> Callable:
@@ -285,19 +305,24 @@ def normalized(significand: jax.Array, exponent: jax.Array, reach: int) -> Scale
 
 
 def base2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`x log2(e)`, a natural exponent's base-2 one, as its rounded value and its residual, exact together:
-    the constant split into two floats of `x`'s format, the larger normalized first so a tiny `x`'s
-    residual stays normal, and its product with `x` split exactly (`two_product`: float32's over truncated
-    halves, which no contraction into a fused multiply-add changes and no large `x` overflows; float64's by
-    Dekker's splitter, past which no float32 value's difference reaches). The residual's product is rounded
-    apart from its sum (`lax.optimization_barrier`), so no compiler's contraction into a fused multiply-add
-    moves it with the fusion it lands in."""
-    factor, power = np.frexp(math.log2(math.e))
-    x = x * np.asarray(2.0 ** int(power), x.dtype)
+    """Convert a natural exponent to base two with a separate rounding residual.
+
+    Split half of log2(e) into two words and apply the factor of two to the input, unless it is in
+    the top binade. In that binade apply it to the two output words instead: doubling the input
+    there can overflow even when the product fits. A nonfinite leading word has no residual.
+    """
+    factor = math.log2(math.e) / 2
     high = np.asarray(factor, x.dtype)
     low = np.asarray(factor - float(high), x.dtype)
-    rounded, error = two_product(x, high, bit_split=x.dtype == jnp.float32)
-    return rounded, error + lax.optimization_barrier(x * low)
+    magnitude = jnp.abs(x)
+    finite = magnitude < np.inf
+    top = magnitude >= 2.0 ** (jnp.finfo(x.dtype).maxexp - 1)
+    scale = jnp.where(top, np.asarray(2, x.dtype), np.asarray(1, x.dtype))
+    operand = jnp.where(finite, x, 0) * jnp.where(top, np.asarray(1, x.dtype), np.asarray(2, x.dtype))
+    rounded, error = two_product(operand, high, bit_split=x.dtype in (jnp.float32, jnp.float64))
+    residual = error + lax.optimization_barrier(operand * low)
+    head = jnp.where(finite, rounded * scale, x)
+    return head, jnp.where(jnp.abs(head) < np.inf, residual * scale, 0)
 
 
 def one_like(x: jax.Array) -> Scaled:

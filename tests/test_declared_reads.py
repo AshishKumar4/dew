@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pickle
+import shutil
 import tarfile
 import tempfile
 import threading
@@ -354,11 +355,20 @@ def test_an_indexed_reader_holds_the_declared_file_it_checked(tmp_path):
         holding[1]
 
 
-def test_a_hub_export_read_by_its_branch_reads_every_file_at_the_commit_it_named(monkeypatch, tmp_path):
-    """An export on a Hub repository read by its branch is read at the commit the branch named as its
-    manifest was read, each file it lists at that commit (a Hub file at a commit is one version by its
-    URL): the branch moved on since, to a commit whose files hold other records, the source reads the
-    records its manifest listed, from the files it listed."""
+@pytest.mark.parametrize(("scheme", "transport"), [
+    ("hf", ""), ("hf", "simplecache::"), ("privatehub", ""), ("privatehub", "simplecache::"), ("", "")],
+    ids=["the hub", "the hub through a transport cache", "a named hub profile",
+         "a named hub profile through a transport cache", "the hub its options name"])
+def test_a_hub_export_read_by_its_branch_reads_every_file_at_the_commit_it_named(monkeypatch, tmp_path,
+                                                                              transport, scheme):
+    """An export on a Hub repository read by its branch, directly or through a transport cache over the Hub
+    (`simplecache::hf://`), is read at the commit the branch named as its manifest was read, each file it
+    lists at that commit (a Hub file at a commit is one version by its URL): the branch moved on since, to a
+    commit whose files hold other records, the source reads the records its manifest listed, from the files
+    it listed (row 13554: through a cache, its files were read at the moved branch), through the Hub
+    filesystem its URL names, a named profile's (`privatehub://`, its credential its own) as the Hub's
+    own (row 13709: its files were reopened through the plain Hub, which holds no credential of it), and a
+    path its storage options name the Hub of (`protocol`) as a path still."""
     from types import SimpleNamespace
 
     from huggingface_hub import HfApi, HfFileSystem, parse_hf_uri
@@ -395,11 +405,33 @@ def test_a_hub_export_read_by_its_branch_reads_every_file_at_the_commit_it_named
         def _open(self, path, mode="rb", **options):
             return open(self._local(path), mode)
 
+        def get_file(self, rpath, lpath, **options):
+            # A transport cache fetches a file whole (`simplecache`), which the Hub's own fetches over HTTP.
+            shutil.copyfile(self._local(rpath), lpath)
+
+    class Unreadable(LocalHub):
+        """The Hub filesystem a named profile's files would be read through without the profile's
+        credential."""
+
+        def _local(self, path) -> Path:
+            raise PermissionError(f"no credential reads {path}")
+
+    class Profiled(LocalHub):
+        """A named Hub profile, as `dew.data.storage` registers one over the Hub's filesystem."""
+
+        protocol = ("privatehub", "hf")
+
     monkeypatch.setattr(HfApi, "repo_info", lambda self, repo_id, repo_type=None, revision=None, **options:
                         SimpleNamespace(sha=branch.get(revision or "main", revision)))
     # The real Hub's filesystem again once the test ends.
-    monkeypatch.setitem(importlib.import_module("fsspec.registry")._registry, "hf", LocalHub)
-    source = Files("hf://datasets/owner/data@main/export", format="parquet")
+    registry = importlib.import_module("fsspec.registry")._registry
+    monkeypatch.setitem(registry, "hf", Unreadable if scheme == "privatehub" else LocalHub)
+    if scheme:
+        monkeypatch.setitem(registry, scheme, LocalHub if scheme == "hf" else Profiled)
+    options = {"simplecache": {"cache_storage": str(tmp_path / "cache")}} if transport else (
+        None if scheme else {"protocol": "hf"})
+    url = f"{transport}{scheme}{'://' * bool(scheme)}datasets/owner/data@main/export"
+    source = Files(url, format="parquet", storage_options=options)
     # Its manifest read, none of its files yet, as a run's identity is taken before its reads.
     assert source.committed is not None
     branch["main"] = "1" * 40

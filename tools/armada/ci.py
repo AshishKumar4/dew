@@ -144,6 +144,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Container, Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -197,6 +198,8 @@ fold = _loaded(HERE / "fold.py")
 command_line = _loaded(HERE / "arguments.py")
 row, parsed_row, row_place, key_parts = rows.row, rows.parsed_row, rows.row_place, rows.key_parts
 grouped_rows = rows.grouped_rows
+# How a plan hands a task the rows it kept (run_keys.py's `kept_token`, `kept_tasks`, `kept_of`).
+kept_token, kept_tasks, kept_of = run_keys.kept_token, run_keys.kept_tasks, run_keys.kept_of
 # The test cache's records (records.py), by the names this file and its tests read them.
 (store, record_key, green_key, main_key, baseline_key, epoch_key, Unread, UNREAD, epoch, begun, standing,
  recorded, record_of, written, listed, CACHE_PREFIX, RECORD_TRIES, epochs_of, EPOCH_SECONDS, MAINLINE,
@@ -335,7 +338,16 @@ def environment_files() -> list[str]:
 
 
 def shared(python: str, locks: tuple[str, ...] = ()) -> str:
-    """The hash of what every test file's run shares: `python`, the `SHARED` files, `locks` beside the
+    """The hash of what every test file's run shares (`shared_parts`), its parts' digests kept by it
+    (`run_keys.SHARED_PARTS`) for the records its tasks write."""
+    parts = shared_parts(python, locks)
+    common = run_keys.hashed("", parts)
+    run_keys.SHARED_PARTS[common] = run_keys.part_digests(parts)
+    return common
+
+
+def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, bytes]]:
+    """What every test file's run shares, each part named: `python`, the `SHARED` files, `locks` beside the
     environment's own (a GPU lane's every lock, `lane_inputs`; a CPU task's lock is its environment's),
     .armada.json's parts a test process sees (`armada_seen`), and the names of tests/'s conftest.py and
     __init__.py files and of src/'s own entries, whose arrival can change what an import finds (a conftest.py
@@ -346,40 +358,47 @@ def shared(python: str, locks: tuple[str, ...] = ()) -> str:
     file's, and a fixture is its openers', listers' and probers' (executed.py's `Opens`, followed.py's
     `PROBES`): so a train that loses a head runs again only what that head's files reached (owner, 2026-10-27:
     8 fixtures changed reran all 485 tasks of train 222's second round)."""
-    digest = hashlib.sha256(python.encode())
+    parts = [("python", python.encode())]
     # A conftest.py, which pytest loads by its path for every test beside and below it, and a package's
     # __init__.py; a helper module is the input of each run that imported a module of its name, which it
     # would shadow (followed.py's `shadowing`, digests.py's `looked_up`), so a helper of a new name reruns
     # no file (owner, 2026-10-29: train 315's one new helper under tests/ reran all 2490 tasks).
-    for path in sorted(Path("tests").rglob("*.py")):
-        if "__pycache__" not in path.parts and path.name in ("conftest.py", "__init__.py"):
-            digest.update(str(path).encode())
+    parts.append(("tests' conftest.py and __init__.py names", b"".join(
+        str(path).encode() for path in sorted(Path("tests").rglob("*.py"))
+        if "__pycache__" not in path.parts and path.name in ("conftest.py", "__init__.py"))))
     # The names of every data file under tests/ but its fixtures, and of every package's data: an existence
     # probe a library makes at import, before the recorder starts, is no record's. A fixture is its openers',
     # listers' and probers' alone, as a run records every probe it makes (followed.py's `PROBES`;
     # 2026-10-29: train 277 reused 2 of 1967 rows once a head added fixtures). A build's output and a fetched
     # payload, which a planner's checkout lacks, are not named: they are their build's and their manifest's
     # (`digests.built`, fetched_fixtures' `manifest`, `digests.contents`), whose names are.
-    for root in ("tests", "src"):
-        for path in sorted(Path(root).rglob("*")):
-            if (path.is_file() and path.suffix != ".py" and not digests.built(path) and path != session.CUTS
-                    and digests.FIXTURES not in path.parents
-                    and not digests.fetched.manifest(path).is_file()):
-                digest.update(b"fixture:" + str(path).encode())
+    parts.append(("data file names", b"".join(
+        b"fixture:" + str(path).encode()
+        for root in ("tests", "src") for path in sorted(Path(root).rglob("*"))
+        if (path.is_file() and path.suffix != ".py" and not digests.built(path) and path != session.CUTS
+            and digests.FIXTURES not in path.parents and not digests.fetched.manifest(path).is_file()))))
     armada = Path(".armada.json")
-    digest.update(armada_seen(armada.read_text() if armada.is_file() else None).encode())
-    for name in sorted({*SHARED, *locks, *environment_files(), "src"}):
-        digest.update(name.encode() + (code_of(name) if name.endswith(".py") else digests.contents(name)))
-    return digest.hexdigest()
+    parts.append((".armada.json", armada_seen(armada.read_text() if armada.is_file() else None).encode()))
+    parts += [(name, name.encode() + (code_of(name) if name.endswith(".py") else digests.contents(name)))
+              for name in sorted({*SHARED, *locks, *environment_files(), "src"})]
+    return parts
 
 
 def lane_inputs(python: str) -> str:
     """The hash of what a GPU lane's file shares (`gpu_lane`): what every test file's run shares (`shared`),
     and this file and prepares.py, which set the environment (a user's process's, `VARIANTS`), share and
-    deadline each file runs under on a GPU, where a CPU task's are the session's."""
+    deadline each file runs under on a GPU, where a CPU task's are the session's; and, under a tier's word
+    (`tier_wire.GPU_TIER`, its caller's), that its files run their gpu-marked tests alone, so a submitted
+    job's run of every test it names is never a tier's row of the same file, nor a tier's a job's."""
     locks = tuple(map(str, Path("locks").glob("*.txt")))
     own = code_of(__file__).hex() + code_of(str(HERE / "prepares.py")).hex()
-    return hashlib.sha256((shared(python, locks) + own).encode()).hexdigest()
+    if os.environ.get(tier_wire().GPU_TIER) == "1":
+        own += "\0gpu-marked"
+    common = shared(python, locks)
+    lane = hashlib.sha256((common + own).encode()).hexdigest()
+    run_keys.SHARED_PARTS[lane] = {**run_keys.SHARED_PARTS[common],
+                                   "the GPU lane's own": hashlib.sha256(own.encode()).hexdigest()[:16]}
+    return lane
 
 
 READ_TOKEN = "DEW_XLA_CACHE_READ_TOKEN"
@@ -398,8 +417,10 @@ def pinned_classes() -> list[str]:
             ([cpu] if isinstance(cpu, dict) else cpu or [])]
 
 
-def reusable(python: str, rows: list[tuple[str, str]], common: str,
-             missed: dict[str, int]) -> dict[tuple[str, str], str]:
+def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
+             changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
+             alone: dict[str, float] | None = None,
+             candidates: dict[tuple[str, str], str] | None = None) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
     which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
@@ -411,7 +432,9 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str,
     can hide it (2026-10-30: a kept task found 23 of its 259 files and ran the rest). None where the plan
     has no token or no class (the maintainer, 2026-10-28: a lane run with most files unchanged booted a
     container a task; 2026-10-29: the suite pinned to 25/17 and 26/17). Why each other row was not,
-    counted in `missed` (`green_record`'s word)."""
+    counted in `missed` (`green_record`'s word); and, where `changed` is given, what changed for it since its
+    last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
+    (`weights`, a row's planned seconds, one where none is given)."""
     token, held = os.environ.get(READ_TOKEN), pinned_classes()
     if not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
         return {}
@@ -419,11 +442,13 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str,
     reading = run_keys.Reading()
 
     misses: dict[tuple[str, str], list[str]] = {}
+    changes: dict[tuple[str, str], list[list[str]]] = {}
+    probes: dict[tuple[str, str], list[dict[str, str]]] = {}
     def hit(each_row: tuple[str, str]) -> str | None:
         name, group = each_row
         for each in held:
-            found = green_record(python, name, group, common, token, [each], reading,
-                                 misses.setdefault(each_row, []))
+            found = green_record(python, name, group, common, token, [each], reading, misses.setdefault(
+                each_row, []), changes.setdefault(each_row, []), probes.setdefault(each_row, []))
             # Kept only where its green run is kept by its key, as the task reads it.
             if found is not None and recorded(
                     green_key(python, row(python, name, group), each, found[0]["key"]), token) is not None:
@@ -435,6 +460,12 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str,
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         found = {each: kept for each, kept in zip(rows, pool.map(hit, rows), strict=True) if kept}
     missed.update(Counter(misses[e][0] for e in rows if e not in found))
+    if changed is not None:
+        unkept = [each for each in rows if each not in found]
+        run_keys.tally_changes(unkept, changes, weights or {}, changed, alone)
+        print(*run_keys.probe_misses(python, unkept, probes), sep="", end="", file=sys.stderr)
+        if candidates is not None and held:
+            candidates.update(run_keys.limit_candidates(unkept, changes, held[0]))
     return found
 
 
@@ -457,58 +488,10 @@ def eager_sites(python: str, sites: Sequence[tuple[str, str]]) -> set[tuple[str,
         return {site for site, later in zip(sites, pool.map(needed, sites), strict=True) if later}
 
 
-def kept_token(name: str, group: str, at: str) -> str:
-    """The token of file `name`'s row in `group` ("" for the whole file), kept where `at` says
-    (`session.KEPT_AT`)."""
-    return f"{name}{session.GROUP_AT + group if group else ''}{session.KEPT_AT}{at}"
-
-
-KEPT_BYTES = 64 * 1024
-"""The most bytes of tokens and row names a kept task holds: its entry travels whole as one environment
-string (armada's ARMADA_ITEM) and its tokens as one argument (--tests), each of which Linux starts no process
-with past 131,071 bytes (MAX_ARG_STRLEN); half of that, for the entry's other fields (2026-10-31: main
-de315f9a05's kept rows were one task, whose 149,515-byte argument started none)."""
-
-
-def kept_tasks(python: str, found: Mapping[tuple[str, str], str],
-               target: float) -> list[list[tuple[str, str]]]:
-    """The rows `found` kept (`reusable`), in tasks of at most the target's lookups, a lookup a row in
-    seconds, so no kept task outlasts the rest of the run, and at most `KEPT_BYTES` of their tokens and
-    names."""
-    tasks: list[list[tuple[str, str]]] = []
-    held: list[tuple[str, str]] = []
-    size = 0
-    for name, group in sorted(found):
-        # Its token, its row's name, and the JSON quotes and separators around them.
-        cost = len(f"{kept_token(name, group, found[(name, group)])} {row(python, name, group)}".encode()) + 6
-        if held and (len(held) >= max(int(target), 1) or size + cost > KEPT_BYTES):
-            tasks.append(held)
-            held, size = [], 0
-        held.append((name, group))
-        size += cost
-    return tasks + ([held] if held else [])
-
-
-def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
-    """A task's `tests`, each a file's name, or a kept row's token, its file's name with its group where
-    it has one and where its green run is kept (`session.KEPT_AT`): the files the task runs whole, those
-    kept among them, and each kept row's class and key by its file and group."""
-    names, kept = [], {}
-    for test in tests:
-        # Where its green run is kept follows the last mark: a row's group may hold one of its own (a process
-        # variant's, `varied`).
-        at_row, _, at = test.rpartition(session.KEPT_AT) if session.KEPT_AT in test else (test, "", "")
-        name, _, group = at_row.partition(session.GROUP_AT)
-        if not group:
-            names.append(name)
-        if at:
-            held, _, key = at.partition(":")
-            kept[(name, group)] = (held, key)
-    return names, kept
-
-
 def green_record(python: str, name: str, split: str, common: str, token: str, classes: list[str],
-                 reading: "Reading | None", why: list[str]) -> tuple[dict, str] | None:
+                 reading: "Reading | None", why: list[str],
+                 changed: list[list[str]] | None = None,
+                 probed: list[dict] | None = None) -> tuple[dict, str] | None:
     """The record of test file `name`'s row (in `split`'s group) that ran green on exactly these inputs on one
     of `classes`, the first found, with its class; else None. The plan (`reusable`) and a task (`reused`) read
     it alike, from one reading of the inputs (`Reading`). A row's key hashes the inputs its run executed, so
@@ -519,7 +502,10 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
     2026-11-14: a walk over each row's earlier sets found it, at about seven reads a row, 139 s of a plan;
     two reads now). A hit is sound: its key equals a green run's only where every input that run executed,
     its units among them, holds here what it held then. A miss says why in `why`, a class at a time
-    (records.py's `MISSED`)."""
+    (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: every one of its
+    key's parts that differ (`run_keys.changed_parts`), or of what every row shares where no run on these
+    shared inputs is found, `shared: ` before its name; and in `probed`, a probe its sole change, both answers
+    stated (`run_keys.probe_miss`)."""
     reading = run_keys.Reading() if reading is None else reading
     place = row(python, name, split)
     for each in classes:
@@ -530,13 +516,30 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
             continue
         if current is None:
             why.append(records.MISSED["shared"])
+            if changed is not None:
+                # What every row shares, and the row's own parts at the same boundary: its last run's executed
+                # set read here against the parts that run kept, so a shared change and an edit of the row's own
+                # files at once name both. Where that run kept neither, its own change is unknown
+                # (`run_keys.UNRECORDED`), and no part is its sole one (Main, train 1562's review: a row file
+                # edited beside constraints.txt was credited to constraints.txt alone).
+                last = recorded(record_key(python, place, each), token) or {}
+                own = ([run_keys.UNRECORDED] if last.get("depends") is None or last.get("parts") is None else
+                       run_keys.changed_parts(last["parts"], run_keys.part_digests(
+                           run_keys.key_parts(name, split, last["depends"], reading))))
+                changed.append(["shared: " + part for part in run_keys.changed_parts(
+                    last.get("shared"), run_keys.SHARED_PARTS.get(common, {}))] + own)
             continue
         found = recorded(record_key(python, place, each, common), token)
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
         # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
         recorded_set = None if found is None else found["depends"]
-        key = None if recorded_set is None else run_keys.cache_key(common, name, split, recorded_set, reading)
+        parts = None if recorded_set is None else run_keys.key_parts(name, split, recorded_set, reading)
+        key = None if parts is None else run_keys.hashed(common, parts)
         why.append(records.missed(found, key, current))
+        if changed is not None and found is not None and why[-1] == records.MISSED["inputs"]:
+            changed.append(run_keys.changed_parts(found.get("parts"), run_keys.part_digests(parts)))
+            if probed is not None and (miss := run_keys.probe_miss(changed[-1], found, parts or [])):
+                probed.append(miss)
         if key is not None:
             if found["key"] is not None and found["key"] == key and standing(found, current):
                 return found, each
@@ -576,7 +579,7 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         return None
     place = row(python, name, split)
-    if kept is not None:
+    if kept is not None and kept[1] != run_keys.LIMIT_ONLY:
         found, current = recorded(green_key(python, place, *kept), token), None
         try:
             current = epoch(python, place, kept[0], common, token)[0]
@@ -908,10 +911,27 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             (name, group) for name, cut in groups.items() for group, _ in cut] + [
             (name, test) for name, held in marked.items() for test in held]
         missed: dict[str, int] = {}
-        found = reusable(python, rows_of, shared(python), missed) if cache != "off" else {}
+        changed: dict[str, float] = {}
+        sole: dict[str, float] = {}
+        weighed = {**{(name, ""): seconds or 0.0 for name, seconds in timed.items() if name not in groups},
+                   **{(name, group): weight for name, cut in groups.items() for group, weight in cut}}
+        candidates: dict[tuple[str, str], str] = {}
+        found = reusable(python, rows_of, shared(python), missed, changed, weighed, sole, candidates) \
+            if cache != "off" else {}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
             reach[python] = (rows_of, found if cache == "on" else None)
-        print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
+        print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}; of those, looked up "
+              f"in kept tasks as an execution limit alone changed: {len(candidates)}", file=sys.stderr)
+        # Those candidates are kept tasks' lookups (`run_keys.limit_candidates`), keyed on their tasks' own.
+        found = {**found, **candidates}
+        # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
+        # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
+        # (Main, 2026-11-30; 2026-12-01: the first part alone blamed what sorts first).
+        for said, seconds_of in (("every changed input", changed), ("the sole changed input", sole)):
+            if seconds_of:
+                ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
+                print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
+                      + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
         # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups.
         tasks: list[tuple[list[tuple[str, str]], float]] = [
             (held, float(len(held))) for held in kept_tasks(python, found, target)]
@@ -1029,7 +1049,7 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
     return sum(own.get(node, 0.0) for node in nodes) + COLD_SECONDS
 
 
-def afforded(python: str, tests: list[str], group: str, kept: Container[str],
+def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple[str, str]],
              left: float) -> tuple[list[str], list[dict]]:
     """Of `tests` a task still has to run, those it runs and the rows of those it does not: a row its plan
     kept (`kept`) that this task did not find (its record replaced since) runs here only where what it costs
@@ -1039,6 +1059,11 @@ def afforded(python: str, tests: list[str], group: str, kept: Container[str],
     another)."""
     fitting, stale_rows, reading = [], [], run_keys.Reading()
     for name in tests:
+        # A lookup candidate not found on this worker's own key (`run_keys.LIMIT_ONLY`) is never run here.
+        if name in kept and kept[name][1] == run_keys.LIMIT_ONLY:
+            stale_rows.append(stale_row(python, name, group,
+                                        f"{KEPT_UNFOUND}an execution limit alone changed"))
+            continue
         cost = stale_cost(name, group, reading)
         if name in kept and cost > left:
             stale_rows.append(stale_row(python, name, group,
@@ -1150,7 +1175,8 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
         spent = "in " + " ".join(left_tests) + (f" ({group})" if group else "")
         part = out.with_name(f"{out.name}.{index}")
         code = max(code, tested(python, left_tests, group, part, left, "off", grace, common, environ,
-                                coverage, written=written))
+                                coverage, written=written,
+                                recycle_at=None if coverage is not None or census else PLAIN_RECYCLE_AT))
         rows += json.loads(part.read_text())["rows"]
         # The next process sees the commit's checkout, not what this one left in it (row 3932's review).
         if later:
@@ -1256,14 +1282,19 @@ def reused_rows(python: str, tests: list[str], group: str, common: str, network:
     return rows
 
 
+SIDECARS = ("lifetime.log", "collected.json", "junit.xml", "unrecorded.json", "pid")
+"""What a task's pytest writes beside its verdict, each `<out>.<sidecar>` (`task_files`): the recorder's log
+(its children's in `<log>.children`), collection's record, pytest's report, the files the durations record
+does not wholly name, and its process id."""
+
+
 def task_files(out: Path) -> tuple[Path, Path, Path, Path, Path]:
     """The files beside a task's verdict `out` that its pytest writes, none left from an earlier run: the
     recorder's log of the process's whole life (lifetime.py), its children's beside it, read once the group
     has exited (`record`); how collection found each file (executed.py); pytest's report; the files the
     durations record does not wholly name (split.py); and its process id, whose stacks are read at its
     deadline (executed.py, `stalls.dumped`)."""
-    log, collection, report, unrecorded, pid = (out.with_name(f"{out.name}.{suffix}") for suffix in (
-        "lifetime.log", "collected.json", "junit.xml", "unrecorded.json", "pid"))
+    log, collection, report, unrecorded, pid = (out.with_name(f"{out.name}.{suffix}") for suffix in SIDECARS)
     for stale in (report, log, collection, unrecorded, pid):
         stale.unlink(missing_ok=True)
     shutil.rmtree(log.with_name(f"{log.name}.children"), ignore_errors=True)
@@ -1339,10 +1370,10 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
             command, {**environment, **capture.variables}, deadline, grace, pid, spy)
     finally:
         stacks = capture.stacks()
-    root, evidence = run_keys.armada_dir("ARMADA_ARTIFACTS", ARTIFACTS), capture.evidence(stacks)
+    root, evidence = run_keys.armada_dir("ARMADA_ARTIFACTS", ARTIFACTS), capture.evidence()
     if expired:
         kept = stalls.kept(root, name, dump, time.time() - (time.monotonic() - began))
-    elif returncode != 0 and (returncode < 0 or "ended by signal" in stacks):
+    elif returncode != 0 and (returncode < 0 or capture.signalled or capture.recorded):
         kept = stalls.kept(root, f"signalled-{name}", f"{output}\n== native stacks\n{stacks}",
                            time.time() - (time.monotonic() - began))
     else:
@@ -1354,10 +1385,11 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
 def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None, cache: str, common: str,
           network: bool, kept: Mapping[str, tuple[str, str]] | None,
           judged: Callable[[list[dict]], list[dict]] | None, deadline: float,
-          reading: "Reading | None" = None, afford: bool = True) -> tuple[list[dict], list[str]]:
+          reading: "Reading | None" = None, afford: bool = True,
+          publish_by: float | None = None) -> tuple[list[dict], list[str]]:
     """`tested`'s rows it need not run (reused, no site's map task; kept, `afforded` where `afford`),
     graded by `judged`, and the tests it must, from `reading`; a reused row named the commit's only as its
-    grade leaves it green."""
+    grade leaves it green, its writes within `publish_by` where one is given (`tested`)."""
     began = time.monotonic()
     named: dict[str, tuple[str, str]] = {}
     rows = ([] if cache == "off" or (site is not None and site["start"] is not None)
@@ -1370,10 +1402,11 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     # A reused row named main's commit's only where the run keeps records (`RECORDS`).
     if (token := os.environ.get("DEW_XLA_CACHE_TOKEN")) and os.environ.get(RECORDS) != "off":
         unnamed = {found["name"] for found in rows if found["name"] in named and found["exitCode"] == 0
-                   and not run_keys.baselined(python, found["name"], named[found["name"]][0], token, found)}
+                   and not run_keys.baselined(python, found["name"], named[found["name"]][0], token, found,
+                                              publish_by)}
         for found in rows:
             if found["name"] in named and found["exitCode"] == 0 and found["name"] not in unnamed:
-                run_keys.named_at_commit(python, found["name"], *named[found["name"]], token)
+                run_keys.named_at_commit(python, found["name"], *named[found["name"]], token, publish_by)
         rows = unbaselined(python, rows, unnamed)
     return rows, tests
 
@@ -1410,18 +1443,31 @@ RECORDS = "DEW_RECORDS"
 and repeated runs wrote each row's records again on keys a train's run holds."""
 
 
+PLAIN_RECYCLE_AT = 4 << 30
+"""The resident bytes past which a task's pytest ends between two tests and runs the rest in a fresh process
+(recycle.py, `ran_in_processes`), a dry prepare's aside (prepares.py's `RECYCLE_AT`): a 10 GiB container
+holds 4 GiB a process kept beside its next test's 5.2 GiB at most (row 13063's cold cases: 3.5 to 5.2 GiB
+each; train 1299's test_contracts_algebra.py#1/5 killed for memory beside its own earlier tests, green
+alone), what it holds after glibc returns its free pages (recycle.py's `trimmed`). A test that needs more is
+marked `fresh_process` (recycle.py's `FRESH`). A row run past a recycle is
+recorded as a blind watch's (`run_keys.record`), so a train runs it again; one that never passes the bound
+is one process's, as before. Coverage's runs are one process each, its data file whole, and the census's,
+whose files' selections a recycle would read as their own."""
+
+
 def ran_in_processes(base: list[str], resumes: bool,
                      environment_of: Callable[[Path | None], dict[str, str]], recycle_at: int | None,
                      root: Path, ends: float, grace: float, files: tuple[Path, Path, Path],
                      named: tuple[str, list[str], str], began: float, aside: Path,
-                     done_before: Mapping[str, float]) -> Processes | None:
+                     done_before: Mapping[str, float], out: Path) -> Processes | None:
     """A task's pytest command (`base`, its set-aside and recycling plugins added), run again in a fresh
     process after each that recycle.py ended past `recycle_at` resident (its files beside the task's
     temporary ones in `root`, never in its checkout, whose writes a row's record weighs), the tests each
-    reported set aside from the next (progress.py's SET_ASIDE file, `aside`); None where its time ran out
-    before its first began. Only a process that ended as recycle.py ends one (pytest's interrupted exit,
-    its report holding the test it ended after) is run past: any other end (a crash after its report, a
-    kill) is the last."""
+    reported set aside from the next (progress.py's SET_ASIDE file, `aside`), each on the commit's checkout,
+    not what the one before it left (`restored`, beside the task's verdict `out`; row 13000); None where its
+    time ran out before its first began. Only a process that ended as recycle.py ends one (pytest's
+    interrupted exit, its report holding the test it ended after) is run past: any other end (a crash after
+    its report, a kill) is the last."""
     report, pid, collection = files
     python, tests, group = named
     # A resuming task's, or a dry prepare's, tests set aside as they pass; a dry prepare's run past a recycle.
@@ -1438,6 +1484,7 @@ def ran_in_processes(base: list[str], resumes: bool,
     last: tuple[int, str, bool, str, set[str] | None, set[str], dict] | None = None
     first_selected: list[str] = []
     recycles = 0
+    before = untracked() if recycle_at is not None else set()
     while True:
         # Each process's own sidecars: none an earlier one left reads as this one's.
         for sidecar in (recycled, report, pid, collection):
@@ -1465,6 +1512,7 @@ def ran_in_processes(base: list[str], resumes: bool,
         earlier += done
         outputs.append(output)
         recycles += 1
+        restored(last[5], before, out)
         aside.write_text(json.dumps(sorted({*done_before, *(grading.node_of(case) for case in earlier)})))
         environment = {**environment, recycle.CONTINUES: "1"}
     # Its last's result, its output every process's.
@@ -1474,7 +1522,8 @@ def ran_in_processes(base: list[str], resumes: bool,
 
 
 def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element],
-                  processes: Processes) -> tuple[list[str], list, list[ET.Element]]:
+                  processes: Processes, done_before: Mapping[str, float] = MappingProxyType({})
+                  ) -> tuple[list[str], list, list[ET.Element]]:
     """Row `name`'s grade (`red`, `failed`) by its last process's own cases (`own`), joined by its earlier
     processes' (`ran_in_processes`, run past a recycle): red unless every test its first process selected
     (recycle.py's `SELECTED`) was reported by one of them, whatever a later collection found (a test a later
@@ -1483,7 +1532,8 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
     file = grading.owning(name)
     before = [case for case in processes.earlier if grading.of(case, name)]
     chosen = {node for node in processes.first_selected if grading.owning(node) == file}
-    never_ran = sorted(chosen - {grading.node_of(case) for case in [*before, *own]})
+    # A test a recalled attempt passed, which this attempt set aside (`progress.resumed`), ran.
+    never_ran = sorted(chosen - {grading.node_of(case) for case in [*before, *own]} - set(done_before))
     if not chosen or never_ran:
         red = [*red, "its processes, run past a recycle, reported not every test its first selected: "
                + (", ".join(never_ran[:6]) if chosen else "its first process's selection unread")]
@@ -1493,24 +1543,38 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
     return red_before + red, failed_before + failed, before + own
 
 
+def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float]) -> dict:
+    """Row `name`'s tests, each by its node with its seconds (`tests`): its cases `own`, a run past a
+    recycle's earlier ones among them (`graded_across`), and the tests a recalled attempt passed, which it
+    set aside (`progress.resumed`); and those of them pytest skipped (`skipped`), by which a lane's runner
+    tells a file whose every test skipped (a GPU file on a CPU host) from one that ran (dew-ops run_tests,
+    row 14313)."""
+    return {"tests": {**{node: seconds for node, seconds in done_before.items()
+                         if grading.holds(name, node)},
+                      **{grading.node_of(case): float(case.get("time") or 0) for case in own}},
+            "skipped": sorted({grading.node_of(case) for case in own if case.find("skipped") is not None})}
+
+
 def tested(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str, grace: float,
            common: str, environ: Mapping[str, str], coverage: Path | None = None,
            network: bool = False, kept: Mapping[str, tuple[str, str]] | None = None, recorded: bool = True,
            variant: str = "", judged: Callable[[list[dict]], list[dict]] | None = None,
-           written: list[set[str]] | None = None, recycle_at: int | None = None) -> int:
+           written: list[set[str]] | None = None, recycle_at: int | None = None,
+           publish_by: float | None = None) -> int:
     """`task` on the inputs `common` hashes, its pytest under `environ` beside this process's, a green row
     reused as the cache's policy (`policy`) allows. With `network`, the network-marked tests alone, with the
-    Hub open, recorded on the network lane's class (`device_class`). A check-1
-    site's map task (`session.SITE`) is never reused: its draws, among its artifacts, are what its judge
-    reads. A run that is no test of its files (a GPU lane's prepare, `recorded` false) records no row. A
-    process of the files under other flags than the lane's (`variant`, a GPU lane's `VARIANTS`) runs the
-    same cut of them, its rows and their records named apart (`varied`); `judged` grades its rows first.
-    `written`: each earlier process's checkout writes, read by none of its records; it adds its own."""
+    Hub open, recorded on the network lane's class (`device_class`). A check-1 site's map task
+    (`session.SITE`) is never reused: its draws, among its artifacts, are what its judge reads. A run that is
+    no test of its files (a GPU lane's prepare, `recorded` false) records no row. A process of the files under
+    other flags than the lane's (`variant`, a GPU lane's `VARIANTS`) runs the same cut of them, its rows and
+    their records named apart (`varied`); `judged` grades its rows first. `written`: each earlier process's
+    checkout writes; `publish_by`: when its records' writes end by (a dry prepare's budget, row 13014)."""
     began = time.monotonic()
     ends = began + deadline  # The task's one end: its reuse's lookups, its epochs and its pytest within it.
-    group = varied(split, variant)
-    site = session.SITE.fullmatch(group)
-    rows, tests = unrun(python, tests, group, site, cache, common, network, kept, judged, deadline)
+    site = session.SITE.fullmatch(group := varied(split, variant))
+    recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
+    rows, tests = unrun(python, tests, group, site, cache, common, network, kept, judged, deadline,
+                        publish_by=publish_by)
     if not tests:
         out.write_text(json.dumps({"rows": rows}))
         return 0
@@ -1535,7 +1599,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
             session.pytest_command(run, tests, split), resumes, lambda aside_at: task_environment(
                 environ, site, root, (log, collection, unrecorded, pid), aside_at, group, network),
             recycle_at, Path(root), ends, grace, (report, pid, collection), (python, tests, group), began,
-            aside, done_before)
+            aside, done_before, out)
     if processes is None:
         return unstarted(out, rows, python, tests, group)
     returncode, output, expired, dump, opened, wrote, evidence = processes.last
@@ -1567,7 +1631,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                                             reported, returncode, deadline if expired else None,
                                             running, pid.is_file(), running)
         if processes.segments > 1:
-            red, failed, own = graded_across(name, red, failed, own, processes)
+            red, failed, own = graded_across(name, red, failed, own, processes, done_before)
         # A file that never started in a task that ran out of time has no seconds (`deadline_shares`): its
         # row is `unobserved`, and armada weighs no plan by it.
         unobserved = name not in shares
@@ -1586,9 +1650,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                      **({"unobserved": True} if unobserved else {}),
                      # A pytest a signal ended, its file's red whole: the signal, for whoever it routes to.
                      **({"signal": -returncode} if red and returncode < 0 and not expired else {}),
-                     "tests": {**{node: seconds for node, seconds in done_before.items()
-                                  if grading.holds(name, node)},
-                               **{grading.node_of(case): float(case.get("time") or 0) for case in own}},
+                     **row_tests(name, own, done_before),
                      # The tests that compiled a program the shared cache lacked (`grading.compiled_cold`),
                      # an earlier attempt's among them (`progress.resumed`): their seconds are a cold run's,
                      # which the durations record keeps apart (`folded_entries`).
@@ -1609,28 +1671,37 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     if resumes:  # Sealed once graded: a recall sets a whole file's passes aside where it graded green alone.
         progress.ended(read_text(pid), int(any(found["exitCode"] for found in ran)))
     kept_records(python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
-                 (opened if processes.segments == 1 else None, set(wrote), written))
+                 (opened if processes.segments == 1 else None, set(wrote), written), publish_by)
     return 0
 
 
 def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, files: tuple[Path, Path],
                  common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
-                 reads: tuple[set[str] | None, set[str], list[set[str]] | None]) -> None:
+                 reads: tuple[set[str] | None, set[str], list[set[str]] | None],
+                 until: float | None = None) -> None:
     """A task's graded rows `ran`, where it is `recording`, recorded (`run_keys.record`) with what its pytest
     read (`files`: its executed log and its unrecorded files' list; `reads`: what it opened, what it wrote,
     and each earlier process's checkout writes, `written`, which it adds its own to whether it records or
     not), `out` written again where a green row's baseline was not taken (`unbaselined`). A row run in more
     than one process (what it opened None, as a blind watch's) keeps no key, what each read being no one
-    record's; its red still begins its next epoch and its green still writes its baseline."""
+    record's; its red still begins its next epoch and its green still writes its baseline. Its records'
+    reads and writes within `until` where one is given. Not recording, it writes only the baselines the land
+    queue's stale-row pass asks of this commit (`run_keys.BASELINES`)."""
     opened, wrote, written = reads
     carried = wrote.union(*(written or []))
     if written is not None:
         written.append(wrote)
-    if not recording:
-        return
-    log, unrecorded = files
-    unlisted = set(json.loads(unrecorded.read_text())) if unrecorded.is_file() else set()
-    if unnamed := run_keys.record(python, ran, log, common, network, opened, unlisted, carried, began_in):
+    if recording:
+        log, unrecorded = files
+        unlisted = set(json.loads(unrecorded.read_text())) if unrecorded.is_file() else set()
+        unnamed = run_keys.record(python, ran, log, common, network, opened, unlisted, carried, began_in,
+                                  until)
+    else:
+        # No record kept (a suspect's run, `RECORDS`), but the baselines the land queue's stale-row pass
+        # asks of the commit it tests (`run_keys.BASELINES`).
+        unnamed = (run_keys.baselines(python, ran, run_keys.device_class(network), until, asked=True)
+                   if run_keys.baselines_asked() else set())
+    if unnamed:
         out.write_text(json.dumps({"rows": rows + unbaselined(python, ran, unnamed)}))
 
 
@@ -1700,16 +1771,26 @@ def restored(wrote: set[str], before: set[str], out: Path) -> None:
     not hold): each tracked file it wrote checked out again, and each entry the checkout neither tracks nor
     ignores that was not there before it (`before`, `untracked`) removed, then each directory it made that
     this leaves empty (one imports as a namespace package), but the task's own outputs: its verdict `out`,
-    each process's beside it (`out.N` and theirs) and its artifacts (ARMADA_ARTIFACTS), which outlive it."""
+    each process's beside it (`out.N`), the runner's files beside each (`SIDECARS`) and its
+    artifacts (ARMADA_ARTIFACTS), which outlive it. Each module it checks out loses the bytecode cached for
+    it."""
     listed = subprocess.run(["git", "ls-files", "-z", "--", *sorted(wrote)], capture_output=True, text=True,
                             check=False) if wrote else None
     tracked = set(listed.stdout.split("\0")) - {""} if listed and listed.returncode == 0 else set()
     if tracked:
         subprocess.run(["git", "checkout", "-q", "--", *sorted(tracked)], check=True)
+    # A restored module's bytecode, which the process that rewrote it may have cached (its source's size and
+    # second matching the restored one's), gone too, so the next process compiles the commit's source.
+    for name in sorted(each for each in tracked if each.endswith(".py")):
+        for cached in (Path(name).parent / "__pycache__").glob(f"{Path(name).stem}.*.pyc"):
+            cached.unlink(missing_ok=True)
     artifacts = os.environ.get("ARMADA_ARTIFACTS")
     roots = [Path(artifacts).resolve()] if artifacts else []
     verdicts = out.resolve()
-    ours = re.compile(rf"{re.escape(verdicts.name)}(\.\d+(\..+)?)?")
+    # Its verdict, each process's numbered one, and the runner's own files beside each (`SIDECARS`, the
+    # recorder's children, the set-aside list): no other file sharing the verdict's name (a `<out>.py`).
+    own = "|".join(re.escape(name) for name in (*SIDECARS, "lifetime.log.children", "set-aside.json"))
+    ours = re.compile(rf"{re.escape(verdicts.name)}(\.\d+)*(\.({own}))?")
     checkout = Path.cwd().resolve()
     emptied: set[Path] = set()
     for made in sorted(untracked() - before):
@@ -1840,10 +1921,17 @@ def borrowed_records(names: list[str], python: str, held: str, token: str,
 def prepare_shared(python: str) -> str:
     """What every dry prepare's row shares: every row's (`shared`) and the prepare's own recipe
     (`prepares.RECIPE`), which runs beside what its tests record."""
-    digest = hashlib.sha256(shared(python).encode())
+    common = shared(python)
+    digest = hashlib.sha256(common.encode())
+    recipe = hashlib.sha256()
     for path in prepares.RECIPE:
-        digest.update(path.encode() + Path(path).read_bytes())
-    return digest.hexdigest()
+        read = path.encode() + Path(path).read_bytes()
+        digest.update(read)
+        recipe.update(read)
+    prepared = digest.hexdigest()
+    run_keys.SHARED_PARTS[prepared] = {**run_keys.SHARED_PARTS[common],
+                                       "the prepare's recipe": recipe.hexdigest()[:16]}
+    return prepared
 
 
 def prepared_row(name: str) -> bool:
@@ -2017,6 +2105,7 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     measures = lane_measures(python, units, held, token)
     prepared = gpu_measures.prepared_needs(python, tests, tier_wire())  # No less than its programs' need.
     unheld = gpu_measures.unschedulable(prepared, budget, float(WHOLE_GPU) * total, held)  # Nor below it.
+    filed_needs(python, units, prepared, unheld, held, token)
     tests = [name for name in tests if name not in unheld]
     needed = {name: gpu_needs(measures[name], budget, prepared.get(name, 0.0)) for name in tests}
     shares = {name: share for name, (share, _) in needed.items()}
@@ -2054,6 +2143,27 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
              for name, (file, group, variant) in units.items() if name in unheld]
     out.write_text(json.dumps({"rows": rows}))
     return 0
+
+
+def filed_needs(python: str, units: Mapping[str, tuple[str, str, str]], prepared: Mapping[str, float],
+                unheld: Container[str], held: str, token: str) -> None:
+    """Each GPU lane unit of `units` whose prepared need (`prepared`) the lane could not hold (`unheld`) filed
+    where a GPU tier sizes its next part by it (records.py's `need_key`, gpu_holds.py), and each one filed
+    before that it held filed again at its need now: a run's measured peak is no admission's need, so a held
+    unit's need stands while its programs do, and one shrunk is filed smaller; one no lane runs again retires
+    at `NEED_DAYS`. Each write tried once: one not made sizes the next part as before."""
+    if not prepared:
+        return
+    within = f"{CACHE_PREFIX}-need/{python}/{held}/"
+    try:
+        filed = set(listed(within, token))
+    except r2.R2Error:
+        filed = set()  # None read: only the unheld filed.
+    for name, need in prepared.items():
+        file, group, variant = units[name]
+        key = records.need_key(python, row(python, file, varied(group, variant)), held)
+        if name in unheld or key.removeprefix(within) in filed:
+            written(key, token, json.dumps({"need": need, "at": time.time()}).encode(), tries=1)
 
 
 def verdict_rows(verdict: dict) -> dict[str, list[dict]]:

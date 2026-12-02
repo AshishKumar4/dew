@@ -61,8 +61,8 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import Callable, Collection, Hashable, Iterator, Mapping
-from typing import ClassVar
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
+from typing import ClassVar, NamedTuple
 
 import filelock
 import jax
@@ -70,9 +70,10 @@ import jax.core
 import jax.numpy as jnp
 import numpy as np
 import tokamax
-from jax._src import config as jax_config
+from jax._src import config as jax_config, mesh as mesh_lib
 from jax.extend import core as jax_core
 from jax.extend.backend import get_default_device
+from tokamax._src import config as tokamax_config
 
 from dew import _cache, _coordination, _records
 from dew._facts import Held
@@ -83,8 +84,9 @@ from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 
-from . import generation
+from . import generation, tuning_evidence
 from .templates import assembled, report
+from .templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
 
@@ -135,16 +137,16 @@ class Unpinnable(ValueError):
 
 class Untunable(ValueError):
     """A tuning run (`tune`'s `measure`) of a step none of whose kernel launches is Dew's (`KernelOp`), the
-    Triton kernels it launches another library's (tokamax's), which keep their heuristic: the run asked to
-    measure configs and could measure none (row 2661)."""
+    kernels it launches another library's (tokamax's Triton, JAX's Splash attention's Mosaic TPU), which keep
+    their heuristic: the run asked to measure configs and could measure none (rows 2661, 13534)."""
 
     def __init__(self, kernels: tuple[str, ...]):
         named = ", ".join(kernels[:4]) + (", ..." if len(kernels) > 4 else "")
         super().__init__(
-            f"tune_kernels measures Dew's own kernel launches, and this step launches none: its Triton "
-            f"kernels ({named}) are another library's, which keep their heuristic. Route its attention to "
-            "Dew's template (dew.kernels.use(attention='template'), a run's diagnostics.kernels) to "
-            "measure it, or run without tune_kernels.")
+            f"tune_kernels measures Dew's own kernel launches, and this step launches none: its kernels "
+            f"({named}, each named by its compiler) are another library's, which keep their heuristic. Route "
+            "its attention to Dew's template (dew.kernels.use(attention='template'), a run's "
+            "diagnostics.kernels) to measure it, or run without tune_kernels.")
         self.kernels = kernels
 
     def __reduce__(self):
@@ -198,13 +200,13 @@ def prepared_as(hook: Callable) -> Prepared:
 
 
 def encoded(value: object) -> JSON:
-    """`value`, an op's field, a launch's argument or a config, as JSON `decoded` rebuilds equal: a
-    scalar, None or string as itself, a list element by element, and every other kind its `_KINDS` entry
-    writes, by its parts: a shape and dtype, a dtype, an enum member, a class and a module-level function (a
-    template's hook) by its module and name, a dataclass, a tuple and a mapping. Anything else, a lambda, a
+    """`value`, an op's field, a launch's argument or a config, as JSON `decoded` rebuilds equal: a scalar,
+    None or string as itself, a list element by element, and every other kind its `_KINDS` entry writes, by
+    its parts: a shape and dtype, a dtype, bytes (as hex), an enum member, a class and a module-level function
+    (a template's hook) by its module and name, a dataclass, a tuple and a mapping. Anything else, a lambda, a
     closure or a local function among them, has no JSON form here, and raises: a measured pick for a launch
     with a hook needs a module-level hook."""
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or (isinstance(value, (bool, int, float, str)) and not isinstance(value, enum.Enum)):
         return value
     if isinstance(value, list):
         return [encoded(element) for element in value]
@@ -291,6 +293,16 @@ def _field[T](reader: Callable[[_records.JSON, str], T], value: _records.JSON, k
         raise Unreadable(str(error)) from error
 
 
+def _bytes(stored: dict) -> bytes:
+    """The bytes a `bytes` kind's hex names (a packed matrix's form digest, a static field of a launch's
+    matrix, row 13700); `Unreadable` where it is no hex."""
+    written = _field(_records.text, stored.get("bytes"), "bytes")
+    try:
+        return bytes.fromhex(written)
+    except ValueError as error:
+        raise Unreadable(f"stored bytes are no hex: {written!r}") from error
+
+
 def _dtype(name: str) -> np.dtype:
     """The dtype `name` names; `Unreadable` where this checkout's NumPy and JAX know none."""
     try:
@@ -363,6 +375,8 @@ _KINDS = (
          beside=lambda value: {"dtype": str(value.dtype)}),
     _Kind("dtype", lambda value: isinstance(value, np.dtype), str,
          lambda stored: _dtype(_field(_records.text, stored.get("dtype"), "dtype"))),
+    # Built-in bytes alone (a packed matrix's form digest): a bytes-valued enum member stays an enum's.
+    _Kind("bytes", lambda value: type(value) is bytes, bytes.hex, _bytes),
     _Kind("enum", lambda value: isinstance(value, enum.Enum), lambda value: _named(type(value)), _enum_member,
          beside=lambda value: {"name": value.name}),
     _Kind("class", lambda value: isinstance(value, type), _named,
@@ -382,12 +396,12 @@ against them (`encoded`) and a stored object read by its tag (`decoded`)."""
 
 def _launch_json(ba: tokamax.BoundArguments) -> dict[str, JSON]:
     """A launch as JSON: its op as its picks name it (`_identity`) and its arguments, a hook among them
-    by its presence (`_traced`)."""
+    by what it computes (`KernelOp.identified`)."""
     op = ba.op
     hooks = op.HOOKS if isinstance(op, KernelOp) else ()
     return {"op": encoded(_identity(op)),
-            "arguments": {name: encoded(op.traced(name, value) if isinstance(op, KernelOp) and name in hooks
-                                        else value)
+            "arguments": {name: encoded(op.identified(name, value) if isinstance(op, KernelOp)
+                                        and name in hooks else value)
                           for name, value in ba.arguments.items()}}
 
 
@@ -462,9 +476,26 @@ def dumps_picks(device_kind: str, picks) -> str:
     """`picks`, `(launch, Timings)` pairs measured on GPUs of `device_kind`, as the JSON Dew stores
     them (`_read`): each launch with its derived config (`gaps`) and the configs that ran, in its jax's
     own file (`cache.kernel_picks_path`)."""
-    return json.dumps({"device_kind": device_kind, "data": [
-        {**_launch_json(ba), "derived": encoded(ba.heuristics_config),
-         "timings": _timings_json(timings)} for ba, timings in picks]})
+    return _picks_json(device_kind, [_entry(ba, timings) for ba, timings in picks])
+
+
+def _picks_json(device_kind: str, entries: list[dict[str, JSON]]) -> str:
+    """A store's JSON of GPUs of `device_kind`, its `entries` each a launch's (`_entry`)."""
+    return json.dumps({"device_kind": device_kind, "data": entries})
+
+
+def _entry(ba: tokamax.BoundArguments, timings: Timings) -> dict[str, JSON]:
+    """One launch's stored entry (`dumps_picks`): the launch, its derived config (`_described`) and its
+    timings."""
+    return {**_described(ba), "timings": _timings_json(timings)}
+
+
+def _described(ba: tokamax.BoundArguments) -> dict[str, JSON]:
+    """A launch as its stored entry states it, its timings aside: the launch and its derived config, read at
+    the placement its caller holds (`_placed_in`)."""
+    config = ba.heuristics_config
+    knobs = ba.op.tuning_config(config) if isinstance(ba.op, KernelOp) else config
+    return {**_launch_json(ba), "derived": encoded(knobs)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -491,7 +522,7 @@ def gaps(device_kind: str) -> list[Gap]:
     (`Gap`), each named once."""
     found = []
     ours, _ = _partitioned(_cache.kernel_picks_path(device_kind))
-    for entry, (ba, timings) in ours:
+    for _, entry, (ba, timings) in ours:
         derived, fastest = _key(decoded(entry["derived"])), timings.fastest_config
         if fastest == derived:
             continue
@@ -511,6 +542,10 @@ class _Picks(dict):
 
 
 _PICKS: dict[tuple[tokamax.Op, str], _Picks] = {}
+_TIMINGS: dict[tuple[tokamax.Op, str], _Picks] = {}
+"""Every timing that ran of each op's launches on each GPU model, by key, as its store holds them or this
+process measured them: what a settlement chooses its picks from (`_timings_of`), kept apart from the picks
+launches read (`_PICKS`), which a settlement replaces with the one its calls take."""
 _LOADED: set[str] = set()
 _LOADING = threading.Lock()
 _READING = contextvars.ContextVar("dew_reading_picks", default=False)
@@ -539,13 +574,6 @@ _TRACED: dict[Hashable, tuple[tuple[weakref.ref, ...], str | None]] = {}
 callables' identities (`_held_key`), beside weak references to those callables: an entry leaves with the
 first of them collected, and a lookup whose references no longer reach its callables (an identity a new
 object took) is none."""
-
-
-class FieldHook:
-    """A hook whose call reads its class's code and its frozen dataclass fields alone, which its type
-    promises by subclassing this: one rebuilt each call with equal fields (a softcap's `Capped`) shares its
-    analysis by its class and fields (`_held_key`). Any other callable keys by its identity, whatever its
-    layout: a class's slots, constructor or init-only values may hold state its fields do not."""
 
 
 def _held_key(value, leaves: list, path: frozenset = frozenset()) -> Hashable:
@@ -603,6 +631,12 @@ class KernelOp(tokamax.Op):
 
     ROWS: ClassVar[tuple[str, ...]] = ()
     HOOKS: ClassVar[tuple[str, ...]] = ()
+    TILE_HOOK: ClassVar[str | None] = None
+    """Hook whose actual candidate program (not just its lookup fingerprint) determines timing reuse."""
+
+    def candidate_dependent(self) -> bool:
+        return self.TILE_HOOK is not None and getattr(self, self.TILE_HOOK) is not None
+
     CARRIES_DERIVATIVE: ClassVar[bool] = False
     """Whether a call of the op carries its own derivative, launches its config decides (the recurrence
     template's fast backward): a gradient's product certifies it as reverse mode runs it (`report.pulled`).
@@ -650,16 +684,20 @@ class KernelOp(tokamax.Op):
         # gradient's call of an op carrying its derivative is its pulled op's (`moded`), keyed and timed so.
         if (moded := self.moded()) is not self:
             return moded(*args, **kwargs)
-        ba = self.bind(*args, **kwargs)
+        return self.run_bound(self.bind(*args, **kwargs))
+
+    def run_bound(self, ba: tokamax.BoundArguments):
+        """Execute this op on its bound arguments, including config selection and launch observation."""
         config = self.config
+        collected = keyed = admission = None
         if config is None:
-            if (collected := _cache.KERNEL_SEEN.value) is not None:
-                collected.found.append((self, self.keyed(ba)))
-            config = self.taken(ba)
+            collected = _cache.KERNEL_SEEN.value
+            keyed = self.keyed(ba) if collected is not None else None
+            if keyed is not None and self.candidate_dependent() and tuning_evidence.observing():
+                admission = tuning_evidence.admission(self, _live_bucket(self, keyed), ba)
+            config = self.taken(ba, keyed=keyed, admission=admission)
             if config is None:
                 raise self.exhausted(ba)
-            if collected is not None:
-                collected.found.taken.append((config, ba))
         else:
             config = self.completed(ba, config)
             if not self.pinnable(ba, config):
@@ -668,6 +706,12 @@ class KernelOp(tokamax.Op):
         # template's `bind`: a grouped launch's hooks' dtypes and accumulators) as its key reads them; its
         # kernels carry it in their names, so a compile's reports name it (`report.launching`).
         with report.launching(self, ba, config):
+            if collected is not None and keyed is not None:
+                # Recorded whole once its config resolves: its key, its config and the launch as its kernels
+                # name it, which `tune` joins to the calls a run may make.
+                knobs = self.tuning_config(config)
+                collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
+                                                Placement.current(), admission))
             awaiting = report.awaiting()
             if awaiting is None:
                 return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
@@ -712,7 +756,8 @@ class KernelOp(tokamax.Op):
         return report.Exhausted(f"no config of {type(self).__name__} holds this call: none fits, or "
                                 f"certification refused each that did (report.misses names them)")
 
-    def taken(self, ba: tokamax.BoundArguments) -> Hashable | None:
+    def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
+              admission: tuning_evidence.Admission | None = None) -> Hashable | None:
         """The config a call of `ba` takes: a pin, a tuned pick the call's shapes take, else its derived
         config as certification holds it (`_certified`); None where certification refuses every config the
         derivation offers, which a template's eligibility reads (`Template.holds`) so its route takes another
@@ -723,12 +768,14 @@ class KernelOp(tokamax.Op):
             if not self.pinnable(ba, pin):
                 raise Unpinnable(type(self).__name__, pin, self.unpinnable(ba, pin))
             return pin
-        pick = _pick(self.keyed(ba)) if _READING.get() else None
+        pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission) if _READING.get() else None
         # A pick measured at another shape of its key the launch's own shapes cannot take is not taken.
-        if pick is None or not self.pinnable(ba, pick.fastest_config):
-            derived = self.remaining(ba)
-            return None if derived is None else self._certified(ba, derived)
-        return pick.fastest_config
+        if pick is not None:
+            config = self.completed(ba, pick.fastest_config)
+            if self.pinnable(ba, config):
+                return config
+        derived = self.remaining(ba)
+        return None if derived is None else self._certified(ba, derived)
 
     def _certified(self, ba: tokamax.BoundArguments, config: Hashable, *,
                    offered: Callable[[], Hashable | None] | None = None,
@@ -855,14 +902,23 @@ class KernelOp(tokamax.Op):
         derivation, fixed there for the whole family."""
         return (ba.heuristics_config,)
 
-    def _get_autotuning_configs(self, ba: tokamax.BoundArguments) -> set[Hashable]:
-        return set(self.variants(ba))
+    def tuning_config(self, config: Hashable) -> Hashable:
+        """The knobs a timing names; `completed` binds their execution-only fields at the live call."""
+        return config
 
-    def pinned(self, ba: tokamax.BoundArguments) -> Hashable | None:
-        """The pin a block holds for this launch (`pinned`), as the launch of `ba` takes it (`completed`);
-        None where none is held."""
+    def _get_autotuning_configs(self, ba: tokamax.BoundArguments) -> set[Hashable]:
+        return {self.tuning_config(config) for config in self.variants(ba)}
+
+    def pinned(self, ba: tokamax.BoundArguments, *, exact: bool = False) -> Hashable | None:
+        """The pin a block holds for this launch (`pinned`): its launch's (the pin at its key in the store,
+        `_launch_key`: its op whole, a scaled attention forward's apart from its common one), else its
+        kind's, as the launch of `ba` takes it (`completed`); None where none is held. An exact
+        lookup does not inherit a class pin: a rewritten binding resolves its own class default."""
         pins = dict(_cache.KERNEL_PINS.value)
-        return self.completed(ba, pins[type(self)]) if type(self) in pins else None
+        keyed = any(isinstance(pinned, tuple) for pinned in pins)
+        if keyed and (config := pins.get(_launch_key(self.keyed(ba)))) is not None:
+            return self.completed(ba, config)
+        return self.completed(ba, pins[type(self)]) if not exact and type(self) in pins else None
 
     def pin_refuses(self, ba: tokamax.BoundArguments) -> bool:
         """Whether a pin held for this launch refuses `ba`, where `taken` raises `Unpinnable`: a caller
@@ -914,13 +970,14 @@ class KernelOp(tokamax.Op):
             if kind not in _LOADED:
                 for key, picks in _stored_picks(kind).items():
                     _PICKS.setdefault(key, _Picks()).update(picks)
+                    _TIMINGS.setdefault(key, _Picks()).update(picks)
                 _LOADED.add(kind)
             return _PICKS.setdefault((_identity(self), kind), _Picks())
 
     def _get_autotuning_cache_key(self, ba: tokamax.BoundArguments) -> Mapping[str, object]:
         key = super()._get_autotuning_cache_key(ba)
         return type(key)({name: bucketed(spec) if name in self.ROWS and spec is not None
-                          else self.traced(name, spec) if name in self.HOOKS else spec
+                          else self.identified(name, spec) if name in self.HOOKS else spec
                           for name, spec in key.items()})
 
     def padded(self, ba: tokamax.BoundArguments, config) -> float | None:
@@ -955,20 +1012,36 @@ class KernelOp(tokamax.Op):
                            if field.name not in (*self.HOOKS, "config", "vjp")))
             hash(place)
         except TypeError:
-            # A part no hash holds (an array): traced each time.
-            return self.traced(name, value)
+            # A part no hash holds (an array, a closure over a list): traced once a call (`one_call`).
+            return self._traced_once(name, value)
         found = _TRACED.get(place)
         if found is not None and all(ref() is leaf for ref, leaf in zip(found[0], leaves, strict=True)):
             return found[1]
         key = self.traced(name, value)
         try:
-            refs = tuple(weakref.ref(leaf, lambda _, place=place: _TRACED.pop(place, None))
+            # The cache the callback drops its entry from bound as it is made: a leaf collected as the
+            # interpreter exits outlives the module's globals, `_TRACED` then None.
+            refs = tuple(weakref.ref(leaf, lambda _, place=place, held=_TRACED: held.pop(place, None))
                          for leaf in leaves)
         except TypeError:
             # A callable no weak reference holds: traced each time.
             return key
         _TRACED[place] = (refs, key)
         return key
+
+    def _traced_once(self, name: str, value) -> str | None:
+        """`traced`, once a kernel call's making (`one_call`) for each value, this op's layouts and the
+        trace's configuration, the value kept beside its key while the call lasts; each time outside one (a
+        decode step's planning and launch read one trace of a closure hook, train 1472's review)."""
+        key = ("identified", type(self), name,
+               tuple((field.name, getattr(self, field.name)) for field in dataclasses.fields(self)
+                     if field.name not in (*self.HOOKS, "config", "vjp")))
+        try:
+            hash(key)
+        except TypeError:
+            # An op whose fields hold a value no hash takes (a list its dataclass keeps) traces each time.
+            return self.traced(name, value)
+        return once_a_call(value, key, lambda: self.traced(name, value))
 
     def lowering(self, ba: tokamax.BoundArguments, config) -> tuple[Callable, tuple]:
         """The launch of `ba` at `config` as a resource derivation lowers it (never run), or with `config`
@@ -1070,7 +1143,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     def decorate(launch: Callable) -> Callable:
         signature = inspect.signature(launch)
         names = tuple(name for name in static if name in signature.parameters)
-        held: collections.OrderedDict[Hashable, Held[_Held]] = collections.OrderedDict()
+        held: collections.OrderedDict[Hashable, Held[_Held | None]] = collections.OrderedDict()
 
         def calling(arguments: Mapping[str, object]):
             # `launch` called with `arguments` by name, as `signature.bind` gave them.
@@ -1101,7 +1174,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                 key = (tuple(statics.items()), operands, tuple(map(jax.typeof, leaves)), state, metadata)
                 made = []
 
-                def making() -> _Held:
+                def making() -> _Held | None:
                     def traced(*values):
                         return calling({**statics, **jax.tree.unflatten(operands, values)})
 
@@ -1113,10 +1186,17 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         raise ValueError(f"{launch.__qualname__} builds {sorted(strays)}, which it does not "
                                          f"say it builds ({sorted(builds or ())}): it was given none of "
                                          "their config")
+                    if len(program.jaxpr.in_avals) != len(leaves):
+                        # It read a value of the trace around it that is none of its operands, which its
+                        # program takes ahead of them: no function of its key, so none is held and each call
+                        # runs the launch itself, as a static that may reach an array does.
+                        return None
                     made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named)))
                     return made[-1]
 
                 found = _cache.holding(held, key, making, LAUNCHES_HELD)
+                if found is None:
+                    return calling(given)
                 if not made:
                     # A held trace taken: its kernels named for this launch again.
                     report.renamed(found.named)
@@ -1130,21 +1210,56 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
 def holdable(value: Hashable | jax.Array) -> bool:
     """Whether a cache may hold `value` without holding an array through it: no array, and no function of
     a closure, bound method or callable object but a dataclass (a hook reading an operand's shape may reach
-    the array its call made), within a partial's arguments, a tuple or a dataclass's fields alike (a static
-    argument is hashable, so no list or dict)."""
-    if isinstance(value, (jax.Array, np.ndarray)) or inspect.ismethod(value):
+    the array its call made), no tracer (a traced ref's among them), no mutable container (a default may
+    hold one, though a static argument is hashable: what it holds may change after it is held) and no value
+    holding itself (a dataclass a field of its own), within a partial's arguments, a function's defaults
+    (keyword-only ones too), a tuple's or frozenset's items, an unchangeable mapping's keys and values
+    (`generation.Frozen`: a GPU target's peaks) or a dataclass's fields alike."""
+    return _holdable(value, set())
+
+
+def _holdable(value: Hashable | jax.Array, path: set[int]) -> bool:
+    """`holdable` of `value` within the values on the walk's `path`, by identity, those holding it."""
+    if id(value) in path:
+        return False
+    if isinstance(value, (jax.Array, np.ndarray, jax.core.Tracer)) or inspect.ismethod(value):
         return False
     if isinstance(value, functools.partial):
-        return holdable(value.func) and all(map(holdable, (*value.args, *value.keywords.values())))
+        return _held(value, (value.func, *value.args, *value.keywords.values()), path)
     if inspect.isfunction(value):
-        return value.__closure__ is None and all(map(holdable, value.__defaults__ or ()))
-    if isinstance(value, tuple):
-        return all(map(holdable, value))
+        return value.__closure__ is None and _held(
+            value, (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values()), path)
+    if type(value) is generation.Frozen:
+        # Its own unchangeable copy (a GPU target's peaks, `GpuTarget.__post_init__`, held whole where every
+        # launch of a target is one held trace, row 2102): its keys and values.
+        return _held(value, (*value.keys(), *value.values()), path)
+    if isinstance(value, (list, set, bytearray, Mapping)):
+        # Mutable, or a view of what is (a read-only proxy of its caller's dict): what a cache keyed on it
+        # holds may change after, and it may hold itself.
+        return False
+    if isinstance(value, (tuple, frozenset)):
+        return _held(value, value, path)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return all(holdable(getattr(value, field.name)) for field in dataclasses.fields(value))
+        parts = [getattr(value, field.name, _UNSET) for field in dataclasses.fields(value)]
+        # A field left unset (`init=False`, never assigned): no value a cache keys on, the hook run uncached.
+        return not any(part is _UNSET for part in parts) and _held(value, parts, path)
     # Any other callable object (a hook class's instance) may hold an array its call reads, which no check
     # sees; a class is a value.
     return isinstance(value, type) or not callable(value)
+
+
+_UNSET = object()
+"""A dataclass field's value where it holds none (`_holdable`)."""
+
+
+def _held(value: Hashable | jax.Array, parts: Iterable, path: set[int]) -> bool:
+    """Whether each of `value`'s `parts` is holdable (`_holdable`), `value` on the walk's `path` while they
+    are read, as `terms.py`'s walks keep theirs: one set a walk, a sibling's reference no cycle."""
+    path.add(id(value))
+    try:
+        return all(_holdable(part, path) for part in parts)
+    finally:
+        path.discard(id(value))
 
 
 def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
@@ -1164,115 +1279,93 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
     # equal hook of another call would take this one's program.
     with programs.meshless():
         closed = jax.make_jaxpr(lambda *values: traced(*values))(*arguments)
-    digest = hashlib.sha256()
-
-    def update(*parts) -> None:
-        digest.update(repr(parts).encode())
-
-    def read(parameter) -> Hashable:
-        # A parameter as the algebra pass keys it, an object no structural key reads by its type alone: the
-        # same in every process (`terms.opaque`).
-        return opaque(parameter_key(parameter))
-
-    def constants(values) -> None:
-        for constant in values:
-            if isinstance(constant, jax.core.Tracer):
-                update("traced", constant.shape, str(constant.dtype))
-            else:
-                value = _host(constant)
-                update("constant", str(_held_dtype(constant)), value.shape, str(value.dtype))
-                digest.update(np.ascontiguousarray(value).tobytes())
-
-    def walk(jaxpr: jax_core.Jaxpr) -> None:
-        names: dict[jax_core.Var, int] = {}
-
-        def bound(var: jax_core.Var) -> int:
-            return names.setdefault(var, len(names))
-
-        def atom(value) -> Hashable:
-            if isinstance(value, jax_core.Literal):
-                return "literal", str(value.aval), read(value.val)
-            return bound(value)
-
-        update("inputs", *((bound(var), str(var.aval)) for var in (*jaxpr.constvars, *jaxpr.invars)))
-        for equation in jaxpr.eqns:
-            context = equation.ctx
-            update(equation.primitive.name, tuple(atom(value) for value in equation.invars),
-                   tuple((bound(var), str(var.aval)) for var in equation.outvars),
-                   # The configuration an equation evaluates and lowers under (a key's bits' construction).
-                   read((context.compute_type, context.threefry_partitionable, context.xla_metadata)),
-                   read((str(context.cur_layout_mode), context.remove_size_one_mesh_axis)))
-            for name, parameter in sorted(equation.params.items()):
-                for inner in parameter if isinstance(parameter, (tuple, list)) else (parameter,):
-                    # A Jaxpr carries its own constants on JAX 0.12 (ClosedJaxpr is its alias).
-                    if isinstance(inner, jax_core.Jaxpr):
-                        update("nested", name)
-                        constants(inner.consts)
-                        walk(inner)
-                    else:
-                        update(name, read(inner))
-        update("outputs", *(atom(value) for value in jaxpr.outvars))
-
-    constants(closed.consts)
-    walk(closed.jaxpr)
-    return "traced:" + digest.hexdigest()[:16]
+    return tuning_evidence.fingerprint(closed)
 
 
-def _host(value) -> np.ndarray:
-    """An array constant's values on the host, as `program` reads them: a typed random key by its key data
-    (its dtype names its implementation; no key converts to NumPy itself), extracted on this host
-    (`programs.on_host`), whatever mesh the launch's trace holds."""
-    if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-        with programs.on_host():
-            return np.asarray(jax.random.key_data(value))
-    return np.asarray(value)
-
-
-def _held_dtype(value) -> np.dtype:
-    """The dtype an array constant takes in a program (a NumPy array's canonical one: float64 is float32
-    without x64), read without making an array of it."""
-    if isinstance(value, jax.Array):
-        return value.dtype
-    return jax.dtypes.canonicalize_dtype(np.asarray(value).dtype)
-
-
-def _identity(op: tokamax.Op, *, traced: bool = True) -> tokamax.Op:
-    """`op` as its picks name it: without the config and the vjp a call sets, its hook
-    fields by what they compute (`KernelOp.traced`, a tuning run's alone: `reading`, `seen`, `tune`, whose
-    picks persist under it across checkouts), or, not `traced`, as every launch's identity reads them
-    (`KernelOp.identified`, `report._identity`), tracing nothing; its `pulled` out of the repr that identity
-    reads, a launch's certification keying its reverse mode itself (`report.certified`)."""
+def _identity(op: tokamax.Op) -> tokamax.Op:
+    """`op` as its picks name it: without the config and the vjp a call sets, its hook fields by what they
+    compute, read once for each hook while it lives (`KernelOp.identified`: the same digest a tuning run's
+    picks persist under across checkouts and every launch's identity reads, `report._identity`, a model's
+    shared hooks traced once, row 14185); its `pulled` out of the repr that identity reads, a launch's
+    certification keying its reverse mode itself (`report.certified`)."""
     if not isinstance(op, KernelOp):
         return op.replace(config=None, vjp=None)
     fields = {field.name for field in dataclasses.fields(op)}
-    read = op.traced if traced else op.identified
-    hooks = {name: read(name, getattr(op, name)) for name in op.HOOKS if name in fields}
+    hooks = {name: op.identified(name, getattr(op, name)) for name in op.HOOKS if name in fields}
     return op.replace(config=None, vjp=None, **hooks)
 
 
-def _kind(ba: tokamax.BoundArguments) -> str:
-    """The GPU model the launch `ba` is chosen for, as tokamax reads it for its cache lookups: its
-    concrete operands' devices', else the context mesh's (`Trainer.lower_for`'s abstract GPU), else
-    the default device's. A traced or keyed launch (`keyed`) names no device of its own."""
-    from jax.core import Tracer
+class Placement(NamedTuple):
+    """Where a launch traced (`Observed.placed`): the context's abstract mesh, whose GPU model keys its picks
+    (an abstract GPU's, `Trainer.lower_for`'s), its concrete mesh, whose devices state the GPU's own facts,
+    empty where it traced under none, and the device assumed (`generation.assumption`: a GPU's target and
+    its facts, an RTX 4080's 76 multiprocessors where its catalog model states 58), None where none was."""
 
-    kinds = {device.device_kind for leaf in jax.tree.leaves(dict(ba.arguments))
-             if isinstance(leaf, jax.Array) and not isinstance(leaf, Tracer)
-             for device in leaf.devices()}
-    if len(kinds) > 1:
-        raise ValueError(f"a launch's operands lie on GPUs of several models: {sorted(kinds)}")
-    if kinds:
-        return kinds.pop()
-    device = jax.sharding.get_abstract_mesh().abstract_device
-    return (device or get_default_device()).device_kind
+    abstract: jax.sharding.AbstractMesh
+    concrete: jax.sharding.Mesh
+    assumption: generation.Assumption | None = None
+
+    @classmethod
+    def current(cls) -> Placement:
+        """The context's own."""
+        return cls(jax.sharding.get_abstract_mesh(), mesh_lib.get_concrete_mesh(), generation.assumption())
+
+    def __reduce__(self) -> tuple:
+        """Rebuilt in another process (a prepare's record, `arm_store`) whole but for its concrete devices,
+        this process's, none of another's."""
+        return Placement, (self.abstract, mesh_lib.empty_concrete_mesh, self.assumption)
 
 
-def _pick(ba: tokamax.BoundArguments) -> Timings | None:
-    """The pick tokamax's cache holds for `ba` (its key's shapes), where
-    `ba`'s space holds its fastest config; any other is no pick."""
-    stored = ba.cached_autotuning_data
-    # Dew's own picks alone (`get_autotuning_cache`); tokamax's overlays hold none of Dew's launches.
-    return stored if isinstance(stored, Timings) and stored.fastest_config in ba.autotuning_configs else None
+def _mesh_kind(placed: Placement) -> str:
+    """The GPU model a launch traced at `placed` keys its picks by, as tokamax reads a launch's cache: its
+    abstract mesh's abstract device's (an abstract GPU's, `Trainer.lower_for`'s), else the default device's;
+    its concrete mesh states the GPU's facts alone (`Placement`)."""
+    return (placed.abstract.abstract_device or get_default_device()).device_kind
+
+
+def _live_bucket(op: KernelOp, keyed: tokamax.BoundArguments) -> tokamax.BoundArguments:
+    """The executable op on the key's shapes. Its persisted fingerprint names its hooks, but cannot
+    determine whether they fit at a candidate's tile."""
+    return tokamax.BoundArguments(op, keyed.arguments) if keyed.op is not op else keyed
+
+
+def _pick(op: KernelOp, keyed: tokamax.BoundArguments, admission: tuning_evidence.Admission | None = None
+          ) -> Timings | None:
+    """Look up the persisted key, admitting its pick only in the live call's space at those shapes."""
+    stored = keyed.cached_autotuning_data
+    if not isinstance(stored, Timings):
+        return None
+    bucket = _live_bucket(op, keyed)
+    if not op.candidate_dependent():
+        return stored if stored.fastest_config in bucket.autotuning_configs else None
+    ordered = sorted(stored.prune_errors().items(), key=lambda timed: timed[1].median_evaluation_time_ms)
+    for config, timing in ordered:
+        digest = timing.metadata.get("program")
+        if digest is None:
+            continue
+        if admission is not None:
+            matches = admission.programs.get(config) == digest
+        else:
+            matches = (config in bucket.autotuning_configs and
+                       digest == tuning_evidence.fingerprint(tuning_evidence.candidate(op, bucket, config)))
+        if matches:
+            return Timings({config: timing})
+    return None
+
+
+@contextlib.contextmanager
+def _placed_in(placed: Placement) -> Iterator[None]:
+    """The placement `placed` in effect, whose GPU a launch traced at it was chosen for: its picks read, its
+    space and its derived config taken there (`Observed.placed`), its concrete mesh's devices' and its
+    assumed target's own facts among them (`generation.reassumed`: the target `assumed` held as it traced,
+    whatever the caller assumes), entered from no mesh but its own (`programs.meshless`: the caller's may be
+    of another size, which JAX refuses to swap for it, or a concrete one whose devices
+    `generation.placed_device` would read first), then its abstract mesh (`jax.sharding.use_abstract_mesh`);
+    an empty one no mesh at all (a launch traced under none, the default device's)."""
+    concrete = None if placed.concrete.empty else placed.concrete
+    with (programs.meshless(concrete), jax.sharding.use_abstract_mesh(placed.abstract),
+          generation.reassumed(placed.assumption)):
+        yield
 
 
 def bucketed(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
@@ -1310,18 +1403,69 @@ def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
     serializes its warpgroup MMAs), each certified in turn, as a ladder's rungs are (`KernelOp._climbed`); a
     config certification cannot compile alone stays, its own compile the judge. Uncertified, a spilling config
     was timed, as slow as its spills, and could be chosen."""
-    pinnable = [config for config in ba.autotuning_configs if op.pinnable(ba, op.completed(ba, config))]
-    return [config for config in pinnable if not report.certified(op, ba, op.completed(ba, config))]
+    bucket = _live_bucket(op, ba)
+    return [config for config in bucket.autotuning_configs if _timeable(op, bucket, config)]
 
 
-def _measured(op: KernelOp, ba: tokamax.BoundArguments) -> Timings:
-    """Every candidate config of `ba`'s launch (`_candidates`), each compiled on a thread and timed alone: the
-    device time CUPTI reads for the launch's own kernels (`dew.telemetry.benchmark.device_time`), each run
-    behind an eviction, so every config starts with its operands out of cache."""
+def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+    """Whether the tuner may time `config` for `ba`'s launch (`_candidates`): the launch takes it as a pin
+    (`KernelOp.pinnable`), and the GPU's assembler does not refuse it alone (`report.certified`)."""
+    completed = op.completed(ba, config)
+    return op.pinnable(ba, completed) and not report.certified(op, ba, completed)
+
+
+def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
+                                  compiled: Callable[[Hashable], Compiled]
+                                  ) -> dict[Hashable, concurrent.futures.Future[Compiled]]:
+    """`compiled` of each config of `ba`'s launch (`_measurable`), each on a thread of the process's compile
+    slots (`report.compile_threads`) at the first call's placement (the context's where none), the caller's
+    trace context carried in (`_cache.carried`: a pool's thread starts with none), every compile done as
+    this returns."""
+    configs = _measurable(op, ba, calls)
+    placed = calls[0].placed if calls else Placement.current()
+    with _placed_in(placed):
+        entered = _cache.carried()
+
+    def at(config):
+        with entered(), _placed_in(placed):
+            return compiled(config)
+
+    with concurrent.futures.ThreadPoolExecutor(report.compile_threads()) as pool:
+        return {config: pool.submit(at, config) for config in configs}
+
+
+def _measurable(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
+    """The configs of `ba`'s launch the tuner times: of its space each of `calls` reads at its own placement
+    (`autotuning_configs`, its derivation and variants its GPU's), in the first's order, those every call
+    takes as its pick (`_takes`) and may time (`_timeable`, a certification that may compile, asked of the
+    configs the spaces and legality leave alone); of its space in the context where no call is given."""
+    if not calls:
+        return _candidates(op, ba)
+    return [config for config in _takes(calls) if all(_timeable_at(call, config) for call in calls)]
+
+
+def _timeable_at(call: Observed, config: Hashable) -> bool:
+    """`_timeable` of `call`'s keyed launch at its placement."""
+    if call.admission is not None:
+        return tuning_evidence.replay(call.admission.programs[config]) is not None
+    with _placed_in(call.placed):
+        return _timeable(call.op, _live_bucket(call.op, call.keyed), config)
+
+
+def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
+    """Every candidate config of `ba`'s launch its `calls` may time and take (`_measurable`, each read at its
+    call's placement, its GPU's facts its own), each compiled on a thread at the first call's placement (its
+    context carried into the thread, `_cache.carried`, where a pool's worker started with none) and timed
+    alone on the device attached: the device time it reads for the launch's own kernels
+    (`dew.telemetry.benchmark.device_time`: CUPTI's on a GPU, a profiler capture's ops on a TPU), each run
+    behind an eviction, so every config starts with its operands out of a GPU's cache
+    (`benchmark.eviction`, none on a TPU). No `calls`: the context's own placement and space."""
     from dew.telemetry.benchmark import CuptiHeld, NoKernels, behind, device_time, eviction
 
     arrays, fill = materialized(op, ba)
     flush = eviction()
+    admission = calls[0].admission if calls else None
+    replays = tuning_evidence.bound_replays(admission)
 
     def compiled(config):
         configured = op.replace(config=config)
@@ -1335,6 +1479,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments) -> Timings:
         # call's backward unseen (row 12340, the selective scan's tokens a thread, which its forward reads
         # none of).
         timed = report.reversed_run(run) if op.pulled else run
+        if admission is not None:
+            timed = replays[config]
 
         def launched(arrays):
             return timed(*arrays)
@@ -1342,9 +1488,10 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments) -> Timings:
         start = time.perf_counter()
         # A candidate's lowering and its compile timed apart, the compile of its config as it is, never
         # refused and lowered afresh (`OuterProgram.compiled`). The launch runs behind the flush, which reads
-        # the whole buffer through the cache.
-        # Without command buffers, which CUPTI does not read whole (`benchmark.Ungraphed`).
-        lowered = owned_program(behind(launched), step=UNGRAPHED_OPTIONS).lower(flush, (arrays,))
+        # the whole buffer through the cache. A GPU's without command buffers, which CUPTI does not read whole
+        # (`benchmark.Ungraphed`); a TPU runs none.
+        ungraphed = UNGRAPHED_OPTIONS if jax.default_backend() == "gpu" else None
+        lowered = owned_program(behind(launched), step=ungraphed).lower(flush, (arrays,))
         # Through Dew's one call of XLA's compile (`report.xla_compiled`): in one of this process's compile
         # slots, a step's launch waiting on its measurement, under the options its target takes (`targeted`).
         middle = time.perf_counter()
@@ -1353,11 +1500,9 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments) -> Timings:
 
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
     read = {}
-    configs = _candidates(op, ba)
-    # As many as the process's compile slots, whose compiles they wait on (`report.compile_threads`).
-    with concurrent.futures.ThreadPoolExecutor(report.compile_threads()) as pool:
-        futures = {config: pool.submit(compiled, config) for config in configs}
-    # CUPTI reads every run, the flush's own first. It takes one subscriber, so
+    futures = _candidate_compiles(op, ba, calls, compiled)
+    configs = list(futures)
+    # The device reads every run, the flush's own first. CUPTI takes one subscriber, a TPU one capture, so
     # where a profile capture holds it, from the first run or any later one,
     # the launch keeps its heuristic until a later compile.
     try:
@@ -1365,6 +1510,13 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments) -> Timings:
             for config, future in futures.items():
                 try:
                     executable, lowering, compiling = future.result()
+                    # Judge the actual replay executable, not a certification at a different shape or
+                    # a queued verdict from the enclosing capture. Never time a spilling candidate.
+                    if admission is not None and jax.default_backend() == "gpu":
+                        refused = [b.kernel for b in assembled.binaries(executable) if b.refused]
+                        if refused:
+                            timings[config] = ValueError(f"candidate binaries refused: {refused}")
+                            continue
                     runs = [device.behind(executable, flush, arrays) for _ in range(REPEATS)]
                 except jax.errors.JaxRuntimeError as error:
                     if not _resource_exhausted(error):
@@ -1372,28 +1524,28 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments) -> Timings:
                     timings[config] = error
                     continue
                 except NoKernels as error:
-                    # CUPTI read none of the config's own kernels: its time would read as zero, so no pick.
+                    # The device read none of the config's own kernels: its time would read as zero, so no
+                    # pick.
                     timings[config] = error
                     continue
                 read[config] = runs, lowering, compiling
     except CuptiHeld as error:
         return Timings(dict.fromkeys(configs, error))
-    return Timings({**timings, **_benchmarks(read)})
+    evidence = {} if admission is None else admission.programs
+    return Timings({**timings, **_benchmarks(read, evidence)})
 
 
-def _benchmarks(read: Mapping) -> dict[Hashable, tokamax.BenchmarkData]:
+def _benchmarks(read: Mapping, programs: Mapping) -> dict[Hashable, tokamax.BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
     the kernels it ran named in its metadata (`kernels`: a pulled op's backward among them)."""
     return {config: tokamax.BenchmarkData(compile_time_ms=compiling, lower_time_ms=lowering,
                                           metadata={"kernels": sorted({kernel.name for run in runs
-                                                                       for kernel in run})},
+                                                                       for kernel in run}),
+                                                    **({"program": programs[config]}
+                                                       if config in programs else {})},
                                           evaluation_times_ms=tuple(sum(kernel.milliseconds for kernel in run)
                                                                     for run in runs))
             for config, (runs, lowering, compiling) in read.items()}
-
-
-def _config(fastest: Timings | None) -> Hashable:
-    return None if fastest is None else fastest.fastest_config
 
 
 Keyed = dict[tuple[tokamax.Op, Hashable], tuple[tokamax.BoundArguments, Timings]]
@@ -1404,16 +1556,36 @@ Launch = tuple[KernelOp, tokamax.BoundArguments]
 
 
 def _keyed(timed) -> Keyed:
-    """Each of the `(launch, timings)` pairs `timed` by its op and cache key, which binds the
-    launch's arguments to this checkout's signature of its kernel (ValueError where they do not)."""
-    return {(ba.op, ba.autotuning_cache_key): (ba, timings) for ba, timings in timed}
+    """Each of the `(launch, timings)` pairs `timed` by its key (`_launch_key`)."""
+    return {_launch_key(ba): (ba, timings) for ba, timings in timed}
+
+
+def _stored_key(ba: tokamax.BoundArguments) -> tuple[tokamax.Op, Hashable]:
+    """A stored launch's key (`_launch_key`), hashed as the store's lookups hash it; `Unreadable` where its
+    arguments key as no launch of this checkout's: an operand its kernel's key here refuses (one of another
+    rank, a row operand of none) or a value no key holds (a list where a float was), as another checkout's
+    entry may hold. A fresh launch's key raises its own error (`_keyed`)."""
+    try:
+        key = _launch_key(ba)
+        hash(key)
+        return key
+    except (AttributeError, IndexError, TypeError, ValueError) as error:
+        raise Unreadable(f"{type(ba.op).__name__}'s stored arguments key as no launch of this checkout's: "
+                         f"{error}") from error
+
+
+def _launch_key(ba: tokamax.BoundArguments) -> tuple[tokamax.Op, Hashable]:
+    """A launch's key in the picks store, a stored launch's and a fresh one's alike: its op and cache key,
+    which binds its arguments to this checkout's signature of its kernel (ValueError where they do not)."""
+    return ba.op, ba.autotuning_cache_key
 
 
 def _kernel_launches(launches: Keyed):
-    """`launches`' launches of Dew's kernels, each `(op, key, fastest config's timing)`."""
+    """`launches`' launches of Dew's kernels, each `(op, key, timings)`: every config of it that ran, so a
+    settlement takes the fastest each of its calls takes (`_usable`), its launch the fastest of all."""
     for (op, key), (_, timings) in launches.items():
         if isinstance(op, KernelOp) and timings.prune_errors():
-            yield op, key, timings.prune()
+            yield op, key, timings.prune_errors()
 
 
 def _read(path: str) -> tuple[Keyed, list]:
@@ -1426,19 +1598,22 @@ def _read(path: str) -> tuple[Keyed, list]:
     checkout cannot read leaves the others readable. A missing file, or one
     that is not JSON, holds nothing."""
     ours, foreign = _partitioned(path)
-    return _keyed([launch for _, launch in ours]), foreign
+    return {key: launch for key, _, launch in ours}, foreign
 
 
-def _partitioned(path: str) -> tuple[list[tuple[dict, tuple[tokamax.BoundArguments, Timings]]], list]:
-    """The entries of the store at `path` this checkout reads, each with its launch and timings, and the
-    entries it does not (`_read`), another checkout's."""
+def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
+    """The entries of the store at `path` this checkout reads, each with its key (`_launch_key`), as written
+    and its launch and timings, and the entries it does not (`_read`), another checkout's."""
     ours, foreign = [], []
     for entry in _stored(path):
         if not isinstance(entry, dict):
             foreign.append(entry)
             continue
         try:
-            ours.append((entry, (_launch(entry), _timings(entry.get("timings")))))
+            # Its timings read before its key: an entry of another checkout's timings is another's, whatever
+            # its arguments key as here.
+            launch, timings = _launch(entry), _timings(entry.get("timings"))
+            ours.append((_stored_key(launch), entry, (launch, timings)))
         except Unreadable:
             foreign.append(entry)
     return ours, foreign
@@ -1446,12 +1621,12 @@ def _partitioned(path: str) -> tuple[list[tuple[dict, tuple[tokamax.BoundArgumen
 
 def _stored(path: str) -> list:
     """The entries of the store at `path`, as JSON; none where it is missing or no store."""
-    if not os.path.exists(path):
-        return []
     try:
         with open(path) as file:
             return list(json.load(file)["data"])
-    except (ValueError, KeyError, TypeError) as error:
+    except FileNotFoundError:
+        return []
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
         _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)
         return []
 
@@ -1468,18 +1643,27 @@ def _stored_picks(kind: str) -> dict[tuple[tokamax.Op, str], _Picks]:
     return picks
 
 
-def _store(device_kind: str, picks) -> None:
-    """Merge `picks`, `(launch, Timings)` pairs measured on GPUs of `device_kind`, into the stored
-    picks for that model, one writer at a time, a launch's newer timings replacing its older, the
-    entries this checkout does not read kept as they are (`_read`). The file is replaced whole
-    (`write_atomically`), so no reader on the shared filesystem sees a part of it."""
+def _store(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]]
+           ) -> None:
+    """Merge the `fresh` launches (each as its entry states it, `_described`, and the timings just measured),
+    by their keys (`_launch_key`), into the stored picks for GPUs of `device_kind`, one writer at a time: a
+    launch's fresh timings merged into those the store holds as it is written, each config measured again
+    replaced, and encoded once, so a writer that measured a narrower space keeps what another stored since it
+    read. Every other entry is kept as it was written: one this checkout does not read (`_read`), and one it
+    reads, whose derived config is the one its timings were measured beside and whose hooks are their traced
+    keys, which no derivation takes (M-FS-106). The file is replaced whole (`write_atomically`), so no reader
+    on the shared filesystem sees a part of it."""
     path = _cache.kernel_picks_path(device_kind)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):
-        stored, foreign = _read(path)
-        merged = {**stored, **_keyed(picks)}
-        written = json.loads(dumps_picks(device_kind, merged.values()))
-        write_atomically(path, json.dumps({**written, "data": [*written["data"], *foreign]}))
+        ours, foreign = _partitioned(path)
+        kept = {key: (entry, timings) for key, entry, (_, timings) in ours}
+        # Only what ran merges: a config that failed again never erases its stored timing.
+        merged = [{**described, "timings": _timings_json(Timings({**kept[key][1], **timings.prune_errors()})
+                                                         if key in kept else timings.prune_errors())}
+                  for key, (described, timings) in fresh.items()]
+        entries = [*(entry for key, (entry, _) in kept.items() if key not in fresh), *merged, *foreign]
+        write_atomically(path, _picks_json(device_kind, entries))
 
 
 _VERDICTS: dict[str, dict[str, _records.JSON]] = {}
@@ -1520,36 +1704,53 @@ def _verdicts_path(target: str) -> str:
 
 
 def _stored_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
-                  target: str, key: str, label: str) -> Rebuilt | None:
+                  target: str, key: str, label: str, *, sealed: bool = False) -> Rebuilt | None:
     """Read `key` from `_verdicts_path(target)` (cached in `cache` by the store's path, so a process that
     names another compilation cache reads that one's) and decode it."""
     path = _verdicts_path(target)
-    with _LOADING:
-        if path not in cache:
-            cache[path] = {entry[key_field]: entry[value_field] for entry in _stored(path)
-                           if isinstance(entry, dict) and key_field in entry}
-        found = cache[path].get(key)
+    batch = _CHOICE_BATCH.get() if sealed else None
+    queued = None if batch is None else batch.get((target, path))
+    found = None if queued is None else queued.get(key)
     try:
-        return None if found is None else decoded(found)
-    except Unreadable as unread:
+        if found is None:
+            with _LOADING:
+                if path not in cache:
+                    cache[path] = _indexed_entries(_stored(path), key_field, value_field)
+                found = cache[path].get(key)
+        if found is None:
+            return None
+        if sealed:
+            match found:
+                case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
+                    found = payload
+                case _:
+                    raise Unreadable("the sealed choice does not match its key and payload")
+        return decoded(found)
+    except (OSError, Unreadable, RecursionError) as unread:
         _log.warning("a %s stored for %s is not this checkout's, so its launch runs again: %s",
                      label, target, unread)
         return None
 
 
-def _store_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
-                 target: str, key: str, value: Hashable | dict[str, tuple[str, assembled.Binary]]) -> None:
-    """Atomically write `{key_field: key, value_field: encoded(value)}` to `_verdicts_path(target)`."""
-    written = encoded(value)
-    dest = _verdicts_path(target)
+def _indexed_entries(entries: Sequence, key_field: str, value_field: str) -> dict[str, _records.JSON]:
+    return {key: entry[value_field] for entry in entries
+            if isinstance(entry, dict) and isinstance(key := entry.get(key_field), str)
+            and value_field in entry}
+
+
+def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
+                   target: str, dest: str, written: Mapping[str, _records.JSON]) -> None:
+    """Merge a batch with the current on-disk store under its one writer lock."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with filelock.FileLock(dest + '.lock'):
-        kept = [entry for entry in _stored(dest)
-                if not (isinstance(entry, dict) and entry.get(key_field) == key)]
-        write_atomically(dest, json.dumps({"target": target,
-                                           "data": [*kept, {key_field: key, value_field: written}]}))
-    with _LOADING:
-        cache.setdefault(dest, {})[key] = written
+        kept = [entry for entry in _stored(dest) if not (
+            isinstance(entry, dict) and isinstance(key := entry.get(key_field), str) and key in written)]
+        added = [{key_field: key, value_field: value} for key, value in written.items()]
+        write_atomically(dest, json.dumps({"target": target, "data": [*kept, *added]}))
+        with _LOADING:
+            if dest not in cache:
+                cache[dest] = _indexed_entries(kept, key_field, value_field)
+            cache[dest].update(written)
 
 
 def stored_verdict(target: str, key: str) -> Rebuilt | None:
@@ -1562,24 +1763,63 @@ def stored_verdict(target: str, key: str) -> Rebuilt | None:
 def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> None:
     """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_verdicts_path`), as
     the picks are (`encoded`), one writer at a time, the file replaced whole."""
-    _store_entry(_VERDICTS, "certified", "verdict", target, key, verdict)
+    _store_entries(_VERDICTS, "certified", "verdict", target, _verdicts_path(target), {key: encoded(verdict)})
 
 
 _CHOICES: dict[str, dict[str, _records.JSON]] = {}
 """Each store's derived choices this process read from it or stored there (`stored_choice`), by its path
 and key, beside its certification verdicts (`_verdicts_path`)."""
 
+type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
+
+_CHOICE_BATCH: contextvars.ContextVar[_ChoiceBatch | None] = _cache.untraced(
+    contextvars.ContextVar("stored_choice_batch", default=None))
+
+
+@contextlib.contextmanager
+def storing_choices() -> Iterator[None]:
+    """Use deferred choices immediately, and write them once per store on successful outer exit."""
+    if _CHOICE_BATCH.get() is not None:
+        yield
+        return
+    pending: _ChoiceBatch = {}
+    token = _CHOICE_BATCH.set(pending)
+    try:
+        yield
+    finally:
+        _CHOICE_BATCH.reset(token)
+    for (target, path), written in pending.items():
+        _store_choices(target, path, written)
+
+
+def _choice_checksum(target: str, key: str, payload: _records.JSON) -> str:
+    """Bind the complete record to its target and lookup key before decoding any of it."""
+    canonical = json.dumps((target, key, payload), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _store_choices(target: str, path: str, written: dict[str, _records.JSON]) -> None:
+    try:
+        _store_entries(_CHOICES, "priced", "choice", target, path, written)
+    except OSError as error:
+        _log.warning("the choices for %s could not be stored at %s: %s", target, path, error)
+
 
 def stored_choice(target: str, key: str) -> Rebuilt | None:
     """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
     (`_verdicts_path`), read once a process; none where none is stored or this checkout cannot rebuild it."""
-    return _stored_entry(_CHOICES, "priced", "choice", target, key, "derived choice")
+    return _stored_entry(_CHOICES, "priced", "choice", target, key, "derived choice", sealed=True)
 
 
 def store_choice(target: str, key: str, choice: Hashable) -> None:
-    """`choice` stored for `key` on `target` beside its certification verdicts (`_verdicts_path`), one writer
-    at a time, the file replaced whole."""
-    _store_entry(_CHOICES, "priced", "choice", target, key, choice)
+    """Keep a checked choice beside the verdicts; disk writes are optional for deciding the route."""
+    payload = encoded(choice)
+    envelope: _records.JSON = [_choice_checksum(target, key, payload), payload]
+    path = _verdicts_path(target)
+    if (batch := _CHOICE_BATCH.get()) is not None:
+        batch.setdefault((target, path), {})[key] = envelope
+    else:
+        _store_choices(target, path, {key: envelope})
 
 
 def shapes(value):
@@ -1589,15 +1829,75 @@ def shapes(value):
                         if isinstance(leaf, (jax.Array, np.ndarray)) else leaf, value)
 
 
-class Seen(list[Launch]):
-    """The launches traced under `seen`, each its op and keyed arguments, in the order they traced, and
-    `taken`, the config each took as it traced (`KernelOp.taken`: a pin, its own key's pick or its
-    heuristic) and the arguments it took it for (its own shapes, which its heuristic reads), in the
-    same order."""
+class Observed(NamedTuple):
+    """One launch traced under `seen`: its op and its arguments as its key reads them (`KernelOp.keyed`), the
+    config it took as it traced (`KernelOp.taken`: a pin, its own key's pick or its heuristic) and the
+    arguments it took it for (its own shapes, which its heuristic reads), its digest as its kernels carry it
+    (`report.launch_digest`), and its placement, whose GPU it was chosen for (`Placement`: a compile-only
+    GPU's, which no launch states once the trace ends)."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.taken: list[tuple[Hashable, tokamax.BoundArguments]] = []
+    op: KernelOp
+    keyed: tokamax.BoundArguments
+    config: Hashable
+    arguments: tokamax.BoundArguments
+    digest: str | None
+    placed: Placement
+    admission: tuning_evidence.Admission | None = None
+
+    @property
+    def launch(self) -> Launch:
+        """The launch as the store keys it (`_launch_key`): its op and keyed arguments."""
+        return self.op, self.keyed
+
+
+_CALL_SCOPED: contextvars.ContextVar[dict | None] = _cache.untraced(
+    contextvars.ContextVar("call_scoped", default=None))
+"""What a kernel call's making has read once (`one_call`, `call_scoped`): a call's own, which no trace reads
+to make its program (`_cache.untraced`), so no trace kept past the call is keyed by it."""
+
+
+def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """`function`, a kernel call's whole making (its route's choice, its config's derivation and pricing,
+    its launch's emission), within which `call_scoped` is one table: a hook a launch reads traced once
+    across them, where each traced it (train 1452's and 1461's reviews), nothing of it held past the
+    outermost call."""
+    @functools.wraps(function)
+    def within(*args: P.args, **kwargs: P.kwargs) -> R:
+        outer = _CALL_SCOPED.get()
+        token = _CALL_SCOPED.set({} if outer is None else outer)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _CALL_SCOPED.reset(token)
+
+    return within
+
+
+def call_scoped() -> dict | None:
+    """The table of the kernel call being made (`one_call`), None outside one."""
+    return _CALL_SCOPED.get()
+
+
+def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
+    """`build()` once a kernel call's making (`one_call`) for the object `held` (a hook, or a prepared
+    hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and the
+    numerics a kernel is chosen in, as `_TRACED`'s identities are keyed), `held` kept beside its result while
+    the call lasts so its identity names no other object; outside a call `build()` each time. `key`, hashable,
+    holds everything `build` reads besides `held` and the context (the site, the operands' kinds, dtypes and
+    tile): a key missing one replays a build made for another (K-F5: an output hook's program keyed without
+    the context replayed one assumption's trace under another)."""
+    call = call_scoped()
+    if call is None:
+        return build()
+    place = (id(held), key, jax_config.trace_context())
+    found = call.get(place)
+    if found is None:
+        found = call[place] = (held, build())
+    return found[1]
+
+
+class Seen(list[Observed]):
+    """The launches traced under `seen`, each as it was observed (`Observed`), in the order they traced."""
 
     def held(self) -> Seen:
         """These launches as a trace kept past its own keeps them (`dew.algebra.fusion`'s regions, replayed
@@ -1605,10 +1905,10 @@ class Seen(list[Launch]):
         the arguments it was taken for, their arrays as their own shapes and dtypes, so no tracer outlives
         the trace that made it."""
         kept = Seen()
-        kept.extend(self)
-        kept.taken.extend((config, tokamax.BoundArguments(ba.op, {name: shapes(value)
-                                                                 for name, value in ba.arguments.items()}))
-                          for config, ba in self.taken)
+        for observed in self:
+            shaped = tokamax.BoundArguments(observed.arguments.op, {
+                name: shapes(value) for name, value in observed.arguments.arguments.items()})
+            kept.append(observed._replace(arguments=shaped))
         return kept
 
 
@@ -1622,10 +1922,10 @@ class _Seen:
 
 @contextlib.contextmanager
 def seen() -> Iterator[Seen]:
-    """Each kernel launch traced within whose config is read from picks, its
-    op and keyed arguments (`KernelOp.keyed`) and the config it took
-    (`Seen.taken`), recorded as it traces: a fresh collection each time, so
-    a trace cached before traces again."""
+    """Each kernel launch traced within whose config is read from picks, as it
+    was observed (`Observed`: its op, keyed arguments, the config it took and
+    where), recorded as it traces: a fresh collection each time, so a trace
+    cached before traces again."""
     collected = _Seen()
     with _cache.KERNEL_SEEN(collected):
         yield collected.found
@@ -1638,84 +1938,378 @@ def noted(found: Seen) -> None:
     no collection is open."""
     if (collected := _cache.KERNEL_SEEN.value) is not None:
         collected.found.extend(found)
-        collected.found.taken.extend(found.taken)
+
+
+def _on_its_tpu() -> bool:
+    """Whether a trace here targets the TPU a measurement here runs on: the default device
+    (`get_default_device`, where `_measured` makes its operands), the process's default backend's own (whose
+    options, eviction and device time a measurement takes, `dew.telemetry.benchmark`) and a TPU, its
+    generation the trace's (`generation.backend`, `generation.device_target`), so a measurement times the
+    launches it traced on the device they target."""
+    device = get_default_device()
+    return (generation.backend() == device.platform == jax.default_backend() == "tpu"
+            and generation.device_target(device).generation == generation.gpu_target().generation)
 
 
 def tune(lower: Callable[[], jax.stages.Lowered], *,
          measure: bool = False) -> jax.stages.Lowered:
-    """An opt-in tuning run's program (bible §6: off by default): what `lower()`
-    lowers with every launch's config settled across the pool. The
+    """`tuned`'s program: what `lower()` lowers with every launch's config settled across the pool."""
+    return tuned(lower, measure=measure).lowered
+
+
+class Tuned(NamedTuple):
+    """A tuning run's program and what a run of it may launch (`tuned`)."""
+
+    lowered: jax.stages.Lowered
+    reached: Reach | None
+    """The program's reach (`reach`), its last lowering's; None where it is lowered as it is, untuned."""
+
+
+def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> Tuned:
+    """An opt-in tuning run's program (bible §6: off by default), and what a run of it may launch (its
+    `reach`, its last lowering's, which a caller counting its launches reads rather than lowering it again):
+    what `lower()` lowers with every launch's config settled across the pool. The
     lowering records its launches as it traces them (`seen`); process 0 takes
     its stored pick for each, with `measure` measuring and storing one for a
-    launch without where it has its GPU to itself, and every process takes
+    launch without where it has its device to itself, and every process takes
     exactly process 0's configs (`_settle`). Where that changes a config the
     lowering traced, it lowers again. A launch without a pick takes its heuristic. A measuring run of a step
-    with no launch of Dew's whose Triton kernels are another library's measures nothing it asked for, and is
-    refused (`Untunable`)."""
-    if not generation.triton_runs():
-        return lower()
-    with reading():
-        tuned = _cache.KERNEL_TUNES.get_global()
+    no launch of Dew's a run reaches (`_reached`) whose Triton kernels are another library's measures nothing
+    it asked for, and is refused (`Untunable`). A GPU that runs Dew's Pallas kernels
+    (`generation.triton_runs`) and a TPU core are tuned alike, each timed as its device reads it
+    (`dew.telemetry.benchmark.device_time`), a TPU's where the trace targets the TPU the process runs on
+    (`_on_its_tpu`); anywhere else (a compile-only TPU's trace on another host) the program is lowered as it
+    is."""
+    if not (generation.triton_runs() or _on_its_tpu()):
+        return Tuned(lower(), None)
+    measurer = _measurer(measure) if jax.process_index() == 0 else None
+    with reading(), tuning_evidence.measuring(None if measurer is None else measurer.target):
+        tunes = _cache.KERNEL_TUNES.get_global()
         with seen() as found:
             lowered = lower()
-        distinct = _distinct(found)
-        if measure and not distinct and (foreign := _foreign_kernels(lowered)):
-            raise Untunable(foreign)
-        _settle(distinct, measure=measure)
-        if _cache.KERNEL_TUNES.get_global() != tuned:
-            lowered = lower()
-    return lowered
+        reached = reach(found, lowered)
+        # Every process the same reach before any returns or raises: one settles only beside its peers.
+        _agreed_reach(reached)
+        if measure and not reached.launches and reached.foreign:
+            raise Untunable(reached.foreign)
+        _settle(reached.observed, measurer=measurer)
+        if _cache.KERNEL_TUNES.get_global() != tunes:
+            # A config changed: the program lowered again, its reach its own.
+            with seen() as found:
+                lowered = lower()
+            reached = reach(found, lowered)
+    return Tuned(lowered, reached)
 
 
-def _foreign_kernels(lowered: jax.stages.Lowered) -> tuple[str, ...]:
-    """The Triton kernels `lowered` launches that no launch of Dew's traced (their names carry no launch's
-    digest, `assembled.kernel_of`): another library's, outside the tuner."""
-    from dew.nn.kernels.lowered import kernel_calls
-
-    return tuple(dict.fromkeys(call.name for call in kernel_calls(lowered, unrun=True)
-                               if call.kind == "triton" and assembled.kernel_of(call.name)[1] is None))
+TUNED_COMPILERS = ("triton", "mosaic_gpu", "mosaic_tpu")
+"""The kernel compilers whose launches the tuner times (`tune`): a GPU's Triton and Mosaic GPU, a TPU's
+Mosaic TPU."""
 
 
-def _distinct(found: list[Launch]) -> list[Launch]:
-    """Each keyed launch of `found` once, as first traced: a decoder's layers of one shape launch the
-    same kernels at the same keys, which one decision, and one measurement, settles."""
-    distinct: dict[tuple[tokamax.Op, Hashable], Launch] = {}
-    for op, ba in found:
-        distinct.setdefault((_identity(ba.op), ba.autotuning_cache_key), (op, ba))
+class Reach(NamedTuple):
+    """What a run of a lowered step may launch (`reach`)."""
+
+    observed: tuple[Observed, ...]
+    """Every reached launch as observed: each call of one launch, at each placement and with its own
+    arguments, which its pick must hold for (`_settle`)."""
+    foreign: tuple[str, ...]
+    """The kernels a run may reach of a compiler the tuner times (`TUNED_COMPILERS`) that no launch of Dew's
+    traced (no launch's digest on the call, `KernelCall.launched`), each named with its compiler: another
+    library's (tokamax's Triton, JAX's Splash attention on a TPU), outside the tuner."""
+
+    @property
+    def launches(self) -> list[Observed]:
+        """Each distinct launch reached (`_distinct`), as first traced: the launches `tune` settles and
+        `tools/kernel_picks.py` counts."""
+        return _distinct(self.observed)
+
+
+def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
+    """The launches of `found` and the foreign kernels a run of `lowered` may make, read in one walk of its
+    reached calls (`lowered.reached_calls`: none behind a loop of no trips or in a conditional's arm its
+    trace decided against): a call carrying a launch's digest is Dew's, one carrying none foreign. A call
+    stating its caller (`KernelCall.caller`: a Mosaic GPU or FFI kernel's) reaches the launch of that digest
+    alone, its mode among it (`report.launch_digest`: a scan's reverse launch is not its forward's, however
+    alike their shapes and config); one naming its launch by its kernel's name alone (a Triton or TPU call's,
+    `report.named`), which states no mode, reaches the launches of its identity and config in either."""
+    from dew.nn.kernels.lowered import reached_calls
+
+    called, named, foreign = set(), set(), {}
+    for call in reached_calls(lowered):
+        # Its digest read once: a Triton or TPU call's parsed from its kernel's name.
+        digest = call.launched
+        if digest is None:
+            if call.kind in TUNED_COMPILERS:
+                foreign[f"{call.kind}: {call.name}"] = None
+        elif call.caller is not None:
+            called.add(digest)
+        elif (launch := report.traced(digest)) is not None:
+            named.add((launch.identity, launch.config))
+    reached = [observed for observed in found if observed.digest is not None and (
+        observed.digest in called or ((launch := report.traced(observed.digest)) is not None
+                                      and (launch.identity, launch.config) in named))]
+    return Reach(tuple(reached), tuple(foreign))
+
+
+def _agreed_reach(reached: Reach, agree: Callable[[str, Callable[[], list]], list] = _coordination.agreed_same
+                  ) -> None:
+    """Refuse, on every process alike (`_coordination.PoolDiffers`, `agree`'s), a reach the pool's processes
+    do not share: each launch as the store names it (`_launch_json`: its op's whole identity and its
+    arguments, in order) with each of its calls, by its own signature (`_call_signature`: a row count its key
+    buckets) and the facts of the placement it traced at (`_placement_facts`): a pick is held to each
+    (`_takes`), so a process calling it otherwise decides otherwise; the GPU models its placements name
+    (`_mesh_kind`) and the foreign kernels. A
+    process's cached picks may lower another arm of a decided conditional than its peers', one reaching a
+    launch the others do not, where the one reaching none would return before the settlement its peers wait
+    at (`_settle`'s agreement); a process failing to state its own (a launch no JSON names) fails every
+    process. Agreed, what follows (`_one_kind`, `Untunable`) raises on every process or none."""
+    def stated() -> list:
+        calls = _calls(reached.observed)
+
+        def named(observed: Observed) -> list:
+            called = calls[_distinct_key(observed)]
+            return [_launch_json(observed.keyed),
+                    sorted({(signature, _placement_facts(placed)) for placed, signature in called})]
+
+        return [[named(observed) for observed in reached.launches],
+                sorted({_mesh_kind(observed.placed) for observed in reached.launches}), list(reached.foreign)]
+
+    agree("a tuning run's reach", stated)
+
+
+def _one_kind(placements: Iterable[Placement]) -> str | None:
+    """The GPU model launches traced at `placements` key their picks by (`_mesh_kind`), one store's (`tune`
+    settles each at its own placement, its facts its own); none of none, several refused."""
+    kinds = {_mesh_kind(placed) for placed in placements}
+    if len(kinds) > 1:
+        raise ValueError(f"a lowering's reached launches were chosen for GPUs of several models: "
+                         f"{sorted(kinds)}")
+    return next(iter(kinds), None)
+
+
+def _distinct(found: Sequence[Observed]) -> list[Observed]:
+    """Each keyed launch of `found` once a GPU model (`_mesh_kind`, its store's), as first traced: a decoder's
+    layers of one shape launch the same kernels at the same keys, which one decision, and one measurement,
+    settles; one launch traced for two models is two, which `_one_kind` refuses."""
+    distinct: dict[tuple[str, tokamax.Op, Hashable], Observed] = {}
+    for observed in found:
+        distinct.setdefault(_distinct_key(observed), observed)
     return list(distinct.values())
 
 
-def _settle(found: list[Launch], *, measure: bool) -> int:
-    """Take process 0's configs for the keyed launches `found` on every process,
-    process 0 measuring a launch without a pick where `measure` and it has its
-    GPU to itself: its picks, and for a launch it has none for the heuristic,
-    which every process launches there and none stores, so the launch stays
-    unmeasured. Each distinct launch is decided, and measured, once. Returns
-    how many still have no pick."""
+def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
+    """A launch's key once a GPU model (`_distinct`): its store's model, its op as its picks name it and its
+    cache key."""
+    return _mesh_kind(observed.placed), _identity(observed.keyed.op), observed.keyed.autotuning_cache_key
+
+
+def _calls(found: Sequence[Observed]) -> dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str],
+                                                                                    Observed]]:
+    """Each distinct launch's calls (`_distinct_key`), as first traced, one of each placement and call
+    signature (`_call_signature`), by them: a launch of one key called at several (a region of a step making
+    its axes explicit, a target assumed with another's facts, another shape bucketed to its key), whose pick
+    each must take (`_takes`)."""
+    calls: dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str], Observed]] = {}
+    for observed in found:
+        key = observed.placed, _call_signature(observed)
+        calls.setdefault(_distinct_key(observed), {}).setdefault(key, observed)
+    return calls
+
+
+def _call_signature(observed: Observed) -> str:
+    """A call as the store names a launch (`_launch_json`), what its taking a pick reads: its key's op and
+    hooks (their traced keys, the same on every process, `KernelOp.keyed`, none traced again) and every other
+    argument its own, its operands at their own shapes however nested (a row count its key buckets, a
+    gathered table's length within a tuple)."""
+    own, hooks = observed.arguments.arguments, observed.op.HOOKS
+    arguments = {name: value if name in hooks or name not in own else shapes(own[name])
+                 for name, value in observed.keyed.arguments.items()}
+    signature = _launch_json(tokamax.BoundArguments(observed.keyed.op, arguments))
+    if observed.admission is not None:
+        signature["programs"] = {json.dumps(encoded(c), sort_keys=True): digest
+                                 for c, digest in observed.admission.programs.items()}
+    return json.dumps(signature, sort_keys=True)
+
+
+def _placement_facts(placed: Placement) -> str:
+    """The facts of the GPU a launch traced at `placed` was chosen for (`_placed_in`: its assumed target's
+    and its concrete devices' own), stated as a pool's processes compare them (`_agreed_reach`)."""
+    from dew import _facts
+
+    with _placed_in(placed):
+        return repr(_facts.stated(generation.gpu_target()))
+
+
+def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:
+    """The fastest of `timings` that ran at a config every one of `calls` takes as its pick (`_takes`),
+    pruned to it; None where none does: a pick one call could not take would fall back to its own derivation
+    there (`KernelOp.taken`), its config another than its peers'."""
+    ran = timings.prune_errors()
+    held = Timings({config: ran[config] for config in _takes(calls, list(ran))
+                    if all(call.admission is None or ran[config].metadata.get("program")
+                           == call.admission.programs[config]
+                           for call in calls)})
+    return held.prune() if held else None
+
+
+def _takes(calls: Sequence[Observed], configs: Sequence[Hashable] | None = None) -> list[Hashable]:
+    """Those of `configs` (the first call's space in its order where None) every one of `calls` takes as its
+    pick, as `KernelOp.taken` reads one at the call's placement: in its key's space there (`_pick`; each space
+    read once, every space's before any legality), and taken by the call's own arguments
+    (`KernelOp.pinnable`)."""
+    spaces = []
+    for call in calls:
+        with _placed_in(call.placed):
+            if call.admission is not None:
+                spaces.append(list(call.admission.programs))
+            elif call.op.candidate_dependent():
+                spaces.append([])  # No trace-owned evidence to apply to this observation.
+            else:
+                spaces.append(list(_live_bucket(call.op, call.keyed).autotuning_configs))
+    held = [set(space) for space in spaces]
+    common = [config for config in (spaces[0] if configs is None else configs)
+              if all(config in space for space in held)]
+    return [config for config in common if all(_legal(call, config) for call in calls)
+            and len({call.admission.programs[config] for call in calls if call.admission is not None}) <= 1]
+
+
+def _legal(call: Observed, config: Hashable) -> bool:
+    """Whether `call`'s own arguments take `config` at its placement (`KernelOp.pinnable`)."""
+    if call.admission is not None:
+        return config in call.admission.programs
+    with _placed_in(call.placed):
+        return call.op.pinnable(call.arguments, call.op.completed(call.arguments, config))
+
+
+def _description(call: Observed) -> dict[str, JSON]:
+    if call.admission is None:
+        return _described(call.keyed)
+    return {**_launch_json(call.keyed), "derived": encoded(call.admission.derived)}
+
+
+def _effective(call: Observed) -> Hashable | None:
+    """The pick `call` takes at its placement, as `KernelOp.taken` reads one (`_pick`, legal by its own
+    arguments); None where it takes its own derivation."""
+    with _placed_in(call.placed):
+        if call.op.candidate_dependent():
+            stored = call.keyed.cached_autotuning_data
+            pick = _usable(stored, [call]) if isinstance(stored, Timings) else None
+        else:
+            pick = _pick(call.op, call.keyed)
+        if not pick:
+            return None
+        config = call.op.completed(call.arguments, pick.fastest_config)
+        return config if call.op.pinnable(call.arguments, config) else None
+
+
+def _timings_of(observed: Observed) -> Timings | None:
+    """Every timing that ran of `observed`'s launch on its GPU model (`_TIMINGS`: its store's and this
+    process's measurements, whatever pick a settlement installed since), else its cached pick's, whichever
+    its space at its placement holds (`_pick` would read none where its fastest is not), which `_usable`
+    filters by every call; none where tokamax's cache is ignored (`--tokamax_ignore_autotuning_cache`), as
+    a launch's own read takes none."""
+    if tokamax_config.ignore_autotuning_cache.value:
+        return None
+    kind, (op, key) = _mesh_kind(observed.placed), _launch_key(observed.keyed)
+    observed.op.get_autotuning_cache(kind)  # its store read in
+    if (held := _TIMINGS.get((op, kind), {}).get(key)) is not None:
+        return held
+    with _placed_in(observed.placed):
+        stored = observed.keyed.cached_autotuning_data
+    return stored if isinstance(stored, Timings) else None
+
+
+class Measurer(NamedTuple):
+    """The GPU a process measures launches on (`_settle`): its model (`kind`, the store its picks key by), its
+    facts (`target`: the attached GPU's, which a launch is timed for only where its placement chose it,
+    `_chosen_for`), its timing of a launch's configs every call takes (`measured`, `_measured`'s) and its
+    store of the timings (`store`, `_store`'s)."""
+
+    kind: str
+    target: generation.GpuTarget
+    measured: Callable[[KernelOp, tokamax.BoundArguments, Sequence[Observed]], Timings]
+    store: Callable[[str, Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]]], None]
+
+
+def _measurer(measure: bool) -> Measurer | None:
+    """This process's measurer (`Measurer`) where `measure` and it has its GPU to itself
+    (`_cache.measures_picks`): its attached GPU's, timing and storing as a run does; None where it measures
+    none."""
+    if not (measure and _cache.measures_picks()):
+        return None
+    # The device that runs the timing, its own facts whatever the caller assumes or its mesh names.
+    device = get_default_device()
+    return Measurer(device.device_kind, generation.device_target(device), _measured, _store)
+
+
+def _chosen_for(placed: Placement, target: generation.GpuTarget) -> bool:
+    """Whether a launch traced at `placed` was chosen for `target`: the GPU its placement states
+    (`gpu_target` within it: the device it assumed, its facts its own, else its mesh's or the attached
+    one's) is `target`, its kernels compiled for it, not interpreted. A launch an assumed device chose (an
+    A100's tiles traced on an H100's host, no mesh naming it) is never timed on another GPU, nor its timings
+    stored in that GPU's picks (Train 1478's review)."""
+    with _placed_in(placed):
+        chosen = generation.gpu_target()
+    return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
+
+
+def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
+    """Take process 0's configs for the keyed launches `found`, each read, checked and stored at its own
+    placement (`Observed.placed`: its mesh and the target assumed as it traced, whose facts its picks are
+    held to) and keyed by its GPU's model (`_one_kind`; a store of another GPU's picks is no pick of theirs),
+    on every process, process 0 measuring a launch without a pick on its `measurer`'s GPU where that is the
+    launch's GPU model (a launch traced for another, a compile-only GPU's, measured on none): its picks, and
+    for a launch it has none for the heuristic, which every process launches there and none stores, so the
+    launch stays unmeasured. Each distinct launch is decided, and measured, once, its pick one every
+    call of it takes (`_usable`, read from every config its store measured that ran; measured, among the
+    configs each may time and take, `_measured`), and the launch lowered again where any call's pick
+    changed (`_effective`). Returns how many still have a call without a pick."""
+    calls = {key: list(group.values()) for key, group in _calls(found).items()}
     found = _distinct(found)
-    if not found:
+    kind = _one_kind(observed.placed for observed in found)
+    if kind is None:
         return 0
-    kind = _kind(found[0][1])
 
     def decided() -> str | None:
         if jax.process_index() != 0:
             return None
-        decisions, timed = [], []
-        for op, ba in found:
-            if (fastest := _pick(ba)) is not None:
-                decisions.append((ba, fastest))
-                continue
-            if measure and _cache.measures_picks():
-                timings = _measured(op, ba)
-                if timings.prune_errors():
-                    timed.append((ba, timings))
-                    decisions.append((ba, timings.prune()))
+        decisions, timed = [], {}
+        measuring = measurer if measurer is not None and measurer.kind == kind else None
+        for observed in found:
+            op, ba = observed.launch
+            group = calls[_distinct_key(observed)]
+            fastest = None if (held := _timings_of(observed)) is None else _usable(held, group)
+            # Timed only at a call's placement that chose it for the GPU attached, whichever call traced
+            # first: that call first, its placement the one its candidates compile at
+            # (`_candidate_compiles`), every call's legality still read (`_measurable`).
+            timing = None if fastest is not None or measuring is None else next(
+                (call for call in group if _chosen_for(call.placed, measuring.target)), None)
+            if timing is not None and measuring is not None:
+                ordered = [timing, *(call for call in group if call is not timing)]
+                measured = measuring.measured(timing.op, _live_bucket(timing.op, timing.keyed), ordered)
+                if not measured.prune_errors():
+                    _log.warning("no config of %s compiled or ran; it keeps its heuristic: %s",
+                                 type(op).__name__, next(iter(measured.values()), None))
                     continue
-                _log.warning("no config of %s compiled or ran; it keeps its heuristic: %s",
-                             type(op).__name__, next(iter(timings.values()), None))
-        if timed:
-            _store(kind, timed)
-        return dumps_picks(kind, decisions)
+                # Merged into those held, each config measured again replaced: this group's space is narrower
+                # than another's whose pick the held timings still give. The store merges what was measured
+                # alone into what it holds as it is written (`_store`), another writer's since kept.
+                fresh = measured.prune_errors()
+                timings = Timings({**(held.prune_errors() if held is not None else {}), **fresh})
+                identity, key = _launch_key(ba)
+                _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
+                # Stored at the placement they were measured at, its derivation theirs.
+                with _placed_in(timing.placed):
+                    timed[_launch_key(ba)] = _description(timing), fresh
+                fastest = _usable(timings, group)
+            if fastest is None:
+                continue
+            # Each entry made at its launch's placement, the derived config it carries its GPU's (`_entry`).
+            with _placed_in(observed.placed):
+                decisions.append({**_description(observed), "timings": _timings_json(fastest)})
+        if timed and measuring is not None:
+            measuring.store(kind, timed)
+        return _picks_json(kind, decisions)
 
     text = _coordination.broadcast_from_process_zero(_coordination.agreed("settling kernel configs", decided))
     picked = _keyed([(_launch(entry), _timings(entry["timings"])) for entry in json.loads(text)["data"]])
@@ -1723,37 +2317,49 @@ def _settle(found: list[Launch], *, measure: bool) -> int:
         (op, key): fastest for op, key, fastest in _kernel_launches(picked)}
 
     def launched() -> list[Hashable]:
-        # The configs the launches take, as the trace read them; tokamax's ignore-cache setting keeps
+        # The config every reached call takes, as the trace read it; tokamax's ignore-cache setting keeps
         # the picks None.
-        return [_config(_pick(ba)) for _, ba in found]
+        return [_effective(call) for group in calls.values() for call in group]
 
     traced = launched()
-    for op, ba in found:
-        picks, key = op.get_autotuning_cache(kind), ba.autotuning_cache_key
+    for op, ba in (observed.launch for observed in found):
+        launch = _launch_key(ba)
+        picks, key = op.get_autotuning_cache(kind), launch[1]
         picks.pop(key, None)
-        if (fastest := settled.get((ba.op, key))) is not None:
+        if (fastest := settled.get(launch)) is not None:
             picks[key] = fastest
     changed = launched() != traced
     if any(_coordination.from_every_process(changed)):
         # A program lowered again traces again, with the picks it now reads.
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
-    return sum(_pick(ba) is None for _, ba in found)
+    return sum(any(_effective(call) is None for call in group) for group in calls.values())
 
 
 @contextlib.contextmanager
-def pinned(configs: Mapping[type[KernelOp], Hashable]) -> Iterator[None]:
+def pinned(configs: Mapping[type[KernelOp] | tuple[tokamax.Op, Hashable], Hashable]) -> Iterator[None]:
     """Each launch of a kernel `configs` names, traced within, takes that
     config where its space at the launch's key holds it, any stored pick
     or heuristic set aside: for the float64 gate at every config of a space,
-    and for a lab that times one. An enclosing block's pins of other kinds
-    hold within it too, a kind it pins again taking its own (M-NA-5: a
-    decode's pin of its attention forward dropped a lab's pin of its merged
-    launch)."""
+    and for a lab that times one. A launch named as the store keys it (`(op, key)`, `_launch_key` of its
+    keyed arguments: its op whole and its `autotuning_cache_key`) is pinned alone, before any pin of its
+    kind: a config one launch of a kind refuses (a forward's tile its transposed gradient spills, a scaled
+    attention forward's its registers do) is held to the gate at the launch that takes it. An enclosing
+    block's pins of other kinds hold within it too, a kind it pins again taking its own (M-NA-5: a decode's
+    pin of its attention forward dropped a lab's pin of its merged launch)."""
     held = {**dict(_cache.KERNEL_PINS.value), **configs}
     # In one order whatever order `configs` names them, so equal pins are one trace context (the head
     # review of row 12169).
-    with _cache.KERNEL_PINS(tuple(sorted(held.items(), key=lambda pin: _named(pin[0])))):
+    with _cache.KERNEL_PINS(tuple(sorted(held.items(), key=lambda pin: _pin_name(pin[0])))):
         yield
+
+
+def _pin_name(pinned: type[KernelOp] | tuple[tokamax.Op, Hashable]) -> str:
+    """A pin's kind's name (`_named`), its launch's op and key beside it where it names one (as their `repr`s
+    state them)."""
+    if isinstance(pinned, tuple):
+        op, key = pinned
+        return f"{_named(type(op))} {op!r} at {key!r}"
+    return _named(pinned)
 
 
 @contextlib.contextmanager
@@ -1768,10 +2374,10 @@ def pinned_where_taken[Op: KernelOp](op: Op, ba: tokamax.BoundArguments) -> Iter
     if op.config is not None and not op.pinnable(ba, op.completed(ba, op.config)):
         op = op.replace(config=None)
     kind = type(op)
-    pins = dict(_cache.KERNEL_PINS.value)
-    if kind not in pins or op.pinnable(ba, op.completed(ba, pins[kind])):
+    if (pin := op.pinned(ba)) is None or op.pinnable(ba, pin):
         yield op
         return
-    with _cache.KERNEL_PINS(tuple((pinned_kind, config) for pinned_kind, config in _cache.KERNEL_PINS.value
-                                  if pinned_kind is not kind)):
+    # Its kind's pins set aside, at any key.
+    with _cache.KERNEL_PINS(tuple((pinned, config) for pinned, config in _cache.KERNEL_PINS.value
+                                  if (type(pinned[0]) if isinstance(pinned, tuple) else pinned) is not kind)):
         yield op

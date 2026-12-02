@@ -7,8 +7,8 @@ weights scattered by their ids, as exact as vLLM's float32 run against its float
 router its own recording (tools/venv_reference.py's `router-<case>` sites), Dew's float64 run held to the
 recorded sketch. A token's chosen experts are its weights' support, so an expert Dew chose that vLLM did
 not is an error of a whole weight. Every drawn token's k-th and (k+1)-th selection scores, and its groups'
-scores where it chooses among groups, are at least MARGIN apart in float64 (`margins`), so float32
-rounding cannot change a choice.
+scores where it chooses among groups, are at least `selection_margins.MARGIN` apart in float64
+(`margins`), so float32 rounding cannot change a choice.
 
 Dew's router divides by the chosen scores' sum plus 1e-20, as the Kimi Linear and DeepSeek releases do,
 where vLLM divides by the sum alone; the drawn sums are far above where that shows in float32.
@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import selection_margins
 from recorded_runs import assert_arms_as_recorded
 
 from dew.nn.moe import Router
@@ -45,7 +46,6 @@ ROUTER_SEEDS = {"kimi": 8, "grouped": 8, "softmax": 16, "unbiased": 8}
 OUTPUTS = ("weights",)
 """The leaf `dew` gives, each site's recorded leaf."""
 TOKENS = 64
-MARGIN = 1e-5
 
 
 def margins(logits: np.ndarray, bias: np.ndarray, config: dict) -> np.ndarray:
@@ -60,20 +60,15 @@ def margins(logits: np.ndarray, bias: np.ndarray, config: dict) -> np.ndarray:
     selection = scores + bias.astype(np.float64)
     groups = selection.reshape(len(selection), config["num_expert_group"], -1)
     grouped = np.sort(groups, -1)[..., -2:].sum(-1) if config["bias"] else groups.max(-1)
-    ranked = -np.sort(-grouped, -1)
-    gaps = [np.full(len(selection), np.inf)]
-    if config["topk_group"] < config["num_expert_group"]:
-        gaps.append(ranked[:, config["topk_group"] - 1] - ranked[:, config["topk_group"]])
     kept = np.argsort(-grouped, -1)[:, :config["topk_group"]]
     within = np.take_along_axis(groups, kept[..., None], 1).reshape(len(selection), -1)
-    ordered = -np.sort(-within, -1)
-    gaps.append(ordered[:, config["topk"] - 1] - ordered[:, config["topk"]])
-    return np.min(gaps, 0)
+    return np.minimum(selection_margins.top_margin(grouped, config["topk_group"], relative=False),
+                      selection_margins.top_margin(within, config["topk"], relative=False))
 
 
 def drawing(case: str):
     """`draw(seed)` of `case`: a bias of the experts' scale (zero for an unbiased router) and TOKENS rows of
-    gate logits, each drawn until its choices clear MARGIN (`margins`)."""
+    gate logits, each drawn until its choices clear `selection_margins.MARGIN` (`margins`)."""
     config = CASES[case]
     experts, sigmoid = config["experts"], config["scoring_func"] == "sigmoid"
 
@@ -84,7 +79,7 @@ def drawing(case: str):
         rows = []
         while len(rows) < TOKENS:
             row = (rng.standard_normal((1, experts)) * 2).astype(np.float32)
-            if margins(row, bias, config)[0] >= MARGIN:
+            if margins(row, bias, config)[0] >= selection_margins.MARGIN:
                 rows.append(row[0])
         numbers = {key: value for key, value in config.items() if key not in ("experts", "scoring_func")}
         return {"logits": np.stack(rows), "bias": bias, "config.sigmoid": np.asarray(sigmoid),

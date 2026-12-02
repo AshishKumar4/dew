@@ -7,6 +7,7 @@ counting the questions with a known answer. The proper scoring rules
 """
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 
@@ -30,21 +31,46 @@ class Answered:
 
     @classmethod
     def of(cls, artifact: Artifact) -> "Answered":
-        if not isinstance(artifact, Decisions):
-            raise TypeError(f"a decision metric reads Decisions, not {type(artifact).__name__}")
-        decisions = artifact
-        scored = np.asarray(decisions.scored, bool)
+        decisions, scored = _scored(artifact)
         return cls(np.asarray(decisions.probabilities, np.float64)[scored],
                    np.asarray(decisions.options, bool)[scored], np.asarray(decisions.labels)[scored],
                    np.asarray(decisions.targets, np.float64)[scored],
                    np.asarray(decisions.ordinal, bool)[scored])
 
 
+def _scored(artifact: Artifact) -> tuple[Decisions, np.ndarray]:
+    """`artifact`, the decisions a decision metric reads, and which of its questions are scored."""
+    if not isinstance(artifact, Decisions):
+        raise TypeError(f"a decision metric reads Decisions, not {type(artifact).__name__}")
+    return artifact, np.asarray(artifact.scored, bool)
+
+
+class _Chosen(NamedTuple):
+    """A `Decisions`' scored questions as a top-choice metric reads them (`_chosen`): the decisions, which
+    questions are scored, and of each scored one its top probability among the options it offers, that
+    option's index and the right option's index."""
+
+    decisions: Decisions
+    scored: np.ndarray
+    top: np.ndarray
+    predicted: np.ndarray
+    gold: np.ndarray
+
+
+def _chosen(artifact: Artifact) -> _Chosen:
+    """`artifact`'s scored questions' choices (`_Chosen`), an option not offered never chosen: the one
+    reading every top-choice metric scores by (`_tops`, `MacroF1`)."""
+    decisions, scored = _scored(artifact)
+    probabilities = np.where(np.asarray(decisions.options, bool)[scored],
+                             np.asarray(decisions.probabilities, np.float64)[scored], -1.0)
+    return _Chosen(decisions, scored, probabilities.max(axis=-1), probabilities.argmax(axis=-1),
+                   np.asarray(decisions.labels)[scored])
+
+
 def _tops(artifact: Artifact) -> tuple[np.ndarray, np.ndarray]:
     """Each answered question's top probability, and whether its top option is the right one."""
-    answered = Answered.of(artifact)
-    probabilities = np.where(answered.options, answered.probabilities, -1.0)
-    return probabilities.max(axis=-1), probabilities.argmax(axis=-1) == answered.labels
+    chosen = _chosen(artifact)
+    return chosen.top, chosen.predicted == chosen.gold
 
 
 @dataclass(frozen=True)
@@ -76,16 +102,13 @@ class MacroF1:
 
     def __call__(self, artifact: Artifact, batch: Batch, /) -> dict[int, np.ndarray]:
         """Return each class's true positives, false positives and false negatives in the batch."""
-        if not isinstance(artifact, Decisions) or artifact.classes is None:
+        chosen = _chosen(artifact)
+        if chosen.decisions.classes is None:
             raise TypeError("macro F1 reads Decisions that carry each option's class (a run's rows)")
-        scored = np.asarray(artifact.scored, bool)
-        lanes = np.asarray(artifact.classes, np.int64)[scored]
+        lanes = np.asarray(chosen.decisions.classes, np.int64)[chosen.scored]
         classes = (lanes[..., 0] << 32) | (lanes[..., 1] & 0xFFFFFFFF)
-        probabilities = np.where(np.asarray(artifact.options, bool)[scored],
-                                 np.asarray(artifact.probabilities, np.float64)[scored], -1.0)
         rows = np.arange(len(classes))
-        predicted = classes[rows, probabilities.argmax(axis=-1)]
-        gold = classes[rows, np.asarray(artifact.labels)[scored]]
+        predicted, gold = classes[rows, chosen.predicted], classes[rows, chosen.gold]
         counts: dict[int, np.ndarray] = {}
         for guess, truth in zip(predicted.tolist(), gold.tolist(), strict=True):
             if guess == truth:

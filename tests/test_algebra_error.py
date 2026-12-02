@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from kernel_compile import TPU_TOPOLOGIES
 from reference_error import assert_as_exact
 
 from dew import algebra
@@ -240,11 +241,6 @@ def test_a_program_naming_a_dot_algorithm_compiles_for_a_gpu():
         owned_program(split).compiled(operand, operand)
 
 
-TPU_TOPOLOGIES = {"v5e": "v5e:2x2", "v6e": "v6e:2x2"}
-"""Each TPU generation's compile-only topology (`dew.training.ahead.compile_only_tpus`), of which a product
-takes one chip."""
-
-
 def _compiles_on_a_tpu(generation_name: str, preset: jax.lax.DotAlgorithmPreset) -> bool:
     """Whether libtpu compiles a `[256, 256] @ [256, 256]` float32 product in `preset` for a compile-only TPU
     of `generation_name`, as XLA:TPU lowers it: an algorithm it does not run is refused at its compile
@@ -313,6 +309,114 @@ def test_the_accurate_policy_takes_a_compensated_sum_where_every_form_rounds_its
     choice = choose(three_terms, OPERANDS * 3, accurate=True, saturation=algebra.SATURATION, admits=admits)
     assert choice.chosen.compensated
     assert not admits(three_terms, choice.chosen.function)
+
+
+def test_the_compensated_derivation_retains_both_products_rounding_residuals():
+    from dew.algebra.error import Candidate, compensated
+
+    def difference(a, b, c, d):
+        first = a * b
+        return first - c * d, first
+
+    p, q = np.float32(2 ** -13), np.float32(2 ** -14)
+    values = tuple(np.asarray(v, np.float32) for v in (1 + p, 1 - p, 1 + q, 1 - q))
+    parms = (jax.ShapeDtypeStruct((), jnp.float32),) * 4
+    tree = jax.tree.structure(jax.eval_shape(difference, *parms))
+    derived = compensated(Candidate("written", 0.0, difference), parms, tree)
+    assert derived is not None
+    evaluate = jax.jit(derived.function)
+    residual, first = evaluate(*values)
+    np.testing.assert_equal(np.asarray(residual), np.float32(q * q - p * p))
+    np.testing.assert_equal(np.asarray(first), np.float32(1))
+    gradient = jax.jit(jax.grad(lambda *x: evaluate(*x)[0], argnums=(0, 1, 2, 3)))(*values)
+    a, b, c, d = values
+    np.testing.assert_array_equal(gradient, (b, a, -d, -c))
+
+
+@pytest.mark.parametrize("boundary", ["plain", "product", "reduction"])
+def test_a_compensated_product_reduction_keeps_its_rounding_residual_and_both_gradients(boundary):
+    from dew.algebra.error import Candidate, compensated
+
+    multiply = jax.jit(jnp.multiply) if boundary == "product" else jnp.multiply
+    reduce_sum = jax.jit(jnp.sum) if boundary == "reduction" else jnp.sum
+
+    def dot_as_sum(x, y):
+        return reduce_sum(multiply(x, y))
+
+    def draw(seed):
+        bit = 2.0 ** -(13 + seed % 4)
+        return np.asarray([1 + bit, -1], np.float32), np.asarray([1 - bit, 1], np.float32)
+
+    operands = (jax.ShapeDtypeStruct((2,), jnp.float32),) * 2
+    scalar = jax.ShapeDtypeStruct((), jnp.float32)
+    derived = compensated(Candidate("written", 0.0, dot_as_sum), operands, jax.tree.structure(scalar))
+    assert derived is not None
+    x, y = draw(0)
+    exact = np.sum(x.astype(np.float64) * y.astype(np.float64))
+    value, gradient = jax.jit(jax.value_and_grad(derived.function, argnums=(0, 1)))(x, y)
+    np.testing.assert_equal(np.asarray(value), exact)
+    np.testing.assert_array_equal(gradient, (y, x))
+    admits = gate(dot_as_sum, draw)
+    assert admits(derived.function, dot_as_sum)
+    assert not admits(dot_as_sum, derived.function)
+
+
+def test_the_compensated_sum_and_its_direct_reader_share_one_add_cotangent():
+    from dew.algebra.error import Candidate, compensated
+
+    def added(a, b):
+        z = a + b
+        return jnp.sum(z), z
+
+    a, b = np.float32(1), np.asarray([1, 3], np.float32)
+    operands = (jax.ShapeDtypeStruct((), a.dtype), jax.ShapeDtypeStruct(b.shape, b.dtype))
+    tree = jax.tree.structure(jax.eval_shape(added, *operands))
+    derived = compensated(Candidate("written", 0.0, added), operands, tree)
+    assert derived is not None
+
+    def adjoint(a, b):
+        _, pull = jax.vjp(derived.function, a, b)
+        scale = 2 ** 24
+        return pull((jnp.float32(scale), jnp.asarray([-scale, 1 - scale], jnp.float32)))
+
+    da, db = jax.jit(adjoint)(a, b)
+    np.testing.assert_equal(np.asarray(da), np.float32(1))
+    np.testing.assert_array_equal(db, [0, 1])
+
+
+def test_a_compensated_float64_product_does_not_transpose_the_split_rescale():
+    from dew.algebra.error import Candidate, compensated
+
+    def dot_as_sum(x, y):
+        return jnp.sum(x * y)
+
+    with jax.enable_x64():
+        scalar = jax.ShapeDtypeStruct((), jnp.float64)
+        operands = (jax.ShapeDtypeStruct((1,), jnp.float64),) * 2
+        derived = compensated(Candidate("written", 0.0, dot_as_sum), operands, jax.tree.structure(scalar))
+        assert derived is not None
+
+        def adjoint(x, y):
+            value, pull = jax.vjp(derived.function, x, y)
+            return value, pull(jnp.float64(2.0 ** 1023))[0]
+
+        x, y = np.asarray([2.0 ** 1023]), np.asarray([0.25])
+        value, dx = jax.jit(adjoint)(x, y)
+        np.testing.assert_equal(np.asarray(value), 2.0 ** 1021)
+        np.testing.assert_array_equal(dx, [2.0 ** 1021])
+
+
+def test_a_compensated_float64_product_preserves_the_low_bits_of_a_literal():
+    from dew.algebra.error import Candidate, compensated
+
+    def difference(x):
+        return jnp.float64(1 + 2 ** -40) * x - x
+
+    with jax.enable_x64():
+        operand = jax.ShapeDtypeStruct((), jnp.float64)
+        derived = compensated(Candidate("written", 0.0, difference), (operand,), jax.tree.structure(operand))
+        assert derived is not None
+        np.testing.assert_equal(float(jax.jit(derived.function)(np.float64(1))), 2 ** -40)
 
 
 def ranged(seed):

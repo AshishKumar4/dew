@@ -20,6 +20,7 @@ wrapper that intercepts it does.
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 from collections.abc import Callable, Sequence
 from typing import TypeGuard
@@ -31,14 +32,25 @@ from flax.core import meta
 from flax.linen.dtypes import promote_dtype
 from flax.typing import PrecisionLike
 
-from dew.nn.dense import Dense, _biased, _plain_dense, _promoted, _rounds_once, intercepting, observed
+from dew.nn.dense import (
+    Dense,
+    _biased,
+    _plain_dense,
+    _promoted,
+    _rounds_once,
+    column_product,
+    intercepting,
+    observed,
+)
 from dew.nn.precision import biased, float32_dot_general
+from dew.nn.protocols import ProjectionGroup
 
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice, device_generation
-from .kernels.projections import kernel_path, mapped_shards, recipe_takes, shard_placement
+from .kernels.projections import held_whole, kernel_path, mapped_shards, recipe_takes, shard_placement
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
-from .sharding import automatic_axes, on_shards
+from .kernels.templates.gemm import launched_whole
+from .sharding import on_shards
 
 
 @dataclasses.dataclass(frozen=True)
@@ -276,6 +288,9 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
     apart rounds its own); `joins` says when the result is theirs."""
     if axis not in (-2, -1):
         raise ValueError(f"the projections stack on output axis -2 or -1, not {axis}")
+    if x.size == 0:
+        # An empty product joins nothing: each projection's own call, its plain dot and bias (row 13328).
+        return jnp.stack([projection(x) for projection in projections], axis=axis)
     leaves = _leaves(projections, x.shape[-1])
     if leaves is None:
         raise ValueError("the joined projections hold no kernel or bias of the shapes their calls declare: "
@@ -295,8 +310,11 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
     # a Dense's is, and stays with the partitioner.
     widened = first.use_bias and _rounds_once(first, inputs, kernels[0], flat(operands.biases),
                                               flat(operands.stored))
-    shards = None if widened else mapped_shards(inputs, kernels, tuple(map(kernel_path, projections)),
-                                                inputs.dtype, first.precision)
+    paths = tuple(map(kernel_path, projections))
+    shards = None if widened else mapped_shards(inputs, kernels, paths, inputs.dtype, first.precision)
+    if shards is None:
+        # The partitioner's product, its kernels gathered whole before it where the step keeps them.
+        kernels = held_whole(inputs, kernels, paths)
 
     def taken(product):
         # One matrix product of the kernels side by side, as a Dense takes its own (`dense._biased`).
@@ -309,6 +327,39 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
                 flat(operands.stored), taken=taken)
     stacked = (len(kernels), kernels[0].shape[1]) if axis == -2 else (kernels[0].shape[1], len(kernels))
     return y.reshape(*y.shape[:-1], *stacked)
+
+
+def members_apart(packed: nn.Module, group: ProjectionGroup,
+                  inputs: Sequence[jax.Array]) -> tuple[jax.Array, ...]:
+    """Each member of `group`'s output of its own input, `inputs` in member order, its layer `packed` (the
+    group's packed projection, `group.packed`). One input every member reads is the packed layer's own call,
+    split (`ProjectionGroup.split`); each other distinct input is projected once, by the columns of the
+    members that read it alone (`dense.column_product`: the packed layer's own arithmetic over those
+    columns, its kernel placed whole), so its product is those members' width, as their own projections'
+    and as the counts take them. Where the layer's own call is not its plain arithmetic over those columns
+    (a quantizer's rule, an interceptor or a capture, a recipe taking a width, a packed matrix:
+    `column_product` gives none), that input runs the packed layer's own call, each member keeping its own
+    columns: correct, and wider than the counts take. The model's counts (`model_flops`) are analytic, each
+    member's product once; that execution's products, which what a wrapper does with the call decides and
+    no static count infers, are its compiled program's (`dew.telemetry.instrumentation.hlo_flops`'
+    hardware count)."""
+    edges = [0, *itertools.accumulate(group.widths)]
+    outputs: list[jax.Array | None] = [None] * len(inputs)
+    for index, each in enumerate(inputs):
+        if outputs[index] is not None:
+            continue
+        readers = [at for at, other in enumerate(inputs) if other is each]
+        spans = [(edges[at], edges[at + 1]) for at in readers]
+        out = None if len(readers) == len(inputs) else column_product(packed, each, spans)
+        if out is None:
+            whole = group.split(packed(each))
+            parts = [whole[at] for at in readers]
+        else:
+            cuts = list(itertools.accumulate(group.widths[at] for at in readers))[:-1]
+            parts = jnp.split(out, cuts, axis=-1)
+        for at, part in zip(readers, parts, strict=True):
+            outputs[at] = part
+    return tuple(output for output in outputs if output is not None)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -404,10 +455,10 @@ class BesideCase:
         rows = (placement[2] if placement is not None
                 else jax.ShapeDtypeStruct((math.prod(inputs.shape[:-1]), inputs.shape[-1]), inputs.dtype))
         matrices = tuple(jax.ShapeDtypeStruct(kernel.shape, kernel.dtype) for kernel in kernels)
-        # Seen whole where a placement maps the rows, else where the rows and every kernel are, as `gemm`'s
-        # forward and input gradient read them (head review of b68fc2382: replicated rows by a varying kernel
-        # in a shard_map took no compound launch there).
-        whole = placement is not None or not automatic_axes()
+        # Seen whole where a placement maps the rows, else where the rows and every kernel are
+        # (`launched_whole`), as `gemm`'s forward and input gradient read them (head review of b68fc2382:
+        # replicated rows by a varying kernel in a shard_map took no compound launch there).
+        whole = placement is not None or launched_whole(inputs, kernels)
         with _launching(self.plan.named):
             try:
                 return gemm.side_by_side(rows, matrices, inputs.dtype, self.plan.precision, whole=whole)

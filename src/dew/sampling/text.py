@@ -54,6 +54,8 @@ from dew.interop.weights import decoding_storage
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import program
 from dew.nn.kv_cache import (
+    RegroupedCall,
+    deferred_runs,
     gather_cache_rows,
     offloaded,
     on_device,
@@ -80,6 +82,7 @@ from dew.nn.protocols import (
     ProjectionGroup,
     Selective,
     Serving,
+    logits_width,
     refuse_prefix,
 )
 from dew.nn.visibility import with_served_blocks
@@ -636,7 +639,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     # target verifies, read none.
     at = progressed(model, progress)
     blocks = (_block_drafting(model, params)
-              if depths is not None and isinstance(model, BlockDrafting) and model.dspark else None)
+              if depths is not None and isinstance(model, BlockDrafting) and model.drafts_blocks else None)
     depths = depths or 0
     recorded = [] if blocks is None else ["prediction_inputs"]
     original = rebuild_position(model)
@@ -705,25 +708,56 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         return run(state, token[:, None], active[:, None])[0]
 
     def reindex(state: DecoderState, rows: jax.Array) -> DecoderState:
-        # The whole carry moves, the prediction states with it; a leaf left
-        # behind would hand a reparented row another row's history.
-        return dataclasses.replace(
-            jax.tree.map(lambda leaf: jnp.take(leaf, rows, axis=0),
-                         dataclasses.replace(state, cache={})),
-            cache=gather_cache_rows(state.cache, rows))
+        return _reindexed(state, rows)
+
+    regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None)
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
     if blocks is not None:
         made = DecodeOps(advance, reindex, run, record=blocks[0], draft=blocks[1], crosses=crossed,
-                         capacity=capacity)
+                         capacity=capacity, regrouped=regrouped)
     elif not depths or not exposed:
-        made = DecodeOps(advance, reindex, run, crosses=crossed, capacity=capacity)
+        made = DecodeOps(advance, reindex, run, crosses=crossed, capacity=capacity, regrouped=regrouped)
     else:
         made = DecodeOps(advance, reindex, run, *_drafting(model, params, pad_id), depths, crosses=crossed,
-                         capacity=capacity)
+                         capacity=capacity, regrouped=regrouped)
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
+
+
+def _reindexed(state: DecoderState, rows: jax.Array,
+               deferred: frozenset[tuple[str, ...]] = frozenset()) -> DecoderState:
+    """`state`'s rows gathered by `rows` (`DecodeOps.reindex`): the whole carry moves, the prediction states
+    with it, since a leaf left behind would hand a reparented row another row's history; the banks of the
+    scanned runs `deferred` names left for the call after it to gather (`regrouping`)."""
+    return dataclasses.replace(
+        jax.tree.map(lambda leaf: jnp.take(leaf, rows, axis=0), dataclasses.replace(state, cache={})),
+        cache=gather_cache_rows(state.cache, rows, deferred=deferred))
+
+
+def _regrouped(advance: strategies.Advance, state: DecoderState, rows: jax.Array, token: jax.Array,
+               active: jax.Array, *, rebuilding: bool) -> DecoderState:
+    """`DecodeOps.regrouped`: `advance(reindex(state, rows), token, active)`, a scanned run's bank gathered by
+    its layers as they step (`RegroupedCall`), every other leaf before, where the call's own trace shows each
+    such bank gathered so, once, by its run. Elsewhere the two run apart: where the rows change their count
+    (a bank's shape the scan carries), a bank lies in host memory, a row may rebuild its caches from its
+    history (`rebuilding`, which reads the gathered cache), or the stack reads its banks otherwise (its
+    layers unrolled; a loop's passes, which read their banks under other runs' names or the step's entered
+    cache again)."""
+    deferred = deferred_runs(state.cache)
+    if not deferred or rows.shape[0] != state.logits.shape[0] or (rebuilding and state.tokens is not None):
+        return advance(_reindexed(state, rows), token, active)
+    gathered = _reindexed(state, rows, deferred)
+    # Which runs gather their banks in this call, from its abstract trace alone.
+    with RegroupedCall(rows) as probe:
+        jax.eval_shape(lambda gathered: advance(gathered, token, active), gathered)
+    if sorted(probe.taken) != sorted(deferred):
+        return advance(_reindexed(state, rows), token, active)
+    with RegroupedCall(rows) as regroup:
+        stepped = advance(gathered, token, active)
+    assert regroup.taken == probe.taken, (probe.taken, regroup.taken)
+    return stepped
 
 
 type _Answer = jax.Array | tuple[jax.Array, jax.Array]
@@ -894,13 +928,15 @@ def check_inputs(model: nn.Module, ids: np.ndarray, fields: dict[str, np.ndarray
     cache_len = capacity if capacity is not None or not isinstance(model, Bounded) else model.max_seq_len
     if cache_len is not None and int(valid.sum(axis=1).max()) + max_new_tokens > cache_len:
         raise ValueError("prompt plus max_new_tokens exceeds max_seq_len; raise the cache capacity")
-    vocab = model.vocab_size if isinstance(model, Bounded) else None
+    # A pad is an input, inside the table; a stop is a draw, inside the ids the head scores (`logits_width`).
+    vocab, width = (model.vocab_size, logits_width(model)) if isinstance(model, Bounded) else (None, None)
     if np.any(ids < 0):
         raise ValueError("token ids must be non-negative")
     # A media slot's id is its tower's where its model says so (`TokenTable.media`), never the table's.
     held = ModelInputs(*jax.tree.map(np.asarray, (ids, fields)))
     Field.indexing("tokens", (), model).bounded(held, spelling)
-    if vocab is not None and (sampling.pad >= vocab or any(token >= vocab for token in sampling.stops)):
+    if vocab is not None and width is not None and (
+            sampling.pad >= vocab or any(token >= width for token in sampling.stops)):
         raise ValueError("sampling token ids must be inside the vocabulary")
     return valid
 
@@ -1023,15 +1059,13 @@ def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax
     """
 
     # dew.inference imports this module, so its packing is imported here.
-    from dew.nn.backbones.layer_names import stored_layers
     from dew.nn.projections import packed_in_call
 
     def run(params, inputs, keys, budget, transforms, stopping, strategy, progress):
-        # The groups a borrowed tree holds unpacked pack here, once a call (`packed_in_call`), a
-        # stage-local run's store cut onto its layers first (`pending`).
-        layered = stored_layers(model, params) if packing else params
-        return _generate(model, packed_in_call(layered, packing), inputs, keys, trips, budget, pad_id, n,
-                         transforms, stopping, strategy, progress)
+        # The groups a borrowed tree holds unpacked pack here, once a call (`packed_in_call`), in the form
+        # `pending` compared them in: a store stacked over a pipeline's stages cut onto its layers first.
+        return _generate(model, packed_in_call(model, params, packing), inputs, keys, trips, budget, pad_id,
+                         n, transforms, stopping, strategy, progress)
 
     return checkify.checkify(run, errors=checkify.user_checks)(
         params, inputs, keys, budget, transforms, stopping, strategy, progress)

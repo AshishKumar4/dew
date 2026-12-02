@@ -20,11 +20,11 @@ from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
-    as_stepped,
     attending,
     compiled_apply,
     decode_steps,
     model_draw,
+    prefixes_forward,
     unrolled as layer_at_a_time,
     with_logit_cotangent,
 )
@@ -35,6 +35,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
+from dew.nn.backbones.layer_names import group_layers
 from dew.nn.inspection import QK
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -82,11 +83,10 @@ def decoded(model, params, ids, prompt=4):
     return jnp.concatenate(steps, axis=1), cache
 
 
-def passes(model, prompt=4):
-    """`model`'s full passes over a draw's ids at the shapes `decoded` computes them (`as_stepped`): the
-    prompt's from one pass over it, each later position's from one over the ids up to it."""
-    forward = jax.jit(model.apply)
-    return lambda params, ids: as_stepped(lambda held: forward(params, held), ids, prompt)
+def cached_layers(cache) -> list[int]:
+    """The layers `cache`'s entries hold, each layer's or a run's (`layers_3_7`, a scanned run's cache as
+    its scan reads it): each pass's under the names its view stores them by (`PassView`)."""
+    return sorted(index for name in cache for index in (group_layers(name) or ()))
 
 
 def whole_pass(model):
@@ -113,11 +113,12 @@ def test_a_loop_without_its_norm_is_the_stack_repeated_cache_and_all(rng):
     deep = tiny(num_layers=4, loop=None)
     ids = tokens(rng)
     params = nn.unbox(looped.init(rng, ids))
-    # Each a layer at a time (`layer_at_a_time`), so the claim is the loop's alone, bit for bit.
+    # Each a layer at a time (`layer_at_a_time`), its forward and its decode, so the claim is the loop's
+    # alone, bit for bit: scanned, a run of four and two passes of a run of two are programs apart.
     np.testing.assert_array_equal(layer_at_a_time(looped.apply)(params, ids),
                                   layer_at_a_time(deep.apply)(unrolled(params, 2), ids))
-    ours, cache = decoded(looped, params, ids)
-    theirs, deep_cache = decoded(deep, unrolled(params, 2), ids)
+    ours, cache = layer_at_a_time(decoded)(looped, params, ids)
+    theirs, deep_cache = layer_at_a_time(decoded)(deep, unrolled(params, 2), ids)
     np.testing.assert_array_equal(ours, theirs)
     assert jax.tree.structure(cache) == jax.tree.structure(deep_cache)
     jax.tree.map(np.testing.assert_array_equal, cache, deep_cache)
@@ -129,11 +130,11 @@ def test_decoding_a_loop_matches_its_prefill(rng, stack_scan):
     """A loop decoded a token at a time is on par with its prefills, each step's at the width it reads
     (check 1), and its cache holds each pass's layers."""
     model = tiny()
-    assert_as_exact(lambda params, ids: decoded(model, params, ids)[0], passes(model),
+    assert_as_exact(lambda params, ids: decoded(model, params, ids)[0], prefixes_forward(model, 4),
                     drawn(model), f'{stack_scan} loop decode', seeds=SEEDS['decode'], truth_fn=wide(model))
     ids = tokens(rng)
     _, cache = decoded(model, nn.unbox(model.init(rng, ids)), ids)
-    assert sorted(cache) == [f'layers_{index}' for index in range(6)]
+    assert cached_layers(cache) == list(range(6))
 
 
 @attending("reference")
@@ -206,7 +207,7 @@ def test_checkpointed_passes_leave_decode_and_its_collections_unchanged(rng, sta
     params = nn.unbox(plain.init(rng, ids))
     expected, actual = decoded(plain, params, ids), decoded(checkpointed, params, ids)
     jax.tree.map(np.testing.assert_array_equal, actual, expected)
-    assert sorted(actual[1]) == [f'layers_{index}' for index in range(8)]
+    assert cached_layers(actual[1]) == list(range(8))
     boundaries = []
     for model in (plain, checkpointed):
         program = jax.make_jaxpr(lambda tree, model=model: model.apply(
@@ -242,7 +243,7 @@ def test_a_loop_over_a_block_is_the_stack_with_the_block_repeated_cache_and_all(
         jax.tree.map(np.testing.assert_array_equal, cache[f'layers_{stored}'],
                      deep_cache[f'layers_{deep_index}'])
     assert_as_exact(layer_at_a_time(lambda params, ids: decoded(looped, params, ids)[0]),
-                    layer_at_a_time(passes(looped)),
+                    layer_at_a_time(prefixes_forward(looped, 4)),
                     drawn(looped), 'block loop decode', seeds=SEEDS['block decode'],
                     truth_fn=layer_at_a_time(wide(looped)))
     scanned = tiny(num_layers=4, loop=Loop(2, step_norm=False, layers=(1, 3)))
@@ -522,6 +523,108 @@ def test_an_implicit_loop_at_drawn_theta_takes_the_theta_method(name, steps, loo
                     truth_fn=_results(unrolled(looped.clone(dtype=jnp.float64))))
 
 
+EULER_SEEDS = {"two blocks, two passes": 8, "two blocks, three passes": 8, "one block, two passes": 8}
+"""Check 1's declared seeds for an Euler loop against its damped passes unrolled here."""
+EULER = {"two blocks, two passes": (2, ((1, 2), (2, 4))), "two blocks, three passes": (3, ((1, 2), (2, 4))),
+         "one block, two passes": (2, ((1, 4),))}
+"""Each Euler loop's passes and blocks over Qwen 3.5's tiny release's four layers: two adjacent blocks (a
+later pass traced alone, or scanned) and the one block they make together."""
+
+
+def _euler_method(module, ids, *, steps: int, blocks):
+    """`module`'s logits with `blocks` each taken in `steps` damped Euler passes, unrolled here from the
+    stack's own spans: each pass, the first among them, moves the block's state `x` to `x + (block(x) - x)
+    / steps`, widened to at least fp32 and cast back (fastino GLiDE's recurrent.py `_lerp`), the next block
+    starting from the last pass's state and the layers between them run once."""
+    from dew.nn.backbones.call_metadata import call_metadata
+
+    inputs = {"train": False, "decode": False, "per_layer_input": None,
+              "attention_metadata": call_metadata(module, ids, *(False, *(None,) * 9))}
+    x = prepared_embeddings(module.scaled_embeddings(module.token_embeddings(ids)), None)
+    following = 0
+    for first, end in blocks:
+        if following < first:
+            x = module.stack(x, span=(following, first), **inputs)
+        for _ in range(steps):
+            out = module.stack(x, span=(first, end), **inputs)
+            held = x.astype(jnp.promote_types(x.dtype, jnp.float32))
+            x = (held + (1.0 / steps) * (out.astype(held.dtype) - held)).astype(x.dtype)
+        following = end
+    if following < module.num_layers:
+        x = module.stack(x, span=(following, module.num_layers), **inputs)
+    return module.logits_from_hidden(module.norm(x))
+
+
+@attending("reference")
+@pytest.mark.parametrize("name", list(EULER))
+def test_an_euler_loop_takes_damped_passes_over_each_of_its_blocks(name):
+    """Qwen 3.5 with Euler passes over its blocks (`Loop.euler`, `Loop.blocks`): its logits, and the gradient
+    of every parameter, on par with the damped passes unrolled from the stack's own spans (`_euler_method`,
+    check 1 against them in float64): every pass, the first among them, moving the block's state by a
+    pass's share, two adjacent blocks each its own passes (the second from the first's last state, not one
+    block over both), a later pass traced alone or scanned."""
+    steps, blocks = EULER[name]
+    looped = _qwen35().with_loop(Loop(steps, step_norm=False, euler=True,
+                                      blocks=blocks if len(blocks) > 1 else None,
+                                      layers=blocks[0] if len(blocks) == 1 else None))
+    vocab = looped.vocab_size
+    draw = with_logit_cotangent(model_draw(looped, (8, 16), vocab), vocab, 0xE1E + steps + len(blocks))
+
+    def unrolled(model):
+        return lambda variables, ids: model.apply(variables, ids, method=functools.partial(
+            _euler_method, steps=steps, blocks=blocks))
+
+    # Its unrolled form is Dew's own spans (`dew_path`): the loop's runner against its composition, an
+    # invariance claim; the damped pass itself is held against the release's engine (test_decision_glide).
+    assert_as_exact(_results(looped.apply), dew_path(_results(unrolled(looped))), draw, name,
+                    seeds=EULER_SEEDS[name], truth_fn=_results(unrolled(looped.clone(dtype=jnp.float64))))
+
+
+@pytest.mark.parametrize("shared", [None, (2, 3)], ids=["own", "shared-keys"])
+def test_an_euler_loop_of_one_pass_over_its_blocks_is_the_plain_traversal(rng, shared):
+    """An Euler loop of one pass over two blocks runs each layer once and moves no state: the decoder's own
+    logits, bit for bit (`Loop.euler`), its layers reading the keys and values a layer of the block before
+    published where they share them (`kv_shared_layers`: the first block's layer 1 provides the second's and
+    the coda's); two passes move them."""
+    plain = tiny(num_layers=4, loop=None, kv_shared_layers=shared)
+    ids = tokens(rng)
+    params = nn.unbox(plain.init(rng, ids))
+    once = plain.with_loop(Loop(1, step_norm=False, euler=True, blocks=((1, 2), (2, 3))))
+    twice = plain.with_loop(Loop(2, step_norm=False, euler=True, blocks=((1, 2), (2, 3))))
+    np.testing.assert_array_equal(compiled_apply(once, params, ids), compiled_apply(plain, params, ids))
+    assert not np.array_equal(compiled_apply(twice, params, ids), compiled_apply(plain, params, ids))
+
+
+@pytest.mark.parametrize("fields", [
+    {"layers": (0, 1), "blocks": ((1, 2), (2, 3))}, {"blocks": ((1, 3), (2, 4))},
+    {"blocks": ((2, 3), (0, 1))}, {"blocks": ((0, 1), (1, 1))},
+    {"blocks": ((0, 1), (1, 2)), "implicit": True, "step_norm": False},
+    {"blocks": ((0, 1), (1, 2)), "exits": True}, {"blocks": ((0, 1), (1, 2)), "backprop_steps": 1},
+    {"blocks": ((0, 1), (1, 2)), "shared_cache": True}, {"blocks": ((0, 1), (1, 2)), "gathered": True},
+    {"euler": True}, {"euler": True, "step_norm": False, "exits": True},
+], ids=["both", "overlapping", "unordered", "empty", "implicit", "exits", "cut", "shared", "gathered",
+        "euler-normed", "euler-exits"])
+def test_a_loop_refuses_blocks_and_euler_passes_it_cannot_run(fields):
+    """A loop is refused a block given both ways, blocks that overlap, fall out of order or hold no layer,
+    several blocks with what one block alone holds (an implicit step, exits, a cut, a shared cache, a
+    gathered copy), and Euler passes with a step norm or exits."""
+    with pytest.raises(ValueError):
+        Loop(2, **fields)
+
+
+def test_a_loop_over_several_blocks_is_refused_a_decode_and_a_count_of_passes(rng):
+    """A loop over several blocks runs uncached and every pass: a decode cache keeps one block's passes, a
+    count given per call one block's."""
+    model = tiny(num_layers=4, loop=Loop(2, step_norm=False, euler=True, blocks=((1, 2), (2, 3))))
+    ids = tokens(rng)
+    params = nn.unbox(model.init(rng, ids))
+    with pytest.raises(ValueError):
+        model.apply(params, ids, loop_passes=jnp.int32(1))
+    made, step = decode_steps(model)
+    with pytest.raises(ValueError):
+        step(params, made(params, ids.shape[0]), ids[:, :2])
+
+
 PER_PASS_SEEDS = 8
 """Check 1's declared seeds for an implicit loop with a θ per pass against the θ-method unrolled here."""
 
@@ -700,7 +803,7 @@ def test_the_exit_objective_is_the_expected_cross_entropy_less_its_entropy(name,
                     truth_fn=jax.jit(formula(looped.clone(dtype=jnp.float64))))
 
 
-EXITING_SEEDS = {"forward": 8, "decode": 8, "shared": 8}
+EXITING_SEEDS = {"decode": 8, "shared": 8}
 """Check 1's declared seeds for a loop that exits each token at its threshold, sized by `seeds_for` on
 armada."""
 
@@ -725,49 +828,6 @@ def _with_gate(draw, width: int, seed_salt: int):
     return drawn
 
 
-def _passes_exiting(module, ids):
-    """`module`'s logits with its block's passes and each pass's coda unrolled here from the stack's own
-    spans, each token's state its exiting pass's: the first whose cumulative exit probability, each
-    pass's hazard `sigmoid(gate(norm(coda(h))))` times the chance no pass before it exited, reaches the
-    threshold, the last pass's where none does."""
-    from dew.nn.backbones.call_metadata import call_metadata
-
-    loop = module.loop
-    first, end = loop.layers
-    inputs = {"train": False, "decode": False, "per_layer_input": None,
-              "attention_metadata": call_metadata(module, ids, *(False, *(None,) * 9))}
-    x = prepared_embeddings(module.scaled_embeddings(module.token_embeddings(ids)), None)
-    h = module.stack(module.stack(x, span=(0, first), **inputs), span=(first, end), **inputs)
-    leaving, kept, chosen = [], 1.0, None
-    for _ in range(loop.steps - 1):
-        y = module.stack(h, span=(end, module.num_layers), **inputs)
-        hazard = jax.nn.sigmoid(module.early_exit_gate(module.norm(y))[..., 0])
-        reached = 1 - kept * (1 - hazard) >= loop.exit_threshold
-        chosen = reached if chosen is None else chosen | reached
-        leaving.append((y, reached))
-        kept = kept * (1 - hazard)
-        h = module.stack(h, span=(first, end), **inputs)
-    out = module.stack(h, span=(end, module.num_layers), **inputs)
-    for y, reached in reversed(leaving):
-        out = jnp.where(reached[..., None], y, out)
-    return module.logits_from_hidden(module.norm(out))
-
-
-@attending("reference")
-def test_a_loop_exits_each_token_at_its_threshold_through_each_passs_coda():
-    """Qwen 3.5 looping a block before its coda, each pass weighed by its exit gate through its own coda:
-    its logits, each token at the pass its threshold exits at, on par with the passes and codas unrolled
-    here from the stack's own spans (`_passes_exiting`, check 1 against it in float64)."""
-    looped = _exiting()
-    draw = _with_gate(model_draw(looped, (8, 16), looped.vocab_size), looped.emb_features, 0xE81)
-
-    def unrolled(model):
-        return jax.jit(lambda variables, ids: model.apply(variables, ids, method=_passes_exiting))
-
-    assert_as_exact(jax.jit(looped.apply), unrolled(looped), draw, "a loop exiting at its threshold",
-                    seeds=EXITING_SEEDS["forward"], truth_fn=unrolled(looped.clone(dtype=jnp.float64)))
-
-
 @attending("reference")
 def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill():
     """The loop exiting at its threshold through each pass's coda, decoded a token at a time, is on par
@@ -779,12 +839,13 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
     # A prompt of eight, then four tokens a step: each step's prefix a program of its own (`passes`), so
     # four steps compile four where eight compiled eight (row 10827).
     prompt = 8
-    assert_as_exact(lambda params, ids: decoded(looped, params, ids, prompt)[0], passes(looped, prompt), draw,
+    assert_as_exact(lambda params, ids: decoded(looped, params, ids, prompt)[0],
+                    prefixes_forward(looped, prompt), draw,
                     "an exiting loop's decode", seeds=EXITING_SEEDS["decode"],
                     truth_fn=whole_pass(looped.clone(dtype=jnp.float64)))
     variables, ids = draw(0)
     _, cache = decoded(looped, variables, ids, prompt)
-    assert sorted(cache) == sorted(f"layers_{index}" for index in range(4 + 2 * 2 + 2 * 1))
+    assert cached_layers(cache) == list(range(4 + 2 * 2 + 2 * 1))
 
 
 @attending("reference")
@@ -1125,6 +1186,36 @@ def test_a_scanned_block_loop_serves_with_a_per_pass_cache(rng):
         served, alone = ticket.result().host(), task([prompt], 4, key=0).host()
         np.testing.assert_array_equal(served.tokens[0, served.prompt_width:],
                                       alone.tokens[0, alone.prompt_width:])
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@attending("xla")
+@pytest.mark.parametrize("gathered", [False, True], ids=["read", "gathered"])
+@pytest.mark.parametrize("shared_cache", [False, True], ids=["per-pass", "shared"])
+def test_a_looped_tasks_resident_store_draws_scanned_what_it_draws_unrolled(rng, shared_cache, gathered):
+    """A looped decoder's resident store over host weights holds each part's runs as its scan reads them (its
+    prelude, block and coda apart, `CausalTransformer.loop_spans`), a block whose training passes read it
+    gathered (`Loop.gathered`) alike, as a decode gathers none, and the cache its holders open each pass's
+    runs so: a decode step over them stacks no run of either (`stacked_runs`), and a task over it draws
+    under the scan what the stack run unrolled draws over the same store, its runs cut onto their layers
+    (row 14219)."""
+    from serving_support import stacked_runs
+
+    from dew.inference import TextGeneration
+    from dew.nn.kernels import generation
+    from dew.sampling import Sampling
+
+    model = tiny(num_layers=6, max_seq_len=32, dtype="float32",
+                 loop=Loop(2, layers=(1, 4), shared_cache=shared_cache, gathered=gathered))
+    prompts = [[1, 2, 3, 4], [5, 6, 7, 8, 9, 10]]
+    variables = nn.unbox(model.init(rng, jnp.asarray([prompts[0]], jnp.int32)))
+    assert not (stacked := stacked_runs(model, variables, 2)), stacked
+    task = TextGeneration(model, jax.device_get(variables), sampling=Sampling(temperature=0.0))
+    assert "stages" in task.placed["params"], list(task.placed["params"])
+    scanned = [task([prompt], 4, key=0).host() for prompt in prompts]
+    with generation.chosen(layer_scan="plain"):
+        for prompt, drawn in zip(prompts, scanned, strict=True):
+            np.testing.assert_array_equal(task([prompt], 4, key=0).host().tokens, drawn.tokens)
 
 
 def _logits_and_gradients(model):

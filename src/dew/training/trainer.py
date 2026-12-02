@@ -32,10 +32,11 @@ from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
+from dew import _position
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
-from dew.batch import Batch, at_path, owned_dicts, placed_at, select, unboxed
+from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
 from dew.checkpoints import Checkpoints, Resume
 from dew.data.dataset import (
     Checkpointable,
@@ -43,6 +44,7 @@ from dew.data.dataset import (
     DataPartition,
     Loader,
     PhasedStream,
+    Position,
     RampedStream,
     ReadsInProcess,
     StepPhases,
@@ -63,13 +65,16 @@ from dew.distributed.batches import (
 )
 from dew.distributed.host import snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
-from dew.held_updates import waiting
+from dew.held_updates import holds_back, input_held, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
-from dew.nn.dense import NVFP4_HISTORY
+from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
+from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
+from dew.nn.kernels.generation import GpuTarget
 from dew.nn.kernels.options import Compiling, attempting, shapes_of
 from dew.nn.kernels.templates import report
+from dew.nn.precision import Numerics
 from dew.nn.sharding import Link, Schedule, boxed, explicit_placement, tracing
 from dew.objectives.base import (
     Aux,
@@ -83,7 +88,7 @@ from dew.objectives.base import (
     taken_record,
 )
 from dew.objectives.drawn import drawn_once, traced_draw
-from dew.optim import OptimConfig, OptimizerSpec, declaring, with_bounds
+from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
 from dew.optim_schedules import (
     ScheduleBase,
     held_rates,
@@ -151,6 +156,7 @@ from dew.training.distributed import (
     check_stream,
     marked,
     microbatch_shapes,
+    numbered,
     placed_start,
     ruled,
     stage_microbatches,
@@ -181,13 +187,13 @@ from dew.training.runtime import Preempted, PreemptionNotice, ready_process, sig
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
-from dew.training.startup import Startup, computation_differs, resumed_step, run_data
+from dew.training.startup import Startup, refuse_other_computation, resumed_step, run_data
 from dew.training.tracker import Tracker
 from dew.training.transaction import (
     PassesProgress,
     Transaction,
-    checked,
     loss_scale,
+    numerics_read,
     refuse_unpassed_progress,
     traced_loss,
 )
@@ -269,8 +275,10 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     """Scale the loss dynamically, as a float16 compute needs (`loss_scale`)."""
     profile: ProfileWindow | None = None
     """The steps a profiler traces (`ProfileWindow`)."""
-    lower_for: str | None = None
-    """A CUDA generation the first step is lowered for in place of compiling it (`_lowering.Lowered`)."""
+    lower_for: str | GpuTarget | None = None
+    """A CUDA generation the first step is lowered for in place of compiling it (`_lowering.Lowered`), or a
+    GPU's own target (`generation.gpu_target()`: an attached GH200's SKU, its facts its own, where a
+    generation names its canonical GPU's: the kernel tuner's, `tools/kernel_picks.py`)."""
     ahead: AheadOfTime | None = None
     """A step compiled ahead (`dew.training.ahead`), run as the first step where it is that program; one
     compiled without its GPU kind's tuned choices (`AheadOfTime.tuned`) is not run: the run compiles its
@@ -293,6 +301,20 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     """A looped model's count of passes a phase of the run's data (`dew.training.phase_passes`)."""
     sampled_passes: SampledPasses | None = None
     """A looped model's pass count drawn per microbatch (`dew.training.phase_passes`)."""
+    numerics: Numerics | None = None
+    """The run's numerics (`dew.nn.precision.Numerics`), a run config's `trainer.precision`: every program
+    the trainer traces runs under its products, forms, low-precision recipe and outputs
+    (`generation.run_precision`), its entry points' and a step compiled ahead's (`under_numerics`), the
+    parameters it draws fresh are stored in its `dtypes.params` and its `loss_scaling` scales the loss
+    (`numerics_read`); a model it trains computing in another dtype than its `dtypes.compute` is refused.
+    It states what `param_dtype` and `dynamic_scale` state, so it is set without them."""
+
+
+def _objective_axes(objective: Objective[Loss, Effects]) -> Callable[[], dict[tuple[str, ...], LogicalAxes]]:
+    """Read `objective`'s declared parameter axes (`Objective.parameter_axes`) without closing over its
+    `Trainer`, so `declaring` never pins a dropped trainer and its compiled executables through its
+    optimizer."""
+    return lambda: objective.parameter_axes
 
 
 class Trainer(Generic[Loss, Effects]):
@@ -307,7 +329,7 @@ class Trainer(Generic[Loss, Effects]):
     start."""
 
     _counting = False
-    """Whether its read counts its passes on the host for a cadence of them (`reading`), set as it reads."""
+    """Whether its read counts its passes on the host for a cadence of them (`_reading`), set as it reads."""
 
     def __init__(
         self,
@@ -357,12 +379,23 @@ class Trainer(Generic[Loss, Effects]):
         layout, rollout, step, record = advanced.layout, advanced.rollout, advanced.step, advanced.record
         inspection, diloco, sampled_passes = advanced.inspection, advanced.diloco, advanced.sampled_passes
         dynamic_scale, links, data_resume = advanced.dynamic_scale, advanced.links, advanced.data_resume
+        param_dtype, self.numerics = advanced.param_dtype, advanced.numerics
+        if self.numerics is not None:
+            if param_dtype is not None or dynamic_scale is not False:
+                raise ValueError("a run's numerics name its parameter dtype and loss scaling: set "
+                                 "TrainerAdvanced's numerics, or its param_dtype and dynamic_scale")
+            dynamic_scale, param_dtype = numerics_read(objective, self.numerics)
         self.objective = objective
         # A config's groups take what the objective draws fresh (`OptimConfig.claiming`); a built one keys.
         self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
-        self._config, self._optimizer = ((None, declaring(objective.optimizer(optimizer), self._boxed_axes))
-                                         if isinstance(optimizer, optax.GradientTransformation) else
-                                         (optimizer.claiming(*objective.fresh_trained()), None))
+        if isinstance(optimizer, optax.GradientTransformation):
+            given = objective.optimizer(optimizer)
+            # A transformation built by a layer-wise config that the objective runs as given (`layerwise`).
+            self._layerwise = layerwise(given)
+            self._config, self._optimizer = None, declaring(given, _objective_axes(objective))
+        else:
+            self._layerwise = False
+            self._config, self._optimizer = optimizer.claiming(*objective.fresh_trained()), None
         from dew.nn.inputs import seed_of
         # A seed's key is made when first read, after `fit` readies the process (`key`).
         self.seed, self._given_key, self._key = seed_of(key), key, None
@@ -386,7 +419,7 @@ class Trainer(Generic[Loss, Effects]):
         self.records: list[Recorded] = []
         self.profile = advanced.profile
         self.lower_for, self.tune_kernels = advanced.lower_for, advanced.tune_kernels
-        self.inspection, self.param_dtype, self.diloco = inspection, advanced.param_dtype, diloco
+        self.inspection, self.param_dtype, self.diloco = inspection, param_dtype, diloco
         self.phase_passes = PhasePasses.of(objective, advanced.phase_passes, sampled_passes)
         # The later data phases' steps of the fit in progress, planned off its loop (`LaterPlans`).
         self._later: LaterPlans | None = None
@@ -422,14 +455,16 @@ class Trainer(Generic[Loss, Effects]):
         """What this trainer states of the step it compiles, as it stands (`StepSettings`): the one place a
         compile reads them from."""
         return StepSettings(self.objective if objective is None else objective, self._optimizer, self.layout,
-                            self.device_mesh, self.accumulation,
-                            self.step, self.dynamic_scale, self.diloco, self.tune_kernels, self.inspection,
-                            self.microbatches, self.record, self.lower_for, self.state_mesh,
-                            self.skip_nonfinite, self._compiler.ns_group)
+                            self.device_mesh, self.accumulation, self.step, self.dynamic_scale, self.diloco,
+                            self.tune_kernels, self.inspection, self.microbatches, self.record,
+                            self.lower_for, self.state_mesh, self.skip_nonfinite, self._compiler.ns_group,
+                            self._config if self._config is not None else self._given,
+                            gathered=self._compiler.gathered)
 
     # ------------------------------------------------------------------ The state
     # ------------------------------------------------------------------
 
+    @numbered
     def initial_state(self, initializer: Initializer | None = None,
                       key: int | jax.Array | None = None) -> TrainState:
         """Build the state a fresh run starts from, a DiLoCo run's with its groups' copies (`DiLoCo.started`),
@@ -472,6 +507,10 @@ class Trainer(Generic[Loss, Effects]):
         with self._staging.held():
             opt_state = self.optimizer.init(params["params"])
         ema = self.objective.ema
+        reference = ema is not None and self.objective.ema_is_reference
+        if NVFP4_HISTORY in params and holds_back(opt_state):
+            # What the calls an optimizer applies no update in record waits for the one that does (row 12994).
+            params = {**params, NVFP4_PENDING: pending_amax(params[NVFP4_HISTORY])}
         state = TrainState(
             step=jnp.zeros((), jnp.int32),
             microstep=jnp.zeros((), jnp.int32),
@@ -483,15 +522,19 @@ class Trainer(Generic[Loss, Effects]):
             variables=params, opt_state=opt_state,
             # The average starts equal to the parameters but as its own buffers, copied by the transfer: the
             # step donates the state, and a buffer can be donated once.
-            # No amax history is averaged: an averaged forward reads the committed one (`with_ema`).
+            # No amax history is averaged: an averaged forward reads the committed one (`with_ema`); but a
+            # frozen reference (`Objective.ema_is_reference`: DPO's, GRPO's) holds its start's histories with
+            # its start's weights (row 12993).
+            # What waits to roll (`NVFP4_PENDING`) is the live run's, never averaged.
             ema=None if ema is None else jax.tree.map(transferred_copy, select(
-                params, lambda path: path[0] != NVFP4_HISTORY and ema.select(path))),
+                params, lambda path: path[0] != NVFP4_PENDING and (path[0] != NVFP4_HISTORY or reference)
+                and ema.select(path))),
             key=run_key,
             consumed=None if self._shape.examples is None else jnp.zeros((), jnp.int32),
             deferred=waiting(opt_state))
         return state if not self.diloco else self.diloco.started(state, self.device_mesh)
 
-    def staged(self, state: TrainState) -> TrainState:
+    def _as_step(self, state: TrainState) -> TrainState:
         """`state` (`initial_state`'s, `stored`'s) held and placed as the step holds it, as `fit` starts."""
         return self._staging.supplied(self._staging.received(self.objective, state), self.shardings)[0]
 
@@ -507,7 +550,7 @@ class Trainer(Generic[Loss, Effects]):
 
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
-        """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`staged`): the
+        """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`): the
         state built first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`)."""
         state = self.initial_state(initializer, key)
         return self._staging.state(state, self._staging.staged)
@@ -524,7 +567,7 @@ class Trainer(Generic[Loss, Effects]):
                 self._key = request_key(self._given_key)
         return self._key
 
-    def reading(self, loader: Loader, prefetch: int = PREFETCH_DEPTH, *, examples=None, steps=None) -> None:
+    def _reading(self, loader: Loader, prefetch: int = PREFETCH_DEPTH, *, examples=None, steps=None) -> None:
         """Take `loader`'s device steps, prefetch and clock (`clocked`), and the batches its steps read, each
         phase's (`Loader.batches`), which every split a plan takes cuts (`splits`), as fit and compile-ahead
         do."""
@@ -628,8 +671,11 @@ class Trainer(Generic[Loss, Effects]):
     @functools.cached_property
     def _staging(self) -> StageLocal:
         """Where the step keeps each pipelined run stacked by stage (`StageLocal.of`); none for a CPU-owned
-        state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart."""
-        built = self._config is not None and self._config.stacked()
+        state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart. An
+        optimizer read layer by layer, its config's (`OptimConfig.stacked`) or one a config built and the
+        run was handed, which its objective runs as it was given (`layerwise`), is trusted to; any other is
+        read (`whole_reading`)."""
+        built = self._config.stacked() if self._config is not None else self._layerwise
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
                              local=self.layout.stage_local and self.diloco is None and not self.host_master)
 
@@ -697,6 +743,7 @@ class Trainer(Generic[Loss, Effects]):
             variables=buffered_shardings(accumulation.variables, batches=False))
         return dataclasses.replace(placed, accumulation=pending)
 
+    @numbered
     @ruled
     def validate(self, batch: Batch | None = None, *, steps: int | None = None) -> Validation:
         """What `fit` checks of the state before it places it (`Layout.validate`), read without
@@ -716,7 +763,7 @@ class Trainer(Generic[Loss, Effects]):
         or a layout that replicates too much of the model, and ValueError for rules that name an axis the
         mesh lacks.
         """
-        self.scheduled(None if steps is None else steps // self.accumulation)
+        self._horizon(None if steps is None else steps // self.accumulation)
         state = jax.eval_shape(self._staged_start)
         if batch is None:
             return self._validated(state)[1]
@@ -759,6 +806,7 @@ class Trainer(Generic[Loss, Effects]):
             return agreed("state placement", functools.partial(
                 self.layout.validate, self.device_mesh, placed))
 
+    @numbered
     @ruled
     def place(self) -> tuple[TrainState, Placement[TrainState], bytes | None]:
         """Put the state on the mesh, fresh or restored, once `validate`'s checks pass.
@@ -818,7 +866,9 @@ class Trainer(Generic[Loss, Effects]):
                                           self._staging.staged_shapes)
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
-                     validation.device_bytes, kept=stated is not None)
+                     validation.device_bytes, kept=stated is not None,
+                     numerics_admitted=known is not None and known.numerics_admitted,
+                     training=None if known is None else known.training)
 
     def _placed(self, start: Start, *, positioned: bool
                 ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -869,17 +919,18 @@ class Trainer(Generic[Loss, Effects]):
                 self.objective, abstract.variables,
                 lambda rows, path: jax.ShapeDtypeStruct((len(rows), *rows[0].shape), rows[0].dtype)))
         share = DataPartition.of(self.device_mesh) if positioned else None
-        template = self._configured(placed_shapes(abstract, shardings))
+        template = _waiting_restored(self._configured(placed_shapes(abstract, shardings)))
+        _refuse_lost_reference(template, checkpoints, resume)
         state, position = self._staging.restore(checkpoints, template, resume, share)
+        _refuse_lost_waiting(state, checkpoints, resume)
         state = restored(state, resume, self._shape.examples)
         _rollout_resumed(self.rollout, checkpoints, resume, state.key.sharding)
-        self._compiler.resume_rung(checkpoints.rung(resume))
+        self._compiler.resume_rung(checkpoints._rung(resume))
         # At the rung it trained on, the run's computation is the checkpoint's or the resume is refused.
-        differs = computation_differs(self, checkpoints, resume)
-        if differs:
-            raise ValueError(f"the checkpoint at step {resume} in {checkpoints.directory} trained another "
-                             f"computation ({', '.join(differs)}); resume it with the objective, its "
-                             "settings and model it recorded, or train in another directory")
+        refuse_other_computation(self, checkpoints, resume, numerics_admitted=start.numerics_admitted)
+        # The phases its checkpoint trained, which every later checkpoint of the run records (`read`): as its
+        # run admitted them, where it read them (`Start.training`).
+        self.phase_passes.resumed(checkpoints.training(resume) if start.training is None else start.training)
         # The code and machine that wrote the step's data position, which decide none of its rows: warned of.
         wrote = checkpoints.environment(resume)
         if wrote is not None:
@@ -1051,11 +1102,12 @@ class Trainer(Generic[Loss, Effects]):
 
     def _update_known(self) -> None:
         """Refuse a state or a step of an update of tokens before a loader states the token batches it pools
-        (`reading`, which `fit` calls): its window would hold one batch, its step commit every batch."""
+        (`_reading`, which `fit` calls): its window would hold one batch, its step commit every batch."""
         if not self._update_read:
             raise ValueError(f"an update of {self.update.tokens} tokens pools the data's token batches, "
-                             "which no loader has stated yet: read one first (Trainer.reading), as fit does")
+                             "which no loader has stated yet: fit it with a loader, which states one")
 
+    @numbered
     @ruled
     def compile(self, state: TrainState, batch: Batch, trials: Trials | None = None) -> CompiledStep:
         """Compile a transaction over the state and one produced global batch (`StepCompiler.compile`).
@@ -1089,10 +1141,11 @@ class Trainer(Generic[Loss, Effects]):
 
     @ruled
     def _compiled_plan(self, state: TrainState, batch: Batch, trials: Trials | None,
-                       frontier: bool = False) -> Planned:
+                       frontier: bool = False, placed: Variables | None = None) -> Planned:
         """The plan the run's step compiles at (`StepCompiler.plan`), taken as `compile` takes its compile;
-        the caller reads its lowering before releasing it or serializing its executable (`compile_ahead`)."""
-        planned, compiled = self._compiler.plan(self._stepping(), state, batch, trials, frontier)
+        the caller reads its lowering before releasing it or serializing its executable (`compile_ahead`),
+        `placed` the variables as placed where `state` holds their shapes alone."""
+        planned, compiled = self._compiler.plan(self._stepping(), state, batch, trials, frontier, placed)
         self._took(compiled)
         return planned
 
@@ -1157,7 +1210,6 @@ class Trainer(Generic[Loss, Effects]):
             return state
         return dropped(state)
 
-    @ruled
     def fit(
         self,
         dataset: Dataset | Loader | Handed,
@@ -1175,7 +1227,9 @@ class Trainer(Generic[Loss, Effects]):
         a directory that already holds a run (`Checkpoints.resumed`). An explicit `state` is the run's
         initial state, in place of initializing one and of restoring a checkpoint (a float64 truth's widened
         copy of another run's, say), not a continuation, which is a checkpoint's alone: its input reader
-        starts at the position `dataset` supplies.
+        starts at the position `dataset` supplies. The run takes it over: its moving arrays are the run's
+        to step and free (its frozen trees, which the objective holds, aside), so a caller reads the state
+        `fit` returns, not the one it handed, as JAX's donated arguments go.
 
         Every `log_every` steps, the tracker receives the loss, the objective's metrics and the throughput.
         The run's length is one of `steps`, `epochs`, `tokens` and `examples` (`Horizon`). `tokens` stops at
@@ -1216,6 +1270,16 @@ class Trainer(Generic[Loss, Effects]):
         (`dew.training.runtime.ready_process`), as `prepare_process` readies it: a program that never called
         that gets Dew's log handler, and one whose JAX opened on the CPU beside an NVIDIA GPU stops.
         """
+        return self._fit(dataset, state=state, resume=resume, **asked)
+
+    @numbered
+    @ruled
+    def _fit(self, dataset: Dataset | Loader | Handed, *, state: TrainState | None = None,
+             resume: Resume = "auto", admitted: Resumed | None = None, **asked: Unpack[FitArguments]
+             ) -> TrainState:
+        """`fit`, continuing where a configured run admitted its resume (`admitted`: the step it chose, its
+        numerics compared and its data's position read before it replaced its record, `RunConfig.train`,
+        row 13708), which its start then neither chooses nor reads again; as `resume` says where None."""
         # The main thread's waits on the data's workers take a signal however it lands (`signal_wake`),
         # from the plan's first read of the data on.
         # A fatal signal's stacks go to the run's directory for the fit's whole length, its teardown's
@@ -1224,6 +1288,7 @@ class Trainer(Generic[Loss, Effects]):
             self._handed_ahead()
             plan = self._fit_plan(dataset, **asked)
             run = FitRun(time.perf_counter(), plan.startup)
+            run.resumed = admitted
             # Each fit plans its step as the trainer's first did, at the split it was given, so a refit's
             # first step is keyed as that fit's was and reads the step it traced (row 6022); a state that
             # pools a window binds its own split as it compiles (`StepCompiler.compile`).
@@ -1234,6 +1299,7 @@ class Trainer(Generic[Loss, Effects]):
             # One boundary lookup at setup: the prefetch worker and the step scopes share whichever profiler
             # owns the capture.
             tracer = profiler if profiler is not None else telemetry_profile.active_profile()
+            ahead = self._compiler.ahead
             try:
                 # A run handed a step compiled ahead runs every program compiled with it as compiled
                 # (`_taking`).
@@ -1265,7 +1331,8 @@ class Trainer(Generic[Loss, Effects]):
             raise Preempted(run.preempted)
         # One stage's scan holds its runs stacked for its step alone: the state a run returns holds them on
         # their stored layers, as every reader by layer name reads them, at no device's cost but the copy.
-        return trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
+        with contextlib.nullcontext() if ahead is None else ahead.taking():
+            return trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
 
     def _fit_plan(
         self,
@@ -1293,7 +1360,7 @@ class Trainer(Generic[Loss, Effects]):
         cooldowns: Cooldowns | None = None,
     ) -> FitPlan:
         """What `fit` over these arguments (`FitArguments`) runs, before it places anything: its data compiled
-        and read (`run_data`, `reading`), its optimizer built for its updates (`scheduled`), and its
+        and read (`run_data`, `_reading`), its optimizer built for its updates (`_horizon`), and its
         cadences, scores and policies (`FitPlan`). Its defaults are `fit`'s, stated here alone, which a run
         compiled ahead plans its evaluations by too (`dew.training.ahead.fit_plan`)."""
         startup = Startup()
@@ -1303,8 +1370,8 @@ class Trainer(Generic[Loss, Effects]):
                             max_tokens=max_tokens),
             update=self.update,
             startup=startup, resume=self.data_resume)
-        self.reading(loader, device_prefetch, examples=examples, steps=steps)
-        self.scheduled(None if steps is None else steps // self.accumulation)
+        self._reading(loader, device_prefetch, examples=examples, steps=steps)
+        self._horizon(None if steps is None else steps // self.accumulation)
         # Its cadences resolved against the run's length, its scores declared, its best and stop policies,
         # and its refusals made before anything is placed (`_preflight`).
         logged, evaluated, saved, local, suites = FitPlan.cadences(
@@ -1315,18 +1382,25 @@ class Trainer(Generic[Loss, Effects]):
                                                  tokens=tokens, accumulation=self.accumulation,
                                                  checkpointed=self.checkpoints is not None,
                                                  examples=self._shape.examples)
-        self._preflight(loader, plateau, suites, preview=preview, stated=dataset,
-                        loss=(self.checkpoints is not None or restore_best) and not selection)
+        # A preview is the tracker's, which rank 0 alone may hold: its ask is the pool's, so every rank
+        # refuses it or none does, where one refusing alone would leave its peers at the next collective
+        # (audit P02).
+        previewed = bool(broadcast_from_process_zero(preview and self.tracker is not None))
+        # Its refusals each rank's own checks make (an objective's preview refusal, its run tokenizer),
+        # agreed: a rank refusing alone leaves its peers at the next collective (train 1421's F1).
+        agreed("fit preflight", functools.partial(
+            self._preflight, loader, plateau, suites, previewed=previewed, stated=dataset,
+            loss=(self.checkpoints is not None or restore_best) and not selection))
         return FitPlan(
             dataset=loader, steps=steps, log_every=logged, eval_every=evaluated, tokens=tokens,
             checkpoint_every=saved, checkpoint_final=checkpoint_final, local_every=local,
-            metrics=metrics, preview=preview and self.tracker is not None, best=selection, stop=plateau,
+            metrics=metrics, preview=previewed, best=selection, stop=plateau,
             suites=suites, pause=pause, scored_to=None if scored_to is None else os.fspath(scored_to),
             held_best=restore_best and self.checkpoints is None, restore_best=restore_best, observe=observe,
             summaries=tuple(summaries), startup=startup, declared=declared, branches=() if cooldowns is None
             else cooldowns.branches(steps, tokens, self.accumulation, self._shape.examples))
 
-    def scheduled(self, updates: int | None) -> None:
+    def _horizon(self, updates: int | None) -> None:
         """Build the configured optimizer (an `OptimConfig`) for `updates` updates, as `fit` and
         `validate` do for their run's length; its state holds the rate it logs. A trainer given an Optax
         transformation keeps it."""
@@ -1334,7 +1408,7 @@ class Trainer(Generic[Loss, Effects]):
             return
         built = self._config.build(updates, clocked=self._shape.examples is not None, stated=True)
         self._shape = dataclasses.replace(self._shape, updates=updates)
-        self._optimizer = declaring(self.objective.optimizer(built), self._boxed_axes)
+        self._optimizer = declaring(self.objective.optimizer(built), _objective_axes(self.objective))
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
                        tracer: Profiler | None, profile: ProfileWindow | None,
@@ -1388,8 +1462,9 @@ class Trainer(Generic[Loss, Effects]):
                     self._display.note(f"The training data ran out at step {run.current}")
                     break
                 (batch, device, ahead), read = read, None  # the batch's buffers held by `batch` alone
-                # The step's pass count, the phase its batch was read in (`phase_passes`).
-                self.phase_passes.at(batch)
+                # The step's pass count, the phase its batch was read in (`phase_passes`), which the state
+                # it steps is then trained in (`took`).
+                self.phase_passes.took(batch)
                 if self.phase_passes.key(batch_signature(device)) not in compiled and self.rollout is None:
                     # Each batch of a shape the run has not stepped is checked against what the objective
                     # declares, a later ramp's or schedule's stage as the first; a rollout writes its own.
@@ -1431,7 +1506,7 @@ class Trainer(Generic[Loss, Effects]):
                     first_run(loss, run.current, self.memory, self.device_mesh)
                 run.loss = loss
                 assert run.train is not None
-                position = run.train.source_state if ahead is None else ahead
+                position = run.train.place if ahead is None else ahead
                 run.current, seen = run.current + 1, seen + 1
                 self._display.step(run.current)
                 counted_step(interval, run, self.objective.row_tokens, batch, device, flops, loss,
@@ -1461,7 +1536,7 @@ class Trainer(Generic[Loss, Effects]):
         drops a step not finite whole, a scaled one as its scale backs off or one whose optimizer holds
         updates back (`holds_back`, its groups' inner one under DiLoCo), stops at no single such step."""
         from dew.held_updates import holds_back
-        saved = current if checkpoints is not None and checkpoints.latest is not None else None
+        saved = current if checkpoints is not None and self._continued(run, checkpoints) is not None else None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=saved, kept_paths=leaf_paths(checked(abstract)),
                                  skips_nonfinite=skip)
@@ -1505,7 +1580,7 @@ class Trainer(Generic[Loss, Effects]):
             # The first cleanup to fail, where the run itself did not, is the run's outcome.
             error = failure
         # The traceback of a failed run holds fit's frame and this one, and what these names point at.
-        run.source, run.train, run.taken = None, None, None
+        run.source, run.train, run.taken, run.start_compiling = None, None, None, None
         close = stop_trace = cleanups = unread = None
         run.other += time.perf_counter() - paused
         return reported_outcome(self, error, run)
@@ -1523,6 +1598,8 @@ class Trainer(Generic[Loss, Effects]):
         objective that names its input field alone declares it first (`_declare_input`), a resume's from the
         first batch its saved position admits (`_resumed_position`)."""
         checkpoints = self.checkpoints
+        # The phases its state was trained in, as its start places it (`PhasePasses.read`).
+        self.phase_passes.began(handed=initial is not None)
         resumed = None if initial is not None else self._resumed(run, resume)
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
@@ -1536,6 +1613,7 @@ class Trainer(Generic[Loss, Effects]):
             # accumulation's mirrors of the parameters with them, each pipelined run stacked by stage. Its
             # run reads its data afresh: a clock of examples starts at none consumed, a run on another clock
             # keeps none, and its schedules take the run's own form (`reclocked`).
+            handed = initial
             initial = owned_dicts(self._staging.received(self.objective, dataclasses.replace(
                 initial, variables=dict(initial.variables))))
             with self._staging.held(boxed(self._boxed_axes())):
@@ -1546,13 +1624,18 @@ class Trainer(Generic[Loss, Effects]):
             # devices (`_fitting`), as a fresh or resumed one is.
             return (int(initial.step), None,
                     lambda begun=None: self._staging.supplied(
-                        initial, lambda staged: self._validated(staged)[0]),
+                        initial, lambda staged: self._validated(staged)[0], consumed=True, sources=handed),
                     self._staging.stacked_shapes(initial), None)
         start = streaming.laid_start(self, run, dataset, resume)
-        if checkpoints is not None and checkpoints.latest is not None:
-            run.stop_control = checkpoints.control(checkpoints.latest)
+        # The run's control read off the step it continues, the one its start restores, not one saved since.
+        if checkpoints is not None and start.resume is not None:
+            run.stop_control = checkpoints.control(start.resume)
         if checkpoints is None or start.resume is None:
             def placed(begun: Compiling | None = None) -> tuple[TrainState, Placement[TrainState]]:
+                # Its compile begun beside its plan, taken however it is placed (`_start_compiling`).
+                held, run.start_compiling = run.start_compiling, None
+                if begun is None and held is not None and held[0] is start:
+                    begun = held[1]
                 with attempting(begun):
                     return self._placed(start, positioned=False)[:2]
             return 0, None, placed, start.abstract, start
@@ -1594,23 +1677,35 @@ class Trainer(Generic[Loss, Effects]):
         run.primed = (partition, stream, batch, position, saved)
         return batch
 
+    def _continued(self, run: FitRun, checkpoints: Checkpoints) -> int | None:
+        """The checkpoint step this fit continues: the one it resumed (`_resumed`), else, a run handed its
+        state, the newest its directory holds."""
+        return run.resumed.step if run.resumed is not None else checkpoints.latest
+
     def _resumed(self, run: FitRun, resume: Resume) -> Resumed:
         """What this fit resumes (`Resumed`), read once for its start and kept on `run`: the step every
         process agrees (`resumed_step`) and, where it continues one, this share's saved data position
         (`Checkpoints.position`), none where its plan changed and the run resumes relaxed (what changed its
         `differs`); a position saved for other shares is none of this run's to read."""
-        if run.resumed is None:
-            checkpoints, step = self.checkpoints, resumed_step(self, resume)
-            position, differs = None, ()
-            if checkpoints is not None and step is not None:
-                try:
-                    position = checkpoints.position(step, DataPartition.of(self.device_mesh))
-                except PlanChanged as changed:
-                    if self.data_resume == "exact":
-                        raise
-                    differs = tuple(changed.differs)
-            run.resumed = Resumed(step, position, differs)
-        return run.resumed
+        seeded = run.resumed
+        if seeded is not None and seeded.read:
+            return seeded
+        # The step a configured run admitted (`_fit`), its position read here where it read none.
+        checkpoints = self.checkpoints
+        step = resumed_step(self, resume) if seeded is None else seeded.step
+        position, differs = None, ()
+        if checkpoints is not None and step is not None:
+            try:
+                position = checkpoints.position(step, DataPartition.of(self.device_mesh))
+            except PlanChanged as changed:
+                if self.data_resume == "exact":
+                    raise
+                differs = tuple(changed.differs)
+        resumed = Resumed(step, position, differs,
+                          numerics_admitted=seeded is not None and seeded.numerics_admitted,
+                          training=None if seeded is None else seeded.training)
+        run.resumed = resumed
+        return resumed
 
     def _declare_input(self, first: Callable[[], Batch]) -> None:
         """Declare the objective's input where it names its field alone (`Objective.named_inputs`), at the
@@ -1660,7 +1755,7 @@ class Trainer(Generic[Loss, Effects]):
         # the optimizer state's structure.
         check_branches(bool(plan.branches) or pending, plan.suites, settable=settable_rates(rated(abstract)))
         complete = (plan.ended(current, interval.real_tokens, interval.consumed) and checkpoints is not None
-                    and checkpoints.latest is not None and not pending)
+                    and self._continued(run, checkpoints) is not None and not pending)
         # The step the run reads from, as the pre-read's empty-stream check reads it, and the FLOP
         # count's refusal cleared before the prefetch worker counts its first batch.
         run.current = current
@@ -1688,7 +1783,12 @@ class Trainer(Generic[Loss, Effects]):
                     # a compile refuses it, before the state it would check is traced from that batch.
                     agreed_same("training batch layout", lambda: batch_layout(split_fields(placed_first)[0]))
                     with run.startup.phase("check", "checking the state fits"):
-                        self._fitting(abstract, placed_first)
+                        # A plan made over it validated the state (M-UB-4: checking again cost 1.2 s).
+                        if (held := self._compiler.unplaced_validation(planned_over(
+                                handed(placed_first, self._shape.examples), self._shape))) is not None:
+                            self.validation = held
+                        else:
+                            self._fitting(abstract, placed_first)
                     if fresh is not None:
                         begun = self._compiled_fresh(run, fresh, first, placed_first)
             elif position is not None:
@@ -1735,27 +1835,38 @@ class Trainer(Generic[Loss, Effects]):
         return state, shardings, False
 
     def _compiled_fresh(self, run: FitRun, fresh: Start, first: Batch, placed: Batch) -> Compiling | None:
-        """A fresh start's first step compiled over `placed`, its first batch's shapes, and its start's
-        program begun beside it in a thread of its own (`start_compiling`), the key lowered unplaced as the
-        start compiled ahead takes it: both once the whole state is checked, so a refused run compiles
-        neither. None where the step is not compiled here (one compiled ahead, a host-master's, a profile
-        guided run's), the start then compiling as it is placed. What can stop the run while the start's
-        program compiles is its step's planning, which runs beside it, the overlap the start is begun for (a
-        refusal of it, `PlanRefused` or `LayoutRefused`, a compile that fails, an interrupt); the process's
-        exit then waits, saying so, for the start's compile to end (`options.compiling`)."""
-        if self._compiler.ahead is not None or self.host_master or pgle_runs() or self.lower_for is not None:
+        """A fresh start's first step compiled over `placed`, its first batch's shapes, where the layout
+        choice planned none over them, its start's program compiling beside it (`_start_compiling`); None
+        where it is not compiled here (`_compiles_beside`). A refusal of its planning, a failed compile or an
+        interrupt stops the run as the start compiles; its exit then waits for it (`options.compiling`)."""
+        if not self._compiles_beside():
             return None
-        key = shapes_of(fresh.key)
-        begun = start_compiling(fresh.placing, fresh.initializer, key, fresh.abstract, fresh.shardings,
-                                mesh := self.device_mesh)
+        begun = self._start_compiling(run, fresh)
         self.phase_passes.at(first)
         with run.startup.phase("compile", "compiling the step"), run.held():
             # As the loop hands its step the batch, planned once: where the layout's choice did, not again.
-            batch = handed(placed, self._shape.examples)
-            if run.searched != planned_over(batch, self._shape):
+            if run.searched != planned_over(batch := handed(placed, self._shape.examples), self._shape):
                 self._planned_unplaced(run, fresh, batch)
+            mesh = self.device_mesh
             self._compiler.refuse_unplaced(run.searched, lambda: fresh.freed(mesh), mesh, begun)
         return begun
+
+    def _start_compiling(self, run: FitRun, start: Start) -> Compiling | None:
+        """`start`'s program compiling in a thread of its own (`start_compiling`), begun once a fit, by the
+        layout choice beside its plan (`streaming.laid_start`) or as its first step compiles, taken by its
+        placement; None where it is not compiled beside (`_compiles_beside`) or its executable is held."""
+        if not self._compiles_beside():
+            return None
+        if run.start_compiling is None or run.start_compiling[0] is not start:
+            begun = start_compiling(start.placing, start.initializer, shapes_of(start.key), start.abstract,
+                                    start.shardings, self.device_mesh)
+            run.start_compiling = start, begun
+        return run.start_compiling[1]
+
+    def _compiles_beside(self) -> bool:
+        """Whether a start compiles beside its plan: none ahead, host-mastered, guided or retargeted."""
+        return not (self._compiler.ahead is not None or self.host_master or pgle_runs()
+                    or self.lower_for is not None)
 
     def _whole_validated(self, state: TrainState, batch: Batch, split: int) -> Validation:
         """`Layout.validate` of the whole state the run's steps keep between them reading `batch`'s
@@ -1785,7 +1896,7 @@ class Trainer(Generic[Loss, Effects]):
 
     @staticmethod
     def _source_opened(plan: FitPlan, run: FitRun, partition: DataPartition, position: bytes | None
-                       ) -> tuple[Iterator[Batch], tuple[Batch, object] | None]:
+                       ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
         """The training stream of `partition`'s share the run reads, and the first batch it read already
         with the stream's position after it (`FitRun.primed`, the start's read for its input's shape), where
         the run reads its stream from its beginning: that stream, handed on; else a stream opened now, the
@@ -1806,7 +1917,7 @@ class Trainer(Generic[Loss, Effects]):
         return plan.dataset.train(partition), None
 
     def _prefetched(self, plan: FitPlan, run: FitRun, source: Iterator[Batch], position: bytes | None,
-                    primed: tuple[Batch, object] | None = None) -> DevicePrefetchIterator:
+                    primed: tuple[Batch, Position | None] | None = None) -> DevicePrefetchIterator:
         """`source`'s batches placed ahead of the step by the prefetch worker, which restores it to
         `position` first, once a pool's processes agree their streams read the same records; a batch the
         start read already (`primed`, with the position after it) is its first."""
@@ -1971,7 +2082,7 @@ class Trainer(Generic[Loss, Effects]):
         return False, state
 
     def _cooled(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
-                shardings: Placement[TrainState], position: bytes | None,
+                shardings: Placement[TrainState], position: _position.Place,
                 pending: Pending) -> tuple[TrainState, bool]:
         """Train the cooldown branch `pending` from `state`, on the run's batches from its data `position`,
         by the run's own compiled steps at the rates its state holds times the branch's decay
@@ -1981,7 +2092,8 @@ class Trainer(Generic[Loss, Effects]):
         state, and whether a preemption cut the branch short: then it stays pending beside the
         checkpoints (`Checkpoints.cooldown`), and a resume from this step runs it first."""
         (steps, shape), checkpoints = resolved(pending, self.accumulation), self.checkpoints
-        if position is None:
+        # Its bytes, which the branch's stream and the run's again reopen from (`_position.stored`).
+        if (position := _position.stored(position)) is None:
             raise ValueError("a cooldown branch reads on from the run's data position, and this stream "
                              "keeps none")
         assert run.partition is not None and run.notice is not None
@@ -1996,15 +2108,12 @@ class Trainer(Generic[Loss, Effects]):
             run.train.close()
         branched = FitRun(run.started, run.startup, current=run.current, partition=run.partition,
                           reads=run.reads, compiled=run.compiled, passes=run.passes, marked=run.marked)
-        # The branch's own clock of committed tokens, from the run's, which a schedule's stages end at
-        # as the run's do (`_scheduled`), read off the devices where its steps may have reached what it
-        # reads next (`FitPlan.committed`); the stages it begins are its own, the run's kept as they were.
+        # The branch's own clock of committed tokens, from the run's (`_scheduled`, `FitPlan.committed`).
         counted = interval.branched()
         branched.clock = TokenClock(*counted.clocked(state.pending_tokens))
         starts = self._shape.stage_starts
         cooled, done, cut = state, 0, False
-        # A rollout run's branch draws its batches from the branch's own states (`rollout._branched`),
-        # named by the step it branches at, which a resume that runs it again branches at too.
+        # A rollout run's branch draws from its own states named by its step (`rollout._branched`).
         with _branched(self.rollout, f"cooldown-{run.current}"):
             branched.train = self._prefetched(plan, branched, plan.dataset.train(run.partition), position)
             try:
@@ -2206,7 +2315,7 @@ class Trainer(Generic[Loss, Effects]):
         return None if self._shape.examples is None else sum(interval.consumed for interval in intervals)
 
     def _preflight(self, dataset: Loader, stop, suites: Mapping[str, EvalSuite], *,
-                   preview: bool, stated: Dataset | Loader | Handed, loss: bool) -> None:
+                   previewed: bool, stated: Dataset | Loader | Handed, loss: bool) -> None:
         """The refusals `fit` makes before it places anything: validation nothing reads, a rollout that
         checkpoints its state in a pool (`_rollout_admitted`), and a pipeline's batch, whose placement could
         take minutes or run out of memory before the error. Every other mesh's batch is checked with its
@@ -2215,7 +2324,8 @@ class Trainer(Generic[Loss, Effects]):
         declaration is built (`_artifact`), resolving the tokenizer whose files it states and the checkpoints
         hold (`Checkpoints.save`), held to be the objective's run tokenizer (`declared_tokenizer`): a host
         that cannot resolve it, or an objective whose run tokenizer is not the one its record states, refuses
-        before step 0, not at the first checkpoint (train 972's and 978's reviews)."""
+        before step 0, not at the first checkpoint (train 972's and 978's reviews). `previewed` is the pool's
+        preview (`fit`'s ask where rank 0's tracker takes it), so each refusal is every rank's."""
         if self.checkpoints is not None:
             from dew.inference.tasks import declared_tokenizer
 
@@ -2226,12 +2336,16 @@ class Trainer(Generic[Loss, Effects]):
             self.checkpoints.python_run(unrecorded_parts(
                 type(self.objective).__name__, stated, optimized=self._config is not None,
                 seeded=self.seed is not None, mesh=self.mesh, given=given))
+        # A preview samples where a validation of batches runs (`Evaluation.run`), refused where it would.
+        previewing = previewed and any(not episodic(suite.data) for suite in suites.values())
+        if previewing and (refusal := self.objective.preview_refusal()) is not None:
+            raise ValueError(f"preview=True samples the model, which refuses generation: {refusal}")
         for name, suite in suites.items():
             if loss and not episodic(suite.data) and all(metric.name != 'loss' for metric in suite.metrics):
                 self.objective._check_validation_loss()
             if (stop is None or not isinstance(stop.metric, TrainingScalar)) and suite.every:
                 read = self.objective.defines_validation_loss or self.checkpoints is not None or loss
-                validation_read(name, suite, read=read, previewed=preview and self.tracker is not None)
+                validation_read(name, suite, read=read, previewed=previewed)
         if self.device_mesh.shape.get(STAGE_AXIS, 1) > 1 and self.rollout is None:
             check_batch(dataset.batch, self.device_mesh, self.microbatches)
 
@@ -2340,3 +2454,47 @@ class Trainer(Generic[Loss, Effects]):
 
     # ------------------------------------------------------------------ Validation
     # ------------------------------------------------------------------
+
+
+def _waiting_restored(template: TrainState) -> TrainState:
+    """`template` with what waits to roll into its amax histories (`NVFP4_PENDING`) held as nothing waiting,
+    placed: a checkpoint an earlier Dew wrote holds no such collection, and a restore keeps a leaf the
+    template holds concretely where the checkpoint lacks it (`Checkpoints.restore`); one that holds it
+    restores it over this."""
+    if NVFP4_PENDING not in template.variables:
+        return template
+    nothing = jax.tree.map(lambda leaf: jax.device_put(jnp.full(leaf.shape, -1.0, leaf.dtype), leaf.sharding),
+                           template.variables[NVFP4_PENDING])
+    return dataclasses.replace(template, variables={**template.variables, NVFP4_PENDING: nothing})
+
+
+def _refuse_lost_reference(template: TrainState, checkpoints: Checkpoints, step: int | str) -> None:
+    """Refuse a frozen reference's restore (`Objective.ema_is_reference`) from a checkpoint an earlier Dew
+    wrote, which kept no amax histories of the reference (`NVFP4_HISTORY` under `ema`, row 13057): its start's
+    histories are recorded nowhere, a trained start's among them, which set the reference's scales and so its
+    loss, and no live history stands for them."""
+    if template.ema is None or NVFP4_HISTORY not in template.ema:
+        return
+    if NVFP4_HISTORY not in (checkpoints.stored(step).get("ema") or {}):
+        raise ValueError(
+            f"the checkpoint at step {step} in {checkpoints.directory} holds no amax histories of its "
+            f"frozen reference: the Dew that wrote it kept the reference's delayed-scaling NVFP4 histories "
+            f"nowhere, so its reference cannot be restored as it scaled; resume it with the Dew that wrote "
+            f"it, or start the run again from its weights")
+
+
+def _refuse_lost_waiting(state: TrainState, checkpoints: Checkpoints, step: int | str) -> None:
+    """Refuse a restored state whose checkpoint holds no record of what waits to roll into its amax
+    histories (`NVFP4_PENDING`, which an earlier Dew wrote none of) while its optimizer holds an input it
+    took (an `optax.MultiSteps` window part filled): what that taken call recorded is lost, and no restore
+    can recover it (row 12994). A checkpoint that holds the collection restores it as it was written,
+    nothing waiting among what it may hold."""
+    if NVFP4_PENDING not in state.variables or not bool(input_held(state.opt_state)):
+        return
+    if NVFP4_PENDING not in (checkpoints.stored(step).get("variables") or {}):
+        raise ValueError(
+            f"the checkpoint at step {step} in {checkpoints.directory} was written partway through an "
+            f"update its optimizer holds back, by a Dew that kept no record of the amax its taken calls "
+            f"recorded ({NVFP4_PENDING!r}), so the delayed-scaling NVFP4 histories that update rolls cannot "
+            f"be restored; resume it from a checkpoint written where an update applied, or with the Dew "
+            f"that wrote it")

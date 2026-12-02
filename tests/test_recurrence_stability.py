@@ -26,6 +26,7 @@ interpretation of a kernel judges its host's arithmetic, not the kernel's."""
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -105,8 +106,14 @@ def _formed(operands: Chunk, hooks, target) -> Chunk:
     """`operands` with every token's log decay `target` `[B, T, H]`, formed through whichever operand the
     hooks read it from (`_decayed`)."""
     if hooks.rated:
-        # The log decay is `rate * dt`: dt the target over each head's rate.
-        return dataclasses.replace(operands, beta=target / operands.rate)
+        # The log decay is `rate * dt`: dt the target over each head's rate, in float64 on the host and
+        # rounded once (`hosted`), the same on every host and backend; a traced target's (a derivative taken
+        # through the decays, tests/test_derived_stability.py) the program's own division.
+        try:
+            dt = np.asarray(target, np.float64) / np.asarray(operands.rate, np.float64)
+        except jax.errors.TracerArrayConversionError:
+            return dataclasses.replace(operands, beta=target / operands.rate)
+        return dataclasses.replace(operands, beta=hosted(dt))
     if hooks.gates is not None:
         # softplus(gate + bias) * exp(log_a) = -log_decay, with log_a = 0 and the bias zero. Each branch takes
         # the inputs it selects alone, so an unselected one's derivative (expm1 past fp32's range, a log near
@@ -123,16 +130,18 @@ def _formed(operands: Chunk, hooks, target) -> Chunk:
     return dataclasses.replace(operands, log_decay=target)
 
 
-def _aligned(operands: Chunk, hooks, rng: np.random.Generator) -> Chunk:
-    """Every token's key within 1e-3 of one unit vector a row and head, the write gate near one: 0.999,
-    or its logit where the gates form it through a sigmoid; a write the hooks take as one stays so."""
-    base = np.asarray(operands.key, np.float64)[:, :1]
-    keys = hosted(unit(base + 1e-3 * rng.standard_normal(operands.key.shape)))
+def _aligned_key(key: np.ndarray, normal: Callable) -> np.ndarray:
+    """Every token's key within 1e-3 of the first token's fp32-rounded unit vector, on the host."""
+    base = np.asarray(key, np.float64).astype(np.float32).astype(np.float64)[:, :1]
+    return unit(base + 1e-3 * normal(key.shape))
+
+
+def _aligned(operands: Chunk, hooks) -> Chunk:
+    """The write gate near one: 0.999, or its logit where the gates form it through a sigmoid; a write the
+    hooks take as one stays so. Keys are aligned on the host in `draw` (`_aligned_key`) before `hosted`."""
     near_one = np.log(0.999 / 0.001) if hooks.gates is not None else 0.999
     beta = None if operands.beta is None else jnp.full_like(operands.beta, near_one)
-    return dataclasses.replace(operands, key=keys, beta=beta)
-
-
+    return dataclasses.replace(operands, beta=beta)
 def _reset(operands: Chunk) -> Chunk:
     """Documents starting on every chunk's first token and on every chunk's last token."""
     starts = _reset_starts(operands.value.shape[1])
@@ -186,18 +195,19 @@ def _spread(operands: Chunk, hooks, rng: np.random.Generator) -> Chunk:
 
 
 REGIMES = {
-    'decays near one': (lambda operands, hooks, rng: _decayed(operands, hooks, -1e-4, 5e-5, rng), None),
-    'decays near zero': (lambda operands, hooks, rng: _decayed(operands, hooks, -30.0, 5.0, rng), NEAR_ZERO),
-    'the decay bound': (lambda operands, hooks, rng: _decayed(operands, hooks, -5.0, 0.0, rng), None),
-    'aligned keys': (lambda operands, hooks, rng: _aligned(operands, hooks, rng), None),
-    'resets on chunk edges': (lambda operands, hooks, rng: _reset(operands), None),
-    'saturated gates': (lambda operands, hooks, rng: _saturated(operands, hooks, rng), None),
-    'spread gates': (lambda operands, hooks, rng: _spread(operands, hooks, rng), None),
-    'a long sequence': (lambda operands, hooks, rng: _decayed(operands, hooks, -1e-3, 5e-4, rng), LONG),
-    'a fading memory': (lambda operands, hooks, rng: _decayed(operands, hooks, -0.1, 0.05, rng), LONG),
-    'steep then mild': (lambda operands, hooks, rng: _steep(operands, hooks, rng), None),
+    'decays near one': (lambda o, h, rng, normal: _decayed(o, h, -1e-4, 5e-5, rng), None),
+    'decays near zero': (lambda o, h, rng, normal: _decayed(o, h, -30.0, 5.0, rng), NEAR_ZERO),
+    'the decay bound': (lambda o, h, rng, normal: _decayed(o, h, -5.0, 0.0, rng), None),
+    'aligned keys': (lambda o, h, rng, normal: _aligned(o, h), None),
+    'resets on chunk edges': (lambda o, h, rng, normal: _reset(o), None),
+    'saturated gates': (lambda o, h, rng, normal: _saturated(o, h, rng), None),
+    'spread gates': (lambda o, h, rng, normal: _spread(o, h, rng), None),
+    'a long sequence': (lambda o, h, rng, normal: _decayed(o, h, -1e-3, 5e-4, rng), LONG),
+    'a fading memory': (lambda o, h, rng, normal: _decayed(o, h, -0.1, 0.05, rng), LONG),
+    'steep then mild': (lambda o, h, rng, normal: _steep(o, h, rng), None),
 }
-"""Each regime's transform of a draw's operands and its tokens (the draw's own where None)."""
+"""Each regime's transform of a draw's operands (`(operands, hooks, rng, normal)`: its uniforms the NumPy
+generator's, its normals `normal(shape)`'s) and its tokens (the draw's own where None)."""
 
 GRADIENT_SEEDS = {
     ('scalar delta', 'decays near one'): 8,
@@ -375,25 +385,32 @@ def floor(regime: str) -> float:
     return FLOORS.get(regime, -5.0)
 
 
-def stressed(hooks, regime: str, seed: int, *, value_heads: int = VALUE_HEADS) -> tuple[Chunk]:
+def stressed(hooks, regime: str, seed: int, *, value_heads: int = VALUE_HEADS,
+             normal: Callable | None = None) -> tuple[Chunk]:
     """Draw `seed`'s operands for `hooks` under `regime` over `value_heads` value heads, a decay per key
-    dimension no steeper than the regime's floor (`FLOORS`)."""
+    dimension no steeper than the regime's floor (`FLOORS`): its normals `normal(shape)`'s where given (a
+    recorded site's, the same on every host, `recorded_inputs.normals`), else NumPy's."""
     transform, length = REGIMES[regime]
-    (operands,) = draw(hooks, packed=False, seed=seed, value_heads=value_heads,
-                       **({} if length is None else {'length': length}))
-    operands = transform(operands, hooks, np.random.default_rng([seed, 99]))
+    rng = np.random.default_rng([seed, 99])
+    align_normal = normal or rng.standard_normal
+    align = (lambda key: _aligned_key(key, align_normal)) if regime == 'aligned keys' else None
+    (operands,) = draw(hooks, packed=False, seed=seed, value_heads=value_heads, normal=normal,
+                       align_key=align, **({} if length is None else {'length': length}))
+    operands = transform(operands, hooks, rng, align_normal)
     if hooks.decay == 'vector':
         operands = dataclasses.replace(operands, log_decay=jnp.maximum(operands.log_decay, floor(regime)))
     return (operands,)
 
 
-def cotangents(hooks, regime: str, seed: int) -> tuple[Chunk, tuple[jax.Array, jax.Array]]:
+def cotangents(hooks, regime: str, seed: int, *, normal: Callable | None = None
+               ) -> tuple[Chunk, tuple[jax.Array, jax.Array]]:
     """Draw `seed`'s operands under `regime` (`stressed`), their documents' starts taken out (`restarting`
     puts them back: they are not differentiable), and fp32 cotangents of their output `[B, S, Hv, Dv]`
     and final memory `[B, Hv, Dk, Dv]` from the seed's own key, which the float64 truth takes as they
-    are."""
-    (operands,) = stressed(hooks, regime, seed, value_heads=RATED_HEADS if hooks.rated else GRADIENT_HEADS)
-    return dataclasses.replace(operands, starts=None), drawn_cotangents(operands, seed)
+    are; every normal `normal(shape)`'s where given (`stressed`)."""
+    (operands,) = stressed(hooks, regime, seed, value_heads=RATED_HEADS if hooks.rated else GRADIENT_HEADS,
+                           normal=normal)
+    return dataclasses.replace(operands, starts=None), drawn_cotangents(operands, seed, normal=normal)
 
 
 GRADIENT_HEADS = 16
@@ -559,7 +576,8 @@ def _mamba_ssm(regime: str, draws, seeds: int, *, gradients: bool):
     CUDA's grid z, at most 65,535 (a 512-seed block of `RATED_HEADS` 32,768; the staged 2,560 seeds' 163,840
     exceeded it). Its results are the port's tree: the output and final memory, and where `gradients`
     every operand's gradient, on the host: a block's every seed's held on a GPU filled a tier process's share
-    (a fading memory's 256 seeds, 4.09 GiB, run JS-8497-alone-cb07e38b5-sm90; row 6755's theme)."""
+    (a fading memory's 256 seeds, 4.09 GiB, run JS-8497-alone-cb07e38b5-sm90; row 6755's theme). With it the
+    draw its check takes (`upstream_arm`'s): `(arm, drawn)`."""
 
     def run_block(drawn):
         operands = [args[0] for args in drawn]
@@ -594,9 +612,10 @@ def the_ssd_port_stays_finite_and_exact_where_chunked_forms_break(regime):
     on par with mamba_ssm's own (`_mamba_ssm`) from that float64 truth (check 1)."""
     hooks = SITES['rated']
     draws, seeds = functools.partial(stressed, hooks, regime, value_heads=RATED_HEADS), PORT_SEEDS[regime]
+    upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=False)
     assert_finite_and_on_par(functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)),
-                             functools.partial(token_by_token, hooks), draws, f'the SSD port under {regime}',
-                             seeds=seeds, upstream=_mamba_ssm(regime, draws, seeds, gradients=False))
+                             functools.partial(token_by_token, hooks), drawn, f'the SSD port under {regime}',
+                             seeds=seeds, upstream=upstream)
 
 
 def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
@@ -605,9 +624,38 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
     declared seeds."""
     hooks = SITES['rated']
     draws, seeds = functools.partial(cotangents, hooks, regime), PORT_GRADIENT_SEEDS[regime]
+    upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=True)
     assert_finite_and_on_par(
         with_gradients(restarting(
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
-        with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), draws,
-        f"the SSD port's gradient under {regime}", seeds=seeds,
-        upstream=_mamba_ssm(regime, draws, seeds, gradients=True))
+        with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), drawn,
+        f"the SSD port's gradient under {regime}", seeds=seeds, upstream=upstream)
+
+
+def bf16(operands: Chunk, hooks) -> Chunk:
+    """`operands` as a 16-bit call under `hooks` takes them: its queries, keys and values in bf16, its write
+    gate in bf16 with the delta rule (as fla's layer holds it) and fp32 without (Mamba-2's step, which the
+    template takes unrounded), its log decay and memory fp32."""
+    names = ('query', 'key', 'value', 'beta') if hooks.delta else ('query', 'key', 'value')
+    return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
+                                            for name in names})
+
+
+def test_vector_delta_portable_gqa_bf16_matches_fla_at_the_decay_bound():
+    """Kimi delta attention's portable math (`chunk_on('xla')`) on bf16 GQA operands (`Hk < Hv`) at the decay
+    bound (`log_decay = -5`): on par with `chunk_on('fla')` from float64 across forward and every gradient
+    (row 14093, M-JS-295b-a100: repeating bf16 queries and keys before widening summed value-head gradients
+    in bf16, leaving query 2.132x and key 1.804x off fla)."""
+    hooks = SITES['vector delta']
+
+    def draw_bf16(seed: int):
+        operands, (out, final) = cotangents(hooks, 'the decay bound', seed)
+        return bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
+
+    assert_as_exact(
+        with_gradients(functools.partial(chunk_on, 'xla', hooks)),
+        with_gradients(functools.partial(chunk_on, 'fla', hooks)),
+        draw_bf16,
+        'vector delta portable bf16 gqa at the decay bound against fla',
+        seeds=8,
+        truth_fn=with_gradients(functools.partial(token_by_token, hooks)))

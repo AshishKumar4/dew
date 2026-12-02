@@ -44,12 +44,21 @@ def routes(config) -> bool:
 
 def selects(config) -> bool:
     """Whether a decoder built from `config` selects discontinuously: a lightning indexer's top-k, the
-    model's own or a layer kind's (DeepSeek V4's compressed sparse attention), Gemma 3n's gaussian top-k
-    or a mixture's routing."""
+    model's own or a layer kind's (DeepSeek V4's compressed sparse attention), MSA's block selection
+    (`dew.nn.block_sparse`), Gemma 3n's gaussian top-k or a mixture's routing."""
     mixers = [config.get("mixer"), *(_read(kind, "mixer") for kind in config.get("kinds", {}).values())]
     sparsities = config.get("activation_sparsity_pattern", ())
-    indexed = any(_read(_read(mixer, "fields") or mixer, "index_topk") for mixer in mixers)
+    indexed = any(_read(_fields(mixer), "index_topk") or _read(_fields(mixer), "selection") == "msa"
+                  for mixer in mixers)
     return bool(indexed or any(sparsities) or routes(config))
+
+
+def _fields(mixer):
+    """A mixer's fields, as a spec's dict holds them (`fields`) or as its typed config is them; an empty
+    mapping where there is no mixer."""
+    if mixer is None:
+        return {}
+    return _read(mixer, "fields") or mixer
 
 
 def _read(held, name: str):
@@ -137,10 +146,12 @@ def scale_of(ranked: np.ndarray) -> np.ndarray:
     return np.maximum(finite.max(axis=-1), np.finfo(np.float32).tiny)
 
 
-def top_margin(values: np.ndarray, kept: int) -> np.ndarray:
+def top_margin(values: np.ndarray, kept: int, *, relative: bool = True) -> np.ndarray:
     """Each row's gap between its `kept`-th largest value and the next, over its size (`scale_of`): how
     far a top-`kept` selection over the row's last axis is from flipping. Infinite where the row
-    holds no more than `kept` finite values, which decide nothing, the whole axis among them."""
+    holds no more than `kept` finite values, which decide nothing, the whole axis among them. Not
+    `relative`, the gap as it is, for a site that states its margin in the values' own units (a router's
+    float64 softmax scores, tests/router_matrix.py)."""
     ranked = -np.sort(-values, axis=-1)
     if ranked.shape[-1] <= kept:
         # A selection of the whole axis (a Router taking every expert or every group) has no cutoff.
@@ -148,7 +159,7 @@ def top_margin(values: np.ndarray, kept: int) -> np.ndarray:
     chosen, next_best = ranked[..., kept - 1], ranked[..., kept]
     with np.errstate(invalid="ignore"):
         gap = chosen - next_best
-    return np.where(np.isfinite(next_best), gap / scale_of(ranked), np.inf)
+    return np.where(np.isfinite(next_best), gap / scale_of(ranked) if relative else gap, np.inf)
 
 
 def indexer_margins(scores: np.ndarray, agreements: np.ndarray, candidates: np.ndarray, budget: int, *,
@@ -217,7 +228,7 @@ def margin(config, captured, label: str, *, stable: bool = True) -> float:
     from zero, over the query's largest agreement (`indexer_margins`), where every selection compared
     breaks ties by index (`stable`); where one is torch's `topk`, which promises no tie order, a tie has
     none."""
-    fields = config.get("mixer", {}).get("fields", {})
+    fields = _fields(config.get("mixer"))
     sparsities = config.get("activation_sparsity_pattern", ())
     smallest, seen = np.inf, 0
     mixture = config.get("mixture") or {}

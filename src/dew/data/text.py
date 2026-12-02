@@ -16,11 +16,13 @@ import abc
 import dataclasses
 import functools
 import hashlib
+import itertools
 import json
 import re
 import tempfile
 import threading
 import unicodedata
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
@@ -36,6 +38,7 @@ from dew.data.tokens import chunk_table
 if TYPE_CHECKING:
     from datatrove.pipeline.filters.base_filter import BaseFilter
     from jax.typing import ArrayLike
+    from tokenizers import Tokenizer as Backend
     from transformers import PreTrainedConfig, PreTrainedTokenizerBase
 
     from dew.batch import Batch
@@ -287,6 +290,164 @@ def taken_back(encoder: Tokenizer) -> int | None:
         return 0
     declared = vars(type(encoder)).get("taken_back")
     return declared if isinstance(declared, int) and not isinstance(declared, bool) else None
+
+
+def least_tokens(encoder: Tokenizer) -> Callable[[str], Callable[[int, int], int]] | None:
+    """Where it is proved, for a text, the fewest tokens any encoding by `encoder` of a text holding
+    `text[start:end]` spends wholly inside it, whatever stands beside it (`least_tokens(encoder)(text)(start,
+    end)`; `dew.decision.layout.SegmentLayout._cut` stops its walk where they overflow): no token holds a
+    pair of bytes its vocabulary holds in no token side by side, so every encoding splits there and each
+    stretch between two such splits inside the slice holds a token of its own; the slice's two ends, whose
+    tokens may run on into what stands beside it, are not counted. Proved where every token written is one
+    of the vocabulary's spellings over the text's bytes as its normalizer leaves them (`_pairs_held`):
+    under no normalizer each pair of the text's own bytes; under NFC (Qwen's) only a pair of ASCII
+    characters whose next character is ASCII too, inside the slice, which NFC leaves as they stand
+    (`_ascii_stays`), counted as written; its `encode` and `offsets` not overridden. None for any other
+    vocabulary, whose walk asks every longer cut."""
+    if not (isinstance(encoder, HFTokenizer) and type(encoder).encode is HFTokenizer.encode
+            and type(encoder).offsets is HFTokenizer.offsets):
+        return None
+    proved = _pairs_held(encoder.tokenizer)
+    if proved is None:
+        return None
+    held, ascii_held = proved
+    if ascii_held is not None:
+        def under_nfc(text: str) -> Callable[[int, int], int]:
+            # A split between two ASCII characters before a third, how many stand at or before each.
+            splits = [0, *itertools.accumulate(
+                text[before - 1:before + 2].isascii() and text[before - 1:before + 1] not in ascii_held
+                for before in range(1, len(text) - 1))]
+            return lambda start, end: _fewest(splits, start, end - 2)
+
+        return under_nfc
+    from tokenizers import pre_tokenizers
+
+    as_bytes = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+
+    def of(text: str) -> Callable[[int, int], int]:
+        mapped = "".join(piece for piece, _ in as_bytes.pre_tokenize_str(text))
+        # Each character boundary's byte, and how many splits stand at or before each byte.
+        at = [0, *itertools.accumulate(len(character.encode()) for character in text)]
+        splits = [0, *itertools.accumulate(mapped[byte - 1:byte + 1] not in held
+                                           for byte in range(1, len(mapped)))]
+        return lambda start, end: _fewest(splits, at[start], at[end] - 1)
+
+    return of
+
+
+def _fewest(splits: Sequence[int], first: int, last: int) -> int:
+    """The stretches between the splits counted after `first` and through `last`, but one (`least_tokens`)."""
+    return max(0, splits[last] - splits[first] - 1) if last > first else 0
+
+
+@functools.cache
+def _ascii_stays() -> bool:
+    """Whether NFC leaves every ASCII character as it stands wherever an ASCII character follows it, by the
+    one Unicode database Python reads (`unicodedata`): none decomposes or is a non-starter, and none is the
+    second of the two characters any composite composes from (a canonical decomposition of two, or a Hangul
+    syllable's last jamo), so none is drawn into what stands before it, and an ASCII character after it
+    composes with nothing. The standard's stability policy keeps a decomposition, once stated, as it is."""
+    if any(unicodedata.decomposition(chr(code)) or unicodedata.combining(chr(code)) for code in range(128)):
+        return False
+    for code in range(0x110000):
+        stated = unicodedata.decomposition(character := chr(code))
+        if stated and not stated.startswith("<"):
+            parts = stated.split()
+            if len(parts) == 2 and int(parts[1], 16) < 128:
+                return False
+        elif not stated:
+            whole = unicodedata.normalize("NFD", character)
+            if len(whole) > 1 and ord(whole[-1]) < 128:
+                return False
+    return True
+
+
+_Proved = tuple[frozenset[str], frozenset[str] | None]
+_HELD: weakref.WeakKeyDictionary[PreTrainedTokenizerBase, tuple[object, _Proved | None]] = (
+    weakref.WeakKeyDictionary())
+_HELD_LOCK = threading.Lock()
+
+
+def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> _Proved | None:
+    """Each pair of byte-level characters some spelling of `tokenizer`'s vocabulary or an added token holds
+    side by side, and whether it normalizes to NFC, where every token it writes is proved one of those
+    spellings over the text's bytes as its normalizer leaves them; None where it is not. Proved for
+    transformers' own encoding path, as 5.17 states it: `PreTrainedTokenizerFast`, GPT-2's class and Qwen's
+    two (`Qwen2Tokenizer`, `Qwen3_5Tokenizer`), each building its backend and no encoding of its own, which
+    pass the raw text to their backend untruncated; a class of its own may rewrite it. A backend of no
+    normalizer or NFC, a ByteLevel pre-tokenizer adding no space alone or after splits that keep every
+    character, a BPE without dropout, affixes or byte fallback holding every byte under one id each (ids
+    two spellings share merge as either), added tokens that strip or widen nothing, and a ByteLevel
+    post-processor or none. Kept by tokenizer beside what it was read of, its settings, its vocabulary's
+    spellings and its added tokens, and read again where any of them changed in place (a model or a
+    component replaced, tokens added); merges, which choose among the spellings, it does not read."""
+    from tokenizers import models
+    from transformers import GPT2Tokenizer, PreTrainedTokenizerFast, Qwen2Tokenizer, Qwen3_5Tokenizer
+
+    if not isinstance(tokenizer, PreTrainedTokenizerFast) or type(tokenizer) not in (
+            PreTrainedTokenizerFast, GPT2Tokenizer, Qwen2Tokenizer, Qwen3_5Tokenizer):
+        return None
+    backend = tokenizer.backend_tokenizer
+    model = backend.model
+    if not isinstance(model, models.BPE):
+        return None
+    stated = ((model.dropout, model.byte_fallback, model.continuing_subword_prefix, model.end_of_word_suffix,
+               model.unk_token),
+              tuple(None if part is None else part.__getstate__()
+                    for part in (backend.normalizer, backend.pre_tokenizer, backend.post_processor)),
+              backend.get_vocab(with_added_tokens=False),
+              tuple(sorted((at, token.content, token.lstrip, token.rstrip, token.single_word,
+                            token.normalized, token.special)
+                           for at, token in backend.get_added_tokens_decoder().items())))
+    with _HELD_LOCK:
+        known = _HELD.get(tokenizer)
+    if known is not None and known[0] == stated:
+        return known[1]
+    proved = _pairs_of(backend, stated[2])
+    with _HELD_LOCK:
+        _HELD[tokenizer] = (stated, proved)
+    return proved
+
+
+def _pairs_of(backend: Backend, vocabulary: Mapping[str, int]) -> _Proved | None:
+    """`_pairs_held`'s pairs, and whether it normalizes to NFC, of the backend `tokenizers.Tokenizer` and its
+    vocabulary's spellings alone."""
+    from tokenizers import models, pre_tokenizers
+
+    normalizer, pre, post, model = (backend.normalizer, backend.pre_tokenizer, backend.post_processor,
+                                    backend.model)
+    if pre is None:
+        return None
+    normalized = normalizer is not None and json.loads(normalizer.__getstate__()) == {"type": "NFC"}
+    stated = json.loads(pre.__getstate__())
+    steps = stated.get("pretokenizers", []) if stated.get("type") == "Sequence" else [stated]
+    # Splits that keep every character, then the bytes, no space added before them.
+    split = all(step.get("type") == "Split" and step.get("behavior") != "Removed" for step in steps[:-1])
+    last = steps[-1] if steps else {}
+    if (not (normalizer is None or (normalized and _ascii_stays())) or not split
+            or last.get("type") != "ByteLevel" or last.get("add_prefix_space") is not False
+            or not isinstance(model, models.BPE) or model.dropout is not None
+            or model.byte_fallback or model.continuing_subword_prefix or model.end_of_word_suffix
+            or not (post is None or json.loads(post.__getstate__()).get("type") == "ByteLevel")):
+        return None
+    added = list(backend.get_added_tokens_decoder().values())
+    # An added token NFC matches as it normalizes, not as it is spelled: none is read under it.
+    if (not set(pre_tokenizers.ByteLevel.alphabet()) <= vocabulary.keys()
+            or len(set(vocabulary.values())) != len(vocabulary)
+            or any(token.lstrip or token.rstrip or token.single_word or (normalized and token.normalized)
+                   for token in added)):
+        return None
+    as_bytes = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+
+    def mapped(text: str) -> str:
+        return "".join(piece for piece, _ in as_bytes.pre_tokenize_str(text))
+
+    texts = [*vocabulary, *(mapped(token.content) for token in added)]
+    pairs = frozenset(text[at:at + 2] for text in texts for at in range(len(text) - 1))
+    # Under NFC, the pairs of ASCII characters as they are written, read once.
+    written = (chr(first) + chr(second) for first, second in itertools.product(range(128), repeat=2))
+    ascii_held = frozenset(pair for pair in written if mapped(pair) in pairs) if normalized else None
+    return pairs, ascii_held
 
 
 class ByteTokenizer:

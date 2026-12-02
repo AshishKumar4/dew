@@ -6,17 +6,21 @@ its matrix instructions), evaluates special-function exponentials and does fp32 
 longest unit's at its rate (`walked`, ties broken by the units in series, `dew.algebra.cost.Walk`). The tensor
 cores' rate is the generation's (`GpuTarget.tensor_rate`), the vector and special-function rates its
 architecture's (`generation.Architecture.vector_per_clock`, `exponentials_per_clock`), shared memory's its
-multiprocessor's (`generation.Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
+multiprocessor's (`Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
 (bible §6: configs are derived); the derivation prices a form a template's algebra takes by it
 (`dew.algebra.derive`, `dew.algebra.carry`)."""
 
 
 import dataclasses
 import functools
+import itertools
 import math
-from collections.abc import Sequence
+import operator
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
+import jax
+import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels import generation
@@ -29,16 +33,24 @@ def estimate(flops: float, *arrays, transcendentals: float = 0) -> pl.CostEstima
     """A launch's cost as it states it to XLA and to Dew's FLOP count (the custom call's cost estimate,
     `dew.telemetry.instrumentation.sizes`): its `flops`, its `transcendentals`, and the bytes each of
     `arrays`, its operands and outputs, takes in memory once (`stored`)."""
-    return pl.CostEstimate(flops=int(flops), transcendentals=int(transcendentals),
+    return pl.CostEstimate(flops=round(flops), transcendentals=round(transcendentals),
                            bytes_accessed=stored(*arrays))
 
 
 def stored(*arrays) -> int:
     """The bytes `arrays` take in memory, each once (`resources.stored_bytes`: a packed dtype's two elements a
-    byte)."""
+    byte); a semaphore's or a barrier's none, an extended dtype of no data (a GEMM's tail flags)."""
     from dew.nn.kernels.templates import resources
 
-    return int(sum(resources.stored_bytes(array.shape, array.dtype) for array in arrays))
+    return int(sum(resources.stored_bytes(array.shape, array.dtype) for array in arrays
+                   if not jnp.issubdtype(array.dtype, jax.dtypes.extended)))
+
+
+@dataclasses.dataclass(frozen=True)
+class SegmentSteps:
+    """Actual steps of each segment, summed over all roles and programs (not per-role shares)."""
+
+    counts: tuple[int, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -46,14 +58,39 @@ class Stated:
     """What a launch states of its cost beside its kernel's emission, which counts the rest
     (`emission.costed`): the steps of its walks, every consumer's over the call's batch and heads (`steps`,
     attention's `walks`, the recurrence's `launch_kernel`'s: a laid call's mean chunks a sequence over
-    its sequences), the trips its data decides, which the count multiplies a step's work by; and the bytes it
-    reads and writes, each of its operands and outputs once (`bytes_accessed`, `estimate`'s); and the most
-    steps one of its programs walks (`longest`, its critical path) where its programs walk unequal shares (a
-    causal walk's tiles), None where each walks their mean."""
+    its sequences), the trips its data decides, which the count multiplies a step's work by; the bytes it
+    reads and writes where it reads a part of a buffer (`bytes_accessed`: a laid recurrence's operand at the
+    extent it reads), None where they are each buffer its body touches once, which its count finds
+    (`emitted.Emitted.touched`; audit C3, row 14238: a statement of its arrays left a backward's row
+    statistics unpriced); the most steps one of its programs walks (`longest`, its critical path) where its
+    programs walk unequal shares (a causal walk's tiles), None where each walks their mean; the output tiles a
+    persistent launch's programs visit together (`tiles`, `persistent.tiled`'s), each role's work a tile its
+    visit's (`emitted.Role.tiled`), None where each program visits one; and the steps of `steps` whose
+    consumer's share issues its products (`issued`: a share past its group's rows issues none,
+    `mosaic.Issuer.issued_unless`), the work under that predicate counted that many steps, the rest every
+    step, None where every share issues (row 14227); and the share of `steps` each segment of a walking
+    warpgroup's walk takes (`segments`, in the order its body walks them, each an equal run of its loops: a
+    causal walk's tiles it sees whole, then its masked ones, `emitted.Emitted.stepped`), None where its
+    loops step alike, their mean (row 14308: a causal forward's masked loop, a step in 32 of its walk, was
+    counted as half of it)."""
 
     steps: float
-    bytes_accessed: int
+    bytes_accessed: int | None = None
     longest: float | None = None
+    tiles: float | None = None
+    issued: float | None = None
+    segments: tuple[float, ...] | SegmentSteps | None = None
+    bounded: bool = False
+    """Whether its `steps` are the most its data takes, not its count (a grouped GEMM's walk, whose groups'
+    sizes are data, `gemm.pricing.walked_tiles`): its call declares its stated work a bound's
+    (`instrumentation.BOUNDED`, `emission.costed`), Dew's FLOP count then an upper bound's (row 14274)."""
+
+    @property
+    def segment_shares(self) -> tuple[float, ...] | None:
+        """Weights for issue and endpoints. Only `SegmentSteps` also constrains the aggregate reads."""
+        if isinstance(self.segments, SegmentSteps):
+            return tuple(count / self.steps for count in self.segments.counts) if self.steps else None
+        return self.segments
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,9 +98,15 @@ class Chain:
     """One dependent path through a tile walk, counted, its latencies a part's (`chained`): its dependent
     reductions (`span`, each `GpuTarget.kernel_step_seconds`), the warpgroup products it waits on (`products`)
     and their columns (`columns`, each a 16-bit step of 64 of their depth), its warpgroups' barrier round
-    trips (`barriers`), and the tile copies it waits on (`copies`, their `copy_bytes`) through a ring of
-    `stages`, whose S - 1 steps ahead hide what of a copy a step outlasts. A walk of K such steps counts K
-    times each and keeps its stages."""
+    trips (`barriers`), the tile copies it waits on (`copies`, their `copy_bytes`) through a ring of
+    `stages`, two or more, whose S - 1 steps ahead hide what of a copy a step outlasts, and those it waits on
+    whole (`whole_copies`, their `whole_copy_bytes`: a copy no slot ahead hides, landing on a barrier of its
+    own or waited at once, `emission._Counting.waited`); and `seconds` already priced, paths of launches one
+    after another each priced at its own rings (`path`), whatever events they were. A walk of K such steps
+    counts K times each and keeps its stages. A ring's copies at one stage are refused (`ValueError`): a
+    path of them followed by a walk's ring read that ring at one stage (row 14308: a GH200 forward's queries'
+    copy read its walk's 256 copies through its three-stage ring as waited whole, its 64-key tiles priced
+    5.64 ms where they ran 1.66)."""
 
     span: float = 0.0
     products: float = 0.0
@@ -71,7 +114,14 @@ class Chain:
     barriers: float = 0.0
     copies: float = 0.0
     copy_bytes: float = 0.0
+    whole_copies: float = 0.0
+    whole_copy_bytes: float = 0.0
+    seconds: float = 0.0
     stages: int = 1
+
+    def __post_init__(self):
+        if self.copied and self.stages < 2:
+            raise ValueError(f"a ring's copies through {self.stages} stage hide nothing: whole_copies")
 
     def then(self, other: "Chain") -> "Chain":
         """This path followed by `other`: their events one after another, waited through the one ring a walk's
@@ -80,9 +130,16 @@ class Chain:
                   else self.stages if self.copied else other.stages)
         return Chain(**{name: getattr(self, name) + getattr(other, name) for name in _COUNTED}, stages=stages)
 
+    def whole(self) -> "Chain":
+        """This path with its ring's copies waited whole (a slot waited on right after its own copy, no turn
+        of the ring between, `emission._Counting.waited`)."""
+        return dataclasses.replace(self, copies=0.0, copy_bytes=0.0, stages=1,
+                                   whole_copies=self.whole_copies + self.copies,
+                                   whole_copy_bytes=self.whole_copy_bytes + self.copy_bytes)
+
     @property
     def copied(self) -> bool:
-        """Whether the path waits on a tile copy."""
+        """Whether the path waits on a tile copy through a ring (`stages`)."""
         return bool(self.copies or self.copy_bytes)
 
     def times(self, count: float) -> "Chain":
@@ -90,13 +147,16 @@ class Chain:
         return dataclasses.replace(self, **{name: getattr(self, name) * count for name in _COUNTED})
 
     def outlasts(self, other: "Chain") -> bool:
-        """Whether this path takes at least `other`'s time at every part's latencies: at least as many of each
-        event, and its copies through no more stages, unless `other` waits on none."""
+        """Whether this path surely takes at least `other`'s time at every part's latencies (a sufficient
+        test, `_kept`'s): at least as many of each event, and, where `other` waits on a ring's copies, its own
+        through no more stages."""
         counted = all(getattr(self, name) >= getattr(other, name) for name in _COUNTED)
         return counted and (self.stages <= other.stages or not other.copied)
 
 
-_COUNTED = ("span", "products", "columns", "barriers", "copies", "copy_bytes")
+_COUNTED = tuple(field.name for field in dataclasses.fields(Chain) if field.name != "stages")
+"""A path's counts, every field of `Chain` but its ring's `stages`: what `then` sums, `times` multiplies and
+`outlasts` compares."""
 
 
 def _kept(chains: tuple[Chain, ...]) -> tuple[Chain, ...]:
@@ -146,6 +206,17 @@ class Work:
     exponentials: float = 0.0
     conversions: float = 0.0
     device_bytes: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
+    l2_bytes: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
+    """The bytes a launch's copies read from device memory past each buffer's whole, its own reads of it
+    past it (`emission.launch_work`), so at most its rereads: a tile's repeated reads of an operand other
+    programs read, met in the L2 (`GpuTarget.l2_rate`), the device memory's own unit's rate a level up
+    (`units`: row 14180, the two-level memory a launch's body counts)."""
+    device_reads: tuple[float, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
+    """The bytes of a body's `device_bytes` its copies into shared memory read on every path its data may
+    take (no store or reduction, nor a copy under a conditional its data decides), each buffer's at its place
+    among the body's inputs (`emission._Buffer`), which a launch's `l2_bytes` reads past that buffer's whole
+    (`emission.launch_work`): summed, repeated and taken at their most buffer by buffer, so one buffer's
+    rereads hide no other's reads (Train 1520's review, F3)."""
     shared_bytes: float = 0.0
     tf32_flops: float = 0.0
     span: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
@@ -185,21 +256,72 @@ class Work:
     multiprocessor's issue (32 lanes a clock), unpriced. A kernel's reductions' butterflies are not counted
     here: the lanes a row spans are its layout's, which its jaxpr does not state (row 12889)."""
     global_reductions: float = 0.0
-    """The bytes a body reduces into global memory an element at a time through L2's atomic units
-    (`red.global`: mma.sync's dQ adds, `atomic_store_p`), each its own memory instruction a lane, at the
-    rate its multiprocessor's requests reach them (`Architecture.global_reduction_bytes_per_clock`); a TMA
-    reduction (`copy_smem_to_gmem`'s `add`) is a copy's bytes, not these."""
+    """The L2 requests a body's element-wise reductions into global memory make (`red.global`, `atom.global`:
+    mma.sync's dQ adds, `atomic_store_p`) where each lane reduces a 32-bit word or less (a scalar, a packed
+    pair): a warp instruction's distinct 32-byte sectors its lanes reach (`inline_work._reduced`, read from
+    the code Mosaic GPU emits), at the rate its multiprocessor's requests reach L2's reduction input
+    (`Architecture.global_reduction_requests_per_clock`); their instructions' issue slots are `control`'s,
+    a TMA reduction's bytes `bulk_reductions` (row 14289: a rate in bytes priced a scalar add and a vector
+    one alike)."""
+    pair_reductions: float = 0.0
+    """The L2 requests of element-wise reductions into global memory whose lanes each reduce two 32-bit
+    words (`.v2.f32`, PTX's `.vec_32_bit` adds of fp32 from sm_90; `.v2.bf16x2`), counted as
+    `global_reductions` are, at their own rate (`Architecture.pair_reduction_requests_per_clock`)."""
+    quad_reductions: float = 0.0
+    """The L2 requests of element-wise reductions into global memory whose lanes each reduce four 32-bit
+    words or more (`.v4.f32`), counted as `global_reductions` are, at a rate no part states (row 14289: no
+    receipt has read one), so a form making more of them is never cheaper (`dew.algebra.cost.cheaper`)."""
+    bulk_reductions: float = 0.0
+    """The bytes a body reduces into global memory a tile at a time (a TMA reduction, `copy_smem_to_gmem`'s
+    `reduction_op`: attention's dQ adds from a staged chunk), whole sectors at L2's reduction input
+    (`Architecture.l2_reduction_bytes_per_clock`), none of a lane's instructions; priced at nothing before
+    row 14290, so a launch reducing by TMA priced its adds free beside one adding element-wise."""
+    control: float = 0.0
+    """The instructions a body's warps issue that compute on no unit `units` prices, a lane's slot each (32 a
+    warp's instruction), issue slots alone (`issued`): a warpgroup product's tensor-core instructions, each of
+    its warps issuing each (`emission._product`), and its walks' own control, their loops' trips, their
+    rings' waits and arrivals, their copies and their products' calls, descriptors and waits, each primitive's
+    instructions as its architecture lowers it (`multiprocessor.Control`, `emission._Counting.controlled`; row
+    14322: a GH200 forward's consumer warp issued 66 to 83 of them a step beside its arithmetic and HGMMAs,
+    M-FS-121b's executed SASS), and its reductions into global memory, whose L2 requests are their own unit's
+    (`global_reductions`)."""
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":
         # Works summed side by side: their span the longer one's; a chain of works' span is its path's sum,
         # which the term that chains them states (`dew.algebra.linear_scan`).
-        summed = {field.name: getattr(self, field.name) + getattr(other, field.name)
-                  for field in dataclasses.fields(Work) if field.name not in ("span", "chains")}
-        # Each path no other outlasts, the side with none's kept as the other's.
-        chains = (_kept(self.chains + other.chains) if self.chains and other.chains
-                  else self.chains or other.chains)
-        return Work(**summed, span=max(self.span, other.span), chains=chains)
+        summed = {name: getattr(self, name) + getattr(other, name) for name in SUMMED_UNITS}
+        summed["span"] = max(self.span, other.span)
+        # Each path no other outlasts, the side with none's kept as the other's; reads buffer by buffer.
+        summed["chains"] = (_kept(self.chains + other.chains) if self.chains and other.chains
+                            else self.chains or other.chains)
+        summed["device_reads"] = (by_buffer(operator.add, self.device_reads, other.device_reads)
+                                  if self.device_reads and other.device_reads
+                                  else self.device_reads or other.device_reads)
+        return _work_of(summed)
+
+
+SUMMED_UNITS = tuple(field.name for field in dataclasses.fields(Work)
+                     if field.name not in ("span", "chains", "device_reads"))
+"""The fields of `Work` two works side by side sum (`Work.__add__`): every field but the span, the paths and
+the reads by buffer (`Work.device_reads`), each of which it takes as its own."""
+
+
+def by_buffer(combined: Callable[[float, float], float], *reads: tuple[float, ...]) -> tuple[float, ...]:
+    """`reads` (`Work.device_reads`), each buffer's `combined` (a sum's, a most's, a least's), a buffer one
+    reads none of its 0."""
+    return tuple(functools.reduce(combined, each) for each in itertools.zip_longest(*reads, fillvalue=0.0))
+
+
+def _work_of(values: dict) -> Work:
+    """The `Work` of `values`, every field's, the dictionary its own, made past the frozen `__init__`'s
+    setattr a field: an extraction's prices add works hundreds of thousands of times (361k in two moments
+    derivations' four, row 14214), 5.8 us an add through `__init__` (armada t6, main 3e92ca8fe) against
+    under 2 made so (t11, 2.0 us with its units read by attribute). `Work` states no `__post_init__` and no
+    slots, which this would pass by (its sum's test holds it so)."""
+    made = object.__new__(Work)
+    object.__setattr__(made, "__dict__", values)
+    return made
 
 
 ISSUED_UNITS = tuple(field.name for field in dataclasses.fields(Work) if field.metadata.get("issued", True))
@@ -214,10 +336,11 @@ class Rates(NamedTuple):
     """A target's rate of each unit `units` prices, per second (`rates`), read by name: the tensor cores'
     16-bit, TF32 and FP8 modes, the CUDA cores, the special-function units, shared memory, the on-chip memory
     XLA's fusion keeps its kernels' operands and results in, the integer units (a CUDA multiprocessor's
-    ALU), its FMA pipe's integer multiply-adds, device memory, the element-wise reductions into global
-    memory and a multiprocessor's schedulers' issue slots, and the adds fused into multiplies (none of a CUDA
-    multiprocessor's time, infinite; a TPU's at its vector units'); None where the target states none. Named,
-    so a unit added among them misreads no consumer (the review of train 1074, F5)."""
+    ALU), its FMA pipe's integer multiply-adds, device memory, the element-wise reductions' requests (a
+    word a lane's, a pair's) and the TMA reductions' bytes into global memory and a multiprocessor's
+    schedulers' issue slots, and the adds fused into multiplies (none of a CUDA multiprocessor's time,
+    infinite; a TPU's at its vector units'); None where the target states none.
+    Named, so a unit added among them misreads no consumer (the review of train 1074, F5)."""
 
     tensor: float | None
     tf32: float | None
@@ -229,7 +352,10 @@ class Rates(NamedTuple):
     integer: float | None
     multiply_adds: float | None
     device: float | None
+    l2: float | None
     reductions: float | None
+    pair_reductions: float | None
+    bulk_reductions: float | None
     issue: float | None
     fused: float | None
 
@@ -241,8 +367,10 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
     vector units (the CUDA cores, a TPU's VPU), the special-function units, shared memory, the on-chip memory
     XLA's fusion keeps its kernels' operands and results in (`Work.kept_bytes`), the integer units (a CUDA
     multiprocessor's ALU, `Architecture.integer_per_clock`), its FMA pipe's integer multiply-adds
-    (`Architecture.integer_multiply_adds_per_clock`), device memory, the element-wise reductions into
-    global memory (`Architecture.global_reduction_bytes_per_clock`) and the instructions its schedulers
+    (`Architecture.integer_multiply_adds_per_clock`), device memory, the element-wise reductions' requests
+    into global memory (`Architecture.global_reduction_requests_per_clock`, a pair's
+    `pair_reduction_requests_per_clock`), the TMA ones' bytes
+    (`Architecture.l2_reduction_bytes_per_clock`) and the instructions its schedulers
     issue (`Multiprocessor.issue_per_clock`). A CUDA multiprocessor's vector units are its fp32 lanes, an
     instruction a lane a clock (`Architecture.vector_per_clock` their FLOPs, two a lane). Each is a
     multiprocessor's at
@@ -271,9 +399,12 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
     # forms were compared without it (row 8729); an unmeasured TPU's is none.
     architecture, held, tpu = target.architecture, target.architecture.multiprocessor, generation.tpu(target)
     tensor = rate(target.tensor_rate("16bit"))
-    if tensor is None and device:
-        tensor = target.bf16_peak
-    eight = rate(target.tensor_rate("8bit")) or tensor
+    eight = rate(target.tensor_rate("8bit"))
+    if device:
+        # Whole-device pricing where no rate a clock is stated (a TPU7x's): its catalogued peaks.
+        tensor = tensor if tensor is not None else target.bf16_peak
+        eight = eight if eight is not None else target.fp8_peak
+    eight = eight or tensor
     kept = target.vmem_rate if device and tpu else math.inf
     staged = target.vmem_rate if tpu else rate(None if held is None else held.shared_bytes_per_clock)
     vector = architecture.vector_per_clock
@@ -285,31 +416,62 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
                  integer=rate(architecture.integer_per_clock),
                  multiply_adds=rate(architecture.integer_multiply_adds_per_clock),
                  device=target.memory_rate if device else math.inf,
-                 reductions=rate(architecture.global_reduction_bytes_per_clock), issue=issue,
+                 # A part with no measured L2 prices its rereads at none, as every part did before row
+                 # 14180, rather than leave every candidate with rereads priced in part (`units`' second).
+                 l2=(target.l2_rate or math.inf) if device else math.inf,
+                 reductions=rate(architecture.global_reduction_requests_per_clock),
+                 pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
+                 bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
 
 
-def units(work: Work, at: Rates) -> tuple[list[float], tuple[float, ...]]:
+class UnitSeconds(NamedTuple):
+    """`units`' seconds on each unit, in its order."""
+
+    tensor: float
+    cuda: float
+    special: float
+    on_chip: float
+    device: float
+    integer: float
+    reductions: float
+    issue: float
+    unpriced: float
+
+
+def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
     """`work`'s seconds on each unit at the rates `at` (`rates`'): the tensor cores (their 16-bit, TF32 and
     FP8 modes in turn), the CUDA cores (their instructions, operations and conversions; the adds fused into
     a multiply, `Work.fused_multiply_adds`, at their own rate; and the integer multiply-adds their FMA pipe
     issues beside them at its own rate), the special-function units, on-chip memory (shared memory's bytes,
     then what XLA's
-    fusion keeps there, one memory's two levels, so a TPU's one VMEM is one unit), device memory, the integer
-    units, the element-wise reductions into global memory, the issue slots every instruction of those units
+    fusion keeps there, one memory's two levels, so a TPU's one VMEM is one unit), device memory (its
+    compulsory bytes at its stream, `Work.device_bytes`, then the bytes a launch's copies read again at the
+    L2's plateau, `Work.l2_bytes`: one memory's two levels, none where the part measured no L2), the integer
+    units, the element-wise and TMA reductions into global memory (one unit, L2's reduction input: the
+    element-wise ones' requests at a scalar lane's rate or a pair's, four words a lane's at none a part
+    states, the TMA ones' bytes at theirs), the issue slots every instruction of those units
     takes (`issued`) and the operations no rule prices (`Work.unpriced_operations`, at no rate); and, level
     by level, the work at a rate the target states none of, which no time prices (0 where one does)."""
-    grouped = (((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight)),
-               ((work.operations + work.conversions, at.cuda), (work.fused_multiply_adds, at.fused),
-                (work.integer_multiply_adds, at.multiply_adds)),
-               ((work.exponentials, at.special),),
-               ((work.shared_bytes, at.shared), (work.kept_bytes, at.kept)),
-               ((work.device_bytes, at.device),), ((work.integer_operations, at.integer),),
-               ((work.global_reductions, at.reductions),), ((issued(work), at.issue),),
-               ((work.unpriced_operations, None),))
-    priced = [sum((amount / per_second for amount, per_second in unit if amount and per_second is not None),
-                  0.0) for unit in grouped]
-    unpriced = tuple(amount if per_second is None else 0.0 for unit in grouped for amount, per_second in unit)
+    grouped = {"tensor": ((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight)),
+               "cuda": ((work.operations + work.conversions, at.cuda), (work.fused_multiply_adds, at.fused),
+                        (work.integer_multiply_adds, at.multiply_adds)),
+               "special": ((work.exponentials, at.special),),
+               "on_chip": ((work.shared_bytes, at.shared), (work.kept_bytes, at.kept)),
+               "device": ((work.device_bytes, at.device), (work.l2_bytes, at.l2)),
+               "integer": ((work.integer_operations, at.integer),),
+               # Element-wise and TMA reductions both reach L2's reduction input, each at its own rate; four
+               # words a lane's requests at none, unmeasured (row 14289).
+               "reductions": ((work.global_reductions, at.reductions),
+                              (work.pair_reductions, at.pair_reductions), (work.quad_reductions, None),
+                              (work.bulk_reductions, at.bulk_reductions)),
+               "issue": ((issued(work), at.issue),),
+               "unpriced": ((work.unpriced_operations, None),)}
+    priced = UnitSeconds(**{name: sum((amount / per_second for amount, per_second in unit
+                                       if amount and per_second is not None), 0.0)
+                            for name, unit in grouped.items()})
+    unpriced = tuple(amount if per_second is None else 0.0 for unit in grouped.values()
+                     for amount, per_second in unit)
     return priced, unpriced
 
 
@@ -318,7 +480,8 @@ def repeated(work: Work, count: float) -> Work:
     """`work` repeated `count` times in a chain: its every unit's, its span and each of its paths'; its
     kernels its own (a loop's trips run in one), `emission`'s and `inline_work`'s alike."""
     return Work(**{field.name: getattr(work, field.name) * count for field in dataclasses.fields(Work)
-                   if field.name not in ("kernels", "chains")}, kernels=work.kernels,
+                   if field.name not in ("kernels", "chains", "device_reads")}, kernels=work.kernels,
+                device_reads=tuple(read * count for read in work.device_reads),
                 chains=tuple(chain.times(count) for chain in work.chains))
 
 def most(works: Sequence[Work]) -> Work:
@@ -329,7 +492,9 @@ def most(works: Sequence[Work]) -> Work:
     if not works:
         return Work()
     taken = Work(**{field.name: max(getattr(work, field.name) for work in works)
-                    for field in dataclasses.fields(Work) if field.name not in ("chains", "issue_excess")},
+                    for field in dataclasses.fields(Work)
+                    if field.name not in ("chains", "issue_excess", "device_reads")},
+                 device_reads=by_buffer(max, *(work.device_reads for work in works)),
                  chains=sum(works, Work()).chains)
     return dataclasses.replace(taken, issue_excess=max(0.0, issued(taken) - max(map(issued, works))))
 
@@ -360,12 +525,13 @@ def multiplied(field: str, flops: float) -> Work:
 def issued(work: Work) -> float:
     """The instructions `work`'s threads issue on a CUDA multiprocessor's units, each taking one of its
     schedulers' slots (`Multiprocessor.issue_per_clock`): its fp32 lanes' (`units`' CUDA cores'), its integer
-    ALU's and FMA pipe's, its special-function units', its shuffles and its reductions into global memory
-    (one a lane, four bytes each), less what a most taken unit by unit counts beyond any one alternative's
-    (`Work.issue_excess`); its tensor-core and memory instructions, each a warp's work of many elements, are
-    none."""
+    ALU's and FMA pipe's, its special-function units', its shuffles and its warps' control, tensor-core and
+    global reduction instructions (`Work.control`), less
+    what a most taken unit by unit counts beyond any one alternative's (`Work.issue_excess`); a copy's
+    instructions, each a warp's work of a tile, none."""
     return (work.operations + work.conversions + work.integer_operations + work.integer_multiply_adds
-            + work.exponentials + work.shuffles + work.global_reductions / 4 - work.issue_excess)
+            + work.exponentials + work.shuffles + work.control
+            - work.issue_excess)
 
 def spanned(work: Work, latency: float | None) -> tuple[float, float]:
     """`work`'s span at a dependent step's `latency` (`Work.span`), and its span at no latency stated
@@ -392,9 +558,11 @@ def path(work: Work, target: generation.GpuTarget) -> float:
 
 def chained(work: Work, target: generation.GpuTarget) -> float:
     """The longest of `work`'s paths (`Work.chains`) at `target`'s part's latencies: a path's events waited
-    one after another, C, and its copies, L, waited past what its ring hides, max(C, (L + C) / stages); an
-    event the part measured no latency of priced by none (`GpuTarget.product_latency`, `barrier_seconds`,
-    `copy_latency`, `kernel_step_seconds`)."""
+    one after another, C, its copies waited whole among them (none fewer than none: a walk's end trips
+    counted in place of steady ones subtract a steady trip's, `_Counting`'s corrections, as a ring's copies'
+    max does), and its ring's copies, L, waited past what its ring hides, max(C, (L + C) / stages), and its
+    seconds already priced after them; an event the part measured no latency of priced by none
+    (`GpuTarget.product_latency`, `barrier_seconds`, `copy_latency`, `kernel_step_seconds`)."""
     step = target.kernel_step_seconds or 0.0
     fixed, per_column = target.product_latency or (0.0, 0.0)
     barrier = target.barrier_seconds or 0.0
@@ -402,8 +570,12 @@ def chained(work: Work, target: generation.GpuTarget) -> float:
 
     def seconds(chain: Chain) -> float:
         waited = (chain.span * step + chain.products * fixed + chain.columns * per_column
-                  + chain.barriers * barrier)
-        return max(waited, (chain.copies * copied + chain.copy_bytes * per_byte + waited) / chain.stages)
+                  + chain.barriers * barrier
+                  + max(0.0, chain.whole_copies * copied + chain.whole_copy_bytes * per_byte))
+        # Seconds already priced (`Chain.seconds`: launches one after another, each at its own rings) wait
+        # beside the ring's overlap, none of them hidden by it.
+        return (max(waited, (chain.copies * copied + chain.copy_bytes * per_byte + waited) / chain.stages)
+                + chain.seconds)
 
     return max(map(seconds, work.chains), default=0.0)
 
@@ -466,7 +638,7 @@ def streamed(per_program_bytes: float, busiest: int, bandwidth: float, multiproc
 
 
 def launch_seconds(work: Work, programs: int, target: generation.GpuTarget, *,
-                   resident: int = 1, warps: float = 0.0) -> float:
+                   resident: int = 1, warps: float = 0.0, serial: bool = False) -> float:
     """One kernel launch's seconds on `target` for `programs` programs at `resident` programs per
     multiprocessor, each issuing over `warps` warps (`emission.warps_of`; 0 where unknown): the longer of
     the busiest multiprocessor's throughput work (`ceil(n / SMs)` programs sharing one multiprocessor's
@@ -475,19 +647,30 @@ def launch_seconds(work: Work, programs: int, target: generation.GpuTarget, *,
     units rather than multiplying its peak by `resident`, while overlapping their dependent paths (rows
     6216, 10809, 10810). Its issue slots take a warp's issue interval (`Multiprocessor.issue_interval`) over
     the warps each scheduler holds, where fewer warps than that interval leave it idle between a warp's
-    instructions (`latency_bound`: rows 5274, 4123)."""
+    instructions (`latency_bound`: rows 5274, 4123): every resident program's warps where the multiprocessor's
+    programs hide each other's intervals (`Multiprocessor.programs_hide_issue`), else one program's. A
+    `serial` launch's issued instructions wait on its products and its products on them, a step at a time,
+    so its tensor cores' seconds and its issue slots' add where another launch's take the longer: a GH200
+    ran the attention forward at B2 S8192 32/8 d128 causal at 1.930 ms on 64 x 128 tiles of two consumers,
+    2.143 on 64 x 64 of two and 2.311 on 64 x 64 of three (M-NA-41d), the order its longer-of price
+    inverted (NA41)."""
     count = max(programs, 1)
     shared = {unit: getattr(work, unit) / count for unit in (*ISSUED_UNITS, "device_bytes")}
     per_program = dataclasses.replace(work, **shared, kernels=0)
     per_sm = spread(count, target.multiprocessors or 1)
     waves = spread(count, wave(target.multiprocessors, resident))
     at = rates(target, device=False)
-    throughput = max(units(per_program, at)[0])
+    on_units = units(per_program, at)[0]
+    throughput = max(max(on_units), on_units.tensor + on_units.issue if serial else 0.0)
+
+    multiprocessor = target.architecture.multiprocessor
+    hiding = multiprocessor is None or multiprocessor.programs_hide_issue
 
     def resident_wave(held: int) -> float:
         # `held` programs at once on a multiprocessor: their units shared, their warps hiding each other's
-        # issue intervals.
-        return held * max(throughput, latency_bound(per_program, at, target, held=held * warps))
+        # issue intervals where its programs' warps do.
+        return held * max(throughput, latency_bound(per_program, at, target,
+                                                    held=(held if hiding else 1) * warps))
 
     # Its full waves at the residency it holds, then its last at the programs left (the review of
     # lane/toolkit 61dd3c7d2: three programs at two resident are a wave of two and one of one).
