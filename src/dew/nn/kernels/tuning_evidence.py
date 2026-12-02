@@ -8,8 +8,8 @@ from collections.abc import Hashable
 from typing import NamedTuple
 
 import jax
-import jax.numpy as jnp
 import jax.core
+import jax.numpy as jnp
 import numpy as np
 from jax.extend import core as jax_core
 
