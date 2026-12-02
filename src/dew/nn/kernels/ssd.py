@@ -61,21 +61,31 @@ each target's limits model apart. Re-time on a v5e and a v6e before changing
 it."""
 
 
-def _program_words(chunk_size: int, head_dim: int, state_size: int) -> int:
+def _program_words(chunk_size: int, head_dim: int, state_size: int, *, tables: int = 0) -> int:
     """The fp32 words one program holds: a chunk's `[C, C]` segment sums, its
-    `[C, P]` input block, its two `[C, N]` blocks and the `[P, N]` state."""
+    `[C, P]` input block, its two `[C, N]` blocks, the `[P, N]` carry state, and
+    any `tables` whole `[P, N]` state slices staged in VMEM for a forked call."""
     return (chunk_size * chunk_size + chunk_size * (head_dim + 2 * state_size)
-            + head_dim * state_size)
+            + (1 + tables) * head_dim * state_size)
+
+
+def forked_tables(given: int, held: int, entry, product: str) -> int:
+    """Whole `[P, N]` state slices staged in VMEM for a forked TPU scan (`_whole` specs in `_forward` and
+    `_backward`): `given` table slots, `held` stored slots, and materialized entry writes when `entry` has
+    nonzero rank, doubled outside forward where backward stages both input and output gradient tables."""
+    entries = 0 if entry is None or not entry[0].shape[2] else entry[0].shape[1]
+    return (given + held + entries) * (1 if product == 'forward' else 2)
 
 
 def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: str, *,
-                    dtype: DTypeLike) -> bool:
+                    dtype: DTypeLike, tables: int = 0) -> bool:
     """Return whether the SSD kernel is chosen for this geometry and the scan's `dtype`.
 
     The kernel needs a tpu backend, a float32 scan (a wider scan takes the
     XLA path in its own dtype), a chunk of at least `MIN_CHUNK`, three
     power-of-two widths so that Mosaic's tiling wastes no lanes, and its blocks
-    within `TPU_PROGRAM_WORDS`: both admission heuristics. A GPU's route is the
+    (including any forked `tables` whole `[P, N]` slices) within
+    `TPU_PROGRAM_WORDS`: both admission heuristics. A GPU's route is the
     selector's (`recurrence_chunk.SCAN`). (Historical, for this kernel's
     one-program form only: as Triton on an RTX 4080 it ran 6x to 12x slower
     than XLA and overflowed shared memory at chunks of 128 and 256,
@@ -86,17 +96,18 @@ def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: st
     widths = (chunk_size, head_dim, state_size)
     if any(width < MIN_WIDTH or width & (width - 1) for width in widths):
         return False
-    return chunk_size >= MIN_CHUNK and _program_words(*widths) <= TPU_PROGRAM_WORDS
+    return chunk_size >= MIN_CHUNK and _program_words(*widths, tables=tables) <= TPU_PROGRAM_WORDS
 
 
 def ssd_kernel_platform(chunk_size: int, head_dim: int, state_size: int, *,
-                        dtype: DTypeLike) -> str | None:
+                        dtype: DTypeLike, tables: int = 0) -> str | None:
     """Return the backend to build this `dtype` scan's kernel for, or None for the XLA path.
 
     The scan's route is the selector's to report (`recurrence_chunk.SCAN`, `generation`'s Route
     collection), where the kernel report reads it (row 971)."""
     backend = generation.backend()
-    return backend if ssd_kernel_runs(chunk_size, head_dim, state_size, backend, dtype=dtype) else None
+    return backend if ssd_kernel_runs(chunk_size, head_dim, state_size, backend, dtype=dtype,
+                                      tables=tables) else None
 
 
 def _triangles(size: int):

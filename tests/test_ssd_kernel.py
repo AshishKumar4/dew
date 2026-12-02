@@ -663,55 +663,140 @@ def test_the_recurrence_matrix_holds_on_this_tpu():
     run_cells(cells_of(recurrence_matrix.a_recurrences_training_step_on_a_tpu_is_on_par))
 
 
+def _mlir_op_names(operation) -> set[str]:
+    """Every MLIR operation name inside `operation` and its nested regions."""
+    names = {operation.name}
+    for region in operation.regions:
+        for block in region.blocks:
+            for inner in block.operations:
+                names |= _mlir_op_names(inner)
+    return names
+
+
 @COMPILES_FOR_TPU
 def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_or_approx_exp():
-    """Both v5e TPU failure modes caught on CPU via compile-only libtpu (`compile_tpu_kernels`):
-    (1) `documents_as_selected` over rank-7 cancelling entry writes compiles within v5e's 16 MiB scoped VMEM
-    (entry writes materialized outside `ssd_forward`/`ssd_backward`, rows 12124, 12125);
-    (2) the packed fp32 rated scan (`v5e-rated scan-tpu-float32-packed`) compiles on v5e and its Mosaic TPU
-    kernels emit no approximate `math.exp` (decays use `precision.accurate_exp`, row 12126)."""
+    """Both v5e TPU failure modes caught on CPU via compile-only libtpu, inspecting the exact lowered
+    object through `lowered.kernel_calls`:
+    (1) `documents_as_selected` over rank-7 cancelling entry writes lowers both `ssd_forward` and
+    `ssd_backward` Mosaic TPU calls and compiles within v5e's 16 MiB scoped VMEM (rows 12124, 12125);
+    (2) the packed fp32 rated scan (`v5e-rated scan-tpu-float32-packed`) lowers both SSD Mosaic TPU calls
+    with no `math.exp` operation in their decoded MLIR (decays use `precision.accurate_exp`, rows 7063,
+    12126) and compiles cleanly on v5e."""
     import base64
-    import json
-    import re
 
-    import kernel_compile
     import recurrence_matrix
-    from fla_gdn_support import KernelCase
+    from jax.experimental import topologies
     from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    topology_name = generation.TARGETS["v5e"].compile_topology
+    assert topology_name is not None
+    topology = topologies.get_topology_desc(topology_name, "tpu")
+    mesh = jax.sharding.Mesh(np.array(topology.devices[:1]), ("data",))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    def lower_and_compile(fn, args):
+        placed = jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
+            if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
+        with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+            lowered = jax.jit(fn).trace(*placed).lower()
+        calls = [call for call in kernel_calls(lowered) if call.kind == "mosaic_tpu"]
+        assert {"ssd_forward", "ssd_backward"} <= {call.name for call in calls}, [call.name for call in calls]
+        lowered.compile()
+        return calls
 
     operands, seeded = levels_documents_draw(0)
     entry_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), (operands, seeded))
-    records = kernel_compile.compile_tpu_kernels(
-        [KernelCase("v5e-forked-cancelling-entries",
-                    lambda: (_entry_arm(documents_as_selected), entry_shapes))],
-        "v5e")
-    assert kernel_compile.failures(records) == [], records
+    lower_and_compile(_entry_arm(documents_as_selected), entry_shapes)
 
     case = ("v5e", "rated scan", "tpu", "float32", "packed")
     named = dict(zip(recurrence_matrix.AXES["recurrence_tpu"], case, strict=True))
     drawn = recurrence_matrix._drawn(named, 0)
     scan_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), drawn)
-    step = recurrence_matrix._step(named, "tpu")
-    scan_records = kernel_compile.compile_tpu_kernels(
-        [KernelCase("v5e-rated-scan-f32-packed", lambda: (step, scan_shapes))], "v5e")
-    assert kernel_compile.failures(scan_records) == [], scan_records
-
-    mesh = kernel_compile._tpu_device("v5e")
-    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    placed = jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
-        if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, scan_shapes)
-    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-        hlo = jax.jit(step).trace(*placed).lower().as_text()
-    kernels = 0
-    for match in re.finditer(r'backend_config = "([^"]+)"', hlo):
-        raw = match.group(1).replace(r"\22", '"').replace(r"\\", "\\")
-        body = json.loads(raw).get("custom_call_config", {}).get("body")
-        if not body:
+    scan_calls = lower_and_compile(recurrence_matrix._step(named, "tpu"), scan_shapes)
+    for call in scan_calls:
+        if call.name not in ("ssd_forward", "ssd_backward"):
             continue
-        kernels += 1
         with ir.Context() as context:
             context.allow_unregistered_dialects = True
-            text = str(ir.Module.parse(base64.b64decode(body)))
-        assert "math.exp" not in text, "v5e SSD Mosaic kernel must use accurate_exp, not approximate math.exp"
-    assert kernels >= 2, kernels
+            module = ir.Module.parse(base64.b64decode(call.ir))
+            op_names = _mlir_op_names(module.operation)
+        assert "math.exp" not in op_names, f"{call.name} emitted approximate math.exp on v5e"
+
+
+def test_oversized_forked_entry_tables_route_off_tpu_ssd():
+    """Forked calls whose dense `_whole` entry/table windows exceed `TPU_PROGRAM_WORDS` (e.g. 576 one-token
+    documents at C=64, P=64, N=1024, whose entry table alone is 144 MiB) are refused by TPU admission and
+    routed to `xla`, while small forked calls still select `tpu`."""
+    from dew.nn.kernels.recurrence_chunk import Forked, scan_kernel
+    from dew.nn.kernels.ssd import forked_tables, ssd_kernel_runs
+
+    chunk_size, head_dim, state_size, docs = 64, 64, 1024, 576
+    assert ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32)
+    entry_key = jax.ShapeDtypeStruct((1, docs, 1, 1, state_size), jnp.float32)
+    entry_value = jax.ShapeDtypeStruct((1, docs, 1, 1, head_dim), jnp.float32)
+    entry_weight = jax.ShapeDtypeStruct((1, docs, 1), jnp.float32)
+    for product in ("forward", "training"):
+        tables = forked_tables(1, 0, (entry_key, entry_value, entry_weight), product)
+        assert not ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32,
+                                   tables=tables)
+
+    def route_for(seq_len: int, p_dim: int, n_dim: int, num_docs: int, given_slots: int, held: int):
+        routed: dict[str, str] = {}
+        shapes = (
+            jax.ShapeDtypeStruct((1, seq_len, 1, n_dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, seq_len, 1, n_dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, seq_len, 1, p_dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
+            jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
+            jax.ShapeDtypeStruct((1, given_slots, 1, n_dim, p_dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, num_docs), jnp.int32),
+            jax.ShapeDtypeStruct((1, num_docs), jnp.int32),
+            jax.ShapeDtypeStruct((1, num_docs), jnp.int32),
+            jax.ShapeDtypeStruct((1, num_docs, 1, 1, n_dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, num_docs, 1, 1, p_dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, num_docs, 1), jnp.float32),
+        )
+
+        def probe(q, k, v, g, beta, state, firsts, loads, stores, e_key, e_val, e_weight):
+            forked = Forked(firsts, loads, stores, None, held, entry=(e_key, e_val, e_weight))
+            for product in ("forward", "training"):
+                routed[product] = scan_kernel(q, k, v, g, beta, state, chunk_size=chunk_size,
+                                              product=product, forked=forked)
+            return jnp.zeros(())
+
+        with generation.assumed("v5e"):
+            jax.eval_shape(probe, *shapes)
+        return routed
+
+    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "xla"}
+    assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "tpu", "training": "tpu"}
+
+
+def test_tpu_forked_padded_document_with_nonfinite_entry_has_zero_gradient():
+    """A forked TPU scan with a padded document slot (`firsts == length`) carrying an infinite unused entry
+    weight beside finite nonzero keys and values produces finite outputs and exact zero gradients on the
+    padded slot (no `0 * inf` NaN from differentiating unmasked padded entry factors)."""
+    (x, b, c, _, given, key, value, weight), (dy, dfinal) = documents_draw(0)
+    rows, steps, heads, _ = x.shape
+    firsts = jnp.asarray([[0, 29, steps], [0, 64, steps]], jnp.int32)
+    loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
+    bad_weight = weight.at[:, 2, :].set(jnp.inf)
+
+    def run(e_key, e_val, e_weight):
+        operands = recurrence_chunk.Chunk(
+            c, b, x, beta=jnp.full((rows, steps, heads), 0.1, x.dtype),
+            rate=-jnp.ones((heads,), x.dtype), state=jnp.swapaxes(given, -1, -2), firsts=firsts,
+            loads=loads, stores=stores, held=2, entry_key=e_key, entry_value=e_val, entry_weight=e_weight)
+        with generation.assumed("v5e", interpreted=True), generation.chosen(ssd="tpu"):
+            out, final = recurrence_chunk.chunk(LEVELS_HOOKS, operands, chunk_size=64)
+        return jnp.sum(out * dy) + jnp.sum(jnp.swapaxes(final, -1, -2) * dfinal)
+
+    val, (dkey, dval, dweight) = jax.jit(jax.value_and_grad(run, argnums=(0, 1, 2)))(key, value, bad_weight)
+    assert np.isfinite(float(val))
+    for grad in (dkey, dval, dweight):
+        arr = np.asarray(grad)
+        assert np.all(np.isfinite(arr)), arr
+        np.testing.assert_array_equal(arr[:, 2], 0.0)
