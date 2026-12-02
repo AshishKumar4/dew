@@ -116,7 +116,8 @@ def test_stability_arms_reuse_prepared_computations_not_their_host_draws(tmp_pat
                                                        tier_wire.PREPARE: "1"})
 
     code = "from test_gate_arms import _prepared_reference; import sys; _prepared_reference(sys.argv[1])"
-    subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=Path(__file__).parent, env=env, check=True)
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=Path(__file__).parent,
+                   env=env, check=True)
     _prepared_reference(tmp_path, consume=True)
 
 
