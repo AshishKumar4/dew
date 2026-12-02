@@ -30,7 +30,6 @@ from dew.nn.kernels.templates import (
     axes,
     band,
     outputs,
-    product,
     resources,
 )
 from dew.nn.kernels.templates.attention import (
@@ -794,9 +793,8 @@ def _issued(a: jax.Array, b: jax.Array, *, interpret: bool, accurate: bool = Fal
     one narrowed by its parts, each scaled into the other's range and taken back after its product
     (`algebra.cotangent_product`: a cotangent past a 16-bit dtype's largest stays finite), as the hand steps
     narrowed theirs, the `accurate` form's in its three parts (dK's cotangents in one bf16 part tied two
-    keys' dK the reference keeps 4 ulps apart, row 6302), each bit of a bf16 call's kept
-    (`product.ranged_sum`, row 6639); a dQ walk's accurate form issues its parts itself
-    (`attention_program.accurate_sums`), each of the other's dtype already."""
+    keys' dK the reference keeps 4 ulps apart, row 6302); a dQ walk's accurate form issues its parts
+    itself (`attention_program.accurate_sums`), each of the other's dtype already."""
     def dot(x: jax.Array, y: jax.Array) -> jax.Array:
         if not interpret:
             return kernel_dot(x, y, interpret=False)
@@ -804,8 +802,7 @@ def _issued(a: jax.Array, b: jax.Array, *, interpret: bool, accurate: bool = Fal
         # walk forms them): its operands taken to fp32, where 16-bit products are exact, summed in fp32.
         return interpreted_dot(x.astype(jnp.float32), y.astype(jnp.float32))
     if jnp.dtype(a.dtype).itemsize > jnp.dtype(b.dtype).itemsize:
-        summed = functools.partial(algebra.cotangent_product, operand=b, dot=dot, accurate=accurate)
-        return product.ranged_sum(a, summed, b.dtype) if accurate else summed(a)
+        return algebra.cotangent_product(a, b, dot, accurate=accurate)
     return dot(a, b.astype(a.dtype))
 
 

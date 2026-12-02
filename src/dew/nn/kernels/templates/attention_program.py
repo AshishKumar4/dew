@@ -6,14 +6,13 @@ value row (`rows`), and these compose the algebra's steps over them (`attention_
 `attention_gradient`), once.
 """
 
-import functools
 from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 
 from dew.algebra.forms import Accumulated
-from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient, product
+from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient
 from dew.nn.kernels.templates.attention import Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import derived_backward
 
@@ -115,16 +114,11 @@ def off_anchor_pass(lo, hi, formed: Callable[[jax.Array], tuple[jax.Array, jax.A
 def accurate_sums(dot: Callable) -> Callable:
     """The accurate form's walked sums of products (`Derived.step`'s `stepped`): each the score cotangents'
     product with the keys (dQ's, `Accumulated`) by their parts (`algebra.cotangent_product`, the accurate
-    form's three, each bit of a bf16 call's kept: `product.ranged_sum`, row 6639), added into the sum the
-    step carries; every other sum the derived forms' own."""
-    def product_of(part: Accumulated) -> jax.Array:
-        summed = functools.partial(algebra.cotangent_product, operand=part.values, dot=dot, accurate=True)
-        return product.ranged_sum(part.weights, summed, part.values.dtype)
-
+    form's three), added into the sum the step carries; every other sum the derived forms' own."""
     def stepped(states, parts, _advanced):
         return tuple(None if not isinstance(part, Accumulated) else
                      (state if part.factor is None else algebra.expand(part.factor, state) * state)
-                     + product_of(part)
+                     + algebra.cotangent_product(part.weights, part.values, dot, accurate=True)
                      for state, part in zip(states, parts, strict=True))
 
     return stepped
