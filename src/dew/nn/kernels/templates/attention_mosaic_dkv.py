@@ -841,8 +841,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     dq_shape = (query.shape[0], queries, heads, width)
     launch = _dkv_kernel(walk, entry, graded, query, key, value, dout, shares, name)
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
-    grads = _dkv_launched(walk, launch, (query, key, value, dout, peak, total, anchor, delta, key_index,
-                                         *leaves), graded, buffers, groups, dq_shape=dq_shape, query_first=query_first)
+    inputs = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
+    grads = _dkv_launched(walk, launch, inputs, graded, buffers, groups, dq_shape=dq_shape,
+                          query_first=query_first)
     swapped = 3 if walk.fused else 2
     return (*(head_unlayout(family, grad, heads) for grad in grads[:swapped]), *grads[swapped:])
 
@@ -944,7 +945,8 @@ def _statistics_of(family: mosaic.Family, stat_refs: list, place: tuple, q_first
 
 
 def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], buffers: list,
-                  groups: tuple, *, dq_shape: tuple[int, int, int, int], query_first: bool) -> tuple[jax.Array, ...]:
+                  groups: tuple, *, dq_shape: tuple[int, int, int, int], query_first: bool
+                  ) -> tuple[jax.Array, ...]:
     """The dK/dV launch `launch` over `operands`: dK, dV and the hook's key and tile gradients in kind order,
     each into zeros at the call's batch rows and heads (`buffers`, `_grad_buffers`) whatever rows its
     parameter shares. A tile is stored by the program that reads its place, without a cross-head sum; the
