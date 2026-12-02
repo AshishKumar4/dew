@@ -78,7 +78,8 @@ UNITS: dict[bytes, dict[str, bytes] | None] = {}
 """Each module text's units' digests (`digested`), by the text's digest: a plan keys a module's units for
 many files, and reads and hashes its text once a key (`cache_key`'s `read`)."""
 
-VERSION = hashlib.sha256(Path(__file__).read_bytes() + Path(followed.__file__).read_bytes()
+VERSION = hashlib.sha256(Path(__file__).read_bytes()
+                         + Path(__file__).resolve().with_name("followed.py").read_bytes()
                          + f"{sys.version_info[0]}.{sys.version_info[1]}".encode()).hexdigest()[:16]
 """The version of what `digested` makes of a text: this file's code, the followed.py it reads TOP from,
 and the interpreter's minor version, whose ast.dump it hashes. A table of units (`table`) is kept under
