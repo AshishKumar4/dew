@@ -70,12 +70,18 @@ class Gated:
     form rounds the gate's and up's products (`gated_mlp.fused_products`), and their gated product
     `hook(gate, up)` (`activations.gated_hook`) its one output, half its tile's width; `saved`, the rounded
     product first, whole, a reverse pass's residual alone (`hooks.Residualized`: written where a derivative
-    is taken, `unsaved` elsewhere). It states its outputs' forms (`out_forms`), which a launch stores them
-    in."""
+    is taken, `unsaved` elsewhere) unless `returned`, which exposes the rounded product as an ordinary
+    output so an outer remat boundary can save it and reconstruct the gated product without re-running the
+    wide GEMM. It states its outputs' forms (`out_forms`), which a launch stores them in."""
 
     hook: Callable
     dtype: jnp.dtype
     saved: bool = False
+    returned: bool = False
+
+    def __post_init__(self):
+        if self.returned and not self.saved:
+            raise ValueError("wide.Gated(returned=True) requires saved=True")
 
     def __call__(self, acc: jax.Array) -> tuple[jax.Array, ...]:
         rounded = acc.astype(self.dtype)
@@ -84,12 +90,13 @@ class Gated:
 
     @property
     def residuals(self) -> int:
-        """Its outputs a reverse pass alone reads (`hooks.Residualized`): the rounded product, where saved."""
-        return int(self.saved)
+        """Its outputs a reverse pass alone reads (`hooks.Residualized`): the rounded product, where saved
+        as an internal residual (`saved and not returned`)."""
+        return int(self.saved and not self.returned)
 
     def unsaved(self) -> "Gated":
         """The epilogue where no derivative is taken: its gated product alone."""
-        return dataclasses.replace(self, saved=False)
+        return dataclasses.replace(self, saved=False, returned=False)
 
     @property
     def out_forms(self) -> tuple:
