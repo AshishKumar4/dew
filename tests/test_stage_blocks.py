@@ -21,6 +21,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from reference_error import as_given, assert_as_exact, without_ynn
 
 from dew.mesh import batch_axes
+from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.conv import Conv
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.sharding import pipeline_microbatches
@@ -62,6 +63,8 @@ CASES = {
     "dit": ("simple_dit", {**VIT, "num_layers": 4}, "images"),
     "hybrid_dit": ("hybrid_dit", {**VIT, "num_layers": 4, "ssm_state_dim": 8, "ssm_attention_ratio": "1:1"},
                    "images"),
+    "crossed_dit": ("simple_dit", {**VIT, "num_layers": 4,
+                                   "attention_residuals": AttentionResiduals.deep_cross(window=2)}, "images"),
     "jepa": ("jepa_encoder", {**VIT, "num_layers": 4}, "encoded"),
     "jepa_video": ("jepa_video_encoder", {**VIT, "num_layers": 2}, "clips"),
     "unet": ("unet_2d_condition", {"stages": [{"features": 32, "heads": 4, "depth": 2}],
@@ -70,12 +73,14 @@ CASES = {
 """Each model by its registry name and fields, and the inputs it reads."""
 
 CELLS = [("dit", "fsdp2_stage2"), ("dit", "stage2_sequence2"), ("hybrid_dit", "fsdp2_stage2"),
+         ("crossed_dit", "fsdp2_stage2"),
          ("jepa", "stage2_sequence2"), ("jepa_video", "fsdp2_stage2")]
 """The cells each a task runs whole; the UNet's, CI's map tasks draw
 (`test_a_unets_stages_beside_fsdp_compute_what_one_device_computes`,
 `test_a_unets_stages_beside_the_sequence_axis_compute_what_one_device_computes`)."""
 
-SEEDS = {"dit": 32, "hybrid_dit": 32, "jepa": 32, "jepa_video": 32, "unet": 128, "patch_conv": 8}
+SEEDS = {"dit": 32, "hybrid_dit": 32, "crossed_dit": 64, "jepa": 32, "jepa_video": 32, "unet": 128,
+         "patch_conv": 8}
 """Each model's check-1 seeds, the most any of its layouts took (`LAYOUT_SEEDS` where a layout took
 fewer), sized paired by `seeds_for` (`dew_fn`, the layout's arm) on armada, at 9efb77a3e and the UNet's
 with the confirming block at 8ce8072b5: the arms share their inputs and variables."""
