@@ -43,7 +43,7 @@ from ..host_memory import fetched, fetched_at, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
-from ..kv_cache import cache_at_layer, cache_from_layer
+from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..residuals import RESIDUALS, with_gathered
 from ..sharding import (
@@ -702,11 +702,13 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     # cache into a second bank, 4 MiB a gated delta net layer at Qwen3.5's widths, and the donated cache
     # never stepped where it lies (row 14219).
     carried = decode and run.is_mutable_collection('cache') and bool(run.variables.get('cache'))
+    # A regrouped call's rows (a beam's parents), each layer gathering its own slice as it steps.
+    parents = regrouped_rows(run.path) if carried else None
 
     policy = _rows_recomputed(remat)
 
     def scanned(layer, carry, index, *, store=store, step=step, rows=rows, inputs=inputs,
-                policy=policy, quantized=quantized, experts=experts, carried=carried):
+                policy=policy, quantized=quantized, experts=experts, carried=carried, parents=parents):
         # The iteration's per-layer input, its layers along axis 2.
         per_layer_input = jax.tree.map(
             lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, axis=2, keepdims=False), inputs)
@@ -718,7 +720,8 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
             # The collections the mapping hands its functions, the run's cache alone.
             bank = {'cache': layer.variables['cache']}
             layered = nn.map_variables(layered, 'cache', init=False, mutable=True,
-                                       trans_in_fn=functools.partial(cache_at_layer, layer=index),
+                                       trans_in_fn=functools.partial(cache_at_layer, layer=index,
+                                                                     rows=parents),
                                        trans_out_fn=functools.partial(cache_from_layer, bank, layer=index))
         if experts:
             layered = nn.map_variables(layered, (BANKED_EXPERTS,), init=False, mutable=False,
@@ -887,7 +890,6 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                             "reading its layers one at a time from banks or the host reads none: run the "
                             "loop's layers resident")
 
-
     def read_only(run: DecoderBlock) -> list[str]:
         """List the collections a run reads and does not write.
 
@@ -945,7 +947,8 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
             x, changed, following = _prefetched_run(
                 banks, staged, state, cached, x, inputs, layer, count,
                 following=functools.partial(first_of, index + 1),
-                reader=run.variables.get('streaming', {}).get('bank'), in_place=in_place)
+                reader=run.variables.get('streaming', {}).get('bank'), in_place=in_place,
+                parents=None if cached is None else regrouped_rows(run.path))
         staged = following
         for collection, tree in changed.items():
             for name, value in tree.items():
@@ -1001,7 +1004,7 @@ def _opened(run: DecoderBlock, spec: LayerSpec, probed: list[tuple[LayerSpec, li
 
 
 def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *, following, reader=None,
-                    in_place=None):
+                    in_place=None, parents=None):
     """Run `count` layers under `jax.lax.scan`, read one layer at a time.
 
     `primed` is layer 0's read-only variables, already on the device. Iteration
@@ -1016,7 +1019,8 @@ def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *
     leaf as its slice, written back; a cache the layers create comes out stacked
     like `state`. `in_place` holds the variables each layer reads where they
     lie in device memory (`_apart`), handed to every iteration whole with its
-    index rather than staged.
+    index rather than staged. `parents`, a regrouped call's rows, each layer's
+    cache gathers its own (`cache_at_layer`).
     """
     in_place = in_place or {}
     def body(carry, index):
@@ -1024,7 +1028,7 @@ def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *
         staged = fetched_at(banks, index + 1) if reader is None else reader.fetch(index + 1, hidden)
         per_layer_slice = None if inputs is None else inputs.layer(index)
         hidden, changed = layer(_with(current, in_place, index), _layer_slice(state, index),
-                                None if held is None else cache_at_layer(held, index),
+                                None if held is None else cache_at_layer(held, index, parents),
                                 hidden, per_layer_slice)
         if held is not None:
             held = cache_from_layer(held, changed.pop('cache'), index)
@@ -1034,7 +1038,7 @@ def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *
     last = count - 1
     staged = following(x)
     x, changed = layer(_with(current, in_place, last), _layer_slice(state, last),
-                       None if cache is None else cache_at_layer(cache, last), x,
+                       None if cache is None else cache_at_layer(cache, last, parents), x,
                        None if inputs is None else inputs.layer(last))
     if cache is not None:
         cache = cache_from_layer(cache, changed.pop('cache'), last)
