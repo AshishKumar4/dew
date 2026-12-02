@@ -31,6 +31,7 @@ from egglog import (
     String,
     StringLike,
     Vec,
+    expr_parts,
     f64,
     f64Like,
     get_callable_args,
@@ -47,7 +48,7 @@ from egglog.declarations import (
     TypeOrVarRef,
     TypeRefWithVars,
 )
-from egglog.runtime import RuntimeExpr, RuntimeFunction
+from egglog.runtime import RuntimeFunction
 from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
@@ -461,9 +462,9 @@ def key(term: BaseExpr | Skeleton) -> Hashable:
     step's pass); a skeleton itself, one object for its form (`Skeleton`)."""
     if isinstance(term, Skeleton):
         return term
-    if not isinstance(term, RuntimeExpr):
+    if not isinstance(term, BaseExpr):
         raise TypeError(f"{term!r} is no egglog term")
-    return term.__egg_typed_expr__
+    return expr_parts(term)
 
 
 def made_by(term: BaseExpr) -> Hashable | None:
@@ -472,9 +473,9 @@ def made_by(term: BaseExpr) -> Hashable | None:
     builds an expression of each of the term's arguments to answer whether it is a call of `f`, which a
     node's cost callback asked of a dozen constructors (two thirds of a moments derivation's extractions,
     row 14214)."""
-    if not isinstance(term, RuntimeExpr):
+    if not isinstance(term, BaseExpr):
         raise TypeError(f"{term!r} is no egglog term")
-    declared = term.__egg_typed_expr__.expr
+    declared = expr_parts(term).expr
     return declared.callable if isinstance(declared, CallDecl) else None
 
 
