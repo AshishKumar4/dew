@@ -1684,19 +1684,19 @@ def _compile_phases(
 
     batches = tuple(phase.build.batch for phase, _ in staged)
     # Each phase's device steps by their objects, a stage where they change as where its batch does.
-    steps = tuple(tuple(map(id, loaded.device)) for loaded, _ in built)
+    devices = tuple(tuple(map(id, loaded.device)) for loaded, _ in built)
     stages = () if tokens or per_share else phase_stages(
-        batches, (0, *(end for _, end in staged[:-1] if end is not None)), steps)
+        batches, (0, *(end for _, end in staged[:-1] if end is not None)), devices)
     # A read of phases each on its own stream states its own (`StepPhases.stages`).
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         if not tokens:
-            _updates_aligned(source.ends, batches, partition.window, steps)
+            _updates_aligned(source.ends, batches, partition.window, devices)
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
                               opened=lambda index: counted(built[index][0]) and None, shared=shared,
-                              tokens=source.ends if tokens else None, steps=steps)
+                              tokens=source.ends if tokens else None, steps=devices)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:
             return _global_reader(opened(index, ends), partition)
