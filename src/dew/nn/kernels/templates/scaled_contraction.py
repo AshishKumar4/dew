@@ -3,9 +3,9 @@ binades (`scaled_contraction_p`, rows 2654 and 12388).
 
 `contract(form, *arrays)` is `sum_t sign_t einsum(groups_t -> out)` (`Form.terms`): a term's group the
 product of its operands, each to the power `+1` or `-1`, each operand over its own subscript
-(`Form.subscripts`). Each operand is split into a significand in `[1, 2)` and an integer exponent from its
-bits (`_split`, so a subnormal keeps its value where a process flushes subnormal arithmetic); each group is
-held at its exponent's largest over the letters it sums (`Form.out` lacks them), so every operand a
+(`Form.subscripts`). Algebra's `scaled.scaled` splits each factor into its significand and integer
+exponent, including subnormals on flush-to-zero backends. Each group is held at its largest exponent
+over the letters it sums (`Form.out` lacks them), so every operand a
 contraction reads lies within `[2^-n, 2^n]` of one, `n` its factors' count; and the terms are joined at
 their exponents' largest before the one power of two that lands the result (`power2`). So a sum of values
 near the format's largest, a quotient of `2^126` by a total of `2^62` moved by `2^62`, or a product rule's
