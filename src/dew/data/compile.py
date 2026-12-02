@@ -1245,6 +1245,7 @@ def _compiled(
         records,
         batch,
         held_out=held_out,
+        global_order=build.global_order,
         counts=counts,
         validation_counts=validation_counts,
         plan=plan,
