@@ -48,12 +48,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
 from dew.algebra import bits
-from dew.nn.derivatives import (
-    KernelGlue,
-    contracted,
-    declared_tangent,
-    with_gradients_formed,
-)
+from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
