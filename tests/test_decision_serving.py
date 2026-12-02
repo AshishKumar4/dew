@@ -205,7 +205,7 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
     another (`Decide.from_pretrained`'s `param_dtype`, as `dew.inference.pipeline`'s): its weights' dtypes
     a bfloat16 load's, its floating weights fewer resident bytes than a float32 load's of the same values,
     which holds each exactly widened; and a run from that float32 load steps float32 masters: one Adam step
-    at a rate below the weights' bfloat16 resolution moves them where a bfloat16 weight rounds it away."""
+    at a rate below the weights' bfloat16 resolution moves weights a bfloat16 weight's rounding keeps."""
     import jax.numpy as jnp
 
     Decide.from_pretrained(FIXTURES / "tiny", param_dtype="bfloat16").save_pretrained(tmp_path / "release")
@@ -234,17 +234,14 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
     state = Trainer(objective, optax.adam(1e-5), key=0).fit(
         decision_rows([asked] * 8, 8, objective=objective.data()), steps=1, log_every=100)
     before, after = (jax.tree.leaves(tree["params"]) for tree in (start, state.variables))
-    moved_below = 0
+    lost = 0
     for first, stepped in zip(before, after, strict=True):
         first, stepped = np.asarray(first), np.asarray(stepped)
         assert stepped.dtype == np.float32
-        # Half a bfloat16 step at each nonzero weight, 2^(e - 8) of its binade e: an update narrower rounds
-        # back to the weight in bfloat16.
-        binade = np.floor(np.log2(np.abs(first), out=np.full(first.shape, -np.inf), where=first != 0))
-        half = np.exp2(binade - 8)
-        moved = np.abs(stepped - first)
-        moved_below += int(np.sum((moved > 0) & (moved < half)))
-    assert moved_below > 0
+        # A weight the step moved whose move a bfloat16 weight rounds away: rounded to bfloat16, the stepped
+        # master is the weight it started from (each a bfloat16 value, the release's).
+        lost += int(np.sum((stepped != first) & (stepped.astype(jnp.bfloat16) == first.astype(jnp.bfloat16))))
+    assert lost > 0
 
 
 @attending("xla")
