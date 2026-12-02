@@ -575,13 +575,14 @@ def backward_fits(target: generation.GpuTarget, *, forked: bool = False) -> list
     return fits
 
 
-def backward_scratch(states: int, positions: int, *, forked: bool) -> tuple:
+def backward_scratch(states: int, positions: int, *, forked: bool, blocked: bool = False) -> tuple:
     """The backward's shared memory at a block of `positions` tokens and `states`, which it allocates and
     `Selective.staged_bytes` prices (row 6131): its block scans' warps' aggregates, its block's exchange
     (`block_scan.exchange_scratch`), its states' two rows and, `forked`, its documents' token rows
     (`DocumentsBack`: the states entered, the lasts, the two parts of `dm` and the `G` each first token
     takes)."""
-    scratch = (block_scan.scratch(), block_scan.exchange_scratch(positions),
+    scan_smem = block_scan.log_scratch() if blocked else block_scan.scratch()
+    scratch = (scan_smem, block_scan.exchange_scratch(positions),
                plgpu.SMEM((2, states), jnp.float32))
     return (*scratch, plgpu.SMEM((5, positions), jnp.float32)) if forked else scratch
 
@@ -827,7 +828,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 entering = entered_ref[row, k, n, channel]
                 read = cs * dys
                 before, after, carried[0, n] = (
-                    _block_scans(a, written, read, entering, carried[0, n], exchanged, interpret)
+                    _block_scans(dts, rate, kept, a, written, read, entering, carried[0, n], exchanged, scan)
                     if documents is None else
                     documents.scans(k, n, firsts, a, written, read, entering, carried[0, n]))
                 d_value, d_step, d_b, d_c, d_rate = algebra.selective_adjoint(
@@ -868,13 +869,21 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                               programs=channels // turns, partials=partials)
 
 
-def _block_scans(a, written, read, entering, carried, exchanged, interpret: bool):
+def _block_scans(dts, rate, kept, a, written, read, entering, carried, exchanged, scan: Scan):
     """A state's two scans through a backward block without documents (`DocumentsBack.scans` a forked
-    call's): its states before each token from the block's `entering` one, and its cotangents after each
-    from `carried`, the block after's; returns both and the cotangent the block passes to the one before."""
-    before, _ = block_scan.linear_scan(a, written, entering, exchanged, exclusive=True, interpret=interpret)
+    call's): its states before each token from the block's `entering` one via range-safe `log_linear_scan`,
+    and its cotangents after each from `carried`, the block after's; returns both and the cotangent passed."""
+    if scan.blocked:
+        log_d = jnp.multiply(dts, rate)
+        if kept is not None:
+            log_d = jnp.where(kept == 0.0, jnp.float32(-1e9), log_d)
+        before, _ = block_scan.log_linear_scan(log_d, written, entering, exchanged, exclusive=True,
+                                               interpret=scan.interpret)
+    else:
+        before, _ = block_scan.linear_scan(a, written, entering, exchanged, exclusive=True,
+                                           interpret=scan.interpret)
     after, passed = block_scan.linear_scan(a, a * read, carried, exchanged, reverse=True, exclusive=True,
-                                           interpret=interpret)
+                                           interpret=scan.interpret)
     return before, after, passed
 
 
@@ -895,7 +904,7 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
     out_type = (sized(x.shape, x.dtype), sized(x.shape, dt.dtype),
                 sized((rows, states, channels), jnp.float32), sized((rows, channels), jnp.float32),
                 sized((rows, states, channels), jnp.float32))
-    scratch = backward_scratch(states, positions, forked=scan.forked)
+    scratch = backward_scratch(states, positions, forked=scan.forked, blocked=scan.blocked)
     launched = mosaic.kernel(entry, out_type=out_type, grid=(rows, programs),
                              grid_names=("rows", "channels"),
                              warpgroups=1, interpret=interpret, family=scan.family.name,
@@ -1222,7 +1231,7 @@ class Selective(base.Template[Tiles]):
                                                                arguments.get("starts") is not None,
                                                                blocked=config.blocked))
         scratch = backward_scratch(b.shape[-1], block_positions(x.shape[1], config.positions),
-                                   forked=arguments.get("forked") is not None)
+                                   forked=arguments.get("forked") is not None, blocked=config.blocked)
         return max(forward, resources.shared_bytes(family, resources.Scope(program=scratch, reduces=False)))
 
     def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
