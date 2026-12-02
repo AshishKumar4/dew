@@ -1479,7 +1479,8 @@ class Trainer(Generic[Loss, Effects]):
                     # Once the first step is dispatched, its later phases' steps are planned off the loop.
                     from dew.training.ahead import LaterPlans
 
-                    self._later = LaterPlans.started(self, batch, state)
+                    self._later = LaterPlans.started(self, plan.dataset, run.partition, batch,
+                                                     self.phase_passes.key(batch_signature(device)), state)
                 # Written off the loop, which never waits on it (row 2313), its clock the step it sees done.
                 interval.seen()
                 read_taken(self, run, wait=False)
@@ -2392,21 +2393,20 @@ class Trainer(Generic[Loss, Effects]):
         """
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
-        if signature not in compiled and self.phase_passes.begins(run.programs) and (
+        later = self._later is not None and self._later.holds(signature)
+        if signature not in compiled and (self.phase_passes.begins(run.programs) or later) and (
                 not occupied(state.window)):
-            # A phase of other passes begins at an update's end: its step is planned afresh, at the split
-            # the run was given or the planner's for its own passes, over the state as a fresh state holds
-            # it, no window laid out; one that begins inside an update keeps the run's, the one its open
-            # window is laid out for.
+            # A phase of other passes, or one whose step was planned off the loop, begins at an update's end:
+            # planned afresh, as off the loop, at the split given or its own, over a fresh state's holding,
+            # no window laid out; one beginning inside an update keeps the run's, its open window's.
             self._planned_afresh()
             if state.inner is None:
                 state = freshly_held(state)
                 # Its empty window binds no split: the new step's window is built over it.
                 self._compiler.afresh = True
             if self._later is not None:
-                # The phase's plan off the loop waited for, its executables the process's (`LaterPlans`),
-                # each but those the boundary's plan takes dropped once it takes one.
-                self._compiler.settle_with(self._later.waited(self.phase_passes.program))
+                # The plan off the loop of this key waited for, its executables but the plan's dropped.
+                self._compiler.settle_with(self._later.waited(signature))
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
         if signature not in compiled:
