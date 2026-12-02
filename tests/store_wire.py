@@ -14,6 +14,11 @@ SITE_IN_PROGRESS: contextvars.ContextVar[str | None] = contextvars.ContextVar("t
                                                                               default=None)
 """The label of the check-1 site whose truths are computed (`judged`), None outside one."""
 
+AT_RUN_CELL: contextvars.ContextVar[str | None] = contextvars.ContextVar("truths_ahead_at_run_cell",
+                                                                         default=None)
+"""Why the GPU flow's cell its run runs compiles its programs at its run (`gpu_flow.Cell.at_run`), None
+outside one: an arm it reaches its run compiles as its prepare declared (`arm_store.stored_call`)."""
+
 
 @contextlib.contextmanager
 def judged(label: str) -> Iterator[None]:
