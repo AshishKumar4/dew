@@ -7,12 +7,11 @@ cross-host device_put between different device sets (dispatch.py:488-516).
 """
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -26,9 +25,6 @@ from dew.distributed.pages import evict
 from dew.distributed.placement import Layout, Placement
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
-
-if TYPE_CHECKING:
-    from dew.nn.sharding import LogicalAxes, Suffix
 
 
 def companion_mesh(accelerator: Mesh, devices=None) -> Mesh:
@@ -223,15 +219,27 @@ def host_cast(dtypes: Callable[[KeyPath, np.dtype], np.dtype]) -> Callable[[KeyP
 
 @dataclasses.dataclass(frozen=True)
 class HostPlacement:
-    """Where a load places host weights: over `mesh` by `layout`, each leaf's logical axes those its
-    run's modules boxed (`boxed`, the table a checkpoint records) where given, else the table in context
-    or the tree's own; or on JAX's default device, uncommitted, where `mesh` is None. Resolved and read
-    where the load reads its weights, it reads nothing but the tree it is handed after: a task places the
-    host weights it holds again by it once its run's step is gone."""
+    """Where a load places host weights: over `mesh`, each leaf where `shardings` places the leaf at its
+    path, where given (a run's step's placement, resolved at the step's own paths and collections,
+    `dew.checkpoints.Checkpoints.placement`, and projected with the part of it a load holds, `projected`),
+    else where `layout` places the tree's own leaves by the axes in context or the tree's own; or on JAX's
+    default device, uncommitted, where `mesh` is None. Resolved where the load reads its weights, it reads
+    nothing but the tree it is handed after: a task places the host weights it holds again by it once its
+    run's step is gone."""
 
     mesh: Mesh | None = None
     layout: Layout | None = None
-    boxed: Mapping[Suffix, LogicalAxes] | None = None
+    shardings: Variables | None = None
+
+    def projected(self, project: Callable[[Variables], Variables]) -> HostPlacement:
+        """This placement of the tree `project` makes of the one it was resolved over (a run's model part,
+        `Objective.model_tree`; its frozen collection merged into its parameters, `dew.batch.thaw`), each
+        leaf kept where it was resolved at its own path: a projection moves a leaf to no other path's
+        placement. One that resolves over the tree it is handed (no `shardings`: a release's, whose tree is
+        its model's own) resolves over the projected tree as it is, and is itself."""
+        if self.shardings is None:
+            return self
+        return dataclasses.replace(self, shardings=project(self.shardings))
 
     def place(self, tree: Variables, *, dtypes: Callable[[KeyPath, np.dtype], np.dtype] | None = None,
               in_place: bool = False) -> Variables:
@@ -240,13 +248,14 @@ class HostPlacement:
         With `in_place` the tree is the caller's to give up (`placed_leaves`, `stream`); without it the
         caller's tree, its host arrays included, stays as it was beside the placed one, a memory-mapped
         leaf's pages let go once its copy lands as either way (`evict`)."""
-        from dew.nn.sharding import boxed
-
         cast = None if dtypes is None else host_cast(dtypes)
         if not in_place:
             tree = jax.tree.map(lambda leaf: leaf, tree)
         if self.mesh is None:
             return onto_default_device(tree, cast)
+        if self.shardings is not None:
+            # Resolved and checked where the step was read (`Checkpoints.placement`), at its own paths.
+            return stream(tree, self.shardings, cast=cast)
         layout = Layout() if self.layout is None else self.layout
 
         def shaped(path: KeyPath, leaf: Leaf) -> Leaf | jax.ShapeDtypeStruct:
@@ -254,9 +263,8 @@ class HostPlacement:
                     if dtypes is not None and isinstance(leaf, (np.ndarray, np.generic)) else leaf)
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
-        with boxed(self.boxed) if self.boxed is not None else contextlib.nullcontext():
-            shardings = layout.shardings(self.mesh, shapes)
-            layout.check(shapes, shardings, self.mesh)
+        shardings = layout.shardings(self.mesh, shapes)
+        layout.check(shapes, shardings, self.mesh)
         return stream(tree, shardings, cast=cast)
 
 
