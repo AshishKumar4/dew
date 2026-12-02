@@ -397,6 +397,9 @@ class _Walk:
         return {name: ring.at[slot] for name, ring in self.slots.items()}
 
     def following(self, slot):
+        if isinstance(slot, int):
+            # A slot a rotation states (`rotations`): the next a constant too.
+            return (slot + 1) % self.stages
         wrapped = slot + 1
         return jnp.where(wrapped == self.stages, 0, wrapped)
 
@@ -518,13 +521,14 @@ class _Walk:
         # a boundary awaits the next step's slots at the next step's count.
         steady = self.trips - (stages - 1 - lead) - (self.prefetch is not None)
         in_flight = max(0, stages - 1 - lead) * copies
-        if self.copier.empty_commits:
+        if self.copier.empty_commits and self.known:
             # Every step's wait the same: the later stages' groups always committed, empty past the last.
+            state = self.rotations(body, state, self.trips, wait=in_flight)
+        elif self.copier.empty_commits:
             state = lax.fori_loop(0, self.trips, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
         elif isinstance(self.trips, int):
-            state = lax.fori_loop(0, max(0, steady), functools.partial(self.step, body, wait=in_flight,
-                                                                       next_wait=in_flight), state)
+            state = self.rotations(body, state, max(0, steady), wait=in_flight)
             # A wait's count an immediate: the drain unrolled, each step's fewer.
             for index in range(max(0, steady), self.trips):
                 state = self.step(body, jnp.int32(index), state, wait=(self.trips - 1 - index) * copies,
@@ -546,6 +550,35 @@ class _Walk:
         if self.lead and not self.own:
             self.meet()
         return state[2]
+
+    def rotations(self, body: Callable, state, steps: int, *, wait: int):
+        """The walk's first `steps` steps from `state` (`run`'s, at its first step), each waiting at `wait`: a
+        rotation of the ring a trip, each step at its slot and its fill's a constant, so its fragment loads'
+        and its copies' addresses take them as immediates (`rings.stepping`'s unrolled rotation, a GEMM's:
+        a slot carried through the loop and wrapped each step cost an A100's 256 x 128 x 64 GEMM 21 integer
+        instructions a trip of 128 products against cuBLAS's per-stage constants, FS-GEMM-A100-MIX6); the
+        fewer than `stages` past the whole rotations a step each. Returns the state past them, its slots
+        constants."""
+        stages, lead = self.stages, self.lead
+        step = functools.partial(self.step, body, wait=wait, next_wait=wait)
+
+        def at(index: int, carry) -> tuple:
+            # The step `index`'s state: its carry beside its slot and its fill's, constants.
+            trip, ahead, carried, prefetched = carry
+            return trip, ahead, carried, index % stages, (index + stages - lead) % stages, prefetched
+
+        def rotation(turn, carry):
+            for slot in range(stages):
+                trip, ahead, carried, _, _, prefetched = step(turn * stages + slot, at(slot, carry))
+                carry = trip, ahead, carried, prefetched
+            return carry
+
+        trip, ahead, carried, _, _, prefetched = state
+        carry = lax.fori_loop(0, steps // stages, rotation, (trip, ahead, carried, prefetched))
+        for index in range(steps - steps % stages, steps):
+            trip, ahead, carried, _, _, prefetched = step(jnp.int32(index), at(index, carry))
+            carry = trip, ahead, carried, prefetched
+        return at(steps, carry)
 
 
 @dataclasses.dataclass
