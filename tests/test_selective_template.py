@@ -1215,6 +1215,18 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
         assert_fp32_reduction_bound(f0, np.full_like(f0, expected_deep),
                                     np.full_like(f0, abs(expected_deep)), length)
 
+    # A write-only thread prefix still needs the unit after a large write: the real entering state
+    # cancels the large term. Threads with no writes must reproduce the preceding thread's state.
+    length = 128
+    x = jnp.zeros((rows, length, channels), jnp.float32).at[:, 0].set(carried).at[:, 1].set(1)
+    coefficient = jnp.zeros((rows, length, states), jnp.float32).at[:, :, 0].set(1)
+    h0 = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(-carried)
+    a_zero = jnp.zeros((channels, states), jnp.float32)
+    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient, d_zero, h0)
+    np.testing.assert_array_equal(np.asarray(y[:, :1]), 0)
+    np.testing.assert_array_equal(np.asarray(y[:, 1:]), 1)
+    np.testing.assert_array_equal(np.asarray(final[:, :, 0]), 1)
+
     # 2. Opposing-bucket cancellation inside a 4-item thread (512 tokens): carry 2^111 with
     # [-2^110, -2^110, 1, 0] in the last thread must yield [2^110, 0, 1, 1] and final carry 1.
     length = 512
@@ -1224,7 +1236,6 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     dt_b = jnp.zeros((rows, length, channels), jnp.float32).at[:, -4:, :].set(1.0)
     b_b = jnp.zeros((rows, length, states), jnp.float32).at[:, -4:, 0].set(1.0)
     c_b = jnp.zeros((rows, length, states), jnp.float32).at[:, :, 0].set(1.0)
-    a_zero = jnp.zeros((channels, states), jnp.float32)
     h0_b = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(np.float32(2.0 ** 111))
     y_b, final_b = jax.jit(_routed_selective)(x_b, dt_b, a_zero, b_b, c_b, d_zero, h0_b)
     np.testing.assert_array_equal(np.asarray(y_b[0, -4:, 0]), np.array([half, 0.0, 1.0, 1.0], np.float32))
