@@ -58,7 +58,7 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch
 from .grouped_triton import Gmm, Tgmm, _gradient_sides, _product_sides
 from .templates import base, copies
 from .templates.gemm import tiling
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms, sides_in_order
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms
 from .templates.product import Product, eight
 
 if TYPE_CHECKING:
@@ -380,11 +380,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         whose issuer's bundle takes it: the derivation's, each group's tiles tried before the next's, so a
         call the most capable issuer takes but derives no tile of (a B200's paired product of three outputs,
         whose register model holds none on tcgen05) runs on the next issuer's (mma.sync's); none on a GPU
-        where a side operand's axes are out of the launch's order (`hooks.sides_in_order`, row 14207), before
+        where a side operand's axes are out of the launch's order (`hooks.sides_in_order`), before
         any tile is searched."""
         from .templates import bundles
 
-        if not generation.tpu(target) and not sides_in_order(ba.arguments['hooks']):
+        if not generation.tpu(target) and not ba.arguments['hooks'].sides_in_order:
             return ()
 
         found = bundles.groups(target.generation, ba.arguments['tokens'].dtype, stated=True,
@@ -1156,14 +1156,16 @@ class MosaicGmm(_Mosaic):
         aligned = super()._aligned(ba, target, config=config)
         hooks = aligned.arguments['hooks']
         depth = self._padded_extents(ba).get('depth')
+        # A binding aligned once keeps its mask (planning aligns the bound call again). A call
+        # with no issuing family cannot use a mask; rebuilding it would recheck the same side axes.
+        if hooks.prologue is None or hooks.depth_masked or depth is None:
+            return aligned
+        if not (layouts := self._families(ba, target)):
+            return aligned
+        steps = self._step_sizes(ba) or layouts[0].depths(ba.arguments['tokens'].dtype)
         padded = self._padded_extents(aligned).get('depth')
-        # A depth run with its last step partial (`_partial_axes`) is masked too, its mask a vector of the
-        # depth whose last step's load past it reads zeros.
-        layouts = self._families(ba, target)
-        steps = self._step_sizes(ba) or (layouts[0].depths(ba.arguments['tokens'].dtype) if layouts else ())
-        whole = depth is not None and any(depth % step == 0 for step in steps)
-        # A binding aligned once keeps its mask (planning aligns the bound call again: `_ran`, `registers`).
-        if hooks.prologue is None or depth is None or (depth == padded and whole) or hooks.depth_masked:
+        # A partial final step also needs the mask, even when the input wasn't padded.
+        if depth == padded and any(depth % step == 0 for step in steps):
             return aligned
         abstract = isinstance(ba.arguments['tokens'], jax.ShapeDtypeStruct)
         valid = (jax.ShapeDtypeStruct((padded,), jnp.float32) if abstract
