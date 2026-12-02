@@ -58,7 +58,7 @@ from dew.nn.dense import Dense, pre_call_capture
 from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
-from ..attention_residuals import AttentionResiduals, DepthAttention
+from ..attention_residuals import AttentionResiduals
 from ..block_draft import BlockDrafter, MarkovBlockDraft
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass
@@ -392,8 +392,9 @@ class CausalTransformer(LinearProducts):
     hyper_connections: HyperConnections | None = None  # mHC's stack of residual streams; None disables
     attention_residuals: AttentionResiduals | None = None
     """Kimi K3's attention residuals (`dew.nn.attention_residuals`): a softmax
-    over finished blocks of layers that replaces the running residual. None
-    disables them."""
+    over finished blocks of layers that replaces the running residual, or
+    DeepCrossAttention's rectified reads of every layer's output
+    (`AttentionResiduals.deep_cross`). None disables them."""
     engram: Engram | None = None
     """DeepSeek-V4.1's n-gram lookups or Qwen4-Exp's per-layer embedding (`dew.nn.engram`) before each named
     layer's attention, over the compressed vocabulary `constants` holds (`engram_hashes/token_map`)."""
@@ -550,7 +551,9 @@ class CausalTransformer(LinearProducts):
             mixer=kind.mixer,
             mixer_conv=kind.mixer_conv,
             feedforward_conv=kind.feedforward_conv,
-            depth_sites=kind.depth_sites)
+            # DCA's query, key and value each read the depth through a site of their own.
+            depth_sites=kind.depth_sites or (self.attention_residuals is not None
+                                             and self.attention_residuals.query_fed))
 
     def _kind_rotary(self, kind: LayerKind) -> float | None:
         """The fraction of a kind's head its rotary turns, None for all of
@@ -867,11 +870,8 @@ class CausalTransformer(LinearProducts):
         if hc is not None and self.streams_end_stack and hc.head in ('weighted', 'gated'):
             self.hc_head = stream_head(hc, self.emb_features, self.norm_eps, name='hc_head')
         if self.attention_residuals is not None:
-            self.output_res = DepthAttention(emb_features=self.emb_features, norm_eps=self.norm_eps,
-                                             normalize_values=self.attention_residuals.normalize_values,
-                                             scaled=self.attention_residuals.scaled,
-                                             gained=self.attention_residuals.gained,
-                                             name='output_res')
+            self.output_res = self.attention_residuals.output_read(self.emb_features, self.norm_eps,
+                                                                   self.num_layers, name='output_res')
         if self.engram is not None:
             self.engram_hashes = EngramHashes(spec=self.engram, vocab_size=self.vocab_size,
                                               name='engram_hashes')
@@ -1059,7 +1059,7 @@ class CausalTransformer(LinearProducts):
             return enter_streams(x, hc)
         if depth is not None:
             # The embeddings as the first partial sum after empty blocks: [B, S, blocks + 1, D].
-            return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (depth.blocks(self.num_layers), 0), (0, 0)))
+            return depth.entered(x, self.num_layers)
         return x
 
     @property

@@ -68,7 +68,7 @@ from dew.nn.inputs import (
     intersected_runs,
 )
 from dew.nn.inspection import QK
-from dew.nn.joined import side_by_side
+from dew.nn.joined import members_apart, side_by_side
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.selection import select
@@ -1257,8 +1257,8 @@ class CausalSelfAttention(nn.Module):
         side (`joined.side_by_side`: one launch, their input gradient chained, where its selector takes
         them). The projections carry the names a remat policy saves or offloads
         (residuals.RESIDUALS). With `sites` (`MixerCall.site_inputs`) the keys and values read their own
-        sites' inputs: a packed `qkv_proj` projects each input apart (`ProjectionGroup.apart`), and their
-        own projections read theirs (`_projected_kv`)."""
+        sites' inputs: a packed `qkv_proj` projects each distinct input by its own members' columns
+        (`joined.members_apart`), and their own projections read theirs (`_projected_kv`)."""
         B, S, _ = x.shape
         projected_kv = None
         group = self._group()
@@ -1267,7 +1267,8 @@ class CausalSelfAttention(nn.Module):
                 projected, key, value = group.split(self.qkv_proj(x))
             else:
                 # The query's input, then the keys' and values' sites in the group's member order.
-                projected, key, value = group.apart(self.qkv_proj, (x, *(sites[site] for site in ('k', 'v'))))
+                projected, key, value = members_apart(self.qkv_proj, group,
+                                                      (x, *(sites[site] for site in ('k', 'v'))))
             projected_kv = (key, value)
         elif sites is not None:
             # The keys and values project their own sites' inputs in `_projected_kv`.
