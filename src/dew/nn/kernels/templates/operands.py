@@ -12,6 +12,7 @@ from typing import Protocol
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import mosaic, product
 
@@ -351,3 +352,34 @@ class Issuer:
             return family.summed(shape, lambda acc: family.issued(acc, left, right, interpret))
         return family.apart(shape, left, right, interpret)
 
+
+
+def diagonal_blocks(call: Issuing, left: Parts, right: Parts, scratch, *, sub: int = 16) -> jax.Array:
+    """The diagonal `[sub, sub]` blocks of `left @ right` (`[C, d]` against `[d, C]`, the parts' products
+    summed, `product.terms`) laid `[C, sub]`, a row's column its block's: row `r`'s column `j` the product's
+    `(r, r // sub * sub + j)`, in the family's accumulator layout (`Family.tile_of`). Each 16-row block's
+    product issued alone by mma.sync on any generation, its warps one along its rows and four along 32 columns
+    (`mosaic_sm80.MmaIssuer`'s `m_warps` 1), the 32 holding its own block: `C / 16` such tiles a depth, where
+    the whole `[C, C]` takes `C^2 / 512`, each twice its block's pairs (KDA's own pairs, row 5260), its
+    accumulator `[16, 32]`, no `[C, C]` one held. Each tile stored whole in `scratch` (`[C, 2 sub]` fp32,
+    shared memory) and its half read back in the family's layout, a warp's columns another's there."""
+    from dew.nn.kernels.templates import mosaic_sm80
+
+    rows, columns = left.shape[0], right.shape[1]
+    width = scratch.shape[1]
+    if sub != 16 or width != 2 * sub or rows % width or columns != rows:
+        raise ValueError(f"diagonal blocks of 16 rows of a square product, its tiles [16, 32] in scratch, "
+                         f"not {sub} of [{rows}, {columns}] in {scratch.shape}")
+    issuer = mosaic_sm80.MmaIssuer(left.dtype, m_warps=1)
+    for block in range(rows // sub):
+        first = block * sub // width * width
+        lhs = left.rows(block * sub, sub)
+        rhs = [ref.at[:, pl.ds(first, width)] for ref in right.refs]
+        acc = issuer.zeros((sub, width))
+        for i, j in product.terms(len(lhs.refs), len(rhs)):
+            acc = issuer.products(acc, lhs.refs[i], rhs[j])
+        plgpu.store(scratch.at[pl.ds(block * sub, sub)], acc, optimized=False)
+    mosaic.synced(call.interpret)
+    halves = [call.family.tile_of(scratch.at[:, pl.ds(half * sub, sub)]) for half in range(2)]
+    row = jax.lax.broadcasted_iota(jnp.int32, (rows, sub), 0)
+    return jnp.where(row // sub % 2 == 0, *halves)
