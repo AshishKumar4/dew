@@ -974,6 +974,19 @@ def test_a_bf16_cotangent_products_cancellation_across_2_to_the_minus_103_is_exa
     assert _accurate_product(cotangents, keys).tolist() == [[2.0 ** -25]]
 
 
+def test_a_bf16_cotangent_products_loss_meets_its_parts_before_they_round():
+    """bf16's accurate cotangent product where the leading parts' sum rounds what a value below `2^-103`
+    loses: cotangents `(1 + 2^-23, 2^-106 - 2^-129)` against keys `(0.5, 2^105)` are exactly 1, the second's
+    lost `-2^-24` meeting the first's `2^-24` before the leading 1 rounds it (`1 - 2^-24` where the loss was
+    added last); `(7 * 2^-128, 2^-125 + 2^-148)` against `(1, 9/8)` is `2^-124 + 2^-147`, the loss
+    `9 * 2^-151` added at a raised scale past half the sum's ulp (restored alone first, it rounded to half,
+    and the sum tied back to `2^-124`)."""
+    cases = [([[1 + 2.0 ** -23, 2.0 ** -106 - 2.0 ** -129]], [[0.5], [2.0 ** 105]], 1.0),
+             ([[7 * 2.0 ** -128, 2.0 ** -125 + 2.0 ** -148]], [[1.0], [9 / 8]], 2.0 ** -124 + 2.0 ** -147)]
+    for cotangents, keys, expected in cases:
+        assert _accurate_product(cotangents, keys).tolist() == [[expected]]
+
+
 @pytest.mark.parametrize("accurate", [False, True], ids=["default", "accurate"])
 def test_an_fp16_querys_gradient_over_equal_large_keys_whose_cotangents_cancel_is_finite(accurate):
     """fp16, a query of zeros over three equal keys of first entry 65504, values -65504, 16384 and 65504 there
