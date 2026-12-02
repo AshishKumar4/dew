@@ -314,14 +314,16 @@ def block_copies(source, slot, *, swizzle: int) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class BlockCopies:
-    """`block_copies` at `swizzle`, its copies committed as one group (`commit_group`), as an inlined body of
-    its own type over `(source, slot)`."""
+    """`block_copies` at `swizzle`, its copies committed as one group (`commit_group`) where `committed`
+    (else left open for a later copy's commit), as an inlined body of its own type over `(source, slot)`."""
 
     swizzle: int
+    committed: bool = True
 
     def __call__(self, ctx, source, slot) -> None:
         block_copies(source, slot, swizzle=self.swizzle)
-        commit_group(ctx)
+        if self.committed:
+            commit_group(ctx)
 
 
 @dataclasses.dataclass(frozen=True)
