@@ -152,6 +152,11 @@ linear memory's one map at every head, and the first layer of the first head alo
 networks as they were."""
 
 
+def initializer(model):
+    """`model`'s init compiled, its boxes unwrapped: one program a test's draws and its fresh base share."""
+    return jax.jit(lambda *args: nn.unbox(model.init(*args)))
+
+
 def factor_draw(initialize, model, lora):
     """A draw of a seed's base weights for `model` as its init draws them (`initialize`, compiled), the
     factors of `lora` attached over them each drawn a tenth of a normal from zero, and its token rows."""
@@ -185,7 +190,7 @@ def test_an_adapter_on_a_memorys_inner_kernels_trains_drops_and_merges(name):
     lora = LoRA(rank=2, modules=modules, dropout=0.5)
     # Every program compiled once and shared: the init the draws and the fresh base take, and the adapted
     # forward the fresh adapter, the dropped forward's reference and check 1's arm take.
-    initialize = jax.jit(lambda *args: nn.unbox(model.init(*args)))
+    initialize = initializer(model)
     draw = factor_draw(initialize, model, lora)
     ids = jnp.asarray(draw(0)[1])
     base = initialize(jax.random.key(0), ids)
@@ -231,8 +236,9 @@ def test_a_cached_linear_memory_keeps_one_cache_across_dropout_routes():
 
     model = decoder(layer("gated_linear_attention"))
     lora = LoRA(rank=2, modules=("kernel",), dropout=0.5)
-    variables, ids = factor_draw(model, lora)(0)
-    adapted = lora.apply(model, nn.unbox(model.init(jax.random.key(0), jnp.asarray(ids))), key=0).model
+    initialize = initializer(model)
+    variables, ids = factor_draw(initialize, model, lora)(0)
+    adapted = lora.apply(model, initialize(jax.random.key(0), jnp.asarray(ids)), key=0).model
 
     @jax.jit
     def cached(allocating, continuing):
@@ -908,8 +914,9 @@ def test_a_memory_draws_its_tokens_keys_from_a_typed_rbg_stream():
 
     model = decoder(layer("gated_linear_attention"))
     lora = LoRA(rank=2, modules=("kernel",), dropout=0.5)
-    variables, ids = factor_draw(model, lora)(0)
-    adapted = lora.apply(model, nn.unbox(model.init(jax.random.key(0), jnp.asarray(ids))), key=0).model
+    initialize = initializer(model)
+    variables, ids = factor_draw(initialize, model, lora)(0)
+    adapted = lora.apply(model, initialize(jax.random.key(0), jnp.asarray(ids)), key=0).model
 
     @jax.jit
     def cached(rngs):
