@@ -11,7 +11,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -124,9 +124,24 @@ def _quantized_epilogue(minifloat: bits.Minifloat, acc: jax.Array,
     return encode_tile(_divided(acc, s), minifloat)
 
 
+@dataclasses.dataclass(frozen=True)
+class BlockCodec:
+    """A recipe's quantizing epilogue (`encode`): each row's each `block` columns their own codes and scale
+    (an entry's own where `block` is 1), so a launch's fragment of whole blocks computes that fragment of
+    its whole program and binds it as it is (`locality.bound`, `rows_local`), its inline-PTX encode no
+    restriction traces."""
+
+    encode: Callable
+    block: int
+    rows_local: ClassVar[bool] = True
+
+    def __call__(self, *arrays):
+        return self.encode(*arrays)
+
+
 def quantize_epilogue(minifloat: bits.Minifloat):
     """GEMM epilogue packing fp32 accumulators to `minifloat` codes (`bits.encode_form`, row 8547)."""
-    return functools.partial(_quantized_epilogue, minifloat)
+    return BlockCodec(functools.partial(_quantized_epilogue, minifloat), 1)
 
 
 def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -154,7 +169,7 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
 def quantize_nvfp4_epilogue():
     """GEMM epilogue returning `(e2m1_nibbles, block_scales)` (each its bytes, uint8) for each 16-column
     block at side operand `tensor_scale` via `bits.encode_form` inline PTX (rows 8547, 12037)."""
-    return _nvfp4_quantize_epilogue
+    return BlockCodec(_nvfp4_quantize_epilogue, 16)
 
 
 def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -176,7 +191,7 @@ def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
 def quantize_mxfp8_epilogue():
     """GEMM epilogue returning `(e4m3_codes, e8m0_scales)` (each its bytes, uint8) for each 32-column block
     via `bits.encode_form` inline PTX (rows 8547, 12037)."""
-    return _mxfp8_quantize_epilogue
+    return BlockCodec(_mxfp8_quantize_epilogue, 32)
 
 
 def _blockwise_fp8_quantized(values: jax.Array) -> tuple[jax.Array, jax.Array]:
