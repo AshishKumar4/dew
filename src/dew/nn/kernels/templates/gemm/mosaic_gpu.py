@@ -89,7 +89,14 @@ from dew.nn.kernels.templates.gemm.boundaries import (
     zeroed_atoms,
     zeroing_columns,
 )
-from dew.nn.kernels.templates.gemm.chained import Chained, Partition, flag_row, flags_declared, guarded_walk
+from dew.nn.kernels.templates.gemm.chained import (
+    Chained,
+    Partition,
+    flag_row,
+    flags_declared,
+    guarded_walk,
+    walked_again,
+)
 from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
     dense_tail,
@@ -263,14 +270,12 @@ def _split_merged(walk: Callable, outs: tuple, tiles: Tiles, programs: int, dtyp
     tile some run flagged (`_finished`: a superset of those whose merge can overflow) is walked again unsplit
     (`walk` at `tiles` of one run and `programs`, its flagged tiles alone, `when`), and a finite merged entry
     kept (the serial walk can overflow where the split does not: 2^127, then 2^127, then -2^127). The replay
-    is a launch whatever the flags, its tiles idle where none is set, so no host waits on them
-    (`guarded_walk`'s, as a conditional's predicate would on a GPU without command buffers)."""
+    is a launch whatever the flags (`chained.walked_again`)."""
     partials, flags = outs
     merged = functools.reduce(jnp.add, tuple(partials))
-    into = jax.new_ref(merged)
-    walk(tiles=dataclasses.replace(tiles, splits=1), multiprocessors=programs, hooks=(None, (), None, ()),
-         sides=((), ()), tail=None, when=jnp.max(flags, axis=0), into=into)
-    merged = jnp.where(jnp.isfinite(merged), merged, jax.freeze(into))
+    unsplit = dataclasses.replace(tiles, splits=1)
+    serial = walked_again(walk, merged, jnp.max(flags, axis=0), unsplit, programs)
+    merged = jnp.where(jnp.isfinite(merged), merged, serial)
     return tuple(merged.astype(dtype) for dtype in dtypes)
 
 

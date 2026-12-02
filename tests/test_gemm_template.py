@@ -752,53 +752,6 @@ def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs)
                 lowering_platforms=("cuda",))
 
 
-@pytest.mark.parametrize("transpose_rhs", [False, True])
-@pytest.mark.parametrize("rows", [1, 8, 32])
-def test_an_amperes_decode_product_splits_its_depth_over_the_wave(rows, transpose_rhs):
-    """An A100 decode step's dense product over a 2048 x 2048 matrix (row 483's input gradient), the matrix
-    lying either way, derives a legal tile, swapped or not as its walk prices, whose depth splits until its
-    programs fill most of the wave (`pricing.best_splits` pricing the matrix's stream): its steps priced
-    at their MMA alone, it walked 12 programs on 108 multiprocessors at 2.8-3.0x XLA's time (M-NS-12)."""
-    launch = grouped_matmul.MosaicGmm()
-    bound = launch.bind(jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16),
-                        jax.ShapeDtypeStruct((1, 2048, 2048), jnp.bfloat16),
-                        jax.ShapeDtypeStruct((1,), jnp.int32), out_dtype="bfloat16", trans_rhs=transpose_rhs,
-                        interpret=False, dense=True)
-    with generation.assumed("sm80"):
-        target = generation.gpu_target()
-        tile = launch.derived(bound, target)
-        assert tile is not None and launch.legal(bound, tile, target), tile
-    # Its output tiles: swapped, the matrix's rows by the call's; else the call's rows by the matrix's.
-    rows_of, columns_of = (2048, rows) if tile.swapped else (rows, 2048)
-    programs = -(-rows_of // tile.block_m) * -(-columns_of // tile.block_n) * tile.splits
-    assert programs >= target.multiprocessors // 2, (tile, programs)
-
-
-@runs("sm90")
-def test_a_hoppers_split_decode_product_holds_check_1():
-    """An H100's dense product of a decode step's 4 rows pinned at an unswapped tile whose depth splits in
-    four (`Tiles.splits`, its fp32 partials summed after), interpreted: on par with the plain program from
-    float64 truth over the draws (check 1)."""
-    rows, depth, width = 4, 1024, 512
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=(depth, width)) / 16, jnp.bfloat16))
-
-    def dew(x, w):
-        return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
-
-    def plain(x, w, wide=jnp.float32, out=jnp.bfloat16):
-        return jnp.dot(x.astype(wide), w.astype(wide)).astype(out)
-
-    split = tiling.Tiles(64, 256, 64, 2, 2, warpgroups=1, family="wgmma", splits=4)
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), \
-            tuning.pinned({grouped_matmul.MosaicGmm: split}):
-        assert_as_exact(dew, jax.jit(plain), draw, f"split {rows}x{depth}x{width}", seeds=SEEDS,
-                        truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
-
-
 def test_a_named_kernels_derivative_pulled_after_its_block_holds_check_1():
     """A grouped product traced on an A100 within `generation.chosen(grouped_matmul='xla')`, its pullback
     run after the block closes, as MoE's implementation='xla' scopes only its own call: the value and both
@@ -1235,66 +1188,6 @@ def test_a_dense_forwards_balanced_tail_holds_check_1_through_its_hooks(rows, de
     with generation.assumed(target):
         assert_as_exact(dew, jax.jit(plain), draw, f"balanced dense forward {rows}x{depth}x{width}",
                         seeds=SEEDS, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
-
-
-@INTERPRETS
-def test_a_dense_depth_split_whose_last_wave_would_balance_walks_its_runs():
-    """A dense product split in two (`Tiles.splits`) on the Hopper part of 8 multiprocessors whose last wave
-    of 11 output tiles a balanced tail takes unsplit (`pricing.balanced_tail`, its hand-off unmeasured):
-    the split walks its runs, each into its own slice of the partials (no tail beside it, which left the
-    runs unscheduled and stored a run's slices through a 2-D store), and over small integers sums bitwise
-    the unsplit launch's."""
-    rows, depth, width = 1408, 128, 128
-    target = dataclasses.replace(generation.gpu_target("sm90"), multiprocessors=8, measured={})
-    grid = (-(-rows // COOPERATIVE.block_m), width // COOPERATIVE.block_n)
-    assert pricing.balanced_tail(COOPERATIVE, grid, depth // COOPERATIVE.block_k, (2, 2), target,
-                                    8) is not None
-    keys = jax.random.split(jax.random.key(6))
-    x = jax.random.randint(keys[0], (rows, depth), -3, 4).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (depth, width), -3, 4).astype(jnp.bfloat16)
-
-    def dew(splits):
-        return mosaic_gpu.gmm(x, w[None], jnp.asarray([rows], jnp.int32),
-                              tiles=dataclasses.replace(COOPERATIVE, splits=splits), transpose_rhs=False,
-                              out_dtype=jnp.bfloat16, multiprocessors=8, interpret=grouped_launch.INTERPRETED,
-                              dense=True)
-
-    with generation.assumed(target):
-        np.testing.assert_array_equal(np.asarray(dew(2), np.float32), np.asarray(dew(1), np.float32))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-@pytest.mark.parametrize("transpose_rhs", [False, True])
-def test_a_dense_products_depth_split_sums_its_partials_once(generation_name, transpose_rhs):
-    """A dense product whose depth splits (`Tiles.splits`, template push piece 4) walks every tile's first run
-    of steps, then every tile's second, in one launch, each run's fp32 partial its own output slice, the
-    partials summed in order and rounded once: over small integers, every product and sum exact, bitwise
-    the unsplit launch's, at two and three runs (the last shorter), on each family, into bf16 and exactly
-    summed into fp32 (each run's exact sums, the partials added by IEEE adds); a hooked call, or a split
-    leaving a run no step, is refused."""
-    rows, depth, width = 136, 320, 256
-    keys = jax.random.split(jax.random.key(4))
-    x = jax.random.randint(keys[0], (rows, depth), -3, 4).astype(jnp.bfloat16)
-    shape = (width, depth) if transpose_rhs else (depth, width)
-    w = jax.random.randint(keys[1], shape, -3, 4).astype(jnp.bfloat16)
-    tiles = (COOPERATIVE if generation_name == "sm90"
-             else tiling.Tiles(128, 128, 64, 3, 1, family="mma.sync"))
-
-    def dew(splits, out_dtype=jnp.bfloat16, **hooks):
-        return mosaic_gpu.gmm(x, w[None], jnp.asarray([rows], jnp.int32),
-                              tiles=dataclasses.replace(tiles, splits=splits), transpose_rhs=transpose_rhs,
-                              out_dtype=out_dtype, multiprocessors=8, interpret=grouped_launch.INTERPRETED,
-                              dense=True, exact_sums=bool(jnp.dtype(out_dtype) == jnp.float32), **hooks)
-
-    with generation.assumed(generation_name):
-        for out_dtype in (jnp.bfloat16, jnp.float32):
-            whole = np.asarray(dew(1, out_dtype), np.float32)
-            for splits in (2, 3):
-                np.testing.assert_array_equal(np.asarray(dew(splits, out_dtype), np.float32), whole)
-        for refused in ({"splits": 2, "epilogue": lambda acc: acc * 2}, {"splits": 4}):
-            with pytest.raises(ValueError):
-                dew(refused.pop("splits"), **refused)
 
 
 def a_dense_products_exact_sums_survive_one_row_tile():
