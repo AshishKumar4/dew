@@ -395,6 +395,21 @@ def ranged(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return jnp.where(small, 0.0, x), jnp.where(small, x * np.float32(2.0 ** RAISED), 0.0)
 
 
+def ranged_sum(x: jax.Array, summed: Callable[[jax.Array], jax.Array], dtype) -> jax.Array:
+    """`summed(x)`, a sum of fp32 `x`'s products with an operand of `dtype` by `x`'s bf16 parts (an accurate
+    form's three), keeping every bit of a value below `2^SMALL_EXPONENT` where `dtype` is bf16 (`ranged`):
+    `summed` of its values at that power or more, and, only where one is below, `summed` of the others raised,
+    taken back by `2^-RAISED` (a power of two in fp32's normal range: one rounding) and added in (row 6639:
+    an ordinary tile's products as before, its compare and its vote beside them). Another dtype's parts hold
+    every bit already (fp32's are its values; fp16's scaled to its range)."""
+    if jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16):
+        return summed(x)
+    large, raised = ranged(x)
+    total = summed(large)
+    return jax.lax.cond(jnp.any(raised != 0), lambda: total + summed(raised) * np.float32(2.0 ** -RAISED),
+                        lambda: total)
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class Support:
     """Where a product's terms may be nonzero, as its caller states them statically: `left[r, k]` where its
