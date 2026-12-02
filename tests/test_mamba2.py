@@ -647,8 +647,6 @@ def test_rocm_target_does_not_admit_cuda_recurrence_ports_and_keeps_triton_gemm(
         assert generation.triton_runs()
         assert not generation.cuda_at_least(8, 0)
         assert Mamba2Mixer().keeps_triton_gemm
-        with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
-            assert recurrence_chunk._port_precision(type("_C", (), {"dtype": jnp.dtype(jnp.float32)})())
         with generation.routes() as seen:
             jax.eval_shape(recurrence_chunk.chunk_gated_delta_rule, q, k, v, g, beta)
         gdn_routes = [route for route in seen if route.choice == recurrence_chunk.GATED_DELTA.choice]
@@ -658,24 +656,37 @@ def test_rocm_target_does_not_admit_cuda_recurrence_ports_and_keeps_triton_gemm(
                            x, dt, A, B, C, D)
         ssd_routes = [route for route in seen if route.choice == recurrence_chunk.SCAN.choice]
         assert ssd_routes and all(route.kernel == "xla" for route in ssd_routes), ssd_routes
-        with generation.chosen(gated_delta_rule="fla"):
-            lowered_gdn = jax.jit(recurrence_chunk.chunk_gated_delta_rule).trace(
-                q, k, v, g, beta).lower(lowering_platforms=("rocm",))
-        assert not any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered_gdn))
-        with generation.chosen(ssd="pallas"):
-            lowered_ssd = jax.jit(lambda x, dt, A, B, C, D: chunk_ssd(
-                x, dt, A, B, C, D, chunk_size=16)).trace(
-                    x, dt, A, B, C, D).lower(lowering_platforms=("rocm",))
-        assert not any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered_ssd))
+        # Named ROCm traces in fp32 under accurate forms verify `_port_precision` and route selection
+        # actually reach `'fla'` and `'pallas'` (not an XLA handoff) while interpreting without Triton calls.
+        qf, kf, vf = (jax.ShapeDtypeStruct(s.shape, jnp.float32) for s in (q, k, v))
+        betaf = jax.ShapeDtypeStruct(beta.shape, jnp.float32)
+        xf, Bf, Cf = (jax.ShapeDtypeStruct(s.shape, jnp.float32) for s in (x, B, C))
+        triton_target = triton.CUSTOM_CALL_TARGET_NAME
+        with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
+            with generation.chosen(gated_delta_rule="fla"), generation.routes() as seen:
+                lowered_gdn = jax.jit(recurrence_chunk.chunk_gated_delta_rule).trace(
+                    qf, kf, vf, g, betaf).lower(lowering_platforms=("rocm",))
+            named_gdn = [route for route in seen if route.choice == recurrence_chunk.GATED_DELTA.choice]
+            assert named_gdn and all(route.kernel == "fla" for route in named_gdn), named_gdn
+            assert not any(call.target == triton_target for call in custom_calls(lowered_gdn))
+            with generation.chosen(ssd="pallas"), generation.routes() as seen:
+                lowered_ssd = jax.jit(lambda x, dt, A, B, C, D: chunk_ssd(
+                    x, dt, A, B, C, D, chunk_size=16)).trace(
+                        xf, dt, A, Bf, Cf, D).lower(lowering_platforms=("rocm",))
+            named_ssd = [route for route in seen if route.choice == recurrence_chunk.SCAN.choice]
+            assert named_ssd and all(route.kernel == "pallas" for route in named_ssd), named_ssd
+            assert not any(call.target == triton_target for call in custom_calls(lowered_ssd))
 
-    # Named CPU interpretation remains intact for both PORT and SCAN.
+    # Named CPU interpretation actually routes to the ports and remains intact for both PORT and SCAN.
     q_c = jax.random.normal(jax.random.key(0), (1, 16, 1, 16), jnp.float32)
     k_c = jax.random.normal(jax.random.key(1), (1, 16, 1, 16), jnp.float32)
     v_c = jax.random.normal(jax.random.key(2), (1, 16, 1, 16), jnp.float32)
     g_c = -jnp.abs(jax.random.normal(jax.random.key(3), (1, 16, 1), jnp.float32))
     b_c = jax.nn.sigmoid(jax.random.normal(jax.random.key(4), (1, 16, 1), jnp.float32))
-    with generation.chosen(gated_delta_rule="fla"):
+    with generation.chosen(gated_delta_rule="fla"), generation.routes() as seen:
         out_fla, state_fla = recurrence_chunk.chunk_gated_delta_rule(q_c, k_c, v_c, g_c, b_c)
+    cpu_gdn = [route for route in seen if route.choice == recurrence_chunk.GATED_DELTA.choice]
+    assert cpu_gdn and all(route.kernel == "fla" for route in cpu_gdn), cpu_gdn
     assert jnp.all(jnp.isfinite(out_fla)) and jnp.all(jnp.isfinite(state_fla))
     x_c = jax.random.normal(jax.random.key(5), (1, 16, 2, 16), jnp.float32)
     dt_c = jax.nn.softplus(jax.random.normal(jax.random.key(6), (1, 16, 2), jnp.float32))
@@ -683,6 +694,8 @@ def test_rocm_target_does_not_admit_cuda_recurrence_ports_and_keeps_triton_gemm(
     B_c = jax.random.normal(jax.random.key(8), (1, 16, 1, 16), jnp.float32)
     C_c = jax.random.normal(jax.random.key(9), (1, 16, 1, 16), jnp.float32)
     D_c = jax.random.normal(jax.random.key(10), (2,), jnp.float32)
-    with generation.chosen(ssd="pallas"):
+    with generation.chosen(ssd="pallas"), generation.routes() as seen:
         out_ssd, state_ssd = chunk_ssd(x_c, dt_c, A_c, B_c, C_c, D_c, chunk_size=16)
+    cpu_ssd = [route for route in seen if route.choice == recurrence_chunk.SCAN.choice]
+    assert cpu_ssd and all(route.kernel == "pallas" for route in cpu_ssd), cpu_ssd
     assert jnp.all(jnp.isfinite(out_ssd)) and jnp.all(jnp.isfinite(state_ssd))
