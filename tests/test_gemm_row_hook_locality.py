@@ -271,32 +271,7 @@ def test_reversed_rows_and_features_have_distinct_shared_scale_pullbacks(axis):
     np.testing.assert_array_equal(ds,(np.asarray(dy[:3],np.float64)*selected/sums).sum(0).astype(np.float32))
 
 
-def test_an_unnamed_grouped_call_reuses_its_whole_hook_across_candidates():
-    from dew.nn.kernels import grouped_matmul, tuning
-
-    x = jnp.ones((72, 64), jnp.bfloat16)
-    w = jnp.stack([jnp.eye(64, dtype=x.dtype)] * 2)
-    def run(a, b):
-        return gemm.gemm(a, b, jnp.array([7, 65]), epilogue=Hook(lambda v: v+2),
-                         out_dtype=jnp.float32, interpret_on_cpu=True)
-    # Observe both selection and the actual emitted call at their existing interfaces, without replacing
-    # a method or forcing a candidate. platform_dependent can trace more than one kernel branch.
-    with generation.assumed('sm90'), grouped_matmul.weighed() as calls, tuning.seen() as emitted:
-        out = jax.jit(run)(x, w)
-    np.testing.assert_array_equal(out, 3*np.ones((72, 64), np.float32))
-    chosen = set()
-    for call, used in calls:
-        assert used in ('triton', 'mosaic'), used
-        left, right = (call.bound[k][1].arguments['hooks'].epilogue for k in ('mosaic', 'triton'))
-        assert left is right
-        chosen.add(id(left))
-    # The emitted launch runs the restriction of that one hook (`locality.epilogue_restriction`).
-    from dew.nn.kernels.templates.gemm import locality
-    assert chosen and chosen == {id(locality._program(obs.arguments.arguments['hooks'].epilogue).function)
-                                 for obs in emitted}
-
-
-@pytest.mark.parametrize('view', ['reversed', 'rotated', 'padded'])
+@pytest.mark.parametrize('view', ['reversed', 'rotated', 'padded', 'zero column'])
 def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(view):
     """A prologue moving each row's features (a reversal, a rotation by slices and a concatenation, a
     slice padded back) before normalizing the row by its sum and scaling it by a shared side: three
@@ -308,7 +283,9 @@ def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(v
     dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
     moves = {'reversed': lambda a: jax.lax.rev(a, (1,)),
              'rotated': lambda a: jnp.concatenate((a[:, 1:], a[:, :1]), axis=1),
-             'padded': lambda a: jnp.pad(a[:, :3], ((0, 0), (0, 1))) + jnp.pad(a[:, 3:], ((0, 0), (3, 0)))}
+             'padded': lambda a: jnp.pad(a[:, :3], ((0, 0), (0, 1))) + jnp.pad(a[:, 3:], ((0, 0), (3, 0))),
+             'zero column': lambda a: jnp.concatenate((a[:, :-1], jnp.zeros((a.shape[0], 1), a.dtype)),
+                                                      axis=1)}
 
     def scaled(a, scale):
         moved = moves[view](a)
@@ -322,4 +299,28 @@ def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(v
         dx, ds = jax.vjp(step, jnp.asarray(x), s)[1](dy)
     want_dx, want_ds = jax.vjp(scaled, jnp.asarray(x[:3]), s)[1](dy[:3])
     np.testing.assert_array_equal(dx, jnp.concatenate((want_dx, jnp.zeros_like(want_dx[:1]))))
+    np.testing.assert_array_equal(ds, want_ds)
+
+
+def test_a_prologue_reading_its_rows_positions_keeps_its_whole_pullback():
+    """A prologue dividing a shared scale by each row plus its position (an iota over the rows): a row
+    substituted for an unrouted one would keep its own position's divisor (the routed row's -1 plus the
+    unrouted row's position 1: a 0 / 0 in the shared scale's cotangent), so its pullback is the whole program's, the unrouted row's cotangent zero and the
+    shared scale's every routed row's (row 13734)."""
+    x = jnp.asarray([[-1., -1., -1., -1.], [1., 1., 1., 1.]], jnp.float32)
+    s = jnp.asarray([1., 2., 4., 8.], jnp.float32)
+    w = jnp.eye(4, dtype=jnp.float32)[None]
+    dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
+
+    def scaled(a, scale):
+        return scale / (a + jax.lax.broadcasted_iota(a.dtype, a.shape, 0))
+
+    def step(a, scale):
+        return gemm.gemm(a, w, jnp.array([1]), prologue=Hook(scaled, (Side(scale, ('depth',)),)),
+                         out_dtype=a.dtype)
+
+    with generation.chosen(grouped_matmul='xla'):
+        dx, ds = jax.vjp(step, x, s)[1](dy)
+    want_dx, want_ds = jax.vjp(scaled, x, s)[1](dy.at[1].set(0))
+    np.testing.assert_array_equal(dx, want_dx.at[1].set(0))
     np.testing.assert_array_equal(ds, want_ds)

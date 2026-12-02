@@ -356,12 +356,13 @@ def hooks_lower(ba, dtype, target) -> bool:
             getattr(hooks, name + '_axes'), ba.arguments.get(operands, ()), strict=True)]
         tile_hook = hooks.after() if epilogue else hooks.before()
         return _lowers(tile_hook, args, sides, target, dtype, epilogue=epilogue)
-    from .locality import epilogue_restriction
+    from .locality import effective_hooks, epilogue_restriction
 
     # A grouped call's epilogue no fragment computes is handed its whole output once the route is chosen
-    # (`grouped_matmul._output_launch`): no launch lowers it.
+    # (`grouped_matmul._output_launch`): no launch lowers it; one that restricts lowers as it is emitted.
     handed = (not ba.arguments.get('dense') and hooks.epilogue is not None
               and epilogue_restriction(ba) is None)
+    hooks = hooks if handed else effective_hooks(ba)
     return (lower('prologue', 'prologue_operands', 1, dtype, epilogue=False)
             and (handed or lower('epilogue', 'epilogue_operands', hooks.accumulators, jnp.float32,
                                  epilogue=True)))
