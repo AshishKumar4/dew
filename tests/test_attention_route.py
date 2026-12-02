@@ -1097,6 +1097,44 @@ def test_an_amd_gpu_lowers_dense_attention_without_cuda_mainloops():
             assert refused.value.kernel == name
 
 
+
+@pytest.mark.parametrize("choice, fallback", [("paged_decode", "gathered"), ("sparse_attention", "xla")])
+def test_an_amd_gpu_reads_indexed_keys_without_a_cuda_work_list(choice, fallback):
+    """A cache or selection that fits CUDA tiles still needs a gather on a non-CUDA target."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels.lowered import operations
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kv_cache import KVCache
+    from dew.nn.mixer_base import MixerContext
+    from dew.nn.mixers.attention import CausalSelfAttention
+
+    if choice == "paged_decode":
+        context = MixerContext(emb_features=16, num_heads=2, num_kv_heads=1, head_dim=64, max_seq_len=64,
+                               dtype=jnp.bfloat16, kv_cache=KVCache(page_size=16), qk_norm=False)
+        layer = CausalSelfAttention(context, nope=True)
+        token = jax.ShapeDtypeStruct((1, 1, 16), jnp.bfloat16)
+        call = MixerCall(decode=True)
+        variables = jax.eval_shape(lambda x: layer.init(jax.random.key(0), x, call), token)
+        step = jax.jit(lambda p, x: layer.apply(p, x, call, mutable=["cache"]))
+        args = variables, token
+    else:
+        from test_sparse_attention import selection_arms, selection_draw
+
+        sparse, _ = selection_arms(2, rope=32)
+        step = jax.jit(sparse)
+        args = selection_draw(2, 2, dtype=jnp.bfloat16, rank=32, rope=32)(0)
+
+    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
+    with jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)):
+        with generation.routes() as routes:
+            lowered = step.trace(*args).lower(lowering_platforms=("rocm",))
+        assert [r.kernel for r in routes if r.choice == choice] == [fallback]
+        assert "stablehlo.gather" in operations(lowered)
+        with generation.chosen(**{choice: "template"}), pytest.raises(KernelRefused) as refused:
+            step.trace(*args)
+        assert refused.value.first.code == "capability"
+
+
 @pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])
 def test_a_named_mainloop_runs_or_is_refused(named):
     """`generation.chosen(attention_mainloop=...)` is honoured on every template pass (bible §6): on a CPU

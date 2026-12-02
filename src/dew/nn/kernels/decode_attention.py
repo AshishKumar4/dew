@@ -133,9 +133,12 @@ PRODUCTS = _Need('products', run_products,
 requirement beside the call's own `arithmetic`: no kernel replaces a declaration with its own products."""
 
 
+CUDA = Requirement[object]('capability', lambda case: cuda_at_least(8, 0),
+                           "the decode kernel needs a CUDA GPU of sm80 or later", row=INHERENT)
+
+
 SUPPORTS = (
-    _Need('capability', lambda case: cuda_at_least(8, 0),
-          "the decode kernel needs a CUDA GPU of sm80 or later", row=INHERENT),
+    CUDA,
     _Need('queries', lambda case: case.heads % case.kv_heads == 0
           and case.queries * (case.heads // case.kv_heads) <= QUERIES,
           lambda case: f"the call's {case.queries} query positions of {case.heads} query heads over "

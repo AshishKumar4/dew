@@ -23,7 +23,7 @@ from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivatives import KernelGlue, contracted
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import generation
+from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
@@ -219,8 +219,6 @@ def _template_tiles(case: SparseCase) -> bool:
     launch (`attention_decode.planned`, as `templated_context` takes the call)."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
-    if not template.on_gpu():
-        return False
     dtype = case.dtypes[0]
     width = case.rank + case.rope
     query = jax.ShapeDtypeStruct((case.rows, 1, case.heads, width), dtype)
@@ -244,6 +242,7 @@ TEMPLATE_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (
                 lambda case: len(set(case.dtypes)) == 1 and case.dtypes[0] in (jnp.bfloat16, jnp.float16),
                 lambda case: f"the template's decode reads matching 16-bit operands, not {case.dtypes}",
                 row=INHERENT),
+    decode_attention.CUDA,
     Requirement('precision', lambda case: exact_products(case.precision, case.dtypes[0]),
                 lambda case: f"the template's decode runs exact 16-bit products, not {case.precision}",
                 row=INHERENT),
