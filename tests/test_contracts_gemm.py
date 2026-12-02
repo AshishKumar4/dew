@@ -774,12 +774,12 @@ def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(s
     """A softmax's derivative (`categorical.softmax_tangent`, a router's `moe.expert_softmax` and
     `categorical.probabilities` alike) at a cotangent near float32's largest (`EXTREME_COTANGENTS`): its first
     orders finite wherever float64 is a normal float32 and its sums stay in range; and every order, reverse
-    over forward and (but at unequal logits, row 14098) reverse over reverse among them, wherever the plain
-    formula's is too.
+    over forward and reverse over reverse among them, wherever the plain formula's is too (train 1455's
+    review: a where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite).
     Past the first order a probability's own cotangent, `g - sum p g` at the logits' scale, lies past the
-    range where the logits' does not, and reverse mode forms it before the softmax's pullback weighs it back,
-    as JAX's own softmax does (train 1455's review: a where's unselected `-inf` made reverse over forward NaN
-    where the plain formula's is finite)."""
+    range where the logits' does not; the softmax's second derivative takes the logits' directions whole,
+    each over its row's binade (`categorical.tangent_at_logits`), so no order forms it (row 14098: reverse
+    over reverse at unequal logits was NaN)."""
     logits, cotangent = EXTREME_COTANGENTS[point]
     (direction,) = normal_draw(14087, (1, len(logits)))
     args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
@@ -789,10 +789,7 @@ def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(s
         return jax.nn.softmax(x, axis=-1)
 
     assert_contract(_softmax(softmax), *args, truth_fn=plain, taking=ORDER_SETS["first orders"])
-    # At unequal logits reverse over reverse's probabilities' cotangent lies past the range before the outer
-    # pullback weighs it back (row 14098).
-    without = ("grad of grad",) if point == "unequal" else ()
-    assert_contract(_softmax(softmax), *args, truth_fn=plain, plain_fn=plain, without=without)
+    assert_contract(_softmax(softmax), *args, truth_fn=plain, plain_fn=plain)
 
 
 def test_a_softmax_tangents_derivative_in_its_probabilities_is_finite_where_a_centering_overflows():
