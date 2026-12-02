@@ -846,6 +846,7 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
     if call.decayed:
         # The memory decay's term on each chunk's last token, `sum(h dh) exp2(g_last)`, the reverse walk's
         # value blocks' sums added: each suffix sum's start in `own_pairs.key_pairs_own`.
+        assert decayed is not None
         last = (limb.reshape(call.chunks, call.chunk, heads * width)[:, -1] for limb in prefix)
         ending = decayed.sum(0).reshape(call.chunks, -1) * algebra.raised(*last)
         decays = (dg_f, dg_m)
@@ -858,7 +859,8 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
     dg_p = own_rest.pop(0) if call.decayed else None
     (dbeta_o,) = own_rest
     dbeta_p = dbeta_f + dbeta_o
-    dg = _first_decays(dg_p.reshape(rows, heads * width), run, dh0, taken, clamp) if call.decayed else None
+    dg = (_first_decays(dg_p.reshape(rows, heads * width), run, dh0, taken, clamp)
+          if dg_p is not None else None)
     def keyed(x):
         """A value head's gradient `[R, HV * Dk]` summed onto its key head's `[R, H * Dk]`."""
         return x.reshape(rows, heads // group, group, width).sum(2).reshape(rows, -1)

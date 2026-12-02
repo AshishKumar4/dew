@@ -1645,7 +1645,8 @@ def skipped_bands(out_grad, values, skip) -> tuple[jax.Array, jax.Array, jax.Arr
     mag = jnp.abs(prod)
     peak = jnp.max(mag, axis=-1)
     safe = peak <= jnp.float32(np.finfo(np.float32).max / prod.shape[-1])
-    big = (~safe[..., None]) | ~(mag < (peak * jnp.float32(0.125))[..., None])
+    threshold = jnp.where(safe, peak * jnp.float32(0.125), jnp.float32(-1.0))
+    big = ~(mag < threshold[..., None])
     return (skip * out_grad, jnp.sum(jnp.where(big, prod, 0.0), axis=-1),
             jnp.sum(jnp.where(big, 0.0, prod), axis=-1))
 

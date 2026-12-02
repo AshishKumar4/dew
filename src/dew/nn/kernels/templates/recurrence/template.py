@@ -360,9 +360,10 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     def primal(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight):
         # A forward without a gradient at its own tiles, no fast backward narrowing them (`Tiles.forward`).
         alone = {**run, "tiles": tiles.forward or tiles}
-        return chunk_forward.forward(query, key, value, g, beta, state, starts=starts, firsts=firsts,
-                                     scale=scale, skip=skip, forked=table, reads=reads, normed=normed,
-                                     gate=gate, weight=weight, **forms, **alone)
+        with report.relaunched(launch):
+            return chunk_forward.forward(query, key, value, g, beta, state, starts=starts, firsts=firsts,
+                                         scale=scale, skip=skip, forked=table, reads=reads, normed=normed,
+                                         gate=gate, weight=weight, **forms, **alone)
 
     def forward(*operands):
         if not fast:
@@ -371,8 +372,9 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         # weighted keys and corrected values, as the port keeps its memory, but where the block's remat rung
         # recomputes them (`recomputed`). Each is named as the port names its own, so a rung that saves names
         # keeps them rather than replaying the forward's launches for them (`residuals.DELTA_RESIDUALS`).
-        out, final, (inverse, kept) = chunk_forward.kept_forward(
-            *operands[:6], scale=scale, **dict(zip(_KEYED, operands[6:], strict=True)), **forms, **run)
+        with report.relaunched(launch):
+            out, final, (inverse, kept) = chunk_forward.kept_forward(
+                *operands[:6], scale=scale, **dict(zip(_KEYED, operands[6:], strict=True)), **forms, **run)
         kept = None if recomputed else checkpoint_name(kept, Residual.DELTA_MEMORY)
         return (out, final), (operands, (checkpoint_name(inverse, Residual.DELTA_INVERSE), kept))
 
