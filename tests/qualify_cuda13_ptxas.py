@@ -44,11 +44,11 @@ def qualify():
     log, cubin = gate._ptxas_cubin(ptx, 'sm100', gate.RELOCATABLE, assembler)
     if not cubin or not gate.REGISTERS.search(log) or not gate.SPILLS.search(log):
         raise RuntimeError(f'no independent ptxas register/spill report: {log}')
+    offline = gate.ptxas_read(log)
     if binary.spilled is None:
         raise RuntimeError('CUDA plugin returned no spilled_bytes measurement')
     plugin = binary.registers, binary.spilled
     if (offline.registers, offline.spilled) != plugin or binary.spilled or offline.losses:
-    if (offline.registers, offline.spilled) != plugin or binary.spills or offline.losses:
         raise RuntimeError(f'plugin {plugin}, offline {offline}: {log}')
     print(f'{binary.kernel}/{binary.launch}: PTX {hashlib.sha256(ptx.encode()).hexdigest()}, '
           f'{assembler}, plugin {plugin}, offline ({offline.registers}, {offline.spilled})')
