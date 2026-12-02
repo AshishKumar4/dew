@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU
+from generation_support import COMPILES_ON_CPU, lowers
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 from test_recurrence_chunk import chunk_on, token_by_token
 from test_recurrence_stability import SITES, cotangents
@@ -280,3 +280,45 @@ def test_kimis_forward_own_pairs_fall_back_where_no_anchored_block_fits():
     call, (anchors, keys) = planned(low)
     plan = own_pairs.own_plans(call, products)
     assert not anchors and mainloop.key_block_holds(call, *plan(anchors=False), contracted=True), (low, keys)
+
+
+KDA_LOWERED = """
+import collections, json
+import jax
+from jax._src import monitoring
+from dew.training.runtime import ready_process
+import kernel_compile, test_recurrence_mosaic as gate
+from dew.nn.kernels.templates import report
+
+served = collections.Counter()
+monitoring.register_event_listener(
+    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
+ready_process()
+group = next(g for g in gate.GATE_GROUPS if gate.group_name(g) == "kimi-linear-kda-bfloat16-forward")
+with report.refusals():
+    plans, refused, apart = {}, [], {}
+    cases = gate.compiled_cases("sm100", plans, refused, apart, only=group)
+    fn, args = cases[0].call()
+    kernel_compile.lowered_for(fn, args, "sm100")
+    first = dict(served)
+    jax.clear_caches()
+    fn2, args2 = cases[0].call()
+    kernel_compile.lowered_for(fn2, args2, "sm100")
+    second = dict(served)
+print(json.dumps({"first": first, "second": second}))
+"""
+
+
+@pytest.mark.kernel
+@COMPILES_ON_CPU
+@lowers('sm100')
+def test_kda_own_pair_kernels_hit_the_pallas_lowering_cache(tmp_path):
+    """Kimi Linear KDA's forward lowers with zero uncacheable kernels in the Pallas lowering cache (base
+    refs and scalar offsets pass through `inline_mgpu`, no mutable `NDIndexer`), and a repeat lowering after
+    clearing in-process caches hits every kernel (`KDA_LOWERED`)."""
+    from process_support import fresh
+
+    found = fresh(KDA_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
+    assert found["first"].get("uncacheable", 0) == 0, found
+    assert found["second"].get("uncacheable", 0) == 0, found
+    assert found["second"].get("hit", 0) >= found["first"].get("miss", 0) > 0, found
