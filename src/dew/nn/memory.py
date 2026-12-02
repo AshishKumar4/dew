@@ -973,8 +973,10 @@ class InContextMemory(LinearProducts):
         update = _flattened(jax.tree.map(lambda g: -_lead(theta, g) * g, gradient), 2)
         # One walk, each step's arithmetic per entry as it would be per leaf, whatever the network's tree:
         # Titans' form's own (`recurrence_inner.momentum_walk`).
-        moment, states = recurrence_inner.momentum_walk(step.mu[:, :, index], step.a[:, :, index], step.real,
-                                                        update, _flattened(momentum, 1), _flattened(state, 1))
+        moment, states = recurrence_inner.momentum_walk(
+            step.mu[:, :, index] if self.momentum is not None else None,
+            step.a[:, :, index] if self.retention is not None else None,
+            step.real, update, _flattened(momentum, 1), _flattened(state, 1))
         # Each token reads its own state, or with commit per chunk the state the chunk entered.
         read, mapped = (_unflattened(states, state), 0) if self.commit == "token" else (state, None)
         reads = jax.vmap(jax.vmap(functools.partial(self._read, head), in_axes=(mapped, 0, 0)))(
