@@ -1174,8 +1174,10 @@ class StepCompiler[L, E]:
         refusal = kept[1]
         probes = refusal.probes
         least = refusal.least
-        # A refusal by the place that needs least is judged by its miss alone, every candidate's least.
-        settled = least is not None and isinstance(least.headroom, int) and not refusal.recorded_start
+        # A refusal by the place that needs least is judged by its miss alone, every candidate's least: by the
+        # search's outcome, every process's, so each reports one column (a miss it measured no room of
+        # blocks nothing, `beyond`).
+        settled = least is not None and not refusal.recorded_start
         judged = (least,) if settled else probes
 
         def rungs(split: int | None = None) -> set[str]:
