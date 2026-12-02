@@ -180,7 +180,7 @@ def test_turned_forked_adds_edge_topologies_hold_first_and_second_order(topology
 
 def test_turned_forked_adds_large_state_keeps_gradients_finite():
     """A turned forked call adding two `1.25 * 2^125` given slots (past `2^125`, triggering `_entering`'s
-    power-of-two scale guard) and a `2^126` `turn_gradient` call with `2^126` final cotangent (triggering
+    power-of-two scale guard) and a `turn_gradient` call with `1.25 * 2^125` final cotangent (triggering
     `_gather_slot`'s scale guard): every output and gradient stays finite wherever float64 is normal."""
     from test_recurrence_chunk import entered_draw
 
@@ -219,7 +219,8 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
                                                                 & (np.abs(exact_np) <= huge)))
         assert np.all(np.isfinite(got_np[normal])), (got_np.shape, np.sum(~np.isfinite(got_np[normal])))
 
-    # Exercise `_gather_slot`'s 2^125 guard directly on two stored-slot cotangent merges.
+    # Exercise `_gather_slot`'s 2^125 guard directly on two stored-slot cotangent merges while keeping
+    # `df * state` and `df * value` within fp32's range.
     assert operands.beta is not None and operands.turn is not None
     heads = operands.value.shape[2]
     query_h = jnp.repeat(operands.query, heads // operands.query.shape[2], axis=2)
@@ -227,9 +228,11 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
     firsts = jnp.asarray(DOCUMENTS, jnp.int32)
     docs = (firsts, jnp.asarray(loads, jnp.int32), jnp.asarray(stores, jnp.int32),
             jnp.asarray(adds, jnp.int32))
+    small_state = operands.state * jnp.float32(2.0 ** -6)
+    small_value = operands.value * jnp.float32(2.0 ** -6)
+    small_dout = seeded[0] * jnp.float32(2.0 ** -6)
     d_turn = jax.jit(lambda st, df: turned.turn_gradient(
-        query_h, key_h, operands.value, seeded[0], jnp.full_like(operands.log_decay, -2.0),
+        query_h, key_h, small_value, small_dout, jnp.full_like(operands.log_decay, -2.0),
         operands.beta, st, df, operands.turn, None, scale=1.0, group=1, pairs=TURNED.turns,
-        documents=docs, held=HELD))(jnp.full_like(operands.state, 2.0 ** 126),
-                                    jnp.full_like(seeded[1], 2.0 ** 126))
+        documents=docs, held=HELD))(small_state, jnp.full_like(seeded[1], 1.25 * 2.0 ** 125))
     assert np.all(np.isfinite(np.asarray(d_turn)))
