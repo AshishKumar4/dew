@@ -375,6 +375,41 @@ class Scaled:
         return self.value.shape
 
 
+SMALL_EXPONENT = -110
+"""The least power of two whose fp32 values keep every bit in three bf16 parts (`formed`): a normal value at
+`2^-110` has its last bit at `2^-133`, bf16's least subnormal; one below loses what falls under it, its later
+parts rounded off bf16's lattice (row 6639: 32 of fp32's 149 binades, FS-6639-RANGED)."""
+
+RAISED = 64
+"""The power of two a value below `2^SMALL_EXPONENT` is raised by to take its parts (`ranged`), its products'
+sum taken back by `2^-RAISED`: every such value, fp32's least subnormal `2^-149` up, lands in bf16's normal
+range with its last bit above its lattice, and no raised product's sum leaves fp32's (each below `2^-46`)."""
+
+
+def ranged(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """fp32 `x` split at `2^SMALL_EXPONENT` so each side's three bf16 parts (`formed`) keep every bit: its
+    values at that power or more (a zero, an infinity and a NaN among them), the others zero; and its values
+    below it raised by `2^RAISED`, the others zero. Their products' sum, the second's taken back by
+    `2^-RAISED`, is `x`'s to the accumulation's fp32 (row 6639)."""
+    small = (jnp.abs(x) < np.float32(2.0 ** SMALL_EXPONENT)) & (x != 0)
+    return jnp.where(small, 0.0, x), jnp.where(small, x * np.float32(2.0 ** RAISED), 0.0)
+
+
+def ranged_sum(x: jax.Array, summed: Callable[[jax.Array], jax.Array], dtype) -> jax.Array:
+    """`summed(x)`, a sum of fp32 `x`'s products with an operand of `dtype` by `x`'s bf16 parts (an accurate
+    form's three), keeping every bit of a value below `2^SMALL_EXPONENT` where `dtype` is bf16 (`ranged`):
+    `summed` of its values at that power or more, and, only where one is below, `summed` of the others raised,
+    taken back by `2^-RAISED` (a power of two in fp32's normal range: one rounding) and added in (row 6639:
+    an ordinary tile's products as before, its compare and its vote beside them). Another dtype's parts hold
+    every bit already (fp32's are its values; fp16's scaled to its range)."""
+    if jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16):
+        return summed(x)
+    large, raised = ranged(x)
+    total = summed(large)
+    return jax.lax.cond(jnp.any(raised != 0), lambda: total + summed(raised) * np.float32(2.0 ** -RAISED),
+                        lambda: total)
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class Support:
     """Where a product's terms may be nonzero, as its caller states them statically: `left[r, k]` where its
