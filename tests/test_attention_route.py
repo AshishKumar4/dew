@@ -1130,6 +1130,83 @@ def test_the_template_reports_the_mainloop_each_pass_runs():
     assert len([route for route in found if route.choice == "attention_mainloop"]) == 2
 
 
+
+def test_an_amd_gpu_lowers_dense_attention_without_cuda_mainloops():
+    """The gfx target gets actual portable forward and backward products, not a CUDA custom call."""
+    from dew.nn.kernels.lowered import custom_calls, operations
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.telemetry.instrumentation import custom_call_kind
+
+    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
+    mesh = jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)
+    rows = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+
+    def loss(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True).astype(jnp.float32).sum()
+
+    step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+    with jax.sharding.use_abstract_mesh(mesh):
+        with generation.routes() as routes:
+            lowered = step.trace(rows, rows, rows).lower(lowering_platforms=("rocm",))
+        assert [r.kernel for r in routes if r.choice == "attention_mainloop"] == ["portable", "portable"]
+        assert "stablehlo.dot_general" in operations(lowered)
+        assert not any(custom_call_kind(c.target) in ("mosaic_gpu", "triton") for c in custom_calls(lowered))
+        for name in ("mosaic", "triton"):
+            with generation.chosen(attention_mainloop=name), pytest.raises(KernelRefused) as refused:
+                step.trace(rows, rows, rows)
+            assert refused.value.kernel == name
+
+
+
+@pytest.mark.parametrize("choice, fallback", [("paged_decode", "gathered"), ("sparse_attention", "xla")])
+def test_an_amd_gpu_reads_indexed_keys_without_a_cuda_work_list(choice, fallback):
+    """A cache or selection that fits CUDA tiles still needs a gather on a non-CUDA target."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels.lowered import operations
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kv_cache import KVCache
+    from dew.nn.mixer_base import MixerContext
+    from dew.nn.mixers.attention import CausalSelfAttention
+
+    if choice == "paged_decode":
+        context = MixerContext(emb_features=16, num_heads=2, num_kv_heads=1, head_dim=64, max_seq_len=64,
+                               dtype=jnp.bfloat16, kv_cache=KVCache(page_size=16), qk_norm=False)
+        layer = CausalSelfAttention(context, nope=True)
+        token = jax.ShapeDtypeStruct((1, 1, 16), jnp.bfloat16)
+        call = MixerCall(decode=True)
+        variables = jax.eval_shape(lambda x: layer.init(jax.random.key(0), x, call), token)
+        step = jax.jit(lambda p, x: layer.apply(p, x, call, mutable=["cache"]))
+        args = variables, token
+    else:
+        from test_sparse_attention import selection_arms, selection_draw
+
+        sparse, _ = selection_arms(2, rope=32)
+        step = jax.jit(sparse)
+        args = selection_draw(2, 2, dtype=jnp.bfloat16, rank=32, rope=32)(0)
+
+    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
+    with jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)):
+        with generation.routes() as routes:
+            lowered = step.trace(*args).lower(lowering_platforms=("rocm",))
+        assert [r.kernel for r in routes if r.choice == choice] == [fallback]
+        assert "stablehlo.gather" in operations(lowered)
+        with generation.chosen(**{choice: "template"}), pytest.raises(KernelRefused) as refused:
+            step.trace(*args)
+    # Read the rest on a CUDA target. Reporting the gfx call must not trace a CUDA tile plan.
+    with generation.assumed("sm90"), jax.no_tracing():
+        assert [reason.code for reason in refused.value.refusals] == ["capability"]
+    if choice == "sparse_attention":
+        # Conversely, an otherwise CUDA-capable call refused for its dtype does not plan on the CPU that
+        # reads its remaining reasons, or acquire the CPU's capability refusal.
+        mixed = (args[0].astype(jnp.float32), *args[1:])
+        with (generation.assumed("sm80"), generation.chosen(sparse_attention="template"),
+              pytest.raises(KernelRefused) as refused):
+            step.trace(*mixed)
+        with jax.default_device(jax.devices("cpu")[0]), jax.no_tracing():
+            reasons = {reason.code for reason in refused.value.refusals}
+        assert "dtype" in reasons and not reasons.intersection({"capability", "tiles"})
+
+
 @pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])
 def test_a_named_mainloop_runs_or_is_refused(named):
     """`generation.chosen(attention_mainloop=...)` is honoured on every template pass (bible §6): on a CPU
