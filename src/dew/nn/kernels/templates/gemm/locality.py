@@ -314,17 +314,6 @@ def needs_whole_axes(hooks):
     return False
 
 
-def unbound(hooks):
-    """`hooks` each its whole program where a launch bound it to a fragment (`bound`): a launch's
-    capability beside its hooks' locality judged as it is (`grouped_quantized`'s `lacks_hook_span`)."""
-    def whole(hook):
-        rule = _program(hook)
-        return rule.function if isinstance(rule, RowProgram) else (
-            rule.row.function if isinstance(rule, DenseProgram) else hook)
-
-    return dataclasses.replace(hooks, prologue=whole(hooks.prologue), epilogue=whole(hooks.epilogue))
-
-
 def dense_needs(hooks):
     from .quantized import QuantizedRows
     return any(isinstance(p, QuantizedRows) or (isinstance(p, DenseProgram) and p.row.cell is None)
@@ -366,9 +355,11 @@ def _codec(hook):
     from .hooks import _unsqueezed
     from .quantized import BlockCodec
 
-    source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    if isinstance(source, functools.partial) and source.func is _unsqueezed:
-        source = source.args[0]  # its squeezed sides given back, its encode the codec's
+    source = hook
+    while isinstance(source, tuning.Prepared) or (isinstance(source, functools.partial)
+                                                  and source.func is _unsqueezed):
+        # Its preparation and its squeezed sides given back, in either order: its encode the codec's.
+        source = source.source if isinstance(source, tuning.Prepared) else source.args[0]
     return source if isinstance(source, BlockCodec) and source.block > 1 else None
 
 
@@ -530,8 +521,9 @@ def _row_invariant(value, axis: int, producers: dict, known: dict) -> bool:
         return True
     if isinstance(value, core.Literal):
         # Compared by their bits: -0.0 and 0.0 are distinct values an entrywise program tells apart.
-        entries = np.ascontiguousarray(value.val)
-        bits = entries.view(np.dtype(f'u{entries.dtype.itemsize}'))
+        entries = np.asarray(value.val)
+        bits = np.frombuffer(np.ascontiguousarray(entries).tobytes(), np.uint8).reshape(
+            *entries.shape, entries.dtype.itemsize)
         return bool(np.all(bits == bits.take([0], axis=axis)))
     if (value, axis) not in known:
         known[value, axis] = _produced_invariant(producers.get(value), axis, producers, known)
