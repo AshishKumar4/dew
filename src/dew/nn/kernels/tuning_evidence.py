@@ -172,10 +172,10 @@ def admission(op, bucket, own) -> Admission:
     hold = recipes is not None and (assumed is None or not assumed.interpreted) and (
         generation.gpu_target() == recipes.target)
     for config in bucket.autotuning_configs:
-        if op.pinnable(own, config):
+        if op.pinnable(own, op.completed(own, config)):
             closed = candidate(op, bucket, config)
             digest = digests[config] = fingerprint(closed)
             if (hold and recipes is not None and digest not in recipes.graphs
                     and not _captures_tracer(closed.jaxpr)):
                 recipes.graphs[digest] = closed
-    return Admission(digests, bucket.heuristics_config)
+    return Admission(digests, op.tuning_config(bucket.heuristics_config))
