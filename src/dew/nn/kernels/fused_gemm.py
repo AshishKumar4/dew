@@ -385,11 +385,11 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def weighed(call):
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
-        # (`resident`) and the forms it compiles its hooks' special functions in
+        # (`hooked_resident`) and the forms it compiles its hooks' special functions in
         # (`special_forms`), where `analysis` collects the region.
         with grouped_matmul.weighed() as hooked:
             value = call()
-        return value, resident(hooked, unhooked), special_forms(hooked)
+        return value, hooked_resident(hooked, unhooked), special_forms(hooked)
 
     def unhooked():
         # The bare product's call as its unfused path makes it, weighed and its routes no program's; one the
@@ -1018,8 +1018,8 @@ def _unchecked(on_tiles: bool):
     return jax_config._check_vma(new_val=False) if on_tiles else contextlib.nullcontext()
 
 
-def resident(hooked: Sequence[tuple[base.Call, str]],
-             unhooked: Callable[[], Sequence[tuple[base.Call, str]]]) -> bool:
+def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
+                    unhooked: Callable[[], Sequence[tuple[base.Call, str]]]) -> bool:
     """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
     them, each the last call `grouped_matmul.weighed` collected, `unhooked`'s weighed only where
     `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
