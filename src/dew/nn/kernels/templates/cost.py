@@ -47,6 +47,13 @@ def stored(*arrays) -> int:
 
 
 @dataclasses.dataclass(frozen=True)
+class SegmentSteps:
+    """Actual steps of each segment, summed over all roles and programs (not per-role shares)."""
+
+    counts: tuple[int, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class Stated:
     """What a launch states of its cost beside its kernel's emission, which counts the rest
     (`emission.costed`): the steps of its walks, every consumer's over the call's batch and heads (`steps`,
@@ -72,11 +79,18 @@ class Stated:
     longest: float | None = None
     tiles: float | None = None
     issued: float | None = None
-    segments: tuple[float, ...] | None = None
+    segments: tuple[float, ...] | SegmentSteps | None = None
     bounded: bool = False
     """Whether its `steps` are the most its data takes, not its count (a grouped GEMM's walk, whose groups'
     sizes are data, `gemm.pricing.walked_tiles`): its call declares its stated work a bound's
     (`instrumentation.BOUNDED`, `emission.costed`), Dew's FLOP count then an upper bound's (row 14274)."""
+
+    @property
+    def segment_shares(self) -> tuple[float, ...] | None:
+        """Weights for issue and endpoints. Only `SegmentSteps` also constrains the aggregate reads."""
+        if isinstance(self.segments, SegmentSteps):
+            return tuple(count / self.steps for count in self.segments.counts) if self.steps else None
+        return self.segments
 
 
 @dataclasses.dataclass(frozen=True)
