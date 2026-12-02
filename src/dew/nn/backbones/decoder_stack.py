@@ -43,7 +43,7 @@ from ..host_memory import fetched, fetched_at, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
-from ..kv_cache import cache_at_layer, cache_from_layer
+from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..residuals import RESIDUALS, with_gathered
 from ..sharding import (
@@ -360,6 +360,20 @@ class Loop:
     gathered: bool = False
     exit_at: Literal["coda", "block"] = "coda"
     exit_by: Literal["token", "row"] = "token"
+    blocks: tuple[tuple[int, int], ...] | None = None
+    """Several blocks in place of `layers`, each [first, end) and in order, each run `steps` times
+    before the layers after it run once, the next block's first pass reading the last pass's state of the
+    one before (`schedule`): fastino GLiDE's `midloop` blocks. One block is `layers`'s; the two together
+    are refused. Its passes keep no decode cache (`looping.pass_entries` keeps one block's) and exit at the
+    last pass alone, and its blocks take no message bank, implicit step, cut or gathered copy, each of
+    which is one block's."""
+    euler: bool = False
+    """Damped Euler passes: every pass, the first among them, moves the block's state toward its output by
+    a pass's share, `x + (block(x) - x) / steps` in at least fp32 and cast back to the state's dtype
+    (`looping.damped`, fastino GLiDE's recurrence, glide/recurrent.py `_lerp`); a loop of one pass is
+    the plain traversal. Each pass reads the state as it is: no step norm, reinjection, implicit step or
+    messages, and it exits at its last pass alone (which state an earlier pass would exit with, its
+    block's output or its moved state, is none's)."""
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
                                          "exits", "gathered")
@@ -370,10 +384,57 @@ class Loop:
     (`dew.training.startup.computation_differs`)."""
 
     @property
+    def counted_per_call(self) -> bool:
+        """Whether a count of passes given per call runs it (`looping.run_loop`'s `passes`): not where it
+        chooses its passes itself (a shared cache, an exit threshold), moves its state by a share of its
+        steps (`euler`) or repeats several blocks (`blocks`)."""
+        return not (self.shared_cache or self.exit_threshold is not None or self.euler
+                    or self.blocks is not None)
+
+    def schedule(self, num_layers: int) -> tuple[tuple[int, int], ...]:
+        """The blocks the loop repeats over a stack of `num_layers` layers, in order: its `blocks`, or its
+        one block (`layers`, the whole stack where None)."""
+        return self.blocks if self.blocks is not None else (self.layers or (0, num_layers),)
+
+    def span(self, num_layers: int) -> tuple[int, int]:
+        """The loop's one block over a stack of `num_layers` layers (`layers`, the whole stack where None),
+        refused where it repeats several (`blocks`): what reads a loop as one block reads none of them."""
+        if self.blocks is not None:
+            raise ValueError(f"this reads a loop's one block, and the loop repeats {len(self.blocks)} "
+                             f"({self.blocks})")
+        return self.layers or (0, num_layers)
+
+    @property
     def exiting(self) -> bool:
         """Whether every pass leaves through the coda and the final norm as the last does: under an exit
         gate, which weighs each, or `exits`."""
         return self.exit_gate or self.exits
+
+    def _check_blocks(self) -> None:
+        """Normalize `blocks` (a single block is `layers`'s) and refuse what several cannot hold."""
+        if self.layers is not None:
+            raise ValueError("a loop's block is `layers` or its blocks are `blocks`, not both")
+        blocks = tuple((int(first), int(end)) for first, end in self.blocks or ())
+        if not blocks:
+            raise ValueError("a loop's blocks hold at least one; a loop of none is no loop")
+        following = 0
+        for first, end in blocks:
+            if not following <= first < end:
+                raise ValueError(f"a loop's blocks each hold a layer and follow one another in order, got "
+                                 f"{blocks}")
+            following = end
+        if len(blocks) == 1:
+            object.__setattr__(self, "blocks", None)
+            object.__setattr__(self, "layers", blocks[0])
+            return
+        object.__setattr__(self, "blocks", blocks)
+        held = {"exits": self.exiting, "messages": self.messages is not None, "implicit": self.implicit,
+                "backprop_steps": self.backprop_steps is not None, "shared_cache": self.shared_cache,
+                "gathered": self.gathered}
+        if any(held.values()):
+            raise ValueError(f"a loop over several blocks exits at its last pass, keeps no shared cache, "
+                             f"passes no messages and takes no implicit step, cut or gathered copy, each of "
+                             f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
     def __post_init__(self):
         if self.steps < 1:
@@ -404,6 +465,12 @@ class Loop:
         if self.messages is not None and self.layers is not None and self.layers[0] == self.layers[1]:
             raise ValueError(f"a loop passing messages banks its block's summaries, and the block "
                              f"{self.layers} holds no layer")
+        if self.blocks is not None:
+            self._check_blocks()
+        if self.euler and (self.step_norm or self.reinject or self.implicit or self.messages is not None
+                           or self.exiting):
+            raise ValueError("an Euler loop moves the state each pass reads as it is, and exits at its last "
+                             "pass alone: it takes no step_norm, reinject, implicit, messages or exits")
         if self.exit_threshold is not None and (not self.exit_gate or not 0 < self.exit_threshold <= 1):
             raise ValueError("an exit threshold is a cumulative probability in (0, 1] over the passes the "
                              f"exit gate weighs, got {self.exit_threshold} with exit_gate={self.exit_gate}")
@@ -635,11 +702,13 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     # cache into a second bank, 4 MiB a gated delta net layer at Qwen3.5's widths, and the donated cache
     # never stepped where it lies (row 14219).
     carried = decode and run.is_mutable_collection('cache') and bool(run.variables.get('cache'))
+    # A regrouped call's rows (a beam's parents), each layer gathering its own slice as it steps.
+    parents = regrouped_rows(run.path) if carried else None
 
     policy = _rows_recomputed(remat)
 
     def scanned(layer, carry, index, *, store=store, step=step, rows=rows, inputs=inputs,
-                policy=policy, quantized=quantized, experts=experts, carried=carried):
+                policy=policy, quantized=quantized, experts=experts, carried=carried, parents=parents):
         # The iteration's per-layer input, its layers along axis 2.
         per_layer_input = jax.tree.map(
             lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, axis=2, keepdims=False), inputs)
@@ -651,7 +720,8 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
             # The collections the mapping hands its functions, the run's cache alone.
             bank = {'cache': layer.variables['cache']}
             layered = nn.map_variables(layered, 'cache', init=False, mutable=True,
-                                       trans_in_fn=functools.partial(cache_at_layer, layer=index),
+                                       trans_in_fn=functools.partial(cache_at_layer, layer=index,
+                                                                     rows=parents),
                                        trans_out_fn=functools.partial(cache_from_layer, bank, layer=index))
         if experts:
             layered = nn.map_variables(layered, (BANKED_EXPERTS,), init=False, mutable=False,
@@ -820,7 +890,6 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                             "reading its layers one at a time from banks or the host reads none: run the "
                             "loop's layers resident")
 
-
     def read_only(run: DecoderBlock) -> list[str]:
         """List the collections a run reads and does not write.
 
@@ -878,7 +947,8 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
             x, changed, following = _prefetched_run(
                 banks, staged, state, cached, x, inputs, layer, count,
                 following=functools.partial(first_of, index + 1),
-                reader=run.variables.get('streaming', {}).get('bank'), in_place=in_place)
+                reader=run.variables.get('streaming', {}).get('bank'), in_place=in_place,
+                parents=None if cached is None else regrouped_rows(run.path))
         staged = following
         for collection, tree in changed.items():
             for name, value in tree.items():
@@ -934,7 +1004,7 @@ def _opened(run: DecoderBlock, spec: LayerSpec, probed: list[tuple[LayerSpec, li
 
 
 def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *, following, reader=None,
-                    in_place=None):
+                    in_place=None, parents=None):
     """Run `count` layers under `jax.lax.scan`, read one layer at a time.
 
     `primed` is layer 0's read-only variables, already on the device. Iteration
@@ -949,7 +1019,8 @@ def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *
     leaf as its slice, written back; a cache the layers create comes out stacked
     like `state`. `in_place` holds the variables each layer reads where they
     lie in device memory (`_apart`), handed to every iteration whole with its
-    index rather than staged.
+    index rather than staged. `parents`, a regrouped call's rows, each layer's
+    cache gathers its own (`cache_at_layer`).
     """
     in_place = in_place or {}
     def body(carry, index):
@@ -957,7 +1028,7 @@ def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *
         staged = fetched_at(banks, index + 1) if reader is None else reader.fetch(index + 1, hidden)
         per_layer_slice = None if inputs is None else inputs.layer(index)
         hidden, changed = layer(_with(current, in_place, index), _layer_slice(state, index),
-                                None if held is None else cache_at_layer(held, index),
+                                None if held is None else cache_at_layer(held, index, parents),
                                 hidden, per_layer_slice)
         if held is not None:
             held = cache_from_layer(held, changed.pop('cache'), index)
@@ -967,7 +1038,7 @@ def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *
     last = count - 1
     staged = following(x)
     x, changed = layer(_with(current, in_place, last), _layer_slice(state, last),
-                       None if cache is None else cache_at_layer(cache, last), x,
+                       None if cache is None else cache_at_layer(cache, last, parents), x,
                        None if inputs is None else inputs.layer(last))
     if cache is not None:
         cache = cache_from_layer(cache, changed.pop('cache'), last)

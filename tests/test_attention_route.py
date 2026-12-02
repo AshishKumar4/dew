@@ -52,6 +52,88 @@ from dew.nn.kernels.templates import attention as template, attention_route
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import Numerics
 
+
+@pytest.mark.parametrize(("device", "dense_route", "decode_route"), [
+    (("gfx942", "rocm", "gfx942"), 'template', 'xla'),
+    (("gfx942", "gpu", "gfx942"), 'template', 'xla'),
+    (("Intel GPU Max", "oneapi", None), 'xla', 'xla'),
+    (("unidentified GPU", "gpu", None), 'template', 'xla'),
+    (("NVIDIA T4", "gpu", "7.5"), 'template', 'template'),
+    (("NVIDIA H100", "gpu", "9.0"), 'template', 'decode'),
+])
+def test_cuda_attention_pins_require_the_placed_cuda_architecture(device, dense_route, decode_route):
+    from dew.nn.attention_kernels import DECODE
+    from dew.nn.kernels.selection import KernelRefused, select
+
+    kind, platform, cc = device
+    mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
+        kind, None, platform, cc))
+    dense = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    query = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with jax.sharding.use_abstract_mesh(mesh):
+        assert attention.resolve_implementation('auto', dense, dense).kernel == dense_route
+        assert attention.resolve_implementation('auto', query, dense, key_value_seq_lengths=lengths
+                                                ).kernel == decode_route
+        case = attention.attention_case(query, dense, key_value_seq_lengths=lengths)
+        for name in ('cudnn', 'triton'):
+            if decode_route == 'decode':
+                assert attention.resolve_implementation(name, dense, dense).kernel == name
+            else:
+                with pytest.raises(KernelRefused) as exc:
+                    attention.resolve_implementation(name, dense, dense)
+                assert exc.value.first.code in ('backend', 'capability')
+        # The context's decode pin only applies to the DECODE op. Check that op itself,
+        # even on oneAPI where the public attention call already chose ordinary XLA.
+        with generation.chosen(decode='decode'):
+            if decode_route == 'decode':
+                assert select(DECODE, case).kernel == 'decode'
+            else:
+                with pytest.raises(KernelRefused) as exc:
+                    select(DECODE, case)
+                assert exc.value.first.code == 'capability'
+
+
+def test_an_explicit_abstract_gfx_target_does_not_inherit_its_outer_cuda_mesh():
+    from jax.experimental.pallas import triton
+
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.selection import KernelRefused
+
+    gpu, = generation.compile_only_gpus('sm90', multiprocessors=114)
+    cuda_mesh = Mesh(np.array([gpu]), ('x',))
+    gfx_mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
+        'gfx942', None, 'gpu', 'gfx942'))
+    q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
+    kv = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    @jax.jit
+    def decode(q, k, v, lengths):
+        return scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths)
+
+    def has_decode_kernel(platform):
+        lowered = decode.trace(q, kv, kv, lengths).lower(lowering_platforms=(platform,))
+        return any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered))
+
+    with jax.set_mesh(cuda_mesh):
+        assert has_decode_kernel('cuda')
+        with jax.sharding.use_abstract_mesh(gfx_mesh):
+            with pytest.raises(KernelRefused) as exc:
+                attention.resolve_implementation('cudnn', kv, kv)
+            assert exc.value.first.code == 'capability'
+            assert not has_decode_kernel('rocm')
+            assert generation.device_memory() is None  # No local allocator for the target.
+        # With no target metadata JAX uses the default device. The outer topology still
+        # enumerates its physical devices, but cannot supply a CUDA decision for this scope.
+        with (jax.default_device(jax.local_devices(backend='cpu')[0]),
+              jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ('x',)))):
+            assert generation.placed_devices() == [gpu]
+            assert generation.device_generation() == 'cpu' and not generation.cuda_at_least(8, 0)
+        assert generation.gpu_target().multiprocessors == 114
+        assert has_decode_kernel('cuda')
+
+
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
 MESH_TENSOR, MESH_HEADS = 4, 8
 """The tensor shards of the per-shard test's mesh, beside its `ROWS` data shards, and its query heads: two on
@@ -977,6 +1059,66 @@ def test_a_narrowed_calls_forward_mode_reads_its_operands_as_its_forward_does(na
     np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.zeros((1, 1, 1, width), np.float32))
 
 
+def test_a_portable_h100_call_never_prepares_native_attention(monkeypatch):
+    """A forced portable FP32 primal and pullback must work without forming Mosaic operand parts,
+    probing decode, or fitting Triton. A portable oracle on this host needs no native compiler."""
+    from dew.nn.kernels.templates import attention_decode, attention_mosaic, attention_triton
+
+    def unselected(*args, **kwargs):
+        pytest.fail("prepared an unselected attention mainloop")
+
+    candidates = ((attention_mosaic, ("_forward_call", "_backward_call")), (attention_decode, ("serves",)),
+                  (attention_triton, ("unfitted", "backward_unfitted")))
+    for module, names in candidates:
+        for name in names:
+            monkeypatch.setattr(module, name, unselected)
+    q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.float32)
+    k = jax.ShapeDtypeStruct((1, 64, 1, 64), jnp.float32)
+    spans = template.spans(1, 64, 1)
+
+    def call(q, k, v):
+        return attention_route.attend(q, k, v, spans).sum()
+
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="portable"),
+          generation.routes() as seen):
+        jax.jit(call).trace(q, k, k)
+        jax.jit(jax.grad(call, argnums=(0, 1, 2))).trace(q, k, k)
+    assert [r.kernel for r in seen if r.choice == "attention_mainloop"] == ["portable"] * 3
+
+def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
+    """Mosaic takes the key prologue outside its launch. Its two user-visible hook calls prepare the
+    operands of the forward and backward, not separately for feasibility, certification and execution."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_mosaic
+
+    q = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 128, 1, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    pin = attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma")
+    prepared = []
+
+    def key_prologue(tile, places):
+        # A prologue first taken during emission would observe its own already-published route.
+        prepared.append(tuple(r.kernel for r in routes if r.choice == "attention_mainloop"))
+        return -tile
+
+    hooks = template.Hooks(key=Hook(key_prologue))
+    config = attention_route._Config(scale=None, natural=False, accurate=False, operand_dtypes=None)
+
+    def both(q, k, v):
+        out, *saved = attention_route._forward(q, k, v, spans, hooks, config, residuals=True)
+        return attention_route.backward(q, k, v, spans, hooks, jnp.ones_like(out), residuals=tuple(saved)).key
+
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"),
+          tuning.pinned({attention_mosaic.MosaicForward: pin}), tuning.seen() as observed,
+          generation.routes() as routes):
+        jax.make_jaxpr(both)(q, k, k)
+        forward, backward = observed
+        assert forward.config == forward.op.completed(forward.arguments, pin)
+    assert isinstance(backward.op, attention_mosaic.MosaicBackward)
+    assert prepared == [(), ("mosaic",)]
+
+
 def test_the_template_reports_the_mainloop_each_pass_runs():
     """A template call reports the mainloop its forward and its backward run (`generation.route`,
     'attention_mainloop'), one route a pass, which the kernel report reads (bible §6); which mainloop runs
@@ -986,6 +1128,83 @@ def test_the_template_reports_the_mainloop_each_pass_runs():
         with generation.routes() as found:
             jax.jit(pulled("template", CASES["causal"])).trace(query, key, value, sinks, dout)
     assert len([route for route in found if route.choice == "attention_mainloop"]) == 2
+
+
+
+def test_an_amd_gpu_lowers_dense_attention_without_cuda_mainloops():
+    """The gfx target gets actual portable forward and backward products, not a CUDA custom call."""
+    from dew.nn.kernels.lowered import custom_calls, operations
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.telemetry.instrumentation import custom_call_kind
+
+    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
+    mesh = jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)
+    rows = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+
+    def loss(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True).astype(jnp.float32).sum()
+
+    step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+    with jax.sharding.use_abstract_mesh(mesh):
+        with generation.routes() as routes:
+            lowered = step.trace(rows, rows, rows).lower(lowering_platforms=("rocm",))
+        assert [r.kernel for r in routes if r.choice == "attention_mainloop"] == ["portable", "portable"]
+        assert "stablehlo.dot_general" in operations(lowered)
+        assert not any(custom_call_kind(c.target) in ("mosaic_gpu", "triton") for c in custom_calls(lowered))
+        for name in ("mosaic", "triton"):
+            with generation.chosen(attention_mainloop=name), pytest.raises(KernelRefused) as refused:
+                step.trace(rows, rows, rows)
+            assert refused.value.kernel == name
+
+
+
+@pytest.mark.parametrize("choice, fallback", [("paged_decode", "gathered"), ("sparse_attention", "xla")])
+def test_an_amd_gpu_reads_indexed_keys_without_a_cuda_work_list(choice, fallback):
+    """A cache or selection that fits CUDA tiles still needs a gather on a non-CUDA target."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels.lowered import operations
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kv_cache import KVCache
+    from dew.nn.mixer_base import MixerContext
+    from dew.nn.mixers.attention import CausalSelfAttention
+
+    if choice == "paged_decode":
+        context = MixerContext(emb_features=16, num_heads=2, num_kv_heads=1, head_dim=64, max_seq_len=64,
+                               dtype=jnp.bfloat16, kv_cache=KVCache(page_size=16), qk_norm=False)
+        layer = CausalSelfAttention(context, nope=True)
+        token = jax.ShapeDtypeStruct((1, 1, 16), jnp.bfloat16)
+        call = MixerCall(decode=True)
+        variables = jax.eval_shape(lambda x: layer.init(jax.random.key(0), x, call), token)
+        step = jax.jit(lambda p, x: layer.apply(p, x, call, mutable=["cache"]))
+        args = variables, token
+    else:
+        from test_sparse_attention import selection_arms, selection_draw
+
+        sparse, _ = selection_arms(2, rope=32)
+        step = jax.jit(sparse)
+        args = selection_draw(2, 2, dtype=jnp.bfloat16, rank=32, rope=32)(0)
+
+    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
+    with jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)):
+        with generation.routes() as routes:
+            lowered = step.trace(*args).lower(lowering_platforms=("rocm",))
+        assert [r.kernel for r in routes if r.choice == choice] == [fallback]
+        assert "stablehlo.gather" in operations(lowered)
+        with generation.chosen(**{choice: "template"}), pytest.raises(KernelRefused) as refused:
+            step.trace(*args)
+    # Read the rest on a CUDA target. Reporting the gfx call must not trace a CUDA tile plan.
+    with generation.assumed("sm90"), jax.no_tracing():
+        assert [reason.code for reason in refused.value.refusals] == ["capability"]
+    if choice == "sparse_attention":
+        # Conversely, an otherwise CUDA-capable call refused for its dtype does not plan on the CPU that
+        # reads its remaining reasons, or acquire the CPU's capability refusal.
+        mixed = (args[0].astype(jnp.float32), *args[1:])
+        with (generation.assumed("sm80"), generation.chosen(sparse_attention="template"),
+              pytest.raises(KernelRefused) as refused):
+            step.trace(*mixed)
+        with jax.default_device(jax.devices("cpu")[0]), jax.no_tracing():
+            reasons = {reason.code for reason in refused.value.refusals}
+        assert "dtype" in reasons and not reasons.intersection({"capability", "tiles"})
 
 
 @pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])
@@ -1281,20 +1500,12 @@ def test_flash_inference_infers_on_flashattention_and_trains_on_the_template():
 
 
 @pytest.mark.usefixtures("without_deterministic_ops")
-@pytest.mark.parametrize(("rows", "tokens", "width", "causal", "infers"), [
-    (1, 4096, 64, True, "flash"), (2, 8192, 256, False, "flash"), (1, 4096, 128, False, "cudnn"),
-    (2, 8192, 128, True, "cudnn")], ids=["1x4096-d64-causal", "2x8192-d256-full", "1x4096-d128-full",
-                                         "2x8192-d128-causal"])
-def test_an_rtx_pro_6000s_bf16_call_trains_on_the_template_and_infers_on_its_fastest_qualified_forward(
-        rows, tokens, width, causal, infers):
-    """A bf16 call an RTX PRO 6000's receipts timed (32 query heads over 8, M-NA-39b-g4's pairs), through the
-    default route, as a user's process runs it (no deterministic ops, which FlashAttention's backward
-    refuses): differentiated, the template's kernels alone, forward and derivatives, every reference's
-    training failing check 1 or not compiling there; undifferentiated, the fastest qualified forward alone,
-    FlashAttention-2's at widths 64 and 256 and cuDNN's at 128, where this host lowers it for the target, else
-    its program refused as it lowers, named (`selection.Unlowerable`). The cell sent the 1 x 4096 d64 causal
-    call's training to FlashAttention-2, took none of the others, and then sent every width's inference to
-    FlashAttention-2, cuDNN's measured faster at 128."""
+@pytest.mark.parametrize(("rows", "tokens", "width", "causal"), [
+    (1, 4096, 64, True), (2, 8192, 256, False), (1, 4096, 128, False), (2, 8192, 128, True)])
+def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback(rows, tokens, width, causal):
+    """Default dispatch on a measured G4 cell must emit the receipt's qualified program, not merely
+    report its name. An inference-only vendor's receipt never qualifies that vendor's backward. Where
+    the target's program cannot lower on this host, report that vendor rather than substituting one."""
     from dew.nn import attention_kernels
     from dew.nn.kernels import selection
 
@@ -1305,15 +1516,20 @@ def test_an_rtx_pro_6000s_bf16_call_trains_on_the_template_and_infers_on_its_fas
         return scaled_dot_product_attention(query, key, value, causal=causal)
 
     with generation.assumed("sm120"):
-        trained = _launches(jax.grad(lambda *x: jnp.sum(call(*x).astype(jnp.float32)), argnums=(0, 1, 2)),
-                            query, key, key)
-        if attention_kernels.unlowered(infers) is None:
-            assert _launches(call, query, key, key) == {infers}
-        else:
-            with pytest.raises(selection.Unlowerable) as refused:
-                jax.jit(call).trace(query, key, key).lower(lowering_platforms=("cuda",))
-            assert refused.value.kernel == infers
-    assert trained == {"template"}, trained
+        receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
+        # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
+        # case the template must compute all gradients; a reported split is not proof that it did.
+        implementation = receipt.kernel.name
+        primal = implementation.removesuffix("_inference")
+        backward = "template" if primal != implementation else implementation
+        grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
+        for fn, qualified in ((call, primal), (grad, backward)):
+            if attention_kernels.unlowered(qualified) is None:
+                assert _launches(fn, query, key, key) == (set() if qualified == "xla" else {qualified})
+            else:
+                with pytest.raises(selection.Unlowerable) as refused:
+                    jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
+                assert refused.value.kernel == qualified
 
 
 def test_flash_inference_takes_a_call_under_deterministic_ops_that_flash_refuses(monkeypatch):

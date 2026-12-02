@@ -185,7 +185,88 @@ def _stray(mesh, directory) -> bool:
     return False
 
 
-MODES = {"stage_save": mode_stage_save}
+def mode_pending_local(args) -> dict:
+    """An array split over a tensor axis and copied over a data axis, and a typed key placed alike, on a
+    2 x 2 mesh each of whose processes holds one diagonal (process 0 one tensor index on the first data
+    row, the other on the second), saved asynchronously as the local tier writes (`SubmeshArrays` of no
+    primary host and no replica id: each index a process holds once, `held_slices`), its write held from
+    landing: while it is held, how many arrays of the save's placement remain on this process's devices
+    once the save has returned and the arrays it was handed are dropped; then, the write landed, whether
+    each shard this process holds reads back as written, the key under its own implementation (row 12132:
+    the held write kept every array it was handed on the devices until it landed)."""
+    import asyncio
+    import threading
+
+    import jax
+    import numpy as np
+    import orbax.checkpoint as ocp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from orbax.checkpoint._src.serialization import jax_array_handlers as handlers
+    from orbax.checkpoint.options import MultiprocessingOptions
+
+    from dew.checkpoints import _handler
+    from dew.checkpoints.submesh import SubmeshArrays, omitted_replicas
+
+    own = [sorted((device for device in jax.devices() if device.process_index == rank), key=lambda d: d.id)
+           for rank in range(2)]
+    grid = np.asarray([[own[0][0], own[1][0]], [own[1][1], own[0][1]]], dtype=object)
+    placed = NamedSharding(Mesh(grid, ("data", "tensor")), P(None, "tensor"))
+    values = np.arange(8, dtype=np.float32).reshape(2, 4)
+    me = jax.process_index()
+    multiprocessing = MultiprocessingOptions(primary_host=me, active_processes={me},
+                                             barrier_sync_key_prefix=f"pending{me}")
+    registry = ocp.type_handlers.create_type_handler_registry(
+        (jax.Array, SubmeshArrays(primary_host=None, replica_id=None, use_replica_parallel=False)))
+    handler = _handler(multiprocessing_options=multiprocessing, type_handler_registry=registry)
+    # The write of the held slices, Orbax's, held until it is let land.
+    reached, landing = threading.Event(), threading.Event()
+    write = handlers._async_serialize_replica_slices
+
+    async def held(*arguments, **keywords):
+        reached.set()
+        await asyncio.to_thread(landing.wait)
+        return await write(*arguments, **keywords)
+
+    def ours() -> int:
+        # The arrays of the save's placement on this process's devices, whoever holds them.
+        return sum(1 for array in jax.live_arrays() if array.sharding == placed)
+
+    path = f"{args.local_dir}/pending-{me}"
+    handlers._async_serialize_replica_slices = held
+    try:
+        with ocp.AsyncCheckpointer(handler, multiprocessing_options=multiprocessing) as checkpointer:
+            # A key's words placed as the array, each process its own shards, typed by its implementation.
+            source = jax.random.split(jax.random.key(7), 8)
+            words = np.asarray(jax.random.key_data(source))
+            words = words.reshape(2, 4, *words.shape[1:])
+            tree = {"x": jax.make_array_from_callback(values.shape, placed, lambda index: values[index]),
+                    "key": jax.random.wrap_key_data(jax.make_array_from_callback(
+                        words.shape, placed, lambda index: words[index]), impl=jax.random.key_impl(source))}
+            impl = str(jax.random.key_impl(tree["key"]))
+            indexed = [omitted_replicas(leaf) for leaf in tree.values()]
+            before = ours()
+            checkpointer.save(path, args=ocp.args.PyTreeSave(tree))
+            pending = reached.wait(timeout=120) and not landing.is_set()
+            del tree
+            remaining = ours()
+            landing.set()
+            checkpointer.wait_until_finished()
+    finally:
+        handlers._async_serialize_replica_slices = write
+    with ocp.Checkpointer(handler, multiprocessing_options=multiprocessing) as checkpointer:
+        restored = checkpointer.restore(path, args=ocp.args.PyTreeRestore(restore_args={
+            "x": ocp.ArrayRestoreArgs(sharding=placed, global_shape=values.shape, dtype=np.float32),
+            "key": ocp.ArrayRestoreArgs(sharding=placed)}))
+    key = restored["key"]
+    return {"indexed": indexed, "pending": pending, "before": before, "remaining": remaining,
+            "held": all(np.array_equal(np.asarray(shard.data), values[shard.index])
+                        for shard in restored["x"].addressable_shards),
+            "key_impl": str(jax.random.key_impl(key)) == impl,
+            "key_held": all(np.array_equal(np.asarray(shard.data), words[shard.index])
+                            for shard in jax.random.key_data(key).addressable_shards)}
+
+
+MODES = {"stage_save": mode_stage_save, "pending_local": mode_pending_local}
 
 
 if __name__ == "__main__":

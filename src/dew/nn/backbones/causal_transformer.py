@@ -58,7 +58,7 @@ from dew.nn.dense import Dense, pre_call_capture
 from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
-from ..attention_residuals import AttentionResiduals, DepthAttention
+from ..attention_residuals import AttentionResiduals
 from ..block_draft import BlockDrafter, MarkovBlockDraft
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass
@@ -327,6 +327,11 @@ class CausalTransformer(LinearProducts):
     """A vocabulary bias added in fp32 after a tied or untied head's product, as
     Phi's, GPT-J's and ModernBERT's decoders add one (`output_table`'s `bias`)."""
     tie_embeddings: bool = True
+    vocab_head: bool = True
+    """Whether the decoder keeps its vocabulary head: none (False) is a backbone its release reads by a
+    readout of its own (fastino GLiDE's, `dew.decision.glide_source`), whose checkpoint stores no `lm_head`;
+    its call returns its final states, as a bare transformers model returns its last hidden state, and
+    nothing that scores the vocabulary (`logits_from_hidden`) reads it."""
     output_vocab: int | None = None
     """The head's logits' width where it is narrower than the table's rows (`vocab_size`): the head
     keeps every row as stored and scores the first `output_vocab` alone (`logits_width`). Inkling 2's
@@ -387,8 +392,9 @@ class CausalTransformer(LinearProducts):
     hyper_connections: HyperConnections | None = None  # mHC's stack of residual streams; None disables
     attention_residuals: AttentionResiduals | None = None
     """Kimi K3's attention residuals (`dew.nn.attention_residuals`): a softmax
-    over finished blocks of layers that replaces the running residual. None
-    disables them."""
+    over finished blocks of layers that replaces the running residual, or
+    DeepCrossAttention's rectified reads of every layer's output
+    (`AttentionResiduals.deep_cross`). None disables them."""
     engram: Engram | None = None
     """DeepSeek-V4.1's n-gram lookups or Qwen4-Exp's per-layer embedding (`dew.nn.engram`) before each named
     layer's attention, over the compressed vocabulary `constants` holds (`engram_hashes/token_map`)."""
@@ -545,7 +551,9 @@ class CausalTransformer(LinearProducts):
             mixer=kind.mixer,
             mixer_conv=kind.mixer_conv,
             feedforward_conv=kind.feedforward_conv,
-            depth_sites=kind.depth_sites)
+            # DCA's query, key and value each read the depth through a site of their own.
+            depth_sites=kind.depth_sites or (self.attention_residuals is not None
+                                             and self.attention_residuals.query_fed))
 
     def _kind_rotary(self, kind: LayerKind) -> float | None:
         """The fraction of a kind's head its rotary turns, None for all of
@@ -739,7 +747,7 @@ class CausalTransformer(LinearProducts):
         if self.embedding_features is not None:
             sites['project_in'] = (self.embedding_features, self.emb_features)
             sites['project_out'] = (self.emb_features, self.embedding_features)
-        if not self.tie_embeddings:
+        if not self.tie_embeddings and self.vocab_head:
             sites['lm_head'] = (self.embedding_features or self.emb_features, self.vocab_size)
         if self.head_transform is not None:
             sites['head_dense'] = (self.emb_features, self.emb_features)
@@ -862,11 +870,8 @@ class CausalTransformer(LinearProducts):
         if hc is not None and self.streams_end_stack and hc.head in ('weighted', 'gated'):
             self.hc_head = stream_head(hc, self.emb_features, self.norm_eps, name='hc_head')
         if self.attention_residuals is not None:
-            self.output_res = DepthAttention(emb_features=self.emb_features, norm_eps=self.norm_eps,
-                                             normalize_values=self.attention_residuals.normalize_values,
-                                             scaled=self.attention_residuals.scaled,
-                                             gained=self.attention_residuals.gained,
-                                             name='output_res')
+            self.output_res = self.attention_residuals.output_read(self.emb_features, self.norm_eps,
+                                                                   self.num_layers, name='output_res')
         if self.engram is not None:
             self.engram_hashes = EngramHashes(spec=self.engram, vocab_size=self.vocab_size,
                                               name='engram_hashes')
@@ -930,7 +935,7 @@ class CausalTransformer(LinearProducts):
         """Whether layer `index` is in a looped block that passes messages (`Loop.messages`)."""
         if self.loop is None or self.loop.messages is None:
             return False
-        first, end = self.loop.layers or (0, self.num_layers)
+        first, end = self.loop.span(self.num_layers)
         return first <= index < end
 
     @nn.nowrap
@@ -1054,7 +1059,7 @@ class CausalTransformer(LinearProducts):
             return enter_streams(x, hc)
         if depth is not None:
             # The embeddings as the first partial sum after empty blocks: [B, S, blocks + 1, D].
-            return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (depth.blocks(self.num_layers), 0), (0, 0)))
+            return depth.entered(x, self.num_layers)
         return x
 
     @property
@@ -1120,7 +1125,7 @@ class CausalTransformer(LinearProducts):
                 self, prediction, tokens, train=train, input_embeddings=input_embeddings,
                 image_groups=image_groups, block_groups=block_groups, rotary_positions=rotary_positions,
                 coordinates=coordinates)
-        return self.logits_from_hidden(x)
+        return self.logits_from_hidden(x) if self.vocab_head else x
 
     def states_and_logits(self, tokens, **kwargs):
         """Return the prediction-input states and the logits from one forward pass.
@@ -1277,8 +1282,11 @@ class CausalTransformer(LinearProducts):
         layers before and after it once; what a Markov block drafter's taps index (`MarkovBlockDraft`)."""
         if self.loop is None:
             return tuple(range(self.num_layers))
-        first, end = self.loop.layers or (0, self.num_layers)
-        return (*range(first), *tuple(range(first, end)) * self.loop.steps, *range(end, self.num_layers))
+        visits, following = [], 0
+        for first, end in self.loop.schedule(self.num_layers):
+            visits += [*range(following, first), *tuple(range(first, end)) * self.loop.steps]
+            following = end
+        return (*visits, *range(following, self.num_layers))
 
     def anchor_embeddings(self, tokens):
         """`tokens` `[B]` embedded as the first layer reads them (`token_embeddings`, `scaled_embeddings`):
@@ -1338,7 +1346,8 @@ class CausalTransformer(LinearProducts):
 
     def logits_from_hidden(self, hidden):
         """Return the logits of final states `hidden`: the head `__call__` and every MTP depth score with,
-        the continuum level first where the model has one."""
+        the continuum level first where the model has one; refused where the decoder keeps no vocabulary
+        head (`vocab_head`)."""
         return decoder_head.head_logits(
             self, hidden if self.continuum is None else chain_states(self.continuum_level, hidden))
 
@@ -1568,11 +1577,13 @@ class CausalTransformer(LinearProducts):
         scanned run crosses from one into the next (`groups`, `decoder_stages.one_stage_runs`)."""
         if self.loop is None:
             return ((0, self.num_layers),)
-        first, end = self.loop.layers or (0, self.num_layers)
-        block = (self.loop.messages.blocks(first, end) if self.loop.messages is not None
-                 else ((first, end),) if end > first else ())
-        return (*(((0, first),) if first > 0 else ()), *block,
-                *(((end, self.num_layers),) if end < self.num_layers else ()))
+        spans, following = [], 0
+        for first, end in self.loop.schedule(self.num_layers):
+            spans += [*(((following, first),) if following < first else ()),
+                      *(self.loop.messages.blocks(first, end) if self.loop.messages is not None
+                        else ((first, end),) if end > first else ())]
+            following = end
+        return (*spans, *(((following, self.num_layers),) if following < self.num_layers else ()))
 
     def banked_collections(self, span: tuple[int, int] | None = None) -> tuple[str, ...]:
         """Return the collections whose layer subtrees the store holds as banks.
@@ -1970,8 +1981,9 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def generation_refusal(self) -> str | None:
-        """Why a generation loop cannot continue this decoder's rows (`decoder_refusals.generation`)."""
-        return decoder_refusals.generation(self)
+        """Why a generation loop cannot continue this decoder's rows (`decoder_refusals.generation`): none
+        where it keeps no vocabulary head (`vocab_head`)."""
+        return decoder_head.HEADLESS if not self.vocab_head else decoder_refusals.generation(self)
 
     @nn.nowrap
     def fork_refusal(self, train: bool = False) -> str | None:

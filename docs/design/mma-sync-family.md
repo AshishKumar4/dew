@@ -1,10 +1,10 @@
 # The canonical mma.sync Family (design note)
 
-Owner: the GEMM lane (GEMM templates, the shared Mosaic toolkit). Status: superseded where it plans two
-consumers. Two consumer warpgroups in one program, with JAX's collective cp.async pipeline, took 1.04 to 1.50
-of one consumer's time on an A100 (CONSUMERS1), however lean the shared copy. Two one-warpgroup programs a
-multiprocessor took 0.73 to 0.89 (CONSUMERS3, `mosaic.Family.programs`). The two-consumer branches are
-deleted; the rest records the design as its review left it on `feat/mma-sync-family`.
+Owner: the GEMM lane (GEMM templates, the shared Mosaic toolkit). This note records the original design,
+not a qualification of every tile it describes. On A100, two warpgroups in JAX's collective cp.async
+pipeline took 1.04–1.50× the time of one (CONSUMERS1); two independent one-warpgroup programs per
+multiprocessor took 0.73–0.89× (CONSUMERS3). This was not a removal of two-consumer support:
+`mosaic_sm80.CpAsync.shared_consumers` permits two consumers on one shared walk. See §8 for what ran.
 
 ## 1. Goal and scope
 
@@ -98,7 +98,7 @@ fork.
    every grouped GEMM row within 1.05x of it (the slowest, a 128-group MoE forward, about 1.05x), five
    of eight ahead (input gradients 0.83-0.86x, an 8-group MoE forward 0.46x). A recurrence walk over two
    and four packed documents took 1.846 and 1.890 ms against 2.032 whole: workload timings, each its own
-   segment count and grid, which bound the drain's cost but do not isolate it. The per-tile drain stays;
+   segment count and grid. They do not isolate the cost of a drain. The per-tile drain stays;
    the flattened pipeline is not built.
 
 ### Sources the derivation learns from (owner, bible §6)
@@ -197,22 +197,35 @@ miss is corrected as a rule from facts (kernel-templates.md §7).
 
 ## 8. Verification
 
-Bible §8: no local tests. Each step goes to armada, then one GPU round for the whole batch.
+### Native evidence by device
 
-- CPU (armada):
-  - test_gemm_template (check 1, hooked sm80 cases, variants);
-  - test_grouped_gemm, test_kernel_configs (sm80/86/89 compile gates through ptxas), test_moe, test_recurrence;
-  - the fork's pipeline test for collective cp.async.
-- GPU, one round:
-  - A100: the GEMM GPU tier, the fork's collective pipeline test natively, time against Triton
-    (arms mosaic_gpu and triton), each arm's peak in a process of its own (`tools/peak_memory.measured`: a
-    process-wide high-water holds every arm run before it), and a recurrence walk at one, two and four
-    documents (workload timings);
-  - H100: §3.3's ring against START/STEADY/STOP.
-- Done means: two warpgroups, hooks and dW hold check 1 natively on the A100. The time ratio to Triton is
-  reported per row, and each row slower than 1.10x is profiled (ncu) as a template defect.
-- Coverage gap: this round's native results are the A100's alone (sm80); it has no A10 or L4 (sm86, sm89)
-  run, their kernels held in it by their compile gates through ptxas.
+**A100 (sm80).** M-FS-95 timed the Mosaic and Triton routes on an A100-SXM4-40GB at `65a20edcf`: dense
+4096×4096×4096 and 8192×2048×6144, and grouped 4096×2048×768 (8 groups) and 16384×2048×768
+(128 groups). Each ran forward and input gradient, three alternating timing rounds. Ratios in §3.4
+are device times; this job ran neither a kernel-gradient comparison nor an accuracy check. The fork's
+collective cp.async pipeline passed 56/56 native cells in M-FS-71b. Separately, the A100 main tier
+at `84005303e` passed the GEMM GPU tests (`MAINGPU-84005303e-PART9of14@a100`). Neither a timing nor a
+peak measurement substitutes for those numerical gates.
+
+Only M-FS-103 (`419fd4c6cc`) measured **per-arm peak device bytes** for these four shapes and two
+directions. Its 16 readings make eight Mosaic/Triton pairs. Seven pairs tied. For the 8-group
+forward, Mosaic used 81,789,184 B and Triton 75,497,472 B: exactly 6 MiB more. The allocator peak
+does not identify the allocation responsible. Discard the `peak_bytes` field in M-FS-95: the
+high-water mark includes earlier arms. M-FS-103 used `tools/peak_memory.measured` with the same
+allocator settings on both arms: one fresh process warms the compilation cache for each row, another
+loads and executes only that row. If the measured process compiled, the runner refuses its peak.
+
+**A10 (sm86).** LF-P0-sm86-a10 at `45131ca01` timed Mosaic versus XLA on 13 dense projections
+(8192 tokens, forward, input gradient and kernel gradient). For grouped *forward* it timed Mosaic
+versus CUTLASS on Qwen3-30B-A3B down/up and GPT-OSS-20B up; the output digests matched for all three.
+These are native comparisons, not the §3.4 Mosaic/Triton cells or isolated peak measurements.
+
+**L4 (sm89).** LF-P0-sm89-l4 at the same commit timed the same dense operations versus XLA. Its
+grouped *forward* comparator was XLA ragged dot, not CUTLASS. Qwen3-30B-A3B down and GPT-OSS-20B up
+completed on both arms; their output digests differed, and the receipt contains no error-bound check.
+Qwen3-30B-A3B up ran on Mosaic, but the reference exhausted memory during autotuning: no paired timing
+or output comparison. Neither the A10 nor the L4 receipt establishes grouped-gradient accuracy, the
+four-shape Mosaic/Triton timing and peak comparison, or the packed-document drain comparison there.
 
 ## 9. Alternatives rejected
 

@@ -6,6 +6,7 @@ them."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
@@ -195,7 +196,8 @@ def stored_rows(path, leaf, shape: tuple[int, ...]) -> list[StoredRow]:
             for row in range(int(np.prod(shape)))]
 
 
-def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: bool = False) -> Variables:
+def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: bool = False,
+                  planned_from: Variables | None = None) -> Variables:
     """`variables` with every run a stage-local store stacks by stage on its stored layers (`layers_N`),
     each whole, as a reader by layer name reads them: an export, an adapter's merge or save; with `banks`,
     an export's read, also every run a banked store holds as one array under the run's name
@@ -209,16 +211,19 @@ def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: b
     (`DecoderBank.root`: a distillation's teacher, whose frozen trees a host-owned state banks), each of
     the collections there at the site's namespace. With `lazily`, a stage-local run's rows too are read as
     they are read (`StoredRow`), so a reader holds one row at a time, not a copy of each run
-    (`dew.inference.tasks.TextGeneration.quantized`)."""
+    (`dew.inference.tasks.TextGeneration.quantized`). The runs are planned from `planned_from` where given
+    (the store without what an adapter holds of a layer apart, `dew.lora`, whose layers the model's own
+    view would read as runs of their own) and cut out of `variables`."""
+    planning = variables if planned_from is None else planned_from
     stages = stage_count(variables)
     if isinstance(model, StagedStacks) and stacked_by_stage(variables):
-        sites, cut = model.stage_sites(variables, stages), stored_rows if lazily else array_rows
+        sites, cut = model.stage_sites(planning, stages), stored_rows if lazily else array_rows
 
         def held(node) -> bool:
             return isinstance(node, Mapping) and 'stages' in node
     elif banks and stages == 1 and isinstance(model, BankedStacks):
         # The model plans its runs from the store whole, a trainer's split of its frozen leaves joined.
-        sites, cut = model.bank_sites(thaw(variables)), stored_rows
+        sites, cut = model.bank_sites(thaw(planning)), stored_rows
 
         def held(node) -> bool:
             return isinstance(node, Mapping) and any(len(group_layers(name) or ()) > 1 for name in node)
@@ -391,6 +396,54 @@ def on_layers(view, node: Mapping, cut) -> dict:
     layers = view.layer_form(node, cut)
     return {name: merge(node[name], tree) if name in node and tree is not node[name] else tree
             for name, tree in layers.items()}
+
+
+@dataclasses.dataclass(frozen=True)
+class RunCut:
+    """A run a store stacks by stage read back onto its stored layers apart from the store's other runs
+    (`cut_runs`): below `root`, in each collection at `namespace`, the run at `keys` below `stages`, each of
+    its `layers` at its rows' index there (`StackView.run_at`)."""
+    root: tuple[str, ...]
+    namespace: tuple[str, ...]
+    keys: tuple[str, ...]
+    layers: tuple[tuple[str, tuple[int, ...]], ...]
+
+
+def cut_runs(variables: Variables, cuts: Sequence[RunCut]) -> Variables:
+    """`variables` with each of `cuts` read onto its layers: each layer's leaves the run's rows at its
+    index, slices a program holds while it runs, joined by what the store holds of the layer apart (an
+    adapter's factors); the run gone from `stages`, and `stages` with it where it holds no other run. The
+    rest of the store is as it was."""
+    stored = dict(variables)
+    for cut in cuts:
+        def cut_node(node, cut=cut):
+            if not isinstance(node, Mapping) or 'stages' not in node:
+                return node
+            run = node['stages']
+            for key in cut.keys:
+                run = run[key]
+            rows = {layer: jax.tree.map(lambda leaf, index=index: leaf[index], run)
+                    for layer, index in cut.layers}
+            rest = _without(node['stages'], cut.keys)
+            held = {name: tree for name, tree in node.items() if name != 'stages'}
+            if rest:
+                held['stages'] = rest
+            return {**held, **{layer: merge(held[layer], tree) if layer in held else tree
+                               for layer, tree in rows.items()}}
+
+        def collections(tree, namespace=cut.namespace, cut_node=cut_node):
+            return {name: _at(collection, namespace, cut_node) for name, collection in tree.items()}
+        stored = _at(stored, cut.root, collections)
+    return stored
+
+
+def _without(tree: Mapping, keys: tuple[str, ...]) -> dict:
+    """`tree` without its node at `keys`, each node that held nothing else gone with it."""
+    head, *rest = keys
+    if not rest:
+        return {name: node for name, node in tree.items() if name != head}
+    inner = _without(tree[head], tuple(rest))
+    return {name: node for name, node in tree.items() if name != head} | ({head: inner} if inner else {})
 
 
 def _at(tree, namespace: tuple[str, ...], convert):

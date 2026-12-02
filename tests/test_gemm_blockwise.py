@@ -2,6 +2,7 @@
 on the CPU: the template's step-scaled walk, interpreted as an H100's, on par with the scaled blocks summed in
 XLA (check 1), from the float64 sum of the dequantized blocks (tests/blockwise_matrix.py's `truth`)."""
 
+import contextlib
 import functools
 
 import blockwise_matrix
@@ -10,11 +11,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
+from generation_support import COMPILES_ON_CPU
 from reference_error import assert_as_exact, equations, with_gradients
 
 from dew.nn.kernels import gemm, generation, grouped_cells, grouped_quantized, projections, tuning
 from dew.nn.kernels.templates.gemm import tiling
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 @pytest.mark.parametrize("groups", ["1", "4"])
@@ -121,6 +123,46 @@ def test_equal_shares_blockwise_reference_and_truth_hold_check_1_on_this_cpu():
     assert taken == {"xla"}, taken
 
 
+def test_the_receipt_reference_sums_each_experts_scaled_blocks_in_order():
+    """The middle unit is lost between +2^28 and -2^28 in fp32. What remains identifies the final
+    block's expert, row, column and scale group; summing in float64 would retain the middle unit."""
+    from generation_support import on_the_host
+
+    rows = np.zeros((4, 512), dtype=jnp.float8_e4m3fn)
+    matrices = np.zeros((2, 4, 512), dtype=jnp.float8_e4m3fn)
+    rows[:, ::128] = 1
+    matrices[:, :, ::128] = (1, 1, -1, 1)
+    matrices[1, :, 384] = (2, 3, 4, 5)
+    by_rows = np.ones((4, 4), np.float32)
+    by_rows[[0, 2]] = 2**28
+    by_rows[3] = (1, 2, 3, 4)
+    by_columns = np.ones((2, 4, 2), np.float32)
+    by_columns[:, 3] = ((2, 3), (4, 5))
+    with on_the_host():
+        got = jax.jit(cublaslt_shares)(rows.view(np.uint8), matrices.view(np.uint8), by_rows, by_columns)
+    np.testing.assert_array_equal(got, [[2, 2, 3, 3], [4, 4, 6, 6], [24, 36, 60, 75], [32, 48, 80, 100]])
+
+
+@pytest.mark.parametrize("cell", RECEIPT_CELLS.values(), ids=RECEIPT_CELLS)
+def test_the_receipt_reference_fits_without_another_expert_bank(cell):
+    """At both routed extents, the sm90 reference still calls cuBLASLt's FP8 GEMM and its temporaries fit
+    beside the result in less than a second expert bank (the old reference requested 3.68 and 3.96 GiB)."""
+    from generation_support import CUBLAS
+    from kernel_compile import lowered_for
+    from truths_ahead import library_call, library_checked
+
+    rows, depth, width, groups, per = cell
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.uint8),
+              jax.ShapeDtypeStruct((groups, width, depth), jnp.uint8),
+              jax.ShapeDtypeStruct((depth // 128, rows), jnp.float32),
+              jax.ShapeDtypeStruct((groups, depth // 128, width // per), jnp.float32))
+    program = lowered_for(cublaslt_shares, shapes, "sm90").compile(compiler_options=CUBLAS)
+    library_checked(program, library_call(blockwise_matrix.cublaslt_arm(cublaslt_shares)), str(cell))
+    # No bank-sized transpose or copy. Allow the full result, a single expert's codes and cuBLAS workspace.
+    workspace = generation.gpu_target("sm90").reference_workspace
+    assert program.memory_analysis().temp_size_in_bytes <= rows * width * 4 + width * depth + workspace
+
+
 def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
                          arm=blockwise_matrix.cublaslt_arm) -> set[str]:
     """Check 1 of the unnamed blockwise FP8 product of `cell` (a `grouped_cells.Blockwise` record): its rows
@@ -166,11 +208,6 @@ def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
         return gemm.blockwise_fp8_product(read(x), read(w), sizes, row_scales, column_scales,
                                           out_dtype=jnp.float32)
 
-    def reference(x, w, row_scales, column_scales):
-        # The arm's function by name, not through its module, whose state (`reference_error.COMPILED`, a
-        # ContextVar) no fingerprint of the arm reads: its prepare took it (train 1450's review).
-        return cublaslt_shares(groups, jnp.float32)(read(x), read(w), row_scales, column_scales)
-
     def truth(x, w, row_scales, column_scales):
         wide = jnp.float64
 
@@ -186,7 +223,7 @@ def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
             rows, width)
 
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(unnamed), arm(reference), draw, label, seeds=blockwise_matrix.SEEDS,
+        assert_as_exact(jax.jit(unnamed), arm(cublaslt_shares), draw, label, seeds=blockwise_matrix.SEEDS,
                         truth_fn=jax.jit(truth))
     return {route.kernel for route in routes if route.choice == "blockwise_fp8"}
 
@@ -480,15 +517,15 @@ def test_blockwise_fp8_named_mosaic_uninterpreted_dispatches_portable_on_cpu():
     np.testing.assert_array_equal(np.asarray(got_grad), np.asarray(ref_grad))
 
 
-def test_restored_blockwise_cublaslt_references_prepare_on_sm90(tmp_path, monkeypatch):
-    """Both restored blockwise FP8 cells (`blockwise_matrix.a_blockwise_fp8_product_is_on_par` and
-    `a_blockwise_kernel_gradient_is_on_par`) with cuBLASLt as `reference` prepare cleanly under a
-    compile-only sm90 GPU-tier prepare with zero unprepared sites (row 12062)."""
+def test_the_blockwise_product_gradient_and_gelu_chain_prepare_on_sm90(tmp_path, monkeypatch):
+    """The cuBLASLt product and gradient references and the GELU chain's recipe truth prepare together
+    for Hopper. The chain's two stated bf16 roundings leave its quantization and products in float64."""
     import pickle
 
     import generation_support
     import model_flows
     import tier_wire
+    from gpu_flow import Cell, run_cells
     from tier_wire import DEFERRED
     from truths_ahead import AT_RUN, HELD, SITE, UNPREPARED, prepared
 
@@ -499,46 +536,94 @@ def test_restored_blockwise_cublaslt_references_prepare_on_sm90(tmp_path, monkey
     with prepared(store, stamp="blockwise-12062", target=generation_support.node_target()):
         blockwise_matrix.a_blockwise_fp8_product_is_on_par(blockwise_matrix.CASES[0])
         a_blockwise_kernel_gradient_is_on_par(interpret=False)
+        chain = functools.partial(a_blockwise_chain_is_its_two_projections_apart, 256, interpret=False)
+        run_cells([Cell("blockwise GELU chain", chain, "sm90")])
     for record in (UNPREPARED, AT_RUN, DEFERRED):
         assert not (store / record).exists(), (store / record).read_text()
     arm_sites = [pickle.loads((s.parent / HELD).read_bytes()) for s in store.rglob(SITE)]
     with_ref = [h for h in arm_sites
                 if any(k.startswith("dew ") for k in h) and any(k.startswith("reference ") for k in h)]
-    assert len(with_ref) == 2, [list(h.keys()) for h in arm_sites]
+    assert len(with_ref) == 3, [list(h.keys()) for h in arm_sites]
 
 
 @pytest.mark.parametrize("rows", [256, 384])
 def test_a_blockwise_chain_through_the_template_is_its_two_projections_apart(rows):
-    """An ungated MLP's two blockwise FP8 projections chained (`projections.blockwise_chain`), on an H100,
-    interpreted, through the template named: the down projection's rows quantized in the up projection's
-    epilogue and stored there (E4M3 codes and 1 x 128 scales `[hidden / 128, rows]`, transposed,
-    `quantized.reduced`), its value and every gradient bitwise the two projections apart with the
-    activation between them in XLA, as a recipe's run takes them today (row 8547); and the up projection's
-    launch the template's, its scales output in its form (`Hooks.out_forms`). 384 rows end in a share past
-    the last row tile's pair of 128 (its stores whole shares, the tensor's bound clipping them)."""
-    group_blocks = jnp.asarray([rows // 128], jnp.int32)
-    rng = np.random.default_rng(8547)
-    x = jnp.asarray(rng.normal(size=(rows, 256)), jnp.bfloat16)
-    up = jnp.asarray(rng.normal(size=(1, 256, 384)) / 16, jnp.bfloat16)
-    down = jnp.asarray(rng.normal(size=(1, 384, 256)) / 16, jnp.bfloat16)
-    cotangent = jnp.asarray(rng.normal(size=(rows, 256)), jnp.bfloat16)
+    """`a_blockwise_chain_is_its_two_projections_apart`, interpreted as an H100's (its native run a GPU tier
+    cell, tests/test_gpu_gemm.py)."""
+    a_blockwise_chain_is_its_two_projections_apart(rows, interpret=True)
+
+
+def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool) -> None:
+    """The interpreted chain's GELU value and all gradients are bitwise the projections apart. On Hopper
+    the gradients are still bitwise; the value must hold Check 1, since Mosaic and XLA can evaluate tanh
+    differently. 384 rows exercise a partial final share of the transposed scale output."""
+    group_blocks = (rows // 128,)
+    sizes = np.asarray(group_blocks, np.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(8547 + seed)
+        return tuple(np.asarray(rng.normal(size=shape) * scale, dtype=jnp.bfloat16) for shape, scale in
+                     (((rows, 256), 1), ((1, 256, 384), 1 / 16), ((1, 384, 256), 1 / 16)))
 
     def chained(x, up, down):
         return projections.blockwise_chain(x, up, down, jax.nn.gelu, out_dtype=jnp.bfloat16,
-                                           interpret_on_cpu=True)
+                                           interpret_on_cpu=interpret)
 
     def apart(x, up, down):
-        hidden = projections.blockwise_fp8_projection(x, up, group_blocks, out_dtype=jnp.bfloat16,
-                                                      interpret_on_cpu=True)
+        hidden = projections.blockwise_fp8_projection(x, up, sizes, out_dtype=jnp.bfloat16,
+                                                      interpret_on_cpu=interpret)
         return projections.blockwise_fp8_projection(jax.nn.gelu(hidden).astype(jnp.bfloat16), down,
-                                                    group_blocks, out_dtype=jnp.bfloat16,
-                                                    interpret_on_cpu=True)
+                                                    sizes, out_dtype=jnp.bfloat16,
+                                                    interpret_on_cpu=interpret)
 
-    with generation.assumed("sm90"), generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
-        fused = jax.jit(with_gradients(chained))(x, up, down, cotangent)
-        separate = jax.jit(with_gradients(apart))(x, up, down, cotangent)
-    blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down"), fused, separate)
+    assumed = generation.assumed("sm90") if interpret else contextlib.nullcontext()
+    with assumed, generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
+        if not interpret:
+            product = blockwise_matrix.recipe_truth(group_blocks)
+
+            def truth(x, up, down):
+                hidden = product(x, up).astype(jnp.bfloat16)
+                activated = jax.nn.gelu(hidden.astype(jnp.float64)).astype(jnp.bfloat16)
+                return product(activated.astype(jnp.float64), down)
+
+            assert_as_exact(jax.jit(chained), jax.jit(apart), draw, f"blockwise GELU chain ({rows} rows)",
+                            seeds=blockwise_matrix.SEEDS, truth_fn=jax.jit(truth))
+        args = draw(0)
+        cotangent = np.asarray(np.random.default_rng(8548).normal(size=(rows, 256)), dtype=jnp.bfloat16)
+        fused = jax.jit(with_gradients(chained))(*args, cotangent)
+        separate = jax.jit(with_gradients(apart))(*args, cotangent)
+    first = 0 if interpret else 1
+    blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down")[first:], fused[first:],
+                                           separate[first:])
     assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
+
+
+@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
+def test_a_quantizing_epilogue_rounds_before_subtraction(gpu):
+    with generation.assumed(gpu):
+        a_quantizing_epilogue_rounds_before_subtraction(gpu, interpret=True)
+
+
+def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool = False) -> None:
+    """(129/128)(127/128) is 1 - 2^-14: in bf16 the product rounds to 1, so subtracting 1 must encode
+    positive zero, not the negative residual of a fused multiply-add. Read the epilogue's raw code bytes,
+    before a down projection can hide a difference."""
+    from dew.nn.kernels.templates.gemm import quantized
+
+    def activate(x):
+        return x * (127 / 128) - 1
+
+    x = jnp.full((256, 256), 129 / 128, dtype=jnp.bfloat16)
+    fp4 = gpu == "sm100"
+    finish = (quantized.nvfp4_epilogue if fp4 else quantized.blockwise_fp8_epilogue)(activate)
+    sides = (Side(jnp.full(x.shape[:1], 2.0 ** -14, jnp.float32), ("rows",)),) if fp4 else ()
+    with generation.chosen(grouped_matmul="mosaic"), generation.routes() as routes:
+        rounded, codes, _ = gemm.gemm(x, jnp.eye(256, dtype=x.dtype), epilogue=Hook(finish, sides),
+                                      out_dtypes=(x.dtype, jnp.uint8, jnp.uint8 if fp4 else jnp.float32),
+                                      out_dtype=x.dtype, interpret_on_cpu=interpret)
+    assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}
+    np.testing.assert_array_equal(rounded, x)
+    np.testing.assert_array_equal(codes, np.uint8(0))
 
 
 def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
@@ -682,6 +767,18 @@ def test_an_integer_bank_quantizes_as_its_widened_values(k_major):
         np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
 
+@COMPILES_ON_CPU
+def test_k_major_fp8_codes_do_not_require_a_second_full_bank():
+    """The forward's transposing quantizer stores codes in their consumer layout. A packetization
+    pass intended for the natural-order loop used to allocate another complete E4M3 bank here."""
+    from kernel_compile import lowered_for
+
+    shape = (256, 7168, 2048)
+    args = (jax.ShapeDtypeStruct(shape, jnp.bfloat16),)
+    code = lowered_for(functools.partial(projections.blocks_quantized, k_major=True), args, 'sm90').compile()
+    assert code.memory_analysis().temp_size_in_bytes < np.prod(shape), code.memory_analysis()
+
+
 def fp8_codes_convert_as_the_rounding_does():
     """On a GPU, `fake_quant.fp8_codes`' conversion (XLA's float32 to E4M3FN and back) is its rounding by
     arithmetic (`fake_quant._round_e4m3fn`) bit for bit, at every E4M3 code, each midpoint between two and
@@ -701,33 +798,37 @@ def fp8_codes_convert_as_the_rounding_does():
     every = np.concatenate([grid, midpoints, near, small, past, [0.0]])
     values = np.concatenate([every, -every, [np.nan]]).astype(np.float32)
     words = np.concatenate([values, np.zeros(-len(values) % bits.E4M3.codes_per_word, np.float32)])
-    # Both of the CUDA branch's forms: codes held four a word where the last axis holds whole words
-    # (`fake_quant._held_codes`, row 14171), and as codes where it does not.
-    for shaped in (words, np.concatenate([words, [np.float32(-448.0)]])):
-        shaped = jnp.asarray(shaped)
-        rounded = jax.jit(lambda x: fake_quant._round_e4m3fn(jnp.clip(x, -448, 448)))(shaped)
+    # Whole words, a natural short tail, and a non-square transpose inside the executable. The last
+    # case fuses the same transpose that forms the training bank into the clipped E4M3 conversion.
+    def encode(x, *, transposed):
+        return fake_quant.fp8_codes(x.T if transposed else x, transposed=transposed)
+    for source, transposed in ((words, False), (np.append(words, np.float32(-448)), False),
+                               (words.reshape(4, -1), True)):
+        shaped = jnp.asarray(source)
+        code = functools.partial(encode, transposed=transposed)
+        ordered = jnp.asarray(source.T) if transposed else shaped
+        rounded = jax.jit(lambda x: fake_quant._round_e4m3fn(jnp.clip(x, -448, 448)))(ordered)
         for excess in (False, True):
-            # Under XLA GPU's excess precision too, which deletes a bare f32 -> f8 -> f32 pair (its review).
-            converted = jax.jit(fake_quant.fp8_codes,
-                                compiler_options={"xla_allow_excess_precision": excess})(shaped)
+            converted = jax.jit(code, compiler_options={"xla_allow_excess_precision": excess})(shaped)
             _same_codes(converted, rounded)
-        # Its derivative the rounding's, zero, on a GPU as on a CPU (train 1495's review K-F1: the casts'
-        # own passed the tangent through, ones for zeros).
-        differentiated = jax.jit(lambda x, dx: jax.jvp(fake_quant.fp8_codes, (x,), (dx,)))
-        _, tangent = differentiated(shaped, jnp.ones_like(shaped))
-        np.testing.assert_array_equal(np.asarray(tangent), np.zeros(shaped.shape, np.float32))
+        # The casts' native JVP would pass a tangent through; the rounding's derivative is zero.
+        differentiated = jax.jit(functools.partial(jax.jvp, code))
+        _, tangent = differentiated((shaped,), (jnp.ones_like(shaped),))
+        np.testing.assert_array_equal(np.asarray(tangent), np.zeros(ordered.shape, np.float32))
 
 
-def test_the_converted_codes_derivative_is_the_roundings():
+@pytest.mark.parametrize('transposed', [False, True])
+def test_the_converted_codes_derivative_is_the_roundings(transposed):
     """`fake_quant.fp8_codes`' CUDA branch (`_converted`: XLA's convert to E4M3FN and back, held by a
     barrier), evaluated where it runs here, differentiates as the rounding does: zero at every order (train
     1495's review K-F1), its straight-through estimate its caller's (`fp8_rounded`)."""
     from dew.nn import fake_quant
 
     x = jnp.linspace(-500, 500, 64, dtype=jnp.float32)
-    _, tangent = jax.jvp(fake_quant._converted, (x,), (jnp.ones_like(x),))
+    encode = functools.partial(fake_quant._converted, transposed=transposed)
+    _, tangent = jax.jvp(encode, (x,), (jnp.ones_like(x),))
     np.testing.assert_array_equal(np.asarray(tangent), np.zeros(64, np.float32))
-    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: fake_quant._converted(x).sum())(x)),
+    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: encode(x).sum())(x)),
                                   np.zeros(64, np.float32))
 
 

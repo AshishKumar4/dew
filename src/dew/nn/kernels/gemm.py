@@ -203,10 +203,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         if applied is not None:
             return _gemm(applied, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
-                         dtypes, several=several, paired=paired, first=first, scatter=scatter, **plain)
+                         dtypes, several=several, paired=paired, first=first, scatter=scatter,
+                         visible_epilogue=not dense and epilogue is not None, **plain)
         return _gemm(lhs.astype(compute), rhs, group_sizes, before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
-                     first=first, gather=gather, scatter=scatter, beside=beside, selected=selected, **plain)
+                     first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
+                     visible_epilogue=not dense and epilogue is not None, **plain)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside):
@@ -845,6 +847,8 @@ def _packed_weight_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_ban
         return xla_products.decoded_dot(r, decoded(w, *rest), None if dense else s)
 
     def forward(r: jax.Array, w: jax.Array, s: jax.Array, *rest):
+        if _UNBUILT.get():
+            return portable(r, w, s, *rest), ()
         with xla_products.interpreted_context(interpret):
             return xla_products.dispatched(kernel, portable, interpret, r, w, s, *rest), ()
 
@@ -1194,9 +1198,9 @@ def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, inter
     gathers each row's expert's columns (M-NG-68t4: 735.8 us to 200.4). None elsewhere: a matrix's scale
     (XLA's output conversion takes it free; the epilogue slowed it 0.5-1.6%), a bank's scalar scales (their
     gather unmeasured), a decode's rows, interpreted, a TPU's or a placed scale."""
-    if (dense or not bank.columned or bank.shape[0] < 2 or xla_products.interpreted(interpret_on_cpu)
-            or generation.tpu(generation.gpu_target()) or count <= NVFP4_DECODE_ROWS
-            or not launched_whole(bank.scale)):
+    if (_UNBUILT.get() or dense or not bank.columned or bank.shape[0] < 2
+            or xla_products.interpreted(interpret_on_cpu) or generation.tpu(generation.gpu_target())
+            or count <= NVFP4_DECODE_ROWS or not launched_whole(bank.scale)):
         return None
     raised = round(np.log2(bits.NVFP4_OWED))
     # Its side the experts' column scales as they lie, each tile reading its group's columns.
@@ -1284,6 +1288,9 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
     product's in XLA, its reverse mode the rows' gradient through the decoded values, summed back into the
     rows a gather read (the frozen words, scales, sizes and table taking none). It runs through `launch`
     (`grouped_quantized.MosaicPackedGmm`), whose config a pin or a stored pick may name."""
+
+    if _UNBUILT.get():
+        return _packed_portable(rows, words, scales, sizes, gather, first)
 
     kernel = functools.partial(_packed_launch, launch, dense=dense)
 
@@ -1730,7 +1737,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (),
-          selected: generation.Route | None = None):
+          selected: generation.Route | None = None, visible_epilogue: bool = False):
     """`gemm`'s value, on grouped operands; `summed_as`, the outputs of the product whose accumulator it
     recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's
     exact sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads
@@ -1742,7 +1749,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient, `_input_cotangents`); `selected`,
     the route a caller's selection of the call found (`_one_launch`'s), run and reported as it is
     (`grouped_matmul.launched`'s)."""
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -1763,10 +1770,11 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             def part(left, right, finite, epilogue, epilogue_arrays, epilogue_axes, dtypes):
                 left, right = (_finite(x) if each else x
                                for x, each in zip((left, right), finite, strict=True))
+                visible = visible_epilogue and epilogue is not None and epilogue is not _added
                 return _gemm(left, right, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
                              dtypes, several=False, transpose_rhs=transpose_rhs,
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
-                             gather=gather, summed_as=summed_as or dtypes)
+                             gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
             return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes)
         call, product = _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
                                    epilogue_arrays, epilogue_axes, dtypes, several=several,
@@ -1776,7 +1784,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # A call no launch takes (a TPU's widths its blocks do not divide) runs XLA's program; a paired one,
         # or matrices side by side, no launch takes whole its products apart, each through the launches
         # that take it (`_apart`).
-        launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected)
+        launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected,
+                                        visible_epilogue=visible_epilogue)
         if launch is grouped_matmul.APART:
             matrices = (rhs, *(() if paired is None else (paired,)), *beside)
             return scattered(_apart(lhs if gather is None else lhs[gather], matrices, group_sizes,
@@ -1784,7 +1793,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                      epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
                                      transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
                                      precision=precision, dense=dense, first=first), scatter)
-        if not callable(launch) and (gather is not None or scatter is not None):
+        if launch is None and (gather is not None or scatter is not None):
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
             # grouped launches taking the rows between, never XLA's ragged dot over every group's matrix.
@@ -1813,8 +1822,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                          scatter, joined, beside, chained, direct_bf16=False)
     from .templates.gemm import batched
 
+    scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
-        lambda *a: xla_products.dispatched(kernel, portable, interpret_on_cpu, *a),
+        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
         lambda lf, ri, s, pa, px, ea, ex, *, dense: _gemm(
             lf, ri, s, prologue, pa, px, epilogue, ea, ex, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,

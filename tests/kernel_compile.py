@@ -416,7 +416,7 @@ def _certified_since(count: int) -> list[dict]:
 
 
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
-              earlier: Mapping[str, dict] | None = None
+              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None
               ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
     """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a
     compile-only device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and
@@ -426,10 +426,11 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     launch, and `record['certified']` each one certification compiled alone in the process
     (`report.certifications`). Given a `directory`, its Mosaic GPU kernels' evidence too (`_dumped`):
     `record['estimates']` each one's resource estimate Pallas prints as it lowers, `record['binaries']` each
-    one's binary (`assembled.binaries`), and in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a
-    `<kernel>.ptx` each. `record['lowered']` is its lowering's digest; where an `earlier` run lowered the same
-    program (by that digest), nothing is compiled: that run's compile is this one's (`record['same']`, its
-    name)."""
+    one's binary (`_executable_binaries`: decoded, or supplied directly by a `_Rebuilt` `judge` when it
+    rebuilds every kernel in the executable so discarded host disassembly is skipped), and in `directory` the
+    PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each. `record['lowered']` is its lowering's
+    digest; where an `earlier` run lowered the same program (by that digest), nothing is compiled: that run's
+    compile is this one's (`record['same']`, its name)."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
     # Each launch's derived config is certified as it traces, as a start on the GPU certifies it
@@ -446,7 +447,9 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     certifying = len(report.certifications())
     try:
         with estimating, report.certifying(compile_only_gpus(generation)[0]):
-            lowered = lowered_for(fn, args, generation, expected)
+            evidence = getattr(case, "trace_evidence", None)
+            kept = [] if evidence is not None else None
+            lowered = lowered_for(fn, args, generation, expected, kept=kept)
     except Exception as error:  # A case that does not lower is its own failure.
         # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a Triton kernel does.
         refused = MOSAIC_REFUSED.search(str(error))
@@ -460,6 +463,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["uncertified"] = _uncertified_since(uncertified)
         record["certifications"] = _certified_since(certifying)
         return None
+    if evidence is not None and kept is not None:
+        record["trace_evidence"] = evidence(kept[0])
     record["lowered"] = hashlib.sha256(lowered.as_text().encode()).hexdigest()
     # A launch the lowering could not certify (`report.certified`) is a failure of its own: its run would
     # find its spills only as its whole program compiles.
@@ -499,14 +504,47 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         else:
             record["shared"] = asked
         return None
+    finally:
+        if compiling is not None:
+            _read_printed(compiling.glob("*.ptx"), modules)
+    thunks = assembled.executable_thunks(executable)
     if directory is not None:
-        record["binaries"] = [dataclasses.asdict(found)
-                              for found in assembled.binaries(executable, decoded=True)]
+        record["binaries"] = _executable_binaries(thunks, modules, judge)
     if expected is not None:
         record["route"] = _route(lowered, executable, _device(generation, expected.axes))
-    record["thunks"] = assembled.launched_thunks(executable)
-    return assembled.launched_kernels(executable), triton_kernels(lowered)
+    record["thunks"] = [name for name, _ in thunks]
+    if directory is not None:
+        return None
+    launched = [(name, kernel[1]) for name, proto in thunks
+                if (kernel := assembled.custom_kernel(proto)) is not None]
+    return launched, triton_kernels(lowered)
 
+
+def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, str],
+                         judge: report.Judge | None) -> list[dict]:
+    """`thunks`' kernel binaries (`assembled.carried_entries` of one serialized executable) as JSON dicts
+    (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every kernel from dumped PTX (`_assembly`),
+    return those rebuilt binaries directly without running `nvdisasm` on the host compiler's cubins; whenever
+    any kernel is non-Mosaic, lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas
+    (`rejected`), decode the same extracted cubins via `assembled.decoded_entry` so native disassembly is
+    preserved without re-serializing or re-parsing thunks."""
+    entries = assembled.carried_entries(thunks)
+    if isinstance(judge, _Rebuilt):
+        supplied: list[assembled.Binary] = []
+        for item, _ in entries:
+            if item.kind != "mosaic_gpu":
+                break
+            module = modules.get(assembled.launch_name(item.kernel, item.launch))
+            if module is None or module not in PTX:
+                break
+            if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
+                break
+            supplied.append(dataclasses.replace(
+                rebuilt, kernel=item.kernel, launch=item.launch, caller=item.caller,
+                shared=item.shared, index=item.index))
+        if len(supplied) == len(entries):
+            return [dataclasses.asdict(item) for item in supplied]
+    return [dataclasses.asdict(assembled.decoded_entry(item, elf)) for item, elf in entries]
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
     """Each Mosaic GPU call's resource estimate by its kernel's name and launch (`assembled.launch_name`),
@@ -1003,9 +1041,7 @@ def _run(case, generation: str, record: dict, build: str, *,
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
           tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
-        _compiled(case, generation, record, directory, earlier=earlier)
-        # Its certifications' PTX as they lowered, its program's as it compiled, each its own modules'.
-        _read_printed(Path(directory, "compiling").glob("*.ptx"), record.get("modules") or {})
+        _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
         kernels = mosaic_kernels(record, judge)
         # Each kernel's model its launch stated as it traced (`report.Launch.kernels`), whose producer its
         # schedule lowers to (`producer_failures`).
@@ -1345,25 +1381,28 @@ def _tpu_device(generation: str) -> Mesh:
     return Mesh(np.array(topology.devices[:1]), ("data",))
 
 
+def lower_tpu_case(fn, args, generation: str):
+    """Trace and lower `fn` over `args` for a compile-only TPU of `generation`, under its abstract mesh and
+    assumed generation so a kernel's `get_tpu_info` and target facts read that TPU."""
+    mesh = _tpu_device(generation)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
+                          if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
+    with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        return jax.jit(fn).trace(*placed).lower()
+
+
 def compile_tpu_kernels(cases, generation: str) -> list[dict]:
     """Each case compiled by libtpu for a compile-only TPU of `generation`, traced under its abstract mesh
     so a kernel's `get_tpu_info` reads that TPU: its name and generation, or the error, Mosaic's refusal
     of a kernel past its stated VMEM limit included."""
-    mesh = _tpu_device(generation)
-    replicated = NamedSharding(mesh, PartitionSpec())
-    # The generation assumed as well as its mesh, so a kernel's facts are its target's
-    # (`dew.nn.kernels.splash.block_sizes`' scoped VMEM).
     found: list[dict] = []
     for case in cases:
         record: dict = {"name": case.name, "generation": generation}
         found.append(record)
         fn, args = case.call()
-        placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
-                              if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
         try:
-            with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-                lowered = jax.jit(fn).trace(*placed).lower()
-            lowered.compile()
+            lower_tpu_case(fn, args, generation).compile()
         except Exception as error:  # A case that does not lower or compile is its own failure.
             # Mosaic TPU's refusal leads with its reason and ends with diagnostics: both ends kept.
             text = str(error)

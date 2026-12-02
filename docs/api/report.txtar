@@ -26,7 +26,7 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .path(self, step: int) -> str
   .pinned(self, step: int | str | None = None) -> int
   .placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
-  .placement(self, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement
+  .placement(self, step: int | str | None, *, mesh=None, layout=None, unread: tuple[tuple[str, ...], ...] = ()) -> HostPlacement
   .position(self, step: int, share: DataPartition) -> bytes | None
   .posthoc_ema(self, std: float, step: int | None = None) -> Variables
   .profile_metadata(self, step: int) -> tuple[int, tuple[float, ...]]
@@ -748,6 +748,10 @@ dew.decision.layout.OptionLines
   values: dew.decision.layout.Values = Values(indexed=None, item='[{index}] {value}', start=0, empty=None, names='as_is')
   alike: bool = False
   unnamed: str | None = None
+  exact: bool = False
+  kind_render: collections.abc.Mapping[str, Render] = builtins.dict()
+  falsy_criteria: bool = False
+  rstrip: bool = False
 dew.decision.layout.Reads
   table: tuple[tuple[str, str, How], ...]
 dew.decision.layout.RequestSummary
@@ -957,6 +961,8 @@ dew.nn.backbones.decoder_stack.Loop
   gathered: bool = False
   exit_at: Literal['coda', 'block'] = 'coda'
   exit_by: Literal['token', 'row'] = 'token'
+  blocks: tuple[tuple[int, int], ...] | None = None
+  euler: bool = False
 dew.nn.backbones.jepa.JepaPredictor
   mlp_ratio: int = 4  [keyword-only]
   dtype: str | type[Any] | numpy.dtype | jax._src.typing.SupportsDType | Any | None = None  [keyword-only]
