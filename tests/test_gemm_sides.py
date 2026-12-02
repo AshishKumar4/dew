@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import generations
+from generation_support import COMPILES_ON_CPU, generations
 from reference_error import assert_as_exact
 from test_gemm_template import DEPTH, ROUTED, ROWS, SEEDS, SIZES, WIDTH, _draw, biased_row, normed
 
@@ -196,6 +196,7 @@ def test_a_hooked_product_of_no_rows_is_empty_with_zero_side_gradients(hooked, d
             np.testing.assert_array_equal(np.asarray(got.value), np.zeros(side.value.shape, np.float32))
 
 
+@COMPILES_ON_CPU
 @pytest.mark.parametrize('hook', ['epilogue', 'prologue'])
 @pytest.mark.parametrize('ordered', [False, True], ids=['feature first', 'rows first'])
 def test_a_rectangular_side_follows_its_declared_axes_in_the_selected_program(hook, ordered):
@@ -256,8 +257,13 @@ def test_a_rectangular_side_follows_its_declared_axes_in_the_selected_program(ho
         np.testing.assert_array_equal(got, want)
 
 
+@COMPILES_ON_CPU
 @pytest.mark.parametrize('hook', ['epilogue', 'prologue'])
 def test_a_mosaic_pin_cannot_bypass_the_side_order_of_its_call(hook):
+    import cProfile
+
+    from dew.nn.kernels.templates.gemm.sides import in_launch_order
+
     rows, depth, width = 192, 64, 128
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     op = grouped_matmul.MosaicGmm()
@@ -271,7 +277,12 @@ def test_a_mosaic_pin_cannot_bypass_the_side_order_of_its_call(hook):
                        *((side, ()) if hook == 'prologue' else ((), side)), out_dtype='float32',
                        trans_rhs=False, interpret=False, hooks=hooks)
     with generation.assumed('sm90'):
-        target = generation.gpu_target()
-        tile = op.derived(binding(ordered=True), target)
-        assert tile is not None
-        assert not op.pinnable(binding(ordered=False), tile)
+        forward, reverse = binding(ordered=True), binding(ordered=False)
+        with cProfile.Profile() as search:
+            tile = op.derived(forward, generation.gpu_target())
+            assert tile is not None and op.pinnable(forward, tile)
+            assert not op.pinnable(reverse, tile)
+            assert op.derived(reverse, generation.gpu_target()) is None
+        # The two calls each have one side. Walk it once, on first use, not at each candidate or
+        # again at the pin. Count real comparisons without replacing a planner or admission method.
+        assert sum(s.callcount for s in search.getstats() if s.code == in_launch_order.__code__) == 2
