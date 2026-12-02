@@ -501,7 +501,7 @@ def test_a_fresh_fit_with_room_for_its_state_alone_is_refused_in_two_compiles(mo
     """A fresh fit that chooses its own microbatches, on devices with room for its state and for no plan of
     its step: its start's schedule reads no place of the ladder as fitting, so its second compile is the
     place that needs least, at the finest split, without its narrow copies, and that miss refuses it, no place
-    needing more asked (`FitSearch.settled_least`; owner, BIBLE §6: at most two compiles; row 8411: such a
+    needing more asked (`FitSearch.asked_least`; owner, BIBLE §6: at most two compiles; row 8411: such a
     fit climbed 12 to 14 compiles before it streamed). Refused so before its state is placed, the miss beyond
     what placing frees, its initializer never runs on the devices (`StepCompiler.refuse_unplaced`)."""
     from affine_run import Replaying
