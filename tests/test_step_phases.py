@@ -1442,15 +1442,11 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
     assert (int(state.step), int(state.updates)) == (6, 2)
 
 
-def _none(row) -> bool:
-    """A filter that keeps no row."""
-    return False
-
-
 def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_whatever_its_rows():
     """Four phases on one process, the first cropping `x`, the second and the third shifting it with one
-    step object, at eight rows and then sixteen, and a last the run never reaches, whose filter keeps no
-    row: each later phase's step is read and planned on a thread of its own by its own key, its batch's
+    step object, at eight rows and then sixteen, and a last the run never reaches, eight records read once in
+    batches of sixteen, its short one dropped: each later phase's step is read and planned on a thread of
+    its own by its own key, its batch's
     shapes beside its pass count and device steps (`LaterPlans`, `phase_key`), the last, delivering no
     batch, passed over, and each boundary takes the executable planned for it, the loop's thread compiling
     none of those programs once the planning began (row 5400: a plan kept by its program alone served the
@@ -1469,8 +1465,8 @@ def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_wh
         return Memory(columns, identity=f"corpus{tag}").repeat().batch(rows).map(step)
 
     shifted = phase_device_worker.Shifted()
-    unread = Memory({name: phase_device_worker.columns(3, 64, 3)[name] for name in ("x", "a", "b", "id")},
-                    identity="corpus3").filter(_none, reason="none").batch(16).map(shifted)
+    unread = Memory({name: phase_device_worker.columns(3, 8, 3)[name] for name in ("x", "a", "b", "id")},
+                    identity="corpus3").batch(16).map(shifted)
     data = compile(phases(DataPhase(chain(0, phase_device_worker.Scaled(), 8), Steps(2)),
                           DataPhase(chain(1, shifted, 8), Steps(4)),
                           DataPhase(chain(2, shifted, 16), Steps(6)), DataPhase(unread)),
