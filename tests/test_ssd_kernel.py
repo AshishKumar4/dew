@@ -701,57 +701,112 @@ def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
     assert {"ssd_forward", "ssd_backward"} <= names, (case, names)
 
 
-@pytest.mark.parametrize("mode", ["after", "apart-1", "apart-2", "packed", "forked"])
+def _stepwise_apart(hooks: recurrence.Hooks, operands: recurrence_chunk.Chunk):
+    """Group-by-group stepwise oracle for turned `reads='apart'` calls (Mamba-3 SISO `ranks=1` and MIMO
+    `ranks=2`): each group of `ranks` tokens reads the memory before the group, then updates the memory with
+    the group's writes and decays in order."""
+    from dew.algebra import scan as alg_scan
+    from dew.nn.attention_masks import repeat_kv_heads
+    from dew.nn.precision import accurate_exp, at_least_fp32
+
+    dtype = jnp.result_type(operands.query, operands.key, operands.value)
+    work = at_least_fp32(dtype)
+    rows, length, heads, head_dim = operands.value.shape
+    keys = operands.key.shape[-1]
+    ranks = hooks.ranks
+    groups = length // ranks
+    q = repeat_kv_heads(operands.query.astype(work), heads).reshape(rows, groups, ranks, heads, keys)
+    k = repeat_kv_heads(operands.key.astype(work), heads).reshape(rows, groups, ranks, heads, keys)
+    v = operands.value.astype(work).reshape(rows, groups, ranks, heads, head_dim)
+    g = operands.log_decay.astype(work).reshape(rows, groups, ranks, heads)
+    b = operands.beta.astype(work).reshape(rows, groups, ranks, heads)
+    t = operands.turn.astype(work).reshape(rows, groups, ranks, heads, hooks.turns)
+    scale = jnp.asarray(hooks.scale or 1.0, work)
+    init = (jnp.zeros((rows, heads, keys, head_dim), work) if operands.state is None
+            else operands.state.astype(work))
+
+    def one_group(state, step):
+        qg, kg, vg, gg, bg, tg = step
+        outs = []
+        # Read each rank against the state entering the group, decayed and rotated through its own token.
+        cur = state
+        for r in range(ranks):
+            cur = (alg_scan.turned(cur, tg[:, r, :, None, :], axis=-2)
+                   * accurate_exp(gg[:, r])[:, :, None, None])
+            outs.append(scale * jnp.einsum("bhk,bhkv->bhv", qg[:, r], cur))
+        # Update the state across the group's tokens in order.
+        upd = state
+        for r in range(ranks):
+            upd = (alg_scan.turned(upd, tg[:, r, :, None, :], axis=-2)
+                   * accurate_exp(gg[:, r])[:, :, None, None])
+            upd = upd + (bg[:, r, :, None, None] * kg[:, r, :, :, None] * vg[:, r, :, None, :])
+        return upd, jnp.stack(outs, axis=1)
+
+    final, out = jax.lax.scan(one_group, init, tuple(jnp.moveaxis(x, 1, 0) for x in (q, k, v, g, b, t)))
+    out = jnp.moveaxis(out, 0, 1).reshape(rows, length, heads, head_dim)
+    if operands.skip is not None:
+        out = out + operands.skip[None, None, :, None].astype(work) * operands.value.astype(work)
+    return out.astype(dtype), final
+
+
+@pytest.mark.parametrize("mode", ["after-bf16", "apart-1-bf16", "apart-2-bf16", "packed-bf16",
+                                  "forked-bf16", "apart-1-fp32"])
 def test_turned_calls_through_tpu_route_match_reference_check1(mode):
     """Row 7940: turned calls (after, Mamba-3 SISO `apart=1`, MIMO `apart=2`, packed, and forked with entry
     writes and load rotations) through `recurrence_chunk.chunk` with `'tpu'` (interpreted off TPU) match
-    the token-by-token recurrence oracle from float64 under check 1 across forward and backward."""
+    their stepwise/document oracle from float64 under check 1 across forward and backward."""
     import dataclasses
 
     from test_recurrence_chunk import (
         TURNED,
         chunk_on,
         document_by_document,
-        entered_draw,
         entering_documents,
+        narrowed_draw,
         token_by_token,
     )
 
-    if mode == "forked":
+    if mode == "forked-bf16":
+        hooks = dataclasses.replace(TURNED, skip=False)
+
         def draw(seed: int):
-            return entered_draw(TURNED, seed, entries=True)
+            op, cot = narrowed_draw(hooks, seed)
+            return op, (cot[0].astype(op.value.dtype), cot[1])
 
         def ours(op, cot):
             return with_gradients(
-                lambda given: chunk_on("tpu", TURNED, entering_documents(given), chunk_size=64))(op, cot)
+                lambda given: chunk_on("tpu", hooks, entering_documents(given), chunk_size=64))(op, cot)
 
         def ref(op, cot):
-            return with_gradients(lambda given: document_by_document(TURNED, given))(op, cot)
+            return with_gradients(lambda given: document_by_document(hooks, given))(op, cot)
 
         truth = ref
     else:
-        mode_id = ("after", "apart-1", "apart-2", "packed").index(mode)
-        rows, length, heads, keys, values, pairs = 1, 128, 2, 16, 16, 4
-        reads = "after" if mode == "after" else "apart"
-        ranks = 2 if mode == "apart-2" else 1
+        modes = ("after-bf16", "apart-1-bf16", "apart-2-bf16", "packed-bf16", "apart-1-fp32")
+        mode_id = modes.index(mode)
+        dtype = jnp.float32 if mode.endswith("fp32") else jnp.bfloat16
+        rows, length, heads, keys, values, pairs = 1, 128, 8, 16, 16, 4
+        reads = "after" if mode.startswith("after") else "apart"
+        ranks = 2 if mode.startswith("apart-2") else 1
         hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, skip=True, scale=0.5,
                                  reads=reads, ranks=ranks, turns=pairs)
         starts = (jnp.zeros((rows, length), bool).at[:, 0].set(True)
-                  .at[:, 40].set(True).at[:, 90].set(True) if mode == "packed" else None)
+                  .at[:, 40].set(True).at[:, 90].set(True) if mode.startswith("packed") else None)
+        g_hi = 0.04 if dtype == jnp.float32 else 0.3
 
         def draw(seed: int):
             rng = np.random.default_rng([7940, mode_id, seed])
-            q = jnp.asarray(rng.standard_normal((rows, length, heads, keys)).astype(np.float32))
-            k = jnp.asarray(rng.standard_normal((rows, length, heads, keys)).astype(np.float32))
-            v = jnp.asarray(rng.standard_normal((rows, length, heads, values)).astype(np.float32))
-            g = jnp.asarray(-rng.uniform(0.02, 0.3, (rows, length, heads)).astype(np.float32))
-            beta = jnp.asarray(rng.uniform(0.1, 0.8, (rows, length, heads)).astype(np.float32))
+            q = jnp.asarray(rng.standard_normal((rows, length, heads, keys)).astype(np.float32), dtype)
+            k = jnp.asarray(rng.standard_normal((rows, length, heads, keys)).astype(np.float32), dtype)
+            v = jnp.asarray(rng.standard_normal((rows, length, heads, values)).astype(np.float32), dtype)
+            g = jnp.asarray(-rng.uniform(0.01, g_hi, (rows, length, heads)).astype(np.float32))
+            beta = jnp.asarray(rng.uniform(0.1, 0.8, (rows, length, heads)).astype(np.float32), dtype)
             skip = jnp.asarray(rng.standard_normal((heads,)).astype(np.float32))
             state = jnp.asarray(rng.standard_normal((rows, heads, keys, values)).astype(np.float32))
             turn = jnp.asarray(rng.uniform(-0.5, 0.5, (rows, length, heads, pairs)).astype(np.float32))
             op = recurrence_chunk.Chunk(q, k, v, log_decay=g, beta=beta, state=state, skip=skip,
                                         turn=turn)
-            cot = (jnp.asarray(rng.standard_normal((rows, length, heads, values)).astype(np.float32)),
+            cot = (jnp.asarray(rng.standard_normal((rows, length, heads, values)).astype(np.float32), dtype),
                    jnp.asarray(rng.standard_normal((rows, heads, keys, values)).astype(np.float32)))
             return op, cot
 
@@ -760,9 +815,11 @@ def test_turned_calls_through_tpu_route_match_reference_check1(mode):
                 lambda given: chunk_on("tpu", hooks, dataclasses.replace(given, starts=starts),
                                        chunk_size=64))(op, cot)
 
+        oracle = _stepwise_apart if ranks > 1 else token_by_token
+
         def ref(op, cot):
             return with_gradients(
-                lambda given: token_by_token(hooks, dataclasses.replace(given, starts=starts)))(op, cot)
+                lambda given: oracle(hooks, dataclasses.replace(given, starts=starts)))(op, cot)
 
         truth = ref
 
