@@ -454,10 +454,11 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # GEMM's at 64 x 128 (85: three calls of both operands from slots, 18 advances) and 128
                        # x 256 and the grouped forward's (both 3 no-ops a 256-wide call); a ring slot's
                        # address and parity 6 a wait in both kernels (24 and 26 instructions of their groups
-                       # no other primitive issues); a copy 24.5 to 29.5 a warp in the forward's producer (two
-                       # a step) and 33.5 in the dense GEMM's.
+                       # no other primitive issues). Each tiled load issues the coordinate workaround's
+                       # two votes, bit reverse, first-set-bit and subtract; the lane ID both copies read
+                       # is shared. Descriptor and coordinate register moves vary even at one rank.
                        control=Control(wait=2, turn=6, arrival=1, retire=1, product=1, descriptor=5.5,
-                                       advance=1, wide=3, copy=28, commit=2, trip=1),
+                                       advance=1, wide=3, load_coordinates=5, commit=2, trip=1),
                        tma=True, dependent_launch=True, cluster=2)
 # Blackwell's tcgen05 family: tcgen05 (sm_100a) and mma.sync, no wgmma; tensor memory, a pair's 2-CTA
 # products and multicast, block-scaled operands (PTX ISA, tcgen05.mma's kind::mxf8f6f4 and mxf4nvf4).
