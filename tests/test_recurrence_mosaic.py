@@ -16,7 +16,6 @@ import collections
 import contextlib
 import dataclasses
 import functools
-import json
 import types
 from collections.abc import Callable
 
@@ -37,7 +36,13 @@ from kernel_compile import (
     spill_roles,
     spills,
 )
-from recurrence_gate_support import probed_case, renamed_records
+from recurrence_gate_support import (
+    advance_compile_slot,
+    compile_packed_kda_rung,
+    has_packed_kda_rung,
+    probe_spilled,
+    probed_case,
+)
 from reference_error import assert_as_exact, declared_seeds
 from test_recurrence_chunk import (
     FORMED,
@@ -1427,11 +1432,13 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
                 return []
             if derived is None:
                 # Refused: a launch's registers or shared memory past the device's at every tile.
-                refused.append(f"{name} {jnp.dtype(dtype).name}{' training' if training else ''}"
-                               f"{' packed' if packed else ''}")
+                refused.append(f"{name} {jnp.dtype(dtype).name}{' training' if training else ''}")
+                assert not template.MOSAIC.eligible(bound, facts)
                 return []
-            if variant is not None and variant != TWO_ROLES:
-                others = [tiles for tiles in template.MOSAIC.variants(bound, facts) if tiles != derived]
+            if isinstance(variant, int):
+                # The variants beside the derived tiles, whatever their order (`Mosaic.variants`).
+                others = [tiles for tiles in template.MOSAIC.variants(bound) if tiles != derived]
+                assert len(others) <= NEIGHBOURS, f"{name} has {len(others)} variants, past NEIGHBOURS"
                 return [case(name, dtype, args, starts, bound, tiles, training=training, packed=packed,
                              kind='') for tiles in others[variant:variant + 1]]
             if training and not template.backward_holds(
@@ -1647,24 +1654,6 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
 
 
 _PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
-_PACKED_KDA_SM100_RUNGS: dict[tuple[str, mainloop.Tiles], list[dict]] = {}
-
-
-def _wire_models(models: dict) -> dict:
-    """JSON-normalized model records so in-process and child-process records compare equal."""
-    return json.loads(json.dumps({name: model.record() for name, model in models.items()}))
-
-
-def _compile_packed_kda_rung(case, tiles: mainloop.Tiles, build: str) -> list[dict]:
-    """Full-program sm100 compile for packed KDA at exact `tiles`, reusing cached evidence when present."""
-    key = (build, tiles)
-    if (cached := _PACKED_KDA_SM100_RUNGS.get(key)) is not None:
-        reused = renamed_records(cached, case.name)
-        assert json.loads(json.dumps(reused[0]["models"])) == _wire_models(case.models)
-        return reused
-    found = compile_mosaic_kernels([case], 'sm100', builds=(build,))
-    _PACKED_KDA_SM100_RUNGS[key] = found
-    return found
 
 
 def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: dict, build: str) -> tuple:
@@ -1684,7 +1673,7 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
 
     def compile_full(current_cases: list) -> list[dict]:
         if share_rungs and len(current_cases) == 1 and current_cases[0].name in launched:
-            return _compile_packed_kda_rung(current_cases[0], launched[current_cases[0].name][1], build)
+            return compile_packed_kda_rung(current_cases[0], launched[current_cases[0].name][1], build)
         return compile_mosaic_kernels(current_cases, target, builds=(build,))
 
     cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
@@ -1722,15 +1711,19 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
         apart.clear()
         launched.clear()
         cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
-        if (share_rungs and len(cases) == 1 and cases[0].name in launched
-                and (build, launched[cases[0].name][1]) in _PACKED_KDA_SM100_RUNGS):
-            probed = False
-            found = compile_full(cases)
-            continue
         probe = (probed_case(cases[0], target, prev_owners)
                  if prev_owners and len(cases) == 1 and cases[0].name in launched
                  and template._base(launched[cases[0].name][1]) == prev_base
                  else None)
+        if (share_rungs and len(cases) == 1 and cases[0].name in launched
+                and has_packed_kda_rung(build, launched[cases[0].name][1])):
+            probed = False
+            ignored = apart.get(cases[0].name, set())
+            spilled_probe = (None if probe is None or not prev_owners
+                             else probe_spilled(prev_owners, lambda run: refused_kernels(run, ignored)))
+            found = compile_packed_kda_rung(cases[0], launched[cases[0].name][1], build,
+                                            spilled_probe=spilled_probe)
+            continue
         probed = probe is not None
         found = compile_mosaic_kernels([probe], target, builds=(build,)) if probed else compile_full(cases)
     return cases, found, spilled
@@ -1793,9 +1786,9 @@ def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(
         return case, launches, apart
 
     for build in each_build('sm100'):
-        current, probed = tiles, False
+        current, probed, skipped_probe = tiles, False, False
         case, launches, apart = forced_case(current)
-        found = _compile_packed_kda_rung(case, current, build)
+        found = compile_packed_kda_rung(case, current, build)
         while True:
             spilled = frozenset(
                 kernel["kernel"] for run in runs(found) for kernel in run.get("kernels", ())
@@ -1803,7 +1796,7 @@ def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(
             if not spilled:
                 if probed:
                     probed = False
-                    found = _compile_packed_kda_rung(case, current, build)
+                    found = compile_packed_kda_rung(case, current, build)
                     continue
                 break
             owners = template._owners(spilled, launches)
@@ -1811,18 +1804,22 @@ def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(
                 producers = template.MOSAIC._raised(bound, current, spilled, facts)
             if producers is None:
                 if probed:
-                    found = _compile_packed_kda_rung(case, current, build)
+                    found = compile_packed_kda_rung(case, current, build)
+                elif skipped_probe:
+                    advance_compile_slot(1)
                 break
             current = dataclasses.replace(current, producers=producers)
             case, launches, apart = forced_case(current)
-            if (build, current) in _PACKED_KDA_SM100_RUNGS:
-                probed = False
-                found = _compile_packed_kda_rung(case, current, build)
-                continue
             probe = probed_case(case, 'sm100', owners)
-            probed = probe is not None
+            if has_packed_kda_rung(build, current):
+                probed = False
+                spilled_probe = None if probe is None else probe_spilled(owners)
+                found = compile_packed_kda_rung(case, current, build, spilled_probe=spilled_probe)
+                skipped_probe = spilled_probe is not None and spilled_probe(found)
+                continue
+            probed, skipped_probe = probe is not None, False
             found = (compile_mosaic_kernels([probe], 'sm100', builds=(build,)) if probed
-                     else _compile_packed_kda_rung(case, current, build))
+                     else compile_packed_kda_rung(case, current, build))
         assert resource_failures([case], found, {label: launches}, apart) == []
 
 
