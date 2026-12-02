@@ -233,9 +233,10 @@ def test_an_ordinary_row_ladder_starts_each_copy_on_a_shared_unit(chunk, first, 
     expected = np.arange(64)[None, :] + 1000.0 * np.arange(8)[:, None]
     np.testing.assert_array_equal(got[:stored], expected[:stored])
 
-def test_a_packed_chunk_is_sought_within_the_tile_and_its_issuers_piece_alike():
-    """A 96-column tile whose issuer emits 64 columns at once stages NVFP4 codes (two a byte) in chunks
-    dividing both, 32 columns (16 bytes a row), not 64, which the tile's last 32 columns do not fill."""
+def test_a_chunk_is_sought_within_the_tile_and_its_issuers_piece_alike():
+    """A tcgen05 issuer reads 64 columns at a time: one piece fills a buffer of a 256-column byte output,
+    not a whole 128-byte swizzle. A 96-column packed output takes chunks dividing both widths."""
+    assert stores.output_staging(256, (jnp.uint8,), piece=64) == (64, 2)
     codes = stores.Output((64, 96), jnp.uint8, 2)
     assert stores.output_staging(96, (jnp.uint8,), piece=64, packed=(codes,)) == (32, 2)
 

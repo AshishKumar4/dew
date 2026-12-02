@@ -181,6 +181,143 @@ def _abstractly(mesh: jax.sharding.AbstractMesh) -> tuning.Placement:
     return tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)
 
 
+def test_a_measured_derived_forward_reports_no_spurious_tuning_win(tmp_path, monkeypatch):
+    """The measured knob has no machine-dependent emission mode; its timing still belongs to the
+    derived program on this GPU. A genuinely faster different tile remains a measurable gap."""
+    from dew.nn.kernels.templates import attention_mosaic
+
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    q = jax.ShapeDtypeStruct((1, 640, 4, 128), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 640, 2, 128), jnp.bfloat16)
+    spans = attention.spans(640, 640, 1, causal=True)
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    with generation.assumed(target):
+        op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=False)
+        ba = op.keyed(op.bind(*args, interpret=False, residuals=attention.Kept.NONE))
+        derived = op.tuning_config(ba.heuristics_config)
+        other = next(config for config in ba.autotuning_configs if config != derived)
+        _merged_pick(target.device_kind, ba, tuning.Timings({derived: _timed(1.0)}))
+        assert tuning.gaps(target.device_kind) == []
+        _merged_pick(target.device_kind, ba, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}))
+        [gap] = tuning.gaps(target.device_kind)
+        assert gap.derived == derived and gap.picked == other and gap.gain == 2.0
+
+
+def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_tile(tmp_path, monkeypatch):
+    """Hooks that agree at the 16-row lookup probe can disagree in legality or work on a real 64-row
+    tile. Only the measured program can use its timing, at every placement of the grouped launch."""
+    from dew.nn.kernels import tuning_evidence
+    from dew.nn.kernels.templates import attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    q = jnp.zeros((1, 128, 2, 256), jnp.bfloat16)
+    k, spans = q[:, :, :1], attention.spans(128, 128, 1, causal=True)
+    target = generation.gpu_target("sm90")
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+
+    def observe(activation):
+        def gate(out, side):
+            if out.shape[0] != 64 or activation is None:
+                return out.T.reshape(out.shape) + side
+            return out * activation(side)
+
+        hooks = attention.Hooks(output=Hook(gate, (Side(q, attention.Kind.OUTPUT),)))
+        op, args = attention_mosaic._forward_call(q, k, k, spans, hooks, scale=None, natural=False)
+        own = op.bind(*args, interpret=False, residuals=attention.Kept.NONE)
+        key = op.keyed(own)
+        return tuning.Observed(op, key, None, own, None, tuning.Placement.current(),
+                               tuning_evidence.admission(op, tuning._live_bucket(op, key), own))
+
+    with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
+        measured, rebuilt, different, unchunked = map(observe, (jnp.tanh, jnp.tanh, jnp.sin, None))
+        wide = next(tile for tile in measured.admission.programs if isinstance(tile, attention_mosaic.Tiles)
+                    and tile.block_k == 128 and tile.columns is None)
+        assert wide not in measured.keyed.autotuning_configs and wide not in unchunked.admission.programs
+        assert measured.admission.programs.keys() == different.admission.programs.keys()
+        assert len({tuning._distinct_key(c) for c in (measured, different, unchunked)}) == 1
+        completed = rebuilt.op.completed(rebuilt.arguments, wide)
+        signature = measured.admission.programs[wide]
+        timing = dataclasses.replace(_timed(1.0), metadata={"program": signature})
+        _merged_pick(target.device_kind, measured.keyed, tuning.Timings({wide: timing}))
+        [(key, (_, saved))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
+        assert key == tuning._launch_key(rebuilt.keyed)
+        _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved})
+        with tuning.reading():
+            assert rebuilt.op.taken(rebuilt.arguments) == completed
+            assert different.op.taken(different.arguments) != completed
+        assert tuning._settle([measured, rebuilt], measurer=None) == 0
+        assert tuning._effective(rebuilt) == completed
+        op = measured.op
+        if not isinstance(op, attention_mosaic.MosaicForward):
+            raise TypeError(op)
+        needed = op.staged_bytes(measured.arguments, wide, target)
+        constrained = dataclasses.replace(target, shared_limit=needed - 1)
+
+    with (generation.assumed(constrained),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, constrained))):
+        limited = observe(jnp.tanh)
+        assert wide not in limited.admission.programs
+
+    # Each failure is independent, even when two programs have the very same set of candidate configs.
+    for incompatible in (limited, unchunked, different):
+        _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved})
+        assert tuning._settle([rebuilt, incompatible], measurer=None) == 1
+        assert tuning._effective(rebuilt) is None
+
+    # Displacement is allowed: A→B→A must miss rather than use B's distinct program at the same config.
+    other_time = dataclasses.replace(_timed(1.0), metadata={"program": different.admission.programs[wide]})
+    key = tuning._launch_key(different.keyed)
+    replacement = tuning.Timings({wide: other_time})
+    tuning._store(target.device_kind, {key: (tuning._description(different), replacement)})
+    [(_, (_, saved_b))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
+    _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved_b})
+    with tuning._placed_in(rebuilt.placed), tuning.reading():
+        assert different.op.taken(different.arguments) == completed
+        assert rebuilt.op.taken(rebuilt.arguments) != completed
+
+    unverified = tuning.Timings({wide: _timed(1.0)})
+    _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: unverified})
+    with tuning._placed_in(rebuilt.placed), tuning.reading():
+        assert rebuilt.op.taken(rebuilt.arguments) != completed
+
+
+def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():
+    from dew.algebra import fusion
+    from dew.nn.kernels import tuning_evidence
+    from dew.nn.kernels.templates import attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    q = jnp.zeros((1, 8, 2, 64), jnp.bfloat16)
+    k = q[:, :, :1]
+    v = jnp.ones_like(k)
+    gate = jnp.full_like(q, 0.5)
+    spans = attention.spans(8, 8, 1, causal=True)
+
+    def hooked(out, side):
+        return out * (side if jax.config.jax_threefry_partitionable else -side)
+
+    def run(q, k, v, g):
+        hooks = attention.Hooks(output=Hook(hooked, (Side(g, attention.Kind.OUTPUT),)))
+        return attention_mosaic.forward(q, k, v, spans, hooks, interpret=True)
+
+    target = generation.gpu_target("sm90")
+    with generation.assumed(target), tuning.reading(), tuning_evidence.measuring(target):
+        with jax.threefry_partitionable(new_val=True), tuning.seen() as found:
+            _, record = fusion.recorded(lambda: jax.make_jaxpr(run)(q, k, v, gate))
+            record.replay()
+        call = next(c for c in found if isinstance(c.op, attention_mosaic.MosaicForward) and not c.op.scaled)
+        digest = call.admission.programs[call.config]
+        replays = tuning_evidence.bound_replays(call.admission)
+        with jax.threefry_partitionable(new_val=False):
+            def executed(config):
+                return jax.jit(replays[config])(q, k, v, spans.start, spans.end, gate)[0]
+            compiled = tuning._candidate_compiles(call.op, call.keyed, [call], executed)
+            value = compiled[call.config].result()
+        np.testing.assert_array_equal(np.asarray(value), np.full(q.shape, 0.5))
+    assert tuning_evidence.replay(digest) is None
+
+
 def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch):
     """A launch's pick read once its trace has ended, under the mesh it traced in (`tuning._placed_in`,
     `Observed.placed`), as tokamax reads it: the A100's pick under an abstract A100's mesh, where this
@@ -192,8 +329,8 @@ def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch)
         jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)), "sm80"))
     with jax.default_device(jax.devices("cpu")[0]):
         with tuning._placed_in(placed):
-            assert tuning._pick(ba).fastest_config == other
-        assert tuning._pick(ba) is None
+            assert tuning._pick(ba.op, ba).fastest_config == other
+        assert tuning._pick(ba.op, ba) is None
 
 
 @pytest.mark.parametrize("caller", ["abstract-of-another-size", "concrete-cpu"])
@@ -215,7 +352,7 @@ def test_a_pick_is_read_under_its_launchs_mesh_whatever_its_callers_mesh(tmp_pat
             jax.sharding.AbstractMesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)))
     with held, tuning._placed_in(placed):
         assert generation.placed_device().device_kind == a100
-        assert tuning._pick(ba).fastest_config == other
+        assert tuning._pick(ba.op, ba).fastest_config == other
 
 
 def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_callers(tmp_path,
@@ -233,7 +370,7 @@ def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_
     empty = _abstractly(jax.sharding.AbstractMesh((), ()))
     with jax.default_device(host), jax.sharding.use_abstract_mesh(a100), tuning._placed_in(empty):
         assert tuning._mesh_kind(tuning.Placement.current()) == host.device_kind
-        assert tuning._pick(ba).fastest_config == derived
+        assert tuning._pick(ba.op, ba).fastest_config == derived
 
 
 def test_a_launch_traced_on_a_concrete_mesh_is_settled_on_its_devices():

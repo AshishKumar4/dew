@@ -1732,3 +1732,33 @@ def test_a_scaled_partial_joins_its_scales_where_neither_order_holds_and_differe
     value, pull = jax.vjp(scaled_partial, *operands)
     assert float(value) == 1.125
     assert tuple(float(g) for g in pull(f16(0.25))) == (0.125, 18432.0, 9 * 2.0 ** -20)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_minimal_remat_wide_mlp_holds_every_order(edge):
+    """`gated_mlp._wide_minimal_rule` (minimal-remat wide MLP with hidden-only primal and formed-down
+    differentiated path, `declared_tangent`): every order in rows and kernels, finite wherever float64 and
+    the plain gated MLP are."""
+    from dew.nn import activations
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
+    from dew.nn.gated_mlp import wide_products
+    from dew.nn.residuals import recomputing
+
+    policy = REMAT_POLICIES["minimal"]
+    recomp = recomputed_inside(policy)
+    retained = (*policy.save, *policy.offload)
+    shapes = ((8, 32), (32, 32), (32, 32), (32, 32))
+    primals = normal_draw(19580, *shapes, scale=EDGES[edge])
+    direction = normal_draw(19581, *shapes, scale=EDGES[edge])
+    (cotangent,) = normal_draw(19582, (8, 32))
+    product = activations.gated_product("swiglu", implementation="xla")
+
+    def minimal(rows, gate, up, down):
+        with recomputing(recomp, retained=retained):
+            return wide_products(rows, (gate, up, down), "swiglu")
+
+    def plain(rows, gate, up, down):
+        return product(rows @ gate, rows @ up) @ down
+
+    assert_contract(minimal, primals, direction, cotangent, f"minimal remat wide mlp {edge}",
+                    truth_fn=plain, plain_fn=plain)

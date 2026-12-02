@@ -30,6 +30,7 @@ from attention_oracle import (
     reference,
     value_and_grads,
 )
+from generation_support import COMPILES_FOR_TPU, INTERPRETS
 from gpu_flow import cells_of, run_cells
 from reference_error import (
     FEWEST_SEEDS,
@@ -133,6 +134,203 @@ def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dt
     segment_ids = packed_ids((300, 500, 100), (1000,), length=1024)
     structure = {"causal": True, "segment_ids": segment_ids, "live": segment_ids != 0}
     _on_par_on_a_tpu((2, 1024, 4, 128), None, dtype, structure, "the flash fallback", bias=bias.astype(dtype))
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_packed_bf16_template_step_compiles_on_libtpus_v5e():
+    """The 200-token T5-bias call, including dQ/dK/dV and bias gradients. An arbitrary scalar offset
+    into the packed span table cannot be a 4096-bit DMA; lower and compile, rather than interpreting it."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.training.ahead import compile_only_tpus
+
+    device = compile_only_tpus("v5e:1x1")[0]
+    mesh = jax.sharding.Mesh(np.asarray([device]), ("x",))
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    q = jax.ShapeDtypeStruct((1, 200, 2, 64), jnp.bfloat16, sharding=placed)
+    bias = jax.ShapeDtypeStruct((1, 2, 200, 200), jnp.bfloat16, sharding=placed)
+    ids = packed_ids((60, 90, 50), length=200)
+
+    def attend(q, k, v, bias):
+        return scaled_dot_product_attention(q, k, v, bias=bias, causal=True,
+                                            segment_ids=ids, implementation="template")
+
+    with generation.assumed("v5e"), jax.set_mesh(mesh), generation.chosen(attention_mainloop="mosaic"):
+        lowered = jax.jit(with_gradients(attend)).trace(q, q, q, bias, q).lower(lowering_platforms=("tpu",))
+        lowered.compile()
+    # Each walk reads the padded bias, not a widened full [B,H,Q,K] copy. dKV's fp32 gradient buffer
+    # has its own leading parameter axis and is intentionally not part of this input check.
+    seen = set()
+    for call in kernel_calls(lowered, unrun=True):
+        stage = call.name.partition("__l")[0]
+        if not stage.startswith(("attention_forward", "attention_training", "attention_dq", "attention_dkv")):
+            continue
+        bias_types = {dtype for shape, dtype in call.signature[0] if len(shape) == 4 and shape[:2] == (1, 2)
+                      and min(shape[2:]) >= 200}
+        if bias_types:
+            assert bias_types == {"bf16"}, (call.name, bias_types)
+            seen.add(stage.split("_")[1])
+    assert seen & {"forward", "training"} and {"dq", "dkv"} <= seen, seen
+
+
+@INTERPRETS
+def test_packed_v5e_span_entries_keep_each_rows_document_and_each_heads_values():
+    """Two distinct span-table rows, three heads, a partial final key tile, and zero-padded queries.
+    Equal logits make each expected value the causal mean of this document only."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+
+    tokens, heads, width = 200, 3, 64
+    ids = packed_ids((60, 90, 47), (83, 113), length=tokens)
+    q = jnp.zeros((2, tokens, heads, width), jnp.bfloat16)
+    positions = np.arange(tokens)
+    # Each document, head and row is distinguishable; exact powers of two gate the means elsewhere.
+    rows = (np.arange(2)[:, None, None] * 16 + np.arange(heads)[None, None, :] * 4
+            + ids[:, :, None] + positions[None, :, None] % 2).astype(np.float32)
+    v = jnp.broadcast_to(jnp.asarray(rows[:, :, :, None], jnp.bfloat16), q.shape)
+    spans = template.spans(tokens, tokens, 2, causal=True, segment_ids=jnp.asarray(ids))
+    with generation.assumed("v5e", interpreted=True):
+        out = jax.jit(lambda q, v: attention_mosaic.forward(q, q, v, spans, None, interpret=True))(q, v)
+    expected = np.zeros_like(rows)
+    for b, doc in enumerate(ids):
+        for i in np.flatnonzero(doc):
+            keep = (doc == doc[i]) & (positions <= i)
+            expected[b, i] = rows[b, keep].mean(axis=0, dtype=np.float64)
+    np.testing.assert_array_equal(np.asarray(out)[ids != 0, :, 0],
+                                  np.asarray(jnp.asarray(expected, jnp.bfloat16))[ids != 0])
+
+
+@INTERPRETS
+def test_mxu_query_gradients_are_zero_with_only_one_admissible_key():
+    """The first query of each document sees only itself after the causal window, even though the
+    batch has many queries, keys and nonzero output cotangents. Exercise the real saved chosen index."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    ids = packed_ids((43, 90), (71, 64), length=135)
+    q, k, v = qkv((2, 135, 3, 64), jnp.bfloat16, seed=0)
+    bias = (0.5 * jax.random.normal(jax.random.key(1), (2, 3, 135, 135))).astype(q.dtype)
+    dout = jax.random.normal(jax.random.key(2), q.shape).astype(q.dtype)
+    spans = template.spans(135, 135, 2, causal=True, sliding_window=64, segment_ids=ids)
+
+    def pull(q, k, v, bias, dout):
+        hooks = template.Hooks(score=Hook(template.Biased(None), (Side(bias, template.Kind.TILE),)))
+        _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, residuals=template.Kept.SPLIT,
+                                            interpret=True)
+        return attention_mosaic.backward(q, k, v, spans, hooks, dout, residuals=tuple(saved),
+                                         interpret=True).query
+
+    with generation.assumed("v5e", interpreted=True):
+        dq = jax.jit(pull)(q, k, v, bias, jnp.where(ids[:, :, None, None] != 0, dout, 0))
+    for row, place in [(0, 0), (0, 43), (1, 0), (1, 71)]:
+        np.testing.assert_array_equal(dq[row, place], jnp.zeros_like(q[row, place]))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("shared,nonlinear", [(False, False), (True, False), (True, True)],
+                         ids=["per-head", "broadcast-batch-and-head", "non-additive-tile"])
+def test_packed_tpu_bias_is_widened_on_the_tile_in_both_gradient_walks(shared, nonlinear):
+    """A BF16 T5 bias over partial tiles and two documents per row. Check the output and every
+    cotangent, including the sum into the shared bias, against the same call on the reference."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows, tokens, heads, width = 2, 135, 3, 64
+    segments = packed_ids((43, 90), (71, 64), length=tokens)
+    visible = (segments != 0)[:, :, None, None]
+    bias_shape = (1, 1, tokens, tokens) if shared else (rows, heads, tokens, tokens)
+
+    def draw(seed):
+        q, k, v = qkv((rows, tokens, heads, width), jnp.bfloat16, seed=seed)
+        bias = 0.5 * jax.random.normal(jax.random.key(2 * seed + 1), bias_shape)
+        dy = jax.random.normal(jax.random.key(2 * seed + 2), q.shape)
+        return q, k, v, bias.astype(q.dtype), dy.astype(q.dtype)
+
+    def reference(q, k, v, bias):
+        if nonlinear:
+            bias = jnp.square(bias.astype(jnp.result_type(bias, jnp.float32)))
+        out = scaled_dot_product_attention(q, k, v, bias=bias, causal=True, segment_ids=segments,
+                                           sliding_window=64, implementation="reference")
+        return jnp.where(visible, out, 0)
+
+    def mosaic_step(q, k, v, bias, dy):
+        spans = template.spans(tokens, tokens, rows, causal=True, segment_ids=segments, sliding_window=64)
+        def score(x, q_pos, k_pos, side):
+            del q_pos, k_pos
+            # Squaring at BF16 and widening afterwards would lose the derivative's/integrand's bits.
+            return x + jnp.square(side)
+        fn = score if nonlinear else template.Biased(None)
+        hooks = template.Hooks(score=Hook(fn, (Side(bias, template.Kind.TILE),)))
+        with generation.assumed("v5e", interpreted=True):
+            out, *saved = attention_mosaic.forward(q, k, v, spans, hooks, interpret=True,
+                                                   residuals=template.Kept.SPLIT)
+            grads = attention_mosaic.backward(q, k, v, spans, hooks, jnp.where(visible, dy, 0),
+                                              residuals=tuple(saved), interpret=True)
+        return jnp.where(visible, out, 0), grads.query, grads.key, grads.value, grads.score_params[0]
+
+    assert_as_exact(jax.jit(mosaic_step), jax.jit(with_gradients(reference)), draw,
+                    f"TPU BF16 packed score side, shared={shared}, nonlinear={nonlinear}", seeds=FEWEST_SEEDS)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("shared,banded", [(False, False), (True, False), (False, True)],
+                         ids=["per-head", "shared", "tile-and-band"])
+def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(shared, banded):
+    """A unique writer owns one key block and query tile, even when its gradient is shared afterwards.
+    Some dP exceed FP32, but each dBias is representable. The signed cotangent changes at every row."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    batch, queries, keys, heads, width = 2, 131, 259, 2, 128
+    lengths = np.array([128, 256], np.int32)
+    pos = np.where(np.arange(keys) % 2, -1.0, 1.0)
+    cot = np.where(np.arange(queries) % 2, -1.0, 1.0)
+    cot[0] = 0.0
+    v_exp = np.array([[90, 90], [-5, 40]])
+    do_exp = np.array([[40, 36], [5, 84]])
+    q = jnp.zeros((batch, queries, heads, width), jnp.bfloat16)
+    k = jnp.zeros((batch, keys, heads, width), q.dtype)
+    v = k.at[..., 0].set(jnp.asarray(np.ldexp(pos[None, :, None], v_exp[:, None, :]), q.dtype))
+    dy = q.at[..., 0].set(jnp.asarray(np.ldexp(cot[None, :, None], do_exp[:, None, :]), q.dtype))
+    # Distinguish a read at (q,k) from its transpose, but keep each score equal: side * side is 1.
+    signs = np.where((np.arange(queries)[:, None] + 2 * np.arange(keys)) % 5 < 2, -1., 1.)
+    shape = (1, 1, queries, keys) if shared else (batch, heads, queries, keys)
+    bias = jnp.asarray(np.broadcast_to(signs, shape), q.dtype)
+    spans = template.spans(queries, keys, batch, lengths=jnp.asarray(lengths))
+
+    def pull(q, k, v, bias, dy):
+        hooks = template.Hooks(score=Hook(lambda s, q, k, dense: s + dense * dense,
+                                         (Side(bias, template.Kind.TILE),)))
+        if banded:
+            # Band column 256 is key zero; its first half must remain unwritten.
+            band = jnp.zeros((batch, heads, queries, 512), bias.dtype)
+            origins = jnp.full((batch, 1, queries), -256, jnp.int32)
+            sides = (Side(bias, template.Kind.TILE), Side(band, template.Kind.BAND),
+                     Side(origins, template.Kind.QUERY))
+            def mixed(logits, q_pos, k_pos, dense, stripe, origin):
+                return logits + dense * dense + 2 * stripe
+            hooks = template.Hooks(score=Hook(mixed, sides))
+        _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, interpret=True,
+                                            residuals=template.Kept.SPLIT)
+        grad = attention_mosaic.backward(q, k, v, spans, hooks, dy, residuals=tuple(saved), interpret=True)
+        return grad.score_params[:2] if banded else grad.score_params[:1]
+
+    with generation.assumed("v5e", interpreted=True):
+        got = jax.jit(pull)(q, k, v, bias, dy)
+    # Scores are equal and visible values have zero mean, so dS = dO·V / length on each live key.
+    by_head = np.ldexp(cot[:, None] * pos[None, :], (v_exp + do_exp)[:, :, None, None])
+    by_head *= (np.arange(keys) < lengths[:, None])[:, None, None, :] / lengths[:, None, None, None]
+    dense_grad = by_head * (2 * signs)
+    expected = dense_grad.sum(axis=(0, 1), keepdims=True) if shared else dense_grad
+    np.testing.assert_array_equal(got[0], jnp.asarray(expected, q.dtype))
+    if banded:
+        expected_band = np.zeros((batch, heads, queries, 512))
+        expected_band[..., 256:] = 2 * by_head[..., :256]
+        np.testing.assert_array_equal(got[1], jnp.asarray(expected_band, q.dtype))
 
 
 ORACLE_CASES = {

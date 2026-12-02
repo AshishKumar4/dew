@@ -65,17 +65,36 @@ def shape_of(graph: EGraph, term, held: dict | None = None) -> tuple[int, ...] |
     return found
 
 
-def dtype_of(graph: EGraph, term, held: dict | None = None) -> np.dtype | None:
-    """The scalar dtype of `term`, an e-class the extractor supplied (`rules.dtype`), kept in `held` where
-    given (row 12974)."""
-    named = ("dtype", key(term))
+def _dtype_fact(graph: EGraph, fact, target, tag: str, held: dict | None) -> np.dtype | None:
+    """Look up a string-valued dtype fact in `graph`, cached in `held` under `tag`."""
+    named = (tag, key(target))
     if held is not None and named in held:
         return held[named]
-    known = graph.lookup_function_value(dtype_fact(term))
+    known = graph.lookup_function_value(fact(target))
     found = None if known is None else jnp.dtype(text(known))
     if held is not None:
         held[named] = found
     return found
+
+
+def dtype_of(graph: EGraph, term, held: dict | None = None) -> np.dtype | None:
+    """The scalar dtype of `term`, an e-class the extractor supplied (`rules.dtype`), kept in `held` where
+    given (row 12974)."""
+    return _dtype_fact(graph, dtype_fact, term, "dtype", held)
+
+
+def param_dtype_of(graph: EGraph, parameter, held: dict | None = None) -> np.dtype | None:
+    """The stated result dtype of an equation's `parameter` (`rules.param_dtype`), kept in `held` where
+    given."""
+    return _dtype_fact(graph, param_dtype, parameter, "param_dtype", held)
+
+
+def fact_holds(graph: EGraph, fact, operand, tag: str, held: dict) -> bool:
+    """Whether table-backed `fact(operand)` holds in `graph`, cached in `held` under `tag`."""
+    named = (tag, key(operand))
+    if named not in held:
+        held[named] = graph.lookup_function_value(fact(operand)) is not None
+    return held[named]
 
 
 VALUE = jnp.dtype(jnp.float32)
@@ -121,9 +140,9 @@ def _elementwise(graph: EGraph, primitive, params, operands, held: dict | None,
     if shapes is None:
         return Work()
     in_dtypes = [dtype_of(graph, operand, held) for operand in operands]
-    stated = None if parameter is None else graph.lookup_function_value(param_dtype(parameter))
+    stated = None if parameter is None else param_dtype_of(graph, parameter, held)
     if stated is not None:
-        out_dt = jnp.dtype(text(stated))
+        out_dt = stated
     elif predicate:
         out_dt = jnp.dtype(jnp.bool_)
     else:
@@ -178,7 +197,7 @@ def work(graph: EGraph, node, region: Region, held: dict | None = None,
     # decodes none.
     if (args := args_of(node, Term.leaf)) is not None:
         # The leaf's own shape from its region (a callback may read no table at a node it was not given).
-        leaf = key(Term.leaf(args[0]))
+        leaf = key(node)
         extent = region.extents.get(leaf)
         if extent is None:
             return Work()

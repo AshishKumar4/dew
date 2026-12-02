@@ -1,0 +1,11 @@
+{
+ "bytes": 3353259,
+ "kind": "release",
+ "license": "apache-2.0",
+ "origin": "release",
+ "path": "merges.txt",
+ "reference": "Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17/merges.txt",
+ "repo": "Qwen/Qwen3.5-0.8B",
+ "revision": "2fc06364715b967f1860aea9cf38778875588b17",
+ "sha256": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+}

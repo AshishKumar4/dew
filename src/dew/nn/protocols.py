@@ -804,6 +804,15 @@ class ExitPasses(NamedTuple):
 
 
 @runtime_checkable
+class Headed(Protocol):
+    """A decoder that may keep no vocabulary head (`CausalTransformer.vocab_head`): its release's readout
+    reads its final states, and no writer holds it without one."""
+
+    @property
+    def vocab_head(self) -> bool: ...
+
+
+@runtime_checkable
 class Looped(Protocol):
     """A decoder whose layer stack may run a block of its layers over its own output (`Loop`), None
     where it runs it once, and, where every pass of its loop exits (`Loop.exiting`), what a forward with
@@ -1060,20 +1069,6 @@ class ProjectionGroup:
     def held(self, params: Mapping) -> bool:
         """Whether `params`, the parameters at `path`, hold the group packed or every member."""
         return self.packed in params or all(member in params for member in self.members)
-
-    def apart(self, projection: Callable[[jax.Array], jax.Array],
-              inputs: Sequence[jax.Array]) -> tuple[jax.Array, ...]:
-        """Each member's output of its own input, `inputs` in member order, through the packed
-        `projection`: the projection run once on each distinct input, keeping that member's columns of it
-        (`split`). Exact under whatever wraps the projection (a bias, an adapter, a quantization), as one
-        product's columns are the members' own products, where slicing its kernel would read the wrapper's
-        parameters by hand."""
-        outputs: list[tuple[jax.Array, ...]] = []
-        for index, each in enumerate(inputs):
-            # An input an earlier member reads too is projected once.
-            same = next((at for at, before in enumerate(inputs[:index]) if before is each), None)
-            outputs.append(self.split(projection(each)) if same is None else outputs[same])
-        return tuple(output[index] for index, output in enumerate(outputs))
 
 
 type Routes = tuple[jax.Array, jax.Array | None]
@@ -1561,3 +1556,11 @@ class Adapted(Protocol):
 
     _dew_lora_interceptor: ClassVar[Interceptor]
     _dew_lora_bound: ClassVar[_Bound]
+
+    @staticmethod
+    def _dew_layer_tree(variables: VariableDict) -> VariableDict:
+        """The adapted store a layer at a time with every group apart, its base's own tree (`model_tree`),
+        each factor beside its layer's projection: what a pass that calls the model's modules directly and
+        writes a tree of its own reads (a quantization's annotation, `dew.quantization`, whose rules name
+        each projection)."""
+        ...

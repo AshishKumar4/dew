@@ -735,6 +735,37 @@ def test_infllm_attention_takes_each_rows_cut_at_its_real_keys():
                     "InfLLM-V2's cut at each row's real keys", seeds=SEEDS)
 
 
+def test_mixed_infllm_preserves_holes_and_each_querys_sink_gradient():
+    """A short row's last valid index exceeds its count; the long row must not attend to intervening
+    blocks. Compare both rows and all four input cotangents to independently dispatched causal calls."""
+    rows, keys, heads, groups, width = 2, 64, 4, 2, 32
+    slots = jnp.arange(keys)
+    document = slots[None, :] < jnp.asarray([[55], [keys]])
+    valid = document & ((slots[None, :] >= 18) | (jnp.arange(rows)[:, None] == 1))
+    # The short row has 37 keys, ending at slot 54. Truncation at 37 drops 18 real values.
+    def operands(seed):
+        q, k, v, dout = _drawn(rows, keys, heads, groups, width)(seed)
+        sinks = jax.random.normal(jax.random.key(seed + 911), (rows, keys, heads), jnp.float32)
+        return q, k, v, sinks, dout
+
+    def mixed(q, k, v, sinks):
+        return block_sparse.infllm_attention(q, k, v, block=8, top_k=1, kernel=8, stride=4,
+                                             initial=0, local=1, dense_below=48, key_valid=valid,
+                                             sinks=sinks, implementation="xla")
+
+    def alone(q, k, v, sinks):
+        dense = scaled_dot_product_attention(q[:1], k[:1], v[:1], causal=True, key_valid=valid[:1],
+                                             sinks=sinks[:1], implementation="xla")
+        # With the own block forced and no optional picks, the long row reads only its causal block.
+        own = (slots[:, None] // 8 == slots[None, :] // 8) & (slots[None, :] <= slots[:, None])
+        sparse = scaled_dot_product_attention(q[1:], k[1:], v[1:], mask=own[None, None],
+                                              key_valid=valid[1:], sinks=sinks[1:], implementation="xla")
+        return jnp.concatenate((dense, sparse))
+
+    assert_as_exact(jax.jit(with_gradients(mixed)), jax.jit(with_gradients(alone)), operands,
+                    "mixed InfLLM dense span and selected blocks with per-query sinks", seeds=SEEDS)
+
+
 @pytest.mark.parametrize("selection", ["moba", "infllm"])
 @pytest.mark.parametrize("sinks", ["attention_sinks", "projected_sinks"])
 def test_a_block_sparse_decoders_sinks_reach_its_softmax(selection, sinks):

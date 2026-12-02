@@ -71,10 +71,11 @@ import numpy as np
 from flax import core, linen as nn
 from flax.core import meta
 from flax.traverse_util import flatten_dict, unflatten_dict
+from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
-from dew.batch import Coordinates, unboxed
+from dew.batch import Coordinates, merge, unboxed
 from dew.nn.dense import QUANTIZATION, _contractions, _linear_site, packed_matrix, packed_ternary
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
@@ -89,6 +90,7 @@ from dew.nn.precision import (
     uncontracted,
 )
 from dew.nn.programs import on_host
+from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row
 
 if TYPE_CHECKING:
@@ -1985,7 +1987,9 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
     the QArray inside it, its recipe kept, where no other field of it holds an array that would need
     a split of its own. A leaf this process can materialize whole (fully addressable, or replicated
     with an addressable copy) splits on the host and returns host arrays; any other splits where it
-    lives. The widths are positive and sum to `leaf`'s size along `axis`, or the split is refused."""
+    lives, and so does a traced one, in the program that traces it (an adapted model's call over a store
+    it holds packed, `dew.nn.projections.adapted_view`). The widths are positive and sum to `leaf`'s size
+    along `axis`, or the split is refused."""
     edges = np.cumsum(widths)[:-1].tolist()
 
     def checked(size: int):
@@ -1995,8 +1999,9 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
     def arrays(value, ratio: int = 1):
         if value is None:
             return [None] * len(widths)
-        if isinstance(value, jax.Array) and not (value.is_fully_addressable or (
-                value.is_fully_replicated and value.sharding.has_addressable_devices)):
+        if isinstance(value, jax_core.Tracer) or (isinstance(value, jax.Array) and not (
+                value.is_fully_addressable or (value.is_fully_replicated
+                                               and value.sharding.has_addressable_devices))):
             return jnp.split(value, [edge // ratio for edge in edges], axis=axis)
         return np.split(np.asarray(value), [edge // ratio for edge in edges], axis=axis)
 
@@ -2121,8 +2126,12 @@ def quantize_saved_for_serving(model: nn.Module, variables: Variables, saved: Va
     `dew.inference.tasks.TextGeneration.quantized`): the kernels quantize from those, each placed where its
     parameter lies while it quantizes, and trace as those, so the quantization is the one the saved
     weights get; None quantizes `variables` themselves."""
-    # A draw boxes the parameters its modules declare the axes of; Qwix quantizes their values.
+    # A draw boxes the parameters its modules declare the axes of; Qwix quantizes their values, an adapted
+    # model's a layer at a time with every group apart (`Adapted._dew_layer_tree`), as its rules name them.
     variables = unboxed(variables)
+    if isinstance(model, Adapted):
+        variables = model._dew_layer_tree(variables)
+        saved = None if saved is None else model._dew_layer_tree(saved)
     rules = _rules(spec, training=False)
     served = _quantized(model, _providers()[1](rules, _rules(spec, training=True)), spec)
     def initialized(scope: core.Scope, supplied: Variables):
@@ -2135,8 +2144,10 @@ def quantize_saved_for_serving(model: nn.Module, variables: Variables, saved: Va
         return served.clone(parent=scope)(*args, **kwargs)
 
     # A leaf read as it is read (a run's row, `layer_names.StoredRow`) is traced by its shape alone, and
-    # parameters a run saved wider than `variables` hold them as saved.
-    traced = variables if saved is None else {**variables, "params": saved["params"]}
+    # parameters a run saved wider than `variables` hold them as saved, any they hold apart (an adapter's
+    # factors) as they are.
+    traced = (variables if saved is None
+              else {**variables, "params": merge(variables["params"], saved["params"])})
     shapes = jax.tree.map(lambda leaf: leaf if isinstance(leaf, jax.Array | np.ndarray | np.generic)
                           else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), traced)
     _, abstracted = unboxed(abstract(core.init(initialized), jax.random.key(0), shapes))
