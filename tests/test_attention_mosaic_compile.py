@@ -1806,9 +1806,9 @@ def test_tpu_anchor_removes_only_the_centres_self_difference(keys_first):
     # dBias is the score cotangent before multiplication by Q/K; the selected multi-key entry is .75.
     def orient(x):
         return jnp.asarray(x.T if keys_first else x)
-    args = dict(weights=orient(probability), products=orient(raw), seen=orient(probability != 0),
-                at_anchor=orient(np.array([[True, False, False]] * 2)), anchor=jnp.asarray(centre),
-                delta=jnp.asarray(mean - centre, jnp.float32))
+    args = {"weights": orient(probability), "products": orient(raw), "seen": orient(probability != 0),
+            "at_anchor": orient(np.array([[True, False, False]] * 2)), "anchor": jnp.asarray(centre),
+            "delta": jnp.asarray(mean - centre, jnp.float32)}
     got = bwd.derived_from_weights(keys_first=keys_first, masked=True, anchored=True).mapped(args)
     np.testing.assert_array_equal(got, orient(expected))
 
