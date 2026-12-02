@@ -239,10 +239,12 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
             # Mirror `gemm._gemm`: only when no tabled launch takes `gather`/`scatter` (`XLA`), `gemm._gemm`
             # gathers/scatters around the untabled grouped launch; CUTLASS runs with an XLA-formed prologue.
             pair_picked = pair_name(rows, gather, epilogue, 3)
-            if pair_picked != mosaic and (
-                    pair_picked != xla or gather is None or pair_name(
-                        jax.ShapeDtypeStruct((sorted_rows, rows.shape[-1]), dtype), None, epilogue, 3) != mosaic):
-                return False
+            if pair_picked != mosaic:
+                if pair_picked != xla or gather is None:
+                    return False
+                sorted_lhs = jax.ShapeDtypeStruct((sorted_rows, rows.shape[-1]), dtype)
+                if pair_name(sorted_lhs, None, epilogue, 3) != mosaic:
+                    return False
             if isinstance(epilogue, _RetainedPair) and pair_name(rows, None, epilogue.unsaved(), 1) != mosaic:
                 return False
             down_picked = down_name(scatter)
@@ -564,8 +566,8 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
         if names is not None:
             gate, up = checkpoint_name(gate, names[0]), checkpoint_name(up, names[1])
         out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
-                        applied=hidden, applied_name=kept_gated_product(), out_dtype=dtype, precision=precision,
-                        interpret_on_cpu=interpret_on_cpu)
+                        applied=hidden, applied_name=kept_gated_product(), out_dtype=dtype,
+                        precision=precision, interpret_on_cpu=interpret_on_cpu)
     return out if names is None else checkpoint_name(out, names[2])
 
 
