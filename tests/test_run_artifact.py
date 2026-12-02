@@ -457,6 +457,25 @@ def test_a_run_loaded_at_a_narrower_storage_keeps_its_head_bias_wide(tmp_path):
             assert leaf.dtype == jnp.bfloat16, jax.tree_util.keystr(path)
 
 
+def ppo_batch(objective, trainer: Trainer, count: int) -> dict:
+    """A PPO batch of `count` rows for `objective` (`PPOObjective`), one packed chain a row, its last id
+    sampled, its old and behavior log probabilities, old values and returns `trainer`'s first state's."""
+    from dew.batch import part
+
+    ids = np.tile(np.asarray([[1, 2, 3]], np.int32), (count, 1))
+    mask = np.tile(np.asarray([[0, 0, 1]], np.float32), (count, 1))
+    batch = {"input_ids": ids, "text_segment_ids": np.ones_like(ids),
+             "text_positions": np.tile(np.arange(3, dtype=np.int32), (count, 1)),
+             "response_mask": mask, "advantages": mask}
+    before = trainer.initial_state()
+    policy = part(before.variables, "policy")
+    batch["old_log_probs"] = np.asarray(objective.actor.packed_log_probs(policy, batch))
+    batch["behavior_log_probs"] = batch["old_log_probs"]
+    values = np.asarray(objective.values(before.variables, batch))
+    batch.update(old_values=values, returns=values + mask)
+    return batch
+
+
 @attending("xla")
 @pytest.mark.parametrize("kind", ["dpo", "ppo"])
 def test_an_adapted_policy_run_loads_and_saves_the_policy_it_trained(kind, tmp_path):
@@ -487,18 +506,7 @@ def test_an_adapted_policy_run_loads_and_saves_the_policy_it_trained(kind, tmp_p
                                  variables=adapter.variables)
     trainer = Trainer(objective, optax.sgd(1.0), key=0)
     if kind == "ppo":
-        # One packed chain per row, its last id sampled.
-        ids = np.tile(np.asarray([[1, 2, 3]], np.int32), (count, 1))
-        mask = np.tile(np.asarray([[0, 0, 1]], np.float32), (count, 1))
-        batch = {"input_ids": ids, "text_segment_ids": np.ones_like(ids),
-                 "text_positions": np.tile(np.arange(3, dtype=np.int32), (count, 1)),
-                 "response_mask": mask, "advantages": mask}
-        before = trainer.initial_state()
-        batch["old_log_probs"] = np.asarray(objective.actor.packed_log_probs(
-            part(before.variables, "policy"), batch))
-        batch["behavior_log_probs"] = batch["old_log_probs"]
-        values = np.asarray(objective.values(before.variables, batch))
-        batch.update(old_values=values, returns=values + mask)
+        batch = ppo_batch(objective, trainer, count)
     data = Loader(train=lambda partition: iter([batch, batch]), val=None, records=2 * count, batch=count)
     state = trainer.fit(data, steps=2, log_every=100, checkpoint_every=None)
     checkpoints = Checkpoints(str(tmp_path / "run"))
@@ -527,6 +535,74 @@ def test_an_adapted_policy_run_loads_and_saves_the_policy_it_trained(kind, tmp_p
     # The task folds `frozen` back into `params` as it binds.
     for loaded in (rebuilt, bundle, task):
         np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, tokens)), expected)
+
+
+def assert_placed_as(copy, read, label: str) -> None:
+    """`copy`, a task's device copy, holds each leaf as `read`, another's, does: its path, dtype and value,
+    and its sharding over the same devices."""
+    held = dict(jax.tree_util.tree_leaves_with_path(copy))
+    expected = dict(jax.tree_util.tree_leaves_with_path(read))
+    assert held.keys() == expected.keys(), label
+    for path, leaf in held.items():
+        name = f"{label}: {jax.tree_util.keystr(path)}"
+        assert leaf.dtype == expected[path].dtype, name
+        assert leaf.sharding.is_equivalent_to(expected[path].sharding, leaf.ndim), name
+        np.testing.assert_array_equal(jax.device_get(leaf), jax.device_get(expected[path]), err_msg=name)
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axis", ["tensor", "fsdp"])
+def test_a_policy_saved_beside_its_critic_loads_where_a_direct_read_places_it(axis, tmp_path):
+    """A bf16 LoRA policy trained by PPO beside its critic, stored in fp32 at the run's own paths
+    (`params/policy/...`, its base under `frozen/policy/...`), loaded as a task on a mesh whose `axis`
+    splits its weights: the device copy it places from its saved weights read onto the host (a run stored
+    wider than it decodes) holds each leaf as a direct read at the storage it decodes from places it
+    (`param_dtype=bfloat16`, read straight onto the devices), dtype, value and sharding, the tensor axis
+    splitting the policy by the axes its run boxed and the fsdp axis, under a layout that keeps a frozen
+    base whole (`Layout.frozen_whole`), splitting its factors and keeping its base whole; and so does the
+    copy placed again from those host weights over the model computing in fp32 (`_Held.over`), against a
+    direct read at fp32 (row 15075: both were placed by the policy's own paths, `params/...`, which miss
+    its run's boxed axes, so the shape heuristic placed them, the tensor axis replicating the policy and the
+    fsdp axis splitting its frozen base, merged into its parameters)."""
+    import dataclasses
+
+    from dew.inference import TextGeneration
+    from dew.lora import LoRA
+    from dew.objectives.rl import PPOObjective, ValueHead
+    from dew.training import Layout, MeshSpec
+
+    base = CausalTransformer(**WIDE)
+    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
+        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
+    objective = PPOObjective(adapter.model, seq_len=2, critic=ValueHead(base.clone()), beta=0.1,
+                             variables=adapter.variables)
+    count = max(2, jax.device_count())
+    checkpoints = Checkpoints(str(tmp_path / "run"))
+    trainer = Trainer(objective, optax.sgd(1.0), key=0, checkpoints=checkpoints)
+    batch = ppo_batch(objective, trainer, count)
+    trainer.fit(Loader(train=lambda partition: iter([batch]), val=None, records=count, batch=count), steps=1,
+                log_every=100, checkpoint_every=1)
+    checkpoints.close()
+    run = str(tmp_path / "run")
+    placement = {"mesh": MeshSpec(**{axis: 2}),
+                 "layout": Layout(min_shard=1, tolerance=1.0, frozen_whole=axis == "fsdp")}
+    task = TextGeneration.from_run(run, ema=False, **placement)
+    assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(task.variables))
+    direct = TextGeneration.from_run(run, ema=False, param_dtype=jnp.bfloat16, **placement)
+    read = dict(jax.tree_util.tree_leaves_with_path(direct.placed))
+    assert any(not leaf.sharding.is_fully_replicated for leaf in read.values())
+    if axis == "fsdp":
+        # The base whole on every device, its factors (which train) split.
+        factor = {path: "lora_" in jax.tree_util.keystr(path)
+                  for path, leaf in read.items() if leaf.ndim == 2}
+        assert all(read[path].sharding.is_fully_replicated for path, lora in factor.items() if not lora)
+        assert any(not read[path].sharding.is_fully_replicated for path, lora in factor.items() if lora)
+    assert_placed_as(task.placed, direct.placed, "the load's copy")
+    recast = dataclasses.replace(task, model=task.model.clone(dtype="float32"))
+    assert recast.variables is task.variables
+    wide = TextGeneration.from_run(run, ema=False, dtype="float32", **placement)
+    assert_placed_as(recast.placed, wide.placed, "its copy over the model at fp32")
 
 
 class TinyDenoiser(flax.linen.Module):
