@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn, traverse_util
 from model_support import TINY_DECODER, attending
 
 from dew.batch import coordinates
@@ -234,3 +235,203 @@ def test_a_mixed_call_carrying_a_pairwise_mask_is_refused_by_name():
                     attention_pairwise_mask=jnp.ones((1, ROWS + WIDTH, ROWS + WIDTH), bool), decode=True,
                     mutable=["cache"], admitted=Admitted(slots=jnp.asarray([ROWS]), cursors=jnp.asarray([0])),
                     method=CausalTransformer.states_and_logits_at)
+
+
+RECURRENT = {
+    "gated delta net": {"class": "gated_delta_net", "fields": {
+        "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 6,
+        "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4}},
+    "kimi delta attention": {"class": "kimi_delta_attention", "fields": {
+        "linear_num_heads": 2, "linear_head_dim": 8, "linear_conv_kernel_dim": 4}},
+    "mamba": {"class": "mamba", "fields": {"intermediate_size": 32, "state_size": 4, "time_step_rank": 2,
+                                           "chunk_size": 4}},
+    "mamba2": {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 8, "state_size": 8, "n_groups": 1,
+                                             "chunk_size": 4}},
+    "mamba3": {"class": "mamba3", "fields": {"head_dim": 8, "state_size": 8, "mimo_rank": 2,
+                                             "chunk_size": 4}},
+    "lightning": {"class": "lightning_attention", "fields": {"num_hidden_layers": 2, "block_size": 4}},
+    "short conv": {"class": "short_conv", "fields": {"conv_L_cache": 3}},
+    "biased short conv": {"class": "short_conv", "fields": {"conv_L_cache": 3, "conv_bias": True,
+                                                             "padding_holds_bias": True}},
+}
+"""Each recurrent kind a server's mixed call runs (row 5321), small: each holds a row's own state, a memory
+(Mamba-3's carry its four leaves) and a convolution's history, lightning's a memory alone and the short
+convolution's a history alone; a biased one also whether its row consumed a token, so a prompt's leading
+padding holds its projections' bias (LFM2's)."""
+
+STATE_ROWS, PIECE = 5, 5
+HISTORY = jnp.asarray([6, 5, 4, 0, 3])
+"""Each row's tokens before the step: row 0 decodes its seventh, row 1 idles over five, row 2's former
+occupant's four precede a fresh request, row 3 holds none and idles, row 4's first piece of three precedes
+its second. Each left-padded to six."""
+HISTORY_VALID = jnp.arange(6)[None, :] >= 6 - HISTORY[:, None]
+FEEDING = jnp.asarray([True, False, False, False, False])
+ADMITTED = Admitted(slots=jnp.asarray([4, 2, STATE_ROWS]), cursors=jnp.asarray([3, 0, 0]), continuing=True)
+"""Row 4's second piece continuing its three tokens, then row 2's fresh one, then a padding piece: slots out
+of order and apart, one a former occupant's."""
+PIECE_VALID = jnp.asarray([[False, True, True, True, True], [False, False, True, True, True],
+                           [False] * PIECE])
+"""Each piece's real tokens, left-padded as admission pads them: row 4's four, row 2's three."""
+FOLLOWING = jnp.asarray([True, False, True, False, True])
+"""The rows the step after it feeds: row 0's next token and each admitted row's first."""
+STATE_SEEDS = 8
+"""Each kind's declared draws of the mixed step against its separate calls (`seeds_for`'s, sized on armada
+at 0447098c95)."""
+
+
+def recurrent(kind: str) -> CausalTransformer:
+    """The tiny decoder every layer of which is `kind`'s (`RECURRENT`)."""
+    return CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, num_kv_heads=2,
+                             head_dim=8, mlp_features=32, max_seq_len=32, dtype="float32",
+                             mixer=RECURRENT[kind])
+
+
+def rows_of(cache, rows):
+    """`cache`'s rows `rows`, each leaf's on its own row axis (`row_axis`)."""
+    from dew.nn.kv_cache import row_axis
+
+    return jax.tree_util.tree_map_with_path(
+        lambda path, leaf: jnp.take(leaf, jnp.asarray(rows), axis=row_axis(path)), cache)
+
+
+def seated(cache, rows: dict):
+    """`cache` with each of `rows`' caches of one row set at its row (`row_axis`)."""
+    from dew.nn.kv_cache import row_axis
+
+    for row, one in rows.items():
+        cache = jax.tree_util.tree_map_with_path(
+            lambda path, leaf, given, row=row: leaf.at[(slice(None),) * row_axis(path) + (row,)].set(
+                given[(slice(None),) * row_axis(path) + (0,)]), cache, one)
+    return cache
+
+
+def stepped_after(model, params, logits, cache, following):
+    """A step's outcome: its logits, the cache's every floating leaf, and the logits of the step after it
+    feeding `following` to the rows `FOLLOWING` names, from that cache."""
+    after, _ = model.apply({**params, "cache": cache}, following[:, None], attention_mask=FOLLOWING[:, None],
+                           decode=True, mutable=["cache"])
+    state = {jax.tree_util.keystr(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
+             if jnp.issubdtype(leaf.dtype, jnp.floating)}
+    return {"logits": logits, "next": after[jnp.flatnonzero(FOLLOWING, size=3), 0], "state": state}
+
+
+def history_cache(model, params, history):
+    """The rows' cache holding `history`'s tokens as `HISTORY` lays them, left-padded."""
+    _, held = model.apply({**params, "cache": cache_of(model, params, STATE_ROWS)}, history,
+                          attention_mask=HISTORY_VALID, decode=True, mutable=["cache"])
+    return held["cache"]
+
+
+def mixed_state_step(model, *, kept: bool = False):
+    """The mixed call over the rows (`ADMITTED`), as `stepped_after` reads it; with `kept`, the rows' cache
+    before it and after it, one program's."""
+    def run(params, history, fed, pieces, following):
+        cache = history_cache(model, params, history)
+        tokens = jnp.concatenate([jnp.where(FEEDING, fed, 0), pieces.reshape(-1),
+                                  jnp.zeros(PIECE, jnp.int32)])[None]
+        valid = jnp.concatenate([FEEDING, PIECE_VALID.reshape(-1)])[None]
+        picked = jnp.asarray([[0, STATE_ROWS + PIECE - 1, STATE_ROWS + 2 * PIECE - 1]])
+        (_, logits), held = model.apply(
+            {**params, "cache": cache}, tokens, picked, coordinates=coordinates(valid.shape, valid=valid),
+            decode=True, mutable=["cache"], admitted=ADMITTED, method=CausalTransformer.states_and_logits_at)
+        return (cache, held["cache"]) if kept else stepped_after(model, params, logits[0], held["cache"],
+                                                                  following)
+    return run
+
+
+def separate_state_steps(model, *, kept: bool = False):
+    """The same step as its separate calls: the rows' decode call, row 2's prompt over a fresh row and row
+    4's over its own, each written to its row; as `stepped_after` reads it, or with `kept` its cache."""
+    def run(params, history, fed, pieces, following):
+        cache = history_cache(model, params, history)
+        decoded, stepped = model.apply({**params, "cache": cache}, fed[:, None],
+                                       attention_mask=FEEDING[:, None], decode=True, mutable=["cache"])
+        continued, carried = model.apply({**params, "cache": rows_of(cache, [4])}, pieces[0][None],
+                                         attention_mask=PIECE_VALID[0][None], decode=True, mutable=["cache"])
+        fresh, opened = model.apply({**params, "cache": cache_of(model, params, 1)}, pieces[1][None],
+                                    attention_mask=PIECE_VALID[1][None], decode=True, mutable=["cache"])
+        composed = seated(stepped["cache"], {4: carried["cache"], 2: opened["cache"]})
+        logits = jnp.stack([decoded[0, 0], continued[0, -1], fresh[0, -1]])
+        return composed if kept else stepped_after(model, params, logits, composed, following)
+    return run
+
+
+def state_draw(model):
+    """A draw's weights and tokens: the rows' history, the fed tokens, the two pieces and the next step's."""
+    def draw(seed):
+        rng = np.random.default_rng([0x5321, seed])
+
+        def ids(*shape):
+            return jnp.asarray(rng.integers(1, VOCAB, shape), jnp.int32)
+
+        return (model.init(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)), ids(STATE_ROWS, 6),
+                ids(STATE_ROWS), ids(2, PIECE), ids(STATE_ROWS))
+    return draw
+
+
+@attending("reference")
+@pytest.mark.parametrize("kind", list(RECURRENT))
+def test_a_recurrent_mixed_call_continues_each_rows_state_as_its_separate_calls_do(kind):
+    """One mixed call over five rows (`ADMITTED`): row 0 decoding its seventh token, row 1 idle over five,
+    row 4's second piece continuing the state and convolution history its first left, row 2's fresh
+    prompt in the slot a former occupant's four tokens left, and a padding piece. Its logits, every
+    floating leaf of its cache (each row's, the idle rows' among them) and the logits of the next step from
+    that cache are check 1's against the separate calls' (the rows' decode call, row 2's prompt over a fresh
+    row and row 4's over its own, each written to its row: Dew's own path), the truth those calls in
+    float64; each row's count is theirs exactly, and the idle rows' cache leaves are as the history left
+    them in the same program, bit for bit."""
+    from arm_forms import dew_path
+    from model_support import float64_twin
+    from reference_error import assert_as_exact
+
+    model = recurrent(kind)
+    assert model.mixed_admission_refusal() is None
+    draw = state_draw(model)
+    (before, held), apart = (jax.jit(step(model, kept=True))(*draw(0)) for step in (mixed_state_step,
+                                                                                    separate_state_steps))
+    idle, untouched = (rows_of(cache, [1, 3]) for cache in (held, before))
+    for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(held), jax.tree.leaves(apart),
+                                   strict=True):
+        if not jnp.issubdtype(leaf.dtype, jnp.floating):
+            np.testing.assert_array_equal(leaf, other, err_msg=jax.tree_util.keystr(path))
+    for (path, leaf), prior in zip(jax.tree_util.tree_leaves_with_path(idle), jax.tree.leaves(untouched),
+                                   strict=True):
+        np.testing.assert_array_equal(leaf, prior, err_msg=jax.tree_util.keystr(path))
+    assert_as_exact(jax.jit(mixed_state_step(model)), dew_path(jax.jit(separate_state_steps(model))), draw,
+                    f"{kind}'s mixed call against its separate calls", seeds=STATE_SEEDS,
+                    truth_fn=separate_state_steps(float64_twin(model)))
+
+
+@pytest.mark.parametrize("kind", list(RECURRENT))
+def test_a_recurrent_mixed_call_runs_each_projection_once_over_its_one_row(kind):
+    """Every projection a recurrent layer's mixer holds (each of its modules with a kernel: Mamba's step
+    projection, B and C among them) runs once in the mixed call, over the call's one row of every row's
+    token and every piece's (`ADMITTED`), as attention's do, and so does every other module the mixer calls
+    on its tokens: the rows' recurrences run apart (`dew.nn.kv_cache.AdmittedRows`), what reads a token alone
+    together."""
+    model = recurrent(kind)
+    draw = state_draw(model)
+    calls = []
+
+    def counted(next_fun, args, kwargs, context):
+        path = context.module.path
+        if (context.method_name == "__call__" and "self_attn" in path[:-1] and args
+                and getattr(args[0], "ndim", 0) == 3):
+            calls.append((path, args[0].shape[:2]))
+        return next_fun(*args, **kwargs)
+
+    params, history, fed, pieces, _ = draw(0)
+    cache = history_cache(model, params, history)
+    tokens = jnp.concatenate([fed, pieces.reshape(-1), jnp.zeros(PIECE, jnp.int32)])[None]
+    valid = jnp.concatenate([FEEDING, PIECE_VALID.reshape(-1)])[None]
+    with nn.intercept_methods(counted):
+        jax.eval_shape(lambda params, cache: model.apply(
+            {**params, "cache": cache}, tokens, jnp.zeros((1, 1), jnp.int32),
+            coordinates=coordinates(valid.shape, valid=valid), decode=True, mutable=["cache"],
+            admitted=ADMITTED, method=CausalTransformer.states_and_logits_at), params, cache)
+    projections = {path[-2] for path in traverse_util.flatten_dict(nn.unbox(params)["params"])
+                   if path[-1] == "kernel" and "self_attn" in path}
+    paths = [path for path, _ in calls]
+    assert projections and projections <= {path[-1] for path in paths}, (projections, paths)
+    assert len(paths) == len(set(paths)), paths
+    assert {shape for _, shape in calls} == {(1, STATE_ROWS + 3 * PIECE)}

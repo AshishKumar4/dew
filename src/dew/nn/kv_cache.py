@@ -1839,6 +1839,103 @@ def mixed_counts(index: jax.Array, admitted: Admitted, positions: jax.Array) -> 
         admitted.cursors + jnp.sum(prompt >= 0, axis=1, dtype=jnp.int32), mode="drop")
 
 
+@dataclasses.dataclass(frozen=True)
+class AdmittedRows:
+    """A serving step's mixed call (`dew.nn.inputs.Admitted`) as a layer that holds each row's own state
+    reads it (a recurrence's memory, a convolution's history, `held`): the call's `[1, rows + A * W]` tokens
+    apart (`apart`) into the decoding rows', one token a row continuing that row's state, and the `A`
+    admitted pieces', `W` tokens a row continuing its slot's state where it continues the slot (its cursor
+    past 0) and the state a fresh row opens with where it starts it (`entered`), each run as the separate
+    decode and prefill calls run them; their outputs joined in the call's order (`joined`), and the state
+    each leaves written to its row (`written`): a decoding row's where its token is real, an idle row's left
+    as it was, an admitted piece's to its slot, a padding piece's (its slot past the rows) nowhere. The one
+    policy every such layer's mixed call reads, as attention reads the call's rows by `mixed_positions`."""
+
+    admitted: Admitted
+    rows: int
+    width: int
+
+    @classmethod
+    def of(cls, admitted: Admitted, rows: int, length: int) -> AdmittedRows:
+        """The mixed call of `length` tokens over a cache of `rows` rows: `rows` decoding tokens, then the
+        admitted pieces' tokens, as many a piece."""
+        pieces = admitted.slots.shape[0]
+        width, extra = divmod(length - rows, pieces)
+        if length < rows or extra:
+            raise ValueError(f"a mixed call of {length} tokens over {rows} rows holds its {pieces} pieces' "
+                             "tokens, as many a piece, after a token a row")
+        return cls(admitted, rows, width)
+
+    @property
+    def pieces(self) -> int:
+        """The admitted pieces, a row each."""
+        return self.admitted.slots.shape[0]
+
+    def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """`x` `[1, rows + A * W, ...]`, a token's each, as the decoding rows' `[rows, 1, ...]` and the
+        pieces' `[A, W, ...]`."""
+        tail = x.shape[2:]
+        return x[0, :self.rows, None], x[0, self.rows:].reshape(self.pieces, self.width, *tail)
+
+    def joined(self, decoded: jax.Array, prompted: jax.Array) -> jax.Array:
+        """The decoding rows' `[rows, 1, ...]` and the pieces' `[A, W, ...]` as the call's `[1, rows + A *
+        W, ...]` (`apart`'s inverse)."""
+        tail = decoded.shape[2:]
+        return jnp.concatenate([decoded.reshape(self.rows, *tail),
+                                prompted.reshape(self.pieces * self.width, *tail)])[None]
+
+    def entered(self, held: jax.Array, opened: Opened) -> jax.Array:
+        """Each piece's state as it enters `[A, ...]`: its slot's, of the rows' `held` `[rows, ...]`, where
+        it continues its slot, else what a fresh row opens with (`opened`, the leaf as its holder states it
+        for a row: a slot's former occupant's state is no new request's)."""
+        if callable(opened.fill):
+            raise ValueError("a row's own state opens at a value, and this leaf opens by a function")
+        continues = (self.admitted.cursors > 0) & (self.admitted.slots < self.rows)
+        taken = held[jnp.minimum(self.admitted.slots, self.rows - 1)]
+        fresh = jnp.full(taken.shape, opened.fill, opened.dtype)
+        return jnp.where(continues.reshape(-1, *(1,) * (held.ndim - 1)), taken.astype(opened.dtype), fresh)
+
+    def written(self, held: jax.Array, decoded: jax.Array, prompted: jax.Array, fed: jax.Array) -> jax.Array:
+        """The rows' state `held` `[rows, ...]` after the call: a decoding row's `decoded` `[rows, ...]` where
+        its token is real (`fed` `[rows]`), else its own, then each admitted piece's `prompted` `[A, ...]` at
+        its slot, a padding piece's dropped; in `held`'s dtype."""
+        kept = jnp.where(fed.reshape(-1, *(1,) * (held.ndim - 1)), decoded.astype(held.dtype), held)
+        return kept.at[self.admitted.slots].set(prompted.astype(held.dtype), mode="drop")
+
+    def held(self, run: Callable, operands, valid: jax.Array | None, held, opened, *,
+             pieces: Callable | None = None):
+        """`run(operands, valid, held) -> (outputs, held')` over the decoding rows and over the pieces apart
+        (`apart`), the pieces by `pieces` where given (a side whose separate call rounds otherwise, a
+        prefill's conv): `operands` a tree of the call's `[1, rows + A * W, ...]` leaves, `valid` its tokens'
+        reality `[1, rows + A * W]` (every token real where None), `held` a tree of the rows' state leaves
+        `[rows, ...]` and `opened` the holder's statement of each, a tree of `Opened` leaves alike (a fresh
+        row's, `entered`). Returns the outputs joined in the call's order (`joined`) and each state leaf
+        written (`written`)."""
+        decoding = jax.tree.map(lambda x: self.apart(x)[0], operands)
+        prompted = jax.tree.map(lambda x: self.apart(x)[1], operands)
+        length = self.rows + self.pieces * self.width
+        live, prompt = self.apart(jnp.ones((1, length), bool) if valid is None else jnp.asarray(valid, bool))
+        out, kept_rows = run(decoding, live, held)
+        entering = jax.tree.map(self.entered, held, opened)
+        piece_out, kept_pieces = (run if pieces is None else pieces)(prompted, prompt, entering)
+        written = jax.tree.map(lambda leaf, decoded, piece: self.written(leaf, decoded, piece, live[:, 0]),
+                               held, kept_rows, kept_pieces)
+        return jax.tree.map(self.joined, out, piece_out), written
+
+
+def admitted_rows(module: nn.Module, metadata, length: int, leaf: str) -> AdmittedRows | None:
+    """A serving step's mixed call of `length` tokens as `module` reads it (`AdmittedRows`), the rows its
+    cache leaf `leaf` holds, which the server opened; None for any other call (`metadata` sets no
+    `admitted`)."""
+    admitted = None if metadata is None else metadata.admitted
+    if admitted is None:
+        return None
+    if not module.has_variable("cache", leaf):
+        raise ValueError(f"{module.name}'s mixed call continues the rows its server opened, and its cache "
+                         f"holds no {leaf!r}")
+    return AdmittedRows.of(admitted, module.get_variable("cache", leaf).shape[0], length)
+
+
 class DecodeCursor(nn.Module):
     """A decoder's own count of each row's real tokens, the logical cursor a model-level reader
     takes a cached call's places from (`cache_positions`), kept whatever mixer a layer runs, a
