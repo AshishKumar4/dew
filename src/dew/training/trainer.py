@@ -45,7 +45,6 @@ from dew.data.dataset import (
     Loader,
     PhasedStream,
     Position,
-    RampedStream,
     ReadsInProcess,
     StepPhases,
     stream_identity,
@@ -53,6 +52,7 @@ from dew.data.dataset import (
 from dew.data.handed import Handed
 from dew.data.pipeline import Dataset
 from dew.data.plan import DataResume, PlanChanged, environment_changes
+from dew.data.ramp import RampedStream
 from dew.distributed.batches import (
     PREFETCH_DEPTH,
     DevicePrefetchIterator,
