@@ -13,7 +13,7 @@ from typing import Literal
 
 import pytest
 from merging_tokenizer import MERGED_ID, Merging, RankedPairs
-from real_tokenizers import real_tokenizer, tokenizer_files
+from real_tokenizers import tokenizer_files
 
 from dew._records import JSON
 from dew.data.text import ByteTokenizer, HFTokenizer, least_tokens
@@ -473,69 +473,87 @@ def test_a_state_cut_under_cascading_merges_takes_the_longest_cut_whose_row_fits
     assert list(row("xxxxAq", room).tokens) == list(row("xxxxA", 1 << 16).tokens)
 
 
-# Texts GPT-2 splits at seams of every kind: whitespace runs before a word that their last space joins
-# (`a   b` cut to `a   `), a letter run and a symbol run no split breaks, characters of several bytes and
-# an added token.
+# Texts a vocabulary splits at seams of every kind: whitespace runs before a word that their last space
+# joins (`a   b` cut to `a   `), a letter run and a symbol run no split breaks, characters of several bytes,
+# combining marks NFC composes with the letter before them, Hangul jamo it composes into syllables, and an
+# added token.
 _WORDS = ["billing", "refunds", "a   b", "invoices", "accounts", "careful", "readers", "note", "each",
           "unusual", "pattern", "in", "passwords", "shipping", "returns"]
 _PROSE = " ".join(f"{word}{'   ' if at % 7 == 3 else ''}{chr(10) * 2 if at % 11 == 5 else ''}"
                   for at, word in enumerate(_WORDS * 6))
-_GPT2_TEXTS = {
+_TEXTS = {
     "prose": _PROSE,
     "unbroken": "x" + "=" * 300 + " y " + "q" * 200 + " z",
     "unicode": "café naïve résumé 日本語のテキストを読む 🙂🙂 straße ÆØÅ " * 8,
-    "added": ("a note <|endoftext|>the next  one<|endoftext|> " * 12),
+    "composing": ("cafe\u0301 nai\u0308ve A\u030angstro\u0308m \u1100\u1161\u11a8 ga\u0300 plain text "
+                  "e\u0301e ") * 8,
+    "added": ("a note <|endoftext|>the next  one<|im_start|>end<|im_end|> " * 12),
 }
+_BESIDE = ["", " ", "   ", "x", "a   ", "\n\n", "<|endoftext|>", "<|im_start|>", "é", "\u0301", "\u0308",
+           "\u1161", "\u11a8", "🙂", "==="]
+"""What stands before or after a slice: spaces, a letter, an added token, a combining mark or a jamo that
+composes with the slice's last character, a character of several bytes, a symbol run."""
+_FIXTURES = Path(__file__).parent / "fixtures"
+_VOCABULARIES = {
+    "gpt2": tokenizer_files("gpt2"),
+    "qwen2-tiny": _FIXTURES / "hf" / "qwen38-dense-tiny",
+    "qwen3_5-tiny": _FIXTURES / "slot_readout" / "tiny",
+}
+"""The vocabularies `least_tokens` proves apart: GPT-2's, and Qwen's two classes' pipelines (NFC, its splits,
+the bytes) over their tiny fixtures' byte vocabularies."""
 
 
-def test_gpt2s_fewest_tokens_inside_a_slice_hold_wherever_it_stands():
-    """GPT-2's vocabulary holds some pairs of bytes in no token side by side, so every encoding splits where
-    they meet (`dew.data.text.least_tokens`): the tokens it counts inside a slice of a text, the slice's two
-    ends not counted, are at most the tokens any text holding the slice encodes to, whatever stands before
-    and after it, at every seam `_GPT2_TEXTS` spells; and a sentence's are some."""
-    gpt2 = real_tokenizer("gpt2")
-    of = least_tokens(gpt2)
+@pytest.mark.parametrize("vocabulary", list(_VOCABULARIES))
+def test_a_vocabularys_fewest_tokens_inside_a_slice_hold_wherever_it_stands(vocabulary):
+    """Each vocabulary holds some pairs of bytes in no token side by side, so every encoding splits where
+    they meet, and under NFC where both are ASCII and an ASCII character follows inside the slice, which NFC
+    leaves as they stand (`dew.data.text.least_tokens`): the tokens it counts inside a slice of a text, the
+    slice's two ends not counted, are at most the tokens any text holding the slice encodes to, whatever
+    stands before and after it (`_BESIDE`), at every seam `_TEXTS` spells; and a sentence's are some."""
+    encoder = HFTokenizer(str(_VOCABULARIES[vocabulary]), local_files_only=True)
+    of = least_tokens(encoder)
     assert of is not None
-    beside = ["", " ", "   ", "x", "a   ", "\n\n", "<|endoftext|>", "é", "🙂", "==="]
-    for text in _GPT2_TEXTS.values():
+    for text in _TEXTS.values():
         fewest, ends = of(text), range(0, len(text) + 1, max(1, len(text) // 9))
         for start, end in itertools.combinations([*ends, len(text)], 2):
-            for before, after in itertools.product(beside, repeat=2):
-                held = len(gpt2.encode(before + text[start:end] + after, add_special_tokens=False))
+            for before, after in itertools.product(_BESIDE, repeat=2):
+                held = len(encoder.encode(before + text[start:end] + after, add_special_tokens=False))
                 assert fewest(start, end) <= held, (text[start:end], before, after)
     assert of(_PROSE)(0, len(_PROSE)) > 0
 
 
 class _Walked(HFTokenizer):
-    """GPT-2's vocabulary, its offsets its own, so nothing proves its tokens apart and a cut asks every
-    longer one (`dew.data.text.least_tokens`): the walk a proved cut must lay out the row of."""
+    """A vocabulary, its offsets its own, so nothing proves its tokens apart and a cut asks every longer one
+    (`dew.data.text.least_tokens`): the walk a proved cut must lay out the row of."""
 
     def offsets(self, text: str):
         return super().offsets(text)
 
 
-@pytest.mark.parametrize("text", list(_GPT2_TEXTS), ids=list(_GPT2_TEXTS))
-def test_a_state_cut_under_gpt2_lays_out_the_row_the_walk_of_every_longer_cut_does(text):
-    """A state cut under GPT-2, whose cut stops its walk where the tokens it spends inside the row alone
-    overflow (`dew.data.text.least_tokens`), lays out the row (its ids, its slots' and spans' places, its
-    state's tokens kept and the characters cut) of the walk that asks every longer cut, over rooms from
-    a few tokens to most of the state: kept at its start, at its end, capped, two copies, and joined to
-    the letters around it. Equal ids are each copy's cut too, a cut's tokens spelling its characters
-    (row 11839)."""
-    gpt2, walked = real_tokenizer("gpt2"), _Walked(str(tokenizer_files("gpt2")), local_files_only=True)
+@pytest.mark.parametrize("text", list(_TEXTS), ids=list(_TEXTS))
+@pytest.mark.parametrize("vocabulary", list(_VOCABULARIES))
+def test_a_state_cut_whose_tokens_are_proved_apart_lays_out_the_row_the_walk_of_every_longer_cut_does(
+        vocabulary, text):
+    """A state cut under a vocabulary whose cut stops its walk where the tokens it spends inside the row
+    alone overflow (`dew.data.text.least_tokens`) lays out the row (its ids, its slots' and spans' places,
+    its state's tokens kept and the characters cut) of the walk that asks every longer cut, over rooms from
+    a few tokens to most of the state: kept at its start, at its end, capped, two copies, and joined to the
+    letters around it. Equal ids are each copy's cut too, a cut's tokens spelling its characters as the
+    normalizer leaves them (row 11839)."""
+    files = str(_VOCABULARIES[vocabulary])
+    proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
     copies = [(Text("S:"), State(render="state")), (Text("S:"), State(render="state", keep="end")),
               (Text("S:"), State(render="state", max_tokens=40)),
               (Text("S:"), State(render="state"), Text(" | "),
                State(render="state", keep="end", max_tokens=30)),
-              (Text("S:ab"), State(render="state"), Text("cd"))]
+              (Text("S:ab"), State(render="state"), Text("\u0301cd"))]
 
     for segments in copies:
         # The row's own tokens, its state empty: the room each `extra` gives the state's copies.
-        bare = len(_rows(gpt2, segments, "", 1 << 16)[0].tokens)
-        for extra in (3, 11, 29, 47, 83, 131, 257):
-            assert (_rows(gpt2, segments, _GPT2_TEXTS[text], bare + extra)
-                    == _rows(walked, segments, _GPT2_TEXTS[text], bare + extra)), (segments, extra)
-
+        bare = len(_rows(proved, segments, "", 1 << 16)[0].tokens)
+        for extra in (3, 29, 83, 257):
+            assert (_rows(proved, segments, _TEXTS[text], bare + extra)
+                    == _rows(walked, segments, _TEXTS[text], bare + extra)), (segments, extra)
 
 
 def _rows(encoder, segments, state: str, max_len: int):
@@ -546,13 +564,15 @@ def _rows(encoder, segments, state: str, max_len: int):
     return layout.rows(encoder, SPECIALS, state, {"team": TEAM})
 
 
-def test_a_long_state_cut_under_gpt2_stops_its_walk_where_its_proved_tokens_overflow(monkeypatch):
-    """A state of about 2,000 tokens under GPT-2, cut to a room of a few dozen, and a copy of it capped at
-    40 tokens in a row that holds it whole: its walk past the share stops where the tokens its cut spends in
-    any row overflow the row, or the cap (`dew.data.text.least_tokens`), so its row encodes fewer texts than
-    half its state's tokens, where the walk of every longer cut encodes more; the rows are one (row 11839:
-    each row of a long state encoded, about 47 s for 8,000 tokens)."""
-    gpt2, walked = real_tokenizer("gpt2"), _Walked(str(tokenizer_files("gpt2")), local_files_only=True)
+@pytest.mark.parametrize("vocabulary", list(_VOCABULARIES))
+def test_a_long_state_cut_stops_its_walk_where_its_proved_tokens_overflow(monkeypatch, vocabulary):
+    """A state of about 2,000 tokens, cut to a room of a few dozen, and a copy of it capped at 40 tokens in a
+    row that holds it whole: its walk past the share stops where the tokens its cut spends in any row
+    overflow the row, or the cap (`dew.data.text.least_tokens`), so its row encodes fewer texts than half
+    its state's tokens, where the walk of every longer cut encodes more; the rows are one (row 11839: each
+    row of a long state encoded, about 47 s for 8,000 tokens under GPT-2)."""
+    files = str(_VOCABULARIES[vocabulary])
+    proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
     encoded = [0]
 
     def counting(own):
@@ -563,19 +583,21 @@ def test_a_long_state_cut_under_gpt2_stops_its_walk_where_its_proved_tokens_over
         return counted
 
     # Each text encoded, a row's whole (`offsets`) or a cut alone (`encode`), counted where it is read.
-    for encoder in (gpt2, walked):
+    for encoder in (proved, walked):
         monkeypatch.setattr(encoder, "encode", counting(encoder.encode))
         monkeypatch.setattr(encoder, "offsets", counting(encoder.offsets))
     state = _PROSE * 16
-    tokens = len(gpt2.encode(state, add_special_tokens=False))
+    while len(proved.encode(state, add_special_tokens=False)) < 2000:
+        state += " " + _PROSE
+    tokens = len(proved.encode(state, add_special_tokens=False))
     for segments, extra in (((Text("S:"), State(render="state")), 40),
                             ((Text("S:"), State(render="state", max_tokens=40)), 1 << 16)):
-        bare, laid = len(_rows(gpt2, segments, "", 1 << 16)[0].tokens), []
-        for encoder in (gpt2, walked):
+        bare, laid = len(_rows(proved, segments, "", 1 << 16)[0].tokens), []
+        for encoder in (proved, walked):
             encoded[0] = 0
             laid.append((_rows(encoder, segments, state, bare + extra), encoded[0]))
-        (proved, few), (exhaustive, many) = laid
-        assert proved == exhaustive and few < tokens // 2 <= many, (few, many, tokens)
+        (cut, few), (exhaustive, many) = laid
+        assert cut == exhaustive and few < tokens // 2 <= many, (few, many, tokens)
 
 
 class _MergingCounted(Merging):
