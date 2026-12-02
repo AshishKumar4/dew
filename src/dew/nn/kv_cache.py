@@ -1023,10 +1023,10 @@ class KVStore:
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
-        """Whether `attend_rows` reads this cache for `query`: its rows' keys of the query's 16-bit dtype,
+        """Whether the fast mixed work list reads this cache for `query`: its rows' keys of the query's dtype,
         or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
         whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
-        qualified on. An accurate mixed call reads its decoding rows and its admitted prompt separately."""
+        qualified on."""
         from dew.nn.kernels.templates import attention_mosaic_program
 
         if backend() != "gpu" or query.dtype not in (jnp.bfloat16, jnp.float16):
