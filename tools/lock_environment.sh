@@ -53,6 +53,9 @@ dated() {
     case " $(echo $UNDATED) " in *" $package "*) echo -P "$package" ;; *) echo --exclude-newer-package "$package=$date" -P "$package" ;; esac
   done
 }
+# fasttext-numpy2-wheel (datatrove[processing]'s, the ci extra's curation) is read again each lock: Dew's package
+# index serves its 0.9.2 alone, PyPI's files with Dew's Windows wheels beside them (the fork's
+# build-fasttext-windows.yml), so its version cannot move and its entry takes every file of it the index has.
 # resolve <python> <output> <uv arguments>: pyproject.toml under constraints.txt, as the locks resolve it.
 resolve() {
   python=$1 output=$2
@@ -62,6 +65,7 @@ resolve() {
     --exclude-newer-package "dew-flash-attn-cu13=$FLASH" -P dew-flash-attn-cu12 -P dew-flash-attn-cu13 \
     $(for package in $UNDATED; do echo --exclude-newer-package "$package=false"; done) \
     --exclude-newer-package "certifi=$CERTIFI" -P certifi --emit-index-url \
+    -P fasttext-numpy2-wheel \
     $(dated "$JAXLIB" jaxlib jax-cuda12-plugin jax-cuda12-pjrt jax-cuda13-plugin jax-cuda13-pjrt libtpu ml-dtypes) \
     $(for package in openenv daytona daytona-api-client daytona-api-client-async daytona-toolbox-api-client \
         daytona-toolbox-api-client-async daytona-analytics-api-client daytona-analytics-api-client-async; do
