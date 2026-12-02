@@ -11,13 +11,16 @@ import numpy as np
 import pytest
 from fla_sites import LIGHTNING_LEAVES, chunk_of, sites, the_template_is_as_exact_as_fla
 from generation_support import ONE_MULTIPROCESSOR
+from process_support import fresh
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import chunk_on, draw as hooked_draw, formed, token_by_token
 from test_recurrence_mosaic import template_call
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
+from dew.nn.kernels.templates import assembled
 from dew.nn.kernels.templates.recurrence import template
+from dew.nn.programs import NATIVE_KERNELS, equations
 
 HOOKS = recurrence.Hooks(decay='scalar', delta=False)
 """Lightning attention's form: a decay a head, no delta rule, no write gate."""
@@ -127,3 +130,86 @@ def test_lightning_attentions_fast_forms_on_one_multiprocessor_are_as_exact_as_f
     the_template_is_as_exact_as_fla(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64),
                                     'lightning', LIGHTNING_LEAVES, under=lambda run: on_one(fast(run)),
                                     label="lightning attention's fast forms on one multiprocessor")
+
+
+def _launch_outputs(fn, *operands) -> dict[str, list[int]]:
+    """Each native launch's outputs in `fn`'s trace over `operands` (`programs.NATIVE_KERNELS`: a grid's
+    call and a Mosaic GPU kernel's core map), its sub-programs' included (`programs.equations`), by kernel
+    name less its launch's digest (`assembled.kernel_of`): a launch's count each time it is traced."""
+    found: dict[str, list[int]] = {}
+    for equation in equations(jax.make_jaxpr(fn)(*operands).jaxpr):
+        if equation.primitive in NATIVE_KERNELS:
+            name = assembled.kernel_of(str(equation.params["name"]))[0]
+            found.setdefault(name, []).append(len(equation.outvars))
+    return found
+
+
+def test_lightning_attentions_gradients_with_its_decay_held_are_those_it_differentiates_interpreted():
+    """A lightning layer's decay is a constant of its call (its slopes, `dew.nn.mixers.lightning`): no
+    gradient reaches it, so the template's backward, reached through the chunked op's public route, forms no
+    decay gradient (`mainloop.Call.decayed`): its scores backward stores the scores' gradient alone, no pair
+    terms beside it; and the queries', keys' and values' gradients under the run's fast forms are those, bit
+    for bit, of the same call differentiated in its decay too."""
+    from test_recurrence_chunk import cotangents
+
+    (given, _) = chunk_of(sites()['lightning'].arrays(0))
+    out_grad, final_grad = cotangents(given, 0)
+    run = fast(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64))
+
+    def with_decay(query, key, value, log_decay):
+        return run(dataclasses.replace(given, query=query, key=key, value=value, log_decay=log_decay))
+
+    def held(query, key, value):
+        return with_decay(query, key, value, given.log_decay)
+
+    operands = (given.query, given.key, given.value)
+
+    def pulled(fn, *arguments):
+        return jax.vjp(fn, *arguments)[1]((out_grad, final_grad))
+
+    assert _launch_outputs(functools.partial(pulled, held), *operands)["recurrence_scores_back"] == [1]
+    assert _launch_outputs(functools.partial(pulled, with_decay), *operands,
+                           given.log_decay)["recurrence_scores_back"] == [2]
+    for found, differentiated in zip(pulled(held, *operands), pulled(with_decay, *operands,
+                                                                     given.log_decay)[:3], strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(differentiated))
+
+
+
+HELD_DECAY_STEP = """
+import json
+
+import jax
+import jax.numpy as jnp
+from kernel_compile import lowered_for
+
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+from dew.nn.kernels.templates import report
+from dew.nn.mixers.lightning import LIGHTNING
+
+shapes = [jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)] * 3
+decay = jnp.broadcast_to(-jnp.asarray([0.02, 0.05, 0.1, 0.2], jnp.float32), (1, 512, 4))
+
+
+def loss(q, k, v):
+    out, _ = chunk(LIGHTNING, Chunk(q, k, v, log_decay=decay), chunk_size=64)
+    return out.astype(jnp.float32).sum()
+
+
+with report.certifying(compile_only_gpus("sm80")[0]), report.certifying_aside():
+    lowered_for(jax.value_and_grad(loss, argnums=(0, 1, 2)), shapes, "sm80")
+print(json.dumps({"refused": [str(why) for why in report.uncertified().values()]}))
+"""
+"""A lightning layer's training step (its decay a constant, as its slopes are) lowered for a compile-only
+A100, each launch certified aside (`report.capture`), as tools/benchmark_recurrence.py's run certifies it."""
+
+
+def test_a_lightning_step_with_its_decay_held_is_certified_aside(tmp_path):
+    """`HELD_DECAY_STEP`: each launch's certification replays its captured program in reverse mode over
+    every operand (`templates.replay`), the decay's too, where the step's own derivative held it still: the
+    template's rule takes its decay's gradient statically (`template.mosaic_rule`'s `decayed`, from
+    `recurrence_chunk._per_product`'s live leaves), so its residuals are alike either way. Set by the decay's
+    perturbation, M-JS-342's A100 run raised `StoreException: Store occupied with not-equal value` there."""
+    found = fresh(HELD_DECAY_STEP, platforms="cpu", cache_dir=tmp_path)
+    assert not found["refused"], found

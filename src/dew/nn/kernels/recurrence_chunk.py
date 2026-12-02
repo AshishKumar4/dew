@@ -52,6 +52,7 @@ from dew.nn.precision import (
     l2norm,
     rounds_products,
 )
+from dew.nn.programs import holes
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
     HEADS,
@@ -91,36 +92,31 @@ def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: i
                            unit_queries: bool = False, firsts=None, loads=None, stores=None, held: int = 0,
                            output: norms.OutputNorm | None = None, z=None, weight=None, dtype=None,
                            valid=None):
-    """`torch_chunk_gated_delta_rule` (modeling_qwen3_next.py:374-453) with one
-    log decay per head, `g` `[B, S, H]`, or `chunk_kimi_delta_attention`
-    (modeling_glm5_next.py:482-578) with one per key dimension, `[B, S, H,
-    Dk]`: the delta rule's row of the chunked op (`chunk`), its queries
-    scaled by `Dk^-1/2`. Its queries and keys may sit on fewer heads than the
-    values, each serving `Hv // Hk` of them, as fla takes them.
+    """`torch_chunk_gated_delta_rule` (modeling_qwen3_next.py:374-453) with one log decay per head, `g` `[B,
+    S, H]`, or `chunk_kimi_delta_attention` (modeling_glm5_next.py:482-578) with one per key dimension, `[B,
+    S, H, Dk]`: the delta rule's row of the chunked op (`chunk`), its queries scaled by `Dk^-1/2`. Its queries
+    and keys may sit on fewer heads than the values, each serving `Hv // Hk` of them, as fla takes them.
 
-    Its kernels (`GATED_DELTA`: the recurrence template, or fla 0.5.2's
-    chunked rule on Dew's port of its kernels, `fla_rule`, on fla's numbers)
-    take it where they take these operands; elsewhere the plain-JAX mainloop
-    (`xla_mainloop`), in `chunk_size` chunks, which the kernels' 64 need
-    not match: the rule's value does not depend on them. Each takes the
-    operands as they come, which a layer rounds for the route it asks of
-    them first (`kernel_routed`: the projections' dtype for a kernel, as
-    fla's layer hands them over, the wide one for the math).
+    Its kernels (`GATED_DELTA`: the recurrence template, or fla 0.5.2's chunked rule on Dew's port of its
+    kernels, `fla_rule`, on fla's numbers) take it where they take these operands; elsewhere the plain-JAX
+    mainloop (`xla_mainloop`), in `chunk_size` chunks, which the kernels' 64 need not match: the rule's value
+    does not depend on them. Each takes the operands as they come, which a layer rounds for the route it asks
+    of them first (`kernel_routed`: the projections' dtype for a kernel, as fla's layer hands them over, the
+    wide one for the math).
 
-    `starts` `[B, S]` marks packed documents' first tokens, each starting
-    from a zero memory (`state` continues a row's first document), at most
-    `max_segments` a row (`Coordinates.max_segments`): the port runs each
-    document as a sequence of its own (`fla_rule`), its kernels' grids sized
-    by that bound, and the portable math resets its recurrence at each start,
-    which needs none. `write_bound` is the largest write gate the layer declares of keys it l2-normalized
-    (`recurrence.Hooks.write_bound`), which the template's 16-bit solve reads (`mainloop._merged`), and
-    `decay_bound` the least log decay a token the layer proves (`recurrence.Hooks.decay_bound`), which a
-    decay a key dimension's template prefix reads, and `unit_queries` whether its queries are l2-normalized
-    (`recurrence.Hooks.unit_queries`). `loads`, `stores` and `held` are a forked call's (`Chunk.loads`).
-    `output`, where given, is the mixer's gated norm after the rule (`recurrence.Hooks.output`), its gate `z`
-    `[B, S, Hv, Dv]` and `weight` `[Dv]`, the output then normed in `dtype` (`chunk`'s epilogue, the
-    template's output launch where it fuses it): a gated delta net's or Kimi delta attention's own. `valid`
-    `[B, S]`, where given, marks the tokens present, a padded one keeping the memory (`Chunk.valid`).
+    `starts` `[B, S]` marks packed documents' first tokens, each starting from a zero memory (`state`
+    continues a row's first document), at most `max_segments` a row (`Coordinates.max_segments`): the port
+    runs each document as a sequence of its own (`fla_rule`), its kernels' grids sized by that bound, and the
+    portable math resets its recurrence at each start, which needs none. `write_bound` is the largest write
+    gate the layer declares of keys it l2-normalized (`recurrence.Hooks.write_bound`), which the template's
+    16-bit solve reads (`mainloop._merged`), and `decay_bound` the least log decay a token the layer proves
+    (`recurrence.Hooks.decay_bound`), which a decay a key dimension's template prefix reads, and
+    `unit_queries` whether its queries are l2-normalized (`recurrence.Hooks.unit_queries`). `loads`, `stores`
+    and `held` are a forked call's (`Chunk.loads`). `output`, where given, is the mixer's gated norm after the
+    rule (`recurrence.Hooks.output`), its gate `z` `[B, S, Hv, Dv]` and `weight` `[Dv]`, the output then
+    normed in `dtype` (`chunk`'s epilogue, the template's output launch where it fuses it): a gated delta
+    net's or Kimi delta attention's own. `valid` `[B, S]`, where given, marks the tokens present, a padded one
+    keeping the memory (`Chunk.valid`).
     """
     hooks = recurrence.Hooks(decay='vector' if g.ndim == 4 else 'scalar', scale=key.shape[-1] ** -0.5,
                              write_bound=write_bound, decay_bound=decay_bound, unit_queries=unit_queries,
@@ -430,7 +426,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                            transition=transition, reads=reads, report=not fused, **fused)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
-            erase_left, *walked, **fused):
+            erase_left, *walked, decayed: bool = True, **fused):
         # Every kernel walks the packed rows, each document from its own memory, its values read once with
         # the skip's (`_read_once`). Without the delta rule the template takes the skip, its values' gradient
         # summed with the recurrence's before it rounds once (`chunk_forward.forward`): added after, the
@@ -444,7 +440,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             out, final = _on_template(hooks, query, key, own, g, beta, state, skip if on_template else None,
                                       turn, starts=starts, firsts=firsts, forked=carried,
                                       wide=False if fused else fused_wide,
-                                      reads=_transition(hooks, correction)[1], **forms, **fused)
+                                      reads=_transition(hooks, correction)[1], decayed=decayed, **forms,
+                                      **fused)
             if fused:
                 return out, final
         elif kernel == 'fla':
@@ -464,7 +461,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     kernel_of = GATED_DELTA.bound(product_kernel)
     if normed is None:
         # The skip's `D` (operand 5) is the call's parameter.
-        return _per_product(kernel_of, run, *operands, *walked, parameters=(5,))
+        return _per_product(kernel_of, run, *operands, *walked, parameters=(5,), decay=3)
     # The norm in the launch where no kernel is named for it: a call naming its gated norm's kernel
     # (`dew.kernels.use(rms_norm=...)`) runs that kernel after the launches (train 1473's review).
     fuses = (not hooks.skip and given.get('turn') is None and dtype == operand and narrow
@@ -477,16 +474,12 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
             product_kernel, operands: tuple, walked: tuple, gate, weight, *, work, dtype, fuses: bool):
     """`_on_kernels`' call whose output leaves through the epilogue's gated norm `norm` (`hooks.output`): the
     recurrence on its kernels (`_per_product`), its output named as the recurrence's
-    (`residuals.recurrence_output`), through the layers' norm after the launches (`recurrence.normed`),
-    outside the kernels' rule, so a remat rung keeping that output keeps one array of it and forms the norm
-    again from it, the normed output placed as the launch places it (an Explicit mesh's gate splitting heads
-    the output's one key head does not, the fused output's type). Where no derivative is taken, the template's
-    forward takes the norm in its output launch where the call `fuses` it (no skip, no turn, its output in the
-    operands' dtype, read back in it), its plan holds it and its gate and weight vary where the recurrence
-    does (a checked `shard_map`'s): its kernels' rule fusing the norm in training, a rung kept the normed
-    output beside the output the norm read, as the norm's gradient takes no other (the gate scales the
-    normalized output: at a gate of zero the output is zero and the gate's gradient is not), 3.42 GiB a GPU of
-    Qwen3.5-4B's two-device step (row 14433)."""
+    (`residuals.recurrence_output`), normed after the launches outside their rule (`recurrence.normed`),
+    placed as the launch places it, so a remat rung keeps that one array and forms the norm again. Where no
+    derivative is taken, the forward's output launch takes the norm where the call `fuses` it, its plan holds
+    it and its gate and weight vary where the recurrence does. In the rule in training a rung kept the normed
+    output beside the output the norm read (the gate scales after the norm, so the norm's gradient takes the
+    latter): 3.42 GiB a GPU of Qwen3.5-4B's two-device step (row 14433)."""
     def through(out, gate, weight):
         read = recurrence_output(out.astype(norm.read_in or work))
         normalized = recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype,
@@ -502,7 +495,7 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
 
     def apart(operands, walked, gate, weight):
         # The skip's `D` (operand 5) is the call's parameter.
-        out, final = _per_product(chosen, run, *operands, *walked, parameters=(5,))
+        out, final = _per_product(chosen, run, *operands, *walked, parameters=(5,), decay=3)
         return through(out, gate, weight), final
 
     def fits() -> bool:
@@ -1473,7 +1466,8 @@ def _portable_training(kernel_of: Callable[[str], str]) -> bool:
         return False
 
 
-def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tuple[int, ...]):
+def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tuple[int, ...],
+                 decay: int | None = None):
     """`run(kernel, *operands)` on the kernel a selector gives each product (`kernel_of('forward')`,
     `kernel_of('training')`), differentiated at every order through the portable math (`run('xla', ...)`,
     `generation.linear_tangent`): the forward's kernel where no derivative is taken, the training kernel's
@@ -1488,12 +1482,13 @@ def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tu
     through the products' split it traced the portable math three times over, half of a gated delta net
     layer's training step's trace on a CPU (row 3142). The operands at `parameters` are the call's
     parameters (a skip's `D`, a rate, A), whose gradients reverse mode forms with the others' cotangents
-    (`derivatives.with_gradients_formed_at`)."""
+    (`derivatives.with_gradients_formed_at`). A `decay` leaf no derivative reaches (Lightning's slopes) the
+    training run takes as `decayed=False`, statically (`mainloop.Call.decayed`, `templates.replay`)."""
     forward = kernel_of('forward')
     if forward == 'xla' and _portable_training(kernel_of):
         return run(forward, *operands)
 
-    def training(*operands):
+    def training(*operands, **held):
         # Selected and certified as reverse mode runs it, its forward and pullback (`launch_report.pulled`),
         # which only a gradient calls, so a trace no gradient reaches (a prefill, a generation) certifies no
         # training launch (train 934's F4); selected outside it, eligibility certified the forward alone, took
@@ -1502,7 +1497,7 @@ def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tu
         # remat's pullback runs here under its caller's precision and choices. A kernel the call names that
         # refuses it refuses here, where a gradient is traced, not in a forward alone.
         with launch_report.pulled():
-            return run(kernel_of('training'), *operands)
+            return run(kernel_of('training'), *operands, **held)
 
     primal = functools.partial(run, forward)
 
@@ -1510,13 +1505,21 @@ def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tu
         shapes = jax.eval_shape(primal, *operands)
         return jax.tree.map(lambda x, shape: x.astype(shape.dtype), run('xla', *operands), shapes)
 
-    def pulled(pullback, operands, cotangent):
-        del operands
-        return with_gradients_formed_at(tuple(pullback(cotangent)), parameters)
+    def opened(*operands, live):
+        # Reverse mode over the leaves a derivative perturbs alone (`live`), their cotangents placed back.
+        moving, fill = holes(operands, [index in live for index in range(len(jax.tree.leaves(operands)))])
+        held = {} if decay is None else {"decayed": decay in live}
+        return jax.vjp(lambda *values: training(*fill(values), **held), *moving)
+
+    def pulled(pullback, operands, cotangent, live):
+        moved, structure = iter(pullback(cotangent)), jax.tree.structure(operands)
+        leaves = [next(moved) if index in live else None for index in range(structure.num_leaves)]
+        formed = with_gradients_formed_at(tuple(jax.tree.unflatten(structure, leaves)), parameters)
+        return tuple(jax.tree.leaves(formed))
 
     return contracted("test_the_chunked_op_holds_every_order")(
-        generation.linear_tangent(functools.partial(jax.vjp, training), pulled, portable, primal=primal,
-                                  nested=False, kind=KernelGlue()))(*operands)
+        generation.linear_tangent(opened, pulled, portable, primal=primal, nested=False, kind=KernelGlue(),
+                                  live_cotangents=True, live_forward=True))(*operands)
 
 
 def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chunk_size: int, state=None):
@@ -1949,14 +1952,11 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     Dv]`; mamba_ssm's port takes none (`SSD_SUPPORTS`)."""
     rate = given['rate'].astype(work)
     skip = given['skip'].astype(work) if hooks.skip else jnp.zeros(rate.shape, work)
-    # The skip the template's own (`chunk_forward.forward`) and its gradient's (`mainloop_backward._reverse`),
-    # as mamba_ssm's kernels add it: under the fast forms in its output launch, else added to its output
-    # after its launches where the template holds no 16-bit values ungated (`mainloop.Call.gated_keys`: the
-    # accurate forms, or an fp32 call's two parts under the fast forms); the output in the operands' dtype
-    # where the caller asks it so and no epilogue reads it after (`hooks.output`'s norm), else wide: added
-    # after the template, its fp32 output's skip and cast took 0.045 ms past an H100's launches, and its
-    # gradient's 0.094 (ssd-rounded-h100-fdab2424c, window-h100-c70aaa8-b8109ee). Decided once: the selector
-    # judges the call the run makes (its skip's reverse tile).
+    # The skip the template's own and its gradient's (`chunk_forward.forward`, `_local_back`) as mamba_ssm
+    # adds it: in its output launch under the fast forms, else after its launches where it holds no 16-bit
+    # values ungated (`mainloop.Call.gated_keys`); the output in the operands' dtype where asked and no
+    # epilogue reads it, else wide: added after, the fp32 output's skip and cast took 0.045 ms of an H100's
+    # forward, 0.094 of its gradient (ssd-rounded-h100-fdab2424c). Decided once, for the call the run makes.
     operand = jnp.dtype(jnp.result_type(query, key, value))
     fast = fast_rounding(operand)
     narrow = hooks.output is None and jnp.dtype(dtype) == operand

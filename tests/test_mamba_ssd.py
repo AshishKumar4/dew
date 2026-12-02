@@ -250,8 +250,8 @@ def the_template_is_as_exact_as_mamba_ssm():
 
 def receipt_shape(name: str) -> tuple[tuple[int, ...], int]:
     """An SSD receipt's shape (tools/benchmark_recurrence.py's `SHAPES[name]`, the one statement of a
-    receipt's geometry, which tests/test_recurrence_cells.py's routes read too) as `mamba_ssd_draw` takes
-    it, `(rows, tokens, heads, head width, groups, state width)`, and its chunk."""
+    receipt's geometry) as `mamba_ssd_draw` takes it, `(rows, tokens, heads, head width, groups, state
+    width)`, and its chunk."""
     shape = load("benchmark_recurrence").SHAPES[name]
     return ((shape.batch, shape.length, shape.value_heads, shape.value_width, shape.key_heads,
              shape.key_width), shape.chunk)
