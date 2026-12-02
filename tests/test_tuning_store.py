@@ -245,7 +245,8 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
     # Displacement is allowed: A→B→A must miss rather than use B's distinct program at the same config.
     other_time = dataclasses.replace(_timed(1.0), metadata={"program": different.admission.programs[wide]})
     key = tuning._launch_key(different.keyed)
-    tuning._store(target.device_kind, {key: (tuning._description(different), tuning.Timings({wide: other_time}))})
+    replacement = tuning.Timings({wide: other_time})
+    tuning._store(target.device_kind, {key: (tuning._description(different), replacement)})
     [(_, (_, saved_b))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
     _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved_b})
     with tuning._placed_in(rebuilt.placed), tuning.reading():
@@ -286,7 +287,8 @@ def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():
             record.replay()
         call = next(c for c in found if isinstance(c.op, attention_mosaic.MosaicForward) and not c.op.scaled)
         digest = call.admission.programs[call.config]
-        graphs = {config: tuning_evidence.replay(digest) for config, digest in call.admission.programs.items()}
+        graphs = {config: tuning_evidence.replay(digest)
+                  for config, digest in call.admission.programs.items()}
         with jax.threefry_partitionable(new_val=False):
             def executed(config):
                 return jax.jit(jcore.jaxpr_as_fun(graphs[config]))(q, k, v, spans.start, spans.end, gate)[0]
