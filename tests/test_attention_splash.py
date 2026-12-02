@@ -275,6 +275,45 @@ def test_packed_tpu_bias_is_widened_on_the_tile_in_both_gradient_walks(shared, n
                     f"TPU BF16 packed score side, shared={shared}, nonlinear={nonlinear}", seeds=FEWEST_SEEDS)
 
 
+@INTERPRETS
+@pytest.mark.parametrize("shared", [False, True], ids=["per-head", "shared"])
+def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(shared):
+    """A unique writer owns one key block and query tile, even when its gradient is shared afterwards.
+    Some dP exceed FP32, but each dBias is representable. The signed cotangent changes at every row."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    batch, queries, keys, heads, width = 2, 131, 259, 2, 128
+    lengths = np.array([128, 256], np.int32)
+    pos = np.where(np.arange(keys) % 2, -1.0, 1.0)
+    cot = np.where(np.arange(queries) % 2, -1.0, 1.0)
+    cot[0] = 0.0
+    v_exp = np.array([[90, 90], [-5, 40]])
+    do_exp = np.array([[40, 36], [5, 84]])
+    q = jnp.zeros((batch, queries, heads, width), jnp.bfloat16)
+    k = jnp.zeros((batch, keys, heads, width), q.dtype)
+    v = k.at[..., 0].set(jnp.asarray(np.ldexp(pos[None, :, None], v_exp[:, None, :]), q.dtype))
+    dy = q.at[..., 0].set(jnp.asarray(np.ldexp(cot[None, :, None], do_exp[:, None, :]), q.dtype))
+    bias = jnp.zeros((1, 1, queries, keys) if shared else (batch, heads, queries, keys), q.dtype)
+    spans = template.spans(queries, keys, batch, lengths=jnp.asarray(lengths))
+
+    def pull(q, k, v, bias, dy):
+        hooks = template.Hooks(score=Hook(template.Biased(None), (Side(bias, template.Kind.TILE),)))
+        _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, interpret=True,
+                                            residuals=template.Kept.SPLIT)
+        grad = attention_mosaic.backward(q, k, v, spans, hooks, dy, residuals=tuple(saved), interpret=True)
+        return grad.score_params[0]
+
+    with generation.assumed("v5e", interpreted=True):
+        got = jax.jit(pull)(q, k, v, bias, dy)
+    # Logits are all zero and visible values have zero mean, so dS = dO·V / length on each live key.
+    by_head = np.ldexp(cot[:, None] * pos[None, :], (v_exp + do_exp)[:, :, None, None])
+    by_head *= (np.arange(keys) < lengths[:, None])[:, None, None, :] / lengths[:, None, None, None]
+    expected = by_head.sum(axis=(0, 1), keepdims=True) if shared else by_head
+    np.testing.assert_array_equal(got, jnp.asarray(expected, q.dtype))
+
+
 ORACLE_CASES = {
     "full": ((2, 256, 4, 64), None, {}),
     "causal": ((2, 256, 4, 64), None, {"causal": True}),
