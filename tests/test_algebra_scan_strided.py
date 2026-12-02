@@ -185,49 +185,46 @@ def test_strided_readout_issuer_uses_rectangular_readout_shapes_and_prices_cheap
         forms = scan.derive_scan(declared, saturation=SATURATION)
         names = tuple(op_axes)
         drawn = _strided_draw(draw_fn, stride, chunk)
-        shapes: dict[str, list[tuple[tuple[int, ...], tuple[int, ...]]]] = {}
-
-        def issue(role, left, right):
-            shapes.setdefault(role, []).append((left.shape, right.shape))
-            return float32_matmul(left, right, precision=STATE_PRECISION)
 
         def issued_run(*xs):
+            products: dict[str, list[tuple[jax.Array, jax.Array]]] = {}
+
+            def issue(role, left, right):
+                products.setdefault(role, []).append((left, right))
+                return float32_matmul(left, right, precision=STATE_PRECISION)
+
             piece = dict(zip(names, xs, strict=True))
             state = forms.init(())
             prep = forms.prepare(piece, issue)
             out = forms.mapped(prep, state, None, issue)
-            assert out.shape == (readouts, VALUE)
-            return out, forms.step(state, prep, issue)[0][1]
+            return (out, forms.step(state, prep, issue)[0][1]), products
 
-        def reference_run(*xs):
-            return _strided_tokenwise(update_fn, gated_readout, stride)(*xs)
-
-        assert_as_exact(jax.jit(issued_run), jax.jit(reference_run), drawn,
+        reference = _strided_tokenwise(update_fn, gated_readout, stride)
+        assert_as_exact(jax.jit(lambda *xs: issued_run(*xs)[0]), jax.jit(reference), drawn,
                         f"issued {update_fn.__name__} stride={stride}", seeds=8)
-        return shapes
+
+        # An emitted output also needs the full-width correction of the entering state. Both state
+        # products have the same issuer role; only the readout's operands change with the query.
+        issued = jax.jit(lambda *xs: issued_run(*xs)[1])
+        query, *updates = drawn(0)
+        first, second = jax.device_get((issued(query, *updates), issued(-query, *updates)))
+        reads = {(left.shape, right.shape) for role, products in first.items()
+                 for (left, right), (other_left, other_right) in zip(products, second[role], strict=True)
+                 if not np.array_equal(left, other_left) or not np.array_equal(right, other_right)}
+        return reads, {(left.shape, right.shape) for left, right in first["gram"]}
 
     with generation.assumed("sm90"):
-        scalar_shapes = record_shapes(gated_delta, GATED, gated_draw)
-        scalar_readout = scalar_shapes.get("scores", []) + scalar_shapes.get("readout_local", [])
-        scalar_scores = [(left, right) for left, right in scalar_readout if right[0] == KEY]
-        assert scalar_scores
-        assert all(left == (readouts, KEY) and right == (KEY, chunk) for left, right in scalar_scores)
-        assert any(left == (readouts, chunk) and right == (chunk, VALUE) for left, right in scalar_readout)
-        assert scalar_shapes["gram"]
-        assert all(left[0] == chunk and right[1] == chunk for left, right in scalar_shapes["gram"])
-        assert scalar_shapes["readout_memory"]
-        assert all(left == (readouts, KEY) and right == (KEY, VALUE)
-                   for left, right in scalar_shapes["readout_memory"])
-
-        per_key_shapes = record_shapes(kimi_delta, KIMI, kimi_draw)
-        per_key_readout = per_key_shapes.get("scores", []) + per_key_shapes.get("readout_local", [])
-        per_key_scores = [(left, right) for left, right in per_key_readout if right[0] == KEY]
-        assert per_key_scores
-        assert all(left[0] <= readouts and left[1] == KEY for left, _ in per_key_scores)
-        assert any(left == (readouts, chunk) and right == (chunk, VALUE) for left, right in per_key_readout)
-        assert per_key_shapes["readout_memory"]
-        assert all(left == (readouts, KEY) and right == (KEY, VALUE)
-                   for left, right in per_key_shapes["readout_memory"])
+        for update, axes, draw_fn in ((gated_delta, GATED, gated_draw), (kimi_delta, KIMI, kimi_draw)):
+            reads, grams = record_shapes(update, axes, draw_fn)
+            assert ((readouts, KEY), (KEY, VALUE)) in reads
+            assert ((readouts, chunk), (chunk, VALUE)) in reads
+            assert all(left[0] <= readouts for left, _ in reads), reads
+            scores = {(left, right) for left, right in reads if right[1] != VALUE}
+            if update is gated_delta:
+                assert scores == {((readouts, KEY), (KEY, chunk))}
+                assert grams == {((chunk, KEY), (KEY, chunk))}
+            else:
+                assert scores and all(left[1] == right[0] == KEY for left, right in scores)
 
         for decay_keys in (1, KEY):
             full_ext = linear_scan.Extents(chunk, KEY, VALUE, decay_keys, readout_stride=1)
