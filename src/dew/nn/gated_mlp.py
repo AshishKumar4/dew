@@ -139,7 +139,7 @@ def _wide_backend():
 
 
 def _packed_pull(unclamped_swiglu: bool) -> bool:
-    return unclamped_swiglu and device_generation() == "sm80" and RECOMPUTED.get() == frozenset()
+    return unclamped_swiglu and device_generation() == "sm80" and RECOMPUTED.get() == ()
 
 
 def _recomputes_gate_up() -> bool:
