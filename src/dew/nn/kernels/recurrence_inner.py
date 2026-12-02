@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import math
 from typing import NamedTuple
 
 import jax
@@ -243,26 +242,27 @@ def _match_anchor(leaf: jax.Array, anchor: jax.Array) -> jax.Array:
 
 def _safe_renorm(left: tuple[jax.Array, jax.Array],
                  right: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-    """Overflow-safe renormalized addition via `precision.renormalized_sum` and `uncontracted`."""
+    """Overflow-safe renormalized addition via `precision.renormalized_sum` over uncontracted `hi` words."""
     (lh, ll), (rh, rl) = left, right
     total = lh + rh
     finite = jnp.isfinite(total)
     zeros = jnp.zeros_like(total)
     lh_a, ll_a, rh_a, rl_a = (_match_anchor(leaf, zeros) for leaf in (lh, ll, rh, rl))
     with rounding_alone():
-        lh_u, rh_u = uncontracted(jnp.where(finite, lh_a, zeros), jnp.where(finite, rh_a, zeros))
-        hi, lo = renormalized_sum((lh_u, jnp.where(finite, ll_a, zeros)),
-                                  (rh_u, jnp.where(finite, rl_a, zeros)))
+        hi, lo = renormalized_sum((jnp.where(finite, lh_a, zeros), jnp.where(finite, ll_a, zeros)),
+                                  (jnp.where(finite, rh_a, zeros), jnp.where(finite, rl_a, zeros)))
     return jnp.where(finite, hi, total), jnp.where(finite & jnp.isfinite(hi), lo, zeros)
 
 
 def _split_bands(x: jax.Array) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
-    """Split `x` into `(small, big * 2^-24)` double-float pairs so large terms neither overflow nor erase
-    small normal values (row 14200)."""
+    """Split `x` into `(small, big * 2^-24)` double-float pairs with uncontracted high words so large terms
+    neither overflow nor erase small normal values (row 14200)."""
     split_t, _, down, _ = _band_constants(x.dtype)
     zeros = jnp.zeros_like(x)
     is_big = jnp.abs(x) > split_t
-    return (jnp.where(is_big, zeros, x), zeros), (jnp.where(is_big, x * down, zeros), zeros)
+    with rounding_alone():
+        s_hi, b_hi = uncontracted(jnp.where(is_big, zeros, x), jnp.where(is_big, x * down, zeros))
+    return (s_hi, zeros), (b_hi, zeros)
 
 
 def _add_bands(first: tuple, second: tuple) -> tuple:
@@ -272,7 +272,8 @@ def _add_bands(first: tuple, second: tuple) -> tuple:
 
 def _scale_bands(gate: jax.Array, bands: tuple) -> tuple:
     """Multiply two-band double-float `bands` by `gate`, choosing each term's band from the product
-    exponent and evaluating non-finite operands once on the represented scalar."""
+    exponent, uncontracting products once, and evaluating non-finite operands once on the represented
+    scalar."""
     (s_hi, s_lo), (b_hi, b_lo) = bands
     split_t, recombine_t, down, up = _band_constants(s_hi.dtype)
     factor = gate.astype(s_hi.dtype)
@@ -303,34 +304,64 @@ def _scale_bands(gate: jax.Array, bands: tuple) -> tuple:
     small_from_b_lo = jnp.where(to_small, g * bl_up, zeros)
     big_from_b_hi = jnp.where(to_small, zeros, g * bh)
     big_from_b_lo = jnp.where((~to_small) & jnp.isfinite(big_from_b_hi), g * bl, zeros)
-    small_f = _safe_renorm((s_out_hi, s_out_lo), (small_from_b_hi, small_from_b_lo))
-    big_f = _safe_renorm((big_from_b_hi, big_from_b_lo), (big_from_s_hi, big_from_s_lo))
-    special = factor * _recombine_bands(((s_hi, s_lo), (b_hi, b_lo)))
-    return ((jnp.where(all_finite, small_f[0], special), jnp.where(all_finite, small_f[1], zeros)),
-            (jnp.where(all_finite, big_f[0], zeros), jnp.where(all_finite, big_f[1], zeros)))
+    with rounding_alone():
+        s_out_hi, small_from_b_hi, big_from_b_hi, big_from_s_hi = uncontracted(
+            s_out_hi, small_from_b_hi, big_from_b_hi, big_from_s_hi)
+    # At most one band receives two nonzero terms (`both_small` and `both_big` are mutually exclusive).
+    both_small = (~to_big) & to_small
+    both_big = to_big & (~to_small)
+    merged_hi, merged_lo = _safe_renorm(
+        (jnp.where(both_big, big_from_b_hi, s_out_hi), jnp.where(both_big, big_from_b_lo, s_out_lo)),
+        (jnp.where(both_big, big_from_s_hi, small_from_b_hi),
+         jnp.where(both_big, big_from_s_lo, small_from_b_lo)))
+    small_hi = jnp.where(both_small, merged_hi, jnp.where(to_small, small_from_b_hi, s_out_hi))
+    small_lo = jnp.where(both_small, merged_lo, jnp.where(to_small, small_from_b_lo, s_out_lo))
+    big_hi = jnp.where(both_big, merged_hi, jnp.where(to_big, big_from_s_hi, big_from_b_hi))
+    big_lo = jnp.where(both_big, merged_lo, jnp.where(to_big, big_from_s_lo, big_from_b_lo))
+    represented = jnp.where(jnp.abs(b_hi) > recombine_t, (b_hi + s_hi * down) * up,
+                            (s_hi + b_hi * up) + (s_lo + b_lo * up))
+    special = factor * represented
+    return ((jnp.where(all_finite, small_hi, special), jnp.where(all_finite, small_lo, zeros)),
+            (jnp.where(all_finite, big_hi, zeros), jnp.where(all_finite, big_lo, zeros)))
 
 
 def _reduce_bands(bands: tuple, axes: tuple[int, ...]) -> tuple:
-    """Sum two-band double-float `bands` over trailing `axes` without premature recombination."""
+    """Sum two-band double-float `bands` over trailing `axes` in one XLA reduction."""
     if not axes:
         return bands
-    shape = bands[0][0].shape
-    lead = shape[:axes[0]]
-    tail = math.prod(shape[a] for a in axes)
-    if tail == 1:
-        return jax.tree.map(lambda leaf: leaf.reshape(lead), bands)
-    flat = jax.tree.map(lambda leaf: leaf.reshape(*lead, tail), bands)
-    scanned = jax.lax.associative_scan(_add_bands, flat, axis=-1)
-    return jax.tree.map(lambda leaf: leaf[..., -1], scanned)
+    (s_hi, s_lo), (b_hi, b_lo) = bands
+    ones = tuple(axis for axis in axes if s_hi.shape[axis] == 1)
+    if ones:
+        s_hi, s_lo, b_hi, b_lo = (jnp.squeeze(leaf, ones) for leaf in (s_hi, s_lo, b_hi, b_lo))
+    kept = tuple(axis - sum(one < axis for one in ones) for axis in axes if axis not in ones)
+    if not kept:
+        return (s_hi, s_lo), (b_hi, b_lo)
+
+    def combine(left, right):
+        ls_hi, ls_lo, lb_hi, lb_lo = left
+        rs_hi, rs_lo, rb_hi, rb_lo = right
+        s_out = _safe_renorm((ls_hi, ls_lo), (rs_hi, rs_lo))
+        b_out = _safe_renorm((lb_hi, lb_lo), (rb_hi, rb_lo))
+        return (*s_out, *b_out)
+
+    zero = jnp.zeros((), s_hi.dtype)
+    with rounding_alone():
+        out_sh, out_sl, out_bh, out_bl = jax.lax.reduce(
+            (s_hi, s_lo, b_hi, b_lo), (zero, zero, zero, zero), combine, kept)
+    return (out_sh, out_sl), (out_bh, out_bl)
 
 
 def _recombine_bands(bands: tuple) -> jax.Array:
     """Combine `(small, big * 2^-24)` double-float pairs into one float without overflow or subnormal loss."""
     (s_hi, s_lo), (b_hi, b_lo) = bands
     _, recombine_t, down, up = _band_constants(s_hi.dtype)
-    at_high = _safe_renorm((b_hi, b_lo), (s_hi * down, s_lo * down))[0] * up
-    at_low = _safe_renorm((s_hi, s_lo), (b_hi * up, b_lo * up))[0]
-    return jnp.where(jnp.abs(b_hi) > recombine_t, at_high, at_low)
+    use_high = jnp.abs(b_hi) > recombine_t
+    with rounding_alone():
+        (other_hi,) = uncontracted(jnp.where(use_high, s_hi * down, b_hi * up))
+        other_lo = jnp.where(use_high, s_lo * down, b_lo * up)
+        summed = _safe_renorm((jnp.where(use_high, b_hi, s_hi), jnp.where(use_high, b_lo, s_lo)),
+                              (other_hi, other_lo))[0]
+    return jnp.where(use_high, summed * up, summed)
 
 
 def _zeros_as(aval, *anchors) -> jax.Array:
