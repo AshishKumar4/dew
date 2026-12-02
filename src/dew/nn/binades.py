@@ -1,12 +1,15 @@
 """Products and quotients kept in range: a value's product with others taken over their significands, each
-operand divided by its binade's power of two first, and the binades' sum set back last (`balanced`), so no
-intermediate leaves the range where the result does not, each step a product or a correctly rounded division
-by an exact power of two or a significand, which JAX differentiates and transposes at every order; the
-correctly rounded division's denominator derivative by it (`over_denominator`,
-`precision.correctly_rounded_divide`'s); and a special division's subnormal stand-in from its bits
-(`stood_in`, `finite_nonzero`)."""
+operand divided by its binade's power of two first, the significands' product carried as a double float and
+the binades' sum set back last (`balanced`), so no intermediate leaves the range where the result does not
+and a normal result rounds once; a product of operands to the powers +1 and -1 entry by entry as one scaled
+contraction (`ranged_product`), whose derivatives at every order are the contraction again; the correctly
+rounded division's denominator derivative by it (`over_denominator`, `precision.correctly_rounded_divide`'s),
+its higher orders the ranged product's; the binade a linear map's seed is normalized by (`largest_binade`);
+and a special division's subnormal stand-in from its bits (`stood_in`, `finite_nonzero`)."""
 from __future__ import annotations
 
+import functools
+import string
 from collections.abc import Callable, Sequence
 
 import jax
@@ -59,6 +62,15 @@ def _binade(value: jax.Array) -> jax.Array:
     return jnp.where(finite_nonzero(held), float_bits(held)[4], 0).astype(jnp.int32)
 
 
+def largest_binade(value: jax.Array, axis: int = -1) -> jax.Array:
+    """The binade (`floor(log2 |v|)`, `_binade`) of `value`'s largest magnitude along `axis`, kept along it
+    and held constant: the power of two a map linear in `value` divides it by first and sets back last
+    (`precision.power2`, exact), so its intermediates lie at the seed's significands' scale whatever its
+    size (row 13232). 0 where that largest is zero, an infinity or a NaN, so such a seed is its own value and
+    its arithmetic IEEE's."""
+    return _binade(jnp.max(jnp.abs(value), axis=axis, keepdims=True))
+
+
 def over_power(value: jax.Array, exponent: jax.Array) -> jax.Array:
     """`value / 2^exponent` for an `exponent` from the least subnormal's binade to the largest's, as two
     correctly rounded divisions by exact normal powers of two, each half the exponent, so a subnormal value
@@ -83,39 +95,54 @@ def _scaled_by(value: jax.Array, exponent: jax.Array) -> jax.Array:
 
 
 def balanced(value: jax.Array, multipliers: Sequence[jax.Array],
-             divisors: Sequence[jax.Array], *, held: bool = False) -> jax.Array:
-    """`value * prod(multipliers) / prod(divisors)` for finite operands, the divisors nonzero, linear in
-    `value`: each operand over its binade's power of two (`over_power`, its significand in [1, 2)), their
-    product and quotients taken over the significands, in `[2^-len(divisors), 2^(1 + len(multipliers)))`,
-    and the binades' sum set back last (`_scaled_by`), so no intermediate leaves the range where the result
-    does not (`2^-12 * 2^-149 / 2^-140 / 2^-140` is `2^119`, where `2^-12 / 2^-140` overflows and
-    `2^-12 * 2^-149` flushes). Each step a product or a division by a significand or an exact power, held
-    constant: kept in the result's range as a map of `value`, rounded once a step (a product, two quotients
-    and the rescale: as many roundings as PyTorch's order, so a result within those ulps of the largest
-    finite value may round past it); the other operands held constant, no derivative taken in them (row
-    13232). With `held`, `value` is held constant too, a value no derivative is taken of (a surrogate's own
-    value, `derivatives.surrogate`), its significand read from its bits as the others' are. A float64
-    subnormal is its value only where the backend keeps one."""
+             divisors: Sequence[jax.Array], *, held: bool = False, exponent: jax.typing.ArrayLike = 0
+             ) -> jax.Array:
+    """`value * prod(multipliers) / prod(divisors) * 2^exponent` for finite operands, the divisors nonzero,
+    linear in `value`: each operand over its binade's power of two (`over_power`, its significand in [1, 2)),
+    their product and quotients taken over the significands as a double float (each product's and quotient's
+    rounding kept, `precision.two_product`), in `[2^-len(divisors), 2^(1 + len(multipliers)))`, and the
+    binades' sum and `exponent` (an int32 power broadcast against the result) set back last (`_scaled_by`) on
+    that pair rounded once, so no intermediate leaves the range where the result does not (`2^-12 * 2^-149 /
+    2^-140 / 2^-140` is `2^119`, where `2^-12 / 2^-140` overflows and `2^-12 * 2^-149` flushes) and a normal
+    result is the exact one rounded once (`(1.5 + a) / 4 * 4 (1.5 - a) / (1.5 2^-64)^2` at `a = 5 2^-14` is
+    fp32's largest, where the significands' rounded product `2.25` carried it to the infinity: row 13232's
+    (e)); a subnormal result rounds again where it is set back. The other operands held constant, no
+    derivative taken in them; JAX differentiates `value`'s rounded chain, the pair's low part held, its every
+    step a product or a division by a significand or an exact power. With `held`, `value` is held constant
+    too, a value no derivative is taken of (a surrogate's own value, `derivatives.surrogate`), its
+    significand read from its bits as the others' are. A float64 subnormal is its value only where the
+    backend keeps one."""
+    from .precision import two_product
+
     # The other operands held constant: a derivative in them would stage this expression again at every
-    # order, and the callers' are taken by PyTorch's order where it is clean (row 13232). Each one's
+    # order; a caller's higher orders are its own surrogate's (`ranged_product`, row 13232). Each one's
     # significand is read from its bits (`_held_significand`), the value `over_power` divides out, so only
     # `value`, the operand the result is a map of, divides (row 12769: two correctly rounded divisions an
     # operand, 110 operations each on a CPU, most of a QKClip giant head's derivative).
     multipliers, divisors = jax.lax.stop_gradient((tuple(multipliers), tuple(divisors)))
     if held:
-        significands, exponent = _held_significand(value)
+        high, binades = _held_significand(value)
     else:
-        exponent = _binade(value)
-        significands = over_power(value, exponent)
+        binades = _binade(value)
+        high = over_power(value, binades)
+    low = jnp.zeros_like(high)
     for multiplier in multipliers:
         significand, binade = _held_significand(multiplier)
-        exponent = exponent + binade
-        significands = significands * significand
+        binades = binades + binade
+        _, error = two_product(jax.lax.stop_gradient(high), significand, bit_split=True)
+        low = error + low * significand
+        high = high * significand
     for divisor in divisors:
         significand, binade = _held_significand(divisor)
-        exponent = exponent - binade
-        significands = divided_in(significands, significand)
-    return _scaled_by(significands, exponent)
+        binades = binades - binade
+        quotient = divided_in(high, significand)
+        # A correctly rounded quotient's remainder is a float: the product's rounding taken back exactly.
+        product, error = two_product(jax.lax.stop_gradient(quotient), significand, bit_split=True)
+        low = (((jax.lax.stop_gradient(high) - product) - error) + low) / significand
+        high = quotient
+    # A special operand's pair is its high part alone, as IEEE's product gives it.
+    low = jax.lax.stop_gradient(jnp.where(jnp.isfinite(low), low, 0))
+    return _scaled_by(high + low, binades + exponent)
 
 
 def _held_significand(value: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -148,10 +175,11 @@ def _flush_safe(seed: jax.Array, coefficient: jax.Array) -> jax.Array:
 
 def as_plain(plain: Callable[..., jax.Array]) -> Callable:
     """A surrogate's derivative rule (`derivatives.surrogate`, its `symbolic_zeros`) that differentiates
-    `plain` at every order: a range-safe value of `plain`'s arithmetic (a balanced product, a flush-safe one)
-    differentiated as that arithmetic, whose derivatives JAX takes where its own intermediates are normal, as
-    before the range-safe value replaced it (rows 13260, 13261). An operand no derivative moves adds no term,
-    so a constant beside an infinite factor meets no `0 * inf`."""
+    `plain` at every order: a range-safe value (a balanced product, a flush-safe one) differentiated as
+    `plain`'s arithmetic, PyTorch's order where JAX's derivatives of it stay in range (rows 13260, 13261), or
+    a ranged product (`ranged_product`) whose derivatives are its own at every order, in range wherever their
+    value is (row 13232). An operand no derivative moves adds no term, so a constant beside an infinite factor
+    meets no `0 * inf`."""
     from jax.custom_derivatives import SymbolicZero
 
     def derivative(primals, tangents, value):
@@ -166,9 +194,36 @@ def as_plain(plain: Callable[..., jax.Array]) -> Callable:
     return derivative
 
 
-def _over_plain(quotient, numerator, denominator, moving):
-    """`over_denominator`'s arithmetic as PyTorch's backward writes it, whose derivatives it takes."""
-    return moving * divided_in(quotient, denominator)
+def ranged_product(operands: Sequence[jax.Array], powers: Sequence[int]) -> jax.Array:
+    """`prod(operand ** power)` entry by entry, each power +1 or -1, the operands broadcast to one shape:
+    one scaled contraction (`kernels.templates.scaled_contraction.contract`), each factor apart from its
+    binade and the product landed once, so no intermediate leaves the range where the result does not; its
+    derivative at every order, forward and reverse, is the contraction again, every term of the product rule
+    in one sum landed once (`2^-149 / 2^-149`'s `+2^150` and `-2^150` cancelling to zero), no `x^2` of a
+    divisor formed (row 13232)."""
+    from .kernels.templates.scaled_contraction import contract
+
+    operands = jnp.broadcast_arrays(*operands)
+    return contract(_entrywise(operands[0].ndim, tuple(powers)), *operands)
+
+
+@functools.cache
+def _entrywise(rank: int, powers: tuple[int, ...]):
+    """`ranged_product`'s form: one term, its group the operands to `powers` over one subscript of `rank`."""
+    from .kernels.templates.scaled_contraction import Form
+
+    letters = string.ascii_letters[:rank]
+    return Form((letters,) * len(powers), ((1, (tuple(enumerate(powers)),)),), letters)
+
+
+def _over_ranged(quotient, numerator, denominator, moving):
+    """`over_denominator`'s map `t n / d^2` as a ranged product (`ranged_product`), whose derivatives it
+    takes: in the seed, the numerator and the denominator, the quotient's own none, as its tangent is the
+    numerator's and the denominator's, which the product takes whole (`d/dd` of `2^-149 2^-128 / d^2` at
+    `d = 2^-128` is `-2^108`, where the quotient's tangent `-2^128` overflowed before the seed brought it
+    back: row 13232)."""
+    del quotient
+    return ranged_product((moving, numerator, denominator, denominator), (1, 1, -1, -1))
 
 
 def _over_exact(quotient, numerator, denominator, moving):
@@ -183,13 +238,13 @@ def _over_exact(quotient, numerator, denominator, moving):
     kept_numerator, kept_denominator = (jnp.where(torch, 1, value) for value in (numerator, denominator))
     return jnp.where(torch, jnp.where(special, moving * twice, product),
                      balanced(jnp.where(torch, 0, moving), (kept_numerator,),
-                              (kept_denominator, kept_denominator)))
+                              (kept_denominator, kept_denominator), held=True))
 
 
 _over_valued = contracted("test_the_precision_seams_hold_every_order")(
-    surrogate(_over_exact, as_plain(_over_plain), symbolic_zeros=True))
-"""`over_denominator`'s map, valued range-safe and differentiated as PyTorch's order at every order
-(`as_plain`), held by the division's contract; built once."""
+    surrogate(_over_exact, as_plain(_over_ranged), symbolic_zeros=True))
+"""`over_denominator`'s map, valued range-safe as PyTorch's order where that is in range and differentiated
+as a ranged product at every order (`_over_ranged`), held by the division's contract; built once."""
 
 
 def _over_apply(residuals, moving):
@@ -207,10 +262,14 @@ def over_denominator(tangent: jax.Array, quotient: jax.Array, numerator: jax.Arr
     back to 2^-14; 2^-100 / 2^30 under 2^100 is 2^-60; a zero seed is zero beside an infinite `q / d`: the
     2026-11-26 audit and its review). Its contract: every first derivative (the tangent and its pullback)
     finite and exact where PyTorch's is a normal value, as PyTorch's order rounds it, and across fp32's
-    range where PyTorch's overflows or flushes; higher orders are JAX's derivatives of PyTorch's order
-    everywhere (`as_plain`: `2^-126 / 16` under `2^40`, differentiated in its numerator, is `2^32`, row
-    13247; `2^-100 / 2^30` under `2^100`, `2^40`, row 13261), those whose own intermediates leave the range
-    row 13232's."""
+    range where PyTorch's overflows or flushes; every higher order the ranged product's (`_over_ranged`), its
+    tangent one jvp of the map in its seed and its operands together (`traced_tangent`), so a term past the
+    range forms nowhere its sum does not lie (row 13232: `d/dd` of `2^-128 / d`'s tangent at `d = 2^-128`
+    under `2^-149` is `2^108`, a cotangent `2^-135` pulled back through it `2^-27`, and `2^-149 / 2^-149`'s
+    tangent along `(2, 1)` cancels to zero), the derivative in the numerator kept (`2^-126 / 16` under
+    `2^40`, differentiated in its numerator, is `2^32`, row 13247; `2^-100 / 2^30` under `2^100`, `2^40`, row
+    13261)."""
     from .kernels.generation import linear_map
 
-    return linear_map(_over_apply, _over_apply, (quotient, numerator, denominator), tangent)
+    return linear_map(_over_apply, _over_apply, (quotient, numerator, denominator), tangent,
+                      traced_tangent=True)
