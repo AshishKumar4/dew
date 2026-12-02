@@ -9,6 +9,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
+- A Blackwell GEMM can stage byte outputs in chunks that fit its 64-column accumulator reads.
 - A memory learned at test time a mini-batch at a time is its own chunked form,
   `recurrence_inner.chunk(form, recurrence_inner.MiniBatch(...))`, its form TTT-Linear's (`recurrence_inner.TTT`)
   or Titans' linear memory's (`recurrence_inner.Titans`), each state's two leaves apart; `recurrence.Hooks.inner`,
