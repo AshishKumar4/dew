@@ -359,18 +359,19 @@ def _program(hook):
 
 
 def _declared_local(hook) -> bool:
-    """Whether `hook`'s maker declares each row and column of its result its own (`ColumnLocal`'s
-    `rows_local`: Dew's gated products, `activations.gated_hook`, a wide split epilogue's), whose any
-    fragment computes that fragment of its whole program, bound as it is."""
-    from .hooks import ColumnLocal
-
+    """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
+    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s), whose any fragment
+    computes that fragment of its whole program, bound as it is."""
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return isinstance(source, ColumnLocal) and source.rows_local
+    return getattr(source, 'rows_local', False) is True
 
 
-def admitted(hooks) -> bool:
+def admitted(hooks, *, epilogue: bool = True) -> bool:
+    """Whether every bound hook of `hooks` restricts to a fragment (its prologue's alone where not
+    `epilogue`: a grouped call's epilogue is handed its whole output after its route is chosen,
+    `grouped_matmul._output_launch`, which keeps that route's pins and row tables)."""
     return all(not isinstance(rule, RowProgram) or rule.cell is not None
-               for rule in map(_program, (hooks.prologue, hooks.epilogue)))
+               for rule in map(_program, (hooks.prologue, hooks.epilogue if epilogue else None)))
 
 
 _SUMMED_ROWS = -1
@@ -531,7 +532,11 @@ def independent_pullback(prologue, lhs, arrays, axes_of, dtype) -> bool:
     return tuning.once_a_call(prologue, ('row-local pullback', inputs, row_axes), build)
 
 
-def bound(hooks, ba):
+def bound(hooks, ba, *, epilogue: bool | None = None):
+    """`hooks` as a tiled launch of the call `ba` (its arguments) runs them: its prologue, and its
+    epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
+    chosen, `epilogue_restriction`, keeping that route's exact pins), each its whole program's restriction
+    to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
     from .hooks import ColumnLocal, column_local
     from .quantized import forms_of
 
@@ -568,19 +573,21 @@ def bound(hooks, ba):
 
     before = bind('prologue', ba['tokens'].shape[-1], ba['tokens'].dtype, 1, 1)
     after = hooks.epilogue
-    if after is not None:
+    if after is not None and (bool(ba.get('dense')) if epilogue is None else epilogue):
         width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1]
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
         after = bind('epilogue', width, jnp.float32, hooks.accumulators, unit)
-    return dataclasses.replace(hooks, prologue=before, epilogue=after,
-                               prologue_broadcast=(), epilogue_broadcast=())
+    return dataclasses.replace(
+        hooks, prologue=before, epilogue=after, prologue_broadcast=() if before is not hooks.prologue
+        else hooks.prologue_broadcast, epilogue_broadcast=() if after is not hooks.epilogue
+        else hooks.epilogue_broadcast)
 
 
 def epilogue_restriction(ba):
     """A grouped launch's epilogue as its launch runs it (`bound`'s restriction of the whole program to a
     fragment), None where no fragment restricts it (`grouped_matmul._output_launch` then hands the call
     to XLA's whole-output program)."""
-    epilogue = bound(ba.arguments['hooks'], ba.arguments).epilogue
+    epilogue = bound(ba.arguments['hooks'], ba.arguments, epilogue=True).epilogue
     rule = _program(epilogue)
     return None if rule is None or rule.cell is None else epilogue
