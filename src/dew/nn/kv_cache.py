@@ -1226,7 +1226,7 @@ def _rule_owned() -> bool:
 
 
 @dataclasses.dataclass(frozen=True)
-class PagedCase:
+class PagedCase(decode_attention.IndexedTarget):
     """A decode step over a paged pool as the paged selector reads it (`PAGED`, `KVStore.case`): the
     query's `heads` over the pool's `kv_heads`, `head_dim` wide with values `value_dim` wide; the
     query's `dtype` and the `pool`'s; its `page_size` (None for a compact cache), the format it is
@@ -1299,7 +1299,7 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
 
 
 TRITON_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
-    decode_attention.CUDA,
+    decode_attention.INDEXED_CUDA,
     *_paged_layout('GPU'),
     decode_attention.PAGED_GEOMETRY,
 )
@@ -1356,13 +1356,13 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     _OWNED,
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
-    decode_attention.CUDA,
+    decode_attention.INDEXED_CUDA,
     Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16)
                 and (case.pool == case.dtype if case.quantized is None
                      else _converts(case.quantized)),
                 lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
                              f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
-    Requirement('tiles', lambda case: not decode_attention.CUDA.holds(case) or _template_tiles(case),
+    Requirement('tiles', lambda case: case.cuda_refusal is not None or _template_tiles(case),
                 lambda case: f"the attention template's decode derives no launch over pages of "
                              f"{case.page_size} keys on this GPU", row='ledger 3648'),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,

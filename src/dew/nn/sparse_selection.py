@@ -197,7 +197,7 @@ def blocked_context(absorbed, query_rot, latent, rot, indices, *, scale: float, 
 
 
 @dataclasses.dataclass(frozen=True)
-class SparseCase:
+class SparseCase(decode_attention.IndexedTarget):
     """A sparse latent attention call as its selector reads it (`SPARSE`): its `heads`, each over a latent
     `rank` wide and a rope head `rope` wide, the `top_k` slots each query selects, its four operands'
     `dtypes`, its `rows` (a row a query), its `pool_keys` (`B * T`), its `scale`, and its dot `precision`
@@ -242,11 +242,11 @@ TEMPLATE_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (
                 lambda case: len(set(case.dtypes)) == 1 and case.dtypes[0] in (jnp.bfloat16, jnp.float16),
                 lambda case: f"the template's decode reads matching 16-bit operands, not {case.dtypes}",
                 row=INHERENT),
-    decode_attention.CUDA,
+    decode_attention.INDEXED_CUDA,
     Requirement('precision', lambda case: exact_products(case.precision, case.dtypes[0]),
                 lambda case: f"the template's decode runs exact 16-bit products, not {case.precision}",
                 row=INHERENT),
-    Requirement('tiles', lambda case: not decode_attention.CUDA.holds(case) or _template_tiles(case),
+    Requirement('tiles', lambda case: case.cuda_refusal is not None or _template_tiles(case),
                 lambda case: f"the attention template's decode derives no launch over {case.top_k} selected "
                              f"latents {case.rank + case.rope} wide on this GPU", row=INHERENT),
 )

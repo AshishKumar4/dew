@@ -50,7 +50,7 @@ from dew.nn.decode_geometry import grouped_query
 from dew.nn.precision import FP32_PRODUCTS, precision_names
 
 from .generation import INHERENT, cuda_at_least
-from .selection import Requirement
+from .selection import Refusal, Requirement
 
 if TYPE_CHECKING:
     from dew.nn.attention_kernels import AttentionCase
@@ -135,6 +135,16 @@ requirement beside the call's own `arithmetic`: no kernel replaces a declaration
 
 CUDA = Requirement[object]('capability', lambda case: cuda_at_least(8, 0),
                            "the decode kernel needs a CUDA GPU of sm80 or later", row=INHERENT)
+
+
+@dataclasses.dataclass(frozen=True)
+class IndexedTarget:
+    """An indexed decode case's CUDA decision, retained when a caller reads its later refusal reasons."""
+
+    cuda_refusal: Refusal | None = dataclasses.field(init=False, default_factory=lambda: CUDA.analysis(None))
+
+
+INDEXED_CUDA = Requirement[IndexedTarget](CUDA.code, analysis=lambda case: case.cuda_refusal, row=CUDA.row)
 
 
 SUPPORTS = (
