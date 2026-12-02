@@ -122,6 +122,10 @@ def runs(directory: Path, *, host: bool = False, stops=STOPS, tracker=None) -> d
                        checkpoints=Checkpoints(str(directory / name), keep=8))
 
     def trained(state) -> dict[str, list]:
+        # A start drawn apart from a fit is each process's own copy, which a pool's gather would stack.
+        if all(leaf.is_fully_addressable for leaf in jax.tree.leaves(state.variables)):
+            return {jax.tree_util.keystr(path): np.asarray(leaf).tolist()
+                    for path, leaf in jax.tree_util.tree_flatten_with_path(state.variables)[0]}
         return {name: leaf.tolist() for name, leaf in params_dict(state.variables).items()}
 
     report = {"initial": trained(trainer("initial").initial_state()),
