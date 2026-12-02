@@ -40,7 +40,6 @@ import test_decode_attention as decode
 import test_kernels as kernels
 import test_local_attention as local
 import test_merged
-from generation_support import here
 from gpu_flow import BF16_PRODUCTS, Cell, cells_of, covering, in_parts, parted, run_cells, when
 from reference_error import as_given, assert_as_exact
 from test_merged import SPECS
@@ -153,12 +152,8 @@ def mosaic_cells() -> list[Cell]:
         *cells_of(mosaic.the_forward_runs_back_to_back_at_128_key_tiles_on_a_b200, "sm100",
                   fault=lambda: "row 5671's wedge: a consumer's tensor-core barrier committed again before "
                                 "a lagging warp saw its phase"),
-        # Its kernels chosen as an A100's (plain mma.sync): on an A100 its prepare compiles them; run
-        # natively on a newer GPU, whose prepare compiles for its own generation's bundles (no plain
-        # mma.sync among them), its run compiles them.
-        *(cell if here() == cell.generation else dataclasses.replace(
-            cell, at_run=f"the A100 path run natively on {here()}: its kernels chosen as sm80, compiled for "
-                         "this device at its run")
+        # A native cp.async program: retain it on sm80, not where the device lowers copies as TMA.
+        *(dataclasses.replace(cell, mosaic=True)
           for cell in cells_of(_mma_sync_fused_32x32_backward_is_on_par_on_an_a100, "sm80",
                                fault=lambda: "row 5272 / 11964: 32x32 mma.sync fused backward native "
                                              "qualification at width 128")),
