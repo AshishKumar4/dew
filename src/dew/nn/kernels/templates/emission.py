@@ -682,29 +682,6 @@ def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequenc
     return issued
 
 
-def _ring_depth(barrier: jax_core.Var) -> int:
-    """The stages of the ring a copy lands in: the barriers of the array it arrives on (`barrier`, one a slot
-    of a ring's), whose S - 1 slots ahead hide what of its copy a step outlasts; one where it arrives on a
-    barrier of its own, a copy waited whole (`Chain.whole_copies`). Priced with none, every waited copy a ring
-    hid read as waited whole (row 4123)."""
-    return max(1, math.prod(getattr(barrier.aval, "shape", ()) or (1,)))
-
-
-def _slot(leaves: Sequence) -> tuple:
-    """The slot of a barrier array a copy lands on or a wait reads, as its transforms' leaves name it (each
-    primitive's own, its predicate or phase none of them): each a literal's value (a captured 0-d array's as
-    the number it holds) or the variable it reads, so a copy and a wait on one slot name it alike, a step's
-    own slot (`i % S`) and the one it prefetches (`(i + 1) % S`) apart, each computed once."""
-    return tuple(_literal(leaf.val) if isinstance(leaf, jax_core.Literal) else leaf for leaf in leaves)
-
-
-def _literal(value) -> Hashable:
-    """A literal index as a slot names it: the number a 0-d one holds (a captured NumPy scalar array, which
-    hashes as none), an array's numbers in order."""
-    held = np.asarray(value)
-    return held.item() if held.ndim == 0 else tuple(held.ravel().tolist())
-
-
 def _copied(equation) -> int:
     """A copy's bytes between memories: its shared-memory side's, as its transforms slice it (a ring's slot,
     a tile's rows), the operands after its source and destination its barrier (`has_barrier`), then its
@@ -871,7 +848,8 @@ class _Counting:
             self.add(Work(chains=(Chain(barriers=1),)))
         elif primitive is gpu.barrier_wait_p:
             landed = self.landing.pop(barrier(0), None)
-            waited = _slot(equation.invars[1:1 + equation.params["transforms_treedef"].num_leaves])
+            leaves = equation.params["transforms_treedef"].num_leaves
+            waited = transfer_work.slot(equation.invars[1:1 + leaves])
             if landed is not None and waited in self.slots.pop(barrier(0), set()):
                 # Waited on the slot it was just copied into: no turn of the ring between, nothing hidden.
                 landed = landed.whole()
@@ -1255,14 +1233,15 @@ class _Counting:
         copied = _copied(equation)
         params = equation.params
         if equation.primitive is gpu.copy_gmem_to_smem_p and params["has_barrier"]:
-            depth = _ring_depth(equation.invars[2])
+            depth = transfer_work.ring_depth(equation.invars[2])
             landed = (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
                       else Chain(whole_copies=1, whole_copy_bytes=copied))
             barrier = values[2] if isinstance(values[2], _Barrier) else equation.invars[2]
             self.landing[barrier] = self.landing.get(barrier, Chain()).then(landed)
             start = (3 + params["src_transforms_treedef"].num_leaves
                      + params["dst_transforms_treedef"].num_leaves)
-            named = _slot(equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
+            named = transfer_work.slot(
+                equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
             self.slots.setdefault(barrier, set()).add(named)
         moved = copied / sharers
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
