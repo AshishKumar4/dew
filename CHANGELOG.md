@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Restricting a grouped epilogue preserves an exact launch-key pin. A whole-program hook keeps its
+  original gather and scatter tables instead of retrying on a second, untabled call.
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
 - A Blackwell GEMM can stage byte outputs in chunks that fit its 64-column accumulator reads.
