@@ -1555,6 +1555,17 @@ class FitSearch[LossT, EffectsT]:
         return False
 
 
+    def measured_at(self, split: int) -> Probe | None:
+        """The probe of the compile at `split` at the rung the search stands on, None where it made none."""
+        return next((probe for probe in self.probes if probe.split == split
+                     and json.dumps(probe.rung, sort_keys=True) == self.rung()), None)
+
+    def fits_measured(self, split: int) -> bool:
+        """Whether the step fits at `split` at the search's rung: as its compile there read (`measured_at`),
+        else compiled (`fits_here`)."""
+        probe = self.measured_at(split)
+        return self.fits_here(split) if probe is None else probe.fits
+
     def told(self, admitted: Planned) -> None:
         """Tell a run that kept the remat it set itself how to learn what else fits: a run compiles its
         own rung alone (row 2111), and planning it ahead at each policy, with each GPU's memory stated
@@ -1689,20 +1700,21 @@ class FitSearch[LossT, EffectsT]:
         # Where the start prices no place as fitting, the place that needs least settles the search, its plan
         # or its refusal; where no schedule priced any (`UNSCHEDULED`), it refuses the search where it misses,
         # and where it fits the climb goes on for a place needing less, it the plan where none fits.
-        stacks = 1 if parting.estimate else group
-        if self.jump.get("none_fits"):
+        # The start's own pricing alone: a jump asked and missed has its splits left untried (`untried`).
+        stacks, least = 1 if parting.estimate else group, None
+        if not jumped and self.jump.get("none_fits"):
             return finest if self.asked_least(start, stacks, candidates, named) else None
-        least = None
-        if self.jump.get("why") == UNSCHEDULED:
+        if not jumped and self.jump.get("why") == UNSCHEDULED:
             if not self.asked_least(start, stacks, candidates, named):
                 return None
             least = self.rung_now()
             self.at(start)
         if resumed is not None:
             # On from where the start's walk stopped: its next split, down past a fit to the one after its
-            # miss, as its walk would have gone on.
+            # miss, as its walk would have gone on, a split the place that needs least measured at the
+            # start's own rung read as it measured it.
             self.at(start)
-            if (split := walked(candidates, resumed[0], self.fits_here, after,
+            if (split := walked(candidates, resumed[0], self.fits_measured, after,
                                 coarsest=resumed[1] + 1)) is not None:
                 self.said(named)
                 return split
@@ -1765,24 +1777,24 @@ class FitSearch[LossT, EffectsT]:
         _log.warning("the start's schedule reads no place of the ladder as fitting; compiling the place that "
                      "needs least at %d microbatches (%s)", finest,
                      json.dumps(self.current(), sort_keys=True))
-        asked = next((probe for probe in self.probes if probe.split == finest
-                      and json.dumps(probe.rung, sort_keys=True) == self.rung()), None)
-        fits = self.fits_here(finest) if asked is None else asked.fits
+        fits = self.fits_measured(finest)
         self.said(named)
         if not fits:
-            self.least = self.probes[-1] if asked is None else asked
+            self.least = self.measured_at(finest)
         return fits
 
     def least_place(self, start: Rung, ns_group: int | None) -> Rung:
         """The ladder's place past `start` that needs least (`ladder`): its last remat rung at its last head
-        rung, under XLA's defaults where those are another program (`own_defaults`), reading no narrow copies,
-        joining its Newton-Schulz stacks `ns_group` at a time and keeping no gathered weights; `start`'s
-        modules and head so where the ladder holds no place past it."""
+        rung, under XLA's defaults where those are another program (`own_defaults`) or the start compiled
+        under them, reading no narrow copies, joining its Newton-Schulz stacks `ns_group` at a time and
+        keeping no gathered weights; `start`'s modules and head so where the ladder holds no place past it."""
         defaults = self.own_defaults()
         ladder = self.ladder(start, narrow=False, ns_group=ns_group, remat_set=self.remat_set,
                              defaults=defaults)
-        place = ladder[-1][-1] if ladder else dataclasses.replace(start, xla_defaults=defaults[-1])
-        return dataclasses.replace(place, narrow=False, ns_group=ns_group, gathered=False)
+        place = ladder[-1][-1] if ladder else start
+        # A start under XLA's defaults (a recorded rung's) reads its own options as those (`own_defaults`).
+        return dataclasses.replace(place, xla_defaults=start.xla_defaults or defaults[-1], narrow=False,
+                                   ns_group=ns_group, gathered=False)
 
     def jumps(self, start: Rung, narrow: bool, group: int | None, candidates: Sequence[int], named: list[str],
               ask: Callable[[Rung, str, int], int | None], parted: Callable[[Rung], int | None]
@@ -2108,11 +2120,10 @@ class FitSearch[LossT, EffectsT]:
             return None
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         if not common:
-            # Where every process priced its start's measured shortfall and read no place as fitting, the
-            # ladder's least is the search's one compile more (`asked_least`).
-            shorts = all(self.gather(any(self.shortfall_at(begun, split) is not None for split in profiles)))
+            # Every process's profile is a miss's, its shortfall measured (`fits_here`): where none reads a
+            # place as fitting, the ladder's least is the search's one compile more (`asked_least`).
             self.jump = {"jumped": False, "why": "no place every process reads as fitting",
-                         "none_fits": shorts and not any(read), **missed}
+                         "none_fits": not any(read), **missed}
             return None
         if start.tile is None:
             # A head's route the run left to the search: among the places of one recomputation (the same
