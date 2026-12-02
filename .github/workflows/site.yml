@@ -77,7 +77,9 @@ jobs:
         retention-days: 7
 
   # Run on a deployed page: every landing cell that runs on the live pool, pressed as a visitor
-  # would, each screenshotted once it finishes (scripts/run-cells.mjs).
+  # would, each screenshotted once it finishes (scripts/run-cells.mjs). A cell whose Turnstile check
+  # does not complete in this headless Chrome has no verdict (exit 3), which the run states, never
+  # a pass; a person's headed run on dewml.dev is the production smoke (site/live/README.md).
   cells:
     if: ${{ inputs.run_cells }}
     runs-on: ubuntu-latest
@@ -88,7 +90,13 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/site
-    - run: node scripts/run-cells.mjs "$URL" cells
+    - run: |
+        status=0
+        node scripts/run-cells.mjs "$URL" cells || status=$?
+        if [ "$status" = 3 ]; then
+          echo "::error title=No verdict::a cell's bot check did not complete, so its program never ran: no result is known for it"
+        fi
+        exit "$status"
       env:
         URL: ${{ inputs.run_cells }}
     - uses: actions/upload-artifact@v4
