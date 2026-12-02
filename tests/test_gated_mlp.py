@@ -754,6 +754,15 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
                          for n, s in (("gate", (depth, hidden)), ("up", (depth, hidden)),
                                       ("down", (hidden, depth)))}}
     with generation.chosen(gated_mlp="wide"):
+        if target == "sm80":
+            def ordinary(params, rows, dy):
+                with recomputing(()):
+                    y, pull = jax.vjp(layer.apply, params, rows)
+                    return y, pull(dy)
+
+            dense = kernel_launches(lowered_for(ordinary, (params, x, x), target))
+            assert sum(n for c, n in dense if c.kind == "mosaic_gpu") == 1, dense
+            assert any(c.name and "swiglu_backward" in c.name for c, _ in dense), dense
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
         eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))
