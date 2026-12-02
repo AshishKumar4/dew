@@ -1386,10 +1386,6 @@ class Scan:                          # a recurrence
     group: int = 1                   # the tokens a readout "apart" reads none of the writes of
     readout_stride: int = 1          # every m-th update row emits an output (readout-only operands of length
                                      # T // m along walked; DeltaProduct substeps, untied erase, row 9715)
-    turn: str | None = None          # an operand neither reads, [..., A]: each token turns the state's first
-                                     # A key pairs by e^{-i turn} before its decay (Mamba-3's rotating
-                                     # basis); the chunk forms read each token in its chunk's frame, a
-                                     # turn's cotangent the replay's, of the pairs crossing it (row 7419)
 
 class Derived(NamedTuple):           # dew.algebra.forms
     init: Callable                   # shapes -> the empty state
@@ -1413,6 +1409,8 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   hook applied. Places and tile layouts are the schedule's, not the algebra's.
 - A scan derives its update and readout from the operand types of one token, including JAX weak types.
   The walked length affects chunk geometry and the coupled range bound, not the token program.
+  A rotating state uses the [recurrence template's document frames](kernel-templates.md#appendix-b-coverage-linear-recurrence)
+  (`recurrence.Hooks.turns`), outside the scan declaration.
 - The hand-written forms (`attention_algebra`, `recurrence_algebra`) are adapted to the same coarse interface.
 - A generated form replaces the hand-written one when it meets both bars of §4, its efficiency and its
   accuracy. Its internals need not decompose into the hand-written functions. The replacement deletes
