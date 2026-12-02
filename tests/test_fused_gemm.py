@@ -24,6 +24,97 @@ from dew.nn.kernels.templates import cost
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
+@pytest.mark.parametrize('transpose', [False, True], ids=['direct product', 'direct weight gradient'])
+def test_probing_a_direct_region_does_not_build_or_publish_a_discarded_launch(transpose):
+    """Compare the public fusion entry with executing the same direct program, not a predicted number
+    of traces (platform_dependent can trace both CUDA and interpreted CPU branches)."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    x = jnp.broadcast_to(jnp.arange(128, dtype=jnp.bfloat16) % 4, (128, 128))
+    w = jnp.eye(128, dtype=x.dtype)
+    def region(a, b):
+        if transpose:
+            return gemm.gemm_t(a, b, None, out_dtype=jnp.float32, interpret_on_cpu=True) + 1
+        return gemm.gemm(a, b, None, out_dtype=jnp.float32, interpret_on_cpu=True) + 1
+
+    def observed(fn):
+        with generation.routes() as routes, tuning.seen() as launched, grouped_matmul.weighed() as decisions:
+            out = jax.jit(fn)(x, w)
+        return out, routes, [item.op for item in launched], [name for _, name in decisions]
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        want, decisions, kernels, calls = observed(region)
+        got, selected, launched, weighed = observed(functools.partial(fused_gemm.fused, region))
+        np.testing.assert_array_equal(got, want)
+        assert decisions and selected == decisions
+        assert kernels and launched == kernels
+        assert calls and weighed == calls
+        with generation.routes() as leaked, tuning.seen() as built, grouped_matmul.weighed() as probed:
+            result = fused_gemm.analysis(region, x, w)
+        assert result.launch == decisions[-1] and result.refused is None
+        assert not leaked and not built and not probed
+        assert result.epilogue is result.prologue is result.fused_seconds is result.unfused_seconds is None
+
+
+@pytest.mark.parametrize('before', [True, False], ids=['integer matrix', 'integer consumer'])
+def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program(before):
+    """An integer product stays an ordinary dot. It can provide a matrix for the fused launch;
+    when it is a consumer-side calculation the fuser cannot tile, analysis must report that refusal."""
+    from dew.nn.kernels import tuning
+
+    a, b, w = (jnp.asarray(np.random.default_rng(seed).integers(-2, 3, (128, 128)), jnp.bfloat16)
+               for seed in (1, 2, 3))
+    def region(a, b, w):
+        shift = fused_gemm.product(b.astype(jnp.int8), w.astype(jnp.int8), out_dtype=jnp.int32)
+        if before:
+            return fused_gemm.product(a, shift.astype(a.dtype), out_dtype=jnp.float32,
+                                      interpret_on_cpu=True) + w
+        return fused_gemm.product(a, w, out_dtype=jnp.float32, interpret_on_cpu=True) + shift
+    def plain(a, b, w):
+        shift = b.astype(jnp.int32) @ w.astype(jnp.int32)
+        if before:
+            return a.astype(jnp.float32) @ shift.astype(jnp.bfloat16).astype(jnp.float32) + w
+        return a.astype(jnp.float32) @ w.astype(jnp.float32) + shift
+    def differentiate(call):
+        value, pull = jax.vjp(call, a, b, w)
+        return value, pull(jnp.ones_like(value))
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        with generation.routes() as leaked, tuning.seen() as built:
+            finding = fused_gemm.analysis(region, a, b, w)
+        assert finding.epilogue is not None and finding.launch is not None, finding
+        assert finding.refused is None, finding
+        if before:
+            assert finding.epilogue.kernel == 'fused' and finding.fused_seconds is not None, finding
+            assert finding.unfused_seconds is not None, finding
+        else:
+            assert finding.epilogue.kernel == 'xla' and finding.epilogue.refusal is not None, finding
+            assert finding.fused_seconds is finding.unfused_seconds is None, finding
+        assert not leaked and not built
+        got = differentiate(functools.partial(fused_gemm.fused, region))
+    for actual, expected in zip(jax.tree.leaves(got), jax.tree.leaves(differentiate(plain)), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_an_unbuilt_packed_product_keeps_its_route_without_building_the_packed_launch():
+    """Observe the packed kernel itself in the public shape trace, with no discovery observer hiding
+    it. The executable selects that same packed route and must still build its physical launch."""
+    from test_gemm_nvfp4 import nvfp4_bank
+
+    from dew.nn.kernels import tuning
+
+    bank, _ = nvfp4_bank(11, 2, 512, 128)
+    def product(x):
+        return gemm.gemm(x, bank, jnp.asarray([64, 32]), out_dtype=jnp.float32, interpret_on_cpu=True)
+    x = jax.ShapeDtypeStruct((96, 512), jnp.bfloat16)
+    with generation.assumed('sm90'), generation.chosen(nvfp4='packed'):
+        with gemm.unbuilt(), generation.routes() as read, tuning.seen() as discarded:
+            shape = jax.eval_shape(product, x)
+        with generation.routes() as taken, tuning.seen() as emitted:
+            actual = jax.eval_shape(product, x)
+    assert shape == actual and read == taken
+    assert any(route.choice == 'nvfp4' and route.kernel == 'packed' for route in read)
+    assert not discarded and emitted
+
+
 def test_a_whole_depth_producer_derivative_is_not_spliced_into_a_partial_tile():
     """A pointwise primal can have a custom tangent whose depth cannot be tiled."""
     @jax.custom_jvp
