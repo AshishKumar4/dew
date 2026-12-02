@@ -416,7 +416,7 @@ def _certified_since(count: int) -> list[dict]:
 
 
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
-              earlier: Mapping[str, dict] | None = None
+              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None
               ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
     """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a
     compile-only device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and
@@ -426,10 +426,11 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     launch, and `record['certified']` each one certification compiled alone in the process
     (`report.certifications`). Given a `directory`, its Mosaic GPU kernels' evidence too (`_dumped`):
     `record['estimates']` each one's resource estimate Pallas prints as it lowers, `record['binaries']` each
-    one's binary (`assembled.binaries`), and in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a
-    `<kernel>.ptx` each. `record['lowered']` is its lowering's digest; where an `earlier` run lowered the same
-    program (by that digest), nothing is compiled: that run's compile is this one's (`record['same']`, its
-    name)."""
+    one's binary (`_executable_binaries`: decoded, or supplied directly by a `_Rebuilt` `judge` when it
+    rebuilds every kernel in the executable so discarded host disassembly is skipped), and in `directory` the
+    PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each. `record['lowered']` is its lowering's
+    digest; where an `earlier` run lowered the same program (by that digest), nothing is compiled: that run's
+    compile is this one's (`record['same']`, its name)."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
     # Each launch's derived config is certified as it traces, as a start on the GPU certifies it
@@ -500,12 +501,38 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             record["shared"] = asked
         return None
     if directory is not None:
-        record["binaries"] = [dataclasses.asdict(found)
-                              for found in assembled.binaries(executable, decoded=True)]
+        assert compiling is not None
+        _read_printed(compiling.glob("*.ptx"), modules)
+        record["binaries"] = _executable_binaries(executable, modules, judge)
     if expected is not None:
         record["route"] = _route(lowered, executable, _device(generation, expected.axes))
     record["thunks"] = assembled.launched_thunks(executable)
     return assembled.launched_kernels(executable), triton_kernels(lowered)
+
+
+def _executable_binaries(executable, modules: Mapping[str, str], judge: report.Judge | None) -> list[dict]:
+    """`executable`'s binaries as JSON dicts (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every
+    kernel in `executable` from its dumped PTX (`_assembly`), return those rebuilt binaries directly without
+    running `nvdisasm` on the host compiler's discarded cubins; whenever any kernel is non-Mosaic (Triton or
+    mixed files), lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas (`rejected`), fall
+    back to `assembled.binaries(executable, decoded=True)` so original disassembly is preserved."""
+    if isinstance(judge, _Rebuilt):
+        raw = assembled.binaries(executable, decoded=False)
+        supplied: list[assembled.Binary] = []
+        for found in raw:
+            if found.kind != "mosaic_gpu":
+                break
+            module = modules.get(assembled.launch_name(found.kernel, found.launch))
+            if module is None or module not in PTX:
+                break
+            if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
+                break
+            supplied.append(dataclasses.replace(
+                rebuilt, kernel=found.kernel, launch=found.launch, caller=found.caller,
+                shared=found.shared, index=found.index))
+        if len(supplied) == len(raw):
+            return [dataclasses.asdict(found) for found in supplied]
+    return [dataclasses.asdict(found) for found in assembled.binaries(executable, decoded=True)]
 
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
@@ -1003,7 +1030,7 @@ def _run(case, generation: str, record: dict, build: str, *,
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
           tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
-        _compiled(case, generation, record, directory, earlier=earlier)
+        _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
         # Its certifications' PTX as they lowered, its program's as it compiled, each its own modules'.
         _read_printed(Path(directory, "compiling").glob("*.ptx"), record.get("modules") or {})
         kernels = mosaic_kernels(record, judge)
