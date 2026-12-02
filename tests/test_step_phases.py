@@ -1392,14 +1392,14 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
     alone in its window, which the second phase's first step drops as a stage of its own begins there
     (`RampedStream.stages`, `PhasedStream.staged_at`), so no update is made through step 2, steps 2 and 3
     make one and 4 and 5, of sixteen rows, the next, no update pooling two programs' microbatches."""
-    columns = {name: phase_device_worker.columns(0, 64)[name] for name in ("x", "a", "b", "id")}
-
-    def chain(name: str, step: DeviceStep) -> Pipeline:
-        return Memory(columns, identity=name).repeat().batch(16).map(step)
+    def chain(tag: int, step: DeviceStep) -> Pipeline:
+        # Each phase's records its own, so the rejected record is the first phase's alone.
+        columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b", "id")}
+        return Memory(columns, identity=f"corpus{tag}").repeat().batch(16).map(step)
 
     def data() -> Loader:
-        return ramped(compile(phases(DataPhase(chain("cropped", phase_device_worker.Scaled()), Steps(2)),
-                                     DataPhase(chain("whole", phase_device_worker.Shifted()))),
+        return ramped(compile(phases(DataPhase(chain(0, phase_device_worker.Scaled()), Steps(2)),
+                                     DataPhase(chain(1, phase_device_worker.Shifted()))),
                               read="indexed", loading=READ), Ramp(start=8, increment=8, samples=32))
 
     stream = data().train(DataPartition(window=2))
