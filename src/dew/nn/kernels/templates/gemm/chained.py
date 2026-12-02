@@ -230,8 +230,10 @@ def flags_declared(grid: tuple, tiles: "Tiles") -> jax.ShapeDtypeStruct:
     a split tile, a ping-pong tile's one, as its one consumer finishes it): a row its table's entry's, a
     pair's two multiprocessors' each its own (`flag_row`), so no two tiles of a row tile (two groups', or an
     unused entry's: 237e8e558 F1) share one; 1 where its accumulators end non-finite (`_finished`), each
-    written by its share's finish, none left unwritten."""
-    return jax.ShapeDtypeStruct((grid[0] * tiles.cluster, grid[1], tiles.sharing), jnp.int32)
+    written by its share's finish, none left unwritten. A depth split's (`Tiles.splits`) each run's its own,
+    along a first axis (`mosaic_gpu._split_merged`)."""
+    shape = (grid[0] * tiles.cluster, grid[1], tiles.sharing)
+    return jax.ShapeDtypeStruct(shape if tiles.splits == 1 else (tiles.splits, *shape), jnp.int32)
 
 
 def flag_row(entry, pair: int, member):
