@@ -126,8 +126,8 @@ def launched(command: tuple[str, ...], limits: SandboxLimits,
 
     The launcher applies RLIMIT_CPU, RLIMIT_AS and no core dumps, then execs the command with a minimal
     environment, which carries a measured parent's coverage startup alone. Refused on Windows before
-    anything starts: it enforces neither those limits nor a process group the sandbox owns, and a sandboxed
-    command never runs unbounded.
+    anything starts: Windows enforces neither those limits nor a process group the sandbox owns, and a
+    sandboxed command never runs unbounded.
     """
     if sys.platform == "win32":
         raise NotImplementedError(
