@@ -1572,11 +1572,11 @@ def _scaled_mean(logits: jax.Array, value: jax.Array, m0: jax.Array, total0: jax
     and mass `total0`, `[B, H, Q]`, and its sums `acc0`, `[B, H, Q, Dv]`, a valueless state's zero), `[B, H,
     Q, Dv]`, as the reference forms it (`valued`): each key's mass at the row's maximum, held out of the graph
     (`m`'s, any shift's derivative cancels), weighing the values narrowed to their dtype, the narrowing a
-    stop-gradient operand of its own and the weights' cotangent from them rounded there (`Form. narrowed`, as
-    JAX's transpose of the narrowing rounds it); their total unnarrowed beside the state's mass. One quotient
-    formed apart from its binades (`scaled_contraction`, its divisor its own sum of its operands): every order
-    is that quotient again, so a cotangent's part through the values and through the total (each 2^130 at
-    values near the format's largest) cancel within one sum; zero over a total of none."""
+    stop-gradient operand of its own. Unlike a convex mean of finished states, the numerator includes
+    signed values and raw carried sums. Only the weights' pull through those values rounds at their dtype
+    (`Form.narrowed`); the pull through the mass does not. Keep the value contraction factored across
+    keys and channels in its transpose: broadcasting one ratio domain over both would form [B,H,Q,K,D].
+    An unrounded pull's terms cancel before landing even if each would overflow on its own."""
     batch, heads, queries, keys = logits.shape
     kv_heads, width = value.shape[2], value.shape[3]
     wide = at_least_fp32(value.dtype)

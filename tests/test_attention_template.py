@@ -1093,6 +1093,29 @@ def _state_mean(query, key, value, spans, m, total):
     return template.reference(query, key, value, spans, hooks, scale=1.0)
 
 
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_a_signed_attention_mean_rounds_only_the_weights_numerator_pull(dtype):
+    """Two signed values, with a carried numerator -3/4 and mass 1. Their weights are 1 and 1/2.
+    The score pull through the values rounds to their dtype, the pull through the mass does not."""
+    logits = jnp.asarray([0., -np.log(2.)], jnp.float32).reshape(1, 1, 1, 2)
+    values = jnp.asarray([1., -2.], dtype).reshape(1, 2, 1, 1)
+    anchor = jnp.zeros((1, 1, 1), jnp.float32)
+    mass = jnp.ones_like(anchor)
+    carried = jnp.full((1, 1, 1, 1), -0.75, jnp.float32)
+
+    def law(scores, total, acc):
+        return template._scaled_mean(scores, values, anchor, total, acc).sum()
+
+    out, (scores, total, acc) = jax.jit(jax.value_and_grad(law, (0, 1, 2)))(logits, mass, carried)
+    # N = -3/4, D = 5/2. The common denominator contribution is -N/D² = 3/25. BF16 stores
+    # the two separate numerator contributions, 2/5 and -4/5, as 205/512 and -205/256.
+    value_pull = np.array([205 / 512, -205 / 256] if dtype == jnp.bfloat16 else [2 / 5, -4 / 5])
+    want = (value_pull + 3 / 25) * [1, 1 / 2]
+    np.testing.assert_array_max_ulp(np.asarray(scores).ravel(), np.float32(want), maxulp=1)
+    np.testing.assert_array_max_ulp(np.asarray([out, total.item(), acc.item()]),
+                                    np.float32([-3 / 10, 3 / 25, 2 / 5]), maxulp=1)
+
+
 def test_the_references_mean_past_the_format_differentiates_beside_any_state():
     """The reference's mean whose sums pass the format, or whose total does `2^+-63`, differentiates at
     every order as the convex mean law does (`held_mean`, `_law_mean`, rows 2654 and 12388), beside a
