@@ -473,7 +473,8 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     def binding():
         from dew.nn.kernels.templates import attention_mosaic
 
-        return attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded, **form)
+        return attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded, interpret=interpret,
+                                              **form)
 
     def mosaic():
         op, ba = binding()
@@ -488,11 +489,6 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     mainloop = _mainloop(mosaic, spans, hooks, unfitted, interpret=interpret)
     if mainloop == 'mosaic':
         op, ba = binding()
-        # Admission describes the native kernel. Execution takes the prologues outside the kernel
-        # and switches to the interpreter only when requested, as the direct Mosaic backward does.
-        if interpret or hooks.query.fn is not None or hooks.key.fn is not None:
-            q, k, _ = prologues_taken(query, key, hooks)
-            ba = type(ba)(op, {**ba.arguments, "query": q, "key": k, "interpret": interpret})
         return op.run_bound(ba)
     if mainloop == 'triton':
         from dew.nn.kernels.templates import attention_triton

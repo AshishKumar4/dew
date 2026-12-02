@@ -56,6 +56,8 @@ There are three templates: attention, linear recurrence and GEMM. Each one meets
 
 The rule: a lower layer contains no decision an upper one owns. A mainloop never masks, applies a hook, narrows a dtype or does softmax or recurrence math. The algebra never issues a product or knows its GPU.
 
+On the attention template path, requesting a mainloop only probes candidates reached by selection. A forced portable forward or pullback does not bind Mosaic operands or probe decode; an ordinary selected Mosaic launch uses the same call-local binding for admission, certification and execution.
+
 **Why a mainloop per template and not one schedule.** The three bodies share a carried state but little else. GEMM has one product a step. Attention has two dependent ones, and the first's accumulator becomes the second's register operand. Recurrence has five or more with a triangular solve, and fla and FlashQLA split it over launches. CUTLASS and FA3 draw this exact line: the pipeline, tile scheduler and warp roles are shared, and the collective mainloop is per kind. jax's own default Hopper attention is hand-scheduled beside its pipeline-emitter version. FlexAttention's one generic body reached about 60% of FA3. Nothing is duplicated as long as the toolkit is shared and the mainloops carry no math.
 
 ## 3. Algebra: functions between products
