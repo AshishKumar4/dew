@@ -1819,6 +1819,29 @@ def test_an_h100s_fast_backward_derives_the_same_under_any_gpu_in_effect(ambient
     assert config is not None and config == own and op.legal(ba, config, h100), (config, own)
 
 
+@pytest.mark.parametrize("keys_first", [False, True])
+def test_tpu_anchor_removes_only_the_centres_self_difference(keys_first):
+    from dew.nn.kernels.templates import attention_backward_algebra as bwd
+
+    # Row 0 has one admissible key, row 1 two unequal weights and a nonzero anchor gradient.
+    # The tiled product at key 0 differs by one ulp from the separate row-dot accumulator.
+    probability = np.array([[1., 0., 0.], [.75, .25, 0.]], np.float32)
+    exact = np.array([[7., 3., -1.], [3., -1., 7.]], np.float32)
+    raw = exact.copy()
+    raw[:, 0] = np.nextafter(raw[:, 0], np.float32(np.inf))
+    centre = exact[:, 0]
+    mean = (probability.astype(np.float64) * exact).sum(axis=-1)
+    expected = probability * (exact - mean[:, None])
+    # dBias is the score cotangent before multiplication by Q/K; the selected multi-key entry is .75.
+    def orient(x):
+        return jnp.asarray(x.T if keys_first else x)
+    args = {"weights": orient(probability), "products": orient(raw), "seen": orient(probability != 0),
+            "at_anchor": orient(np.array([[True, False, False]] * 2)), "anchor": jnp.asarray(centre),
+            "delta": jnp.asarray(mean - centre, jnp.float32)}
+    got = bwd.derived_from_weights(keys_first=keys_first, masked=True, anchored=True).mapped(args)
+    np.testing.assert_array_equal(got, orient(expected))
+
+
 def test_overlapped_derived_weights_and_from_weights_match_derived_cotangents():
     """Row 5272: split `derived_weights` + `derived_from_weights` match `derived_cotangents` bit-for-bit
     (masked and unmasked), and `streamed_statistics(..., anchored=False)` excludes dead `chosen`."""
@@ -2450,6 +2473,33 @@ def test_a_training_forward_at_64_by_128_sums_its_weights_spill_free_on_an_h100(
         found = compile_mosaic_kernels([KernelCase("forward", lambda: (forward, (query, key, key)))], "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("kept", [template.Kept.NONE, template.Kept.SPLIT])
+@pytest.mark.parametrize("name", ["a small weight on a large value, bfloat16",
+                                  "a weight at the exponent's edge on a large value, bfloat16",
+                                  "small values beside unseen ones near fp32's largest, bfloat16"])
+def test_a_dropping_bf16_forward_compiles_its_draw_at_the_query_tile_layout(name, kept):
+    """The stability suite's short BF16 calls with local probability dropout.
+    A draw needs the query coordinates even with no score hook. Exercise the inference and training
+    forwards as certified, rather than the interpreter, which does not infer GPU layouts."""
+    from test_attention_stability import FAMILIES, _cast, _dropping, _spans
+
+    family = FAMILIES[name]
+    query, key, value, *_ = _cast(family, family.draw)(0)
+    operands = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (query, key, value))
+
+    def forward(q, k, v):
+        return attention_mosaic.forward(q, k, v, _spans(family, q, k), _dropping(q), residuals=kept)
+
+    with generation.assumed("sm90"):
+        found = compile_mosaic_kernels([KernelCase("dropout", lambda: (forward, operands))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    prefix = "attention_training" if kept == template.Kept.SPLIT else "attention_forward"
+    for run in runs(found):
+        assert any(binary["kernel"].startswith(prefix) for binary in run["binaries"]), run["build"]
 
 
 @COMPILES_ON_CPU

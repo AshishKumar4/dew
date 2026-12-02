@@ -130,16 +130,18 @@ def _formed(operands: Chunk, hooks, target) -> Chunk:
     return dataclasses.replace(operands, log_decay=target)
 
 
-def _aligned(operands: Chunk, hooks, normal: Callable) -> Chunk:
-    """Every token's key within 1e-3 of one unit vector a row and head, the write gate near one: 0.999,
-    or its logit where the gates form it through a sigmoid; a write the hooks take as one stays so."""
-    base = np.asarray(operands.key, np.float64)[:, :1]
-    keys = hosted(unit(base + 1e-3 * normal(operands.key.shape)))
+def _aligned_key(key: np.ndarray, normal: Callable) -> np.ndarray:
+    """Every token's key within 1e-3 of the first token's fp32-rounded unit vector, on the host."""
+    base = np.asarray(key, np.float64).astype(np.float32).astype(np.float64)[:, :1]
+    return unit(base + 1e-3 * normal(key.shape))
+
+
+def _aligned(operands: Chunk, hooks) -> Chunk:
+    """The write gate near one: 0.999, or its logit where the gates form it through a sigmoid; a write the
+    hooks take as one stays so. Keys are aligned on the host in `draw` (`_aligned_key`) before `hosted`."""
     near_one = np.log(0.999 / 0.001) if hooks.gates is not None else 0.999
     beta = None if operands.beta is None else jnp.full_like(operands.beta, near_one)
-    return dataclasses.replace(operands, key=keys, beta=beta)
-
-
+    return dataclasses.replace(operands, beta=beta)
 def _reset(operands: Chunk) -> Chunk:
     """Documents starting on every chunk's first token and on every chunk's last token."""
     starts = _reset_starts(operands.value.shape[1])
@@ -196,7 +198,7 @@ REGIMES = {
     'decays near one': (lambda o, h, rng, normal: _decayed(o, h, -1e-4, 5e-5, rng), None),
     'decays near zero': (lambda o, h, rng, normal: _decayed(o, h, -30.0, 5.0, rng), NEAR_ZERO),
     'the decay bound': (lambda o, h, rng, normal: _decayed(o, h, -5.0, 0.0, rng), None),
-    'aligned keys': (lambda o, h, rng, normal: _aligned(o, h, normal), None),
+    'aligned keys': (lambda o, h, rng, normal: _aligned(o, h), None),
     'resets on chunk edges': (lambda o, h, rng, normal: _reset(o), None),
     'saturated gates': (lambda o, h, rng, normal: _saturated(o, h, rng), None),
     'spread gates': (lambda o, h, rng, normal: _spread(o, h, rng), None),
@@ -389,10 +391,12 @@ def stressed(hooks, regime: str, seed: int, *, value_heads: int = VALUE_HEADS,
     dimension no steeper than the regime's floor (`FLOORS`): its normals `normal(shape)`'s where given (a
     recorded site's, the same on every host, `recorded_inputs.normals`), else NumPy's."""
     transform, length = REGIMES[regime]
-    (operands,) = draw(hooks, packed=False, seed=seed, value_heads=value_heads, normal=normal,
-                       **({} if length is None else {'length': length}))
     rng = np.random.default_rng([seed, 99])
-    operands = transform(operands, hooks, rng, normal or rng.standard_normal)
+    align_normal = normal or rng.standard_normal
+    align = (lambda key: _aligned_key(key, align_normal)) if regime == 'aligned keys' else None
+    (operands,) = draw(hooks, packed=False, seed=seed, value_heads=value_heads, normal=normal,
+                       align_key=align, **({} if length is None else {'length': length}))
+    operands = transform(operands, hooks, rng, align_normal)
     if hooks.decay == 'vector':
         operands = dataclasses.replace(operands, log_decay=jnp.maximum(operands.log_decay, floor(regime)))
     return (operands,)
@@ -626,3 +630,32 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
         with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), drawn,
         f"the SSD port's gradient under {regime}", seeds=seeds, upstream=upstream)
+
+
+def bf16(operands: Chunk, hooks) -> Chunk:
+    """`operands` as a 16-bit call under `hooks` takes them: its queries, keys and values in bf16, its write
+    gate in bf16 with the delta rule (as fla's layer holds it) and fp32 without (Mamba-2's step, which the
+    template takes unrounded), its log decay and memory fp32."""
+    names = ('query', 'key', 'value', 'beta') if hooks.delta else ('query', 'key', 'value')
+    return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
+                                            for name in names})
+
+
+def test_vector_delta_portable_gqa_bf16_matches_fla_at_the_decay_bound():
+    """Kimi delta attention's portable math (`chunk_on('xla')`) on bf16 GQA operands (`Hk < Hv`) at the decay
+    bound (`log_decay = -5`): on par with `chunk_on('fla')` from float64 across forward and every gradient
+    (row 14093, M-JS-295b-a100: repeating bf16 queries and keys before widening summed value-head gradients
+    in bf16, leaving query 2.132x and key 1.804x off fla)."""
+    hooks = SITES['vector delta']
+
+    def draw_bf16(seed: int):
+        operands, (out, final) = cotangents(hooks, 'the decay bound', seed)
+        return bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
+
+    assert_as_exact(
+        with_gradients(functools.partial(chunk_on, 'xla', hooks)),
+        with_gradients(functools.partial(chunk_on, 'fla', hooks)),
+        draw_bf16,
+        'vector delta portable bf16 gqa at the decay bound against fla',
+        seeds=8,
+        truth_fn=with_gradients(functools.partial(token_by_token, hooks)))

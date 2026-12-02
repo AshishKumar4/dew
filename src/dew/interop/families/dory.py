@@ -197,7 +197,7 @@ def _loop_written(model: CausalTransformer) -> Mapping[str, object]:
         refuse_export('an nGPT decoder without a reinjecting loop, with tied embeddings, or with a block of '
                       'two sublayers or of another kind', "a Dory layer is an attention or an MLP, the "
                       "recurrent ones reinjecting the input layers' output, under a head of its own")
-    first, end = loop.layers or (0, model.num_layers)
+    first, end = loop.span(model.num_layers)
     return {'n_input_layers': first, 'n_recurrent_layers': end - first,
             'n_output_layers': model.num_layers - end, 'n_recurrent_loops': loop.steps,
             'recurrent_kv_cache_mode': 'last_loop' if loop.shared_cache else 'per_loop'}

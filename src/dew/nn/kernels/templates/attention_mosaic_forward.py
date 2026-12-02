@@ -64,7 +64,6 @@ from dew.nn.kernels.templates.attention import (
     kinds_of,
     output_hooked,
     output_split,
-    padded_call,
     prescale,
     prologued,
     shared_place,
@@ -104,6 +103,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     modelled,
     output_program,
     output_stage_swizzle,
+    padding_for,
     param_types,
     params_read,
     powered_in_kernel,
@@ -794,8 +794,8 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
                                                initial=hooks.initial is not None),
                               largest=algebra.largest_of(weights, hooks))
     geometry = tiles if spec.reaches else tiles.main_walk()
-    call = padded_call(query, key, value, spans, hooks, geometry.key_multiple, table, by_position=True,
-                       query_block=geometry.query_multiple, widths=head_width)
+    call = padding_for(family)(query, key, value, spans, hooks, geometry.key_multiple, table,
+                               by_position=True, query_block=geometry.query_multiple, widths=head_width)
     if call.query.shape[1] > call.queries or call.per_span > 1:
         spec = dataclasses.replace(spec, queries=call.queries)
     operands = tuple(_columns(array, unit) for array in (call.query, call.key, call.value))
@@ -1117,7 +1117,9 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
         first = first_at()
     coords = _coords(family, spans, row, first, k_first, shape, read=read,
                      draw=None if hooked.drop is None else hooked.drop.draw(row, head), held=held)
-    if training and score_places(hooks)[0]:
+    # A local dropout draw reduces these places to one word per query before hashing its keys. Without
+    # the tile layout, Hopper's solver exhausts its search through that reduction and the hash.
+    if (drawn and coords.drop_at is None) or (training and score_places(hooks)[0]):
         coords = coords._replace(q_pos=family.as_tile(coords.q_pos))
     kinds = kinds_of(hooks.score.sides)
     streamed = riding(family, kinds, "keys")

@@ -3,7 +3,9 @@
 A multiply-add is two FLOPs. Projections count every real token; attention
 counts each row's own square, not the square of the padded batch length.
 The trainer multiplies these forward counts by three for forward/backward
-MFU. Rematerialization belongs only to the separate HLO hardware count.
+MFU. Rematerialization belongs only to the separate HLO hardware count, as
+does work a wrapper adds that no static count infers (a packed projection's
+call an interceptor owns, run on each distinct input: `joined.members_apart`).
 """
 
 import collections

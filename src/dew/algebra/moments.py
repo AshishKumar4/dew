@@ -18,7 +18,7 @@ from jax.custom_derivatives import SymbolicZero
 
 from dew.algebra import derive, program, ratios, windows
 from dew.algebra.forms import Derived, WalkLaw
-from dew.nn.derivatives import Protected, contracted, declared_tangent, marked
+from dew.nn.derivatives import Protected, contracted, declared_tangent, marked, straight_through
 from dew.nn.float_bits import raw_fields, stored_zero, widened_exactly
 from dew.nn.kernels import generation
 from dew.nn.programs import holes
@@ -295,43 +295,47 @@ def _partition_rows(rows, values):
     return generation.linear_map(split, joined, rows, values)
 
 
+def _select_placed(rare, special, normal):
+    from dew.nn.sharding import explicit_placement
+
+    # A singleton row can carry an explicit partition in the written walk even when
+    # the ratio's shape-only broadcast would leave it replicated.
+    placement = explicit_placement(jax.typeof(normal))
+    choice = rare
+    if placement is not None:
+        if jax.typeof(special).sharding != placement:
+            special = jax.sharding.reshard(special, placement)
+        if jax.typeof(rare).sharding != placement:
+            choice = jax.sharding.reshard(rare, placement)
+    return jnp.where(choice, special, normal)
+
+
 def _with_tiny_weights(x, w, ordinary, *, dtype, singleton: bool):
     if ((not x.ndim and not w.ndim) or not jnp.issubdtype(w.dtype, jnp.floating)
             or not jnp.issubdtype(dtype, jnp.floating)):
         return ordinary(x, w)
     x, w = jnp.atleast_1d(x), jnp.atleast_1d(w)
     rare = _subnormal_rows(x, w)
+    row = rare[..., None]
+    x_b, w_b = (jnp.broadcast_to(value, (*rare.shape, value.shape[-1])) for value in (x, w))
+    exact_x, ordinary_x = _partition_rows(row, x_b)
+    exact_w, ordinary_w = _partition_rows(row, w_b)
+    kept = ordinary(ordinary_x, ordinary_w)
 
-    def choose(x, w, rare):
-        row = rare[..., None]
-        x, w = (jnp.broadcast_to(value, (*rare.shape, value.shape[-1])) for value in (x, w))
-        exact_x, ordinary_x = _partition_rows(row, x)
-        exact_w, ordinary_w = _partition_rows(row, w)
+    def choose(exact_x, exact_w, rare, kept):
         exact = _exact_weighted(exact_x, exact_w, rare, dtype, singleton=singleton)
-        kept = ordinary(ordinary_x, ordinary_w)
+        return jax.tree.map(lambda special, normal: _select_placed(rare, special, normal), exact, kept)
 
-        def selected(special, normal):
-            from dew.nn.sharding import explicit_placement
-
-            # A singleton row can carry an explicit partition in the written walk even when
-            # the ratio's shape-only broadcast would leave it replicated.
-            placement = explicit_placement(jax.typeof(normal))
-            choice = rare
-            if placement is not None:
-                if jax.typeof(special).sharding != placement:
-                    special = jax.sharding.reshard(special, placement)
-                if jax.typeof(rare).sharding != placement:
-                    choice = jax.sharding.reshard(rare, placement)
-            return jnp.where(choice, special, normal)
-
-        return jax.tree.map(selected, exact, kept)
-
-    return jax.lax.cond(_any_subnormal(rare), choose, lambda x, w, _: ordinary(x, w), x, w, rare)
+    return jax.lax.cond(_any_subnormal(rare), choose, lambda _ex, _ew, _r, normal: normal,
+                        exact_x, exact_w, rare, kept)
 
 
 def _exact_weighted(x, w, rare, dtype, *, singleton: bool):
     """Unlanded weighted mean and variance for the live rows; a safe unit mass elsewhere."""
-    x, w = _observed(_present(w, x), x, w)
+    valid = _present(w, x)
+    x, = _observed(valid, x)
+    w_valid = jnp.any(valid, axis=-1, keepdims=True) if w.shape[-1] != x.shape[-1] else valid
+    w, = _observed(w_valid, w)
     work = _working_dtype(dtype)
     x, w = (jnp.moveaxis(widened_exactly(value, work), -1, 0) for value in (x, w))
     count = max(x.shape[0], w.shape[0])
@@ -367,9 +371,10 @@ def _move_tangent(tangent, shape: tuple[int, ...]):
 def _streamed_tangents(
     x: jax.Array, y: jax.Array, w: jax.Array,
     dx, dy, dw,
-    mu_x: jax.Array, mu_y: jax.Array, cov: jax.Array, n: jax.Array,
+    mu_x: jax.Array, mu_y: jax.Array, cov: jax.Array, has_mass: jax.Array,
+    *, rare: jax.Array | None = None, store_subnormal: bool = False,
 ) -> tuple:
-    """Exact streamed tangents `(d_mx, d_my, d_cov, d_n)` sharing one broadcast/centering pass and one
+    """Exact streamed tangents `(d_mx, d_my, d_cov)` sharing one broadcast/centering pass and one
     unlanded `ratios.Ratio` per output, handling both `n > 0` and `n == 0` boundaries and `SymbolicZero`."""
     shape = tuple(int(size) for size in jnp.broadcast_shapes(x.shape, y.shape, w.shape))
     x0 = jnp.moveaxis(jnp.broadcast_to(x, shape), -1, 0)
@@ -379,7 +384,7 @@ def _streamed_tangents(
     dx0 = _move_tangent(dx, shape)
     dy0 = dx0 if same_xy else _move_tangent(dy, shape)
     dw0 = _move_tangent(dw, shape)
-    pos = (n > 0)[None]
+    pos = has_mass[None]
     unit0 = (jnp.arange(shape[-1]) == 0).reshape((shape[-1],) + (1,) * (len(shape) - 1)).astype(w0.dtype)
     present = pos.astype(w0.dtype)
     unit = jnp.where(pos, 0.0, unit0)
@@ -388,11 +393,15 @@ def _streamed_tangents(
     fixed = tuple(SymbolicZero(jax.typeof(value).to_tangent_aval()) for value in (present, unit, sign))
 
     # A fixed anchor preserves translation invariance at every derivative order, without subtracting a
-    # rounded mean tangent from each sample. A row that would overflow with this anchor uses zero instead.
+    # rounded mean tangent from each sample. `straight_through` keeps the tangent and transpose equal to
+    # the identity, avoiding a two-branch `where` pullback whose `x + 0` flushes subnormals on FTZ.
     def centered(vals0: jax.Array, mu: jax.Array) -> jax.Array:
         anchor = jax.lax.stop_gradient(mu)[None]
         shifted = vals0 - anchor
-        return jnp.where(jnp.any(jnp.isinf(shifted), axis=0, keepdims=True), vals0, shifted)
+        uncentered = jnp.any(jnp.isinf(shifted), axis=0, keepdims=True)
+        if rare is not None:
+            uncentered = uncentered | rare[None]
+        return straight_through(vals0, jax.lax.stop_gradient(jnp.where(uncentered, vals0, shifted)))
 
     def tangent(out: jax.Array, primals: tuple, directions: tuple, form: ratios.Ratio):
         moving = tuple(i for i, direction in enumerate(directions) if not isinstance(direction, SymbolicZero))
@@ -402,8 +411,10 @@ def _streamed_tangents(
 
     cx0 = centered(x0, mu_x)
     if same_xy:
-        d_mx = d_my = tangent(mu_x, (cx0, w0, present, unit), (dx0, dw0, *fixed[:2]), _MEAN_FORM)
-        d_cov = tangent(cov, (cx0, w0, present, unit, sign), (dx0, dw0, *fixed), _VAR_FORM)
+        mean_form = _STORED_MEAN if store_subnormal else _MEAN_FORM
+        var_form = _STORED_VARIANCE if store_subnormal else _VAR_FORM
+        d_mx = d_my = tangent(mu_x, (cx0, w0, present, unit), (dx0, dw0, *fixed[:2]), mean_form)
+        d_cov = tangent(cov, (cx0, w0, present, unit, sign), (dx0, dw0, *fixed), var_form)
     else:
         cy0 = centered(y0, mu_y)
         if not isinstance(dx0, SymbolicZero) and not isinstance(dy0, SymbolicZero):
@@ -426,42 +437,65 @@ def _streamed_tangents(
             d_mx = tangent(mu_x, (cx0, w0, present, unit), (dx0, dw0, *fixed[:2]), _MEAN_FORM)
             d_my = tangent(mu_y, (cy0, w0, present, unit), (dy0, dw0, *fixed[:2]), _MEAN_FORM)
         d_cov = tangent(cov, (cx0, cy0, w0, present, unit, sign), (dx0, dy0, dw0, *fixed), _COV_FORM)
-    d_n_out = SymbolicZero(jax.typeof(n).to_tangent_aval()) if held else jnp.sum(dw0, axis=0)
-    return d_mx, d_my, d_cov, d_n_out
+    return d_mx, d_my, d_cov
 
 
-def _chunked_weighted_primal(x: jax.Array, w: jax.Array, tile: int,
-                             mode: Literal["walk", "merge"]) -> tuple[jax.Array, jax.Array, jax.Array]:
+def _chunked_weighted_primal(
+    x: jax.Array, w: jax.Array, rare: jax.Array, tile: int,
+    mode: Literal["walk", "merge"], subnormal: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     tiled = _tiled({"x": x, "w": w}, tile)
-    return _eval_derived(_derived_with_total("weighted", tiled["x"].ndim - 1), tiled, mode)
+    mean, var, n = _eval_derived(_derived_with_total("weighted", tiled["x"].ndim - 1), tiled, mode)
+    has_mass = n > 0
+    if not subnormal:
+        return mean, var, has_mass
+
+    def replace_subnormal(x, w, rare, mean, var, has_mass):
+        row = rare[..., None]
+        exact_x = jnp.where(row, x, 0)
+        exact_w = jnp.where(row, w, 0)
+        exact_mean, exact_var = _exact_weighted(exact_x, exact_w, rare, x.dtype, singleton=False)
+        return (_select_placed(rare, exact_mean, mean),
+                _select_placed(rare, exact_var, var),
+                _select_placed(rare, jnp.ones_like(has_mass), has_mass))
+
+    return jax.lax.cond(_any_subnormal(rare), replace_subnormal,
+                        lambda _x, _w, _r, m, v, mass: (m, v, mass),
+                        x, w, rare, mean, var, has_mass)
 
 
-def _chunked_weighted_jvp(tile: int, mode: Literal["walk", "merge"], primals, tangents):
-    x, w = primals
-    dx, dw = tangents
-    mean, var, n = _run_chunked_weighted(x, w, tile, mode)
-    d_mean, _, d_var, d_n = _streamed_tangents(x, x, w, dx, dx, dw, mean, mean, var, n)
-    return (mean, var, n), (d_mean, d_var, d_n)
+def _chunked_weighted_jvp(tile: int, mode: Literal["walk", "merge"], subnormal: bool, primals, tangents):
+    x, w, rare = primals
+    dx, dw, _ = tangents
+    mean, var, has_mass = _run_chunked_weighted(x, w, rare, tile, mode, subnormal)
+    d_mean, _, d_var = _streamed_tangents(
+        x, x, w, dx, dx, dw, mean, mean, var, has_mass,
+        rare=rare if subnormal else None, store_subnormal=subnormal)
+    d_mass = SymbolicZero(jax.typeof(has_mass).to_tangent_aval())
+    return (mean, var, has_mass), (d_mean, d_var, d_mass)
 
 
 _run_chunked_weighted = contracted("test_the_weighted_moments_walk_holds_every_order")(
     declared_tangent(Protected(), _chunked_weighted_primal, _chunked_weighted_jvp,
-                     nondiff_argnums=(2, 3), symbolic_zeros=True))
+                     nondiff_argnums=(3, 4, 5), symbolic_zeros=True))
 
 
 def _chunked_cov_primal(
     x: jax.Array, y: jax.Array, w: jax.Array, tile: int, mode: Literal["walk", "merge"],
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     tiled = _tiled({"x": x, "y": y, "w": w}, tile)
-    return _eval_derived(_derived_with_total("covariance", tiled["x"].ndim - 1), tiled, mode)
+    mean_x, mean_y, cov, n = _eval_derived(_derived_with_total("covariance", tiled["x"].ndim - 1),
+                                           tiled, mode)
+    return mean_x, mean_y, cov, n > 0
 
 
 def _chunked_cov_jvp(tile: int, mode: Literal["walk", "merge"], primals, tangents):
     x, y, w = primals
     dx, dy, dw = tangents
-    mean_x, mean_y, cov, n = _run_chunked_cov(x, y, w, tile, mode)
-    d_mx, d_my, d_cov, d_n = _streamed_tangents(x, y, w, dx, dy, dw, mean_x, mean_y, cov, n)
-    return (mean_x, mean_y, cov, n), (d_mx, d_my, d_cov, d_n)
+    mean_x, mean_y, cov, has_mass = _run_chunked_cov(x, y, w, tile, mode)
+    d_mx, d_my, d_cov = _streamed_tangents(x, y, w, dx, dy, dw, mean_x, mean_y, cov, has_mass)
+    d_mass = SymbolicZero(jax.typeof(has_mass).to_tangent_aval())
+    return (mean_x, mean_y, cov, has_mass), (d_mx, d_my, d_cov, d_mass)
 
 
 _run_chunked_cov = contracted("test_the_covariance_merge_holds_every_order")(
@@ -502,12 +536,13 @@ def chunked_moments(x: jax.Array, w: jax.Array, *, tile: int,
         return _cast_back(finished, work, out_dtype)
     out_dtype = _floating_dtype(x_arr, w_arr)
     work = _working_dtype(out_dtype)
-    def ordinary(x, w):
-        x, w = _observed(_present(w, x), x, w)
-        walked = _run_chunked_weighted(x.astype(work), w.astype(work), tile, mode)[:2]
-        return _cast_back(walked, work, out_dtype)
-
-    return _with_tiny_weights(x_arr, w_arr, ordinary, dtype=out_dtype, singleton=False)
+    subnormal = bool(jnp.issubdtype(w_arr.dtype, jnp.floating) and jnp.issubdtype(out_dtype, jnp.floating))
+    x_obs, w_obs = _observed(_present(w_arr, x_arr), x_arr, w_arr)
+    rare = (_subnormal_rows(x_obs, w_obs) if subnormal and x_obs.ndim >= 1
+            else jnp.zeros(x_obs.shape[:-1], jnp.bool_))
+    x_work, w_work = widened_exactly(x_obs, work), widened_exactly(w_obs, work)
+    walked = _run_chunked_weighted(x_work, w_work, rare, tile, mode, subnormal)[:2]
+    return _cast_back(walked, work, out_dtype)
 
 
 def chunked_covariance(x: jax.Array, y: jax.Array, w: jax.Array, *, tile: int,

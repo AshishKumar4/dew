@@ -9,13 +9,14 @@ keep imports one-way."""
 from __future__ import annotations
 
 import math
+from collections.abc import Hashable, Mapping
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from egglog import EGraph, String, Unit, Vec, eq, function, i64, rewrite, rule, set_, union, var, vars_
 
-from dew.algebra import rules, terms
+from dew.algebra import _bind, rules, terms
 from dew.algebra.terms import Term
 
 
@@ -656,6 +657,106 @@ def moment_walking(local, summed, walked, zero) -> list:
     """The facts' rules recognizing weighted and masked central second moments (variance and covariance)
     along the walked axis, for Chan-Golub-LeVeque decoupling (`_moment_decoupled`)."""
     return [*_moment_counts(local, walked, zero), *_moment_means(zero), *_moment_centered(summed, zero)]
+
+
+_REDUCE = terms.ref(Term.reduce)
+_BINARY = terms.ref(Term.binary)
+
+
+def may_have_moments(region: terms.Region) -> bool:
+    """Whether `region` holds the minimum equations `moment_walking` needs to match a central moment: at
+    least two distinct `sum` reductions (count/first-sum and central sum), a division (mean), and a
+    subtraction (centered difference)."""
+    sum_reduces: set[Hashable] = set()
+    has_div = has_sub = False
+    for term, _ in region.shapes:
+        made = terms.made_by(term)
+        if (made == _REDUCE and (args := terms.args_of(term, Term.reduce)) is not None
+                and terms.text(args[1]) == "sum"):
+            sum_reduces.add(terms.key(term))
+        elif made == _BINARY and (args := terms.args_of(term, Term.binary)) is not None:
+            op = terms.text(args[1])
+            if op == "div":
+                has_div = True
+            elif op == "sub":
+                has_sub = True
+    return len(sum_reduces) >= 2 and has_div and has_sub
+
+
+def moment_shapes() -> list:
+    """Shape propagation rules for Chan-Golub-LeVeque moment state readings and synthetic broadcasts."""
+    x, y = vars_("x y", Term)
+    at = var("at", i64)
+    extent, to = vars_("extent to", Vec[i64])
+    shape = rules.shape
+    return [
+        rule(eq(extent).to(shape(x)), eq(y).to(moment_anchor(x))).then(set_(shape(y)).to(extent)),
+        rule(eq(extent).to(shape(x)), eq(y).to(moment_hi(x))).then(set_(shape(y)).to(extent)),
+        rule(eq(extent).to(shape(x)), eq(y).to(moment_scale(x))).then(set_(shape(y)).to(extent)),
+        rule(eq(y).to(x.shaped(String("broadcast_in_dim"), filled(to)))).then(set_(shape(y)).to(to)),
+        rule(eq(y).to(x.shaped(String("broadcast_in_dim"), unreduced(to, at)))).then(set_(shape(y)).to(to)),
+    ]
+
+
+def _inserted_reshape_axes(region: terms.Region, index: int) -> list[int]:
+    """Every axis `a` that a `reshape` of parameters `index` inserts as size 1 across all terms using `index`,
+    preserving all other axes in order."""
+    pairs = []
+    for term, after in region.shapes:
+        args = terms.args_of(term, Term.shaped)
+        if (args is not None and terms.integer(args[2]) == index
+                and (before := region.shape(args[0])) is not None):
+            pairs.append((tuple(before), tuple(after)))
+    if not pairs or len({after for _, after in pairs}) != 1:
+        return []
+    after = pairs[0][1]
+    return [axis for axis in range(len(after))
+            if after[axis] == 1 and all(before == (*after[:axis], *after[axis + 1:]) for before, _ in pairs)]
+
+
+def moment_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
+    """Parameter, term, and literal facts read exclusively by `moment_walking`."""
+    int_ = _bind.int_lit
+
+    def ref(term: Term) -> Term:
+        return bound.get(terms.key(term), term)
+
+    facts: list = []
+    for index, (primitive, params) in enumerate(region.params):
+        parameter = int_(index)
+        if primitive is jax.lax.integer_pow_p and params.get("y") == 2:
+            facts.append(is_square(parameter))
+        elif primitive is jax.lax.broadcast_in_dim_p:
+            dims = tuple(int(d) for d in params["broadcast_dimensions"])
+            after = tuple(int(s) for s in params["shape"])
+            if dims == tuple(range(len(after))):
+                facts.append(identity_broadcast(parameter))
+            elif len(dims) == len(after) - 1:
+                missing = [axis for axis in range(len(after)) if axis not in dims]
+                if len(missing) == 1 and dims == tuple(p for p in range(len(after)) if p != missing[0]):
+                    facts.append(inserts_axis(parameter, int_(missing[0])))
+        elif primitive is jax.lax.reshape_p and params.get("dimensions") is None:
+            facts.extend(inserts_axis(parameter, int_(axis))
+                         for axis in _inserted_reshape_axes(region, index))
+    for term, _ in region.shapes:
+        named = terms.key(term)
+        if region.dtypes.get(named) == np.bool_:
+            facts.append(boolean(ref(term)))
+        if named in region.nonnegative:
+            facts.append(nonnegative(ref(term)))
+    for index, value in enumerate(region.literals):
+        if terms.typed_key(value):
+            continue
+        literal_array = np.asarray(value)
+        if np.all(literal_array == 0):
+            continue
+        literal = ref(Term.literal(int_(index)))
+        if np.all(literal_array == 1):
+            facts.extend((unit_array(literal), positive_guard(literal)))
+        elif (literal_array.dtype != np.bool_ and np.all(np.isfinite(literal_array))
+              and np.all(literal_array > 0)):
+            facts.append(positive_guard(literal))
+    return facts
 
 
 def _moment_ops() -> tuple[dict[str, i64], dict[str, tuple]]:
@@ -1543,10 +1644,13 @@ def moment_decoupled(slot) -> list:
 
 
 def register_moment_resources(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
-                              walked) -> None:
+                              walked, bound=None) -> None:
     """Register synthetic ops (`comp_gt`, `comp_ge`, `logic_and`, `logic_or`, `min_op`, `abs_op`),
     per-reduction literals (`zero_of`, `one_of`, `half_of`, `quarter_max_of`, `max_of`, `ratio_floor_of`),
     and broadcast/reduction layouts (`filled`, `unreduced`, `reduce_min_on`, `reduce_max_on`) in one batch."""
+    def ref(term: Term) -> Term:
+        return term if bound is None else bound.get(terms.key(term), term)
+
     facts: list = []
     for primitive, params, setter in (
         (jax.lax.gt_p, {}, comp_gt), (jax.lax.ge_p, {}, comp_ge),
@@ -1580,13 +1684,14 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
                     literal = Term.literal(i64(table[dtype]))
                     region.shaped(literal, ())
                     facts.append(set_(rules.shape(literal)).to(Vec[i64]()))
-            facts.extend((set_(zero_of(reduction)).to(i64(zeros[dtype])),
-                          set_(one_of(reduction)).to(i64(ones[dtype])),
-                          set_(half_of(reduction)).to(i64(halfs[dtype])),
-                          set_(quarter_max_of(reduction)).to(i64(qmaxs[dtype])),
-                          set_(max_of(reduction)).to(i64(fmaxs[dtype])),
-                          set_(sqrt_max_of(reduction)).to(i64(sqmaxs[dtype])),
-                          set_(ratio_floor_of(reduction)).to(i64(rflrs[dtype]))))
+            handle = ref(reduction)
+            facts.extend((set_(zero_of(handle)).to(i64(zeros[dtype])),
+                          set_(one_of(handle)).to(i64(ones[dtype])),
+                          set_(half_of(handle)).to(i64(halfs[dtype])),
+                          set_(quarter_max_of(handle)).to(i64(qmaxs[dtype])),
+                          set_(max_of(handle)).to(i64(fmaxs[dtype])),
+                          set_(sqrt_max_of(handle)).to(i64(sqmaxs[dtype])),
+                          set_(ratio_floor_of(handle)).to(i64(rflrs[dtype]))))
         to = tuple(region.shape(reduction))
         if to not in done_fill:
             done_fill.add(to)
@@ -1597,7 +1702,7 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
     done_unreduced: set[tuple[tuple[int, ...], int]] = set()
     done_axes: set[int] = set()
     for term, extent in list(region.shapes):
-        axis_val = graph.lookup_function_value(walked(term))
+        axis_val = graph.lookup_function_value(walked(ref(term)))
         if axis_val is None:
             continue
         axis = terms.integer(axis_val)

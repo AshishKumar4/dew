@@ -11,6 +11,9 @@ an image-aware attention, whose cached calls read their own groups beside the
 cache, and a multimodal wrapper's next position.
 """
 
+import functools
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -18,6 +21,7 @@ import pytest
 from model_support import decoder, greedy_walk as walk
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import ModelInputs
 from dew.sampling import Sampling, generate
 from dew.sampling.text import decode_ops, prefill_state
@@ -131,3 +135,93 @@ def test_a_multimodal_cache_continues_each_row_where_its_response_does():
     response = ModelInputs(tokens, {"positions": positions}).extended(jnp.zeros((2, 1), jnp.int32))
     np.testing.assert_array_equal(state["cache"]["next_position"],
                                   np.asarray(response.token_fields["positions"])[:, -1])
+
+
+REGROUPED = {
+    "attention": lambda: CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2,
+                                           head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32"),
+    "gated delta net": lambda: CausalTransformer(
+        vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2, head_dim=8, mlp_features=32,
+        max_seq_len=16, dtype="float32",
+        mixer={"class": "gated_delta_net", "fields": {
+            "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8, "linear_conv_kernel_dim": 3}}),
+    "looped": lambda: CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=6, num_heads=2,
+                                        head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32",
+                                        loop=Loop(2, layers=(1, 4))),
+}
+"""Decoders of like layers, which a scanned stack runs as banks: attention's keys and values (a bank it
+reads and writes in place), a gated delta net's memory and convolution history (each layer's slice), and a
+loop whose passes read their banks under one run's names, which the regrouped call leaves to the two calls
+apart."""
+FUSED = {"attention": True, "gated delta net": True, "looped": False}
+"""Whether the regrouped call gathers each bank in its scan (no gather of a bank whole in its program)."""
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("kind", list(REGROUPED))
+def test_a_regrouped_step_is_its_reindex_and_advance_exactly(kind):
+    """A step that regroups its rows and feeds their tokens in one call (`DecodeOps.regrouped`, a beam's:
+    each scanned layer gathering its own bank slice as it steps, row 14271) leaves the state the two apart
+    leave (`reindex`, then `advance`), bit for bit: its logits, every cache leaf (each bank whole, the
+    rows an inactive child holds its gathered parent's) and the logits of the step after it, over two
+    steps in a row of duplicated, reordered parents, an inactive child among them; a regrouping that
+    changes the row count runs the two apart."""
+    from dew.nn.kv_cache import deferred_runs, row_axis
+
+    model = REGROUPED[kind]()
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], jnp.int32)
+    params = model.init(jax.random.key(0), prompts[:1])
+    parents = (jnp.asarray([3, 3, 0, 1], jnp.int32), jnp.asarray([2, 0, 0, 3], jnp.int32))
+    actives = (jnp.asarray([True, False, True, True]), jnp.ones(4, bool))
+
+    def steps(*, fused: bool):
+        ops = decode_ops(model, params, 0, None)
+
+        def regrouped(state, rows, token, active):
+            if fused:
+                return ops.regrouped(state, rows, token, active)
+            return ops.advance(ops.reindex(state, rows), token, active)
+
+        state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
+        assert deferred_runs(state.cache)
+        seen = []
+        for rows, active in zip(parents, actives, strict=True):
+            state = regrouped(state, rows, jnp.argmax(state.logits, axis=-1).astype(jnp.int32), active)
+            seen.append((state.logits, state.cache))
+        greedy = jnp.argmax(state.logits, axis=-1).astype(jnp.int32)
+        following = ops.advance(state, greedy, jnp.ones(4, bool))
+        shrunk = regrouped(state, jnp.asarray([1, 1, 2], jnp.int32), greedy[:3], jnp.ones(3, bool))
+        return seen, following.logits, shrunk.logits, shrunk.cache
+
+    fused, apart = (jax.jit(functools.partial(steps, fused=fused))() for fused in (True, False))
+    for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(fused), jax.tree.leaves(apart),
+                                   strict=True):
+        np.testing.assert_array_equal(leaf, other, err_msg=jax.tree_util.keystr(path))
+    # A regrouped step's program gathers no bank whole, where the two apart gather each (as many states).
+    cache = fused[0][0][1]
+    banks = {leaf.size for path, leaf in jax.tree_util.tree_leaves_with_path(cache) if row_axis(path)}
+    ops = decode_ops(model, params, 0, None)
+    prefilled = jax.jit(lambda: prefill_state(model, params, ModelInputs(prompts), ops)[0])()
+
+    def whole_gathers(*, fused: bool) -> int:
+        token = jnp.zeros(4, jnp.int32)
+        step = ((lambda state: ops.regrouped(state, parents[0], token, actives[0])) if fused
+                else (lambda state: ops.advance(ops.reindex(state, parents[0]), token, actives[0])))
+        program = jax.make_jaxpr(step)(prefilled)
+        return sum(math.prod(getattr(eqn.outvars[0].aval, "shape", ())) in banks
+                   for eqn in _equations(program.jaxpr) if eqn.primitive.name == "gather")
+
+    assert whole_gathers(fused=False) > 0
+    assert (whole_gathers(fused=True) == 0) == FUSED[kind]
+
+
+def _equations(jaxpr):
+    """Every equation of `jaxpr` and of the jaxprs its equations call (a scan's body, a jit's)."""
+    for eqn in jaxpr.eqns:
+        yield eqn
+        for param in eqn.params.values():
+            for inner in param if isinstance(param, (list, tuple)) else (param,):
+                held = getattr(inner, "jaxpr", inner)
+                if hasattr(held, "eqns"):
+                    yield from _equations(held)

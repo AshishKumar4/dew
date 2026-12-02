@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import generations
+from generation_support import COMPILES_ON_CPU, generations
 from reference_error import assert_as_exact
 from test_gemm_template import DEPTH, ROUTED, ROWS, SEEDS, SIZES, WIDTH, _draw, biased_row, normed
 
@@ -196,62 +196,93 @@ def test_a_hooked_product_of_no_rows_is_empty_with_zero_side_gradients(hooked, d
             np.testing.assert_array_equal(np.asarray(got.value), np.zeros(side.value.shape, np.float32))
 
 
-SIDE_ORDERS = {"epilogue columns first": ("epilogue", ("columns", "rows")),
-               "prologue depth first": ("prologue", ("depth", "rows"))}
-"""A hook and its side's axes out of the launch's order (`sides.LAUNCH_AXES`)."""
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('hook', ['epilogue', 'prologue'])
+@pytest.mark.parametrize('ordered', [False, True], ids=['feature first', 'rows first'])
+def test_a_rectangular_side_follows_its_declared_axes_in_the_selected_program(hook, ordered):
+    """A side is [rows, feature] or its transpose. Check the selected H100 program, every output
+    coordinate, and the input, matrix and side VJPs with a nonuniform cotangent. A sum/square test
+    would hide a transposed side gradient."""
+    from kernel_compile import lowered_for
 
+    from dew.nn.kernels.templates import assembled
 
-@pytest.mark.parametrize(("hook", "axes"), SIDE_ORDERS.values(), ids=SIDE_ORDERS)
-def test_a_side_out_of_its_launchs_order_takes_the_portable_route(hook, axes):
-    """A grouped product's hook adding a side of its tile's extents (`tile + side`, a square product's) on
-    an H100: a tile the Mosaic launch derives with the side in the launch's order (rows first) is no
-    legal tile of the call with the side on its columns (or depth) before its rows, a pin's as the
-    derivation's, since the launch loads a side's tile in its own tile's layout and its lowering takes no
-    transpose (Mosaic GPU's layout inference found none on wgmma, row 14207); so no Mosaic launch takes the
-    call, and its value and its gradients are bit for bit the plain formula's over small integers."""
-    rng = np.random.default_rng(14207)
-    extent, half = 64, 32
-    sizes = jnp.asarray([half, half], jnp.int32)
-    x = jnp.asarray(rng.integers(-3, 4, (extent, extent)), jnp.bfloat16)
-    w = jnp.asarray(rng.integers(-3, 4, (2, extent, extent)), jnp.bfloat16)
-    side = jnp.asarray(rng.integers(-3, 4, (extent, extent)),
-                       jnp.float32 if hook == "epilogue" else jnp.bfloat16)
+    rows, depth, width = 192, 64, 128
+    sizes = jnp.array([65, 127], jnp.int32)
+    rng = np.random.default_rng(14223)
+    def sample(shape, dtype):
+        return rng.integers(-1, 2, shape).astype(dtype)
+    x = sample((rows, depth), jnp.bfloat16)
+    w = sample((2, depth, width), jnp.bfloat16)
+    canonical = sample((rows, depth if hook == 'prologue' else width),
+                       jnp.bfloat16 if hook == 'prologue' else np.float32)
+    side = canonical if ordered else canonical.T.copy()
+    axes = LAUNCH_AXES[hook] if ordered else LAUNCH_AXES[hook][::-1]
+    cot = sample((rows, width), np.float32)
 
     def added(tile, held):
-        return tile + held
-
-    def product(x, w, side):
-        hooked = {hook: Hook(added, (Side(side, axes),))}
-        return jnp.sum(gemm.gemm(x, w, sizes, out_dtype=jnp.float32, **hooked))
-
-    def plain(x, w, side):
-        held = side.astype(jnp.float32)
-        rows = x.astype(jnp.float32) + (held if hook == "prologue" else 0)
+        return tile + (held if ordered else held.T)
+    def product(x, w, side, *, interpret=False):
+        return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
+                         interpret_on_cpu=interpret, **{hook: Hook(added, (Side(side, axes),))})
+    def reference(x, w, side):
+        held = side if ordered else side.T
+        lhs = x.astype(jnp.float32) + (held if hook == 'prologue' else 0)
         matrices = w.astype(jnp.float32)
-        out = jnp.concatenate([rows[:half] @ matrices[0], rows[half:] @ matrices[1]])
-        return jnp.sum(out + (held if hook == "epilogue" else 0))
+        acc = jnp.concatenate((lhs[:65] @ matrices[0], lhs[65:] @ matrices[1]))
+        return acc + (held if hook == 'epilogue' else 0)
 
+    # Mosaic can emit the canonical order. The other call must hand off under ordinary selection:
+    # neither tracing the CPU fallback nor transposing square tiles qualifies a native lowering.
+    args = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in (x, w, side))
+    policy = {'grouped_matmul': 'mosaic'} if ordered else {}
+    with generation.chosen(**policy), generation.routes() as routes:
+        compiled = lowered_for(product, args, 'sm90').compile()
+    selected = {r.kernel for r in routes if r.choice == generation.Choice.GROUPED_MATMUL}
+    binaries = assembled.binaries(compiled)
+    if ordered:
+        assert selected == {'mosaic'} and any(b.kernel == 'dew_gmm' for b in binaries), (routes, binaries)
+    else:
+        assert selected and 'mosaic' not in selected, routes
+        assert not any(b.kernel == 'dew_gmm' and b.kind == 'mosaic_gpu' for b in binaries), binaries
+
+    def differentiated(fn):
+        def step(x, w, side, dy):
+            value, backward = jax.vjp(fn, x, w, side)
+            return value, *backward(dy)
+        return jax.jit(step)(x, w, side, cot)
+    with generation.assumed('sm90'), generation.chosen(**policy):
+        actual = differentiated(functools.partial(product, interpret=True))
+    for got, want in zip(actual, differentiated(reference), strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('hook', ['epilogue', 'prologue'])
+def test_a_mosaic_pin_cannot_bypass_the_side_order_of_its_call(hook):
+    import cProfile
+
+    from dew.nn.kernels.templates.gemm.sides import in_launch_order
+
+    rows, depth, width = 192, 64, 128
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    held = (jax.ShapeDtypeStruct(side.shape, side.dtype),)
-    launch = grouped_matmul.MosaicGmm()
-
-    def bound(axes_of):
-        return launch.bind(spec((extent, extent)), spec((2, extent, extent)),
-                           jax.ShapeDtypeStruct((2,), jnp.int32),
-                           *((held, ()) if hook == "prologue" else ((), held)), out_dtype="float32",
-                           trans_rhs=False, interpret=False,
-                           hooks=Hooks(**{hook: added, f"{hook}_axes": (axes_of,)}))
-
-    with generation.assumed("sm90"), generation.routes() as routes:
-        target = generation.gpu_target()
-        tile = launch.derived(bound(LAUNCH_AXES[hook]), target)
-        assert tile is not None
-        assert not launch.legal(bound(axes), tile, target), tile
-        jax.make_jaxpr(product)(x, w, side)
-    taken = {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL}
-    assert "mosaic" not in taken, routes
-    with generation.assumed("sm90"):
-        got = jax.jit(jax.value_and_grad(product, (0, 1, 2)))(x, w, side)
-    want = jax.value_and_grad(plain, (0, 1, 2))(x, w, side)
-    for dew, plain_value in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
-        np.testing.assert_array_equal(np.asarray(dew, np.float32), np.asarray(plain_value, np.float32))
+    op = grouped_matmul.MosaicGmm()
+    def binding(*, ordered):
+        shape = (rows, depth if hook == 'prologue' else width)
+        side = (jax.ShapeDtypeStruct(shape if ordered else shape[::-1],
+                                     jnp.bfloat16 if hook == 'prologue' else jnp.float32),)
+        axes = LAUNCH_AXES[hook] if ordered else LAUNCH_AXES[hook][::-1]
+        hooks = Hooks(**{hook: lambda a, b: a + (b if ordered else b.T), f'{hook}_axes': (axes,)})
+        return op.bind(spec((rows, depth)), spec((2, depth, width)), jax.ShapeDtypeStruct((2,), jnp.int32),
+                       *((side, ()) if hook == 'prologue' else ((), side)), out_dtype='float32',
+                       trans_rhs=False, interpret=False, hooks=hooks)
+    with generation.assumed('sm90'):
+        forward, reverse = binding(ordered=True), binding(ordered=False)
+        with cProfile.Profile() as search:
+            tile = op.derived(forward, generation.gpu_target())
+            assert tile is not None and op.pinnable(forward, tile)
+            assert not op.pinnable(reverse, tile)
+            assert op.derived(reverse, generation.gpu_target()) is None
+        # The two calls each have one side. Walk it once, on first use, not at each candidate or
+        # again at the pin. Count real comparisons without replacing a planner or admission method.
+        assert sum(s.callcount for s in search.getstats() if s.code == in_launch_order.__code__) == 2
