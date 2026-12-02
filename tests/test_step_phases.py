@@ -1233,11 +1233,14 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
         earlier = compile(committed_phases(first=10**5, second=10**5 + 1), read="indexed", loading=READ)
         with own_streams(earlier, share) as before_its_end:
             before_its_end.set_state(place)
-        # No reader's position inside a phase it has read: damaged, whatever its plan.
-        inside = json.loads(place)
+        # No reader's position inside a phase it has read, or at a boundary that states no tokens its
+        # finished phases ended by: damaged, whatever its plan.
+        inside, untokened = json.loads(place), json.loads(ended)
         inside[STEP_PHASES]["position"] = None
-        with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
-            damaged.set_state(json.dumps(inside).encode())
+        del untokened[STEP_PHASES]["tokens"]
+        for damage in (inside, untokened):
+            with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
+                damaged.set_state(json.dumps(damage).encode())
     trained = sorted(itertools.chain(*held))
     assert len(trained) == len(set(trained))
     if shares == 1:
