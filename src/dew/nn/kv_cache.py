@@ -1884,16 +1884,20 @@ class AdmittedRows:
         return jnp.concatenate([decoded.reshape(self.rows, *tail),
                                 prompted.reshape(self.pieces * self.width, *tail)])[None]
 
-    def entered(self, held: jax.Array, opened: Opened) -> jax.Array:
+    def entered(self, held: jax.Array, opened: Opened | jax.Array) -> jax.Array:
         """Each piece's state as it enters `[A, ...]`: its slot's, of the rows' `held` `[rows, ...]`, where
-        it continues its slot, else what a fresh row opens with (`opened`, the leaf as its holder states it
-        for a row: a slot's former occupant's state is no new request's)."""
-        if callable(opened.fill):
-            raise ValueError("a row's own state opens at a value, and this leaf opens by a function")
+        it continues its slot, else what a fresh row opens with (a slot's former occupant's state is no new
+        request's): `opened`, the leaf as its holder states it for a row, or each piece's own `[A, ...]`
+        where a fresh row opens with its request's (its rounding key, `Admitted.keys`)."""
         continues = (self.admitted.cursors > 0) & (self.admitted.slots < self.rows)
         taken = held[jnp.minimum(self.admitted.slots, self.rows - 1)]
-        fresh = jnp.full(taken.shape, opened.fill, opened.dtype)
-        return jnp.where(continues.reshape(-1, *(1,) * (held.ndim - 1)), taken.astype(opened.dtype), fresh)
+        if isinstance(opened, Opened):
+            if callable(opened.fill):
+                raise ValueError("a row's own state opens at a value, and this leaf opens by a function")
+            fresh = jnp.full(taken.shape, opened.fill, opened.dtype)
+        else:
+            fresh = jnp.asarray(opened, held.dtype)
+        return jnp.where(continues.reshape(-1, *(1,) * (held.ndim - 1)), taken.astype(fresh.dtype), fresh)
 
     def written(self, held: jax.Array, decoded: jax.Array, prompted: jax.Array, fed: jax.Array) -> jax.Array:
         """The rows' state `held` `[rows, ...]` after the call: a decoding row's `decoded` `[rows, ...]` where
