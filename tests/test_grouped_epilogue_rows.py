@@ -144,3 +144,76 @@ def test_a_nonlocal_output_does_not_hide_a_rejected_grouped_launch_pin():
           tuning.pinned({grouped_matmul.MosaicGmm: forbidden}), pytest.raises(tuning.Unpinnable)):
         jax.jit(run)(x, matrix)
 
+
+
+@pytest.mark.parametrize('legal', [False, True], ids=['invalid exact pin', 'valid exact pin'])
+def test_a_local_epilogue_keeps_its_original_exact_launch_pin(legal):
+    import dataclasses
+
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    x = jnp.ones((128,128),jnp.bfloat16)
+    w = jnp.ones((2,128,64),x.dtype)
+    b = jnp.arange(64,dtype=jnp.float32)[None,:]
+    sizes = jnp.array([64,64])
+    def run(x,w,b):
+        h = Hook(lambda acc, bias:acc+bias, (Side(b,(None,'columns')),))
+        return gemm.gemm(x,w,sizes,epilogue=h,out_dtype=jnp.float32,interpret_on_cpu=True)
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        with grouped_matmul.weighed() as calls:
+            jax.jit(run)(x,w,b)
+        pins = {}
+        for call,name in calls:
+            assert name=='mosaic'
+            op,bound=call.bound[name]
+            base=op.derived(bound,call.target)
+            assert base is not None
+            # grid_block_n changes the traversal without changing tile legality. Split depth forbids
+            # this hooked call. Use its logical key before (1,64) is squeezed for the tiled epilogue.
+            tile=dataclasses.replace(base,grid_block_n=1 if base.grid_block_n!=1 else 2,
+                                     splits=1 if legal else 2)
+            assert op.pinnable(bound,tile) == legal
+            pins[tuning._launch_key(op.keyed(bound))]=tile
+        assert pins
+        with tuning.pinned(pins), tuning.seen() as emitted:
+            if not legal:
+                with pytest.raises(tuning.Unpinnable):
+                    jax.jit(run)(x,w,b)
+                return
+            got=jax.jit(run)(x,w,b)
+        np.testing.assert_array_equal(got,np.broadcast_to(128+np.asarray(b),got.shape))
+        assert emitted and all(obs.config in pins.values() for obs in emitted),emitted
+        # An exact pin named by an observation of the emitted (restricted) launch already wins over
+        # the class default. A class pin found on the original logical binding must not shadow it.
+        issued_pins = {tuning._launch_key(obs.keyed):obs.config for obs in emitted}
+        assert issued_pins.keys().isdisjoint(pins)
+        with (tuning.pinned({type(op):base, **issued_pins}), tuning.seen() as held):
+            jax.jit(run)(x,w,b)
+        assert held and all(obs.config == issued_pins[tuning._launch_key(obs.keyed)] for obs in held), held
+
+
+@pytest.mark.parametrize('nonlocal_read', [True,False],ids=['whole epilogue','table only'])
+def test_table_transport_is_retried_only_for_a_transport_handoff(nonlocal_read):
+    from dew.nn.kernels import grouped_matmul
+
+    tone='sm90' if nonlocal_read else 'sm80'
+    x=jnp.broadcast_to(jnp.arange(72,dtype=jnp.bfloat16)[:,None],(72,64))
+    w=jnp.stack([jnp.eye(64,dtype=x.dtype),2*jnp.eye(64,dtype=x.dtype)])
+    gather=(2*jnp.arange(72,dtype=jnp.int32))%72
+    scatter=jnp.roll(jnp.arange(72,dtype=jnp.int32),7)
+    def run(x,w,g,s):
+        hook=Hook(lambda a:a+a[-1:]) if nonlocal_read else Hook(lambda a:a+1)
+        return gemm.gemm(x,w,jnp.asarray([7,65]),gather=g,scatter=s,epilogue=hook,
+                         out_dtype=jnp.float32,interpret_on_cpu=True)
+    with (generation.assumed(tone), generation.chosen(grouped_matmul='mosaic'),
+          grouped_matmul.weighed() as calls):
+        y=jax.jit(run)(x,w,gather,scatter)
+    acc=np.asarray(x[np.asarray(gather)],np.float32)*np.where(np.arange(72)[:,None]<7,1,2)
+    plain=acc+(acc[-1:] if nonlocal_read else 1)
+    np.testing.assert_array_equal(y,plain[np.argsort(np.asarray(scatter))])
+    paths=[(c.bound['mosaic'][1].arguments.get('scatter') is not None,name) for c,name in calls]
+    assert (True,'xla') in paths
+    if nonlocal_read:
+        assert all(tabled for tabled,_ in paths),paths
+    else:
+        assert (False,'mosaic') in paths,paths
