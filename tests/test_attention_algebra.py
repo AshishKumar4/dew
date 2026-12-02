@@ -886,7 +886,7 @@ def test_a_bf16_querys_accurate_gradient_keeps_its_cotangents_below_2_to_the_min
     keys' first column `(2^30, 2^30, 0, 0)` and second `(0, 0, 2^-30, 0)`: dQ is exactly `(2^-105, 2^97)`,
     the first the cancellation of two cotangents below `2^-110` whose three bf16 parts lose `2^-135` under
     bf16's least subnormal, so the portable and Triton mainloops' accurate form takes them in parts of their
-    own raised by `2^64` (`product.ranged_parts`, row 6639: `(0, 2^97)` before), the second beside them."""
+    own raised by `2^64` (`product.ranged`, row 6639: `(0, 2^97)` before), the second beside them."""
     width = 64
     query = jnp.zeros((1, 1, 1, width), jnp.bfloat16)
     key = jnp.zeros((1, 4, 1, width), jnp.bfloat16)
