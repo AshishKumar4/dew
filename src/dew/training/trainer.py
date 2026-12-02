@@ -1765,6 +1765,9 @@ class Trainer(Generic[Loss, Effects]):
                 with run.startup.phase("read", "reading the first batch"):
                     first = waited_read(run, interval, agree=True, peek=True)
                 if first is not None:
+                    # Its step's pass count and device steps, the phase it was read in, which the state's
+                    # fit is checked and a fresh step compiled over (`PhasePasses.at`).
+                    self.phase_passes.at(first)
                     placed_first = placed_abstract(mesh, first)
                     # A process whose reader changed a field or a shape is refused by every process, as
                     # a compile refuses it, before the state it would check is traced from that batch.
