@@ -19,14 +19,8 @@ from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, product, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
-from dew.nn.kernels.templates.recurrence import key_backward
-from dew.nn.kernels.templates.recurrence.chunk_forward import (
-    ForkedTable,
-    prepared,
-    reader_bands,
-    reader_factors,
-    readout_prefix,
-)
+from dew.nn.kernels.templates.recurrence import key_backward, readout_range
+from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, prepared, readout_prefix
 from dew.nn.kernels.templates.recurrence.mainloop import (
     PLANNED,
     Call,
@@ -162,43 +156,8 @@ def _scatter_after(after: jax.Array, call: Call) -> jax.Array:
 
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
-    """The fast backward, placing the scale before both its reader contractions when needed."""
-    scale = options.get('scale')
-    scale = k.shape[-1] ** -.5 if scale is None else scale
-    terms = max(q.shape[1], v.shape[-1], q.shape[-1])
-    factors = reader_factors(scale, do.dtype, terms) if options.get('before') else (1.,)
-    if len(factors) == 1:
-        return kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)[0]
-
-    def pull(qi, di, residual, *, final):
-        skip_do = (do if final else jnp.zeros_like(do)) if options.get('skip') is not None else None
-        return kept_backward(qi, k, v, g, beta, h0, di, dfinal if final else jnp.zeros_like(dfinal),
-                             **{**options, 'scale': residual}, skip_do=skip_do, wide_grads=True)[0]
-
-    def given_query(qi, a, first_q, selected):
-        def given_grad(di, b, first_d, _mask):
-            first = first_q and first_d
-            if not a or not b:
-                return pull(jnp.zeros_like(q), jnp.zeros_like(do), 1., final=True)
-            # The readout is bilinear in query and output cotangent. Moving a power into
-            # *both* keeps Q K^T and dO V^T in range. Restore their common power only after the
-            # contractions, and only one copy of the final-state and skip contributions.
-            common = max(a, b)
-            dq, *rest = pull(qi, di, scale / min(a, b), final=first and common == 1.)
-            dq = jnp.where(selected, dq * (a / common), 0.)
-            grads = (dq, *jax.tree.map(lambda x: x / common, rest))
-            if first and common != 1.:
-                terminal = pull(jnp.zeros_like(q), jnp.zeros_like(do), 1., final=True)
-                grads = jax.tree.map(jnp.add, grads, terminal)
-            return grads
-
-        return reader_bands(do, factors, terms, given_grad)
-
-    cotangents = (pull(q, do, scale, final=True) if PLANNED.get() is not None
-                  else reader_bands(q, factors, terms, given_query))
-    return tuple(x.astype(source.dtype) if x is not None and source is not None else x
-                 for x, source in zip(cotangents, (q, k, v, g, beta, h0, options.get('skip'), None,
-                                                   options.get('reads')), strict=True))
+    """The fast backward, with no request for its intermediate records."""
+    return kept_backward(q, k, v, g, beta, h0, do, dfinal, record=False, **options)[0]
 
 
 def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None, firsts=None,
@@ -209,8 +168,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                   unit_pairs: bool = False, decay_bound: float | None = None, ranged: bool = False,
                   skip=None, forked: ForkedTable | None = None,
                   reads=None, decayed: bool = True,
-                  readout_stride: int = 1, skip_do=None, wide_grads: bool = False
-                  ) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
+                  readout_stride: int = 1, record: bool = True
+                  ) -> tuple[tuple, "Kept | key_backward.KeyKept | None"]:
     """The fast backward of the gated delta rule, a decay a head (`forward`'s, `g` `[B, T, HV]`), in a 16-bit
     call, or of a call without it whose form it takes (`fast_backward_form`): `(dq, dk, dv, dg, dbeta, dh0,
     dskip, dentries, dreads)` for `do`, `dfinal`, fla's DAG through the algebra's backward tile functions
@@ -237,35 +196,67 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                    skipped=skip is not None, reads=reads, readout_stride=readout_stride)
     run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed))
     call = run.call
-    rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
+    width, columns = call.width, call.value_width
     laid_do = _laid_read(run, do)
     dht = zero_padded(zero_padded(dfinal.astype(jnp.float32), 2, width), 3, columns).reshape(-1, columns)
     if call.per_key:
         return _key_kept_backward(run, (q, k, v, g, beta), laid_do, dht, tiles, starts, reads)
+    def computed(extended):
+        return _finish_backward(run, q, k, v, g, beta, h0, do, laid_do, dht, starts=starts, reads=reads,
+                                skip=skip, extended=extended)
+
+    if before and abs(run.scale) < 1 and not record and PLANNED.get() is None:
+        return jax.lax.cond(readout_range.needed(run, do), lambda: computed(True)[0],
+                            lambda: computed(False)[0]), None
+    return computed(False)
+
+
+def _finish_backward(run, q, k, v, g, beta, h0, do, laid_do, dht, *, starts, reads, skip, extended):
+    call, tiles = run.call, run.tiles
+    rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
+    delta, decayed = call.delta, call.decayed
+    extra = None if not extended else readout_range.adjoint(run, laid_do)
+    queries = run.q if extra is None else jnp.zeros_like(run.q)
+    read_do = laid_do if extra is None else jnp.zeros_like(laid_do)
     read_prefix = readout_prefix(run.prefix, call)
     # Without the delta rule the launch forming the values' gradient gates them where their columns are the
     # call's own: padded, a padded copy's gate took 0.115 ms of Nemotron-H 4B's SSD training on an H100 where
     # XLA's took 0.119; unpadded, 0.038 against XLA's 0.137 (30B; window-h100-c70aaa8-b8109ee).
-    gates = not delta and run.value_width == columns and skip_do is None
+    gates = not delta and run.value_width == columns and not extended
     rp = {"read_prefix": read_prefix}
     if call.walks_values:
-        local = _local_back(run.q, run.k, laid_do, *run.prefix, run.taken, call, scale=run.scale, **rp)
-        dh, dv2, dh0, *gated = _reverse(run.q, run.k, run.w, laid_do, local, run.prefix, dht, run.sequences,
-                                        call, tiles, scale=run.scale, table=run.table, **rp)
+        local = (_local_back(queries, run.k, read_do, *run.prefix, run.taken, call, scale=run.scale, **rp)
+                 if extra is None else _value_grads(call).split(extra.write))
+        dh, dv2, dh0, *gated = _reverse(queries, run.k, run.w, read_do, local, run.prefix, dht, run.sequences,
+                                        call, tiles, scale=run.scale, table=run.table,
+                                        read_memory=None if extra is None else extra.memory, **rp)
     else:
-        dh, dh0, *walked = _reverse(run.q, run.k, run.w, laid_do, None, run.prefix, dht, run.sequences, call,
-                                    tiles, scale=run.scale, table=run.table, **rp)
-        dv2, *gated = _local_back(run.q, run.k, laid_do, *run.prefix, run.taken, call, scale=run.scale, dh=dh,
-                                  **rp, **({"v": run.v, "beta": run.beta, "skip": skip} if gates else {}))
+        dh, dh0, *walked = _reverse(queries, run.k, run.w, read_do, None, run.prefix, dht, run.sequences,
+                                    call, tiles, scale=run.scale, table=run.table,
+                                    read_memory=None if extra is None else extra.memory, **rp)
+        dv2, *gated = _local_back(queries, run.k, read_do, *run.prefix, run.taken, call, scale=run.scale,
+                                  dh=dh, **rp, **({"v": run.v, "beta": run.beta, "skip": skip} if gates else {}))
+        if extra is not None:
+            dv2 = dv2 + extra.write
         local, gated = None, [*gated, *walked]
     taken = gated.pop() if run.table is not None else None
-    ds, decay_pairs = _scores_back(run.q, run.k, run.corrected, laid_do, *run.prefix, run.taken, run.beta,
-                                   call, scale=run.scale, read_prefix=read_prefix)
-    ds = _grouped_scores(ds, call)
+    if extra is None:
+        ds, decay_pairs = _scores_back(queries, run.k, run.corrected, read_do, *run.prefix, run.taken,
+                                       run.beta, call, scale=run.scale, read_prefix=read_prefix)
+        ds = _grouped_scores(ds, call)
+    else:
+        # Only transition products remain in the query/key launch. Its score contributions reach
+        # the keys and queries directly below; never multiply a nonfinite raw score by a zero dScore.
+        heads_scored = heads if delta else heads // call.group
+        ds_type = _score_grads(call).shape(heads_scored * call.chunk)
+        ds = jnp.zeros(ds_type.shape, ds_type.dtype)
+        decay_pairs = extra.decay.T if decayed else None
     turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
-    dq, dk, dw, after, leaving, memory = _query_key(run.q, run.k, run.corrected, laid_do, dv2, run.h, dh, ds,
-                                                    *run.prefix, run.taken, run.beta, call, scale=run.scale,
-                                                    turn_loads=turn_loads, read_prefix=read_prefix)
+    dq, dk, dw, after, leaving, memory = _query_key(
+        queries, run.k, run.corrected, read_do, dv2, run.h, dh, ds, *run.prefix, run.taken, run.beta, call,
+        scale=run.scale, turn_loads=turn_loads, read_prefix=read_prefix)
+    if extra is not None:
+        dq, dk = extra.query, dk.astype(jnp.float32) + extra.key
     kept_ = Kept(run, local, dh, dv2, dh0, ds, decay_pairs, dq, dk, dw, after, leaving, memory,
                  *[None] * 7)
     chunks = call.chunks
@@ -287,8 +278,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
         if decayed and after_w is not None and decay_w is not None:
             after_w, decay_w = after_w.sum(0).reshape(heads, chunks, call.chunk), decay_w.sum(0)
     else:
-        skip_grad = laid_do if skip_do is None else _laid_read(run, skip_do)
-        dv, dbeta, dskip = _gate_back(run, call, dv2, gated, skip_grad, skip)
+        dv, dbeta, dskip = _gate_back(run, call, dv2, gated, laid_do, skip)
         dk_w, after_w, decay_w = None, 0.0, 0.0
     # Each token's decay's gradient from the launches' terms (`algebra.decay_gradient`, linear in them): the
     # query/key launch's ranges, `after` from each token to the chunk's end and `leaving` from its start to
@@ -317,7 +307,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     dk_w = None if dk_w is None else call.held.joined(dk_w)
     extra = None if dk_w is None else keyed(headed(dk_w, width))
     grads = _unlaid(run, (q, k, v, g, beta), dq, dk, dv, None if dg is None else run.unlaid(dg),
-                    run.unlaid(dbeta), dh0, starts, extra_dk=extra, wide_grads=wide_grads)
+                    run.unlaid(dbeta), dh0, starts, extra_dk=extra)
     dreads = (None if d_reads is None or reads is None
               else keyed(headed(call.held.joined(d_reads), width)).astype(reads.dtype))
     return (*_tabled_gradients(run, grads, taken), dskip, _entered_gradient(run, taken), dreads), kept_
@@ -396,8 +386,7 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
     return (*_tabled_gradients(run, grads, taken), None, _entered_gradient(run, taken), dreads), key_kept
 
 
-def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_dk=None,
-            wide_grads: bool = False) -> tuple:
+def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_dk=None) -> tuple:
     """The backward's gradients laid back as the call's operands (`operands`, `(q, k, v, g, beta)`) and in
     their dtypes: the queries' and keys' `[R, H * Dk]` a key head's (fp32, or in their dtype already,
     `_query_key_summed`), `extra_dk` `[B, T, H, Dk]` added to the keys' where given, the values'
@@ -419,7 +408,7 @@ def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_d
         dh0 = jnp.where(jnp.asarray(starts, bool)[:, 0, None, None, None], 0.0, dh0)
     dk = key_headed(dk) if extra_dk is None else key_headed(dk) + extra_dk
     formed = (key_headed(dq, read=True), dk, dv, dg, dbeta)
-    return (*(x.astype(jnp.float32 if wide_grads else source.dtype) if x is not None else None
+    return (*(x.astype(source.dtype) if x is not None else None
               for x, source in zip(formed, (q, k, v, g, beta), strict=True)), dh0)
 
 
@@ -820,7 +809,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
 @lowered_once
 def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tiles: Tiles, *,
              scale: float, memory=None, table: Table | None = None,
-             read_prefix: tuple | None = None):
+             read_prefix: tuple | None = None, read_memory=None):
     """`(dh [chunks * HV * Dk, Dv], dv [R, HV * Dv], dh0 [B * HV * Dk, Dv])`: the gradient of the memory each
     chunk leaves as `call.memories`, the corrected values' gradient in `_value_grads`' form (their own
     output's, `local`, `_local_back`'s, and the memory's, `algebra.reverse_carried`) and each row's initial
@@ -855,6 +844,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
         prefix_refs, refs = refs[:len(prefix)], refs[len(prefix):]
         read_refs, (dht_ref, seq_ref, *refs) = ((refs[:len(read_prefix)], refs[len(read_prefix):])
                                                 if read_prefix is not None else (None, refs))
+        injected, refs = (refs[0], refs[1:]) if read_memory is not None else (None, refs)
         entered_ref, refs = (refs[0], refs[1:]) if key_decays else (None, refs)
         taken = 0 if table is None else len(table.returning)
         table_refs, refs = refs[:taken], refs[taken:]
@@ -910,6 +900,9 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
 
             grad = _reverse_carried(call, slots, grad, columns, issue, prefix_refs, h, n, scale=scale,
                                     emit=stored if call.walks_values else None, read_prefix=read_refs)
+            if injected is not None:
+                grad = [part + family.tile_of(injected.at[pl.ds(memory(n, i), call.block), pl.ds(column, bv)])
+                        for i, part in enumerate(grad)]
             return grad, accumulators
 
         # The sequence walked from its last chunk: its gradient the final's where it gives one, the initial
@@ -925,7 +918,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                                         lambda role: roled(role)[1]["table"]))
 
     operands, walks = _reverse_inputs(q, k, w, do, local, prefix, dht, sequences, memory, table,
-                                      read_prefix=read_prefix)
+                                      read_prefix=read_prefix, read_memory=read_memory)
     launched = _reverse_launched(program, call, tiles, batch, sequences.shape[0], table=table,
                                  walks=walks)(*operands)
     # A forked call's stored slots' gathered gradients the walk alone reads.
@@ -933,13 +926,14 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
 
 
 def _reverse_inputs(q, k, w, do, local, prefix: tuple, dht, sequences, memory,
-                    table: Table | None, read_prefix: tuple | None = None) -> tuple[tuple, int]:
+                    table: Table | None, read_prefix: tuple | None = None, read_memory=None
+                    ) -> tuple[tuple, int]:
     """`_reverse`'s launch's operands in order, and the index among them of its walks' table (`sequences`,
     `sequence_live`'s). The keys take the place of weights without the delta rule, and the output's gradient
     that of the local one a walk forming no values' gradient reads none of: operands no step reads."""
     walked = (q, k, k if w is None else w, do, do if local is None else local, *prefix,
               *(read_prefix or ()), dht, sequences)
-    return (*walked, *(() if memory is None else (memory,)),
+    return (*walked, *(() if read_memory is None else (read_memory,)), *(() if memory is None else (memory,)),
             *(() if table is None else table.returning)), len(walked) - 1
 
 

@@ -6,7 +6,6 @@ reads kept (`kept_forward`)."""
 import contextlib
 import contextvars
 import dataclasses
-import math
 from collections.abc import Callable, Iterator
 
 import jax
@@ -17,7 +16,7 @@ from dew.nn import norms
 from dew.nn.kernels import chunked_launch, generation, recurrence, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, product
-from dew.nn.kernels.templates.recurrence import own_pairs
+from dew.nn.kernels.templates.recurrence import own_pairs, readout_range
 from dew.nn.kernels.templates.recurrence.intra import _intra, _prefix
 from dew.nn.kernels.templates.recurrence.mainloop import (
     PLANNED,
@@ -176,58 +175,6 @@ def tabled(forked: ForkedTable, width: int, columns: int) -> Table:
                  forked.held, None if forked.adds is None else forked.adds.reshape(-1).astype(jnp.int32),
                  turning)
 
-def reader_factors(scale: float, dtype, terms: int) -> tuple[float, ...]:
-    """Exact shrinking powers for a scaled read, each next band safe from FP32 dot overflow.
-
-    A normal operand below tiny/factor cannot be shrunk by factor without losing bits. Give those
-    components a smaller shift instead. Once their largest possible magnitude times the reduction
-    length is at most one, even a largest-finite FP32 partner is safe without a shift.
-    """
-    if scale == 0:
-        return (0., 1.)
-    if not abs(scale) < 1:
-        return (1.,)
-    shift = math.frexp(abs(scale))[1] - 1
-    minimum = int(jnp.finfo(dtype).minexp)
-    # The tensor-core accumulator is FP32. FP16 times FP16 always fits for these matrix widths.
-    if 2 * int(jnp.finfo(dtype).maxexp) + (terms - 1).bit_length() < 128:
-        return (1.,)
-    factors = []
-    while shift < 0:
-        factors.append(math.ldexp(1., shift))
-        shift = min(0, shift - minimum - (terms - 1).bit_length())
-    return (*factors, 1.)
-
-
-def reader_bands(x, factors, terms, apply):
-    """Apply a linear map to disjoint reader magnitudes. Return each band at its exact input power.
-
-    Do not shrink small readers just because they would still be normal: the *next* score may be
-    narrow before a large value restores it. A reader below 1/terms cannot overflow a dot with
-    a finite partner. The mask is also the transpose of selecting this band's reader coordinates.
-    """
-    def step(x, factors, first, selected):
-        factor = factors[0]
-        if factor in (0., 1.):
-            return apply(x if factor else jnp.zeros_like(x), factor, first, selected)
-        tiny = jnp.abs(x.astype(jnp.float32)) <= max(float(jnp.finfo(x.dtype).tiny) / factor, 1. / terms)
-        # Keep the multiplication normal even when the factor itself is a subnormal FP32 value.
-        half = math.ldexp(1., (math.frexp(factor)[1] - 1) // 2)
-
-        def larger(x, mask):
-            value = ((x.astype(jnp.float32) * half) * (factor / half)).astype(x.dtype)
-            return apply(value, factor, first, mask)
-
-        def with_small(_):
-            def mixed(_):
-                big = larger(jnp.where(tiny, 0, x), selected & ~tiny)
-                small = step(jnp.where(tiny, x, 0), factors[1:], False, selected & tiny)
-                return jax.tree.map(jnp.add, big, small)
-            return jax.lax.cond(jnp.any(~tiny), mixed, lambda _: step(x, factors[1:], first, selected), None)
-
-        return jax.lax.cond(jnp.any(tiny & (x != 0)), with_small, lambda _: larger(x, selected), None)
-
-    return step(x, factors, True, True)
 
 
 def exclusive_prefix(prefix: tuple, chunks: int, chunk: int) -> tuple:
@@ -327,8 +274,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                    reads=reads)
     call, tiles, out_dtype = run.call, run.tiles, run.landed
     # The skip in the launch that holds the values as given (`Call.gated_keys`); where they hold them gated,
-    factors = reader_factors(run.scale, run.dtype, max(call.width, call.chunk)) if before else (1.,)
-    split_read = len(factors) > 1
+    split_read = before and abs(run.scale) < 1
     fused = skip if call.gated_keys and not split_read else None
     epilogue, sides = None, ()
     # The epilogue normalizes a row whole across its value blocks; a chunk walked a block of rows at a time
@@ -350,24 +296,18 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     # the launch's fp32 sums.
     landed = jnp.dtype(after.read_in or jnp.float32) if after is not None else out_dtype
     read_prefix = readout_prefix(run.prefix, call)
-    def emit(reader, factor):
-        return output_launch(reader, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta,
-                             call, tiles, scale=factor, out_dtype=jnp.float32 if split_read else landed,
-                             scores=run.scores,
-                             skip=fused, normed=epilogue, sides=sides, turn_loads=turn_loads,
-                             read_prefix=read_prefix)
+    def emit():
+        return output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta,
+                             call, tiles, scale=run.scale, out_dtype=jnp.float32 if split_read else landed,
+                             scores=run.scores, skip=fused, normed=epilogue, sides=sides,
+                             turn_loads=turn_loads, read_prefix=read_prefix)
 
-    if split_read:
-        def projected(q, factor, first, selected):
-            del first, selected
-            laid = run.read_laid(zero_padded(q, 3, call.width)).reshape(call.rows, -1)
-            reader = call.read_given.split(laid)
-            return emit(reader, run.scale / factor if factor else 1.)
-
-        o = (projected(q, 1., True, True) if PLANNED.get() is not None
-             else reader_bands(q, factors, max(call.width, call.chunk), projected))
+    if not split_read or PLANNED.get() is not None:
+        o = emit()
+    elif run.scale == 0:
+        o = jnp.zeros((call.read_rows, call.heads * call.value_width), jnp.float32)
     else:
-        o = emit(run.q, run.scale)
+        o = jax.lax.cond(readout_range.needed(run), lambda: readout_range.output(run), emit)
     final = run.final
 
     def unlaid(o):
