@@ -61,9 +61,25 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
 
     label = f"{form} {activation} MLP, limit {limit}, on {generation_name}"
     apart, truth = (with_gradients(_apart(activation, limit, truth=truth)) for truth in (False, True))
-    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+    # GEMM's CPU interpreter is explicit below. The independently checked native lowering selects
+    # the packed SwiGLU kernel, which has no CUDA lowering to execute in this CPU comparison.
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic", swiglu="xla"),
           generation.routes() as routes, recomputing((), retained=(Residual.GATED_PRODUCT,))):
-        assert_as_exact(with_gradients(run_form), jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
+        full = with_gradients(run_form)
+        assert_as_exact(full, jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
+        if (form, generation_name, activation, limit) == ("wide", "sm80", "swiglu", None):
+            def frozen(function):
+                def run(rows, gate, up, down, dy):
+                    def apply(rows, down):
+                        return function(rows, gate, up, down)
+
+                    y, pull = jax.vjp(apply, rows, down)
+                    return y, pull(dy)
+
+                return jax.jit(run)
+
+            assert_as_exact(frozen(run_form), frozen(_apart(activation, limit)), _draw, label + " frozen gate/up",
+                            seeds=SEEDS, truth_fn=frozen(_apart(activation, limit, truth=True)))
     expected = {"mosaic", "xla"} if (form, generation_name, activation, limit) == (
         "wide", "sm80", "swiglu", None) else {"mosaic"}
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == expected
