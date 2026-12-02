@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import pytest
 from generation_support import COMPILES_ON_CPU, lowers
 from kernel_compile import compile_mosaic_kernels, each_build, mosaic_failures, spill_roles, spills
+from recurrence_gate_support import probed_case
 from test_recurrence_mosaic import (
     RATED,
     RESOURCE_SHAPES,
@@ -108,8 +109,11 @@ def test_a_forked_calls_walks_keep_its_table_spilling_none(target, name, trainin
 def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
     """`test_a_forked_calls_walks_keep_its_table_spilling_none`'s ladder under the CUDA `build` alone: its
     launches stepped down by that build's spills and their roles (`spills`, `spill_roles`) until none spills,
-    or a rung derives none, where the call unforked derives none either."""
+    or a rung derives none, where the call unforked derives none either. Intermediate rungs that only adjust
+    spilling launches' caps probe only those launches (`probed_case`); the settled configuration always
+    compiles the full program."""
     facts, stepped = generation.gpu_target(target), set()
+    prev_base, prev_owners = None, None
     while True:
         case, bound, tiles, unforked = forked_case(target, name, training)
         if case is not None and training:
@@ -122,11 +126,20 @@ def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
                 assert template.MOSAIC.derived(unforked, facts) is None, f"{name}: forked alone derives none"
                 assert not template.MOSAIC.eligible(bound, facts)
             return
-        found = compile_mosaic_kernels([case], target, builds=(build,))
+        probe = (probed_case(case, target, prev_owners)
+                 if prev_owners and template._base(tiles) == prev_base else None)
+        probed = probe is not None
+        found = compile_mosaic_kernels([probe if probed else case], target, builds=(build,))
         spilling = set().union(*spills(found).values())
+        if (not spilling or tiles in stepped) and probed:
+            found = compile_mosaic_kernels([case], target, builds=(build,))
+            spilling = set().union(*spills(found).values())
         if not spilling or tiles in stepped:
             break
         stepped.add(tiles)
+        prev_base = template._base(tiles)
+        prev_owners = template._owners(spilling, template.MOSAIC.launches(bound, tiles, facts,
+                                                                          backward=training))
         # The roles each spill stood in, as the build's certification states them, its ladder's steps.
         with generation.assumed(facts):
             report.refuse_launch(template.MOSAIC, bound, tiles, spilling, spill_roles(found))
