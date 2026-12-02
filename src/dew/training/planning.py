@@ -481,7 +481,7 @@ class PlanRefused(RuntimeError):
                  least: Probe | None = None):
         self.probes, self.allocators = tuple(probes), tuple(allocators)
         # The miss of the place that needs least at the finest split, where the search refused by it
-        # (`FitSearch.settled_least`): every candidate a search on more room could reach misses by as much.
+        # (`FitSearch.asked_least`): every candidate a search on more room could reach misses by as much.
         self.least = least
         # Each rung the search asked past its start, in order, with what it found there (`FitSearch.said`).
         self.asked = tuple(asked)
@@ -1049,6 +1049,10 @@ def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
     return frozenset((offset + index, 0) for index in range(len(jax.tree.leaves(candidate.micro))))
 
 
+UNSCHEDULED = "a process's start states no schedule"
+"""Why a jump reads no place (`FitSearch.jumped`) where some process's start compiled no schedule to price."""
+
+
 @dataclasses.dataclass
 class FitSearch[LossT, EffectsT]:
     """A step's search over the fit ladder: the first of the run's split candidates (`splits`) and the
@@ -1171,7 +1175,7 @@ class FitSearch[LossT, EffectsT]:
     weights each compile gathers (`Probe.weight_gathers`): a module's text read for each, which a run's own
     search spares its start."""
     least: Probe | None = None
-    """The miss of the place that needs least at the finest split (`settled_least`), where the search refused
+    """The miss of the place that needs least at the finest split (`asked_least`), where the search refused
     by it, which no place of its ladder needs less than (`PlanRefused.least`)."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline
@@ -1631,11 +1635,14 @@ class FitSearch[LossT, EffectsT]:
         is asked second (`jumped`): where the start's first miss computes no split that fits, before the
         start's finer splits (`start_walked`), else past them. Where every process's start prices no place of
         the ladder as fitting (`jumped`'s `none_fits`), the second compile is the place that needs least at
-        the finest split (`least_place`), which settles the search: its plan where it fits, the pricing read
-        short, else the search's refusal (`least`), no place needing more asked (owner, BIBLE §6: at most two
-        compiles; row 8411: a fit whose devices held the streamed step alone climbed 12 to 14 compiles to its
-        refusal). No rung is asked twice; every process asks the same."""
-        start = self.rung_now()
+        the finest split (`least_place`, `asked_least`), which settles the search: its plan where it fits, the
+        pricing read short, else the search's refusal (`least`), no place needing more asked (owner, BIBLE
+        §6: at most two compiles; row 8411: a fit whose devices held the streamed step alone climbed 12 to 24
+        compiles to its refusal). Where no schedule priced any place (`UNSCHEDULED`: a CPU's compile), that
+        place is asked second all the same: its miss refuses the search, and where it fits the climb goes on
+        for a place needing less, the place that needs least the plan where none fits. No rung is asked
+        twice; every process asks the same."""
+        start, finest = self.rung_now(), candidates[-1]
         after = functools.partial(self.after, candidates)
         split, resumed = self.start_walked(candidates, first)
         if split is not None:
@@ -1679,8 +1686,18 @@ class FitSearch[LossT, EffectsT]:
         if split is not None:
             self.said(named)
             return split
+        # Where the start prices no place as fitting, the place that needs least settles the search, its plan
+        # or its refusal; where no schedule priced any (`UNSCHEDULED`), it refuses the search where it misses,
+        # and where it fits the climb goes on for a place needing less, it the plan where none fits.
+        stacks = 1 if parting.estimate else group
         if self.jump.get("none_fits"):
-            return self.settled_least(start, 1 if parting.estimate else group, candidates, named)
+            return finest if self.asked_least(start, stacks, candidates, named) else None
+        least = None
+        if self.jump.get("why") == UNSCHEDULED:
+            if not self.asked_least(start, stacks, candidates, named):
+                return None
+            least = self.rung_now()
+            self.at(start)
         if resumed is not None:
             # On from where the start's walk stopped: its next split, down past a fit to the one after its
             # miss, as its walk would have gone on.
@@ -1728,15 +1745,18 @@ class FitSearch[LossT, EffectsT]:
                 self.said(named)
                 return split
         split = self.untried(candidates, jumped, self.fits_here)
+        if split is None and least is not None:
+            self.at(least)
+            split = finest
         self.said(named)
         return split
 
-    def settled_least(self, start: Rung, ns_group: int | None, candidates: Sequence[int],
-                      named: list[str]) -> int | None:
-        """The finest of `candidates`, where the place that needs least (`least_place`, joining the stacks
-        `ns_group` at a time) fits there, the search left at it; else None, the search refused by that
-        place's miss (`least`): no place of the ladder needs less, so every one misses by at least as much.
-        Asked once, `named` naming it (`asked`), its outcome said with the rest (`said`)."""
+    def asked_least(self, start: Rung, ns_group: int | None, candidates: Sequence[int],
+                    named: list[str]) -> bool:
+        """Whether the place that needs least (`least_place`, joining the stacks `ns_group` at a time) fits
+        at the finest of `candidates`, the search left at it; where it misses, the search's refusal is that
+        miss (`least`): no place of the ladder needs less, so every one misses by at least as much. Asked
+        once, `named` naming it (`asked`), its outcome said with the rest (`said`)."""
         least, finest = self.least_place(start, ns_group), candidates[-1]
         self.at(least)
         if least not in self.asked:
@@ -1749,10 +1769,9 @@ class FitSearch[LossT, EffectsT]:
                       and json.dumps(probe.rung, sort_keys=True) == self.rung()), None)
         fits = self.fits_here(finest) if asked is None else asked.fits
         self.said(named)
-        if fits:
-            return finest
-        self.least = self.probes[-1] if asked is None else asked
-        return None
+        if not fits:
+            self.least = self.probes[-1] if asked is None else asked
+        return fits
 
     def least_place(self, start: Rung, ns_group: int | None) -> Rung:
         """The ladder's place past `start` that needs least (`ladder`): its last remat rung at its last head
@@ -2085,12 +2104,12 @@ class FitSearch[LossT, EffectsT]:
         fitting = sorted([at, index, frees - short] for (at, index), (frees, _, short) in quotes.items())
         read = self.gather(fitting if profiles else None)
         if any(verdict is None for verdict in read):
-            self.jump = {"jumped": False, "why": "a process's start states no schedule", **missed}
+            self.jump = {"jumped": False, "why": UNSCHEDULED, **missed}
             return None
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         if not common:
             # Where every process priced its start's measured shortfall and read no place as fitting, the
-            # ladder's least is the search's one compile more (`settled_least`).
+            # ladder's least is the search's one compile more (`asked_least`).
             shorts = all(self.gather(any(self.shortfall_at(begun, split) is not None for split in profiles)))
             self.jump = {"jumped": False, "why": "no place every process reads as fitting",
                          "none_fits": shorts and not any(read), **missed}

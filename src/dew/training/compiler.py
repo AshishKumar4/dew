@@ -1163,7 +1163,7 @@ class StepCompiler[L, E]:
         candidate's room is its tightest device's; row 11712: a 4B step on two H100s at its one split, short
         by 70 GiB of 72.71 free at each of four rungs, searched them all again once its state was placed,
         1.5 h). A search refused by the place that needs least at the finest split (`PlanRefused.least`,
-        `FitSearch.settled_least`), which no candidate needs less than, measured every candidate in it: that
+        `FitSearch.asked_least`), which no candidate needs less than, measured every candidate in it: that
         miss beyond the room on some process refuses the run. Else the placed devices are searched again
         (`compile`). Every process decides together, each reading its own devices within one agreement
         (`agreed`)."""
