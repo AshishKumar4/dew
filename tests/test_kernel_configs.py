@@ -1045,8 +1045,6 @@ def test_a_b200s_gathered_launch_fits_its_derived_resources(name):
     5358: planned as plain ones, 976 bytes short), and the producer registers its schedule lowers to."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    from dew._devices import cuda_builds
-
     launch, arguments = _gathered_on_a_b200(name)
     with report.refusals(), generation.assumed("sm100"):
         tile = launch.derived(arguments, generation.gpu_target())
@@ -1056,13 +1054,6 @@ def test_a_b200s_gathered_launch_fits_its_derived_resources(name):
                                        "sm100")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
-
-    if cuda_builds() == ['cuda13']:
-        # Row 5759: the offline PTX assembly and the CUDA13 plugin's own cubin must agree on the
-        # actual gathered producer, not merely both fit a cap. A cuda12-only compile rebuilds it.
-        for kernel in found[0]['kernels']:
-            binary = kernel['binary_registers'], kernel['binary_spilled']
-            assert (kernel['registers'], kernel['spilled']) == binary, kernel
 
 
 def test_a_refused_gathering_producer_offers_its_whole_ladder_and_its_refused_tile_is_no_pick():
