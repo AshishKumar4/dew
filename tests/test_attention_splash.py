@@ -202,8 +202,10 @@ def test_mxu_query_gradients_are_zero_with_only_one_admissible_key():
 
     def pull(q, k, v, bias, dout):
         hooks = template.Hooks(score=Hook(template.Biased(None), (Side(bias, template.Kind.TILE),)))
-        _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, residuals=template.Kept.SPLIT, interpret=True)
-        return attention_mosaic.backward(q, k, v, spans, hooks, dout, residuals=tuple(saved), interpret=True).query
+        _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, residuals=template.Kept.SPLIT,
+                                            interpret=True)
+        return attention_mosaic.backward(q, k, v, spans, hooks, dout, residuals=tuple(saved),
+                                         interpret=True).query
 
     with generation.assumed("v5e", interpreted=True):
         dq = jax.jit(pull)(q, k, v, bias, jnp.where(ids[:, :, None, None] != 0, dout, 0))
