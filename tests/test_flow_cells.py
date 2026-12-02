@@ -172,6 +172,27 @@ def test_a_mosaic_cell_runs_only_where_the_device_lowers_its_generations_copies(
     assert ran == ["triton sm80", "mosaic sm90"]
     assert skipped == ["mosaic sm80"]
 
+def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower():
+    """The actual retained 32×32 sm80 cell, not a surrogate: its GPU-only fault stays in the covering,
+    its A100 prepare can enter the check, and Hopper never asks to compile that instruction-family pin."""
+    import dataclasses
+
+    import test_gpu_attention
+
+    from dew.nn.kernels import generation
+
+    cells = gpu_flow.covering(test_gpu_attention.mosaic_cells())
+    [fused] = [cell for cell in cells if getattr(cell.run, "func", None) is
+               test_gpu_attention._mma_sync_fused_32x32_backward_is_on_par_on_an_a100]
+    reached = []
+    cell = dataclasses.replace(fused, run=lambda: reached.append(generation.device_generation()))
+    with generation.assumed("sm80"):
+        run_cells([cell])
+    with generation.assumed("sm90"), pytest.raises(pytest.skip.Exception):
+        run_cells([cell])
+    assert reached == ["sm80"]
+
+
 
 def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fault():
     """A class's covering (`gpu_flow.covering`) keeps each cell named for a GPU-only fault, and of the rest
