@@ -20,8 +20,15 @@ from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, product, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
-from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, prepared, readout_prefix
+from dew.nn.kernels.templates.recurrence.chunk_forward import (
+    ForkedTable,
+    prepared,
+    reader_factors,
+    readout_prefix,
+    scaled_read,
+)
 from dew.nn.kernels.templates.recurrence.mainloop import (
+    PLANNED,
     Call,
     Held,
     Operand,
@@ -156,7 +163,23 @@ def _scatter_after(after: jax.Array, call: Call) -> jax.Array:
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
     """The fast backward's gradients (`kept_backward`'s first)."""
-    return kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)[0]
+    scale = options.get('scale')
+    scale = k.shape[-1] ** -.5 if scale is None else scale
+    factors = reader_factors(scale, do.dtype, max(q.shape[1], v.shape[-1], q.shape[-1])) if options.get(
+        'before') else (1.,)
+    if len(factors) == 1:
+        return kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)[0]
+
+    def pull(reader, factor, first):
+        # Only the output read is scaled. The final state and the skip have their own cotangents.
+        skip_do = (do if first else jnp.zeros_like(do)) if options.get('skip') is not None else None
+        return kept_backward(q, k, v, g, beta, h0, reader, dfinal if first else jnp.zeros_like(dfinal),
+                             **{**options, 'scale': factor}, skip_do=skip_do, wide_grads=True)[0]
+
+    result = (pull(do, scale, True) if PLANNED.get() is not None else scaled_read(do, scale, factors, pull))
+    return tuple(x.astype(source.dtype) if x is not None and source is not None else x
+                 for x, source in zip(result, (q, k, v, g, beta, h0, options.get('skip'), None,
+                                               options.get('reads')), strict=True))
 
 
 def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None, firsts=None,
@@ -167,7 +190,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                   unit_pairs: bool = False, decay_bound: float | None = None, ranged: bool = False,
                   skip=None, forked: ForkedTable | None = None,
                   reads=None, decayed: bool = True,
-                  readout_stride: int = 1) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
+                  readout_stride: int = 1, skip_do=None, wide_grads: bool = False
+                  ) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
     """The fast backward of the gated delta rule, a decay a head (`forward`'s, `g` `[B, T, HV]`), in a 16-bit
     call, or of a call without it whose form it takes (`fast_backward_form`): `(dq, dk, dv, dg, dbeta, dh0,
     dskip, dentries, dreads)` for `do`, `dfinal`, fla's DAG through the algebra's backward tile functions
@@ -204,7 +228,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     # Without the delta rule the launch forming the values' gradient gates them where their columns are the
     # call's own: padded, a padded copy's gate took 0.115 ms of Nemotron-H 4B's SSD training on an H100 where
     # XLA's took 0.119; unpadded, 0.038 against XLA's 0.137 (30B; window-h100-c70aaa8-b8109ee).
-    gates = not delta and run.value_width == columns
+    gates = not delta and run.value_width == columns and skip_do is None
     rp = {"read_prefix": read_prefix}
     if call.walks_values:
         local = _local_back(run.q, run.k, laid_do, *run.prefix, run.taken, call, scale=run.scale, **rp)
@@ -245,7 +269,9 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
         if decayed and after_w is not None and decay_w is not None:
             after_w, decay_w = after_w.sum(0).reshape(heads, chunks, call.chunk), decay_w.sum(0)
     else:
-        dv, dbeta, dskip = _gate_back(run, call, dv2, gated, laid_do, skip)
+        skip_gradient = (laid_do if skip_do is None else call.given.split(
+            run.laid(zero_padded(skip_do, 3, columns)).reshape(rows, -1)))
+        dv, dbeta, dskip = _gate_back(run, call, dv2, gated, skip_gradient, skip)
         dk_w, after_w, decay_w = None, 0.0, 0.0
     # Each token's decay's gradient from the launches' terms (`algebra.decay_gradient`, linear in them): the
     # query/key launch's ranges, `after` from each token to the chunk's end and `leaving` from its start to
@@ -274,7 +300,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     dk_w = None if dk_w is None else call.held.joined(dk_w)
     extra = None if dk_w is None else keyed(headed(dk_w, width))
     grads = _unlaid(run, (q, k, v, g, beta), dq, dk, dv, None if dg is None else run.unlaid(dg),
-                    run.unlaid(dbeta), dh0, starts, extra_dk=extra)
+                    run.unlaid(dbeta), dh0, starts, extra_dk=extra, wide_grads=wide_grads)
     dreads = (None if d_reads is None or reads is None
               else keyed(headed(call.held.joined(d_reads), width)).astype(reads.dtype))
     return (*_tabled_gradients(run, grads, taken), dskip, _entered_gradient(run, taken), dreads), kept_
@@ -346,7 +372,8 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
     return (*_tabled_gradients(run, grads, taken), None, _entered_gradient(run, taken), dreads), key_kept
 
 
-def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_dk=None) -> tuple:
+def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_dk=None,
+            wide_grads: bool = False) -> tuple:
     """The backward's gradients laid back as the call's operands (`operands`, `(q, k, v, g, beta)`) and in
     their dtypes: the queries' and keys' `[R, H * Dk]` a key head's (fp32, or in their dtype already,
     `_query_key_summed`), `extra_dk` `[B, T, H, Dk]` added to the keys' where given, the values'
@@ -367,8 +394,9 @@ def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_d
     if starts is not None:
         dh0 = jnp.where(jnp.asarray(starts, bool)[:, 0, None, None, None], 0.0, dh0)
     dk = key_headed(dk) if extra_dk is None else key_headed(dk) + extra_dk
-    return (key_headed(dq, read=True).astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype),
-            None if dg is None else dg.astype(g.dtype), dbeta.astype(beta.dtype), dh0)
+    formed = (key_headed(dq, read=True), dk, dv, dg, dbeta)
+    return (*(x.astype(jnp.float32 if wide_grads else source.dtype) if x is not None else None
+              for x, source in zip(formed, (q, k, v, g, beta), strict=True)), dh0)
 
 
 # The fast backward of a decay a head under the delta rule (fla's DAG through the algebra's backward tile
