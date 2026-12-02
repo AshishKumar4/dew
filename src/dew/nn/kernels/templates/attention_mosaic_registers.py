@@ -9,7 +9,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from jax.core import ShapedArray
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import mosaic, resources, swizzling
@@ -481,22 +480,13 @@ class ForwardRegisters:
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
                        kinds: tuple[Kind, ...], dtypes: tuple[str, ...]) -> int:
     """The registers a consumer's query prologue holds before its walk
-    (`attention_mosaic_forward._prologued`): every tile its traced program makes at a query tile of
-    `block_q` rows `width` wide in `dtype`, the tile it reads and its parameters' among them, priced live at
-    once, its program's order being ptxas's (a light prologue's live tiles alone priced the 4B call's
-    inference forward's natural rewalk within a B200 consumer's 240 registers, which spilled 48 bytes,
-    et-a6-h; Qwen3's QK-norm and RoPE at 64 x 256 held more at every config, et-a6-d). Its peak
-    overlapping tiles alone held a bf16-weighted prologue in an H100's consumers whose layouts Mosaic GPU
-    cannot infer (train 1591)."""
+    (`attention_mosaic_forward._prologued`): the peak overlapping tiles of `block_q` rows, each at the
+    width and dtype of its own value, including the positions and the prologue's parameters."""
     params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else (block_q, width), kept)
               for kind, kept in zip(kinds, dtypes, strict=True)]
     closed = jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
                                   jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
-    values = [var.aval for var in (*closed.jaxpr.invars,
-                                   *(var for equation in closed.jaxpr.eqns for var in equation.outvars))]
-    tiles = [(aval.shape[0], aval.shape[1], aval.dtype) for aval in values
-             if isinstance(aval, ShapedArray) and len(aval.shape) == 2 and aval.shape[0] == block_q]
-    return resources.live_registers(family, [], tiles)
+    return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None)))
 
 
 DQ_ROWS = 7
