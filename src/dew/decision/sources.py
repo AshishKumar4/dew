@@ -49,6 +49,13 @@ def head_axes(head: nn.Module, backbone: Pretrained) -> dict[tuple[str, ...], tu
                       .initialize_head(key, variables, jnp.zeros((1, 1), jnp.int32)), shapes)
 
 
+def initialized_head(head: nn.Module, backbone: Pretrained) -> Variables:
+    """A release's readout drawn over its backbone (`DecisionModel.initialize_head`), the variables a reader
+    whose stored tensors fill part of them starts from (`HeadComponent.initialize`)."""
+    return DecisionModel(backbone.model, from_record(Head, head)).initialize_head(
+        jax.random.key(0), backbone.variables, jnp.zeros((1, 1), jnp.int32))
+
+
 @dataclasses.dataclass(frozen=True)
 class DecisionHeadSource(HeadComponent):
     """The head constructor reads the native backbone's output width and compute dtype."""
