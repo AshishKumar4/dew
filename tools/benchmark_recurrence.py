@@ -223,7 +223,7 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
     """An SSD shape's inputs, template, hand kernels, refusals and cotangents (`jax_parts`)."""
     import jax.numpy as jnp
 
-    from dew.nn.kernels import generation, mamba_ssd
+    from dew.nn.kernels import mamba_ssd
     from dew.nn.kernels.recurrence_chunk import SCAN, Chunk, chunk, scan_case
     from dew.nn.mixers.mamba2 import SSD
 
@@ -238,9 +238,10 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
         return out, jnp.swapaxes(final, -1, -2)
 
     def hand(x, dt, A, B, C, D):
-        # The port's fp32 output rounded to x's dtype, the layer's boundary on its route.
-        out, final = mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, None, shape.chunk,
-                                        not generation.triton_runs())
+        # The port's fp32 output rounded to x's dtype, the layer's boundary on its route (`SCAN` skips
+        # non-CUDA targets through `refusals` below).
+        interpret = False
+        out, final = mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, None, shape.chunk, interpret)
         return out.astype(x.dtype), final
 
     # What the kernels take, whatever this GPU's row prefers.
