@@ -208,6 +208,53 @@ def test_the_recurrence_decode_cells_covering_keeps_both_its_idle_row_checks():
             "the decode kernel's drawing rows step beside idle ones as with none"} <= kept
 
 
+def test_port_training_draws_jit_init_without_leaking_buffers_and_split_families():
+    """`test_gpu_recurrence._port_draw` traces under `_first_draws` without `ConcreteDraws`, retains zero
+    cyclic-ref JAX buffers across seeds when Python GC is disabled (eager `layer.init` leaked ~291 MiB/seed
+    into GC, OOMing A100's 6.98 GiB lane on KDA, row 14212), and `FAMILIES` splits GDN, KDA, fla-port, and
+    decode while preserving `gpu_flow.covering`'s exact cell set."""
+    import gc
+    import warnings
+
+    import jax
+    import test_gpu_recurrence
+    from arm_store import ConcreteDraws, _first_draws
+
+    for make in (test_gpu_recurrence.gated_delta_net, test_gpu_recurrence.kimi_delta_attention):
+        draw = test_gpu_recurrence._port_draw(make())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ConcreteDraws)
+            firsts = _first_draws(draw, [0, 1], make.__name__)
+        assert not [w for w in caught if issubclass(w.category, ConcreteDraws)], caught
+        assert len(firsts) == 1
+        del firsts
+        gc.collect()
+        baseline = len(jax.live_arrays())
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for seed in (0, 1):
+                drawn = draw(seed)
+                jax.block_until_ready(drawn)
+                del drawn
+            retained = len(jax.live_arrays()) - baseline
+        finally:
+            if was_enabled:
+                gc.enable()
+            gc.collect()
+        assert retained == 0, f"{make.__name__} retained {retained} JAX arrays without GC"
+
+    split_names = ("port training: gdn", "port training: kda", "port against fla", "decode")
+    assert all(name in test_gpu_recurrence.FAMILIES for name in split_names)
+    split_kept = set().union(*(
+        {cell.label for cell in gpu_flow.covering(test_gpu_recurrence.FAMILIES[name]())}
+        for name in split_names
+    ))
+    combined_kept = {cell.label for cell in gpu_flow.covering([*test_gpu_recurrence.port_training_cells(),
+                                                               *test_gpu_recurrence.decode_cells()])}
+    assert split_kept == combined_kept
+
+
 def test_the_model_widths_recurrence_cells_programs_fit_a_part_of_an_a100(tmp_path, monkeypatch):
     """The gated delta net's GPU cell at Qwen3.5-27B's widths (tests/recurrence_matrix.py's
     `a_gated_delta_nets_training_step_at_a_models_widths_is_on_par`) prepared as an A100 part prepares it
