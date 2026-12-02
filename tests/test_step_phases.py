@@ -1177,13 +1177,16 @@ def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():
     assert kept[PHASE] == Phase(0) and whole[PHASE] == Phase(1)
 
 
-def committed_phases(first: int = 10**6, second: int = 10**6 + 1):
+def committed_phases(first: int = 10**6, second: int = 10**6 + 1, *, elastic: bool = False):
     """Three phases on the committed-token clock sharing `SHARED`, read each on its own stream (`StepPhases`):
     the first with another corpus, its draws shuffled within windows of six after the mix, to `first`
-    committed tokens; the second with a third corpus, to `second`; the last with a fourth, on."""
+    committed tokens; the second with a third corpus, to `second`; the last with a fourth, on; each read
+    elastically where asked (`Pipeline.elastic`)."""
     opening = mix([SHARED, member(2, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
     middle = mix([SHARED, member(5, endless=True)], weights=(0.5, 0.5))
     closing = mix([SHARED, member(3, endless=True)], weights=(0.25, 0.75))
+    if elastic:
+        opening, middle, closing = opening.elastic(), middle.elastic(), closing.elastic()
     return phases(DataPhase(opening.batch(tokens=128), Committed(first)),
                   DataPhase(middle.batch(tokens=128), Committed(second)), DataPhase(closing.batch(tokens=64)))
 
@@ -1230,6 +1233,11 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
         earlier = compile(committed_phases(first=10**5, second=10**5 + 1), read="indexed", loading=READ)
         with own_streams(earlier, share) as before_its_end:
             before_its_end.set_state(place)
+        # No reader's position inside a phase it has read: damaged, whatever its plan.
+        inside = json.loads(place)
+        inside[STEP_PHASES]["position"] = None
+        with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
+            damaged.set_state(json.dumps(inside).encode())
     trained = sorted(itertools.chain(*held))
     assert len(trained) == len(set(trained))
     if shares == 1:
@@ -1320,3 +1328,21 @@ def test_phases_read_per_share_around_one_in_one_order_resume_on_their_own_share
         assert "refused" not in report, report.get("refused")
         assert report["head"] + report["rest"] == report["whole"]
         assert report["one process"] == ["topology"]
+
+
+@pytest.mark.parametrize("elastic", [False, True], ids=["per share", "elastic"])
+def test_phases_on_the_token_clock_saved_at_a_boundary_resume_on_another_process_count_where_elastic(
+        tmp_path, elastic):
+    """Two processes reading phases on the committed-token clock, ended at the step whose commit reaches the
+    first's and the second's tokens and saved there, the third read nothing of: read back as a checkpoint
+    reads it, each process's share resumes its own, and a share of one process resumes it where every phase
+    read elastically, reading on in the third phase, and is refused it as another topology where the first
+    was read per share (`phase_positions_worker.boundary_positions`)."""
+    import phase_positions_worker
+    from process_support import run_pool
+
+    mode = "elastic_boundary_positions" if elastic else "boundary_positions"
+    reports = run_pool(mode, tmp_path / "pool", 2, script=Path(phase_positions_worker.__file__))
+    for report in reports:
+        assert report["own"]
+        assert report["one process"] == ([2, 2] if elastic else ["topology"])
