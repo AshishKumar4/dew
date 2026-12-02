@@ -38,12 +38,19 @@ from jax._src.pallas.triton import core as triton_core
 from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
-from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches, multiprocessor
-from dew.nn.kernels.templates import inline_work, liveness, provenance, ranges, report, resources
+from dew.nn.kernels.templates import (
+    inline_work,
+    liveness,
+    provenance,
+    ranges,
+    report,
+    resources,
+    transfer_work,
+)
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -106,7 +113,8 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
               for at, var in enumerate(body.invars)]
     kernel = forms in _KERNEL_FORMS.values()
     architecture = generation.lowering_architecture() if kernel else None
-    shared = _Shared(forms, _Arrivals(), layouts(body) if kernel else {}, issued, cluster,
+    root = layouts(body) if kernel else provenance.Layouts()
+    shared = _Shared(forms, _Arrivals(), issued, cluster,
                      congruent=provenance.congruences(body) if kernel else {},
                      indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset(),
                      control=None if architecture is None else architecture.control)
@@ -118,7 +126,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     def counted() -> list[Role]:
         roles = []
         for place in places:
-            counting = _Counting(place, shared)
+            counting = _Counting(place, shared, root)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
                               counting.peak, streamed=counting.streamed, proven=tuple(counting.proven)))
@@ -208,16 +216,15 @@ class _Arrivals:
 @dataclasses.dataclass(frozen=True)
 class _Shared:
     """What every count of one body shares (`emitted`, each warpgroup's and each region's within it): its
-    special functions' forms (`forms_of`), what lands on its barriers (`_Arrivals`), its values' register
-    layouts (`layouts`) and its integers' residues (`congruent`), the share of a walk's steps whose
+    special functions' forms (`forms_of`), what lands on its barriers (`_Arrivals`), its integers'
+    residues (`congruent`), the share of a walk's steps whose
     consumer's share issues its products (`Stated.issued`'s, `_Counting.cond`), each expanded equation's
     expansion as first traced (`_Counting.expanded`), the buffers its accesses take (`Emitted.touched`),
     and the cluster its program is (each axis's CTAs, `emitted`'s: a multicast load's sharers,
-    `_multicast`)."""
+    `transfer_work.multicast`)."""
 
     forms: Mapping | None
     arrivals: _Arrivals
-    laid: Mapping
     issued: float = 1.0
     cluster: Mapping[str, int] = MappingProxyType({})
     congruent: Mapping = MappingProxyType({})
@@ -415,7 +422,7 @@ both (`_Counting.run`; row 14187: a forward's scores and their reshard read as t
 
 _CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p,
                        gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p,
-                       gpu.commit_smem_p})
+                       gpu.commit_smem_p, gpu.commit_group_p, gpu.wait_smem_to_gmem_p})
 """Synchronization that moves and computes nothing whose lowering issues instructions its architecture states
 (`Control`, `_Counting.controlled`): its waits, arrivals, product waits and accumulator reads and stores, and
 fences of shared memory."""
@@ -712,21 +719,6 @@ def _copied(equation) -> int:
     return resources.stored_bytes(shaped.shape, shaped.dtype)
 
 
-def _multicast(equation, cluster: Mapping[str, int]) -> int:
-    """The CTAs a copy into shared memory is multicast among: a collective load not partitioned (a ring's
-    `multicast`, or one its leader tracks replicated), each CTA along its `collective_axes` loading its share
-    of the block into every one's shared memory, as Mosaic GPU's launch context splits it
-    (`LaunchContext._prepare_tma`), along the axes a count's `cluster` holds; 1 for any other copy (a
-    partitioned one's destination each CTA's own part; the review of K01-88: a replicated one is
-    multicast)."""
-    params = equation.params
-    if (equation.primitive is not gpu.copy_gmem_to_smem_p
-            or isinstance(params.get("leader_tracked"), CopyPartition.PARTITIONED)):
-        return 1
-    axes = params.get("collective_axes") or ()
-    return math.prod(cluster.get(axis, 1) for axis in ((axes,) if isinstance(axes, str) else axes))
-
-
 def _smem_to_tmem_bytes(equation) -> int:
     """A copy into tensor memory's shared-memory read bytes (`_TO_TENSOR_MEMORY`): its SMEM source's, as its
     transforms slice it (`smem_tree` leaves after `(smem_ref, tmem_ref)`, rows 9106, 9476)."""
@@ -784,10 +776,11 @@ class _Counting:
     (`walks`), each scalar its indices' arithmetic decides held concretely; within `loops` loops where it
     starts (a conditional's branch, `cond`); what every count of its body shares `shared`'s (`_Shared`)."""
 
-    def __init__(self, places: Mapping[Hashable, int], shared: _Shared, *, loops: int = 0,
+    def __init__(self, places: Mapping[Hashable, int], shared: _Shared, scope: provenance.Layouts, *,
+                 loops: int = 0,
                  lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
                  guaranteed: bool = True, issuing: bool | None = None, around: int = 0):
-        self.places, self.shared = places, shared
+        self.places, self.shared, self.scope = places, shared, scope
         # The registers a thread holds around the equation being counted: its enclosing bodies' values live
         # at it, its operands among them, held through the bodies it runs (`run`); the most it held at once
         # (`peak`); and how many of the next body's last inputs it allocates (`allocated`, a scope's refs),
@@ -870,16 +863,6 @@ class _Counting:
             committed = Chain(products=len(self.issued), columns=sum(self.issued))
             self.landing[barrier(0)] = self.landing.get(barrier(0), Chain()).then(committed)
             self.issued = []
-        elif primitive is gpu.copy_gmem_to_smem_p and equation.params.get("has_barrier"):
-            depth, size = _ring_depth(equation.invars[2]), _copied(equation)
-            copied = (Chain(copies=1, copy_bytes=size, stages=depth) if depth > 1
-                      else Chain(whole_copies=1, whole_copy_bytes=size))
-            self.landing[barrier(2)] = self.landing.get(barrier(2), Chain()).then(copied)
-            params = equation.params
-            start = (3 + params["src_transforms_treedef"].num_leaves
-                     + params["dst_transforms_treedef"].num_leaves)
-            named = _slot(equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
-            self.slots.setdefault(barrier(2), set()).add(named)
         elif primitive is gpu.barrier_arrive_and_wait_p:
             # A named hardware barrier's rendezvous (`plgpu.CtaBarrier`): every arriving warpgroup's work
             # before it, one barrier in the chain.
@@ -945,9 +928,9 @@ class _Counting:
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
                 for atom in equation.invars if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
-        words = functools.partial(liveness.words, laid=self.shared.laid, threads=self.threads,
+        words = functools.partial(liveness.words, laid=self.scope, threads=self.threads,
                                   indexed=self.shared.indexed)
-        around = self.around
+        around, enclosing = self.around, self.scope
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
         # `owned`): its other inputs are its caller's, held there, which no reading of them here frees.
         kept = {variable for variable in own if variable in last}
@@ -979,9 +962,12 @@ class _Counting:
             freed = dying - views.backing(dying, last, at)
             self.handing, handed_words = self.handed(equation, freed, owner, words)
             self.around = around + holding - handed_words
+            if enclosing.regions:
+                self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
                 outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
             finally:
+                self.scope = enclosing
                 self.sites.pop()
                 self.around, self.handing, self.handed_constants = around, (), ()
             # Its outputs but aliases' and a store's old value no equation reads, whose load the lowering
@@ -994,7 +980,7 @@ class _Counting:
             # them in place (`_in_place`).
             self.peak = max(self.peak, around + holding + made - handed_words
                             - _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
-                                        self.shared.laid))
+                                        self.scope))
             made_here = {variable for variable in equation.outvars
                          if last.get(variable, -1) > at and variable not in root and variable not in views}
             made_here |= views.released(dying, last, at)
@@ -1038,7 +1024,7 @@ class _Counting:
     def computed(self, equation) -> Work:
         """An arithmetic equation's work (`operation_work`), a reduction's beside it its exchange across the
         lanes its operand's layout spreads it over where its provenance names that layout (`_butterfly`)."""
-        layout = self.shared.laid.get(equation.invars[0]) if equation.primitive in _REDUCTIONS else None
+        layout = self.scope.get(equation.invars[0]) if equation.primitive in _REDUCTIONS else None
         if isinstance(layout, fragments.TiledLayout):
             reduced = _laid_reduction(layout, equation.invars[0].aval, equation.params["axes"], self.threads,
                                       equation.primitive, generation.lowering_capability())
@@ -1124,7 +1110,7 @@ class _Counting:
             acc, lhs = equation.invars[0].aval, equation.invars[1].aval
             self.add(_tensor(lhs.dtype, 2 * acc.shape[0] * acc.shape[1] * lhs.shape[1]))
         elif primitive in _COPIES:
-            self.add(self.copy(equation, values) + self.controlled(equation))
+            self.add(self.copy(equation, values))
         elif primitive in _TO_TENSOR_MEMORY:
             self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
         elif primitive is tpu.dma_start_p:
@@ -1168,7 +1154,7 @@ class _Counting:
         `_Shared.control`), every warp of the role issuing them (`Work.control`): a barrier wait's, its
         ring slot's turn beside it where a walk's counter picks the slot (`picked`); an arrival's; a
         warpgroup product's wait's or its accumulator's read's; a call's (`_called`) or its accumulator's
-        store's; a TMA copy's, a load's or a store's; a fence of shared memory's writes. None where the
+        store's; a store group's commit or wait; a fence of shared memory's writes. None where the
         architecture states no lowering, or for another primitive."""
         control, primitive = self.shared.control, equation.primitive
         if control is None:
@@ -1183,8 +1169,10 @@ class _Counting:
             issued = control.product
         elif primitive is gpu.wgmma_ref_p:
             issued = control.product + _called(equation, control, self.picked)
-        elif primitive in _COPIES:
-            issued = control.copy
+        elif primitive is gpu.commit_group_p:
+            issued = 1  # One UTMACMDFLUSH for the outstanding group, independent of its stores.
+        elif primitive is gpu.wait_smem_to_gmem_p:
+            issued = 2  # await_async_copy: wait_group (DEPBAR), then the issuing role's sync.
         elif primitive is gpu.commit_smem_p:
             issued = control.commit
         else:
@@ -1217,7 +1205,7 @@ class _Counting:
         if ref.memory_space == gpu_core.SMEM:
             return Work(shared_bytes=_bytes(value))
         _, atoms, _ = params["args_tree"].unflatten(list(zip(equation.invars, values, strict=True)))
-        layout = self.shared.laid.get(equation.invars[-1])
+        layout = self.scope.get(equation.invars[-1])
         view = _view(ref, atoms, self.residue)
         if layout is None or view is None:
             raise Unpriced(f"an atomic update of a {value.str_short()} into a view {transforms} of a "
@@ -1252,14 +1240,29 @@ class _Counting:
         into shared memory where every path its data may take reads them, as its source's
         (`Work.device_reads`): a copy its own predicate guards reads where the predicate holds, surely where
         it is known true."""
-        skipped = programs.integral_scalar(values[-1]) and not values[-1]
-        if equation.params.get("has_user_predicate") and skipped:
+        skipped = bool(equation.params.get("has_user_predicate") and programs.integral_scalar(values[-1])
+                       and not values[-1])
+        sharers = transfer_work.multicast(equation, self.shared.cluster)
+        control = self.shared.control
+        issue = (transfer_work.issued(equation, control, sharers, skipped=skipped) * self.threads
+                 if control is not None else 0.0)
+        if skipped:
             # A copy its predicate is known to skip moves nothing (the review of K01-90: a disabled TMA
-            # reduction priced).
-            return Work()
+            # reduction priced). An implicitly committed store still closes its group.
+            return Work(control=issue)
         copied = _copied(equation)
-        # A load a cluster's CTAs multicast its share of to each other (`_multicast`) moves its share alone.
-        moved = copied / _multicast(equation, self.shared.cluster)
+        params = equation.params
+        if equation.primitive is gpu.copy_gmem_to_smem_p and params["has_barrier"]:
+            depth = _ring_depth(equation.invars[2])
+            landed = (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
+                      else Chain(whole_copies=1, whole_copy_bytes=copied))
+            barrier = values[2] if isinstance(values[2], _Barrier) else equation.invars[2]
+            self.landing[barrier] = self.landing.get(barrier, Chain()).then(landed)
+            start = (3 + params["src_transforms_treedef"].num_leaves
+                     + params["dst_transforms_treedef"].num_leaves)
+            named = _slot(equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
+            self.slots.setdefault(barrier, set()).add(named)
+        moved = copied / sharers
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
         named = isinstance(values[0], _Buffer)
@@ -1267,7 +1270,7 @@ class _Counting:
         # A store reducing into its destination (a TMA reduction) takes L2's reduction input whole sectors
         # at a time (`Work.bulk_reductions`, row 14290).
         reduced = copied if equation.params.get("reduction_op") is not None else 0.0
-        return Work(device_bytes=moved, shared_bytes=copied, bulk_reductions=reduced,
+        return Work(control=issue, device_bytes=moved, shared_bytes=copied, bulk_reductions=reduced,
                     device_reads=(0.0,) * values[0].at + (moved,) if reads else ())
 
     def marked(self, params, values: list, given: list[bool]) -> list:
@@ -1342,8 +1345,9 @@ class _Counting:
                 counter, start, stop, bound = ranged
                 inputs[len(consts) + counter] = ranges.Place(at, start, stop, parity, consulted=consulted)
                 inputs[len(consts) + bound] = stop
-            trial = _Counting(self.places, self.shared, loops=len(self.loops) + 1, lanes=self.lanes,
-                              hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
+            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops) + 1,
+                              lanes=self.lanes, hoisted=self.hoisted, sites=self.sites,
+                              guaranteed=self.guaranteed,
                               issuing=self.issuing, around=self.around)
             trial.handing = handing
             trial.run(body, inputs, static=static)
@@ -1357,7 +1361,7 @@ class _Counting:
 
         # Its condition's accesses (a condition reading a buffer, `Emitted.touched`), its work none of a
         # trip's counted.
-        _Counting(self.places, self.shared, lanes=self.lanes, sites=self.sites,
+        _Counting(self.places, self.shared, self.scope, lanes=self.lanes, sites=self.sites,
                   issuing=self.issuing).run(params["cond_jaxpr"],
                                             [*held[:params["cond_nconsts"]], *([None] * carry)])
         # A trip whose count read nothing of its place (`ranges.Place.consulted`) is every trip: its count
@@ -1454,7 +1458,7 @@ class _Counting:
                     for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
-            counted = _Counting({**self.places, name: warp}, self.shared, loops=len(self.loops),
+            counted = _Counting({**self.places, name: warp}, self.shared, self.scope, loops=len(self.loops),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
                                 guaranteed=self.guaranteed, issuing=self.issuing, around=self.around)
@@ -1500,9 +1504,14 @@ class _Counting:
         self.loops.append(_Loop())
         # Its carry its own registers every trip (`handed`).
         handing = self.handing
-        for _ in range(length):
+        scope = self.scope
+        trips = scope.trips
+        for at in range(length):
+            if trips:
+                self.scope = trips[min(at, len(trips) - 1)]
             self.handing = handing
             carried = self.run(body, [*consts, *carried, *([None] * len(xs))], static=static)[:len(carried)]
+        self.scope = scope
         if (control := self.shared.control) is not None and not provenance.unrolled(params):
             # Its back edges, a trip's branch each of its rolled trips (`Control.trip`): `unroll` trips a
             # rolled one, none where it unrolls whole.
@@ -1632,7 +1641,7 @@ class _Counting:
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
             # An arm of a share's issue holds whether it issues (the idle arm first).
-            trial = _Counting(self.places, self.shared, loops=len(self.loops), lanes=self.lanes,
+            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops), lanes=self.lanes,
                               hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
                               issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around)
             trial.run(branch, operands, static=given[1:])
@@ -1860,7 +1869,7 @@ def _software_division(operands: tuple, target: generation.GpuTarget, forms: str
     return counted.fixed + sum(counted.walks, Work())
 
 
-def layouts(jaxpr) -> dict:
+def layouts(jaxpr) -> provenance.Layouts:
     """Each array value of a Mosaic GPU kernel's body whose register layout its provenance names
     (`provenance.layouts`), its elementwise operations and reductions the count's."""
     return provenance.layouts(jaxpr, _ELEMENTWISE, _REDUCTIONS)
