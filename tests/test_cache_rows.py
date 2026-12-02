@@ -219,9 +219,9 @@ def test_a_regrouped_step_is_its_reindex_and_advance_exactly(kind):
     traced, depth = [], [0]
 
     def counted(next_fun, args, kwargs, context):
-        # The model's own call, its path the root's, outermost (its methods calling each other aside, and
-        # its setup, which every call runs).
-        outer = not context.module.path and context.method_name != "setup"
+        # The model's own call (its entry methods, `__call__` or `states_and_logits`), its path the root's,
+        # outermost: its other methods (its setup, what it asks of its stack) aside.
+        outer = not context.module.path and context.method_name in ("__call__", "states_and_logits")
         if outer and not depth[0]:
             traced.append(context.method_name)
         depth[0] += outer
