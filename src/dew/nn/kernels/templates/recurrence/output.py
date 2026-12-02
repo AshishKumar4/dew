@@ -369,8 +369,7 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
                     functools.partial(tile, "queries", call.given, r),
                     functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
                     Issuer(call), laid=columns_of(b), column_scale=gated,
-                    apart=call.apart, behind=(r - b) * pair), staged[triangle(r, b)])
-
+                    apart=call.apart, behind=(r - b) * pair, strict=call.before), staged[triangle(r, b)])
     issue = Issuer(call)
     for r in range(blocks):
         gate, low = rows_of(r)
@@ -385,7 +384,7 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
 @building(lambda launch: ("recurrence_output",))
 def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, tiles: Tiles, *, scale: float,
                   out_dtype, scores=None, skip=None, normed: Normed | None = None, sides: tuple = (),
-                  turn_loads=None):
+                  turn_loads=None, read_prefix: tuple | None = None):
     """Each chunk's output `[R, HV * Dv]` in `out_dtype`, a program a chunk and value head and a step each
     value block, under the decay's `prefix` (`chunk_forward._Run`'s): under a decay a head its own pairs'
     scores taken once, at the first step, and staged for every block's (`algebra.chunk_scores`,
@@ -402,10 +401,10 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     width, value_width, bv = call.width, call.value_width, tiles.output_block
     held, memories, family = dataclasses.replace(call.held, rows=call.rows), call.entered, call.family
     steps = value_width // bv
-    # A decay a head's prefix read as a row's vectors and as a column's, each from its own operand; a key
-    # dimension's a key block at a time (`_gated_queries`).
-    prefixes = prefix if call.per_key else (*prefix, *prefix)
-
+    # A decay a head's prefix read as a row's vectors (`read_prefix` for `reads='before'`) and as a column's,
+    # each from its own operand; a key dimension's a key block at a time (`_gated_queries`).
+    row_prefix = prefix if read_prefix is None else read_prefix
+    prefixes = prefix if call.per_key else (*row_prefix, *prefix)
     def program(at, q_ref, k_ref, h_ref, v_ref, *refs, streams, staging, landing):
         prefix_refs, (_taken_ref, beta_ref, *refs) = refs[:len(prefixes)], refs[len(prefixes):]
         loads_ref, refs = (refs[0], refs[1:]) if turn_loads is not None else (None, refs)

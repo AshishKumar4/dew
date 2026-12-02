@@ -453,6 +453,9 @@ class Call:
     weighs them apart), zero where the readout reads the whole state: its scores and their gradient keep the
     pairs of later groups alone (`algebra.chunk_scores`', `local_gradient`'s and `scores_gradient`'s
     `apart`), a decay a head without the delta rule."""
+    before: bool = False
+    """Whether the readout reads the state entering each token (`recurrence.Hooks.reads` 'before'): query
+    rows take the chunk's exclusive prefix (`chunk_forward.exclusive_prefix`) and strictly lower scores."""
     producers: resources.Producers = dataclasses.field(default_factory=resources.Producers)
     """Its tiles' (`Tiles.producers`)."""
     residents: resources.Residents = dataclasses.field(default_factory=resources.Residents)

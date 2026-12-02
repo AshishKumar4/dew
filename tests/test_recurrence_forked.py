@@ -1,7 +1,7 @@
 """A forked call's walk (`recurrence_forked.forked_steps`, `Chunk.loads`) at the documents' bound its table
-gives: the walk the same whatever the bound past its row's documents (row 7952); and a forked call that reads
-the memory entering its token or weighs its own write (RWKV6's, the delta rule's read before its update),
-each document from its table slot's memory, on par with each document alone (row 6267)."""
+gives: the walk the same whatever the bound past its row's documents (row 7952); and a call that reads the
+memory entering its token (`Hooks.reads` 'before'), unforked or forked, on the recurrence template's own
+walks on par with the portable math and each document alone (row 6267)."""
 
 import dataclasses
 import functools
@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import (
     ADDITIVE,
     CHUNK,
@@ -17,11 +18,17 @@ from test_recurrence_chunk import (
     HOOKS,
     assert_forked_on_par,
     chunk_on,
+    draw,
     entered_draw,
     entering_documents,
     narrowed_draw,
+    token_by_token,
     transitioned,
 )
+
+from dew.nn.kernels import generation, recurrence
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+from dew.nn.kernels.templates.recurrence import mainloop, template
 
 
 @pytest.mark.parametrize('hooks', [HOOKS[4], ADDITIVE], ids=['the delta rule', 'an additive erase'])
@@ -50,19 +57,186 @@ ENTERING_READOUTS = [FORMED[9], FORMED[10], FORMED[11]]
 read before its update with its own write weighed (`Hooks.reads` 'before', `Hooks.own_weight`), the delta
 rule's read before its update, and a write gate's own write weighed in a readout after it."""
 
+BEFORE_GATED_FORMS = (
+    ('gated-scalar', recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='before')),
+    ('gated-none', recurrence.Hooks(decay='none', delta=False, write_gate=True, reads='before')),
+)
+"""The non-delta `reads='before'` forms the recurrence template runs natively in fp32 three-part form
+(row 6267), held directly against float32 `token_by_token`."""
+
+
+@pytest.mark.parametrize(('label', 'hooks', 'expected'), [
+    ('delta-scalar', FORMED[10], 'mosaic_gpu'),
+    ('gated-scalar', recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='before'),
+     'mosaic_gpu'),
+    ('gated-none', recurrence.Hooks(decay='none', delta=False, write_gate=True, reads='before'),
+     'mosaic_gpu'),
+    ('rwkv6-own-weight', FORMED[9], 'xla'),
+    ('scalar-own-weight', recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='before',
+                                           own_weight=True), 'xla'),
+    ('vector-delta', recurrence.Hooks(decay='vector', delta=True, reads='before'), 'xla'),
+], ids=lambda item: item if isinstance(item, str) else '')
+@pytest.mark.parametrize('forked', (False, True), ids=('unforked', 'forked'))
+def test_read_before_routes_to_the_template_while_unsupported_forms_hand_off(label, hooks, expected, forked):
+    """On an assumed sm90 GPU, `reads='before'` under a scalar or no decay without `own_weight` routes both
+    forward and training (unforked and forked) to the recurrence template (`mosaic_gpu`), never to the port
+    or portable math; forms with `own_weight` or vector decay still hand off cleanly to `xla` (row 6267)."""
+    del label
+    if forked:
+        operands, cotangents = narrowed_draw(hooks, 0)
+        operands = entering_documents(operands)
+    else:
+        (operands,) = draw(hooks, packed=False, seed=0)
+        operands = dataclasses.replace(
+            operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
+                         for name in ('query', 'key', 'value', 'beta')
+                         if getattr(operands, name) is not None})
+        cotangents = (jax.ShapeDtypeStruct(operands.value.shape, jnp.float32),
+                      jax.ShapeDtypeStruct(operands.state.shape, jnp.float32))
+
+    def forward(op):
+        out, final = chunk(hooks, op, chunk_size=CHUNK)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    with generation.assumed('sm90'), generation.routes() as found:
+        jax.eval_shape(forward, operands)
+        jax.eval_shape(with_gradients(forward), operands, cotangents)
+    kernels = {route.kernel for route in found if route.choice == generation.Choice.GATED_DELTA_RULE}
+    assert kernels == {expected}, f"{hooks} forked={forked}: {kernels}"
+
+
+def test_read_before_does_not_hit_port_cell_on_sm100():
+    """A `reads='before'` delta-rule call at a timed B200 port-cell geometry (`recurrence_chunk.PORT_CELLS`)
+    bypasses the port receipt (`PortCase.cell`), never routes to `fla` even when `port_kernel` is called
+    with its default `readout=True`, and selects `mosaic_gpu`."""
+    from dew.nn.kernels import recurrence_chunk
+
+    hooks = FORMED[10]
+    shapes = [jax.ShapeDtypeStruct((1, 4096, heads, 128), jnp.bfloat16) for heads in (16, 16, 48)]
+    g = jax.ShapeDtypeStruct((1, 4096, 48), jnp.float32)
+    beta = jax.ShapeDtypeStruct((1, 4096, 48), jnp.bfloat16)
+    operands = Chunk(query=shapes[0], key=shapes[1], value=shapes[2], log_decay=g, beta=beta)
+    base_case = recurrence_chunk.PortCase(
+        varying=False, dtype=np.dtype(jnp.bfloat16), key_width=128, heads=(16, 48, 128),
+        extent=recurrence_chunk.TIMED, device='sm100', product='forward', delta=True, decayed=True)
+    assert base_case.cell in recurrence_chunk.PORT_CELLS
+    assert dataclasses.replace(base_case, before=True).cell == ('sm100', None)
+    with generation.assumed('sm100'):
+        with generation.routes() as found:
+            jax.eval_shape(lambda op: chunk(hooks, op), operands)
+        with generation.chosen(gated_delta_rule='fla'):
+            assert recurrence_chunk.port_kernel(
+                shapes[0], shapes[1], shapes[2], g, beta, scale=hooks.scale) == 'fla'
+            assert recurrence_chunk.port_kernel(
+                shapes[0], shapes[1], shapes[2], g, beta, scale=hooks.scale, before=True) == 'xla'
+    kernels = {route.kernel for route in found if route.choice == generation.Choice.GATED_DELTA_RULE}
+    assert kernels == {'mosaic_gpu'}, found
+
 
 @pytest.mark.check1_shards(seeds=8, per_task=1)
 @pytest.mark.parametrize('hooks', [FORMED[10]], ids=str)
 def test_a_forked_read_before_through_the_template_is_as_exact_as_each_document_alone(hooks):
     """A forked call whose readout reaches each document's entering memory at its first token, the delta
-    rule's read before its update (of `ENTERING_READOUTS` the one the template's fast backward takes: a
-    decay a key dimension without the delta rule it refuses), in 16 bits through the template's route
-    (`chunk_on('mosaic_gpu')`), against each document alone through it, interpreted off a GPU (check 1; the
-    portable math's walk of the same calls is
-    `test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone`'s): today its kernels hand
-    such a readout over to the portable math (`recurrence_chunk.READOUT_HANDOFF`), so this holds the handoff
-    of a forked call; it holds the template's own walks once they read each document's entering memory
-    beside their table (row 6267)."""
+    rule's read before its update (`FORMED[10]`), in 16 bits through the template's own walks
+    (`chunk_on('mosaic_gpu')`), against each document alone through it, interpreted off a GPU (check 1,
+    row 6267)."""
     assert_forked_on_par('mosaic_gpu', hooks, functools.partial(narrowed_draw, hooks),
                          f'mosaic_gpu {hooks} a forked call\'s documents, against each alone', seeds=8,
                          alone=True)
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=2)
+@pytest.mark.parametrize(('name', 'hooks'), BEFORE_GATED_FORMS, ids=[n for n, _ in BEFORE_GATED_FORMS])
+def test_read_before_on_the_template_is_as_exact_as_token_by_token(name, hooks):
+    """Non-delta `reads='before'` forms (scalar decay and no decay), forked with document memories from the
+    table, run on the template's own walks (`mosaic_gpu`) on par from float64 with `token_by_token` across
+    forward and all gradients (check 1, row 6267)."""
+    assert_forked_on_par('mosaic_gpu', hooks, functools.partial(narrowed_draw, hooks),
+                         f'mosaic_gpu {name} read-before forked vs token_by_token', seeds=8, alone=False)
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=2)
+def test_delta_read_before_on_the_template_is_as_exact_as_fla_shifted():
+    """Delta-rule `reads='before'` (`FORMED[10]`, bf16) on `mosaic_gpu` held against the mathematically
+    equivalent `reads='after'` call on `fla` (shifting updates one token earlier so token `t+1` reads state
+    `S_{t+1}` and token `0` reads entering `state`), with float64 `token_by_token` as truth across output,
+    final state, and all operand gradients (check 1, row 6267)."""
+    hooks_before = FORMED[10]
+    hooks_after = dataclasses.replace(hooks_before, reads='after')
+    scale = hooks_before.scale
+    assert scale is not None
+
+    def shifted_draw(seed: int):
+        (op,) = draw(hooks_before, packed=False, seed=seed)
+        op = dataclasses.replace(
+            op, **{name: getattr(op, name).astype(jnp.bfloat16)
+                   for name in ('query', 'key', 'value', 'beta') if getattr(op, name) is not None})
+        keys = jax.random.split(jax.random.fold_in(jax.random.key(seed), 62671), 2)
+        return op, (jax.random.normal(keys[0], op.value.shape), jax.random.normal(keys[1], op.state.shape))
+
+    def ours(op):
+        out, final = chunk_on('mosaic_gpu', hooks_before, op, chunk_size=CHUNK)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    def theirs(op):
+        # Token 0 reads entering `state`; shifting queries left with a zero dummy final query keeps all T
+        # updates live so `out_after[:, :-1]` matches tokens 1..T-1 and `final` matches `S_T` with live grads.
+        group = op.value.shape[2] // op.query.shape[2]
+        q0 = jnp.repeat(op.query[:, :1], group, axis=2).astype(jnp.float32)
+        first = scale * jnp.einsum('bthk,bhkv->bthv', q0, op.state.astype(jnp.float32))
+        shifted_q = jnp.concatenate([op.query[:, 1:], jnp.zeros_like(op.query[:, :1])], axis=1)
+        rest, final = chunk_on('fla', hooks_after, dataclasses.replace(op, query=shifted_q), chunk_size=CHUNK)
+        return jnp.concatenate([first, rest[:, :-1].astype(jnp.float32)], axis=1), final.astype(jnp.float32)
+
+    def truth(op):
+        return token_by_token(hooks_before, op)
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)), shifted_draw,
+                    'mosaic_gpu delta-scalar read-before vs fla shifted', seeds=8,
+                    truth_fn=jax.jit(with_gradients(truth)))
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=2)
+def test_read_before_paired_chunk_matches_mamba_ssd_shifted():
+    """An unforked bf16 `reads='before'` call spanning a paired 128-token chunk (two 64-row blocks, crossing
+    the pair-block boundary in `exclusive_prefix`, `output.py`, `_local_back`, `_scores_back`, `_query_key`,
+    and the shifted `after` decay gradient, plus a trailing partial chunk at length 129) held against the
+    mathematically identical shifted `mamba_ssd` (`pallas`) `reads='after'` call from float64 across forward
+    and backward (check 1)."""
+    hooks_after = recurrence.Hooks(decay='scalar', rated=True, delta=False, reads='after')
+    hooks_before = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='before', scale=1.0)
+
+    def paired_draw(seed: int):
+        (operands,) = draw(hooks_after, packed=False, seed=seed, length=129)
+        operands = dataclasses.replace(
+            operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
+                         for name in ('query', 'key', 'value')})
+        keys = jax.random.split(jax.random.fold_in(jax.random.key(seed), 6267), 2)
+        return operands, (jax.random.normal(keys[0], operands.value.shape),
+                          jax.random.normal(keys[1], operands.state.shape))
+
+    def ours(op):
+        log_decay = op.beta * op.rate[None, None, :]
+        out, final = template.mosaic_rule(
+            op.query, op.key, op.value, log_decay, op.beta, op.state,
+            tiles=mainloop.Tiles(block_v=16, stages=1, chunk=128),
+            scale=1.0, delta=False, rounded=True, values_gated=False, before=True)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    def theirs(op):
+        group = op.value.shape[2] // op.query.shape[2]
+        q0 = jnp.repeat(op.query[:, :1], group, axis=2).astype(jnp.float32)
+        first = jnp.einsum('bthk,bhkv->bthv', q0, op.state.astype(jnp.float32))
+        shifted_q = jnp.concatenate([op.query[:, 1:], jnp.zeros_like(op.query[:, :1])], axis=1)
+        rest, final = chunk_on('pallas', hooks_after, dataclasses.replace(op, query=shifted_q),
+                               chunk_size=128)
+        return jnp.concatenate([first.astype(jnp.bfloat16).astype(jnp.float32),
+                                rest[:, :-1].astype(jnp.float32)], axis=1), final.astype(jnp.float32)
+
+    def truth(op):
+        op_t = dataclasses.replace(op, log_decay=op.beta * op.rate[None, None, :], rate=None)
+        return token_by_token(hooks_before, op_t)
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)), paired_draw,
+                    'mosaic_gpu read-before paired chunk=128 vs mamba_ssd shifted', seeds=8,
+                    truth_fn=jax.jit(with_gradients(truth)))
