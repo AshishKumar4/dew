@@ -8,7 +8,16 @@ import functools
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from dew.nn.kernels.templates.cost import Chain, SegmentSteps, Stated, Work, followed, most, repeated
+from dew.nn.kernels.templates.cost import (
+    Chain,
+    SegmentSteps,
+    Stated,
+    Work,
+    by_buffer,
+    followed,
+    most,
+    repeated,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,6 +297,16 @@ class Role:
         where it walks nothing: a launch stating its walk's segments weighs its loops by them
         (`Emitted.stepped`)."""
         return unit(mean(self.walks)) if self.walks else None
+
+
+def merged_walk(walks: Sequence[Work]) -> Work:
+    """Issue cost remains the loops' mean; a merged step guarantees only the least per-buffer read."""
+    if len(walks) == 1:
+        return walks[0]
+    if not walks:
+        return Work()
+    least = by_buffer(min, *(walk.device_reads for walk in walks))
+    return dataclasses.replace(mean(walks), device_reads=least)
 
 
 def mean(walks: Sequence[Work], shares: Sequence[float] | None = None) -> Work:
