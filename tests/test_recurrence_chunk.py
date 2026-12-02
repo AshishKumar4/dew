@@ -1489,12 +1489,13 @@ def entry_write(operands, row: int, document: int):
     return operands.entry_weight[row, document][:, None, None] * written
 
 
-def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, added: bool = False):
-    """`operands` with `documents` (each row's first tokens, `DOCUMENTS` where not given) a forked call's,
-    each entering its `FORKED` table slot, given by their starts or, `by_firsts`, by their first slots alone
-    (`Chunk.firsts`), and where `added`, adding its `ADDS` slot to it (`Chunk.adds`)."""
-    loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
-    adds = jnp.asarray(ADDS, jnp.int32) if added else None
+def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, added: bool = False, *,
+                       loads=None, stores=None, adds=None):
+    """`operands` with `documents` (default `DOCUMENTS`) a forked call's, entering `loads`/`stores`
+    (default `FORKED`) by starts or `Chunk.firsts` (`by_firsts`), and adding `adds` (`ADDS` when `added`)."""
+    loads = jnp.asarray([row[0] for row in FORKED] if loads is None else loads, jnp.int32)
+    stores = jnp.asarray([row[1] for row in FORKED] if stores is None else stores, jnp.int32)
+    adds = jnp.asarray(ADDS if adds is None else adds, jnp.int32) if (added or adds is not None) else None
     if by_firsts:
         return dataclasses.replace(operands, starts=None, firsts=jnp.asarray(documents, jnp.int32),
                                    loads=loads, stores=stores, adds=adds, held=HELD)
@@ -1511,17 +1512,11 @@ def _neutral(hooks: recurrence.Hooks, name: str) -> float:
     return -1e30 if formed else 0.0
 
 
-def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: bool = False):
-    """Each document of `operands` a sequence of its own through `run(hooks, piece)` (`token_by_token`
-    where None), `documents` its rows' first tokens (`DOCUMENTS` where not given), in the row's order from
-    its `FORKED` table slot's memory (a given one, or the final an earlier document stored, with its `ADDS`
-    slot's added where `added`, its entry write where `operands` give one), its outputs back in
-    place, and each row's last memory. The rows' k-th documents run as one call, a row each over the longest
-    document's tokens, each padded after its own with tokens that leave its memory as it is
-    (`stacked_documents`, `_neutral`):
-    a call a document, the template's reference arm certified each document's launches at its own length,
-    the six documents' 18 sets of the GPU tier's three forms, and with the float64 truth's six traces took
-    240 s of an H100 job's harness (MAINGPU-be0a83791-PART2of10, tests/arm_arithmetic.py:147)."""
+def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: bool = False, *,
+                         loads=None, stores=None, adds=None):
+    """Each document of `operands` run alone through `run(hooks, piece)` (`token_by_token` where None),
+    entering its `loads` table slot (default `FORKED`), plus `adds` (`ADDS` when `added`) and entry write,
+    storing into `stores`; k-th documents run padded in one call (`stacked_documents`, `_neutral`)."""
     run = token_by_token if run is None else run
     named = [name for name in ('query', 'key', 'value', 'log_decay', 'gate', 'beta', 'z', 'turn', 'erase_key',
                                'erase_read', 'value_decay') if getattr(operands, name) is not None]
@@ -1529,17 +1524,21 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
     longest = max(end - begin for row in bounds for begin, end in row)
     # A token's updates (`Hooks.substeps`) its keys', values' and write gates' in turn.
     every = {name: hooks.substeps if name in ('key', 'value', 'beta') else 1 for name in named}
+    given = operands.state.shape[1]
+    load_rows = [row[0] for row in FORKED] if loads is None else loads
+    store_rows = [row[1] for row in FORKED] if stores is None else stores
+    add_rows = ADDS if (added and adds is None) else adds
     tables = [list(operands.state[row]) + [None] * HELD for row in range(len(documents))]
     pieces = [[] for _ in documents]
     finals = []
 
     for document in range(len(documents[0])):
         states = []
-        for row, (loads, _) in enumerate(FORKED):
-            load = loads[document]
+        for row, row_loads in enumerate(load_rows):
+            load = row_loads[document]
             state = tables[row][load - 1] if load else jnp.zeros_like(operands.state[row, 0])
-            if added and ADDS[row][document]:
-                state = state + tables[row][ADDS[row][document] - 1]
+            if add_rows is not None and add_rows[row][document]:
+                state = state + tables[row][add_rows[row][document] - 1]
             if operands.entry_key is not None:
                 state = state + entry_write(operands, row, document)
             states.append(state)
@@ -1550,14 +1549,14 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
                                                   for row, begin, end in spans],
                                                  longest * every[name], _neutral(hooks, name))
                          for name in named},
-            state=jnp.stack(states), starts=None, loads=None, stores=None, held=0, entry_key=None,
+            state=jnp.stack(states), starts=None, loads=None, stores=None, adds=None, held=0, entry_key=None,
             entry_value=None, entry_weight=None)
         out, finals = run(hooks, piece)
-        for row, (_, stores) in enumerate(FORKED):
+        for row, row_stores in enumerate(store_rows):
             begin, end = bounds[row][document]
             pieces[row].append(out[row, :end - begin])
-            if stores[document]:
-                tables[row][GIVEN + stores[document] - 1] = finals[row]
+            if row_stores[document]:
+                tables[row][given + row_stores[document] - 1] = finals[row]
     return jnp.stack([jnp.concatenate(row) for row in pieces]), finals
 
 
