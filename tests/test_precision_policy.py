@@ -1380,6 +1380,37 @@ def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
     assert routed("TF32_TF32_F32") == ({"xla"}, [])
 
 
+def test_an_unsigned_64_bit_word_rounds_once_to_binary64():
+    """Exact dyadic values on either side of a rounding midpoint, including when the whole
+    input word is discarded. Compare the encoded bits, so a negative zero cannot pass as zero."""
+    from fractions import Fraction
+
+    from dew.nn.float_bits import rounded_binary
+
+    cases = [(1 << 63, -1138), (1 << 63 | 1, -1138), (1 << 63, -1139),  # at/below half a subnormal
+             (3, -1075), (5, -1075), ((1 << 53) - 1, -1075),  # odd/even ties, carry into normal
+             ((1 << 54) - 1, -53), ((1 << 54) - 1, 970)]  # carry/overflow
+    words, exponents, tails, signs, truth = [], [], [], [], []
+    for word, exponent in cases:
+        for tail in (-1, 0, 1):
+            exact = (word + Fraction(tail, 4)) * Fraction(2) ** exponent
+            try:
+                nearest = float(exact)
+            except OverflowError:
+                nearest = np.inf
+            for negative in (False, True):
+                words.append(word)
+                exponents.append(exponent)
+                tails.append(tail)
+                signs.append(int(negative) << 63)
+                truth.append(-nearest if negative else nearest)
+    with jax.enable_x64(new_val=True):
+        found = jax.jit(lambda s, w, e, t: rounded_binary(s, w, e, jnp.float64, tail=t))(
+            jnp.asarray(signs, jnp.uint64), jnp.asarray(words, jnp.uint64),
+            jnp.asarray(exponents, jnp.int32), jnp.asarray(tails, jnp.int32))
+    np.testing.assert_array_equal(np.asarray(found).view(np.uint64), np.asarray(truth).view(np.uint64))
+
+
 def test_a_float64_value_asked_for_without_x64_fails_rather_than_computing_in_float32():
     """A float64 value asked for where x64 is off fails (the suite's filter on JAX's truncation), where JAX
     alone would hand back float32 with a warning: no float64 truth or twin computes in float32 unseen.
