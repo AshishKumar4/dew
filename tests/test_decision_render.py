@@ -579,6 +579,37 @@ def test_a_state_cut_whose_tokens_are_proved_apart_lays_out_the_row_the_walk_of_
                     == _rows(walked, segments, _TEXTS[text], bare + extra)), (segments, extra)
 
 
+
+def _normalized_added(directory: Path) -> str:
+    """A vocabulary of bytes under NFC with an added token of 60 Kelvin signs and a "Z", matched as NFC
+    normalizes it: sixty "K"s and a "Z" are then one token, though no spelling holds "KK"."""
+    from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers, processors
+
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE({character: at for at, character in enumerate(alphabet)}, []))
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    backend.add_tokens([AddedToken("\u212a" * 60 + "Z", normalized=True)])
+    backend.save(str(directory / "tokenizer.json"))
+    config = {"tokenizer_class": "PreTrainedTokenizerFast"}
+    (directory / "tokenizer_config.json").write_text(json.dumps(config))
+    return str(directory)
+
+
+def test_a_state_cut_under_an_added_token_nfc_matches_as_it_normalizes_walks_every_longer_cut(tmp_path):
+    """Under NFC an added token stated normalized is matched as it normalizes, not as it is spelled
+    (`_normalized_added`: sixty Kelvin signs and a "Z" match sixty "K"s and a "Z"), so no pair its spelling
+    misses splits an encoding: its row keeps the sixty "K"s merged with the "Z" after them, as the walk of
+    every longer cut does (review of row 11839)."""
+    files = _normalized_added(tmp_path)
+    proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
+    segments = (Text("S:"), State(render="state"), Text("Z"))
+    room = len(_rows(proved, segments, "K" * 60, 1 << 16)[0].tokens)
+    [laid] = _rows(proved, segments, "K" * 60 + "q" * 40, room)
+    assert [laid] == _rows(walked, segments, "K" * 60 + "q" * 40, room)
+    assert laid.state_characters_cut == 40, laid
+
 def _rows(encoder, segments, state: str, max_len: int):
     """A question row over `segments` and `release`'s question, its state `state`, in `max_len` tokens."""
     _, _, _, *question = release().segments
