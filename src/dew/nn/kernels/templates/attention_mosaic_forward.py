@@ -245,8 +245,9 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
         return False
     if not scopes_products(family):
         # A register family's second logits are registers (`WgmmaIssuer.ahead_scoped`, FlashAttention 3's
-        # intra-warpgroup overlap): its register statement holds them (`forward_registers`' `ahead`).
-        return True
+        # intra-warpgroup overlap), its register statement holding them (`forward_registers`' `ahead`): a
+        # pin's alone (`Tiles.ahead`) until an H100's native timing makes it the default (M-NA-86).
+        return tiles.ahead is True
     columns = family.product_columns(forward_products(family, tiles, value_width, dtype, peaks=peaks,
                                                       ahead=True, scaled=scaled, training=training,
                                                       tmem_columns=tmem_columns))
