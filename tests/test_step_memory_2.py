@@ -6,6 +6,8 @@ import pytest
 from step_memory import holds, shard
 
 
+# The copies and no-copies cases of one decoder in one group, the kernels the first certifies the second's.
+@pytest.mark.shared_setup("step_memory", by=r"[a-z0-9_]+-[a-z]+(?=-)")
 @pytest.mark.parametrize("copies", (True, False), ids=("copies", "no copies"))
 @pytest.mark.parametrize(("kind", "feature"), shard(2))
 def test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer(kind, feature, copies):
