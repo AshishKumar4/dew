@@ -155,7 +155,7 @@ def test_a_packed_bf16_template_step_compiles_on_libtpus_v5e():
         return scaled_dot_product_attention(q, k, v, bias=bias, causal=True,
                                             segment_ids=ids, implementation="template")
 
-    with generation.assumed("v5e"), jax.set_mesh(mesh):
+    with generation.assumed("v5e"), jax.set_mesh(mesh), generation.chosen(attention_mainloop="mosaic"):
         jax.jit(with_gradients(attend)).trace(q, q, q, bias, q).lower(lowering_platforms=("tpu",)).compile()
 
 
