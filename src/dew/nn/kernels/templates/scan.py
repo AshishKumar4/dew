@@ -343,7 +343,7 @@ def _shuffled(pair, distance: int, reverse: bool):
 
 
 def _warpgroup_prefix(thread_total: tuple, exchanged, *, combine, identity: tuple, reverse: bool = False,
-                      rebase=None):
+                      rebase=None, cross=None):
     """Shared warpgroup-wide exclusive prefix exchange over `thread_total` (warp shuffles + shared-memory
     warp exchange across 4 warps). Returns `(before_thread, whole_block, thread)`."""
     i32, index = ir.IntegerType.get_signless(32), ir.IndexType.get()
@@ -375,15 +375,12 @@ def _warpgroup_prefix(thread_total: tuple, exchanged, *, combine, identity: tupl
         aggregate = tuple(memref.load(exchanged, [arith.constant(index, row), arith.constant(index, w)])
                           for row in range(width))
         earlier = arith.cmpi(arith.CmpIPredicate.ult, arith.constant(i32, w), order_warp)
-        joined = combine(before_warp, aggregate)
-        if rebase is not None:
-            joined = rebase(joined)
+        joined = (combine if cross is None else cross)(before_warp, aggregate)
         before_warp = tuple(arith.select(earlier, j, p) for j, p in zip(joined, before_warp, strict=True))
-        total = combine(total, aggregate)
-        if rebase is not None:
-            total = rebase(total)
+        total = (combine if cross is None else cross)(total, aggregate)
     utils.warpgroup_barrier()
-    return combine(before_warp, within if rebase is None else rebase(within)), total, thread
+    across = combine if cross is None else cross
+    return across(before_warp, within if rebase is None else rebase(within)), total, thread
 
 
 def _scanned(a: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.FragmentedArray, exchanged,
@@ -521,10 +518,20 @@ def _log_interpreted(log_decays: jax.Array, writes: jax.Array, carried: jax.Arra
 
     totals = jax.tree.map(lambda x: x[:, -1], inside)
     zero = jnp.zeros((), jnp.float32)
+    def across(first, then):
+        # Retain the roundoff of adding the *two high words*, not just of re-bucketing their sum.
+        s, b = _log_apply_pair_jax(first[1], first[2], then[0], zero, zero)
+        total = b + then[2]
+        delta = total - b
+        error = (b - (total - delta)) + (then[2] - delta)
+        small = (s + then[1]) + error * jnp.float32(_BIG_UP)
+        return rebased((_log_add_jax(first[0], then[0]), small, total))
+
     def crossing(prefix, warp):
-        return rebased(combined(prefix, rebased(warp))), prefix
+        return across(prefix, rebased(warp)), prefix
+
     _, before = lax.scan(crossing, ((zero, zero), zero, zero), totals)
-    whole = combined(jax.tree.map(lambda x: x[:, None], before), rebased(within))
+    whole = across(jax.tree.map(lambda x: x[:, None], before), rebased(within))
     (ex_hi, ex_lo), ex_s, ex_b = jax.tree.map(jnp.ravel, whole)
     h0_s, h0_b = _split_big_jax(jnp.broadcast_to(jnp.asarray(carried, jnp.float32), (THREADS,)))
     s_state, h_state = _normalize_pair_jax(*_log_apply_pair_jax(h0_s, h0_b, (ex_hi, ex_lo), ex_s, ex_b))
@@ -625,6 +632,17 @@ def _warp_write_mlir(summary):
     return hi, lo, arith.select(exact, arith.mulf(error, up), small), arith.select(exact, total, big)
 
 
+def _cross_warp_pair(first, then):
+    f32 = ir.F32Type.get()
+    zero = arith.constant(f32, 0.)
+    s, b = _log_apply_pair_mlir(first[2], first[3], then[0], then[1], zero, zero)
+    total = arith.addf(b, then[3])
+    delta = arith.subf(total, b)
+    error = arith.addf(arith.subf(b, arith.subf(total, delta)), arith.subf(then[3], delta))
+    small = _fused(error, arith.constant(f32, _BIG_UP), arith.addf(s, then[2]))
+    return _warp_write_mlir((*_log_add_mlir(first[0], first[1], then[0], then[1]), small, total))
+
+
 def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.FragmentedArray, exchanged,
                  exclusive: bool):
     """`log_linear_scan` in Mosaic GPU's terms: sums compensated log decays and two-bucket writes across
@@ -652,7 +670,8 @@ def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.Fragm
         b_s, b_h = _split_big_mlir(element(b_vector, i))
         g_hi, g_lo, s_run, h_run = _log_pair((g_hi, g_lo, s_run, h_run), (g_eff, zero, b_s, b_h))
     prefix, _, thread = _warpgroup_prefix((g_hi, g_lo, s_run, h_run), exchanged, combine=_log_pair,
-                                          identity=(zero, zero, zero, zero), rebase=_warp_write_mlir)
+                                          identity=(zero, zero, zero, zero), rebase=_warp_write_mlir,
+                                          cross=_cross_warp_pair)
     [h0] = carried.registers.flat
     h0_s, h0_b = _split_big_mlir(h0)
     s_state, h_state = _normalize_pair_mlir(*_log_apply_pair_mlir(h0_s, h0_b, *prefix))

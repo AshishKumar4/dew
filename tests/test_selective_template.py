@@ -1236,6 +1236,15 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     np.testing.assert_array_equal(y, np.broadcast_to(expected[None, :, None], y.shape))
     np.testing.assert_array_equal(final[:, :, 0], 1.)
 
+    # Two warp highs are a midpoint at 2H. The rounded-away K belongs to the prefix's low word.
+    high, remainder = np.float32(2. ** 120), np.float32(2. ** 97)
+    x = jnp.zeros_like(x).at[:, 0].set(high).at[:, 1].set(remainder).at[:, 32].set(high)
+    carry = jnp.zeros_like(h0).at[:, :, 0].set(-2 * high)
+    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient, d_zero, carry)
+    expected[0], expected[1:32], expected[32:] = -high, remainder - high, remainder
+    np.testing.assert_array_equal(y, np.broadcast_to(expected[None, :, None], y.shape))
+    np.testing.assert_array_equal(final[:, :, 0], remainder)
+
     # 2. Opposing-bucket cancellation inside a 4-item thread (512 tokens): carry 2^111 with
     # [-2^110, -2^110, 1, 0] in the last thread must yield [2^110, 0, 1, 1] and final carry 1.
     length = 512
