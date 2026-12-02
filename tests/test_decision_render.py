@@ -523,24 +523,92 @@ def test_a_state_cut_under_gpt2_lays_out_the_row_the_walk_of_every_longer_cut_do
     the letters around it. Equal ids are each copy's cut too, a cut's tokens spelling its characters
     (row 11839)."""
     gpt2, walked = real_tokenizer("gpt2"), _Walked(str(tokenizer_files("gpt2")), local_files_only=True)
-    _, _, _, *question = release().segments
     copies = [(Text("S:"), State(render="state")), (Text("S:"), State(render="state", keep="end")),
               (Text("S:"), State(render="state", max_tokens=40)),
               (Text("S:"), State(render="state"), Text(" | "),
                State(render="state", keep="end", max_tokens=30)),
               (Text("S:ab"), State(render="state"), Text("cd"))]
 
-    def row(encoder, segments, state: str, max_len: int):
-        layout = SegmentLayout.state_first_row(max_len=max_len, labels=release().labels, unit="whole",
-                                               segments=(*segments, *question))
-        return layout.rows(encoder, SPECIALS, state, {"team": TEAM})
-
     for segments in copies:
         # The row's own tokens, its state empty: the room each `extra` gives the state's copies.
-        bare = len(row(gpt2, segments, "", 1 << 16)[0].tokens)
+        bare = len(_rows(gpt2, segments, "", 1 << 16)[0].tokens)
         for extra in (3, 11, 29, 47, 83, 131, 257):
-            assert (row(gpt2, segments, _GPT2_TEXTS[text], bare + extra)
-                    == row(walked, segments, _GPT2_TEXTS[text], bare + extra)), (segments, extra)
+            assert (_rows(gpt2, segments, _GPT2_TEXTS[text], bare + extra)
+                    == _rows(walked, segments, _GPT2_TEXTS[text], bare + extra)), (segments, extra)
+
+
+
+def _rows(encoder, segments, state: str, max_len: int):
+    """A question row over `segments` and `release`'s question, its state `state`, in `max_len` tokens."""
+    _, _, _, *question = release().segments
+    layout = SegmentLayout.state_first_row(max_len=max_len, labels=release().labels, unit="whole",
+                                           segments=(*segments, *question))
+    return layout.rows(encoder, SPECIALS, state, {"team": TEAM})
+
+
+def test_a_long_state_cut_under_gpt2_stops_its_walk_where_its_proved_tokens_overflow(monkeypatch):
+    """A state of about 2,000 tokens under GPT-2, cut to a room of a few dozen, and a copy of it capped at
+    40 tokens in a row that holds it whole: its walk past the share stops where the tokens its cut spends in
+    any row overflow the row, or the cap (`dew.data.text.least_tokens`), so its row encodes fewer texts than
+    half its state's tokens, where the walk of every longer cut encodes more; the rows are one (row 11839:
+    each row of a long state encoded, about 47 s for 8,000 tokens)."""
+    gpt2, walked = real_tokenizer("gpt2"), _Walked(str(tokenizer_files("gpt2")), local_files_only=True)
+    encoded = [0]
+    for tokenizer in {id(encoder.tokenizer): encoder.tokenizer for encoder in (gpt2, walked)}.values():
+        def counted(*args, own=tokenizer._encode_plus, **kwargs):
+            encoded[0] += 1
+            return own(*args, **kwargs)
+
+        monkeypatch.setattr(tokenizer, "_encode_plus", counted)
+    state = _PROSE * 16
+    tokens = len(gpt2.encode(state, add_special_tokens=False))
+    for segments, extra in (((Text("S:"), State(render="state")), 40),
+                            ((Text("S:"), State(render="state", max_tokens=40)), 1 << 16)):
+        bare, laid = len(_rows(gpt2, segments, "", 1 << 16)[0].tokens), []
+        for encoder in (gpt2, walked):
+            encoded[0] = 0
+            laid.append((_rows(encoder, segments, state, bare + extra), encoded[0]))
+        (proved, few), (exhaustive, many) = laid
+        assert proved == exhaustive and few < tokens // 2 <= many, (few, many, tokens)
+
+
+def _aliased(directory: Path) -> HFTokenizer:
+    """A byte-level BPE whose "b" shares "a"'s id, its merges joining a run of up to 200 "a"s to a "Z" into
+    one token: under the shared id a run of "b"s merges as one too, though its vocabulary spells no "bb"."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+    vocabulary = {character: at for at, character in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    vocabulary["b"] = vocabulary["a"]
+    vocabulary.update({"a" * count + "Z": 255 + count for count in range(1, 201)})
+    merges = [("a", "a" * count + "Z") if count else ("a", "Z") for count in range(200)]
+    backend = Tokenizer(models.BPE(vocabulary, merges))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    backend.save(str(directory / "tokenizer.json"))
+    config = {"tokenizer_class": "PreTrainedTokenizerFast"}
+    (directory / "tokenizer_config.json").write_text(json.dumps(config))
+    return HFTokenizer(str(directory), local_files_only=True)
+
+
+class _AliasedWalked(HFTokenizer):
+    """`_aliased`'s vocabulary, its offsets its own: the walk of every longer cut (`_Walked`)."""
+
+    def offsets(self, text: str):
+        return super().offsets(text)
+
+
+def test_a_state_cut_under_a_vocabulary_whose_spellings_share_an_id_walks_every_longer_cut(tmp_path):
+    """Under a byte-level BPE two of whose spellings share an id (`_aliased`), a run of "b"s merges as the
+    "a"s' run does into one token, though no spelling of its vocabulary holds "bb": no pair its spellings
+    miss splits its encodings, so its cut is not stopped by them, and its row keeps the 200 "b"s merged
+    with the "Z" after them, as the walk of every longer cut does (review of row 11839)."""
+    aliased = _aliased(tmp_path)
+    walked = _AliasedWalked(str(tmp_path), local_files_only=True)
+    segments = (Text("S:"), State(render="state"), Text("Z"))
+    bare = len(_rows(aliased, segments, "", 1 << 16)[0].tokens)
+    [laid] = _rows(aliased, segments, "b" * 200 + "q", bare)
+    assert [laid] == _rows(walked, segments, "b" * 200 + "q", bare)
+    assert laid.state_characters_cut == 1, laid
 
 
 class _MergingCounted(Merging):
