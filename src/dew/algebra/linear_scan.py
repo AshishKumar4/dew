@@ -529,6 +529,14 @@ def _translated(traced: Program, atoms: list, *, pair: bool = False, outputs: in
 
     for equation in jaxpr.eqns:
         reading = any(isinstance(atom, jcore.Var) and atom in reads for atom in equation.invars)
+        if not reading and len(equation.outvars) == 1:
+            result = aval(equation.outvars[0])
+            # Scalars and vectors are token factors, not rank-one state writes. Their arithmetic
+            # rounds at the declared dtype before the chunk widens them. Keep that source value,
+            # rather than rebuilding its product or sum from individually widened leaves.
+            if (result.ndim <= 1 and result.dtype.itemsize < 4 and equation.primitive in
+                    (jax.lax.mul_p, jax.lax.add_p, jax.lax.sub_p, jax.lax.dot_general_p)):
+                continue
         made = (_algebra(equation, [term(atom) for atom in equation.invars])
                 if len(equation.outvars) == 1 else None)
         if made is None and reading:
