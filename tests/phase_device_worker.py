@@ -39,6 +39,7 @@ from dew.data import Loading, Memory, Phase, Steps, Tokens as Committed, mix, ph
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import DeviceStep
+from dew.data.plan import DataResume
 from dew.objectives.base import Aux, Objective
 from dew.training import Checkpoints, Layout, Trainer, TrainerAdvanced
 
@@ -200,24 +201,24 @@ def without_a(batch):
     return {name: value for name, value in batch.items() if name != "a"}
 
 
-def token_chains():
+def token_chains(last: int = 3):
     """Three phases' chains, each a mix of one shared corpus and one of its own batched by 128 tokens (eight
     rows): the first shuffling its draws after its mix and scaling `x` by `a` on the device, the second and
-    the third, whose batches hold no `a`, shifting its last two positions by `b`, one step object; their
-    host steps fix no field (`handed`)."""
+    the third, whose batches hold no `a`, shifting its last two positions by `b`, one step object, the third
+    mixing the `last`th corpus; their host steps fix no field (`handed`)."""
     shared, last = corpus(1, 96), ShiftedLast()
     first = mix([shared, corpus(2, 48, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
     middle = mix([shared, corpus(5, 48, endless=True)], weights=(0.5, 0.5))
-    final = mix([shared, corpus(3, 48, endless=True)], weights=(0.25, 0.75))
+    final = mix([shared, corpus(last, 48, endless=True)], weights=(0.25, 0.75))
     return (first.batch(tokens=128).map(handed).map(Scaled()),
             middle.batch(tokens=128).map(without_a).map(last),
             final.batch(tokens=128).map(without_a).map(last))
 
 
-def token_phases(first: int, second: int):
+def token_phases(first: int, second: int, last: int = 3):
     """`token_chains` on the committed-token clock, the first ending at `first` committed tokens, the second
-    at `second`, the third running on."""
-    chains = token_chains()
+    at `second`, the third, mixing the `last`th corpus, running on."""
+    chains = token_chains(last)
     return phases(Phase(chains[0], Committed(first)), Phase(chains[1], Committed(second)), Phase(chains[2]))
 
 
@@ -232,12 +233,13 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
 
     from dew._coordination import broadcast_from_process_zero
 
-    def trainer(name: str, tracked=None) -> Trainer:
+    def trainer(name: str, tracked=None, resume: DataResume = "relaxed") -> Trainer:
         return Trainer(Committing(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracked,
-                       accumulation=accumulation, checkpoints=Checkpoints(str(directory / name), keep=16))
+                       accumulation=accumulation, checkpoints=Checkpoints(str(directory / name), keep=16),
+                       advanced=TrainerAdvanced(data_resume=resume))
 
-    def data(first: int, second: int):
-        return compile(token_phases(first, second), read="indexed", loading=READ)
+    def data(first: int, second: int, last: int = 3):
+        return compile(token_phases(first, second, last), read="indexed", loading=READ)
 
     measured = RecordingTracker()
     reach = 2 * accumulation
@@ -276,6 +278,13 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     _, saved = moved.checkpoints.restore(share=DataPartition.of(moved.device_mesh))
     assert saved is not None
     report["moved"] = {"stop": stop, "ends": json.loads(saved)[STEP_PHASES]["ends"]}
+    # Stopped at the step whose commit ended its first two phases, the third read nothing of, and resumed
+    # exactly by phases whose third mixes another corpus: its position is the step's batch's, the third's
+    # reader none of it, so the resume reads the new third.
+    trainer("swapped").fit(scheduled, steps=reach, log_every=100, checkpoint_every=accumulation)
+    swapped = trainer("swapped", resume="exact").fit(data(end - 1, end, last=6), steps=reach + accumulation,
+                                                      log_every=100)
+    report["swapped"] = [int(swapped.step), reach + accumulation]
     return report
 
 
