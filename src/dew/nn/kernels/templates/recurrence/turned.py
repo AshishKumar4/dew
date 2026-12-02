@@ -264,6 +264,7 @@ def _split(x, trailing: int, *, blocks: int, half: int):
     return jnp.reshape(x, (*lead, blocks, 2, half, *x.shape[x.ndim - trailing:]))
 
 
+
 def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: float, group: int) -> jax.Array:
     """The crossing sums of a chunk's own pairs `[..., C, A]`: each token `t`'s `sum_{u < t <= s} dA_su (J
     q_s) . k_u`, `dA_su = scale beta_u exp(G_s - G_u) (do_s . v_u)` over pairs of one document (`ids`) and of
@@ -272,47 +273,47 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
     the block midpoint's frame (`phi` less the earlier half's last angle, so readers and writers sum disjoint
     turns and share no prefix under second-order differentiation, row 8656), as a suffix over the later half
     of `(J q_s) . sum_u dA_su k_u` and a prefix over the earlier half of `(J sum_s dA_su q_s) . k_u`; each
-    half's own pairs are the next level's. Every term summed crosses its token: no term cancels another.
-    The pair-score pass (`do @ v^T`, double-float log-decay lag, `exp`, and gate weights) runs once per chunk
-    (row 7672), and each bisection level slices its own disjoint diagonal blocks so off-block tangents never
-    enter a block's contraction. `query` and `key` `[..., C, 2 A]` unrotated, `phi` the chunk's within-chunk
+    half's own pairs are the next level's. Every term summed crosses its token: no term cancels another. A
+    chunk is a power of two of whole groups (`turn_gradient`'s), and a level whose blocks are one group each
+    holds no pair a readout apart keeps: the levels stop there (a rank-four call's two smallest, each three
+    small products a chunk). `query` and `key` `[..., C, 2 A]` unrotated, `phi` the chunk's within-chunk
     double-float turn prefix `(high, low)` `[..., C, A]`, `value` and `d_out` `[..., C, V]`, `log` the log
     decays' prefix `G` as a double float (`precision.compensated_difference` its pairs') and `beta` `[...,
     C]`, `ids` and `teams` `[..., C]` broadcast against them."""
     length = query.shape[-2]
     total = jnp.zeros((*query.shape[:-1], query.shape[-1] // 2), query.dtype)
-    if length <= group:
-        return total
-    doc, team = (jnp.broadcast_to(t, beta.shape) for t in (ids, teams))
-    # One pair-score pass per chunk (row 7672): mask cross-document and same/earlier-group pairs before any
-    # product so inf * 0 never appears across documents or groups (row 8566).
-    kept = (team[..., :, None] > team[..., None, :]) & (doc[..., :, None] == doc[..., None, :])
-    lag = compensated_difference(tuple(part[..., :, None] for part in log),
-                                 tuple(part[..., None, :] for part in log))
-    scores = jnp.where(kept, jnp.einsum('...iv,...jv->...ij', d_out, value), 0.0)
-    weights = jnp.where(kept, scale * beta[..., None, :], 0.0)
-    da = scores * jnp.exp(jnp.where(kept, lag, -jnp.inf)) * weights
-    sq, inv_q_all = _rotated_scale(query)
-    sk, inv_k_all = _rotated_scale(key)
-    q_scaled, k_scaled = query * sq, key * sk
-    limit = np.float32(2.0 ** 125)
     size = length
     while size > group:
         half = size // 2
-        blocks = length // size
-        split = functools.partial(_split, blocks=blocks, half=half)
-        q_s, k_s, iq, ik = (split(x, 1) for x in (q_scaled, k_scaled, inv_q_all, inv_k_all))
+        split = functools.partial(_split, blocks=length // size, half=half)
+        q, k, v, do = (split(x, 1) for x in (query, key, value, d_out))
         p = tuple(split(part, 1) for part in phi)
-        # Slice only each block's own (right-half, left-half) submatrix so the block axis stays outside
-        # every contraction and an overflowing tangent in one block never leaks into another.
-        rl = jnp.reshape(da, (*da.shape[:-2], blocks, 2, half, blocks, 2, half))[..., :, 1, :, :, 0, :]
-        pairs = jnp.moveaxis(jnp.diagonal(rl, axis1=-4, axis2=-2), -1, -3)
+        G = tuple(split(part, 0) for part in log)
+        b, doc, team = (split(x, 0) for x in (beta, *(jnp.broadcast_to(t, beta.shape) for t in (ids, teams))))
+        kept = ((team[..., 1, :, None] > team[..., 0, None, :])
+                & (doc[..., 1, :, None] == doc[..., 0, None, :]))
+        # A pair's log decay of the two double-float prefixes, rounded once (a prefix rounded to fp32 put
+        # it `eps |G|` off, the crossing form's turn gradient 2.5 to 5.3 times the recurrence's error).
+        lag = compensated_difference(tuple(part[..., 1, :, None] for part in G),
+                                     tuple(part[..., 0, None, :] for part in G))
+        # A pair of another document or group selected out before any product meets it, its score, decay
+        # and gate weight each zero there: weighed by exp(-inf) after them, two documents' cotangent of
+        # 2^127 and value of two were inf times zero, and a gate weight past the largest likewise (row 8566).
+        scores = jnp.where(kept, jnp.einsum('...iv,...jv->...ij', do[..., 1, :, :], v[..., 0, :, :]), 0.0)
+        weights = jnp.where(kept, scale * b[..., 0, None, :], 0.0)
+        pairs = scores * jnp.exp(jnp.where(kept, lag, -jnp.inf)) * weights
+        # Each half rotated into the block midpoint's frame: readers sum (mid, s], writers sum -(u, mid].
+        # Scale operands above 2^125 by 0.5 (exact power of two) before rotating so a rotation's <=sqrt(2)
+        # growth cannot overflow before the pair weight enters (base review b9f004f74 F1).
         neg_mid = tuple(-part[..., 0, -1:, :] for part in p)
         p_later = compensated_add(tuple(part[..., 1, :, :] for part in p), neg_mid)
         p_earlier = compensated_add(tuple(part[..., 0, :, :] for part in p), neg_mid)
-        q_later = scan.rotated(q_s[..., 1, :, :], *scan.rotation(*p_later)).astype(query.dtype)
-        k_earlier = scan.rotated(k_s[..., 0, :, :], *scan.rotation(*p_earlier)).astype(key.dtype)
-        inv_q, inv_k = iq[..., 1, :, :], ik[..., 0, :, :]
+        q_raw, k_raw = q[..., 1, :, :], k[..., 0, :, :]
+        sq, inv_q = _rotated_scale(q_raw)
+        sk, inv_k = _rotated_scale(k_raw)
+        q_later = scan.rotated(q_raw * sq, *scan.rotation(*p_later)).astype(q_raw.dtype)
+        k_earlier = scan.rotated(k_raw * sk, *scan.rotation(*p_earlier)).astype(k_raw.dtype)
+        limit = np.float32(2.0 ** 125)
         small_p = jax.lax.stop_gradient(jnp.abs(pairs) <= limit)
         p_big = jnp.where(small_p, 0.0, pairs)
         p_small_k = jnp.where(small_p, pairs * jnp.swapaxes(inv_k, -1, -2), 0.0)
@@ -330,6 +331,7 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
         total = total + jnp.reshape(level, (*level.shape[:-4], length, level.shape[-1]))
         size = half
     return total
+
 
 def turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, starts, *, scale: float,
                   group: int, pairs: int, documents=None, held: int = 0, entry=None) -> jax.Array:

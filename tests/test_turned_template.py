@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, equations, with_gradients
 from test_recurrence_chunk import (
     CHUNK,
     DOCUMENTS,
@@ -81,16 +81,9 @@ def test_a_forward_only_turned_call_keeps_no_more_than_its_frames():
 
 
 @pytest.mark.parametrize("group", [1, 4])
-def test_turned_halves_shares_one_pair_score_pass_with_block_isolation(group):
-    """Row 7672: `turned._halves` computes the pair-score pass (`do @ v^T`, `compensated_difference`, `exp`)
-    once per chunk while keeping each bisection level's contractions block-diagonal.
-    Checks:
-    1. Exactly one pair-score `dot_general` reducing the distinct value width `values != keys` (vs `log2(C/g)`
-       before), regardless of how many compact block contractions follow.
-    2. 8-seed Check 1 parity against the direct pairwise crossing formula with an interior document cut at
-       token 37 so the root bisection level carries both valid and masked pairs."""
-    from reference_error import assert_as_exact
-
+def test_turned_halves_scores_only_pairs_crossing_the_midpoint(group):
+    """One value contraction per crossing pair, never a retained full chunk square. Hold every
+    gradient to the direct crossing formula with an interior document boundary (rows 7672, 8656)."""
     from dew.nn.kernels.templates.recurrence import turned
 
     rows, heads, chunks, length, keys, values, pairs = 1, 2, 1, 64, 16, 24, 8
@@ -144,28 +137,18 @@ def test_turned_halves_shares_one_pair_score_pass_with_block_isolation(group):
         return turned._halves(query, key, phi, value, d_out, log, beta, ids, teams,
                               scale=scale, group=group)
 
-    def score_dots(jaxpr) -> list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]]:
-        found = []
-        for eqn in jaxpr.eqns:
-            if eqn.primitive.name == "dot_general":
-                (lhs_c, rhs_c), _ = eqn.params["dimension_numbers"]
-                lshape = eqn.invars[0].aval.shape
-                rshape = eqn.invars[1].aval.shape
-                oshape = eqn.outvars[0].aval.shape
-                if (len(lhs_c) == 1 and len(rhs_c) == 1
-                        and lshape[lhs_c[0]] == values and rshape[rhs_c[0]] == values):
-                    found.append((lshape, rshape, oshape))
-            for param in eqn.params.values():
-                sub = getattr(param, "jaxpr", param)
-                if hasattr(sub, "eqns"):
-                    found.extend(score_dots(sub))
-        return found
-
-    dots = score_dots(jax.make_jaxpr(ours)(*draw(0)).jaxpr)
-    assert len(dots) == 1, (group, dots)
-    assert dots[0][2][-2:] == (length, length), dots
+    # Ignore the key/angle contractions: the score dots alone contract over this distinct value axis.
+    entries = 0
+    for eqn in equations(jax.make_jaxpr(ours)(*draw(0)).jaxpr):
+        if eqn.primitive.name == 'dot_general':
+            (lhs, rhs), _ = eqn.params['dimension_numbers']
+            if (len(lhs) == len(rhs) == 1 and eqn.invars[0].aval.shape[lhs[0]] == values
+                    and eqn.invars[1].aval.shape[rhs[0]] == values):
+                entries += math.prod(eqn.outvars[0].aval.shape)
+    useful = rows * heads * chunks * length * (length - group) // 2
+    assert 0 < entries <= useful, (entries, useful)
     assert_as_exact(jax.jit(ours), jax.jit(direct_crossing), draw,
-                    f"turned _halves shared score pass (group={group})", seeds=8,
+                    f"turned crossing pairs (group={group})", seeds=8,
                     truth_fn=jax.jit(direct_crossing))
 
 
