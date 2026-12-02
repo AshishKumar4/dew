@@ -141,7 +141,7 @@ def test_an_accurate_sparse_decode_reads_only_its_selected_keys():
     query = jnp.zeros((1, 2, 2, 32), dtype)
     latent = jnp.zeros((1, 3, 32), dtype).at[0, :, 0].set(jnp.asarray([1, 2, 64], dtype))
     projection = jnp.zeros((32, 2, 1), dtype).at[0].set(1)
-    selected = jnp.asarray([[[0, -1], [0, 1]]], jnp.int32)
+    selected = jnp.asarray([[[1, -1], [0, 1]]], jnp.int32)
 
     def attend():
         return sparse_latent_attention(query, query, latent, jnp.zeros_like(latent),
@@ -151,7 +151,7 @@ def test_an_accurate_sparse_decode_reads_only_its_selected_keys():
         with generation.routes() as routes:
             out = attend()
         assert [r.kernel for r in routes if r.choice == "sparse_attention"] == ["xla"]
-        np.testing.assert_array_equal(np.asarray(out[0, :, :, 0]), [[1, 1], [1.5, 1.5]])
+        np.testing.assert_array_equal(np.asarray(out[0, :, :, 0]), [[2, 2], [1.5, 1.5]])
         with generation.chosen(sparse_attention="template"), pytest.raises(KernelRefused) as refused:
             attend()
         assert refused.value.first.code == "form"

@@ -370,7 +370,8 @@ def test_an_accurate_paged_step_gathers_its_window_instead_of_the_fold():
 
 
 @pytest.mark.parametrize("layout", [KVCache(), KVCache(page_size=16)], ids=["dense", "paged"])
-def test_accurate_mixed_decode_reads_the_continuing_prompts_own_prefix(layout):
+@pytest.mark.parametrize("named", [False, True], ids=["auto", "template"])
+def test_accurate_mixed_decode_reads_the_continuing_prompts_own_prefix(layout, named):
     """One row decodes while the other admits a two-token continuation over its own previous value."""
     from dew.batch import coordinates
     from dew.nn.inputs import Admitted, AttentionMetadata, MixerCall
@@ -380,16 +381,19 @@ def test_accurate_mixed_decode_reads_the_continuing_prompts_own_prefix(layout):
     layer, variables = _two_key_window(layout, prefix)
     table = variables["cache"][TABLE][1:2] if layout.page_size else None
     admitted = Admitted(jnp.asarray([1]), jnp.asarray([2]), tables=table, continuing=True)
-    valid = jnp.asarray([[True, False, True, True]])
+    valid = jnp.asarray([[True, False, True, True, False]])
     call = MixerCall(AttentionMetadata(admitted=admitted, coordinates=coordinates(valid.shape, valid=valid)),
                      decode=True)
-    tokens = jnp.zeros((1, 4, 4), jnp.bfloat16).at[..., 3].set(jnp.asarray([[4, 128, 2, 6]]))
-    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="portable"),
+    tokens = jnp.zeros((1, 5, 4), jnp.bfloat16).at[..., 3].set(jnp.asarray([[4, 128, 2, 6, 128]]))
+    choices = {"attention": "template"} if named else {}
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="portable", **choices),
           generation.run_precision(Numerics(forms="accurate")), generation.routes() as routes):
         out, mutable = layer.apply(variables, tokens, call, mutable=["cache"])
     np.testing.assert_array_equal(mutable["cache"][CURSOR], [3, 4])
     np.testing.assert_array_equal(np.asarray(out)[0, [0, 2, 3], 0], [6, 9, 4])
     assert any(r.choice == "attention_mainloop" for r in routes)
+    if named:
+        np.testing.assert_array_equal(out[0, 4], 0)
 
 
 @pytest.mark.parametrize("tpu", ["v5e", "v6e"])
