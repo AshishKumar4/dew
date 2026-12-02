@@ -224,10 +224,12 @@ class Capture:
     def evidence(self) -> dict[str, str]:
         """What a red row says of its capture, once `stacks` has ended it: `capture`, "armed", or why it was
         not; and where a signal ended a process of it, `natives`, "read" where the collector read every such
-        process's stacks, else "unread", by the marks each process's handler and the collector made, never by
-        words in the stacks' text, which carries each process's own output (audit, 2026-12-02: an abort whose
-        stderr said "worker ended by signal 6" read as unread, and output could mimic a read). The land queue
-        publishes a red that does not repeat only on both (bible §88)."""
+        process's stacks and closed its record, else "unread" (a process seen whose record the collector never
+        closed among them), by the marks each process's handler and the collector made, never by words in the
+        stacks' text, which carries each process's own output (audit, 2026-12-02: an abort whose stderr said
+        "worker ended by signal 6" read as unread, and output could mimic a read). A mark says how the
+        collector read a process, not that its stacks are kept: an exception that rests on them rests on the
+        record itself. The land queue publishes a red that does not repeat only on both (bible §88)."""
         ended = max(self.signalled, self.recorded)
         return {"capture": "armed" if self.variables else self.why or "not armed",
                 **({"natives": "read" if self.read == ended else "unread"} if ended else {})}
@@ -389,9 +391,10 @@ def captured(pid: str) -> str:
 def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
     """The collector: each process that writes `<pid> <signal>` to `pipe` as a signal ends it (`SHIM`) gets
     every thread's stack read (`read`), every native frame's address located (`addresses`) and what its stdout
-    and stderr held where those are files (`captured`), appended to `stacks`; its own record of the process,
-    `done/read.<pid>` or `done/unread.<pid>` (`Capture.evidence`); then `done/done.<pid>`, its word that it
-    may die. Opened for reading and writing, so the pipe never reads its end between writers."""
+    and stderr held where those are files (`captured`), appended to `stacks`; once that record is closed, its
+    own mark of the process, `done/read.<pid>` or `done/unread.<pid>` (`Capture.evidence`); then
+    `done/done.<pid>`, its word that it may die. Opened for reading and writing, so the pipe never reads its
+    end between writers."""
     with open(os.open(pipe, os.O_RDWR), encoding="ascii", errors="replace") as said:
         (done / "ready").touch()
         for line in said:
@@ -401,8 +404,6 @@ def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
                 continue
             pid, signum = parts
             frames, held = read(pid, spy, began)
-            # The collector's own record of the process, apart from what it writes of it (`Capture.evidence`).
-            (done / f"{'read' if held else 'unread'}.{pid}").touch()
             where, _ = addresses(pid, spy, began)
             output = captured(pid)
             with stacks.open("a") as out:
@@ -410,6 +411,10 @@ def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
                 header = HELD if held else UNREAD
                 out.write(f"== process {pid} ended by signal {signum} ({at}): {header}\n"
                           f"{frames}\n{where}\n{output}")
+            # The collector's own mark of how it read the process (`Capture.evidence`), made only once the
+            # process's record is written and closed: a collector stopped before then leaves it seen and
+            # unread.
+            (done / f"{'read' if held else 'unread'}.{pid}").touch()
             (done / f"done.{pid}").touch()
 
 
