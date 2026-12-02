@@ -444,10 +444,8 @@ def _normalize_pair_jax(small: jax.Array, big: jax.Array) -> tuple[jax.Array, ja
 
 
 def _recombine_jax(small: jax.Array, big: jax.Array) -> jax.Array:
-    """Recombine `(small, big * 2^-16)` without overflowing when large opposite-sign buckets cancel."""
-    return jnp.where(jnp.abs(big) > jnp.float32(_BIG_SCALED),
-                     (big + small * jnp.float32(_BIG_DOWN)) * jnp.float32(_BIG_UP),
-                     small + big * jnp.float32(_BIG_UP))
+    """Read the canonical live state (at most one bucket is nonzero)."""
+    return small + big * jnp.float32(_BIG_UP)
 
 
 def _log_add_jax(first: tuple[jax.Array, jax.Array], then: tuple[jax.Array, jax.Array]):
@@ -474,7 +472,8 @@ def _log_apply_pair_jax(small: jax.Array, big: jax.Array, log_d: tuple[jax.Array
     s_part = jnp.where(deep, s_part + b_deep, s_part)
     s_out = jnp.where(cut, add_s, (s_part + s_part * g_lo) + add_s)
     b_out = jnp.where(cut | deep, add_b, (b_plain + b_plain * g_lo) + add_b)
-    return _normalize_pair_jax(s_out, b_out)
+    # An affine prefix has no entering state yet. Keep the two scales separate until it does.
+    return s_out, b_out
 
 
 def _log_interpreted(log_decays: jax.Array, writes: jax.Array, carried: jax.Array, exclusive: bool):
@@ -502,12 +501,13 @@ def _log_interpreted(log_decays: jax.Array, writes: jax.Array, carried: jax.Arra
     ex_s = jnp.concatenate([zero_1, p_s[:-1]])
     ex_b = jnp.concatenate([zero_1, p_b[:-1]])
     h0_s, h0_b = _split_big_jax(jnp.broadcast_to(jnp.asarray(carried, jnp.float32), (THREADS,)))
-    s_state, h_state = _log_apply_pair_jax(h0_s, h0_b, (ex_hi, ex_lo), ex_s, ex_b)
+    s_state, h_state = _normalize_pair_jax(*_log_apply_pair_jax(h0_s, h0_b, (ex_hi, ex_lo), ex_s, ex_b))
     steps = []
     for i in range(count):
         if exclusive:
             steps.append(_recombine_jax(s_state, h_state))
-        s_state, h_state = _log_apply_pair_jax(s_state, h_state, (g_t[:, i], zero_t), w_s[:, i], w_b[:, i])
+        s_state, h_state = _normalize_pair_jax(*_log_apply_pair_jax(
+            s_state, h_state, (g_t[:, i], zero_t), w_s[:, i], w_b[:, i]))
         if not exclusive:
             steps.append(_recombine_jax(s_state, h_state))
     states = jnp.stack(steps, axis=1).reshape(positions)
@@ -543,14 +543,8 @@ def _normalize_pair_mlir(small, big):
 
 
 def _recombine_mlir(small, big):
-    """Recombine `(small, big * 2^-16)` in Mosaic GPU MLIR without overflowing on cancellation."""
-    f32 = ir.F32Type.get()
-    up = arith.constant(f32, _BIG_UP)
-    down = arith.constant(f32, _BIG_DOWN)
-    is_big = arith.cmpf(arith.CmpFPredicate.OGT, mlir_math.absf(big), arith.constant(f32, _BIG_SCALED))
-    shifted = arith.mulf(arith.addf(big, arith.mulf(small, down)), up)
-    plain = arith.addf(small, arith.mulf(big, up))
-    return arith.select(is_big, shifted, plain)
+    """Read the canonical live state in Mosaic GPU MLIR."""
+    return arith.addf(small, arith.mulf(big, arith.constant(ir.F32Type.get(), _BIG_UP)))
 
 
 def _log_add_mlir(a_hi, a_lo, b_hi, b_lo):
@@ -582,7 +576,7 @@ def _log_apply_pair_mlir(small, big, g_hi, g_lo, add_s, add_b):
     s_part = arith.select(is_deep, arith.addf(s4, b4), s1)
     s_out = arith.select(is_cut, add_s, arith.addf(_fused(s_part, g_lo, s_part), add_s))
     b_out = arith.select(arith.ori(is_cut, is_deep), add_b, arith.addf(_fused(b1, g_lo, b1), add_b))
-    return _normalize_pair_mlir(s_out, b_out)
+    return s_out, b_out
 
 
 def _log_pair(first, then):
@@ -611,7 +605,7 @@ def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.Fragm
 
     def token_step(s_cur, h_cur, g_i, b_i):
         b_s, b_h = _split_big_mlir(b_i)
-        return _log_apply_pair_mlir(s_cur, h_cur, clamped_log(g_i), zero, b_s, b_h)
+        return _normalize_pair_mlir(*_log_apply_pair_mlir(s_cur, h_cur, clamped_log(g_i), zero, b_s, b_h))
 
     g_hi, g_lo, s_run, h_run = zero, zero, zero, zero
     for i in range(count):
@@ -622,7 +616,7 @@ def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.Fragm
                                           identity=(zero, zero, zero, zero), reverse=False)
     [h0] = carried.registers.flat
     h0_s, h0_b = _split_big_mlir(h0)
-    s_state, h_state = _log_apply_pair_mlir(h0_s, h0_b, prefix[0], prefix[1], prefix[2], prefix[3])
+    s_state, h_state = _normalize_pair_mlir(*_log_apply_pair_mlir(h0_s, h0_b, *prefix))
     states = []
     for i in range(count):
         if exclusive:
