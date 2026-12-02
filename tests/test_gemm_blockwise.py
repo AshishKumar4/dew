@@ -714,21 +714,23 @@ def fp8_codes_convert_as_the_rounding_does():
     every = np.concatenate([grid, midpoints, near, small, past, [0.0]])
     values = np.concatenate([every, -every, [np.nan]]).astype(np.float32)
     words = np.concatenate([values, np.zeros(-len(values) % bits.E4M3.codes_per_word, np.float32)])
-    # Whole words for a natural write, the natural short tail, and a transposing write held as FP8.
-    for shaped, transposed in ((words, False), (np.append(words, np.float32(-448)), False), (words, True)):
-        shaped = jnp.asarray(shaped)
-        encode = functools.partial(fake_quant.fp8_codes, transposed=transposed)
-        rounded = jax.jit(lambda x: fake_quant._round_e4m3fn(jnp.clip(x, -448, 448)))(shaped)
+    # Whole words, a natural short tail, and a non-square transpose inside the executable. The last
+    # case fuses the same transpose that forms the training bank into the clipped E4M3 conversion.
+    def encode(x, *, transposed):
+        return fake_quant.fp8_codes(x.T if transposed else x, transposed=transposed)
+    for source, transposed in ((words, False), (np.append(words, np.float32(-448)), False),
+                               (words.reshape(4, -1), True)):
+        shaped = jnp.asarray(source)
+        code = functools.partial(encode, transposed=transposed)
+        ordered = jnp.asarray(source.T) if transposed else shaped
+        rounded = jax.jit(lambda x: fake_quant._round_e4m3fn(jnp.clip(x, -448, 448)))(ordered)
         for excess in (False, True):
-            # Under XLA GPU's excess precision too, which deletes a bare f32 -> f8 -> f32 pair (its review).
-            converted = jax.jit(encode,
-                                compiler_options={"xla_allow_excess_precision": excess})(shaped)
+            converted = jax.jit(code, compiler_options={"xla_allow_excess_precision": excess})(shaped)
             _same_codes(converted, rounded)
-        # Its derivative the rounding's, zero, on a GPU as on a CPU (train 1495's review K-F1: the casts'
-        # own passed the tangent through, ones for zeros).
-        differentiated = jax.jit(functools.partial(jax.jvp, encode))
+        # The casts' native JVP would pass a tangent through; the rounding's derivative is zero.
+        differentiated = jax.jit(functools.partial(jax.jvp, code))
         _, tangent = differentiated((shaped,), (jnp.ones_like(shaped),))
-        np.testing.assert_array_equal(np.asarray(tangent), np.zeros(shaped.shape, np.float32))
+        np.testing.assert_array_equal(np.asarray(tangent), np.zeros(ordered.shape, np.float32))
 
 
 @pytest.mark.parametrize('transposed', [False, True])
