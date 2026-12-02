@@ -259,7 +259,8 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
     device's plan), on par from float64 with its reference's (`held_to`: mamba_ssm's on a GPU, the portable
     scan's interpreted), over check 1's fewest draws."""
     shape = SHAPES[case]
-    planned = {} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident)}
+    planned = ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
+                                         "blocked": tiles.blocked})
     template = taken_scan(dtype, **planned)
 
     def draws(seed):
@@ -1324,7 +1325,8 @@ def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
     assert np.isfinite(float(np.asarray(grads[4])[0, -1, 0])) and float(np.asarray(grads[4])[0, -1, 0]) > 0.0
 
     def direct_chunk48(x_, dt_, a_, b_, c_, d_, h0_):
-        return selective.selective_scan(x_, dt_, a_, b_, c_, d_, h0_, family=family, chunk=48, interpret=True)
+        return selective.selective_scan(x_, dt_, a_, b_, c_, d_, h0_, family=family, chunk=48,
+                                        interpret=True, blocked=True)
 
     def draw(seed: int):
         rng = np.random.default_rng([7878, seed])
