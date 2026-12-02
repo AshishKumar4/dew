@@ -1,11 +1,11 @@
 """Products and quotients kept in range: a value's product with others taken over their significands, each
 operand divided by its binade's power of two first, the significands' product carried as a double float and
-the binades' sum set back last (`balanced`), so no intermediate leaves the range where the result does not
-and a normal result rounds once; a product of operands to the powers +1 and -1 entry by entry as one scaled
+the binades' sum set back last (`balanced`), so no intermediate leaves the range where the result does not and
+a normal result rounds once; a product of operands to the powers +1 and -1 entry by entry as one scaled
 contraction (`ranged_product`), whose derivatives at every order are the contraction again; the correctly
 rounded division's denominator derivative by it (`over_denominator`, `precision.correctly_rounded_divide`'s),
-its higher orders the ranged product's; the binade a linear map's seed is normalized by (`largest_binade`);
-and a special division's subnormal stand-in from its bits (`stood_in`, `finite_nonzero`)."""
+its higher orders the ranged product's; the binades a linear map's seed is normalized by (`largest_binade`,
+`binade_parts`); and a special division's subnormal stand-in from its bits (`stood_in`, `finite_nonzero`)."""
 from __future__ import annotations
 
 import functools
@@ -71,6 +71,25 @@ def largest_binade(value: jax.Array, axis: int = -1) -> jax.Array:
     return _binade(jnp.max(jnp.abs(value), axis=axis, keepdims=True))
 
 
+def binade_parts(value: jax.Array, axis: int = -1) -> tuple[tuple[jax.Array, jax.Array], ...]:
+    """`value` as two parts along `axis`, each over its own largest binade (`largest_binade`, exact) with
+    that binade, whose sum, each set back (`precision.power2`), is `value`: the first its entries within the
+    normal range beneath its largest, the second what the first flushed, at its own scale. So a map linear in
+    `value` takes each part at its significands' scale and a small entry beside a large one keeps its share
+    (`2^-30` beside `2^127`, row 13232). An entry more than twice the format's normal range beneath the
+    largest flushes; a non-finite value is its first part whole, its second zero."""
+    from .precision import power2
+
+    parts = []
+    rest = value
+    for _ in range(2):
+        exponent = largest_binade(rest, axis)
+        part = power2(rest, -exponent)
+        parts.append((part, exponent))
+        rest = jnp.where(jnp.isfinite(rest), rest - power2(part, exponent), 0)
+    return tuple(parts)
+
+
 def _scaled_by(value: jax.Array, exponent: jax.Array) -> jax.Array:
     """`value * 2^exponent` for a `value` within a few binades of one: up by two exact products (infinite
     past the largest), down by a division by an exact power that keeps it normal and a last correctly
@@ -96,7 +115,8 @@ def balanced(value: jax.Array, multipliers: Sequence[jax.Array], divisors: Seque
     back last (`_scaled_by`) on that pair rounded once. So no intermediate leaves the range where the result
     does not (`2^-12 * 2^-149 / 2^-140 / 2^-140` is `2^119`, where `2^-12 / 2^-140` overflows and `2^-12 *
     2^-149` flushes), and a normal result rounds once from a pair whose low part each quotient rounds: the
-    exact value's rounding but within a few `2^-48` of the result of a tie (`(1.5 + a) / 4 * 4 (1.5 - a) /
+    exact value's rounding but within a few `2^-48` of a rounding midpoint, where it may take the other
+    neighbour, the largest finite value's the infinity among them (row 15128) (`(1.5 + a) / 4 * 4 (1.5 - a) /
     (1.5 2^-64)^2` at `a = 5 2^-14` is fp32's largest, where the significands' rounded product `2.25` carried
     it to the infinity: row 13232's (e)); a subnormal result rounds again where it is set back, and a zero
     keeps its sign. A float64 subnormal is its value only where the backend keeps one."""
