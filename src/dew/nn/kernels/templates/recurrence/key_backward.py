@@ -19,8 +19,8 @@ from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.templates import mosaic, operands, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer
 from dew.nn.kernels.templates.recurrence import own_pairs
-from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.recurrence.mainloop import (
+    FAST_PARTS,
     Call,
     Held,
     Operand,
@@ -52,6 +52,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_views,
     whole_blocks,
 )
+from dew.nn.kernels.templates.recurrence.table import turn_load_scale
 from dew.nn.kernels.templates.resources import largest_live_set
 
 
