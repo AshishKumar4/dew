@@ -1016,9 +1016,9 @@ def _typed(backward, parameters: int = 0):
 
 
 class _Norm(NamedTuple):
-    """One fused norm's static arithmetic: everything but its operands. The
-    weight reaches the kernels in fp32, `stored` its own dtype, in which the
-    offset adds; the activation gates only a norm called with a gate."""
+    """One fused norm's static arithmetic: `_weight` widens its load in registers and adds any offset
+    in the original `stored` dtype, including when the map supplied it widened for its transpose. The
+    activation gates only a norm called with a gate."""
     epsilon: float
     dtype: str
     offset: bool
@@ -1192,14 +1192,14 @@ def _norm(epsilon: float, dtype, offset: bool, after_cast: bool, scale, activati
 
 
 def _widened(scale):
-    """The weight in fp32 for the kernels, and across a mesh's row shards (`_per_shard`), so its gradient is
-    summed widened before it is rounded to its own dtype (`_typed`; the map's transpose's sum there)."""
+    """Widen a replicated weight before mapping, so its gradient sums over row shards before the
+    stored dtype's rounding. A local kernel widens its own load in `_weight`."""
     return None if scale is None else scale.astype(at_least_fp32(scale.dtype))
 
 
 def _stored(portable, norm: _Norm, at: int):
-    """`portable` given the weight, operand `at`, in its stored dtype: the kernels read it widened
-    (`_widened`) and round it back there (`_weight`)."""
+    """`portable` given the weight in its stored dtype: a sharded call may have widened it before
+    the map so the transpose can sum its weight partials before rounding."""
     def stated(*operands):
         weight = operands[at]
         stored = None if weight is None else weight.astype(norm.stored)
@@ -1229,13 +1229,13 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
                                                                      epilogue=epilogue)
 
     def forward(x, branch, scale):
-        outputs, mean_square = _rms_with_mean_square(x, branch, _widened(scale), None, norm)
+        outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm)
         return outputs, (outputs[0], mean_square)
 
     def backward(saved, operands, cotangents):
         stream, mean_square = saved
         ds, dy = map(_cotangent, cotangents)
-        dstream, _, dscale = _rms_backward_call(stream, _widened(operands[2]), None, mean_square, dy, ds,
+        dstream, _, dscale = _rms_backward_call(stream, operands[2], None, mean_square, dy, ds,
                                                 norm)
         # The sum's two addends share its cotangent: one buffer, read by both.
         return dstream, dstream, dscale
@@ -1256,12 +1256,12 @@ def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, po
                                                                      epilogue=epilogue)
 
     def forward(x, scale):
-        (_, y), mean_square = _rms_with_mean_square(x, None, _widened(scale), None, norm)
+        (_, y), mean_square = _rms_with_mean_square(x, None, scale, None, norm)
         return y, mean_square
 
     def backward(mean_square, operands, dy):
         x, scale = operands
-        dx, _, dscale = _rms_backward_call(x, _widened(scale), None, mean_square, dy, None, norm)
+        dx, _, dscale = _rms_backward_call(x, scale, None, mean_square, dy, None, norm)
         return dx, dscale
 
     local = contracted("test_the_fused_norms_and_products_hold_every_order")(
@@ -1278,12 +1278,12 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
     norm = _norm(epsilon, dtype, offset=False, after_cast=False, scale=scale, activation=activation)
 
     def forward(x, gate, scale):
-        (_, y), mean_square = _rms_with_mean_square(x, None, _widened(scale), gate, norm)
+        (_, y), mean_square = _rms_with_mean_square(x, None, scale, gate, norm)
         return y, mean_square
 
     def backward(mean_square, operands, dy):
         x, gate, scale = operands
-        return _rms_backward_call(x, _widened(scale), gate, mean_square, dy, None, norm)
+        return _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
 
     local = contracted("test_the_fused_norms_and_products_hold_every_order")(
         generation.linear_tangent(forward, _typed(backward, parameters=1), _stored(portable, norm, 2),
