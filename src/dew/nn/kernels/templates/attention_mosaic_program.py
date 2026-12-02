@@ -1246,9 +1246,9 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
     operation takes (jax 0.11.2's layout inference finds none for a `[64, 1]` or `[1, 64]` array's convert or
     compare, a lowering probe for an H100), so a hook that reshapes or indexes an axis fails to lower here,
     never silently; a pointwise hook is the same function of either. A score tile whose rows are its keys
-    (`keys_first`, `[bk, bq]`) reads the dense side from its physical K×Q copy, or transposes the
-    selected Q×K tile locally on TPU. A walk's `held` value of it (`held_params`) is its vector broadcast along
-    the tile's rows; a step's `slot` of it where it rides the walk's stream (`score_streams`), the tile's
+    (`keys_first`, `[bk, bq]`) reads a keys-first dense copy or transposes the selected tile locally on TPU.
+    A held side (`held_params`) is its vector broadcast along the rows. A step reads a side that rides
+    its stream (`score_streams`) from the slot's
     share of the slot from `at` (its rows' first and its columns'), a vector's along the tile's columns, the
     stream's axis. A band's (`Kind.BAND`) the tile at the keys' column of its query tile's band from their
     origin (`origins`, its QUERY side after it, a scalar a query tile: one origin a `band.BAND_GROUP`),

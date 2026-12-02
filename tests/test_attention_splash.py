@@ -298,8 +298,8 @@ def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(
     dy = q.at[..., 0].set(jnp.asarray(np.ldexp(cot[None, :, None], do_exp[:, None, :]), q.dtype))
     # Distinguish a read at (q,k) from its transpose, but keep each score equal: side * side is 1.
     signs = np.where((np.arange(queries)[:, None] + 2 * np.arange(keys)) % 5 < 2, -1., 1.)
-    bias = jnp.asarray(np.broadcast_to(signs, (1, 1, queries, keys) if shared else (batch, heads, queries, keys)),
-                       q.dtype)
+    shape = (1, 1, queries, keys) if shared else (batch, heads, queries, keys)
+    bias = jnp.asarray(np.broadcast_to(signs, shape), q.dtype)
     spans = template.spans(queries, keys, batch, lengths=jnp.asarray(lengths))
 
     def pull(q, k, v, bias, dy):
@@ -311,8 +311,9 @@ def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(
             origins = jnp.full((batch, 1, queries), -256, jnp.int32)
             sides = (Side(bias, template.Kind.TILE), Side(band, template.Kind.BAND),
                      Side(origins, template.Kind.QUERY))
-            hooks = template.Hooks(score=Hook(lambda s, q, k, dense, stripe, origin: s + dense*dense + 2*stripe,
-                                              sides))
+            def mixed(logits, q_pos, k_pos, dense, stripe, origin):
+                return logits + dense * dense + 2 * stripe
+            hooks = template.Hooks(score=Hook(mixed, sides))
         _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, interpret=True,
                                             residuals=template.Kept.SPLIT)
         grad = attention_mosaic.backward(q, k, v, spans, hooks, dy, residuals=tuple(saved), interpret=True)
