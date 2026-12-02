@@ -142,6 +142,7 @@ def test_a_packed_bf16_template_step_compiles_on_libtpus_v5e():
     """The 200-token T5-bias call, including dQ/dK/dV and bias gradients. An arbitrary scalar offset
     into the packed span table cannot be a 4096-bit DMA; lower and compile, rather than interpreting it."""
     from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
     from dew.training.ahead import compile_only_tpus
 
     device = compile_only_tpus("v5e:1x1")[0]
@@ -156,7 +157,21 @@ def test_a_packed_bf16_template_step_compiles_on_libtpus_v5e():
                                             segment_ids=ids, implementation="template")
 
     with generation.assumed("v5e"), jax.set_mesh(mesh), generation.chosen(attention_mainloop="mosaic"):
-        jax.jit(with_gradients(attend)).trace(q, q, q, bias, q).lower(lowering_platforms=("tpu",)).compile()
+        lowered = jax.jit(with_gradients(attend)).trace(q, q, q, bias, q).lower(lowering_platforms=("tpu",))
+        lowered.compile()
+    # Each walk reads the padded bias, not a widened full [B,H,Q,K] copy. dKV's fp32 gradient buffer
+    # has its own leading parameter axis and is intentionally not part of this input check.
+    seen = set()
+    for call in kernel_calls(lowered, unrun=True):
+        stage = call.name.partition("__l")[0]
+        if not stage.startswith(("attention_forward", "attention_training", "attention_dq", "attention_dkv")):
+            continue
+        bias_types = {dtype for shape, dtype in call.signature[0] if len(shape) == 4 and shape[:2] == (1, 2)
+                      and min(shape[2:]) >= 200}
+        if bias_types:
+            assert bias_types == {"bf16"}, (call.name, bias_types)
+            seen.add(stage.split("_")[1])
+    assert seen & {"forward", "training"} and {"dq", "dkv"} <= seen, seen
 
 
 @INTERPRETS
@@ -209,6 +224,53 @@ def test_mxu_query_gradients_are_zero_with_only_one_admissible_key():
         dq = jax.jit(pull)(q, k, v, bias, jnp.where(ids[:, :, None, None] != 0, dout, 0))
     for row, place in [(0, 0), (0, 43), (1, 0), (1, 71)]:
         np.testing.assert_array_equal(dq[row, place], jnp.zeros_like(q[row, place]))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("shared,nonlinear", [(False, False), (True, False), (True, True)],
+                         ids=["per-head", "broadcast-batch-and-head", "non-additive-tile"])
+def test_packed_tpu_bias_is_widened_on_the_tile_in_both_gradient_walks(shared, nonlinear):
+    """A BF16 T5 bias over partial tiles and two documents per row. Check the output and every
+    cotangent, including the sum into the shared bias, against the same call on the reference."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows, tokens, heads, width = 2, 135, 3, 64
+    segments = packed_ids((43, 90), (71, 64), length=tokens)
+    visible = (segments != 0)[:, :, None, None]
+    bias_shape = (1, 1, tokens, tokens) if shared else (rows, heads, tokens, tokens)
+
+    def draw(seed):
+        q, k, v = qkv((rows, tokens, heads, width), jnp.bfloat16, seed=seed)
+        bias = 0.5 * jax.random.normal(jax.random.key(2 * seed + 1), bias_shape)
+        dy = jax.random.normal(jax.random.key(2 * seed + 2), q.shape)
+        return q, k, v, bias.astype(q.dtype), dy.astype(q.dtype)
+
+    def reference(q, k, v, bias):
+        if nonlinear:
+            bias = jnp.square(bias.astype(jnp.result_type(bias, jnp.float32)))
+        out = scaled_dot_product_attention(q, k, v, bias=bias, causal=True, segment_ids=segments,
+                                           sliding_window=64, implementation="reference")
+        return jnp.where(visible, out, 0)
+
+    def mosaic_step(q, k, v, bias, dy):
+        spans = template.spans(tokens, tokens, rows, causal=True, segment_ids=segments, sliding_window=64)
+        def score(x, ctx, side):
+            del ctx
+            # Squaring at BF16 and widening afterwards would lose the derivative's/integrand's bits.
+            return x + jnp.square(side)
+        fn = score if nonlinear else template.Biased(None)
+        hooks = template.Hooks(score=Hook(fn, (Side(bias, template.Kind.TILE),)))
+        with generation.assumed("v5e", interpreted=True):
+            out, *saved = attention_mosaic.forward(q, k, v, spans, hooks, interpret=True,
+                                                   residuals=template.Kept.SPLIT)
+            grads = attention_mosaic.backward(q, k, v, spans, hooks, jnp.where(visible, dy, 0),
+                                              residuals=tuple(saved), interpret=True)
+        return jnp.where(visible, out, 0), grads.query, grads.key, grads.value, grads.score_params[0]
+
+    assert_as_exact(jax.jit(mosaic_step), jax.jit(with_gradients(reference)), draw,
+                    f"TPU BF16 tile-local packed bias, shared={shared}, nonlinear={nonlinear}", seeds=FEWEST_SEEDS)
 
 
 ORACLE_CASES = {
