@@ -2,7 +2,7 @@
 the template's forward and backward differentiated at every order (`generation.linear_tangent`), on the
 mainloops the process's calls run on.
 
-On a GPU the process places calls on, of sm80 or later (`generation.bf16_dot_runs`), the forward and the
+On a CUDA GPU of sm80 or later (`attention.on_gpu`), the forward and the
 backward run on the Mosaic template, Mosaic GPU's mainloop, where it runs the call on the device
 (`attention_mosaic.forward_declined`, `attention_mosaic.backward_declined` none: its family has a bundle
 there, the call is one it takes and a config fits), else by legality on the Pallas-Triton mainloop
@@ -275,10 +275,10 @@ class _Pass:
     triton: Callable[[], selection.Refusal | None]
 
 
-_ON_GPU = selection.Requirement[_Pass]('off_gpu', lambda case: case.on_gpu, "the call runs off a GPU",
+_ON_GPU = selection.Requirement[_Pass]('off_gpu', lambda case: case.on_gpu, "requires CUDA sm80 or later",
                                        generation.INHERENT)
 _ON_MOSAIC = selection.Requirement[_Pass]('off_mosaic', lambda case: case.on_mosaic,
-                                          "the call runs on neither a GPU nor a TPU", generation.INHERENT)
+                                          "requires CUDA sm80 or later, or a TPU", generation.INHERENT)
 MAINLOOP = selection.Op[_Pass](generation.Choice.ATTENTION_MAINLOOP, (
     selection.Kernel[_Pass]('mosaic', (_ON_MOSAIC, selection.analysed(
         'declined', lambda case: case.mosaic(), 'roadmap: the Mosaic template takes every call'))),
