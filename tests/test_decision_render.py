@@ -8,12 +8,14 @@ answer at its last token, and its state cut only where its segments say."""
 import dataclasses
 import itertools
 import json
+import shutil
 from pathlib import Path
 from typing import Literal
 
 import pytest
 from merging_tokenizer import MERGED_ID, Merging, RankedPairs
 from real_tokenizers import tokenizer_files
+from tool_support import load
 
 from dew._records import JSON
 from dew.data.text import ByteTokenizer, HFTokenizer, least_tokens
@@ -494,24 +496,29 @@ _BESIDE = ["", " ", "   ", "x", "a   ", "\n\n", "<|endoftext|>", "<|im_start|>",
 """What stands before or after a slice: spaces, a letter, an added token, a combining mark or a jamo that
 composes with the slice's last character, a character of several bytes, a symbol run."""
 _FIXTURES = Path(__file__).parent / "fixtures"
-_VOCABULARIES = {
-    "gpt2": tokenizer_files("gpt2"),
-    "qwen2-tiny": _FIXTURES / "hf" / "qwen38-dense-tiny",
-    "qwen3_5-tiny": _FIXTURES / "slot_readout" / "tiny",
-}
-"""The vocabularies `least_tokens` proves apart: GPT-2's, and Qwen's two classes' pipelines (NFC, its splits,
-the bytes) over their tiny fixtures' byte vocabularies."""
+_QWEN = {"qwen2-tiny": _FIXTURES / "hf" / "qwen38-dense-tiny",
+         "qwen3_5-tiny": _FIXTURES / "slot_readout" / "tiny"}
+"""Qwen's two classes' tiny fixtures: its pipeline (NFC, its splits, the bytes) over a vocabulary of bytes."""
+_QWEN35 = _FIXTURES / "tokenizers" / "qwen3.5-0.8b"
+"""The pinned Qwen3.5-0.8B's tokenizer files, at revision 2fc06364715b of its release (fetched, each pinned by
+its sha256)."""
+_VOCABULARIES = ["gpt2", *_QWEN, "qwen3.5"]
+"""The vocabularies `least_tokens` proves apart: GPT-2's, Qwen's two classes' tiny pipelines and the
+released Qwen3.5's."""
 
 
 def _vocabulary(name: str, directory: Path) -> str:
-    """`name`'s tokenizer files (`_VOCABULARIES`): a Qwen fixture's written to `directory` with the pinned
-    Qwen3.5-0.8B's post-processor (ByteLevel, as its tokenizer.json at revision 2fc06364715b states it), where
-    the fixture's adds its template's tokens."""
-    source = _VOCABULARIES[name]
+    """`name`'s tokenizer files (`_VOCABULARIES`): GPT-2's; the released Qwen3.5's, fetched into `directory`;
+    a Qwen fixture's written to `directory` with that release's post-processor (ByteLevel, as its
+    tokenizer.json states it), where the fixture's adds its template's tokens."""
     if name == "gpt2":
-        return str(source)
-    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
-        (directory / name).write_bytes((source / name).read_bytes())
+        return str(tokenizer_files("gpt2"))
+    if name == "qwen3.5":
+        for file in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
+            shutil.copy(load("fetched_fixtures").local(_QWEN35 / file), directory / file)
+        return str(directory)
+    for file in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (directory / file).write_bytes((_QWEN[name] / file).read_bytes())
     stated = json.loads((directory / "tokenizer.json").read_text())
     stated["post_processor"] = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
                                 "use_regex": False}
@@ -519,7 +526,7 @@ def _vocabulary(name: str, directory: Path) -> str:
     return str(directory)
 
 
-@pytest.mark.parametrize("vocabulary", list(_VOCABULARIES))
+@pytest.mark.parametrize("vocabulary", _VOCABULARIES)
 def test_a_vocabularys_fewest_tokens_inside_a_slice_hold_wherever_it_stands(vocabulary, tmp_path):
     """Each vocabulary holds some pairs of bytes in no token side by side, so every encoding splits where
     they meet, and under NFC where both are ASCII and an ASCII character follows inside the slice, which NFC
@@ -547,7 +554,7 @@ class _Walked(HFTokenizer):
 
 
 @pytest.mark.parametrize("text", list(_TEXTS), ids=list(_TEXTS))
-@pytest.mark.parametrize("vocabulary", list(_VOCABULARIES))
+@pytest.mark.parametrize("vocabulary", _VOCABULARIES)
 def test_a_state_cut_whose_tokens_are_proved_apart_lays_out_the_row_the_walk_of_every_longer_cut_does(
         vocabulary, text, tmp_path):
     """A state cut under a vocabulary whose cut stops its walk where the tokens it spends inside the row
@@ -580,7 +587,7 @@ def _rows(encoder, segments, state: str, max_len: int):
     return layout.rows(encoder, SPECIALS, state, {"team": TEAM})
 
 
-@pytest.mark.parametrize("vocabulary", list(_VOCABULARIES))
+@pytest.mark.parametrize("vocabulary", _VOCABULARIES)
 def test_a_long_state_cut_stops_its_walk_where_its_proved_tokens_overflow(monkeypatch, vocabulary, tmp_path):
     """A state of about 2,000 tokens, cut to a room of a few dozen, and a copy of it capped at 40 tokens in a
     row that holds it whole: its walk past the share stops where the tokens its cut spends in any row
