@@ -206,8 +206,9 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
     (row 11674): each kernel an NVFP4 matrix in `QUANTIZATION`, its input scale beside it as the decoded
     load holds it, and the packed model's logits on par with the decoded load's, which quantizes its
     inputs alike and multiplies its decoded weights (check 1, the truth that load in float64, its input
-    quantization's scale arithmetic the fp32 its format states and run as given, every product float64);
-    its logits moved by a site's input scale (its packed products read the quantized rows); a packed load
+    quantization's scale arithmetic the fp32 its format states and run as given, every product float64,
+    sized at 8 on armada); its logits moved by a site's input scale (its packed products read the quantized
+    rows); a packed load
     at another dtype, whose product would round its quantized rows again, is refused."""
     from flax.traverse_util import flatten_dict, unflatten_dict
     from reference_error import as_given, assert_as_exact
@@ -244,8 +245,9 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
     assert_as_exact(lambda tokens: served(packed.variables, tokens),
                     jax.jit(lambda tokens: decoded.model.apply(decoded.variables, tokens)), draw,
                     "a ModelOpt W4A4 model served packed", seeds=W4A4_SEEDS, truth_fn=truth)
-    moved = {path: (leaf * 2 if path[-1] == INPUT_SCALES["nvfp4"] and path[-2] == "down_proj" else leaf)
-             for path, leaf in held.items()}
+    # A power of two moves no product: E4M3 local scales take it exactly. 1.37 moves their rounding.
+    moved = {path: (leaf * np.float32(1.37) if path[-1] == INPUT_SCALES["nvfp4"] and path[-2] == "down_proj"
+                    else leaf) for path, leaf in held.items()}
     rescaled = {**packed.variables, QUANTIZATION: unflatten_dict(moved)}
     tokens, = draw(0)
     assert not np.array_equal(np.asarray(served(rescaled, tokens)),
