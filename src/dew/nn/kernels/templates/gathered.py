@@ -283,12 +283,8 @@ class _Tiled:
         return mgpu_arith.addi(mgpu_utils.dyn_dot(self.layout.lane_indices(), tiled),
                                mgpu_utils.dyn_dot(self.layout.warp_indices(), tiled))
 
-    def copied(self, smem_ptr, gmem_ptr, *, prefetched: bool = False) -> None:
-        """One piece's cp.async, past L1 (`.cg`); `prefetched`, its 128-byte L2 line prefetched with it
-        (`.L2::128B`, cuBLAS's LDGSTS.LTC128B: a block's rows read whole lines), where it moves 16 bytes."""
-        if prefetched and self.width == 16:
-            mgpu_utils.inline_ptx("cp.async.cg.shared.global.L2::128B [$0], [$1], 16;", smem_ptr, gmem_ptr)
-            return
+    def copied(self, smem_ptr, gmem_ptr) -> None:
+        """One piece's cp.async, past L1 (`.cg`)."""
         mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, mgpu_nvvm.LoadCacheModifierKind.CG)
 
 
@@ -328,21 +324,19 @@ def block_copies(source, slot, *, swizzle: int) -> None:
     base = mgpu_utils.getelementptr(tiled.base, [thread], tiled.gep)
     for (row, column), smem_ptr in tiled.transfers():
         tiled.copied(smem_ptr, mgpu_utils.getelementptr(base, [row * row_stride + column * column_stride],
-                                                        tiled.gep), prefetched=True)
+                                                        tiled.gep))
 
 
 @dataclasses.dataclass(frozen=True)
 class BlockCopies:
-    """`block_copies` at `swizzle`, its copies committed as one group (`commit_group`) where `committed`
-    (else left open for a later copy's commit), as an inlined body of its own type over `(source, slot)`."""
+    """`block_copies` at `swizzle`, its copies committed as one group (`commit_group`), as an inlined body of
+    its own type over `(source, slot)`."""
 
     swizzle: int
-    committed: bool = True
 
     def __call__(self, ctx, source, slot) -> None:
         block_copies(source, slot, swizzle=self.swizzle)
-        if self.committed:
-            commit_group(ctx)
+        commit_group(ctx)
 
 
 @dataclasses.dataclass(frozen=True)
