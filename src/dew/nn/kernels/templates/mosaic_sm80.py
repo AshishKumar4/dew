@@ -167,9 +167,9 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     consumer alone, so no two write one row. Each
     read inside its operand: the launch extends every operand its rows read past (`bounded_loads`,
     `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked. `guarded`, each copy behind
-    the native lowering's warpgroup barrier (a slot another thread may still read); unguarded where the walk's
-    own meeting orders those reads first: an A100's two-consumer GEMM met at three barriers a step, two of
-    them its copies', where cuBLAS meets at one (M-NG-104)."""
+    a warpgroup barrier (a slot another thread may still read, `_copied`); unguarded where the walk's own
+    meeting orders those reads first: an A100's two-consumer GEMM met at three barriers a step, two of them
+    its copies', where cuBLAS meets at one (M-NG-104)."""
     for name, (shape, _) in pipeline.blocks.items():
         ref, index_map = sources[name]
         source = axes.blocked(ref, shape, index_map(trip))
@@ -185,8 +185,7 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
                 pl.when(lax.axis_index("wg") == 0)(copied)
             continue
         if pipeline.consumers == 1:
-            plgpu.copy_gmem_to_smem(source, destination, None, unsafe_no_auto_barrier=not guarded,
-                                    oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+            _copied(source, destination, guarded)
             continue
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
@@ -209,8 +208,22 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         # (M-NG-97, row 14427).
         taken = pl.ds(pl.multiple_of(lax.axis_index("wg") * part, part), part)
         at = (slice(None), taken) if by_columns else (taken,)
-        plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None, unsafe_no_auto_barrier=not guarded,
-                                oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+        _copied(source.at[at], destination.at[at], guarded)
+
+
+def _copied(source, destination, guarded: bool) -> None:
+    """`destination` (a slot's share) copied from `source` by cp.async, one group: a 2-D block staged
+    swizzled by Dew's own copies (`gathered.BlockCopies`) unless `guarded`; else, or a vector's, or a plain
+    block's, the native copy behind its warpgroup barrier."""
+    from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
+
+    swizzle = swizzling.swizzle_of(destination)
+    if guarded or len(destination.shape) != 2 or swizzle == swizzling.UNSWIZZLED:
+        plgpu.copy_gmem_to_smem(source, destination, None, oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+        return
+    transforms = swizzling.swizzle_transforms(destination.dtype, swizzle)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(transforms)))(
+        gathered_rows.BlockCopies(swizzle))(source, destination)
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
