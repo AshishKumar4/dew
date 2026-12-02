@@ -13,7 +13,7 @@ from reference_error import assert_as_exact, with_gradients
 from test_gemm_formed import FEATURES, HIDDEN, _draw
 
 from dew.nn import activations
-from dew.nn.gated_mlp import fused_products
+from dew.nn.gated_mlp import fused_products, wide_products
 from dew.nn.kernels import generation
 from dew.nn.precision import LowPrecision, Numerics, projection_role
 
@@ -52,8 +52,6 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     """Both fused gated MLP forms (`fused_products` paired and Formulation (C) `wide_products`) on the
     template's launches, interpreted as `generation_name`: output and all four gradients (rows, gate, up,
     down) hold check 1 against the three products apart from float64 truth, recording mosaic routes."""
-    from dew.nn.gated_mlp import wide_products
-
     runner = wide_products if form == "wide" else fused_products
 
     def run_form(x, gate, up, down):
@@ -241,7 +239,6 @@ def test_saving_only_the_up_projection_keeps_the_wide_residual():
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
-    from dew.nn.gated_mlp import wide_products
     from dew.nn.residuals import Residual
 
     rows, gate, up, down, _ = _draw(0)
@@ -259,11 +256,11 @@ def test_saving_only_the_up_projection_keeps_the_wide_residual():
     assert shape not in {aval.shape for aval, _ in dropped if isinstance(aval, ShapedArray)}
 
 
-def test_the_wide_mlp_retains_the_named_down_input():
+@pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])
+def test_the_gated_mlp_retains_the_named_down_input(products):
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
-    from dew.nn.gated_mlp import wide_products
     from dew.nn.residuals import Residual, recomputing
 
     rows, gate, up, down, _ = _draw(0)
@@ -271,7 +268,7 @@ def test_the_wide_mlp_retains_the_named_down_input():
 
     def block(x, gate, up, down):
         with recomputing((), retained=(name,)):
-            return wide_products(x, (gate, up, down), "swiglu")
+            return products(x, (gate, up, down), "swiglu")
 
     with generation.chosen(grouped_matmul="xla"):
         pinned = jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(name))
@@ -635,7 +632,6 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
     from jax.core import ShapedArray
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
-    from dew.nn.gated_mlp import wide_products
     from dew.nn.residuals import recomputing
 
     policy = REMAT_POLICIES["minimal"]
