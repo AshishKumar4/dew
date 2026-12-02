@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import jax
+from jax._src import config as jax_config
 
 from dew import _cache, _code, _facts
 from dew.algebra import terms
@@ -37,8 +38,9 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
     if _cache.ALGEBRA.value.checked or tuning.reads_picks():
         return choose()
     target = generation.gpu_target()
+    before_names = len(jax_config.trace_context_names())
     key = _key(index, region, identity, context, target) if generation.capability(target.generation) else None
-    if key is None:
+    if key is None or len(jax_config.trace_context_names()) != before_names:
         return choose()
     found = tuning.stored_choice(target.generation, key)
     if found is not None and (choice := _restored(found)) is not None:
@@ -46,7 +48,8 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
         return choice
     with _cache.recording() as reads:
         choice = choose()
-    if (facts := _storable(reads)) is not None and choice.analysis is not None:
+    if ((facts := _storable(reads)) is not None and choice.analysis is not None
+            and len(jax_config.trace_context_names()) == before_names):
         tuning.store_choice(target.generation, key, (tuple(choice), facts))
     return choice
 
