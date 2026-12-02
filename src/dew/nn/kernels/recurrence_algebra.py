@@ -1098,6 +1098,7 @@ def local_gradient(keys: TileLoad, columns: int, gate, low, pairs: Sequence[tupl
         kept = (_later_groups(product.shape, apart, columns_later=True) if apart
                 else (lag < 0 if strict else lag <= 0))
         scores.append(jnp.where(kept, product * scale, 0.0).astype(dtype))
+    for j in range(blocks):
         # One block's product as its issue takes it (an operand of three parts apart, each its own sum,
         # `Issuer.__call__`); a paired call's blocks, one part each, into one accumulator.
         emit(j, issue("local_dv", scores[0], out_grads(j, 0)) if len(scores) == 1

@@ -1322,7 +1322,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                     blocks, ds if splits == 1 else None, gate, low, ending, ending_low, None,
                     scale, issue.summed, emit=stored,
                     row_scale=family.rows_of(beta_ref.at[h, span]) if call.gated_keys else None,
-                    summed_all=issue.summed_together, scored=scored, ranged=call.decayed,
+                    summed_all=None if call.readout_stride > 1 else issue.summed_together,
+                    scored=scored, ranged=call.decayed,
                     memory_scale=load_scale, read_gate=read_gate, read_low=read_low)
                 if splits > 1 and ds is not None:
                     pl.when(split == 0)(functools.partial(
@@ -1359,7 +1360,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
         held=_query_key_held(call, vq, vb, holds=holds), swizzles=_query_key_swizzles(call, vq, vb),
         landing=_query_key_landing(call, splits, summed), staging=_query_key_staging(call) if holds else (),
         persistent=call.delta or not family.operands_in_registers,
-        together=None if call.readout_stride > 1 else (call.block,) * (2 + call.delta + 2 * (splits == 1)))(
+        together=() if call.readout_stride > 1 else (call.block,) * (2 + call.delta + 2 * (splits == 1)))(
         q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta,
         *(() if turn_loads is None else (turn_loads,)), *(read_prefix or ()))
     weights, decayed = rest[:call.delta], rest[call.delta:]

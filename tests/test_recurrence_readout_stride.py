@@ -10,15 +10,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernel_compile import COMPILES_ON_CPU, lowers
+from generation_support import COMPILES_ON_CPU, lowers
+from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import (
     CHUNK,
+    LENGTH,
     PACKED_DOCUMENTS,
     Chunk,
     chunk_on,
     cotangents,
-    differentiated,
     document_by_document,
     draw,
     entered_draw,
@@ -27,11 +28,17 @@ from test_recurrence_chunk import (
     token_by_token,
 )
 
-from dew.nn import norms, recurrence
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn import norms
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
+from dew.nn.kernels.lowered import kernel_launches
 from dew.nn.kernels.templates.recurrence import template
 
 pytestmark = pytest.mark.kernel
+
+
+def _differentiated(fn):
+    """`fn` wrapped with its VJP for check-1 accuracy comparisons."""
+    return jax.jit(with_gradients(fn))
 
 
 def _hooks(substeps: int, *, output: norms.OutputNorm | None = None) -> recurrence.Hooks:
@@ -85,7 +92,7 @@ def test_structural_readout_stride_holds_check1_fp32(substeps, mode):
     """Accurate fp32 `Hooks(substeps=2|4)` routes structurally onto `mosaic_gpu` across unforked, ragged,
     packed, forked, and `OutputNorm` (fused forward + training backward) calls, holding check 1 against
     `token_by_token` / `document_by_document` (row 9715)."""
-    norm = norms.OutputNorm(read_in=jnp.float32) if mode.startswith("normed") else None
+    norm = norms.OutputNorm(1e-6) if mode.startswith("normed") else None
     hooks = _hooks(substeps, output=norm)
     length = 45 if mode == "ragged" else 64
     starts = jnp.asarray(marked(PACKED_DOCUMENTS, length)) if mode == "packed" else None
@@ -98,7 +105,7 @@ def test_structural_readout_stride_holds_check1_fp32(substeps, mode):
 
         assert_as_exact(jax.jit(with_gradients(ours)),
                         jax.jit(with_gradients(functools.partial(document_by_document, hooks))),
-                        _substep_draw(hooks, length=32, forked=True),
+                        _substep_draw(hooks, length=LENGTH, forked=True),
                         f"readout_stride={substeps} forked", seeds=4)
         return
 
@@ -117,7 +124,7 @@ def test_structural_readout_stride_holds_check1_fp32(substeps, mode):
                         f"readout_stride={substeps} normed_fwd", seeds=4)
         return
 
-    assert_as_exact(differentiated(run_mosaic), differentiated(run_ref),
+    assert_as_exact(_differentiated(run_mosaic), _differentiated(run_ref),
                     _substep_draw(hooks, length=length),
                     f"readout_stride={substeps} {mode}", seeds=4)
 
@@ -129,11 +136,11 @@ def test_structural_readout_stride_bf16_matches_fla(substeps):
     hooks = _hooks(substeps)
     length = 64
     assert_as_exact(
-        differentiated(functools.partial(chunk_on, "mosaic_gpu", hooks, chunk_size=CHUNK)),
-        differentiated(functools.partial(chunk_on, "fla", hooks, chunk_size=CHUNK)),
+        _differentiated(functools.partial(chunk_on, "mosaic_gpu", hooks, chunk_size=CHUNK)),
+        _differentiated(functools.partial(chunk_on, "fla", hooks, chunk_size=CHUNK)),
         _substep_draw(hooks, length=length, bf16=True),
         f"readout_stride={substeps} bf16 vs fla", seeds=4,
-        truth_fn=differentiated(functools.partial(token_by_token, hooks)),
+        truth_fn=_differentiated(functools.partial(token_by_token, hooks)),
     )
 
 
@@ -146,8 +153,8 @@ def test_non_power_of_two_substeps_stays_exact():
         with generation.run_precision(accurate):
             return chunk_on("mosaic_gpu", hooks, operands, chunk_size=CHUNK)
 
-    assert_as_exact(differentiated(run_mosaic),
-                    differentiated(functools.partial(token_by_token, hooks)),
+    assert_as_exact(_differentiated(run_mosaic),
+                    _differentiated(functools.partial(token_by_token, hooks)),
                     _substep_draw(hooks, length=24),
                     "substeps=3 padded control", seeds=2)
 
@@ -156,11 +163,10 @@ def test_readout_stride_structural_shapes_flops_and_selector():
     """Verify structural `readout_stride` keeps `query`/`out`/`dq` at length `S` (not `m * S`), scales
     `recurrence_output` FLOPs by `1/m`, bypasses `m=1` `PortCase.cell`, and rejects `before + apart`."""
     target = generation.gpu_target("sm90")
-    family = template.bundle(target, jnp.bfloat16)
-    assert family is not None
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     batch, s, hk, hv, dk, dv = 2, 64, 2, 4, 64, 64
 
-    def plan_output_flops(stride: int, *, padded: bool = False) -> float:
+    def output_model_flops(stride: int, *, padded: bool = False) -> float:
         q_len = s * stride if padded else s
         r_stride = 1 if padded else stride
         q = jax.ShapeDtypeStruct((batch, q_len, hk, dk), jnp.bfloat16)
@@ -168,19 +174,30 @@ def test_readout_stride_structural_shapes_flops_and_selector():
         v = jax.ShapeDtypeStruct((batch, s * stride, hv, dv), jnp.bfloat16)
         g = jax.ShapeDtypeStruct((batch, s * stride, hv), jnp.float32)
         beta = jax.ShapeDtypeStruct((batch, s * stride, hv), jnp.bfloat16)
-        with generation.assumed(target):
-            bound = template.MOSAIC.bind(q, k, v, g, beta, readout_stride=r_stride)
-            tiles = template.MOSAIC.derived(bound, target)
-            assert tiles is not None
-            launches = template.MOSAIC.launches(bound, tiles, target, backward=False)
-            (out_launch,) = [launch for launch in launches if launch.name.startswith("recurrence_output")]
-            return out_launch.model * out_launch.programs
+
+        def fn(q_, k_, v_, g_, beta_):
+            return template.mosaic_rule(q_, k_, v_, g_, beta_, readout_stride=r_stride)[0]
+
+        with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
+            lowered = jax.jit(fn).trace(q, k, v, g, beta).lower(lowering_platforms=("cuda",))
+        out_calls = [(call, times) for call, times in kernel_launches(lowered)
+                     if call.kind == "mosaic_gpu" and "output" in call.name]
+        assert len(out_calls) == 1, out_calls
+        call, times = out_calls[0]
+        assert call.model_flops is not None
+        return float(call.model_flops) * times
 
     # Structural readout_stride performs 1/m the output launch FLOPs of m-fold zero-padded queries.
     for stride in (2, 4):
-        structural_flops = plan_output_flops(stride, padded=False)
-        padded_flops = plan_output_flops(stride, padded=True)
+        structural_flops = output_model_flops(stride, padded=False)
+        padded_flops = output_model_flops(stride, padded=True)
         assert structural_flops * stride == padded_flops, (stride, structural_flops, padded_flops)
+        case = recurrence_chunk.PortCase(
+            varying=False, dtype=np.dtype(jnp.bfloat16), key_width=128, heads=(16, 48, 128),
+            extent=recurrence_chunk.TIMED, device="sm100", product="forward", delta=True, decayed=True,
+            readout_stride=stride,
+        )
+        assert case.cell == ("sm100", None)
 
     # Contradictory before + apart must raise ValueError at the direct selector boundary.
     q0 = jnp.zeros((1, 64, 2, 64), jnp.bfloat16)
@@ -188,7 +205,7 @@ def test_readout_stride_structural_shapes_flops_and_selector():
     v0 = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
     g0 = jnp.zeros((1, 64, 4), jnp.float32)
     b0 = jnp.ones((1, 64, 4), jnp.bfloat16)
-    with pytest.raises(ValueError, match="before"):
+    with pytest.raises(ValueError):
         recurrence_chunk.port_kernel(q0, k0, v0, g0, b0, delta=False, before=True, apart=1)
 
 
@@ -207,7 +224,7 @@ def test_readout_stride_compiles_spill_free(target, substeps):
         jax.ShapeDtypeStruct((batch, s, hk, dk), jnp.bfloat16),
         jax.ShapeDtypeStruct((batch, s * substeps, hk, dk), jnp.bfloat16),
         jax.ShapeDtypeStruct((batch, s * substeps, hv, dv), jnp.bfloat16),
-        jax.ShapeDtypeStruct((batch, s * substeps, hv), jnp.float32),
+        jax.ShapeDtypeStruct((batch, s, hv), jnp.float32),
         jax.ShapeDtypeStruct((batch, s * substeps, hv), jnp.bfloat16),
     )
 

@@ -263,8 +263,8 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                    values_gated=values_gated, unit_pairs=unit_pairs, decay_bound=decay_bound, ranged=ranged,
                    forked=forked, out_dtype=jnp.float32 if wide else None, skipped=skip is not None,
                    reads=reads)
+    call, tiles, out_dtype = run.call, run.tiles, run.landed
     # The skip in the launch that holds the values as given (`Call.gated_keys`); where they hold them gated,
-    # added to the output after it, landed fp32 (the output rounded once).
     fused = skip if call.gated_keys else None
     epilogue, sides = None, ()
     # The epilogue normalizes a row whole across its value blocks; a chunk walked a block of rows at a time
