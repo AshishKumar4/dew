@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 class Windowing(NamedTuple):
     """What a run's empty window is built by (`empty_window`): whether its step is a custom one, which holds
-    none (`Trainer.step`); its microbatch's records as the model reads them (`Trainer._model_shapes`);
+    none (`Trainer.step`); its microbatch's records as the model reads them (`model_shapes`);
     where the state's leaves are placed (`Trainer.shardings`); and whether it samples what it inspects
     (`PhasePasses.sampled`), whose attention statistics its window keeps compact."""
 

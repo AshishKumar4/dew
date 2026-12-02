@@ -1388,23 +1388,28 @@ def later_phases[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batc
     """The data phases after the one `batch`, the run's first step's as its loop read it (its work counted
     and its rows marked, `step_batch`'s but for its host fields), was read in whose steps are other
     programs than its and each other's, each by its first phase: a phase's step is the trainer's own key of
-    the batch it delivers (`phase_batch`, `PhasePasses.key_at` its pass count); none for a run of no
-    phases. Its work is counted once, as its loop counted it: counted again, its telemetry columns were
-    refused as reserved, before a 4B run's first step (M-MC-3gB)."""
+    the batch it delivers (`phase_batch`, `PhasePasses.key_of`: its pass count and device steps); none for a
+    run of no phases, or of phases that differ by neither. Its work is counted once, as its loop counted it:
+    counted again, its telemetry columns were refused as reserved, before a 4B run's first step
+    (M-MC-3gB)."""
     from dew.batch import PHASE
     from dew.distributed.batches import batch_signature, split_fields
 
-    counts = trainer.phase_passes.counts
-    if PHASE not in batch or not counts:
+    phases = trainer.phase_passes
+    # The phases a step may tell apart: those its counts and its device steps name, past which none is read.
+    named = [len(phases.counts)] if phases.counts else []
+    named += [len(phases.devices)] if len(phases.devices) > 1 else []
+    told = min(named, default=0)
+    if PHASE not in batch or told < 2:
         return ()
 
     def program(phase: int) -> Hashable:
-        delivered = split_fields(phase_batch(trainer, batch, phase))[0]
-        return trainer.phase_passes.key_at(batch_signature(delivered), counts[phase])
+        delivered = phase_batch(trainer, batch, phase)
+        return phases.key_of(delivered, batch_signature(split_fields(delivered)[0]))
 
     first = batch[PHASE].index
     firsts: dict[Hashable, int] = {program(first): first}
-    for phase in range(first + 1, len(counts)):
+    for phase in range(first + 1, told):
         firsts.setdefault(program(phase), phase)
     return tuple(sorted(set(firsts.values()) - {first}))
 
@@ -1454,7 +1459,7 @@ class LaterPlans:
         def planned(phase: int) -> Release:
             with entered():
                 return _phase_plan(trainer, shapes, split_fields(phase_batch(trainer, batch, phase))[0],
-                                   counts[phase])
+                                   phase)
 
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
         try:
@@ -1503,15 +1508,16 @@ def _kept(planned: Planned | None) -> None:
 
 
 def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: TrainState, batch: Batch,
-                                 passes: int) -> Release:
-    """A plan of `trainer`'s step at `passes` over `state`'s shapes and `batch` (`LaterPlans`), on a compiler
-    and objective of its own, its executables held by the run's compiler (`FitSearch.executables`), those it
-    compiled before a refusal where no candidate fit the devices as they stand off the loop among them, which
-    the boundary judges again."""
+                                 phase: int) -> Release:
+    """A plan of `trainer`'s step of data phase `phase`, at its pass count and device steps, over `state`'s
+    shapes and `batch` (`LaterPlans`), on a compiler and objective of its own, its executables held by the
+    run's compiler (`FitSearch.executables`), those it compiled before a refusal where no candidate fit the
+    devices as they stand off the loop among them, which the boundary judges again."""
     from dew.training.compiler import StepCompiler
     from dew.training.planning import PlanRefused
 
-    phases = trainer.phase_passes.apart(passes)
+    phases = trainer.phase_passes.apart(phase)
+    passes = phases.current
     compiler = StepCompiler(phases.base, trainer._compiler.links(trainer.device_mesh), None, phases,
                             trainer.fit_policy.remat, executables=trainer._compiler._executables,
                             remat_stated=trainer._compiler.remat_stated)

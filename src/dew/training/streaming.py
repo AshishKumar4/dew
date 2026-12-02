@@ -349,7 +349,8 @@ def laid_start(trainer, run, dataset, resume) -> Start:
                    trainer._shape.examples)
     # The step's phase the first batch's, as the run's first compile takes it (`Trainer._compiled_fresh`),
     # and its objective, at that phase's pass count, as it stands before the device plan's search climbs
-    # its ladder: the streamed layout starts from it where it is taken, both plans priced at that count.
+    # its ladder: the streamed layout starts from it where it is taken, both plans priced at that count and
+    # that phase's device steps (`PhasePasses.at`).
     active = trainer.phase_passes.objective_for(trainer.phase_passes.at(first))
     rung = Rung.of(active, xla_defaults=False, narrow=True)
     try:
@@ -424,8 +425,7 @@ def _streamed_taken(trainer, run, known, given: Layout, start: Start | None, act
         else:
             with phases.scoped(trainer, trainer._compiler):
                 fits, headroom, price = streamed(trainer, laid, model_batch(batch), dtype,
-                                                 trainer._shape.device,
-                                                 update)
+                                                 trainer.phase_passes.device, update)
             trainer.layout_choice = Choice(held, fits, device, price, None,
                                            streams=broadcast_from_process_zero(
                                                chosen(held, fits, device, price)),
