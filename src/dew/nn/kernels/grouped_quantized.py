@@ -244,14 +244,8 @@ class _ScaledGmm(MosaicGmm):
         """Report a hook-domain refusal only if this same scaled product, operands, stores, register and
         memory budgets admit a tile when we omit *only* the hook-span test. This diagnostic tile is
         never returned for execution. A storage-format or hardware refusal remains a capability error."""
-        from .templates.gemm.locality import needs_whole_axes, unbound
-        if not self.tiled_hooks(ba):
-            # A grouped hook no fragment computes (`locality.admitted`): a refusal of the hook's alone where
-            # the call with its hooks' whole programs takes a tile (XLA's whole program then runs it).
-            ba = type(ba)(ba.op, {**ba.arguments, 'hooks': unbound(ba.arguments['hooks'])})
-        elif not needs_whole_axes(ba.arguments['hooks']):
-            return False
-        if not self._capable(ba, target):
+        from .templates.gemm.locality import needs_whole_axes
+        if not needs_whole_axes(ba.arguments['hooks']) or not self._capable(ba, target):
             return False
         tile = self._derived(ba, target, candidate=self.candidate)
         return tile is not None and self._held(ba, tile, target, self.candidate)

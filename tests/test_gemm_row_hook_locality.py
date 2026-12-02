@@ -354,12 +354,12 @@ def test_a_prologue_selecting_by_a_shared_sides_mask_keeps_its_whole_pullback():
     """
     x = jnp.asarray([[-1.] * 4] + [[1.] * 4] * 3, jnp.float32)
     s = jnp.asarray([1., 2., 4., 8.], jnp.float32)
-    mask = jnp.asarray([[0.], [1.], [1.], [1.]], jnp.float32)
+    mask = jnp.asarray([[False], [True], [True], [True]])
     w = jnp.eye(4, dtype=jnp.float32)[None]
     dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
 
     def scaled(a, scale, chosen):
-        return scale / jnp.where(chosen > 0, a + 1, a)
+        return scale / jnp.broadcast_to(jax.lax.select(chosen, a[:, :1] + 1, a[:, :1]), a.shape)
 
     def step(a, scale):
         sides = (Side(scale, ('depth',)), Side(mask, ('depth', None)))
