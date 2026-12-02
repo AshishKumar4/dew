@@ -377,7 +377,7 @@ def test_a_phased_runs_later_phases_are_named_from_the_first_batch_its_loop_read
     trainer = config.built(prepared.objective, config.trainer.mesh, prepared.rollout)
     first = first_step_batch(trainer, loader, steps, loader.examples if steps is None else None)
     key = phase_key(trainer, DataPartition(), first)[0]
-    assert [phase for phase, _ in later_phases(trainer, loader, DataPartition(), 0, key)] == [1]
+    assert [phase for phase, _, _ in later_phases(trainer, loader, DataPartition(), 0, key)] == [1]
 
 
 def test_a_phased_runs_later_phase_compiles_ahead_as_the_run_lowers_it_at_its_boundary(tmp_path):
