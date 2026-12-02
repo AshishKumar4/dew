@@ -23,7 +23,7 @@ from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
 
 from ..activations import GatedActivation, gated_product
-from ..attention_residuals import DepthAttention, ResidualSite, closed, sources
+from ..attention_residuals import DepthAttention, ResidualSite, closed, sources, zero_read_eps
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
 from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
@@ -1076,10 +1076,7 @@ class DecoderBlock(nn.Module):
                 "attention residuals run Kimi K3's block, a plain pre-norm block whose "
                 "residual is the depth mixture: no output norms, layer scalar, parallel "
                 "branch, altup, laurel, per-layer inputs, hyper-connections or residual multiplier")
-        eps = self._stated_eps('attention residuals')
-        if residual_site.windowed and eps is not None and eps <= 0:
-            raise ValueError(f"a window's unfilled slots are zero, which a read takes at unit RMS: its "
-                             f"epsilon is positive, got {eps} (none positive makes them NaN)")
+        eps = zero_read_eps(self._stated_eps('attention residuals'), reads_zeros=residual_site.windowed)
         site = functools.partial(DepthAttention, emb_features=self.emb_features, norm_eps=eps,
                                  normalize_values=residual_site.normalize_values,
                                  scaled=residual_site.scaled, gained=residual_site.gained,
