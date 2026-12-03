@@ -1624,7 +1624,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
     """Whether its walk defers each step's weighted values to the next step (`attention_mosaic_deferred`)."""
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
-    its kernel is (`attention_mosaic_forward._launched`), which its epilogue reads."""
+    its kernel is (`attention_mosaic_launch._launched`), which its epilogue reads."""
 
     @property
     def ahead(self) -> bool:

@@ -368,7 +368,7 @@ def _bound(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale: fl
 
 
 def launch_programs(rows: jax.Array, config: attention_mosaic.Tiles) -> int:
-    """A walk's programs a slice, its launch's grid (`attention_mosaic_forward._launched`): a row's key
+    """A walk's programs a slice, its launch's grid (`attention_mosaic_launch._launched`): a row's key
     heads' tiles of their packed query rows `rows` `[B, T, Hk, D]` (`_rows`). A float32 call's parts stack
     within its programs' rows (`MosaicForward.parts`, `_extents`' batch its rows less their parts), no
     program of their own (counted as one each, an fp32 step of 8 rows of 8 key heads, 64 programs, filled
