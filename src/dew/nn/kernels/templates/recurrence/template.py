@@ -370,9 +370,9 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     dtype = jnp.result_type(query, key, value)
     device, interpret = mainloop.issued(dtype)
     issuing = family or device
-    # The narrowest of the operands' own dtypes, which their cotangents return to after the rule
+    # The narrowest of the operands' own dtypes, which the rule's cotangents return to
     # (`mainloop_backward.gradients`' retry).
-    given = (query, key, value) + (() if reads is None else (reads,))
+    given = (query, key, value, g, beta) + (() if reads is None else (reads,))
     narrowest = min((jnp.dtype(x.dtype) for x in given), key=lambda d: float(jnp.finfo(d).max))
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     reads = None if reads is None else reads.astype(dtype)

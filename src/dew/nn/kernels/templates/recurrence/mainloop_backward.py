@@ -141,30 +141,51 @@ class Kept(NamedTuple):
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
     """The fast backward's gradients (`kept_backward`'s first). Where its scores' gradient compensates its
-    value products (`_compensates`) and a gradient is not finite or reaches the overflow midpoint of the
-    `narrowest` operand dtype its cotangent returns to (the rule's, `template.mosaic_rule`), or the stored
-    scores' gradient is not finite or reached a bf16 part's largest (a score past fp32's range its parts
-    clip, `product.formed`), the whole backward again with the one accumulator's value sum, behind a branch
-    an ordinary call does not take: a more accurate score near a dtype's largest read past its overflow's
-    midpoint where the one accumulator's, as float64's, rounded to the largest (row 15301's reviews)."""
+    value products (`_compensates`), each batch row whose stored scores' gradient escaped fp32's range (not
+    finite, or a bf16 part's largest: a score past the range its parts clip, `product.formed`) or any of whose
+    gradients is not finite at the `narrowest` operand dtype the rule's cotangents return to
+    (`template.mosaic_rule`) takes the backward with the one accumulator's value sum
+    (`Call.compensated_values`) instead, run behind a branch an ordinary call does not take; a gradient
+    without a batch row (a decay or skip a head's, summed over rows) takes it where any row does and its own
+    is valid. A more accurate score near a dtype's largest can read past its overflow midpoint where the one
+    accumulator's, as float64's rounded, stayed below (row 15301's reviews)."""
     narrowest = options.pop("narrowest", None)
     out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
     run = getattr(kept_, "run", None)
     if run is None or not _compensates(run.call):
         return out
-    floats = [x for x in jax.tree.leaves(out) if jnp.issubdtype(x.dtype, jnp.floating)]
-    # A gradient past the overflow midpoint of the narrowest operand dtype its cotangent returns to.
-    limits = jnp.finfo(narrowest or jnp.float32)
-    midpoint = float(limits.max) + 2.0 ** (limits.maxexp - 2 - limits.nmant)
-    escaped = functools.reduce(jnp.logical_or, [jnp.any(~(jnp.abs(x) < midpoint)) for x in floats])
+    batch, returned = q.shape[0], jnp.dtype(narrowest or jnp.float32)
+
+    def valid(x):
+        return jnp.isfinite(x.astype(returned)) if jnp.dtype(x.dtype).itemsize >= returned.itemsize \
+            else jnp.isfinite(x)
+
+    def rowed(x) -> bool:
+        return jnp.issubdtype(x.dtype, jnp.floating) and x.ndim >= 3 and x.shape[0] == batch
+
+    rows = jnp.zeros((batch,), bool)
+    for x in jax.tree.leaves(out):
+        if rowed(x):
+            rows = rows | jnp.any(~valid(x), axis=tuple(range(1, x.ndim)))
     if kept_.ds is not None:
-        stored = jnp.abs(kept_.ds.astype(jnp.float32))
-        escaped = escaped | jnp.any(~(stored < float(jnp.finfo(jnp.bfloat16).max)))
+        stored = kept_.ds.astype(jnp.float32).reshape(-1, run.call.rows, kept_.ds.shape[-1])
+        escaped = jnp.any(~(jnp.abs(stored) < float(jnp.finfo(jnp.bfloat16).max)), axis=(0, 2))
+        rows = rows | jnp.any(run.unlaid(escaped), axis=1)
+    taken = jnp.any(rows)
 
     def again():
         return kept_backward(q, k, v, g, beta, h0, do, dfinal, compensated_values=False, **options)[0]
 
-    return jax.lax.cond(escaped, again, lambda: out)
+    retried = jax.lax.cond(taken, again, lambda: out)
+
+    def merged(x, again):
+        if not jnp.issubdtype(x.dtype, jnp.floating):
+            return x
+        if rowed(x):
+            return jnp.where(rows.reshape(-1, *(1,) * (x.ndim - 1)), again, x)
+        return jnp.where(taken & valid(again), again, x)
+
+    return jax.tree.map(merged, out, retried)
 
 
 def _compensates(call) -> bool:
