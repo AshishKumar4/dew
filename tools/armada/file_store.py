@@ -237,8 +237,8 @@ def trimmed(root: Path, families: tuple[str, ...], above: int = TRIM_ABOVE, to: 
     names conditionally, as a key removed begins its versions anew and a stale If-Match could hold again)
     removed whole, the least recently used first (each key's newest version's mtime, which writes set and
     reads stamp, `FileStore.stamped`), until the bytes they held bring it to `to`. A key used within `held`
-    seconds is never removed. A trim, `{"used", "removed", "freed", "left"}`: the bytes in use measured, the keys removed and the
-    bytes they held, and the bytes in use after."""
+    seconds is never removed. A trim, `{"used", "removed", "freed", "left"}`: the bytes in use measured, the
+    keys removed and the bytes they held, and the bytes in use after."""
     measured = used_bytes(root) if used is None else used
     if measured <= above:
         return {"used": measured, "removed": 0, "freed": 0, "left": measured}
