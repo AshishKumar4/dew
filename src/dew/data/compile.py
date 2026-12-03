@@ -1466,15 +1466,12 @@ def _phase_batches(source: Phases, index: int, phase: _Staged, *, steps: int | N
 def _consumed_by(phases: Sequence[_Staged], pipelines: Sequence[Pipeline], ends: Sequence[int],
                  key: _OrderKeys, *, after: Mapping[str, _Trained] | None = None, begun: int = 0
                  ) -> dict[str, _Trained]:
-    """What `phases`, each staged from its chain among `pipelines` as the run wrote it, trained of each
-    corpus onto what those before them trained (`after`, ending at record `begun`; a phase admitted folds
-    the one before it alone), by its key among the run's phases (`key`, `_order_keys`: two unnamed stores
-    alike in every stated field two corpora; train 1504's F5), each ending at its record end of `ends`:
-    where its order moves rows past where a corpus is placed (`_reorders`: a shuffle after a mix), the
-    places its order's twin of draws (`_Build.drawn_order`) holds up to its end, each corpus by its place
-    among the phase's mixes (`_placed`); else the counts the lowering's mix draws its members by in that
-    many records, each read on from where the phases before left it. A corpus is keyed as written (a
-    staged chain reads what its preparation made of the store, which no key states)."""
+    """What `phases` (staged from `pipelines`) trained of each corpus onto what those before them trained
+    (`after`, ending at record `begun`; a phase admitted folds the one before it alone), by its key (`key`,
+    `_order_keys`, train 1504's F5), each ending at its record end of `ends`: where its order moves rows past
+    where a corpus is placed (`_reorders`), the places its order's twin of draws (`_Build.drawn_order`)
+    holds, each corpus by its place among the phase's mixes (`_placed`); else the counts the lowering's mix
+    draws its members by in that many records, each read on from where the phases before left it."""
     consumed: dict[str, _Trained] = dict(after or {})
     for phase, pipeline, (start, end) in zip(phases, pipelines, itertools.pairwise((begun, *ends)),
                                              strict=True):
@@ -1640,17 +1637,9 @@ def _compile_phases(
     built = _built_phases(source, staged, packed, host=host, resume=resume, chooser=chooser, steps=steps,
                           budget=budget, tokens=tokens)
 
-    # The loaders the run's reads opened, in the order they opened them, whose counts its statistics are
-    # (`statistics_of`): the first phase's from the start, each later one's as the run reaches it.
-    reading: dict[int, _Statistics] = {}
-
-    def counted(loader: Loader) -> Loader:
-        """`loader`, its counts among the run's from now on."""
-        if not isinstance(loader.statistics, _Statistics):
-            raise TypeError(f"a phase's loader counts by {type(loader.statistics).__name__}, not its reads")
-        reading.setdefault(id(loader.statistics), loader.statistics)
-        return loader
-
+    # The first phase's reads counted from the start, each later one's as the run reaches it.
+    reading = _Reads()
+    counted = reading.counted
     counted(built[0][0])
 
     @functools.cache
@@ -1711,6 +1700,17 @@ def _compile_phases(
 
     return _phases_loader([loaded for loaded, _ in built], training, reading, batches, stages,
                           token_ends=source.ends if tokens else None)
+
+
+class _Reads(dict[int, _Statistics]):
+    """A phased run's reads' loaders by their counts, as they opened, its statistics (`statistics_of`)."""
+
+    def counted(self, loader: Loader) -> Loader:
+        """`loader`, its counts among the run's from now on."""
+        if not isinstance(loader.statistics, _Statistics):
+            raise TypeError(f"a phase's loader counts by {type(loader.statistics).__name__}, not its reads")
+        self.setdefault(id(loader.statistics), loader.statistics)
+        return loader
 
 
 def _phases_loader(built: Sequence[Loader], training: Reader, reading: Mapping[int, _Statistics],
