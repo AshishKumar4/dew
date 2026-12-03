@@ -525,3 +525,110 @@ def test_the_templates_scaled_read_reaches_float32s_largest_without_overflowing(
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         memory = jax.jit(jax.grad(read))(given.state)
     np.testing.assert_array_equal(memory[0, :, 0, 0], np.finfo(np.float32).max)
+
+
+
+LARGEST = float(np.finfo(np.float32).max)
+
+
+def _rated_key_gradients(rows, scale: float = 1.0, key_dtype=jnp.float32) -> list[float]:
+    """An fp32 rated call's key gradients at key 0's first lane under the accurate forms, a batch row each of
+    `rows` `(products, query)`, one 64-token chunk of 256 value channels: zero keys, state, decay and skip,
+    unit beta, the read's `scale`; each row's kept score (query 1, key 0) of a query `query` at lane 0, its
+    scores' gradient the sum of `products` `(column, dO, V)`, its keys in `key_dtype`."""
+    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, scale=scale)
+    length, width, values, batch = 64, 16, 256, len(rows)
+    queries = np.zeros((batch, length, 1, width), np.float32)
+    value, out_grad = (np.zeros((batch, length, 1, values), np.float32) for _ in range(2))
+    for row, (products, query) in enumerate(rows):
+        queries[row, 1, 0, 0] = query
+        for column, grad, read in products:
+            out_grad[row, 1, 0, column] = grad
+            value[row, 0, 0, column] = read
+    given = Chunk(jnp.asarray(queries), jnp.zeros((batch, length, 1, width), key_dtype), jnp.asarray(value),
+                  beta=jnp.ones((batch, length, 1), jnp.float32), rate=jnp.zeros((1,), jnp.float32),
+                  skip=jnp.zeros((1,), jnp.float32), state=jnp.zeros((batch, 1, width, values), jnp.float32))
+
+    def read(key):
+        out, _ = chunk_on('mosaic_gpu', hooks, dataclasses.replace(given, key=key))
+        return jnp.sum(out.astype(jnp.float32) * jnp.asarray(out_grad))
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+        key_grad = jax.jit(jax.grad(read))(given.key)
+    return [float(key_grad[row, 0, 0, 0]) for row in range(batch)]
+
+
+def _rated_key_gradient(products, query: float, scale: float = 1.0, key_dtype=jnp.float32) -> float:
+    """`_rated_key_gradients`' of one row."""
+    return _rated_key_gradients([(products, query)], scale, key_dtype)[0]
+
+
+HALF_ULP = [(0, 12_132_675 * 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+"""A compensated score `A + 1 ulp` where the one accumulator keeps `A`, against a query of `(177/128) 2^127`
+(row 15301's review of 91d8c2c76)."""
+
+CANCELLED = [(0, 2. ** 60, 2. ** 60), (64, 2. ** 30, 2. ** 60), (128, -2. ** 60, 2. ** 60),
+             (192, -2. ** 30, 2. ** 60)]
+"""Value blocks whose products cancel exactly, where the one accumulator keeps a residual that a query of
+`2^40` takes to -inf (row 15314)."""
+
+
+@pytest.mark.parametrize('key_dtype', [jnp.float32, jnp.bfloat16], ids=['fp32-keys', 'bf16-keys'])
+def test_a_retried_row_leaves_its_batchs_other_rows_compensated(key_dtype):
+    """Two batch rows of one call: one whose compensated score against a query near the largest takes the
+    one accumulator's backward, one of cancelling value blocks where the one accumulator's residual is -inf:
+    each its own, the retried row finite and the other's compensated 0, the retry a row's, not the call's
+    (Main's witness, row 15301)."""
+    near = 177 / 128 * 2.0 ** 127 if key_dtype == jnp.float32 else 7 / 4 * 2.0 ** 127
+    products = HALF_ULP if key_dtype == jnp.float32 else [
+        (0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+    retried, cancelled = _rated_key_gradients([(products, near), (CANCELLED, 2.0 ** 40)], key_dtype=key_dtype)
+    assert retried == float(jnp.finfo(key_dtype).max), retried
+    assert cancelled == 0.0, cancelled
+
+
+def test_a_mixed_calls_correctly_rounded_score_against_a_query_near_bf16s_largest_stays_finite():
+    """A rated call of fp32 queries and values and bf16 keys, whose key gradient returns to bf16 after the
+    rule: the compensated score `73/64` times the kept query `(7/4) 2^127` lands on bf16's overflow midpoint,
+    where the one accumulator's, as float64's product, rounds to bf16's largest; the backward retried, its key
+    gradient bf16's largest (row 15301's review of 40a7891ad)."""
+    products = [(0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+    key_grad = _rated_key_gradient(products, 7 / 4 * 2.0 ** 127, key_dtype=jnp.bfloat16)
+    assert key_grad == float(jnp.finfo(jnp.bfloat16).max), key_grad
+
+
+def test_an_fp32_calls_correctly_rounded_score_scaled_past_float32s_largest_retries():
+    """An fp32 rated call's key gradient where its compensated score rounds up and the read's scale
+    `10129639 2^104` takes it past fp32's largest, whose stored parts clip it: the backward retried with the
+    one accumulator's value sum, its key gradient `4 - 2^-22` as float64's rounds, where the clipped parts
+    gave 11.953125 (row 15301's review of cc91def89)."""
+    products = [(0, 53 / 32, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+    assert _rated_key_gradient(products, 2.0 ** -126, scale=10_129_639 * 2.0 ** 104) == 4 - 2.0 ** -22
+
+
+@pytest.mark.parametrize(('products', 'exact'), [
+    ([(0, -3 * 2. ** 103, 1.), (64, LARGEST, 1.)], LARGEST - 3 * 2. ** 103),
+    ([(0, LARGEST, 1.), (64, -2. ** 103, 1.)], LARGEST - 2. ** 103)],
+    ids=['added-to-the-largest', 'subtracted-from-the-largest'])
+def test_an_fp32_calls_value_blocks_summing_near_float32s_largest_stay_finite(products, exact):
+    """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products near
+    fp32's largest: float64's rounded to fp32, where a compensated sum in fp32's own frame read
+    NaN (TwoSum's difference overflowing) or inf (a running total past the largest before a later block's
+    product brought it back; review of 1e59bb2bf)."""
+    # float64's sum, exact here, rounded once to fp32.
+    assert _rated_key_gradient(products, 1.0) == float(np.float32(exact))
+
+
+@pytest.mark.parametrize('scaled', [False, True], ids=['unit', 'scaled'])
+@pytest.mark.parametrize('products', [
+    [(0, 2. ** -30, 1.), (64, 1 + 2. ** -15, 1 - 2. ** -15), (128, -1., 1.)],
+    [(0, 1., 1.), (64, 2. ** -30, 1.), (128, -1., 1.), (192, -2. ** -30, 1.)]],
+    ids=['rounded-onto-a-larger', 'cancelled-in-turn'])
+def test_an_fp32_calls_cancelling_value_blocks_leave_its_key_gradient_zero(products, scaled):
+    """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products that
+    cancel exactly, one lane each of 64-wide blocks: float64's 0, at unit scale and at values scaled by 2^60
+    against a query of 2^40, where a residual of the blocks' fp32 sum (the parts' leading products apart, row
+    15301's review; in one accumulator, row 15314) reached -inf."""
+    scale = 2.0 ** 60 if scaled else 1.0
+    scaled_products = [(column, grad * scale, read * scale) for column, grad, read in products]
+    assert _rated_key_gradient(scaled_products, 2.0 ** 40 if scaled else 1.0) == 0.0

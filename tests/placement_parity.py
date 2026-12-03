@@ -58,6 +58,7 @@ def layouts_agree(run, draw, label: str, layout, reference, seeds: int = LAYOUT_
     `seeds` draws (check 1, the site's declared count where `LAYOUT_SEEDS` does not resolve it), the truth
     the reference layout's run in float64 on the draw widened; their other leaves (counts, steps, keys)
     exact at the first draw."""
+    from arm_arithmetic import summed_as_run
     from reference_error import as_given, assert_as_exact, widened
 
     def arm(placed):
@@ -65,7 +66,9 @@ def layouts_agree(run, draw, label: str, layout, reference, seeds: int = LAYOUT_
 
     assert_as_exact(arm(layout), arm(reference), draw, label, seeds=seeds,
                     truth_fn=as_given(lambda *inputs: floats(run(reference, *widened(inputs)))))
-    ran, held = (run(placed, *draw(0)) for placed in (layout, reference))
+    # Replay the arms with the same arithmetic and compile footprint as check 1.
+    with summed_as_run():
+        ran, held = (run(placed, *draw(0)) for placed in (layout, reference))
     assert jax.tree.structure(ran) == jax.tree.structure(held)
     leaves = zip(jax.tree_util.tree_leaves_with_path(ran), jax.tree.leaves(held), strict=True)
     for (path, mine), theirs in leaves:

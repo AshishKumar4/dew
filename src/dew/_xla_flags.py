@@ -17,6 +17,20 @@ SPACE = " \t\r\n"
 character Python counts as whitespace."""
 
 
+def backend_option(flags: str, name: str) -> str | None:
+    """The value XLA's backend option `name` takes in `flags`, as XLA merges every
+    `--xla_backend_extra_options` into one map of comma-separated `key=value` entries (a later entry of a key
+    winning), or None where none names it; an entry without `=` holds the empty value."""
+    found = None
+    for spanned, span in spans(flags):
+        if spanned == "--xla_backend_extra_options":
+            for entry in value(spanned, span).split(","):
+                key, _, held = entry.partition("=")
+                if key.strip() == name:
+                    found = held.strip()
+    return found
+
+
 def spans(flags: str) -> list[tuple[str, str]]:
     """`flags` (an XLA_FLAGS value, a file of them read for its flags, `_stated`) as XLA splits it: each flag
     its name (`--xla_...`) and its span (`_lexed`)."""

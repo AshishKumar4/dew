@@ -35,6 +35,7 @@ from dew.nn.kernels.templates import (
     mosaic,
     outputs,
     persistent,
+    product,
     report,
     resources,
     rings,
@@ -78,9 +79,10 @@ class _Contiguous:
 
     def fill(self, walk: "_Walk", slot, trip, ordinal) -> None:
         """Trip `trip`'s blocks into `slot`, the walk's `ordinal`-th fill, which the walk issues only within
-        its trips (`_Walk.fetched`, `prologue`)."""
+        its trips (`_Walk.fetched`, `prologue`): unguarded where the walk fetches past its step's meeting
+        (`_Walk.lead`), which orders every consumer's reads of the slot before its refill."""
         del ordinal
-        _filled(walk.pipeline, self.sources, walk.slots, slot, trip, walk.interpret)
+        _filled(walk.pipeline, self.sources, walk.slots, slot, trip, walk.interpret, guarded=not walk.lead)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,7 +158,8 @@ def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -
     return (*slots, plgpu.CtaBarrier(num_arrivals=pipeline.consumers))
 
 
-def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool) -> None:
+def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool, *,
+            guarded: bool = True) -> None:
     """Each stream's block of the walk's `trip` (`sources[name]`: its `[S, D]` operand and its block indices
     at a trip) copied into its `slot`: by cp.async, each copy a group of its own, every consumer its share of
     the block's rows (whole 8-row tiles of each of a warpgroup's four warps; a vector's whole 16-byte
@@ -164,7 +167,10 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     (the calling one's read where it copies, held live no longer); interpreted, loaded and stored by one
     consumer alone, so no two write one row. Each
     read inside its operand: the launch extends every operand its rows read past (`bounded_loads`,
-    `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked."""
+    `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked. `guarded`, each copy behind
+    a warpgroup barrier (a slot another thread may still read, `_copied`); unguarded where the walk's own
+    meeting orders those reads first: an A100's two-consumer GEMM met at three barriers a step, two of them
+    its copies', where cuBLAS meets at one (M-NG-104)."""
     for name, (shape, _) in pipeline.blocks.items():
         ref, index_map = sources[name]
         source = axes.blocked(ref, shape, index_map(trip))
@@ -180,7 +186,7 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
                 pl.when(lax.axis_index("wg") == 0)(copied)
             continue
         if pipeline.consumers == 1:
-            plgpu.copy_gmem_to_smem(source, destination, None, oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+            _copied(source, destination, guarded)
             continue
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
@@ -203,8 +209,22 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         # (M-NG-97, row 14427).
         taken = pl.ds(pl.multiple_of(lax.axis_index("wg") * part, part), part)
         at = (slice(None), taken) if by_columns else (taken,)
-        plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
-                                oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+        _copied(source.at[at], destination.at[at], guarded)
+
+
+def _copied(source, destination, guarded: bool) -> None:
+    """`destination` (a slot's share) copied from `source` by cp.async, one group: a 2-D block staged
+    swizzled by Dew's own copies (`gathered.BlockCopies`) unless `guarded`; else, or a vector's, or a plain
+    block's, the native copy behind its warpgroup barrier."""
+    from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
+
+    swizzle = swizzling.swizzle_of(destination)
+    if guarded or len(destination.shape) != 2 or swizzle == swizzling.UNSWIZZLED:
+        plgpu.copy_gmem_to_smem(source, destination, None, oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+        return
+    transforms = swizzling.swizzle_transforms(destination.dtype, swizzle)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(transforms)))(
+        gathered_rows.BlockCopies(swizzle))(source, destination)
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
@@ -301,15 +321,26 @@ class _Walk:
             plgpu.barrier_wait(barrier)
 
     def landed(self, count: int) -> None:
-        """This step's copies landed, each consumer's share of them, the later steps' `count` in flight."""
-        if not self.interpret:
-            plgpu.wait_gmem_to_smem(count)
+        """This step's copies landed, each consumer's share of them, the later steps' `count` in flight: one
+        barrier past the wait, the warpgroup's (`plgpu.wait_gmem_to_smem`'s) or, several consumers meeting,
+        theirs alone (`gathered.WaitGroup`: no warpgroup's before it)."""
+        if self.interpret or self.meets is None:
+            if not self.interpret:
+                plgpu.wait_gmem_to_smem(count)
+            self.meet()
+            return
+        from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
+
+        plgpu.inline_mgpu()(gathered_rows.WaitGroup(count))()
         self.meet()
 
     def at(self, slot) -> dict:
         return {name: ring.at[slot] for name, ring in self.slots.items()}
 
     def following(self, slot):
+        if isinstance(slot, int):
+            # A slot a rotation states (`rotations`): the next a constant too.
+            return (slot + 1) % self.stages
         wrapped = slot + 1
         return jnp.where(wrapped == self.stages, 0, wrapped)
 
@@ -416,15 +447,21 @@ class _Walk:
         # a boundary awaits the next step's slots at the next step's count.
         steady = self.trips - (stages - 1 - lead) - (self.prefetch is not None)
         in_flight = max(0, stages - 1 - lead) * copies
-        if self.copier.empty_commits:
+        if self.copier.empty_commits and isinstance(self.trips, int) and self.rotates:
             # Every step's wait the same: the later stages' groups always committed, empty past the last.
+            state = self.rotations(body, state, self.trips, wait=in_flight)
+        elif self.copier.empty_commits:
             state = lax.fori_loop(0, self.trips, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
         elif isinstance(self.trips, int):
-            state = lax.fori_loop(0, max(0, steady), functools.partial(self.step, body, wait=in_flight,
-                                                                       next_wait=in_flight), state)
-            # A wait's count an immediate: the drain unrolled, each step's fewer.
-            for index in range(max(0, steady), self.trips):
+            steady = max(0, steady)
+            if self.rotates:
+                state = self.rotations(body, state, steady, wait=in_flight)
+            else:
+                state = lax.fori_loop(0, steady, functools.partial(self.step, body, wait=in_flight,
+                                                                   next_wait=in_flight), state)
+            # A wait's count an immediate: the drain unrolled, each step's fewer, rotated or not.
+            for index in range(steady, self.trips):
                 state = self.step(body, jnp.int32(index), state, wait=(self.trips - 1 - index) * copies,
                                   next_wait=max(0, self.trips - 2 - index) * copies)
         else:
@@ -445,6 +482,43 @@ class _Walk:
             self.meet()
         return state[2]
 
+    @property
+    def rotates(self) -> bool:
+        """Whether the walk's steady steps take a rotation of its ring a trip (`rotations`): its trips known,
+        two consumers walking a ring of at most three slots, where it measured a gain (q32 gate_up dX at 256 x
+        128 x 64, 3 stages: 24.79 to 21.60 ms on an A100, FS-GEMM-ROT); one consumer's five-slot walk (128 x
+        128 x 32, two programs) took 27.48 to 36.92 ms rotated, its code five steps a trip."""
+        return self.known and self.pipeline.consumers == 2 and self.stages <= 3
+
+    def rotations(self, body: Callable, state, steps: int, *, wait: int):
+        """The walk's first `steps` steps from `state` (`run`'s, at its first step), each waiting at `wait`: a
+        rotation of the ring a trip, each step at its slot and its fill's a constant, so its fragment loads'
+        and its copies' addresses take them as immediates (`rings.stepping`'s unrolled rotation, a GEMM's:
+        a slot carried through the loop and wrapped each step cost an A100's 256 x 128 x 64 GEMM 21 integer
+        instructions a trip of 128 products against cuBLAS's per-stage constants, FS-GEMM-A100-MIX6); the
+        fewer than `stages` past the whole rotations a step each. Returns the state past them, its slots
+        constants."""
+        stages, lead = self.stages, self.lead
+        step = functools.partial(self.step, body, wait=wait, next_wait=wait)
+
+        def at(index: int, carry) -> tuple:
+            # The step `index`'s state: its carry beside its slot and its fill's, constants.
+            trip, ahead, carried, prefetched = carry
+            return trip, ahead, carried, index % stages, (index + stages - lead) % stages, prefetched
+
+        def rotation(turn, carry):
+            for slot in range(stages):
+                trip, ahead, carried, _, _, prefetched = step(turn * stages + slot, at(slot, carry))
+                carry = trip, ahead, carried, prefetched
+            return carry
+
+        trip, ahead, carried, _, _, prefetched = state
+        carry = lax.fori_loop(0, steps // stages, rotation, (trip, ahead, carried, prefetched))
+        for index in range(steps - steps % stages, steps):
+            trip, ahead, carried, _, _, prefetched = step(jnp.int32(index), at(index, carry))
+            carry = trip, ahead, carried, prefetched
+        return at(steps, carry)
+
 
 def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
     """`slot`'s rows (`[height, width]`), row `r` `source`'s row `table[r]`: the warpgroup's cp.async copies
@@ -458,7 +532,7 @@ def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
         lax.fori_loop(0, slot.shape[0], copied, None)
         return
     transforms = swizzling.swizzle_transforms(source.dtype, swizzle)
-    refs = (plgpu.RefType(), plgpu.RefType(), plgpu.RefType(transforms))
+    refs = (mosaic.READ, mosaic.READ, plgpu.RefType(transforms))
     plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(swizzle))(source, table, slot)
 
 
@@ -847,8 +921,9 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
             # depths are its own, its accumulator's the same.
             return self.for_dtype(lhs.dtype).products(acc, lhs, rhs)
         if interpret:
-            # mma has no rule on a CPU: its sum, in fp32, its rows past a bound kept as `_mma` keeps them.
-            summed = acc + jnp.dot(lhs[...], rhs[...], preferred_element_type=jnp.float32)
+            # mma has no rule on a CPU: its instructions' sum (`product.stepped_sum`), its rows past a bound
+            # kept as `_mma` keeps them.
+            summed = product.stepped_sum(lhs[...], rhs[...], acc)
             if self.row_bound is None or self.dtype == jnp.float32:
                 return summed
             starts = lax.broadcasted_iota(jnp.int32, summed.shape, 0) // self.rows * self.rows

@@ -94,6 +94,18 @@ def test_the_interpreted_scan_walks_the_recurrence(positions, reverse, exclusive
     _assert_walked(found, decays, writes, reverse, exclusive)
 
 
+def test_the_interpreted_sum_adds_in_the_kernels_order():
+    """Interpreted, the sum adds as the kernel reduces (`scan._tree_summed`, Mosaic GPU's reduce): a warp's
+    lanes with their neighbours first, so one position a thread with lanes 0, 1 and 16 holding 2^24, 1 and
+    -2^24 sums to 0, the 1 lost to 2^24 before -2^24 joins; summed by halves (lane 0 with lane 16 first), or
+    in order, it was 1 (the pin's confirm review, round 2)."""
+    writes = np.zeros(scan.THREADS, np.float32)
+    writes[[0, 1, 16]] = 2.0 ** 24, 1.0, -2.0 ** 24
+    decays = np.full(scan.THREADS, 0.5, np.float32)
+    _, _, total = _scanned(decays, writes, reverse=False, interpret=plgpu.InterpretGPUParams())
+    assert float(np.asarray(total)[0]) == 0.0
+
+
 def _lower_for_target(fn, target: str) -> None:
     """Lower a 2-vector Mosaic GPU warpgroup scan kernel for `target` on any host."""
     vector = jax.ShapeDtypeStruct((POSITIONS[-1],), jnp.float32)
