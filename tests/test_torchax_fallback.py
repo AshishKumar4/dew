@@ -35,7 +35,7 @@ import torch
 import transformers
 from interop_support import token_draw
 from jax.sharding import PartitionSpec as P
-from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, torch_with_gradients, widened, with_gradients
 
 from _dew_torch.precision import float64, float64_twin
 from dew.data.dataset import Loader
@@ -886,11 +886,18 @@ GEMMA3 = {**TINY, "num_key_value_heads": 2, "head_dim": 16, "sliding_window": 4,
 layer."""
 
 
+RECOMPUTED_DROPOUT_SEEDS = 8
+"""A recomputed step's dropout gradients against the unrecomputed step's under each seed's key: one
+function in two programs, whose errors from float64 pair draw by draw, resolved at the fewest seeds
+(`FEWEST_SEEDS`)."""
+
+
 def test_a_recomputed_layer_that_drops_draws_its_forwards_draws(tmp_path):
     """A source whose layers draw (attention dropout, ATen's, which no public torch function names) trains
     recomputed under a dropout key: each recomputed layer draws from the key its forward handed it, so its
-    step's gradients are, bit for bit, the unrecomputed step's under the same key (row 13147), and another
-    key draws otherwise. Unseeded, training is refused, leaving torchax's key as it was."""
+    step's gradients are the unrecomputed step's under the same key, on par from that step in float64,
+    whose masks are the same (check 1: two programs, row 13147), and another key draws otherwise.
+    Unseeded, training is refused, leaving torchax's key as it was."""
     from dew.interop.torchax_fallback import _environment
 
     dropping = transformers.LlamaConfig(**{**LLAMA, "attention_dropout": 0.5})
@@ -905,21 +912,43 @@ def test_a_recomputed_layer_that_drops_draws_its_forwards_draws(tmp_path):
         jax.make_jaxpr(lambda v: loaded.model.apply(v, tokens, train=True))(loaded.variables)
     assert env.prng_key is before
 
-    def gradient(model, seed):
-        return jax.jit(jax.grad(lambda variables: jnp.sum(model.apply(
-            variables, tokens, train=True, rngs={"dropout": jax.random.key(seed)}))))(loaded.variables)
+    @functools.partial(jax.jit, static_argnums=0)
+    def gradient(model, variables, seed):
+        """The step's gradient in each parameter (its buffers, a rotary table among them, are no
+        parameters, and keep their float32 in a float64 model)."""
+        def loss(params):
+            return jnp.sum(model.apply({**variables, "params": params}, tokens, train=True,
+                                       rngs={"dropout": jax.random.key(seed)}))
+        return jax.grad(loss)(variables["params"])
 
-    unrecomputed = jax.tree.leaves(gradient(loaded.model, 1))
-    for got, wanted in zip(jax.tree.leaves(gradient(recomputed, 1)), unrecomputed, strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
+    # The recomputed step and the unrecomputed one are two programs of one function where their masks are
+    # one: check 1 from the unrecomputed step in float64, whose masks are the float32 run's (`dew.nn.dropout
+    # .kept`). A recomputed layer drawing another key's masks would sit a dropout's difference away.
+    held = widened(loaded.variables)
+
+    def truth(seed):
+        with jax.enable_x64(new_val=True):
+            return jax.device_get(gradient(loaded.model, held, seed))
+
+    assert_as_exact(as_given(lambda seed: jax.device_get(gradient(recomputed, loaded.variables, seed))),
+                    as_given(lambda seed: jax.device_get(gradient(loaded.model, loaded.variables, seed))),
+                    lambda seed: (np.asarray(seed, np.uint32),), "a recomputed step's dropout gradients",
+                    seeds=RECOMPUTED_DROPOUT_SEEDS, truth_fn=as_given(truth))
     assert any(not np.array_equal(np.asarray(one), np.asarray(two)) for one, two in zip(
-        jax.tree.leaves(gradient(recomputed, 1)), jax.tree.leaves(gradient(recomputed, 2)), strict=True))
+        jax.tree.leaves(gradient(recomputed, loaded.variables, 1)),
+        jax.tree.leaves(gradient(recomputed, loaded.variables, 2)), strict=True))
+
+
+COUNTED_SEEDS = 8
+"""A counted tier 3 loop against the loop of that many passes: one function in two programs, whose errors
+from float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
 
 
 def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path):
     """A source taken to tier 3 looping its first layer three passes runs a count a call gives
-    (`loop_passes`): its logits at each count are, bit for bit, the loop of that many passes' (each later pass
-    at or past the count skipped, as a native loop's counted pass, `looping.counted_branch`, row 13144); its
+    (`loop_passes`): its logits at each count are the loop of that many passes', on par (check 1: two
+    programs, from transformers' unrolled Llama in float64), each later pass at or past the count skipped,
+    as a native loop's counted pass (`looping.counted_branch`, row 13144); its
     later passes run under one scan, the block traced once, so its program is as long at six passes as at
     three; and a trainer drawing each microbatch's count (`TrainerAdvanced.sampled_passes`) steps it at more
     than one count, every loss finite."""
@@ -928,17 +957,45 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
     from dew.training.phase_passes import SampledPasses
 
     torch.manual_seed(0)
-    transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA)).save_pretrained(tmp_path)
+    source = transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA))
+    source.save_pretrained(tmp_path)
+    tensors = source.state_dict()
     loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
     looped = loaded.model.with_loop(Loop(steps=3, layers=(0, 1), step_norm=False))
     # A row a device of the trainer's data axis (a CPU run's eight).
-    (ids,) = token_draw(0x13144, LLAMA["vocab_size"], (8, 12))(0)
+    draw = token_draw(0x13144, LLAMA["vocab_size"], (8, 12))
+    (ids,) = draw(0)
     counted = jax.jit(lambda variables, ids, passes: looped.apply(variables, ids, method="logits",
                                                                   loop_passes=passes))
+
+    def unrolled(count: int):
+        """transformers' Llama of the loop at `count` passes, its first layer repeated, in float64."""
+        layers = (0,) * count + tuple(range(1, LLAMA["num_hidden_layers"]))
+        with float64():
+            built = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+                **{**LLAMA, "num_hidden_layers": len(layers)}))
+            weights = {name: value for name, value in tensors.items() if not name.startswith("model.layers.")}
+            for index, layer in enumerate(layers):
+                prefix = f"model.layers.{layer}."
+                weights |= {f"model.layers.{index}.{name.removeprefix(prefix)}": value
+                            for name, value in tensors.items() if name.startswith(prefix)}
+            built.load_state_dict(weights)
+            return built.to(torch.float64).eval()
+
+    # The counted loop and the loop of that many passes are two programs: check 1, from transformers'
+    # unrolled Llama in float64.
     for count in (1, 2, 3):
-        np.testing.assert_array_equal(
-            np.asarray(counted(loaded.variables, ids, jnp.int32(count))),
-            np.asarray(jax.jit(looped.with_passes(count).apply)(loaded.variables, ids)), err_msg=f"{count}")
+        wide = unrolled(count)
+
+        @as_given
+        def truth(ids, wide=wide):
+            with float64():
+                return torch_logits(wide, ids)
+
+        assert_as_exact(lambda ids, count=count: counted(loaded.variables, ids, jnp.int32(count)),
+                        dew_path(lambda ids, count=count: looped.with_passes(count).apply(loaded.variables,
+                                                                                          ids)),
+                        draw, f"a tier 3 loop counted at {count} passes", seeds=COUNTED_SEEDS, truth_fn=truth)
     # The block traced once under the passes' scan, whatever their count: one program as long at 3 as at 6.
     def equations_at(steps):
         model = looped.with_passes(steps)

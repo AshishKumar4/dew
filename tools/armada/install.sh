@@ -6,7 +6,9 @@
 # (tools/fetched_fixtures.py) as this commit pins them. The pins are no part of the environment's key: a task
 # fetches those its own commit adds or moves (tools/armada/session.py's `fetched_absent`), where every
 # re-pinned fixture rebuilt the whole environment, 6.5-16 minutes, for each run of a commit that moved one
-# (2026-11-18).
+# (2026-11-18). Their epoch is (tools/armada/fixtures.epoch, `fetched_fixtures.py epoch`), written anew
+# between trains once the image's store lacks over 200 MB of main's pins (`fetched_fixtures.py absent`, run
+# in a task on that image): then every task fetched them, 852 MB each by train 1592 (2026-12-02).
 set -eu
 for python in $(python3 tools/armada/ci.py pythons); do
   uv venv -q --python "$python" ".venv-$python"

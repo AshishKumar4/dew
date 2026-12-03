@@ -72,8 +72,19 @@ export async function prune(call, credentials = login()) {
 	console.log(`live: kept ${keep.length} snapshots, deleted ${forgotten.length}`);
 }
 
+/** The options the command line takes: any other is refused before a credential is read or a Worker asked, so a
+ * saved command naming one this script no longer has (--preview, whose pool is retired) never runs against
+ * production in its place. */
+export const OPTIONS = ['--secrets-file'];
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	const [command, ...rest] = process.argv.slice(2);
+	const unknown = rest.filter((value) => value.startsWith('--') && !OPTIONS.includes(value));
+	if (unknown.length) {
+		console.error(`live/snapshots.mjs: no option ${unknown.join(', ')}${unknown.includes('--preview')
+			? ' (the hosted preview is retired: this script asks production\'s live.dewml.dev alone)' : ''}`);
+		process.exit(2);
+	}
 	const at = rest.indexOf('--secrets-file');
 	if (at < 0) throw new Error('--secrets-file PATH names the file with OPERATOR_SECRET');
 	const secret = JSON.parse(readFileSync(path.resolve(rest[at + 1]), 'utf8')).OPERATOR_SECRET;

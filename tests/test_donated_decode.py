@@ -64,6 +64,12 @@ def _aliased(op) -> list[str]:
     return [op.operands[alias.operand_index] for alias in op.proto.output_operand_aliasing]
 
 
+STEPPING = 'mosaic_gpu'
+"""The custom-call target of the launches that step a state (`_steps`): Dew's recurrence step kernels, Mosaic
+GPU's (`mosaic_gpu_v2`). XLA's library calls read a state as any product does and step none: cuBLAS's products
+of the portable prefill, which XLA lowers to `__cublas$lt$matmul` from JAX 0.12.1, outside the token loop."""
+
+
 class _Stepped(NamedTuple):
     """A launch reading a recurrent state (`_steps`)."""
 
@@ -180,7 +186,7 @@ def _steps(module, state: tuple[int, ...], *, holder: Holder
     launches = [_Stepped(op.name, any(stated(op.computation, operand) for operand in _aliased(op)),
                          tuple(held(op.computation, operand) for operand in op.operands
                                if stated(op.computation, operand)))
-                for op in every if op.opcode == 'custom-call'
+                for op in every if op.opcode == 'custom-call' and op.custom_call_target.startswith(STEPPING)
                 and any(stated(op.computation, operand) for operand in op.operands)]
     return launches, [(op.name, tuple(op.proto.shape.dimensions)) for op in every
                       if op.opcode == 'copy' and stated(op.computation, op.name)]
@@ -234,7 +240,7 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
 def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, strategy):
     """A hybrid model's generation, eight rows drawing four tokens each, its program compiled for an H100 as
     `generate` compiles it (`sampling.text._checked` through Dew's compile point), its prompt prefilled on
-    the portable recurrence so its only launches reading a state are its tokens' steps, its gated delta nets
+    the portable recurrence so its only step launches (`STEPPING`) are its tokens' steps, its gated delta nets
     scanned as one bank (the default) or unrolled: each step writes its state in place where the loop
     carries it (`_sample_rows`' `advance` in `donated_state`, each step's state the loop's own; scanned, on
     its layer's slice of the run's bank, as the carry holds it: row 14219), and the program copies no such

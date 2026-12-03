@@ -196,7 +196,7 @@ def test_a_program_compiled_ahead_runs_in_place_of_compiling():
     from dew.nn.kernels.options import owned_program, program_digest, taking
 
     devices = jax.devices()[:1]
-    placed = jax.sharding.SingleDeviceSharding(devices[0])
+    placed = jax.sharding.make_single_device_sharding(devices[0])
     built = owned_program(lambda values: values * 2 + 1, out_shardings=placed)
     shapes = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed)
     lowered = built.lower(shapes)
@@ -395,7 +395,7 @@ def test_a_program_called_over_shapes_while_collecting_compiles_there_and_runs_w
     its steps run on their results, called as the run calls it (row 4752)."""
     from dew.nn.kernels.options import collecting, owned_program, taking
 
-    placed = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    placed = jax.sharding.make_single_device_sharding(jax.devices()[0])
     values = jax.device_put(np.arange(4, dtype=np.float32), placed)
     with collecting() as collected, Compiles(None) as compiles:
         shapes = owned_program(lambda values: values * 2 + 1)(jax.ShapeDtypeStruct((4,), jnp.float32,
@@ -417,7 +417,7 @@ def test_a_program_compiled_over_a_zero_tangents_shape_runs_for_its_host_value()
     from dew.telemetry.compiles import executable_only
 
     program = owned_program(lambda values, zero: values + 1)
-    placed = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    placed = jax.sharding.make_single_device_sharding(jax.devices()[0])
     with collecting():
         program(jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed),
                 jax.ShapeDtypeStruct((3,), jax.dtypes.float0))
@@ -453,7 +453,7 @@ def test_each_collection_in_a_process_holds_every_program_it_called():
     from dew.nn.kernels.options import collecting, owned_program
 
     program = owned_program(lambda values: values * 3 - 1)
-    placed = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    placed = jax.sharding.make_single_device_sharding(jax.devices()[0])
     shape = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed)
     held = []
     for _ in range(2):
@@ -473,14 +473,14 @@ def test_a_program_compiled_over_shapes_while_collecting_runs_for_arrays_alike_t
     from dew.telemetry.compiles import executable_only
 
     devices = jax.devices()
-    placed = jax.sharding.SingleDeviceSharding(devices[0])
+    placed = jax.sharding.make_single_device_sharding(devices[0])
     program = owned_program(lambda values: values * 2 + 1)
     with collecting():
         program(jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed))
     with executable_only():
         answered = program(jax.device_put(np.arange(4, dtype=np.float32), placed))
     np.testing.assert_array_equal(np.asarray(answered), np.arange(4) * 2 + 1)
-    elsewhere = jax.sharding.SingleDeviceSharding(devices[-1])
+    elsewhere = jax.sharding.make_single_device_sharding(devices[-1])
     with Compiles(None) as compiles:
         moved = program(jax.device_put(np.arange(4, dtype=np.float32), elsewhere))
     assert [program.kind for program in compiles.programs].count("compiled") == 1
@@ -565,7 +565,7 @@ def test_two_calls_whose_texts_agree_as_jax_prunes_an_unread_argument_each_take_
     4752's review: the second overwrote the first, whose call it then refused)."""
     from dew.nn.kernels.options import collecting, owned_program, taking
 
-    placed = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    placed = jax.sharding.make_single_device_sharding(jax.devices()[0])
     shape = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed)
 
     def counted(values, unread):
@@ -814,7 +814,7 @@ def test_a_program_compiled_over_a_hosts_serialized_topology_keys_the_cache_as_o
 
     def key(devices) -> str:
         lowered = jax.jit(lambda x: x * 2 + 1).trace(jax.ShapeDtypeStruct(
-            (8, 128), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(devices[0]))).lower()
+            (8, 128), jnp.float32, sharding=jax.sharding.make_single_device_sharding(devices[0]))).lower()
         return cache_key_of(lowered, devices[0])
 
     read = host_gpus("sm90", serialized, 2)
@@ -836,7 +836,7 @@ def test_a_step_prepared_for_a_hosts_gpus_keys_the_cache_as_the_hosts_run_compil
     (device,) = compile_only_gpus("sm90", 1, 40 * 2**30)
     # A bf16 product, which keeps XLA's Triton GEMM at any precision: the cache's key alone.
     lowered = jax.jit(lambda x: x @ x).trace(jax.ShapeDtypeStruct(
-        (64, 64), jnp.bfloat16, sharding=jax.sharding.SingleDeviceSharding(device))).lower()
+        (64, 64), jnp.bfloat16, sharding=jax.sharding.make_single_device_sharding(device))).lower()
     with for_devices():
         prepared = targeted(lowered, None)
     assert cache_key_of(lowered, device, prepared) == cache_key_of(
@@ -857,7 +857,7 @@ def test_a_prepares_compiles_on_dews_compile_threads_take_its_target(monkeypatch
                                                   "--xla_gpu_autotune_level"))
     (device,) = compile_only_gpus("sm90", 1, 40 * 2**30)
     program = jax.jit(lambda x, w: jnp.tanh(x @ w) @ w)
-    placed = jax.sharding.SingleDeviceSharding(device)
+    placed = jax.sharding.make_single_device_sharding(device)
     shapes = [jax.ShapeDtypeStruct((512, 512), jnp.bfloat16, sharding=placed)] * 2
     lowered = program.trace(*shapes).lower()
     assert report.attempts([(lowered, None), (lowered, None)])
@@ -2214,7 +2214,7 @@ def test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run
     other = {"tensor": Link(1.0, 1.0)}
     with caplog.at_level("WARNING", logger="dew.training.ahead"):
         assert stated.over(other) == stated.over(FAST) == stated.links
-    assert len(caplog.records) == 1
+    assert len([record for record in caplog.records if record.name == "dew.training.ahead"]) == 1
 
 
 def a_run_handed_a_step_compiled_ahead_traces_with_the_links_it_was_compiled_with(tmp_path):
@@ -2479,7 +2479,7 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
 
     host = jax.devices("cpu")
     x = np.arange(4.0, dtype=np.float32)
-    placed = jax.sharding.SingleDeviceSharding(host[0])
+    placed = jax.sharding.make_single_device_sharding(host[0])
     # Compiled here, as every program compiled ahead is (`compile_programs`): one XLA loaded from the
     # persistent cache serializes without its kernels, and loading it fails ("Function ... not found").
     with uncached():

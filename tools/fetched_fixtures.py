@@ -31,6 +31,8 @@ Usage, from the checkout:
   python tools/fetched_fixtures.py fetch
   python tools/fetched_fixtures.py fetch --absent   # only the pins whose file the store lacks
   python tools/fetched_fixtures.py check
+  python tools/fetched_fixtures.py absent   # what the local store lacks: pins, bytes, names (JSON)
+  python tools/fetched_fixtures.py epoch    # the digest of every pin, as tools/armada/fixtures.epoch keeps it
   python tools/fetched_fixtures.py upload   # the Hub store's pins
   python tools/fetched_fixtures.py stage --settings <outputs bucket settings> > staged.jsonl  # on the host
   python tools/fetched_fixtures.py dispatch staged.jsonl                                   # where gh is
@@ -340,6 +342,23 @@ def absent(root: Path = REPO_ROOT) -> dict[str, dict]:
     return {name: pin for name, pin in pins(root).items() if not _stored(pin, root).is_file()}
 
 
+def absent_bytes(root: Path = REPO_ROOT) -> dict:
+    """What the local store lacks of this checkout's pins (`absent`): their count, their bytes and their
+    names. Run in a task that starts from CI's environment, before it fetches anything, it says what that
+    image's store really holds against the commit: the measure tools/armada/fixtures.epoch's bump reads."""
+    lacking = absent(root)
+    return {"pins": len(lacking), "bytes": sum(int(pin.get("bytes") or 0) for pin in lacking.values()),
+            "names": sorted(lacking)}
+
+
+def epoch(root: Path = REPO_ROOT) -> str:
+    """The digest of every pin this checkout holds (each fixture's name and its file's sha256), which
+    tools/armada/fixtures.epoch keeps: one of CI's environment's key files, so writing it anew rebuilds the
+    environment with every pin in its store."""
+    return hashlib.sha256(json.dumps({name: _sha(pin) for name, pin in sorted(pins(root).items())},
+                                     sort_keys=True).encode()).hexdigest()
+
+
 def fetch(root: Path = REPO_ROOT, only_absent: bool = False) -> None:
     """Every pinned file into the local store, each checked against its pin; one already there and whole is
     kept. With `only_absent`, those the store lacks (`absent`), one there kept unread. An armada task
@@ -609,7 +628,8 @@ def check(root: Path = REPO_ROOT) -> list[str]:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("fetch", "check", "upload", "move", "stage", "dispatch"))
+    parser.add_argument("command", choices=("fetch", "check", "upload", "move", "stage", "dispatch", "absent",
+                                            "epoch"))
     parser.add_argument("staged", nargs="?", type=Path, help="dispatch: stage's lines")
     parser.add_argument("--settings", type=Path, help="stage: the GPU outputs bucket's settings")
     parser.add_argument("--absent", action="store_true",
@@ -630,6 +650,12 @@ def main(argv: list[str]) -> int:
     if command == "move":
         moving = moved()
         print(f"{len(moving)} pins moved to {GITHUB}, their upload due: `upload` once it exists")
+        return 0
+    if command == "absent":
+        print(json.dumps(absent_bytes()))
+        return 0
+    if command == "epoch":
+        print(epoch())
         return 0
     if command == "check":
         problems = check()

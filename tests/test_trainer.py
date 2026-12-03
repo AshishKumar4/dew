@@ -1343,7 +1343,7 @@ def test_the_ema_comes_back_bit_for_bit_however_it_is_read(tmp_path):
     checkpoints = Checkpoints(str(tmp_path / "run"))
 
     def typed(tree, memory_kind="device"):
-        where = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind=memory_kind)
+        where = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind=memory_kind)
         return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=where),
                             tree)
 
@@ -1372,7 +1372,7 @@ def test_an_ema_held_in_lists_comes_back_bit_for_bit(tmp_path):
     checkpoints.save(0, held_state(params, ema), None)
     checkpoints.wait()
     checkpoints = Checkpoints(str(tmp_path / "run"))
-    where = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    where = jax.sharding.make_single_device_sharding(jax.devices()[0])
 
     def typed(tree, dtype=None):
         return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, dtype or leaf.dtype,
