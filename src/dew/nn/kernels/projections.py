@@ -17,6 +17,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew import _cache
 from dew._facts import Held
+from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivatives import (
     Protected,
@@ -123,8 +124,9 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
                  ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """`columns(matrix)`, the columns a product keeps (`recipe_keeps`), and what the run's recipe takes of the
     whole `matrix` to quantize those columns as it quantizes them in it (`recipe_projection`'s keywords): an
-    NVFP4 recipe's weight tensor scale, the whole matrix's largest magnitude's (`NvFp4Block.quantized`), a
-    constant of the step; none for a recipe whose scales are its blocks' alone, nor without `columns`."""
+    NVFP4 recipe's weight tensor scale, the whole matrix's largest magnitude's (`bits.nvfp4_tensor_scale`,
+    `NvFp4Block.quantized`'s), a constant of the step; none for a recipe whose scales are its blocks' alone,
+    nor without `columns`."""
     from dew.nn.precision import recipe_role
 
     if columns is None:
@@ -132,8 +134,10 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
     held = recipe_role()
     if held is None or held[0].recipe != "nvfp4" or not recipe_takes(*matrix.shape[-2:]):
         return columns(matrix), {}
-    whole = NvFp4Block.quantized(jnp.swapaxes(as_groups(matrix), 1, 2)).scale
-    return columns(matrix), {"weight_scale": jax.lax.stop_gradient(whole)}
+    # The whole matrix's tensor scale alone (`NvFp4Block.quantized`'s, of its largest magnitude), no
+    # quantization of it.
+    largest = jnp.max(jnp.abs(matrix.astype(at_least_fp32(matrix.dtype))))
+    return columns(matrix), {"weight_scale": jax.lax.stop_gradient(bits.nvfp4_tensor_scale(largest))}
 
 
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
