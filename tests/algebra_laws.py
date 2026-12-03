@@ -180,9 +180,8 @@ form sliced at one place shares no certificate with a form sliced at another."""
 
 def skeleton(term, region) -> str:
     """A term's structure in `region` (`terms.Region`): its constructors, operation names, literals and each
-    parameter but the shapes it holds (`SHAPES`), a commutative operation's operands in one order
-    (`COMMUTATIVE`), so the forms of two tiles of one declaration whose extents are equal and unequal alike
-    have one skeleton exactly where they compute alike up to their extents."""
+    parameter but the shapes it holds (`SHAPES`), so the forms of two tiles of one declaration whose extents
+    are equal and unequal alike have one skeleton exactly where they compute alike up to their extents."""
     def parameter(index: int) -> str:
         primitive, params = region.params[index]
         kept = {name: value for name, value in sorted(params.items()) if name not in SHAPES}
@@ -219,12 +218,7 @@ def skeleton(term, region) -> str:
             leaf = _inner_literal(inner.args[0]) if name == "leaf" else None
             if isinstance(leaf, int) and leaf in made:
                 return defined(leaf)
-            parts = [walk(arg, name, index) for index, arg in enumerate(inner.args)]
-            if name == "binary" and parts[1].strip("'") in COMMUTATIVE:
-                # A commutative operation's operands in one order: forms one commutation apart compute the
-                # same values, which an exact extraction orients either way at another tile.
-                parts[0], parts[2] = sorted((parts[0], parts[2]))
-            return f"{name}({','.join(parts)})"
+            return f"{name}({','.join(walk(arg, name, index) for index, arg in enumerate(inner.args))})"
         return type(inner).__name__
 
     return walk(term.__egg_typed_expr__, None, 0)
@@ -236,10 +230,7 @@ def _inner_literal(expr):
     return inner.value if isinstance(inner, declarations.LitDecl) else None
 
 
-COMMUTATIVE = frozenset({"add", "mul", "max", "min", "fmul", "fadd"})
-"""The binary operations whose operands' order a skeleton does not read (`skeleton`)."""
-
-_PARAMETER = {"dot": 2, "reduce": 3, "shaped": 2, "binary": 3, "compare": 3, "unary": 2, "convert": 1}
+_PARAMETER = {"dot": 2, "reduce": 3, "shaped": 2, "binary": 3, "compare": 3, "unary": 2, "convert": 2}
 """Each term constructor's place of its parameters' index (`terms.Term`)."""
 
 

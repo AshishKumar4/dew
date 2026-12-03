@@ -936,7 +936,9 @@ def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappin
     with recording() as facts:
         closed, region = _traced(declaration, names, shapes)
     admitted = rules.admitted(accurate)
-    if declaration.undifferentiated and rules.admits(rules.UNDIFFERENTIATED):
+    # The fast class's alone: an accurate form holds its largest weight by a comparison of its scaled logits
+    # (`softmax_of`'s `held`), so its scaled tile is formed anyway and its maximum's taken from it at no cost.
+    if declaration.undifferentiated and not accurate and rules.admits(rules.UNDIFFERENTIATED):
         admitted = (*admitted, rules.UNDIFFERENTIATED)
     tile = _traced_tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began,
                         facts)
