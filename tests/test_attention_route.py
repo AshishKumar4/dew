@@ -1286,17 +1286,29 @@ def test_the_mosaic_mainloop_lowers_on_each_shards_own_rows_and_heads(axes, whol
     assert not moved, moved
 
 
-def test_the_route_takes_score_hooks_and_the_initial_state_and_refuses_an_output_hook():
-    """`attend` runs a score hook and the initial state, and refuses an output hook of its own: its backward
-    takes the output before one, so the caller applies it."""
+def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
+    """`attend` runs a score hook and the initial state, and an output hook on its output, its backward
+    differentiating through it: the hooked call on par with the hook of the unhooked one, its output and
+    every operand's gradient (check 1)."""
     query, key, value, sinks, _ = drawing(QUERIES, KEYS, jnp.float32, sinks=True)(0)
     assert sinks is not None
     spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
     hooks = template.Hooks(score=Hook(template.Capped(SOFTCAP)),
                            initial=template.sinks(sinks, ROWS, QUERIES, WIDTH))
     assert attention_route.attend(query, key, value, spans, hooks).shape == (ROWS, QUERIES, HEADS, WIDTH)
-    with pytest.raises(ValueError):
-        attention_route.attend(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    def hooked(query, key, value):
+        return attention_route.attend(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    def after(query, key, value):
+        return jnp.tanh(attention_route.attend(query, key, value, spans, template.Hooks()))
+
+    def draw(seed):
+        query, key, value, _, cotangent = drawing(QUERIES, KEYS, jnp.float32, sinks=False)(seed)
+        return query, key, value, cotangent
+
+    assert_as_exact(jax.jit(with_gradients(hooked)), jax.jit(with_gradients(after)), draw,
+                    "the route's output hook", seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.parametrize("generation_name", ["sm86", "sm120"])
