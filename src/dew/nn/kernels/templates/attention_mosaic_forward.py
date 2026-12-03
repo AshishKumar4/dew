@@ -1353,7 +1353,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         def step(index, slots, carry, accumulators, *, masked: bool | None = None):
             if deferring:  # FlashAttention 3's PV under the next softmax (`deferred.step`)
                 return deferred.step(program, spec, functools.partial(scored, masked=masked), q, index,
-                                     slots, carry, accumulators, dot=dot, turn=turn, interpret=interpret)
+                                     slots, carry, accumulators, dot=dot, interpret=interpret)
             k_first, coords, logits, products = scored(index, slots, masked=masked)
             converted = None if codes is None else codes.values(slots["values"], k_first)
             tile = values(slots, converted)
@@ -1395,8 +1395,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         # The slots its partner reads around its own, the two turns a step would have taken
         # (`Family.walk_own`), `turns` past the rings' first.
         state, trained = family.walk_own(streams, views, (lo, hi), streamed, consumer, walked,
-                                         between=(turn if deferring else lambda: (turn(), turn())),
-                                         counted=turns)
+                                         between=lambda: (turn(), turn()), counted=turns)
         # A bounding walk's second result its bound (`inference`), a training walk's its anchor's terms.
         bound, trained = (None, trained) if unit is None else (trained, None)
         if merged:
@@ -2185,9 +2184,9 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                     kinds=kinds)
         # The rings opened once, before the roles' split (a gathered ring's barriers set once).
         streams = _opened(program, streams, located, read.spans, queries=queries)
-        # A deferring walk takes no turns unless pinned (`deferred.step`: its one turn a step after issuing
-        # both products lost to the overlap alone on a GH200, 1.68 FA3's time against 1.31, M-NA-92).
-        turns = not (program.ahead or program.deferred) if tiles.turns is None else tiles.turns
+        # A deferring walk takes no turns (a turn a step after issuing both products lost to the overlap
+        # alone on a GH200, 1.68 FA3's time against 1.31, M-NA-92).
+        turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
         turn = functools.partial(family.turn, refs.schedule, consumers if turns else 1)
 
         placed = functools.partial(_placed, program, located, read.spans, queries=queries)
