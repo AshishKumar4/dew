@@ -11,11 +11,6 @@ judges nothing there and passes once they are written."""
 RECORDS = "DEW_CHECK1_RECORDS"
 """The directory a map task (DRAWS) writes its records to, one file a site and range."""
 
-DRAWN_ON = "DEW_CHECK1_DRAWN_ON"
-"""The CPU class a map task (DRAWS) draws its units on, as tools/armada/host.py's `cpu_class` names it, which
-its records carry (`map_judge.record_units`) and its judge says of the draws it pooled: a check-1 verdict's
-numerics are its draws' class's, never its judge's host's."""
-
 POOL = "DEW_CHECK1_POOL"
 """The environment variable that runs every sharded site as the judge of its map tasks (DRAWS): a directory
 whose tree holds their records. The site judges them pooled (`map_judge.pooled_units`), the same units by the

@@ -163,8 +163,7 @@ def site_environment(site: re.Match | None) -> dict[str, str]:
                 wire.LATER: str(ci.later_file()), wire.STAGES: str(ci.stages_file())}
     wire = ci.check1_wire()
     return {wire.DRAWS: f"{site['start']}:{site['stop']}",
-            wire.RECORDS: str(ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)),
-            wire.DRAWN_ON: ci.run_keys.cpu_class()}
+            wire.RECORDS: str(ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS))}
 
 
 def judging(python: str, name: str, site: re.Match | None, row: str, seconds: float) -> dict:
