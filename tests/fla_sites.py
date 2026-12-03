@@ -79,13 +79,21 @@ class Site(NamedTuple):
     arms, where fla compared with itself on other draws resolved no count within 512 seeds (the final
     memory under decays near zero, fla-unit14-6ac02f3ca, fla-unit15-6ac02f3ca)."""
 
-    def arrays(self, seed: int) -> dict[str, np.ndarray]:
-        """The seed's draw as host arrays, the recording's inputs."""
+    def arrays(self, seed: int) -> dict[str, np.ndarray | jax.Array]:
+        """The seed's draw as host arrays, the recording's inputs (keeping tracers during `eval_shape`)."""
         operands, (out, final) = self.draw(seed)
         named = {"q": operands.query, "k": operands.key, "v": operands.value, "g": operands.log_decay,
                  "beta": operands.beta, "own": operands.own, "h0": operands.state, "dy": out, "dfinal": final,
                  "starts": operands.starts}
-        return {name: np.asarray(value) for name, value in named.items() if value is not None}
+        out_arrays: dict[str, np.ndarray | jax.Array] = {}
+        for name, value in named.items():
+            if value is None:
+                continue
+            try:
+                out_arrays[name] = np.asarray(value)
+            except jax.errors.TracerArrayConversionError:
+                out_arrays[name] = value
+        return out_arrays
 
 
 def chunk_of(arrays: dict) -> tuple[Chunk, tuple]:

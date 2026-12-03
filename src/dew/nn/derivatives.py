@@ -279,8 +279,8 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
 
 
 def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tangent: Callable, *,
-                            nondiff_argnums: Sequence[int] = (),
-                            symbolic_zeros: bool = False) -> Callable[..., Value]:
+                            nondiff_argnums: Sequence[int] = (), symbolic_zeros: bool = False,
+                            rule_kind: TangentKind | None = None) -> Callable[..., Value]:
     """`primal` with a declared tangent rule (`tangent(primals, tangents)` returning the primal's value and
     its tangent, as `jax.custom_jvp.defjvp` takes it, which reverse mode transposes; with `symbolic_zeros`,
     an operand no tangent reaches is a `SymbolicZero` there, as `defjvp` gives it), the primal and the rule
@@ -288,14 +288,16 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     its; a surrogate's tangent is `surrogate`'s, whose rule reads the surrogate's own value, so a second
     order meets the rule again (`TangentKind`). A protected kind that states the operation its primal
     computes (`Protected.computes`) states it of the primal alone: the rule's span is protected stating
-    nothing, as partial evaluation splits it into pieces that compute no such one operation."""
+    nothing, as partial evaluation splits it into pieces that compute no such one operation. `rule_kind`,
+    where given, is the rule's own kind apart from the primal's: an accurate primal kept `Protected` beside
+    a rule the engine derived (`Algebra`, `dew.algebra.tangents.derived`)."""
     fixed = tuple(nondiff_argnums)
     # A span stating its operation is bound with the rule it is declared with (`Protected.declared`).
     stated = (dataclasses.replace(kind, declared=tangent) if isinstance(kind, Protected) and kind.computes
               else kind)
     rule = contracted("test_a_declared_derivative_holds_every_order")(
         jax.custom_jvp(bound_span(stated, primal, static=fixed), nondiff_argnums=fixed))
-    ruled = Protected() if isinstance(kind, Protected) else kind
+    ruled = rule_kind if rule_kind is not None else Protected() if isinstance(kind, Protected) else kind
     rule.defjvp(bound_span(ruled, tangent, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
     return rule
 

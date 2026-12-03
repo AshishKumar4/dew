@@ -156,7 +156,11 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     neither flush nor overflow (row 13162); that move is not admitted today. A row or column scale
     can be lifted along the axis a product keeps (`(diag(s) X) Yᵀ ≡ diag(s) (X Yᵀ)`). An extremum
     stays over its written rounded products: scaling can collapse distinct values into a tie and
-    change how its cotangent is shared.
+    change how its cotangent is shared. A derivation whose forms nothing differentiates (a template's
+    own walk, `derive.Reduction.undifferentiated`) of the fast class takes a positive literal scale out of
+    it (`rules.UNDIFFERENTIATED`, the same bits): attention's forward takes its raw products' maximum and
+    scales it once a row, as FA3 does (M-NA-95b); an accurate form's scaled tile is formed anyway for the
+    comparison that holds its largest weight to one.
     The direct transposed byte product distinguishes the RHS kept axis. It lifts a positive dyadic
     scale only over exact byte casts and full float32 accumulation with at most 256 contracted entries
     (row 13172): every integer partial sum fits, and the shift stays normal for each nonzero term.
@@ -364,6 +368,10 @@ fitted to them, and a rule set ships only with measured receipts.
   `program.fused_bodies` (each body it rewrites as a region of its own, as it reads it, weighed in the
   context it weighs it in, a manual mesh's; for a platform, a platform choice's branch its lowering runs
   alone), never a copy of their rules.
+  The [paired gated MLP](kernel-templates.md#appendix-c-coverage-gemm) places its activation pullback at the
+  producer or at down according to the rung's retained operands. The wide form checks and runs its own
+  Mosaic products unless the caller names a product backend. Standalone GEMM receipts do not choose
+  an MLP formulation; its default needs a native whole-MLP receipt.
   A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
   sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
   contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking
@@ -629,8 +637,8 @@ class Term(Expr):
   - a `Protected` span (§6.10) is one marked call, a `leaf` for each of its outputs, its equations kept as
     they are;
   - every value the window reads but does not compute becomes a `leaf`.
-- `terms.form_value(region, form, values)` evaluates an extracted form over its leaves' values, each equation
-  rebuilt from its interned parameters, which a splice traces into the window's place (`program._splices`).
+- `terms.forms_value(region, forms, values)` evaluates the extracted roots together. A splice rebuilds
+  each shared equation once from its interned parameters (`program._splices`).
 - A surviving custom-derivative call (`custom_jvp_call`, `custom_vjp_call`, in a program no transform has traced
   through) is a region of its own: its `call_jaxpr` is rewritten in place (a declared site's body is a marked
   call of its kind within it, read as §6.10 reads one), and the call, its rules and their derivative programs
@@ -1384,10 +1392,8 @@ class Scan:                          # a recurrence
     reads: Literal["after", "before", "apart"] = "after"   # the state after the token, entering it (RWKV-6),
                                      # or after its decay less its group's writes (Mamba-3's ranks)
     group: int = 1                   # the tokens a readout "apart" reads none of the writes of
-    turn: str | None = None          # an operand neither reads, [..., A]: each token turns the state's first
-                                     # A key pairs by e^{-i turn} before its decay (Mamba-3's rotating
-                                     # basis); the chunk forms read each token in its chunk's frame, a
-                                     # turn's cotangent the replay's, of the pairs crossing it (row 7419)
+    readout_stride: int = 1          # every m-th update row emits an output (readout-only operands of length
+                                     # T // m along walked; DeltaProduct substeps, untied erase, row 9715)
 
 class Derived(NamedTuple):           # dew.algebra.forms
     init: Callable                   # shapes -> the empty state
@@ -1409,6 +1415,10 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
 
 - `step` takes the walk's tile as the template forms it: logits scaled, coordinates, and the mask and score
   hook applied. Places and tile layouts are the schedule's, not the algebra's.
+- A scan derives its update and readout from the operand types of one token, including JAX weak types.
+  The walked length affects chunk geometry and the coupled range bound, not the token program.
+  A rotating state uses the [recurrence template's document frames](kernel-templates.md#appendix-b-coverage-linear-recurrence)
+  (`recurrence.Hooks.turns`), outside the scan declaration.
 - The hand-written forms (`attention_algebra`, `recurrence_algebra`) are adapted to the same coarse interface.
 - A generated form replaces the hand-written one when it meets both bars of §4, its efficiency and its
   accuracy. Its internals need not decompose into the hand-written functions. The replacement deletes

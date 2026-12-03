@@ -17,6 +17,12 @@ def plan_arguments(planning: argparse.ArgumentParser) -> None:
                                "every test "
                                "process compiling check 1's arms with YNNPACK's fusions on; armada passes it "
                                "after `--`, so the run's verdict is stored as no commit's")
+    planning.add_argument("--from", type=Path, dest="planned",
+                          help="a plan made already ({\"include\": [...]}, the train CI's controller's), "
+                               "given again in place of planning: no row looked up, no file weighed")
+    planning.add_argument("--without", type=Path,
+                          help="with --from: a file of entry keys, one a line, whose entries another runs "
+                               "(the train CI's fleet's), left out")
 
 
 def task_arguments(running: argparse.ArgumentParser, pythons: Sequence[str], deadline: float) -> None:
