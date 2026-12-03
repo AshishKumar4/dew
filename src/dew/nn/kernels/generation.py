@@ -714,6 +714,10 @@ class GpuTarget:
     """The L2 cache's bytes, which a launch whose operands are re-read across its programs (a split
     contraction's) holds its re-read footprint against: the datasheet's, where NVIDIA's tuning guide states
     it, else unknown; a real device's own (`runtime_facts`)."""
+    l2_partition_bytes: int | None = None
+    """The bytes of one L2 partition (an A100's 40 MB is two 20 MB halves), the most of a GEMM tile's operand
+    panels, its rows' and columns' blocks over the whole depth, that the walks reading them alongside keep
+    in L2 (`derivation.derived`'s deep walks); None where unmeasured."""
     measured: Mapping[str, Measured] = dataclasses.field(default_factory=dict, hash=False)
     clocked: Mapping[str, Clocked] = dataclasses.field(default_factory=dict, hash=False)
     int8_triton_gemm: bool = False
@@ -1002,6 +1006,10 @@ TARGETS = {target.generation: target for target in (
               memory_bandwidth=1555e9, memory=40 * 10 ** 9, triton_gemm_fusions=False,
               # The Ampere Tuning Guide's "Increased L2 Capacity": A100's 40 MB.
               l2_bytes=40 * 2 ** 20,
+              # A 128 x 128 tile's bf16 panels at 20 MiB (8192 x 40960 -> 5120 input gradient) ran 1.105x
+              # cuBLAS at 32-deep steps, at 23.6 MiB 1.682x (L2 hit 57.7%, DRAM 26.8 GB at 26.2 MiB, against
+              # 78.9% and 9.1 GB at 64-deep steps: M-NG-117, GEMM-A28/A29/A30).
+              l2_partition_bytes=20 * 2 ** 20,
               # An A100-SXM4-40GB's steps, its 80 GB part's alike (one GA100 at one 1410 MHz boost): on
               # XLA's path a loop iteration, 5.96 us (FS-STEP-SECONDS1-a100, its one-element loop's slope over
               # 64 to 1024 iterations, 0.4% from the line); in-kernel a dependent lane reduction's 225.3 ns
