@@ -136,8 +136,8 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
                                                                                             site):
     """`plan --from PLAN --without KEYS` gives a plan made already again without the entries the train CI's
     fleet takes, by key, looking nothing up: those entries and the narrowed plan hold every entry of the whole
-    once, every check-1 site whole on one side; taking a site's map or judge is refused, as is an unknown
-    key."""
+    once, every check-1 site whole on one side; a site taken whole (its judge and every map it reads) leaves
+    none of it, and taking part of one is refused, as is an unknown key."""
     site_checkout(tmp_path, site)
     whole = ci.plan(30.0, {})
     plain = [entry for entry in whole if not entry.get("after")
@@ -148,10 +148,29 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
     assert sorted(entry["key"] for entry in fleet + narrowed) == sorted(entry["key"] for entry in whole)
     assert all(entry in narrowed for entry in whole if entry.get("after"))
     judge = next(entry for entry in whole if entry.get("after"))
-    with pytest.raises(SystemExit):
-        ci.narrowing.narrowed(whole, frozenset({judge["key"]}))
-    with pytest.raises(SystemExit):
-        ci.narrowing.narrowed(whole, frozenset({"nokey"}))
+    site_keys = frozenset(entry["key"] for entry in whole
+                          if entry["name"] == judge["name"] or entry["name"] in judge["after"])
+    left = ci.narrowing.narrowed(whole, site_keys)
+    assert not {entry["key"] for entry in left} & site_keys and len(left) == len(whole) - len(site_keys)
+    for part in (frozenset({judge["key"]}), site_keys - {judge["key"]}, frozenset({"nokey"})):
+        with pytest.raises(SystemExit):
+            ci.narrowing.narrowed(whole, part)
+
+
+def test_judges_sharing_a_later_map_are_one_site_taken_whole_or_refused_and_another_stays_apart(ci):
+    """Two judges reading one later map hold one site between them: narrowing takes it only with both judges
+    and every map either reads, refusing any part, while a site of its own stays wholly on the other side."""
+    def entry(name: str, after: list[str] | None = None) -> dict:
+        return {"name": name, "key": f"key-{name}", **({"after": after} if after else {})}
+
+    whole = [entry("a1"), entry("a2"), entry("shared"), entry("j1", ["a1", "shared"]),
+             entry("j2", ["a2", "shared"]), entry("b1"), entry("j3", ["b1"]), entry("plain")]
+    site = frozenset(f"key-{name}" for name in ("a1", "a2", "shared", "j1", "j2"))
+    left = ci.narrowing.narrowed(whole, site | {"key-plain"})
+    assert [each["name"] for each in left] == ["b1", "j3"]
+    for part in (site - {"key-j2"}, site - {"key-shared"}, frozenset({"key-j3"})):
+        with pytest.raises(SystemExit):
+            ci.narrowing.narrowed(whole, part)
 
 
 @KINDS
@@ -865,6 +884,8 @@ def test_site():
                for start, stop in spans)}
     assert sorted(costs) == sorted(ci.costs.costed(task, word) for word in words)
     assert all(seconds > 0 for seconds in costs.values()), costs
+    # The judge says the class its pooled draws were drawn on, here this host's, never its own as such.
+    assert row["draw_classes"] == [ci.run_keys.cpu_class()]
     shutil.rmtree(inputs / "job/0")
     assert entry_task(ci, monkeypatch, judge, out, inputs=inputs) == 0
     [row] = json.loads(out.read_text())["rows"]
