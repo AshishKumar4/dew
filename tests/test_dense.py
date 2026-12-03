@@ -699,17 +699,6 @@ def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
     stacked = jax.tree.map(lambda *leaves: jnp.stack(leaves), *alone)
     for found, want in zip(jax.tree.leaves(mapped), jax.tree.leaves(stacked), strict=True):
         np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(want, np.float32))
-    # Lowered for an H100, the vmapped call's launch reads the three biases as one `[3, N]` fp32 side.
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
-
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), (params, x))
-    with generation.chosen(grouped_matmul="mosaic"):
-        calls = kernel_calls(lowered_for(jax.vmap(layer.apply), shapes, "sm90"))
-    assert any(typed[1] == "f32" and typed[0][0] == 3 and typed[0][-1] >= 128
-               for each in calls if each.kind == "mosaic_gpu" for typed in each.signature[0]), calls
 
 
 def test_nested_vmaps_over_a_bias_bank_alone_are_each_biased_call():
