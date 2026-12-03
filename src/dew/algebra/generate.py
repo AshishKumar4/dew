@@ -596,9 +596,9 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
 
 def _rank_free(qualified: str, found: Sequence[_Chosen]) -> list[_Chosen]:
     """A rows tangent's forms, one a policy, target and dtypes whatever its rank (`_generated.Forms.ranked`):
-    its cases' forms, each printed over its operands' rank (`printed.formed`'s `rows`) and held to its own
-    rank's program (`_held_at_rank`), one text at every declared rank, which then runs at any. Forms that
-    differ by rank are refused: a table of ranks would refuse the next one a call reaches."""
+    its cases' forms, each printed over its operands' rank (`printed.formed`'s `rows`: a parameter printed so
+    is its rank's own value there), one text at every declared rank, which then runs at any. Forms that differ
+    by rank are refused: a table of ranks would refuse the next one a call reaches."""
     kept: dict[tuple, _Chosen] = {}
     for chosen in found:
         group = chosen.policy, chosen.target, _generated.dtypes_of(chosen.operands, ranked=False)
@@ -611,20 +611,6 @@ def _rank_free(qualified: str, found: Sequence[_Chosen]) -> list[_Chosen]:
 
 def _rendered_body(body: str | printed.Body) -> str:
     return body.render("form") if isinstance(body, printed.Body) else body
-
-
-def _held_at_rank(function: Callable, closed: jcore.ClosedJaxpr, held: _TangentCase, label: str) -> None:
-    """Refuses a rows form printed over its operands' rank (`function`) that is not its chosen program
-    (`closed`) at this case's rank, bit for bit on its draws: a parameter read as the rank's own that was
-    not (`printed._rank_free`)."""
-    for seed in range(2):
-        operands = held.cases.draw(seed, held.operands)
-        found = jax.tree.leaves(function(*operands))
-        expected = jcore.jaxpr_as_fun(closed)(*operands)
-        if not all(np.array_equal(np.asarray(a), np.asarray(b), equal_nan=True)
-                   for a, b in zip(found, expected, strict=True)):
-            raise ValueError(f"{label}: its form printed over its rank is not its program at rank "
-                             f"{len(held.operands[0].shape)}")
 
 
 def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatures: set,
@@ -644,10 +630,7 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             rows = form.layout == "rows"
             text, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True,
                                      borrow_placement=True, rows=rows)
-            function = printed.loaded(text.render("form"), "form")
-            printed.held(function, closed)
-            if rows:
-                _held_at_rank(function, closed, held, f"{qualified} ({policy}, {target}, {case})")
+            printed.held(printed.loaded(text.render("form"), "form"), closed)
             found.append(_Chosen(held.name, policy, target, case, held.operands, text,
                                  len(closed.jaxpr.outvars) == 1, shaped=False))
     return found

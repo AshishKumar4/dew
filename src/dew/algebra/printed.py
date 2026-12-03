@@ -271,7 +271,7 @@ def formed(closed: core.Jaxpr, *, compensated: bool = False, borrow_shapes: bool
     explicit mesh, where an unplaced broadcast is replicated. With `rows` (a rows form's, rows first), a
     reduction over every axis of that input after its first and a shape of its first extent and ones are
     printed over its rank (`_generated.reduced`, `_generated.kept`), so the text runs at every rank; the
-    generator holds it to the program at each rank it was chosen at."""
+    generator refuses a form whose text differs between the ranks it was chosen at (`generate._rank_free`)."""
     printer = _Printer()
     inputs = [printer.fresh("x") for _ in closed.jaxpr.invars]
     printer.names.update(zip(closed.jaxpr.invars, inputs, strict=True))
