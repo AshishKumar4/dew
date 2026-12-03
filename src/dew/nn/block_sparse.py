@@ -596,6 +596,9 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     """InfLLM-V2's dense cut (`infllm_attention`): fewer keys attend densely."""
 
     reads: ClassVar[frozenset[str]] = frozenset()
+    prologued: ClassVar[bool] = False
+    """Its selection gates on its heads normed and rotated (`moba_gate`, InfLLM's and MSA's), so its call
+    takes them so (`CausalSelfAttention.prologued`)."""
 
     def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None):
         """The attention over each query's selected chunks (`selected_attention`), its selection MoBA's over

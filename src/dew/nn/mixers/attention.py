@@ -428,6 +428,11 @@ class CausalSelfAttention(nn.Module):
     runs, places keys, adds a position bias and runs a server's mixed step; forks it reads as each
     token's ancestors' keys and its own (`call_visibility`)."""
 
+    prologued: ClassVar[bool] = True
+    """Whether its general kernel takes its heads' norm and rotation as the attention call's prologues
+    (`_defers`): a kind whose attention reads the heads themselves (a selection gating on them,
+    `dew.nn.block_sparse.BlockSparseSelfAttention`) takes them normed and rotated."""
+
     honours: ClassVar[Mapping[str, frozenset[str]]] = MappingProxyType({
         "mixed": frozenset({"admitted"}), "local": frozenset({"key_valid", "key_positions"}),
         "general": reads - {"admitted"}})
@@ -937,7 +942,8 @@ class CausalSelfAttention(nn.Module):
         a sharing layer reads them from) through the general kernel (not local attention, a selection or
         a logits probe), its heads rotated by halves leading them (no NoPE, per-axis halves or adjacent
         pairs) and normed per head before it, if at all, with nothing between the norm and the rotation
-        nor after it (no QK-Clip, nGPT or temperature)."""
+        nor after it (no QK-Clip, nGPT or temperature); a kind whose attention reads its heads themselves
+        takes them normed and rotated (`prologued`)."""
         ctx = self.ctx
         if decode or ctx.kv_shared or (kv_store is not None and ctx.kv_store_key is not None):
             return False
@@ -946,7 +952,7 @@ class CausalSelfAttention(nn.Module):
         if ctx.qk_norm and (self._whole_norm or self.qk_norm_after_rotary):
             return False
         if (self.qk_clip is not None or ctx.ngpt is not None or self.temperature_tuning is not None
-                or self.qsa is not None or self._sows):
+                or self.qsa is not None or self._sows or not self.prologued):
             return False
         return not self._runs_local(metadata, decode)
 
