@@ -485,6 +485,7 @@ def _reverse_held(call: Call, bv: int, *, gates: bool, skips: bool = False) -> H
         + held_tile(_reverse_values(call, gates=gates), chunk, bv)
         + _reverse_products(call, bv),
         [f32(chunk, bv)] * (2 + gates + skips + _coarse_reads(call))
+        + held_tile(given, chunk, call.block) * _coarse_reads(call)
         + [f32(call.block, bv)] * _reverse_sums(call)))
 
 
@@ -525,21 +526,16 @@ def _coarse_reads(call: Call) -> bool:
     return not call.per_key and call.given.dtype == jnp.bfloat16 and call.held.parts > 2
 
 
-COARSE_RANGE = 64
-"""The binade past which a value column of the reads product takes no coarse term (`_coarse_read_issue`):
-its coarse sum then stays within fp32's range for queries short of `2^(127 - COARSE_RANGE - carries)`, whose
-products with such reads the unsplit walk's leading part sums at the same magnitude."""
-
-
 def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
-    """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]` against the
-    decayed output gradient `[C, V]`) as two: a coarse leading term on one fixed-point grid a value column,
-    aligned to its largest finite term over the chunk, whose products with the 16-bit queries sum exactly in
-    fp32 where `query_bits + fraction_bits + 1 + carries + query_spread <= 24` (its terms within
-    `fraction_bits` binades of the column's largest, the depth's `carries`), and the remainder in its parts.
-    A nonfinite read is the remainder's whole, and a column whose largest read lies past `COARSE_RANGE`
-    binades takes no coarse term: its reads are the walk's unsplit product's."""
-    if name != "reads":
+    """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]`, a 16-bit
+    tile in shared memory, against the decayed output gradient `[C, V]`) as two: a coarse leading term on one
+    fixed-point grid a value column, aligned to its largest finite term over the chunk, whose products with
+    the queries sum exactly in fp32 where `query_bits + fraction_bits + 1 + carries + query_spread <= 24`
+    (its terms within `fraction_bits` binades of the column's largest, the depth's `carries`), and the
+    remainder in its parts. A column whose largest read times the tile's largest query, summed over the
+    depth, could pass fp32's range takes no coarse term, nor does a nonfinite read: its reads are the walk's
+    unsplit product's, so no partial sum overflows where the walk's leading part's does not."""
+    if name != "reads" or not isinstance(lhs, Parts) or len(lhs.refs) != 1:
         return issue(name, lhs, rhs)
     limits = jnp.finfo(jnp.float32)
     significand, query_bits = limits.nmant + 1, jnp.finfo(jnp.bfloat16).nmant + 1
@@ -548,7 +544,12 @@ def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
     words, _, biased, _ = float_bits.raw_fields(rhs)
     nonfinite = biased == jnp.uint32(2 * limits.maxexp - 1)
     largest = jnp.max(jnp.where(nonfinite, jnp.uint32(0), biased), axis=0).astype(jnp.int32)
-    ranged = largest <= limits.maxexp - 1 + COARSE_RANGE
+    # The queries' largest exponent, read from the tile as staged (its transpose the product's view).
+    _, _, query_biased, _ = float_bits.raw_fields(lhs.T.value())
+    queries = jnp.max(query_biased.astype(jnp.int32))
+    # |sum| < 2^(carries + e_q + e_r + 2) of the largest query's and read's unbiased exponents, kept below
+    # 2^128; a nonfinite query's top exponent fails it for every column.
+    ranged = largest + queries + carries + 2 <= 3 * (limits.maxexp - 1)
     distance = largest - biased.astype(jnp.int32)
     # Each word's bits below its column's grid cleared: a term past `fraction_bits` binades under the
     # column's largest falls wholly to the remainder.
