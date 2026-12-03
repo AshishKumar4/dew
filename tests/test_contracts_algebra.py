@@ -195,7 +195,7 @@ def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
         return tangent, jax.grad(lambda x: precision.softplus(x).sum())(x)
 
     unplaced = jax.jit(derivatives)(x)
-    with jax.sharding.use_mesh(mesh):
+    with jax.set_mesh(mesh):
         placed = jax.jit(derivatives)(jax.device_put(x, jax.NamedSharding(mesh, jax.P("data"))))
     for mine, other in zip(placed, unplaced, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
