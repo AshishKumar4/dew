@@ -128,6 +128,12 @@ def unit(term: Term) -> Unit: ...
 
 @function
 def positive_scale(term: Term) -> Unit: ...
+"""Holds where a term is a scalar literal past zero: a scaled exponential's walk reads it (`derive`'s
+`exp(c (x - b))`)."""
+
+
+@function
+def normal_scale(term: Term) -> Unit: ...
 """Holds where a term is a scalar literal of a normal positive value: a scale by it keeps every comparison
 (no flushing multiply reads it as zero), so a maximum or a minimum of a scaled value is the scaled maximum or
 minimum (`_extrema`)."""
@@ -793,11 +799,11 @@ def _extrema() -> tuple[RuleFamily, ...]:
         out_of = []
         for scaled in (lambda c: x.binary("mul", c, multiplied), lambda c: c.binary("mul", x, multiplied)):
             out_of += [
-                rule(eq(t).to(scaled(a).reduce(reduced, axes, summed)), positive_scale(a), plain(multiplied),
+                rule(eq(t).to(scaled(a).reduce(reduced, axes, summed)), normal_scale(a), plain(multiplied),
                      eq(shape(a)).to(scalar)).then(
                     union(t).with_(x.reduce(reduced, axes, summed).binary("mul", a, multiplied))),
                 rule(eq(t).to(scaled(a.shaped("broadcast_in_dim", laid)).reduce(reduced, axes, summed)),
-                     positive_scale(a), plain(multiplied), eq(shape(a)).to(scalar),
+                     normal_scale(a), plain(multiplied), eq(shape(a)).to(scalar),
                      eq(shape(x)).to(shape(a.shaped("broadcast_in_dim", laid)))).then(
                     union(t).with_(x.reduce(reduced, axes, summed).binary("mul", a, multiplied))),
             ]

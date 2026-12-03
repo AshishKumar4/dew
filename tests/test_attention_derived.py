@@ -180,6 +180,21 @@ def test_an_undifferentiated_fold_takes_its_tiles_maxima_once_a_row_to_the_same_
     assert written and not any(written), written
 
 
+def test_an_accurate_walk_over_raw_products_at_a_subnormal_scale_derives():
+    """Row 15214: the accurate form over raw products at a subnormal scale (float32's 2^-127, the
+    declaration's `raw`), its weights `exp((s - max s) c)`, derives (its walk reads the scale's positivity,
+    which no flushing extremum reads) and walks finite where the reference is: only the extremum's rewrite
+    needs a normal scale (`rules.normal_scale`)."""
+    raw = float(np.float32(2.0 ** -127))
+    forms = derive.derive(algebra.declaration(base2=False, natural=True, raw=raw), accurate=True,
+                          saturation=SATURATION)
+    logits, value = draw(3)
+    state = walked(forms, [tiles({"logits": logits, "values": value}, tile) for tile in range(KEYS // TILE)])
+    finished = forms.finish(state, {"logits": logits, "values": value}, shapes=shaped(tiles(
+        {"logits": logits, "values": value}, 0)))
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(finished))
+
+
 def sliced_walk(mask: str, merged: bool):
     """The template's forms (a folding call's) over each key tile as a slice of its own, the
     slices' states stacked and merged at once (`algebra.merged`, a split decode's combine) or folded a merge
