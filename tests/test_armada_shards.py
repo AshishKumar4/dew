@@ -155,6 +155,22 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
             ci.narrowing.narrowed(whole, part)
 
 
+def test_judges_sharing_a_later_map_are_one_site_taken_whole_or_refused_and_another_stays_apart(ci):
+    """Two judges reading one later map hold one site between them: narrowing takes it only with both judges and
+    every map either reads, refusing any part, while a site of its own stays wholly on the other side."""
+    def entry(name: str, after: list[str] | None = None) -> dict:
+        return {"name": name, "key": f"key-{name}", **({"after": after} if after else {})}
+
+    whole = [entry("a1"), entry("a2"), entry("shared"), entry("j1", ["a1", "shared"]),
+             entry("j2", ["a2", "shared"]), entry("b1"), entry("j3", ["b1"]), entry("plain")]
+    site = frozenset(f"key-{name}" for name in ("a1", "a2", "shared", "j1", "j2"))
+    left = ci.narrowing.narrowed(whole, site | {"key-plain"})
+    assert [each["name"] for each in left] == ["b1", "j3"]
+    for part in (site - {"key-j2"}, site - {"key-shared"}, frozenset({"key-j3"})):
+        with pytest.raises(SystemExit):
+            ci.narrowing.narrowed(whole, part)
+
+
 @KINDS
 def test_a_sites_kept_rows_are_packed_apart_marked_as_the_sites_and_never_taken(ci, tmp_path, site,
                                                                               monkeypatch):
