@@ -36,12 +36,12 @@ from dew.nn.kernels.gemm import (
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
     blockwise_fp8_product,
+    epilogue_capable,
     gemm,
     gemm_t,
     mxfp8_product,
     nvfp4_block_finished,
     nvfp4_block_product,
-    takes_epilogue,
 )
 from dew.nn.kernels.templates import axes
 from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
@@ -1051,7 +1051,9 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
               rounded_once: bool = False) -> Hook | None:
     """The epilogue a whole dense product `lhs @ rhs` adds `bias` in, the one decision `dot_general`'s
     dispatch and a read of its columns (`dew.nn.dense.column_product`) both take: its hook (`bias_epilogue`)
-    where its launch takes it (`gemm.takes_epilogue`). None where the run's low-precision recipe takes the
+    where the product launches (`launched`) on a kernel taking an epilogue (`gemm.epilogue_capable`: not a
+    named CUTLASS, nor XLA's route, where the bias is added after the product as before). None where the
+    run's low-precision recipe takes the
     product (it adds its bias by its own rule, a once-rounded one in the caller's fp32 sums that quantize), a
     mesh splits the bias or the operands (a launch refuses a split side, `launched_whole`), or the bias is
     of another dtype than the output but the caller rounds it once with the product (`rounded_once`,
@@ -1063,8 +1065,12 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
     if recipe_takes(*rhs.shape) or not launched_whole(lhs, rhs, bias):
         return None
     hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
-    rows = jax.ShapeDtypeStruct((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs.dtype)
-    if hook is None or not takes_epilogue(rows, rhs, hook, out_dtype=out_dtype, precision=precision):
+    if hook is None:
+        return None
+    # The rows as the launch reads them, placed and typed as the product's own.
+    rows = lhs.reshape(-1, lhs.shape[-1])
+    if not (launched(rows, rhs, out_dtype, precision)
+            and epilogue_capable(rows, rhs, out_dtype=out_dtype, precision=precision)):
         return None
     return hook
 

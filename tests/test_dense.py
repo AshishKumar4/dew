@@ -762,7 +762,7 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
 def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutlass_launch(monkeypatch):
     """A biased bfloat16 Dense whose run names CUTLASS on an H100 (a stand-in wheel's trace,
     `test_grouped_cutlass._stand_in_cutlass`), which takes no epilogue: its dispatch asks the hooked launch
-    (`gemm.takes_epilogue`), which CUTLASS refuses, and its forward reaches CUTLASS's bare FFI call, which
+    (`gemm.epilogue_capable`), which CUTLASS is not, and its forward reaches CUTLASS's bare FFI call, which
     reads no bias, the bias added after it, no refusal raised."""
     from reference_error import equations
     from test_grouped_cutlass import _stand_in_cutlass
