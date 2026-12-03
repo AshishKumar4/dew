@@ -1360,7 +1360,8 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
 
 def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
                     blocks: int, gate, low, scale: float, dtype, summed: Callable[[list], jax.Array], *,
-                    laid: tuple | None = None, column_scale=None, value_issue: Callable[..., jax.Array] | None = None,
+                    laid: tuple | None = None, column_scale=None,
+                    value_issue: Callable[..., jax.Array] | None = None,
                     apart: int = 0) -> tuple[jax.Array, jax.Array]:
     """A chunk and value head's scores' gradient under a decay a head, `ds = do v^T` over the value blocks
     `j` gated by its pairs' decays, causal and scaled, in `dtype` (which `memory_gradients`' `dq += ds k`
