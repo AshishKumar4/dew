@@ -81,7 +81,7 @@ def _logistic(x) -> jax.Array:
     return logistic_value(given).astype(given.dtype)
 
 
-_logistic_rule = tangents.derived_rule(_logistic, "logistic")
+_logistic_rule = tangents.derived_rule(lambda x: logistic(x), "logistic")
 """Dew's one logistic's tangent rule, the engine's (`dew.algebra.tangent_cases`' `logistic`)."""
 
 LOGISTIC_KIND = Protected(computes=logistic_value, declared=_logistic_rule)

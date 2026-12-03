@@ -129,16 +129,23 @@ def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "
     transforms are kept as written)."""
     from dew.nn.derivatives import Algebra, Protected, declared_tangent
 
-    return declared_tangent(Protected() if kind is None else kind, primal,
-                            derived_rule(primal, name, layout=layout), nondiff_argnums=nondiff_argnums,
-                            rule_kind=Algebra())
+    def value(*arguments):
+        return declared(*arguments)
+
+    declared = declared_tangent(Protected() if kind is None else kind, primal,
+                                derived_rule(value, name, layout=layout), nondiff_argnums=nondiff_argnums,
+                                rule_kind=Algebra())
+    return declared
 
 
 def derived_rule(primal: Callable, name: str | Callable[..., str], *,
                  layout: str = "elementwise") -> Callable:
     """The tangent rule (`jax.custom_jvp.defjvp`'s, `(*fixed, primals, directions)`) the engine derived
-    for `primal`: `dew.algebra.tangent_cases`' declaration `name` (or `name(*fixed)`, of the values of the
-    primal's static arguments), its value `primal`'s and its tangent the generated form (`GENERATED`) for the
+    for `primal`, the declared function itself (its value read through its own declaration, so a second
+    order differentiates the rule again, never the value's implementation, whose own derivative overflows
+    where it does not: `1 / (1 + e^-x)` past `e^-x`'s range): `dew.algebra.tangent_cases`' declaration
+    `name` (or `name(*fixed)`, of the values of the primal's static arguments), its value `primal`'s and its
+    tangent the generated form (`GENERATED`) for the
     run's numerics (`policy`) over its operands broadcast together and laid out in `layout`
     (`generate.LAYOUTS`: elementwise, flattened; rows, `[rows, last]`), the value its derivative reads the
     primal's own."""
