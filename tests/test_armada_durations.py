@@ -135,8 +135,10 @@ def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(
     together, a file CI runs apart left out), and exit 1 naming the file and the tests where one is in no row,
     in two, or in a row and not collected."""
     listed = tmp_path / "collected.txt"
+    # A file CI runs apart, as ci.py names them (`SKIPPED`), whichever files those are.
+    apart = sorted(ci.SKIPPED)[0]
     listed.write_text("tests/test_a.py::test_one\ntests/test_a.py::test_two[x]\ntests/test_b.py::test_site\n"
-                      "tests/test_gen_api.py::test_apart\n\n3 tests collected in 1.0s\n")
+                      f"{apart}::test_apart\n\n3 tests collected in 1.0s\n")
 
     def judged(rows: list[dict]) -> tuple[int, list[str]]:
         (tmp_path / "verdict.json").write_text(json.dumps({"rows": rows}))
