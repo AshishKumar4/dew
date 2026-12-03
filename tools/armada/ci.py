@@ -45,8 +45,8 @@ own seconds; and a file that never started has none: its row says
 timed by those alone). A check-1 site too long for one task, marked
 check1_shards(seeds, per_task) on its test
 (`sites`), runs apart from its file's tasks as armada's map and judge
-(`site_entries`): map tasks of per_task of its seeds each, or fewer where their
-measured seconds put a task past four group targets (`cut_draws`), which draw them into
+(`site_entries`): map tasks of per_task of its seeds each, or as many as two group
+targets hold once their seconds are measured (`cut_draws`), which draw them into
 their artifacts and judge nothing, and a judge that waits on them, pools their
 draws from its inputs and reports the site's row, `<file>#<test>`, as a run
 that drew every seed itself would; a map task that does not pass exits 1, and
