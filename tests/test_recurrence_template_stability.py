@@ -34,7 +34,7 @@ import pytest
 from fla_sites import FAINT_CROSS, FLOOR_GATES, LEAVES, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact, widened, with_gradients
-from test_recurrence_chunk import against_the_portable_math, chunk_on, oracle, token_by_token
+from test_recurrence_chunk import against_the_portable_math, chunk_on, draw, oracle, token_by_token
 from test_recurrence_mosaic import NARROW, REFUSED, refuses_its_gradient, taken, template_call
 from test_recurrence_stability import (
     GRADIENT_SEEDS,
@@ -556,3 +556,30 @@ def test_a_key_decays_own_pairs_gradient_near_fp32s_range_is_finite_where_the_re
         grads = pull(d_out)
     assert all(np.isfinite(np.asarray(grad, np.float32)).all() for grad in grads)
     assert float(grads[1][0, 0, 0, 0]) == 33 / 16 * 2.0 ** 67
+
+
+def test_the_templates_scaled_read_reaches_float32s_largest_without_overflowing():
+    """The template's initial memory's gradient where the queries' reads of the output's gradient sum to
+    `2 - 2^-23` and the read's scale is `2^127`: fp32's largest, exactly, as the walk's unsplit read sums it.
+    A coarse read term (`mainloop_backward._coarse_read_issue`) rounded that sum to 2 before the scale and
+    gave inf (row 15206); the portable math scales its queries first and is not finite here."""
+    hooks = recurrence.Hooks(decay='scalar', delta=False, scale=2.0 ** 127)
+    (given,) = draw(hooks, packed=False, seed=0, length=64, rows=1)
+    query = np.zeros(given.query.shape, np.float32)
+    out_grad = np.zeros(given.value.shape, np.float32)
+    # Token 8 anchors the reads' column at 32; the others' products are 8, 2, -8 and -2^-23.
+    for token, read, grad in ((0, 8., 1.), (16, 2., 1.), (32, -16., .5), (48, -1., 2. ** -23), (8, 0., 32.)):
+        query[0, token, 0, 0] = read
+        out_grad[0, token, :, 0] = grad
+    given = dataclasses.replace(given, query=jnp.asarray(query, jnp.bfloat16), starts=None,
+                                key=jnp.zeros(given.key.shape, jnp.bfloat16),
+                                value=jnp.zeros(given.value.shape, jnp.bfloat16),
+                                log_decay=jnp.zeros_like(given.log_decay), state=jnp.zeros_like(given.state))
+
+    def read(state):
+        out, _ = chunk_on('mosaic_gpu', hooks, dataclasses.replace(given, state=state), chunk_size=64)
+        return jnp.sum(out.astype(jnp.float32) * out_grad)
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+        memory = jax.jit(jax.grad(read))(given.state)
+    np.testing.assert_array_equal(memory[0, :, 0, 0], np.finfo(np.float32).max)
