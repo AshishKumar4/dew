@@ -272,3 +272,28 @@ def test_a_nested_vmap_over_a_bias_alone_runs_as_its_unmapped_calls():
         nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(None, 0))(x, bias)
         each = jnp.stack([jnp.stack([hooked(x, bias[i, j]) for j in range(3)]) for i in range(2)])
     np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))
+
+
+def _rows_shaped(acc, b):
+    """An epilogue branching on its accumulator's rows: `acc + b` at 64 rows, `acc + 2 b` at any other."""
+    return acc + b if acc.shape[0] == 64 else acc + 2 * b
+
+
+def test_a_vmap_over_rows_and_one_over_a_bias_call_the_hook_at_its_own_rows():
+    """A product vmapped over its bias inside and over its rows outside, its epilogue branching on its
+    accumulator's rows, the template named, interpreted as a Hopper's: each result its unmapped call's, the
+    hook called at the call's own 64 rows alone (row 15226: the outer map folded the batch's rows into 128 and
+    took the other branch)."""
+    draw = np.random.default_rng(41)
+    x = jnp.asarray(draw.integers(-3, 4, (2, 64, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (128, 64)), jnp.bfloat16)
+    bias = jnp.asarray(draw.integers(-3, 4, (3, 1, 64)), jnp.float32)
+
+    def hooked(x, bias):
+        return gemm.gemm(x, w, epilogue=Hook(_rows_shaped, (Side(bias, (None, "columns")),)),
+                         out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(0, None))(x, bias)
+        each = jnp.stack([jnp.stack([hooked(x[i], bias[j]) for j in range(3)]) for i in range(2)])
+    np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))
