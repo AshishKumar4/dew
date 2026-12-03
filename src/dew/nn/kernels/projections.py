@@ -782,9 +782,13 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         if plain and path is not None and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype,
                                                                      precision)) is not None:
             split, gathered = shards
-            return added(on_shards(lambda lhs, rhs: product(lhs, rhs, dimension_numbers, precision,
-                                                            preferred_element_type), split, (lhs, rhs),
-                                   gathered=gathered))
+
+            def local(lhs, rhs, tensor_scale):
+                # Each device's rows at the run's delayed scale, which the map hands on whole (row 15194).
+                return product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
+                               tensor_scale=tensor_scale)
+
+            return added(on_shards(local, split, (lhs, rhs, tensor_scale), whole=(2,), gathered=gathered))
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
         if columns is not None:
