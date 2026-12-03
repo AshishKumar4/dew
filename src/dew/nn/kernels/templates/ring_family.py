@@ -483,7 +483,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
             return drain
 
-        def drained_deferred(hi):
+        def drained_deferred(hi, drain: Callable):
             def finish(carry, accumulators):
                 # The step after the last's slots: `previous` the last step's, awaited by it.
                 turn = Turn.of(hi - first, stages)
@@ -500,7 +500,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             run = stepping(functools.partial(turned, step, lo, hi), lo, hi, first, stages, unrolled=unrolled)
             last = run[-1]._replace(then=drained(lo, hi) if in_flight else None)
             if deferred and at == len(segments) - 1:
-                last = last._replace(finish=drained_deferred(hi))
+                last = last._replace(finish=drained_deferred(hi, drain))
             loops += [*run[:-1], last]
         return self.accumulated(tuple(loops), start, shapes, interpret, initial)
 

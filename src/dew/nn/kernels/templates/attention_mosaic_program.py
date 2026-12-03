@@ -1620,6 +1620,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
     columns its value tile views in the key slot; None where it streams its values."""
     training: bool = False
     """Whether this launch is a training/backward walk, its padding rows seeing no unmasked interior tile."""
+    deferred: bool = False
+    """Whether its walk defers each step's weighted values to the next step (`attention_mosaic_deferred`)."""
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
     its kernel is (`attention_mosaic_forward._launched`), which its epilogue reads."""
@@ -1628,13 +1630,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
     def ahead(self) -> bool:
         """Whether it issues its logits a step before its softmax reads them, on a family keeping its products
         in tensor memory (`attention_mosaic_forward.logits_ahead`, row 5368)."""
-        return bool(mosaic.ahead_streams(self.products)) and scopes_products(self.family)
-
-    @property
-    def deferred(self) -> bool:
-        """Whether it defers each step's weighted values to the next step's start, on a register family
-        (FlashAttention 3's PV under the next softmax, `attention_mosaic_forward._deferred_step`)."""
-        return bool(mosaic.ahead_streams(self.products)) and not scopes_products(self.family)
+        return bool(mosaic.ahead_streams(self.products))
 
     def parted(self, tile, rows: int):
         """`tile` as the parts its products take (`operands.Parts`, each `rows` rows of it, an fp32 tile's),

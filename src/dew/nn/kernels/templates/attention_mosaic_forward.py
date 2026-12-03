@@ -1382,8 +1382,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                 run = whole_run if (segmented and not program.ahead and certified is None) else None
                 ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
                 return inference(_walk_of(family, streams, lo, hi, counted, interpret=interpret,
-                                          products=declared(ahead=False) if deferring else program.products,
-                                          ahead=ahead,
+                                          products=program.products, ahead=ahead,
                                           segment=lambda step, lo, hi: program.segmented(step, run, lo, hi)))
             assert anchors is not None
             known = algebra.Argmax(family.rows_of(anchors[0].at[state_rows]),
@@ -1413,10 +1412,9 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
 
 def _inference(walk, step, start: algebra.Partial, unit, family: mosaic.Family, tile: tuple[int, int],
                value_width: int, deferred_dtype) -> tuple:
-    """A consumer's inference walk through `walk(step, start, shapes, initial=, drain=)` (`_walk_of`): its
-    sums the accumulator's, and a bounding walk's bound (`_bound_unit`) beside its rows, its second result; a
-    deferring walk's (`deferred_dtype` its weights') step before's weights beside them, zero at its start,
-    its last step's products its drain's (`deferred.drained`)."""
+    """A consumer's inference walk (`_walk_of`'s): its sums the accumulator's, a bounding walk's bound
+    (`_bound_unit`) beside its rows, its second result; a deferring walk's step before's weights (of
+    `deferred_dtype`) beside them, zero at its start, its last step's products its drain's."""
     rows = (*algebra.exported(start)[1:], *(() if unit is None else (jnp.zeros_like(start.total),)),
             *(() if deferred_dtype is None else (family.full(tile, 0.0, deferred_dtype),)))
     rows, (acc,) = walk(step, rows, ((tile[0], value_width),), initial=(start.acc,),
@@ -2148,9 +2146,11 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
         family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
         coded=_codes_of(key, read.hooked.scales) is not None, scaled=spec.headroom, training=training,
         tmem_columns=tmem_columns)
+    deferred = ahead and not scopes_products(family)  # a register family's PV deferred a step instead
     return _Program(family, tiles, steps, stages, spec.keys, spec.form == "causal", spec.queries, splits,
-                    _per_span(spec, read.spans), parts=parts, products=declared(ahead, peaks=peaks),
-                    value_columns=value_columns, training=training, block_plan=block_plan)
+                    _per_span(spec, read.spans), parts=parts, products=declared(ahead and not deferred,
+                                                                                peaks=peaks),
+                    value_columns=value_columns, training=training, block_plan=block_plan, deferred=deferred)
 
 
 NATURAL_NAME = "_natural"
