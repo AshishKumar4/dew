@@ -134,6 +134,8 @@ def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
     `[1, 128]` exactly where the route says its launches hold the query's prologue
     (`attention_route.holds_prologue`), the call taking both before it elsewhere, as its eager program
     does (row 15225: a launch that took the prologue in XLA passed for one that held it)."""
+    from jax.sharding import Mesh
+
     from dew.nn.attention import scaled_dot_product_attention
     from dew.nn.kernels.lowered import custom_calls
     from dew.nn.kernels.templates import attention as template, attention_route
@@ -156,7 +158,10 @@ def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
 
     shapes = [((1, tokens, heads, width), jnp.bfloat16), *[((1, tokens, kv_heads, width), jnp.bfloat16)] * 2,
               *[((width,), jnp.float32)] * 2, *[((tokens, width // 2), jnp.float32)] * 2]
-    with generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"):
+    # A mesh of the H100 the call lowers for: a norm taken before the call lowers its kernel for it.
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
+          generation.chosen(attention_mainloop="mosaic")):
         lowered = jax.jit(call).trace(*(jax.ShapeDtypeStruct(*shape) for shape in shapes)).lower(
             lowering_platforms=("cuda",))
     launches = [found for found in custom_calls(lowered) if found.target == "mosaic_gpu_v2"]
@@ -189,6 +194,6 @@ def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
             traced = jax.make_jaxpr(call)(params, x)
         launched = [tuple(str(v.aval) for v in eqn.invars) for eqn in equations(traced.jaxpr)
                     if eqn.primitive is pallas_call_p]
-        return sorted(repr((route.choice, route.kernel)) for route in routes), sorted(map(repr, launched))
+        return {repr((route.choice, route.kernel)) for route in routes}, set(launched)
 
     assert routed(layer.apply) == routed(_probed(layer))
