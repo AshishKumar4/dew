@@ -1348,7 +1348,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                            first_at=(first_at if family.in_flight and family.retires_register_products
                                      else None), masked=masked)
 
-        deferring = program.deferred and certified is None and unit is None  # a plain inference walk's
+        deferring = program.deferred and certified is None and unit is None and not spec.headroom
 
         def step(index, slots, carry, accumulators, *, masked: bool | None = None):
             if deferring:  # FlashAttention 3's PV under the next softmax (`deferred.step`)

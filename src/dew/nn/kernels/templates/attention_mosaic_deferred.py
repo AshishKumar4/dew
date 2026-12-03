@@ -7,8 +7,8 @@ from dew.nn.kernels.templates import attention_algebra as algebra, mosaic
 from dew.nn.kernels.templates.attention_mosaic_program import _Program
 
 
-def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, slots, carry,
-                   accumulators, *, dot: Callable, interpret: bool) -> tuple:
+def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, slots, carry, accumulators, *,
+         dot: Callable, interpret: bool) -> tuple:
     """A deferring walk's step (`_Program.deferred`, FlashAttention 3's intra-warpgroup overlap): its logits
     issued, then the step before's weighted values from the weights it carries (`carry[-1]`) and that step's
     values' slot (`Slots.previous`), the logits read while that product runs on (`Family.product_with`'s
@@ -17,11 +17,14 @@ def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, s
     flight writes is read, no second fp32 logits tile held."""
     family, tiles = program.family, program.tiles
     (acc,), weights = accumulators, carry[-1]
+    issued_into = []  # the sums the step before's product was issued into (a value where interpreted)
 
     def issued():
         keys = slots["keys"].transpose((1, 0))
-        return family.product_with(q, keys, (tiles.block_q, tiles.block_k), lambda: family.deferred_products(
-            acc, weights, slots.previous("values")))[1]
+        sums, logits = family.product_with(q, keys, (tiles.block_q, tiles.block_k), lambda: (
+            family.deferred_products(acc, weights, slots.previous("values"))))
+        issued_into.append(sums)
+        return logits
 
     _, coords, logits, products = scored(index, slots, product=issued)
     taken = []
@@ -39,7 +42,7 @@ def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, s
     unread = algebra.Operand((tiles.block_k, acc.shape[-1]), weights.dtype, lambda: None)
     keys = algebra.Keys(coords, logits, unread, dot, family.accumulating(
         mosaic.declared_into(program.products, "sums"), slots, accumulate), products, None)
-    state = algebra.plain_step(spec, algebra.imported((acc, *carry[:-1])), keys)
+    state = algebra.plain_step(spec, algebra.imported((issued_into[0], *carry[:-1])), keys)
     (weighed,) = taken
     return (*algebra.exported(state)[1:], weighed), (state.acc,)
 
