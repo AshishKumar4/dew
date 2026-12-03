@@ -11,6 +11,7 @@ import dataclasses
 import functools
 import logging
 import math
+import types
 from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
@@ -397,26 +398,32 @@ def tile_callable(hook) -> bool:
 
 
 def code_key(hook) -> str:
-    """A key of what `hook` computes read from its code alone, never by calling it: its function's module,
-    qualified name, bytecode and constants (a callable object's type's), each closure cell's value by its
-    `repr` (a captured array's by its abstract value)."""
-    function = getattr(hook, 'source', hook)
-    if isinstance(function, functools.partial):
-        return repr(('partial', code_key(function.func), tuple(map(_held_repr, function.args)),
-                     tuple(sorted((k, _held_repr(v)) for k, v in function.keywords.items()))))
-    code = getattr(function, '__code__', None)
-    if code is None:
-        return repr(('object', type(function).__module__, type(function).__qualname__))
-    cells = tuple(_held_repr(cell.cell_contents) for cell in (function.__closure__ or ()))
-    return repr(('code', function.__module__, function.__qualname__, code.co_code.hex(),
+    """A key of what `hook` computes read from its code alone, never by calling it: as a launch holds it
+    (`tuning.Prepared`'s source, `hooks._unsqueezed`'s hook), a function's module, qualified name, bytecode,
+    constants and captured values (an array by its abstract value, a function by its own key), a partial's
+    function and arguments alike, any other callable's type."""
+    from .hooks import _unsqueezed
+
+    if isinstance(hook, tuning.Prepared):
+        return code_key(hook.source)
+    if isinstance(hook, functools.partial):
+        if hook.func is _unsqueezed:
+            return code_key(hook.args[0])
+        return repr(('partial', code_key(hook.func), tuple(map(_held_repr, hook.args)),
+                     tuple(sorted((k, _held_repr(v)) for k, v in hook.keywords.items()))))
+    if not isinstance(hook, types.FunctionType):
+        return repr(('object', type(hook).__module__, type(hook).__qualname__))
+    code = hook.__code__
+    cells = tuple(_held_repr(cell.cell_contents) for cell in (hook.__closure__ or ()))
+    return repr(('code', hook.__module__, hook.__qualname__, code.co_code.hex(),
                  tuple(map(_held_repr, code.co_consts)), cells))
 
 
 def _held_repr(value) -> str:
     """A captured value as a key holds it: an array by its abstract value, a function by its code."""
-    if isinstance(value, jax.Array | np.ndarray) or hasattr(value, 'aval'):
+    if isinstance(value, jax.Array | np.ndarray):
         return repr(jax.typeof(value))
-    if callable(value) and hasattr(value, '__code__'):
+    if isinstance(value, types.FunctionType | functools.partial | tuning.Prepared):
         return code_key(value)
     return repr(value)
 
