@@ -1202,12 +1202,13 @@ def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]
     batch, tokens, heads, _ = operand.shape
     positions = jnp.arange(tokens)[:, None]
 
-    def one(row, head):
+    def one(tile, row, head):
         values = (_prologue_param(param, row, head) for param in params)
-        return mod(operand[row, :, head], positions, *values).astype(operand.dtype)
+        return mod(tile, positions, *values).astype(operand.dtype)
 
-    rows = jax.vmap(jax.vmap(one, in_axes=(None, 0)), in_axes=(0, None))(jnp.arange(batch), jnp.arange(heads))
-    return rows.transpose(0, 2, 1, 3)
+    # Mapped over the operand's own axes, its layout kept: no gather of its tiles nor transpose after.
+    heads_of = jax.vmap(one, in_axes=(1, None, 0), out_axes=1)
+    return jax.vmap(heads_of, in_axes=(0, 0, None))(operand, jnp.arange(batch), jnp.arange(heads))
 
 
 def key_prologue_taken(key: jax.Array, hooks: Hooks) -> tuple[jax.Array, Hooks]:

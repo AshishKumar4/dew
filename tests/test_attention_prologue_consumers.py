@@ -128,21 +128,52 @@ def test_a_loaded_wider_norm_scale_is_taken_before_the_call(implementation):
     np.testing.assert_array_equal(np.asarray(deferred), np.asarray(eager))
 
 
-def test_a_deferred_qk_norm_lowers_in_an_h100s_kernel():
-    """A bfloat16 Qwen3 layer's uncached call at Qwen3's head width, 128, its QK-norm (rounded to bf16 before
-    its weight) and rotation deferred to the template's prologues, lowered for a compile-only H100 with the
-    template named: its norm's body (`RowNorm`, the portable norm's own) traces into the Mosaic forward's
-    prologue, no checkpoint nor barrier there, and the kernel takes it: the Mosaic launch the layer lowers
-    reads the norm's weight `[1, 128]` beside its query, where a norm taken before the call, or a prologue
-    taken by XLA before the launch (a head the kernel pads, as `LAYERS`' 32 wide), leaves it none (row
-    15225)."""
-    from dew.nn.kernels.lowered import custom_calls
-
-    context = _context(norm_eps=1e-6, scale_after_cast=True)
-    layer = CausalSelfAttention(dataclasses.replace(context, head_dim=128))
+def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_prologue():
+    """A bfloat16 Qwen3 layer's uncached call on the template, whose CPU mainloop holds no prologue: the call
+    takes its heads' norm and rotation before it as the layer's eager program does (`_probed`), its output and
+    the gradients of its input and every parameter the eager call's bit for bit (taken within the route,
+    a Qwen3-8B layer's compiled peak passed its eager one's by its query and keys, M-NA-99)."""
+    layer = LAYERS["qwen3"]()
     params, draw = _drawn(layer)
-    x = draw(0)[1]
-    with generation.assumed("sm90"), generation.chosen(attention="template", attention_mainloop="mosaic"):
-        lowered = jax.jit(layer.apply).trace(params, x).lower(lowering_platforms=("cuda",))
-    launches = [call for call in custom_calls(lowered) if call.target == "mosaic_gpu_v2"]
-    assert any((1, 128) in call.operands for call in launches), launches
+    _, x, cotangent = draw(0)
+    with generation.chosen(attention="template"):
+        deferred = jax.jit(with_gradients(layer.apply))(params, x, cotangent)
+        eager = jax.jit(with_gradients(_probed(layer)))(params, x, cotangent)
+    for ours, theirs in zip(jax.tree.leaves(deferred), jax.tree.leaves(eager), strict=True):
+        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
+
+
+def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
+    """Qwen3's QK-norm and rotation (`RowNorm`, `rotation_prologue`) as a public call's prologues at its head
+    width, 128, lowered for a compile-only H100 on the template: its Mosaic launch reads the norm's weight
+    `[1, 128]` exactly where the route says its launches hold the query's prologue
+    (`attention_route.holds_prologue`), the call taking both before it elsewhere, as its eager program
+    does (row 15225: a launch that took the prologue in XLA passed for one that held it)."""
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.templates import attention as template, attention_route
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rotation_prologue
+
+    tokens, heads, kv_heads, width = 256, 4, 2, 128
+    held = []
+
+    def call(query, key, value, query_weight, key_weight, cos, sin):
+        norm = RowNorm(epsilon=1e-6, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
+        query_hook, key_hook = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
+                                for weight in (query_weight, key_weight))
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        spans = dataclasses.replace(spans, excluded=spans.form != "full")
+        held.append(attention_route.holds_prologue(query, key, value, spans,
+                                                   template.Hooks(query=query_hook, key=key_hook)))
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="template",
+                                            query_prologue=query_hook, key_prologue=key_hook)
+
+    shapes = [((1, tokens, heads, width), jnp.bfloat16), *[((1, tokens, kv_heads, width), jnp.bfloat16)] * 2,
+              *[((width,), jnp.float32)] * 2, *[((tokens, width // 2), jnp.float32)] * 2]
+    with generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"):
+        lowered = jax.jit(call).trace(*(jax.ShapeDtypeStruct(*shape) for shape in shapes)).lower(
+            lowering_platforms=("cuda",))
+    launches = [found for found in custom_calls(lowered) if found.target == "mosaic_gpu_v2"]
+    assert launches, "no Mosaic launch"
+    assert any((1, width) in launch.operands for launch in launches) == held[0], (held, launches)
