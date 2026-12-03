@@ -258,8 +258,8 @@ matrix's blocks (the interpreter runs the pair's two programs, each loading the 
 
 
 def a_cooperative_tile_holds_check_1_with_its_hooks(case: str, forward: tiling.Tiles) -> None:
-    """`test_a_cooperative_tile_holds_check_1_with_its_hooks`'s check at one case and forward tile,
-    interpreted on a CPU and compiled on a Hopper GPU."""
+    """A cooperative tile's check 1 with its hooks at one case and forward tile, interpreted on a CPU and
+    compiled on a Hopper GPU."""
     spec = CASES[case]
     pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: COOPERATIVE}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
@@ -275,7 +275,7 @@ def test_a_tile_its_consumers_feed_holds_check_1_with_its_gradients(case):
     rings reused across a program's tiles, grouped and dense: the value and every gradient through the
     template's reverse mode, each product (forward, input gradient, kernel gradient) on that tile, as exact
     as the plain program's from float64 truth. Its hooked
-    forms hold check 1 at `test_a_cooperative_tile_holds_check_1_with_its_hooks`."""
+    forms hold check 1 at `a_cooperative_tile_holds_check_1_with_its_hooks`."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
     pinned = {grouped_matmul.MosaicGmm: FED, grouped_matmul.MosaicTgmm: FED}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
@@ -529,8 +529,8 @@ and at a tile of 256 x 128 (exactly summed into fp32 there, a cluster tile, whos
 
 def a_dense_kernel_gradients_balanced_tail_holds_check_1(rows: int, depth: int, width: int, out_dtype,
                                                          generation_name: str = "sm90", tile=None) -> None:
-    """`test_a_dense_kernel_gradients_balanced_tail_holds_check_1`'s check at one shape and output dtype,
-    interpreted on a CPU and compiled on a Hopper GPU, at `tile` (else the derived one), its tail balanced."""
+    """A dense kernel's gradients' check 1 at one shape and output dtype, interpreted on a CPU and compiled on
+    a Hopper GPU, at `tile` (else the derived one), its tail balanced."""
     draw = _dense_draw(rows, depth, width, cotangent=True)
     target = dataclasses.replace(generation.gpu_target(generation_name), multiprocessors=8, measured={})
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
