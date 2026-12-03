@@ -102,6 +102,7 @@ def test_a_linear_memory_on_the_recurrence_is_its_general_path(name):
                     seeds=MEMORY_SEEDS, truth_fn=written(module, dtype=jnp.float64, segments=segments))
 
 
+@pytest.mark.check1_shards(seeds=512, per_task=128)
 def test_a_self_generated_target_carries_the_outer_gradient():
     """The self-modifying memory trains through its own target: the gradients of its stream and of
     every parameter, the value projection's included, which reaches the output only through the target
@@ -344,7 +345,10 @@ def test_a_mini_batched_memory_reads_padded_rows_as_the_token_path_does(name):
                     truth_fn=real(applied(layer(name, dtype=jnp.float64), by_tokens)))
 
 
-@pytest.mark.parametrize("name", ["ttt_linear", "titans_linear"])
+@pytest.mark.parametrize("name", [
+    "ttt_linear",
+    pytest.param("titans_linear", id="titans_linear",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=128))])
 def test_a_mini_batched_memorys_gradients_are_the_token_paths(name):
     """The gradients of a linear memory's stream and of every parameter under a cotangent at its real tokens,
     over rows padded left and right (`PADDED`) of one document, its mini-batched form chosen (`formed`), are
@@ -378,6 +382,7 @@ def test_a_mini_batched_memorys_training_step_is_its_general_paths(case):
 
 
 @pytest.mark.mesh(devices=2)
+@pytest.mark.check1_shards(seeds=128, per_task=64)
 def test_a_mini_batched_memory_with_its_weights_placed_apart_is_as_exact_on_an_explicit_mesh():
     """A TTT-Linear memory of one head on two devices of an Explicit tensor axis, its head's memory split by
     its outputs (`head_0/down/kernel` placed `P(None, 'tensor')`) and its bias whole: over a call of one
@@ -770,7 +775,8 @@ def test_a_memory_recomputes_its_chunks_only_where_its_rung_names_them(name):
             with recomputing(names):
                 return jnp.sum(module.apply(params, x, PLAIN_CALL))
 
-        return jax.jit(jax.grad(loss)).lower(params, x).compile().cost_analysis()["flops"]
+        # The step as JAX states it, before XLA's passes: what the rung recomputes is in its program there.
+        return jax.jit(jax.grad(loss)).lower(params, x).cost_analysis()["flops"]
 
     assert flops(()) < flops(("memory_chunk",))
 

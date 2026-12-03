@@ -317,6 +317,16 @@ class _StateGradient(_Launch):
 
     PICKS = _picks(Tiles(64, 128, 0, 4, 3, 64), Tiles(64, 64, 0, 4, 3, 64))
 
+    def _get_heuristics_config(self, ba) -> Tiles:
+        if not ba.arguments.get('key_major'):
+            return super()._get_heuristics_config(ba)
+        # The large 64×128 port tiles spill at 255 regs. The live upstream dB/dC kernels
+        # cover narrower state columns: move the large state stride into the tile, not a
+        # full pre-kernel transpose. Each warp owns fewer live dot and scalar derivative words.
+        picked = MEASURED[self.NAME][0]
+        heads = ba.arguments[self.HEADS].shape[2] // ba.arguments['groups']
+        return self._fitted(ba, dataclasses.replace(picked, heads=heads))
+
 
 @dataclasses.dataclass(frozen=True)
 class ChunkCumsum(_Cumsum):
@@ -862,7 +872,7 @@ def _heads_of(s, g, *, ratio: int, heads: int):
 
 def _state_gradient_kernel(left_ref, states_ref, mat_ref, *refs, leaving: bool, batch: int, length: int,
                            chunk: int, groups: int, ratio: int, heads: int, state: int, bm: int, bn: int,
-                           exact: bool):
+                           exact: bool, key_major: bool):
     """mamba_ssm's `_chunk_state_bwd_db_kernel` (ssd_chunk_state.py:397-497) with `B` where `leaving`,
     else its `_chunk_scan_bwd_dc_kernel` (ssd_chunk_scan.py:529-618) with `C`, for one chunk of one
     split of a group's heads and a `[BM, BN]` block of `B`'s or `C`'s gradient: over the split's heads,
@@ -896,7 +906,13 @@ def _state_gradient_kernel(left_ref, states_ref, mat_ref, *refs, leaving: bool, 
     def head(i, acc):
         h = first + i
         left = read_rows(left_ref.at[rows, h], taken)
-        grad = _dot(left, states_ref[h].astype(left.dtype), exact=exact)
+        planes = states_ref if isinstance(states_ref, tuple) else (states_ref,)
+        def state_dot(plane):
+            raw = plane[h]
+            return _dot(left, (raw.T if key_major else raw).astype(left.dtype), exact=exact)
+        grad = state_dot(planes[0])
+        for residual in planes[1:]:
+            grad = grad + state_dot(residual)
         if leaving:
             last = _read(da_ref, (h, start + chunk - 1))
             decay = jnp.exp(jnp.minimum(compensated_difference(last, _read(da_ref, (h, rows))), 0.0))
@@ -913,21 +929,26 @@ def _state_gradient_kernel(left_ref, states_ref, mat_ref, *refs, leaving: bool, 
 
 
 def _state_gradient(left, states, mat, dt, da, seq, *, chunk: int, groups: int, interpret: bool,
-                    config: Tiles, name: str):
+                    config: Tiles, name: str, residual=None, key_major: bool = False):
     """`_state_gradient_kernel`'s launch: `B`'s gradient where the step `dt` is given, else `C`'s, and
     each head's decay-exponent gradient, the head splits' and the state blocks' workspaces summed."""
     batch, length, heads, width, state, padded, ratio, bm, bn, columns = _state_blocks(
         left, mat, da[0], groups, config)
     splits = -(-ratio // config.heads)
     steps = [] if dt is None else [dt]
+    if key_major:
+        state_spec = pl.BlockSpec((None, None, heads, bn, width),
+                                  lambda mn, bc, sg: (bc % batch, bc // batch, 0, mn % columns, 0))
+    else:
+        state_spec = pl.BlockSpec((None, None, heads, width, bn),
+                                  lambda mn, bc, sg: (bc % batch, bc // batch, 0, 0, mn % columns))
     grad, dacs = launches.pallas_call(
         functools.partial(_state_gradient_kernel, leaving=dt is not None, batch=batch, length=length,
                           chunk=chunk, groups=groups, ratio=ratio, heads=config.heads, state=state, bm=bm,
-                          bn=bn, exact=interpret),
+                          bn=bn, exact=interpret, key_major=key_major),
         grid=(chunk // bm * columns, batch * (padded // chunk), splits * groups),
         in_specs=[pl.BlockSpec((None, length, heads, width), lambda mn, bc, sg: (bc % batch, 0, 0, 0)),
-                  pl.BlockSpec((None, None, heads, width, bn),
-                               lambda mn, bc, sg: (bc % batch, bc // batch, 0, 0, mn % columns)),
+                  state_spec if residual is None else (state_spec, state_spec),
                   pl.BlockSpec((None, length, None, bn),
                                lambda mn, bc, sg: (bc % batch, 0, sg % groups, mn % columns)),
                   *[_token(batch, padded, heads=heads)] * len(steps),
@@ -940,7 +961,8 @@ def _state_gradient(left, states, mat, dt, da, seq, *, chunk: int, groups: int, 
         out_shape=[jax.ShapeDtypeStruct((batch, length, splits, groups, state), jnp.float32),
                    jax.ShapeDtypeStruct((columns, batch, heads, padded), jnp.float32)],
         compiler_params=_compiled(config.warps, config.stages), interpret=interpret, name=name,
-    )(left, states, mat, *steps, da, *([] if seq is None else [seq]))
+    )(left, states if residual is None else (states, residual), mat, *steps, da,
+      *([] if seq is None else [seq]))
     return (jnp.sum(grad, axis=2), jnp.sum(dacs, axis=0)), None
 
 
@@ -953,9 +975,10 @@ class ChunkStateBwdDb(_StateGradient):
 
     def _fwd(self, x: jax.Array, dstates: jax.Array, b: jax.Array, dt: jax.Array, da: jax.Array,
              seq: jax.Array | None, *, chunk: int, groups: int, interpret: bool, config: Tiles,
-             return_residuals: bool = False):
+             residual=None, key_major: bool = False, return_residuals: bool = False):
         return _state_gradient(x, dstates, b, dt, da, seq, chunk=chunk, groups=groups, interpret=interpret,
-                               config=config, name="mamba_chunk_state_bwd_db")
+                               config=config, name="mamba_chunk_state_bwd_db", residual=residual,
+                               key_major=key_major)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -967,9 +990,11 @@ class ChunkScanBwdDc(_StateGradient):
     SPANS = ("chunk", ("c", 3), None)
 
     def _fwd(self, dout: jax.Array, states: jax.Array, c: jax.Array, da: jax.Array, seq: jax.Array | None, *,
-             chunk: int, groups: int, interpret: bool, config: Tiles, return_residuals: bool = False):
+             chunk: int, groups: int, interpret: bool, config: Tiles, residual=None, key_major: bool = False,
+             return_residuals: bool = False):
         return _state_gradient(dout, states, c, None, da, seq, chunk=chunk, groups=groups,
-                               interpret=interpret, config=config, name="mamba_chunk_scan_bwd_dc")
+                               interpret=interpret, config=config, name='mamba_chunk_scan_bwd_dc',
+                               residual=residual, key_major=key_major)
 
 
 def _dcb_kernel(x_ref, dout_ref, dt_ref, da_ref, *refs, batch: int, length: int, chunk: int, groups: int,
@@ -1215,6 +1240,27 @@ def _decay_gradient(dnext, dprev, dtotal, dintra, chunk: int):
     dprev = jax.lax.cumsum(dprev.reshape(blocked).at[..., -1].add(dtotal), axis=3, reverse=True)
     dintra = jnp.pad(dintra[..., :-1], shift)
     return (dintra + (dnext + dprev)).reshape(batch, heads, padded)
+
+
+def grouped_read_grads(x, dt, da, b, c, dy, entered, leaving, *, chunk: int, interpret: bool):
+    """The grouped C/B part of the upstream SSD backward, over already-formed Mosaic state boundaries.
+    All heads in a group use one C Bᵀ tile. Independent dB/dC blocks include a second state limb
+    exactly when their caller kept it. Return the range terms before the existing prefix adjoint.
+    """
+    groups = c.shape[2]
+    launch = {'chunk': chunk, 'interpret': interpret}
+    cb = _BMM_CHUNK(c, b, None, padded=dt.shape[-1], **launch)
+    db, dnext = _DB(x, leaving[0], b, dt, da, None, groups=groups,
+                    residual=leaving[1] if len(leaving) == 2 else None, key_major=True, **launch)
+    dc, dprev = _DC(dy, entered[0], c, da, None, groups=groups,
+                    residual=entered[1] if len(entered) == 2 else None, key_major=True, **launch)
+    dcb = _DCB(x, dy, dt, da, None, groups=groups, **launch)
+    db = _BMM_CHUNK_BWD(c, dcb, db, transposed=False, **launch)
+    dc = _BMM_CHUNK_BWD(b, dcb, dc, transposed=True, **launch)
+    intra = _DDACS(x, dy, dt, da, cb, **launch).sum(3)
+    # Stable within-chunk derivative is indexed by the position just *before* the gate.
+    intra = jnp.pad(intra[..., :-1], ((0, 0), (0, 0), (0, 0), (1, 0)))
+    return dc, db, dcb, dprev, dnext, intra
 
 
 def _flat(states):

@@ -192,6 +192,7 @@ class Tiles:
     holds."""
     rate_boundary: Literal['both', 'entered', 'leaving'] = dataclasses.field(default='both', kw_only=True)
     """Which BF16 SSD training boundary keeps a residual limb for dA; both outside measured cells."""
+    grouped_read: bool = dataclasses.field(default=False, kw_only=True)
     local_scores: bool = dataclasses.field(default=False, kw_only=True)
     keys: Keys = dataclasses.field(default_factory=Keys, kw_only=True)
     """The key block its launches of their own key block walk where a compile found them spilling with

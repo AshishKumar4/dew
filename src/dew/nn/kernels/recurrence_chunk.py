@@ -1061,12 +1061,11 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
         tokens = forked.tokens(length)
         starts = tokens[0] >= 0
     width = key.shape[-1]
-    facts = (("delta", delta), ("scale", scale), ("per_key", g.ndim == 4), ("width", width),
-             ("columns", columns), ("work", jnp.dtype(work)), ("reset", starts is not None), ("bound", bound),
-             ("reads", reads), ("own", own is not None), ("group", group),
-             ("corrected_by", None if correction is None else 'after' if erase_left is None else 'erased'),
-             ("across", across is not None),
-             ("values_read", values_read), ("coupled", coupled is not None))
+    corrected_by = None if correction is None else 'after' if erase_left is None else 'erased'
+    facts = _walk_facts(delta=delta, scale=scale, per_key=g.ndim == 4, width=width, columns=columns,
+                        work=work, reset=starts is not None, bound=bound, reads=reads, own=own is not None,
+                        group=group, corrected_by=corrected_by, across=across is not None,
+                        values_read=values_read, coupled=coupled is not None)
     held = 0 if forked is None else forked.held
     # Each token's read's width: the memory's values', or its keys' read along its values (`values_read`).
     read = width if values_read else columns
@@ -1613,34 +1612,36 @@ def transferred(query, key, value, g, beta, starts=None, *,
                 chunk_size: int = recurrence.CHUNK_SIZE) -> jax.Array:
     """The delta rule's transfer over a slice of its tokens, `[B, Hv, Dk, Dk]` in at least fp32: the linear
     map `F` the slice's tokens apply to the memory entering it (`S_out = F S_in + Z`), zero where a document
-    starts in it (`starts`), each chunk's transition chained onto the chunks' before it in fp32 from the
-    operands as they are given (`scan.derive_scan`'s walk carrying its transfer: `prepare(...,
-    transition=True)`, `step`), as fla-core 0.5.2's context parallelism chains its transfer from bf16
-    `k^T w` (ops/cp/chunk_delta_h.py:304-315), no product's result rounded on the way, in the delta rule's
-    chunks at the keys' width (`held_chunk`, the portable math's). The forms' memory is one value column wide
-    and zero: the transfer reads no value. A slice of no tokens transfers the memory as it is (the
-    identity)."""
+    starts in it (`starts`), walked from the identity over zero queries and values by the derived chunk forms
+    (`_walk_once`, applying each chunk's factored carry to `F` directly in fp32 rather than forming a dense
+    transition matrix and multiplying `T F`, row 12350), in the delta rule's chunks at the keys' width
+    (`held_chunk`, the portable math's). A slice of no tokens transfers the memory as it is (the identity)."""
     _, work, _, key = _grouped(query, key, value, None)
     rows, length, heads, width = key.shape
+    identity = varying_like(
+        rows_like(jnp.broadcast_to(jnp.eye(width, dtype=work), (rows, heads, width, width)), value),
+        key, g, beta, starts)
     if length == 0:
-        identity = jnp.broadcast_to(jnp.eye(width, dtype=work), (rows, heads, width, width))
-        return varying_like(rows_like(identity, value), key, g, beta, starts)
+        return identity
     chunk_size = held_chunk(chunk_size, width)
-    forms = _delta_forms(delta=True, scale=1.0, per_key=g.ndim == 4, width=width, columns=1,
-                         work=jnp.dtype(work), reset=starts is not None, bound=None)
-    unread = jnp.zeros((*value.shape[:3], 1), work)
-    operands = _chunked({"q": key, "k": key, "v": unread, "g": g, "beta": beta}, starts, chunk_size, work)
-    varying = (key, g, beta, starts)
+    unread = jnp.zeros_like(key, dtype=work)
+    operands = _chunked({"q": unread, "k": key, "v": unread, "g": g, "beta": beta}, starts, chunk_size, work)
+    facts = _walk_facts(delta=True, scale=1.0, per_key=g.ndim == 4, width=width, columns=width, work=work,
+                        reset=starts is not None)
+    _, transfer = _walk_once(facts, width=width, recomputed=recomputed_memory(), held=0,
+                             context=derive.context())(operands, identity)
+    return transfer
 
-    def walked(chunks: dict) -> jax.Array:
-        """One row's and head's transfer over its chunks `[chunks, C, ...]`."""
-        start = jax.tree.map(lambda x: varying_like(x, *varying),
-                             forms.init(jax.tree.map(lambda x: x[0], chunks)))
-        prepared = jax.vmap(functools.partial(forms.prepare, transition=True))(chunks)
-        last, _ = jax.lax.scan(lambda walk, chunk: (forms.step(walk, chunk)[0], None), start, prepared)
-        return last.transfer
 
-    return jax.vmap(jax.vmap(walked))(operands)
+def _walk_facts(*, delta: bool, scale: float, per_key: bool, width: int, columns: int, work, reset: bool,
+                bound: float | None = None, reads: Reads = 'after', own: bool = False, group: int = 1,
+                corrected_by: str | None = None, across: bool = False, values_read: bool = False,
+                coupled: bool = False) -> tuple:
+    """Canonical `_walk_once` / `_delta_forms` cache key shared by `xla_mainloop` and `transferred`."""
+    return (("delta", delta), ("scale", scale), ("per_key", per_key), ("width", width),
+            ("columns", columns), ("work", jnp.dtype(work)), ("reset", reset), ("bound", bound),
+            ("reads", reads), ("own", own), ("group", group), ("corrected_by", corrected_by),
+            ("across", across), ("values_read", values_read), ("coupled", coupled))
 
 
 def _unit_pairs(hooks: recurrence.Hooks) -> bool:

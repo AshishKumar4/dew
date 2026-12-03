@@ -1913,11 +1913,11 @@ def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
     (`report.kernel_modules`) or two binaries (`reports`) of one raise."""
     from kernel_compile import reports
 
-    from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.lowered import KernelCall, KernelsOfOneName
 
     calls = [KernelCall("mosaic_gpu", "k", b"", module, None, "0123456789") for module in ("aa", "bb")]
     assert report.kernel_modules(calls[:1]) == {"k__l0123456789": "aa"}
-    with pytest.raises(report.KernelsOfOneName):
+    with pytest.raises(KernelsOfOneName):
         report.kernel_modules(calls)
     binaries = [assembled.Binary("k", "0123456789", registers, 0, "mosaic_gpu") for registers in (168, 200)]
     assert len(reports({}, binaries[:1])) == 1

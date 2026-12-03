@@ -286,3 +286,197 @@ def test_a_mosaic_pin_cannot_bypass_the_side_order_of_its_call(hook):
         # The two calls each have one side. Walk it once, on first use, not at each candidate or
         # again at the pin. Count real comparisons without replacing a planner or admission method.
         assert sum(s.callcount for s in search.getstats() if s.code == in_launch_order.__code__) == 2
+
+
+def _bias_added(acc, bias):
+    return acc + bias.astype(acc.dtype)
+
+
+def _spread_bias(acc, bias):
+    """A Dense layer's bias epilogue: the bias spread over the accumulator's rows by its own rule
+    (`precision.broadcast_summed`), so its gradient sums them at fp32 or wider and rounds once."""
+    from dew.nn import precision
+
+    return acc + precision.broadcast_summed(bias, acc.shape, tuple(range(bias.ndim)), dtype=acc.dtype)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
+    """A `[1, width]` bias riding the product's epilogue, its hook spreading it by the bias's own rule: its
+    gradient, differentiated by JAX at the hook's own signature, equals `precision.biased`'s, on the route
+    the call selects."""
+    from dew.nn import precision
+
+    rng = np.random.default_rng(29)
+    x = jnp.asarray(rng.normal(size=(ROWS, DEPTH)), dtype)
+    w = jnp.asarray(rng.normal(size=(DEPTH, WIDTH)) / np.sqrt(DEPTH), dtype)
+    bias = jnp.asarray(rng.normal(size=(1, WIDTH)), dtype)
+    dy = jnp.asarray(rng.normal(size=(ROWS, WIDTH)), dtype)
+
+    def hooked(bias):
+        return gemm.gemm(x, w, epilogue=Hook(_spread_bias, (Side(bias, (None, 'columns')),)), out_dtype=dtype)
+
+    def ruled(bias):
+        return precision.biased(gemm.gemm(x, w, out_dtype=dtype), bias[0])
+
+    (got,) = jax.vjp(hooked, bias)[1](dy)
+    (want,) = jax.vjp(ruled, bias)[1](dy)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(want, np.float64))
+
+
+def test_a_side_the_epilogue_reduces_keeps_its_own_gradient():
+    """A `[1, width]` side the epilogue sums over its singleton rows (`acc + b.sum(axis=0)`), not a bias it
+    only broadcasts: its gradient its own program's, each column the sum of its rows' cotangents once (2
+    under unit cotangents over two rows), where read spread to every row it summed every row's copy (4,
+    row 15193)."""
+    x = jnp.ones((2, 8), jnp.float32)
+    w = jnp.ones((8, 4), jnp.float32)
+    bias = jnp.zeros((1, 4), jnp.float32)
+
+    def hooked(bias):
+        epilogue = Hook(lambda acc, b: acc + b.sum(axis=0), (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
+
+
+def test_a_side_the_epilogue_branches_on_keeps_its_own_shape_and_gradient():
+    """An epilogue branching on its side's shape (`acc + b` for a `[1, width]` side, `acc + 2 b` otherwise):
+    its reverse pass differentiates the program its forward ran, the side never given it at another shape, so
+    the bias's gradient is each column's two rows' unit cotangents summed once, 2 (row 15207: called again
+    with the side spread to every row it took the other branch, 4)."""
+    x = jnp.ones((2, 8), jnp.float32)
+    w = jnp.ones((8, 4), jnp.float32)
+    bias = jnp.zeros((1, 4), jnp.float32)
+
+    def branching(acc, b):
+        return acc + b if b.shape[0] == 1 else acc + 2 * b
+
+    def hooked(bias):
+        epilogue = Hook(branching, (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
+
+
+@jax.custom_jvp
+def _doubled(b):
+    return 2 * b
+
+
+@_doubled.defjvp
+def _doubled_jvp(primals, tangents):
+    (b,), (db,) = primals, tangents
+    return 2 * b, 2 * db
+
+
+def test_a_hook_with_a_custom_derivative_differentiates_in_reverse_mode():
+    """An epilogue adding a side through a function of its own derivative (`jax.custom_jvp`): the reverse
+    pass differentiates the hook by JAX at its own signature, the side's gradient each column's two rows'
+    unit cotangents doubled, 4 (row 15222: a staged replay bound its equations without their parameters)."""
+    x = jnp.ones((2, 8), jnp.float32)
+    w = jnp.ones((8, 4), jnp.float32)
+    bias = jnp.zeros((1, 4), jnp.float32)
+
+    def hooked(bias):
+        epilogue = Hook(lambda acc, b: acc + _doubled(b), (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 4.0, np.float32))
+
+
+@jax.custom_jvp
+def _tripled(acc):
+    return 3 * acc
+
+
+@_tripled.defjvp
+def _tripled_jvp(primals, tangents):
+    (acc,), (d_acc,) = primals, tangents
+    return 3 * acc, 3 * d_acc
+
+
+def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_both_paths():
+    """An epilogue applying a function of its own derivative (`jax.custom_jvp`) to its accumulator and adding
+    a side apart: every gradient, the rows', the matrix's (through the accumulator's path) and the side's
+    (through its own), JAX's of the plain program exactly over small integers (row 15227)."""
+    draw = np.random.default_rng(43)
+    x = jnp.asarray(draw.integers(-3, 4, (64, 32)), jnp.float32)
+    w = jnp.asarray(draw.integers(-3, 4, (32, 16)), jnp.float32)
+    bias = jnp.asarray(draw.integers(-3, 4, (1, 16)), jnp.float32)
+    dy = jnp.asarray(draw.integers(-3, 4, (64, 16)), jnp.float32)
+
+    def hooked(x, w, bias):
+        epilogue = Hook(lambda acc, b: _tripled(acc) + b, (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    def plain(x, w, bias):
+        return 3 * (x @ w) + bias
+
+    got = jax.vjp(hooked, x, w, bias)[1](dy)
+    want = jax.vjp(plain, x, w, bias)[1](dy)
+    for each, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(expected))
+
+
+@pytest.mark.parametrize(("kernel", "capable"), [("cutlass", False), ("xla", False), ("mosaic", True)])
+def test_epilogue_capable_answers_whether_the_selected_launch_takes_an_epilogue(kernel, capable):
+    """`gemm.epilogue_capable` answers, reporting nothing, whether the launch a bare product takes accepts
+    an epilogue: CUTLASS named on an A100 takes none, XLA's program is no launch, the template named does."""
+    rows = jnp.zeros((ROWS, DEPTH), jnp.bfloat16)
+    matrix = jnp.zeros((DEPTH, WIDTH), jnp.bfloat16)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
+        assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16) is capable
+    assert not found
+
+
+def _row_and_depth_scaled(x, r, g):
+    return x * r[:, None] * g[None, :]
+
+
+def test_an_amperes_prologue_reads_its_16_bit_side_vectors_whole():
+    """A prologue of bf16 side vectors, one over its rows and one over its depth, on an A100's template: its
+    launch lowers (row 15309: a bf16 depth vector's slice read from global memory took no whole 32-byte
+    sector), and interpreted its value is XLA's exactly over small integers, the side read at fp32 and
+    rounded back to its own dtype before the prologue sees it."""
+    from kernel_compile import lowered_for
+
+    draw = np.random.default_rng(71)
+    x = jnp.asarray(draw.integers(-3, 4, (128, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (128, 128)), jnp.bfloat16)
+    r = jnp.asarray(draw.integers(-2, 3, (128,)), jnp.bfloat16)
+    g = jnp.asarray(draw.integers(-2, 3, (128,)), jnp.bfloat16)
+
+    def product(x, w, r, g):
+        prologue = Hook(_row_and_depth_scaled, (Side(r, ('rows',)), Side(g, ('depth',))))
+        return gemm.gemm(x, w, prologue=prologue, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.chosen(grouped_matmul="mosaic"):
+        lowered_for(product, (x, w, r, g), "sm80")
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="xla"):
+        expected = jax.jit(product)(x, w, r, g)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
+        actual = jax.jit(product)(x, w, r, g)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+@pytest.mark.parametrize(("kernel", "x64", "capable"), [("cutlass", False, False), ("mosaic", False, True),
+                                                        ("mosaic", True, False)],
+                         ids=["cutlass", "template", "template under x64"])
+def test_epilogue_capable_answers_for_the_epilogue_a_call_hands_it(kernel, x64, capable):
+    """`gemm.epilogue_capable` of a real epilogue, a bfloat16 bias's `[1, N]` fp32 side
+    (`projections.bias_epilogue`), on abstract operands: CUTLASS named takes no epilogue, the template named
+    takes it, and the template named where x64 is enabled refuses the product itself, which answers False
+    rather than raising; each reporting nothing."""
+    from dew.nn.kernels.projections import bias_epilogue
+
+    rows = jax.ShapeDtypeStruct((ROWS, DEPTH), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((DEPTH, WIDTH), jnp.bfloat16)
+    hook = bias_epilogue(jnp.zeros((WIDTH,), jnp.bfloat16), WIDTH, jnp.bfloat16)
+    with (jax.enable_x64(new_val=x64), generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
+          generation.routes() as found):
+        assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16, epilogue=hook) is capable
+    assert not found
