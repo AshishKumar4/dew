@@ -1486,7 +1486,9 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
         # order keeps it so (review of row 15301's fix).
         split, split_pairs = finished(value_issue("values_ds", [(out_grads(j), values(j).T)
                                                                 for j in range(blocks)]))
-        finite = jnp.isfinite(split) if split_pairs is None else jnp.isfinite(split) & jnp.isfinite(split_pairs)
+        finite = jnp.isfinite(split)
+        if split_pairs is not None:
+            finite = finite & jnp.isfinite(split_pairs)
         ds = jnp.where(finite, split, ds)
         pairs = None if pairs is None else jnp.where(finite, split_pairs, pairs)
     return ds.astype(dtype), pairs
