@@ -467,12 +467,14 @@ def write_draft_recording() -> None:
     the decoder's weights rounded to it), against their float64 twin, over check 1's seeds (`record_case`,
     its summary): each seed's taps (`context`: the tapped visits' partial blocks and the final states) and
     the draft's logits after them from its anchor, each place fed its `forced` token before it (`logits`),
-    as recorded_draft.npz there (row 12945)."""
+    as recorded_draft.npz there (row 12945). For fp32, each draw clears the precision gate's top-k
+    margin at every router visit in the float64 forward; the recording keeps the selected draw keys."""
     import jax
     import transformers
     from inkling2_draft_reference import VLLM, Draft, visit_taps
     from recorded_references import provenance, record_case, save
     from safetensors.torch import load_file
+    from selection_margins import MARGIN, clearing, top_margin
 
     from _dew_torch.precision import float64
 
@@ -500,11 +502,39 @@ def write_draft_recording() -> None:
             return outputs(network, drawn, dtype), truth
         return evaluate
 
+    def clears(drawn):
+        gaps = []
+
+        def observe(router, _inputs, output):
+            scores = router.score_fn(output[0]) + router.e_score_correction_bias
+            gaps.append(top_margin(scores.numpy(), router.top_k).min())
+
+        routers = [layer.mlp.gate for layer in wide.model.layers]
+        hooks = [router.register_forward_hook(observe) for router in routers]
+        try:
+            with float64(), torch.no_grad():
+                wide.model(input_ids=torch.from_numpy(drawn['input_ids'].astype(np.int64)), use_cache=False)
+        finally:
+            for hook in hooks:
+                hook.remove()
+        return min(gaps) > 2 * MARGIN
+
+    choose = clearing(lambda key: (key, draft_draw(key)), lambda pair: clears(pair[1]))
+    selected = {}
+
+    def stable_draw(seed):
+        key, drawn = choose(seed)
+        selected[seed] = key
+        return drawn
+
     recording = {}
     with jax.enable_x64(new_val=True):
-        for site, network, dtype in (('draft', model, torch.float32), ('draft_bf16', narrow, torch.bfloat16)):
-            recording.update(record_case(site, draft_draw, evaluate_at(network, dtype), store_inputs=False,
-                                         summary=True))
+        recording.update(record_case('draft', stable_draw, evaluate_at(model, torch.float32),
+                                     store_inputs=False, summary=True, start=64))
+        recording['draft.draw_keys'] = np.asarray(
+            [selected[seed] for seed in range(len(recording['draft.input_digest']))], dtype=np.int64)
+        recording.update(record_case('draft_bf16', draft_draw, evaluate_at(narrow, torch.bfloat16),
+                                     store_inputs=False, summary=True))
     command = ('PYTHONPATH=.inkling2:src:tools:tests .venv-3.12/bin/python tools/inkling2_fixture.py '
                '--draft --recording')
     reference = f'Inkling2LoopForCausalLM (transformers) and vLLM {VLLM} Inkling2DSparkModel (ported)'
