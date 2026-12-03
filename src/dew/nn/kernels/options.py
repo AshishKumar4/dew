@@ -35,7 +35,7 @@ from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
 from dew._devices import deviceless, xla_flag
-from dew._facts import Facts, stated, traced_fact
+from dew._facts import Facts, stated
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
@@ -562,18 +562,6 @@ _TOGETHER: contextvars.ContextVar[dict[tuple[int, Hashable], _Lowering] | None] 
     contextvars.ContextVar("dew_programs_compiled_together", default=None))
 
 
-@traced_fact
-def rule_sets() -> dict[str, tuple]:
-    """The algebra's registered rule sets, each by what it states plainly: its rounding class, the
-    measurement it ships with, whether it is a dev-time set or an aid, and its rewrites' names. They are
-    the sets the pass a program's trace runs chooses among (`dew.algebra.rules.admitted`), which a module
-    registers as it is imported, so two processes that imported other modules hold other sets; a set's
-    rules are the code that registered it, which the process's record states."""
-    return {name: (rules.rounding, rules.receipt, rules.dev, rules.aid,
-                   tuple(family.name for family in rules.families))
-            for name, rules in algebra.rules.RULES.items()}
-
-
 @contextlib.contextmanager
 def compiled_together() -> Iterator[None]:
     """Within the block, a call of a program through Dew's compile point (`OuterProgram`) answers with its
@@ -841,8 +829,9 @@ class OuterProgram:
         settle before it is lowered, the program traced afresh past a refused config by a jit of its own,
         past JAX's trace cache (`_jitted`; `report.settled_trace`), so it lowers once; a program traced
         within another's (a launch's own, as its capture traces it) settles nothing mid-trace. Beside its
-        trace, the jit that made it and the launches refused as it traced (`held`'s, or a settle's own
-        retrace's), and the program its jit traced, before the pass reads it (the one JAX's trace cache
+        trace, the jit that made it and the launches refused as it traced (`held`'s, a settle's own retrace's,
+        or, where its settle refused only configs their derivations offer again, the refusals after it), and
+        the program its jit traced, before the pass reads it (the one JAX's trace cache
         answers that jit with again, `_stable_trace`). Each trace reads those refusals alone and its own
         (`report.reading`), never another thread's recorded as it traces, so the program a jit's trace cache
         keeps is the one they make; `held`'s, where it is a held jit (`frozen`), none of its own, its cache
@@ -866,6 +855,10 @@ class OuterProgram:
         try:
             trace = functools.partial(traced_by, held, frozen=frozen)
             traced = report.settled_trace(trace, retraced) if outermost else trace()
+            if made is held and (after := report.kept_since(held[1])) is not None:
+                # Its settle refused only configs their derivations offer again (`report.keep_refusal`): the
+                # trace is the one a trace under those refusals makes, its jit made under them.
+                made = (held[0], after)
             rewritten = algebra.rewritten_program(traced.jaxpr)
             if rewritten is traced.jaxpr:
                 return traced, made, traced.jaxpr
@@ -1555,14 +1548,19 @@ _UNSET_CONTEXT = object()
 def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
     """Portable selector options and semantic placement, or None where any live state is unknown.
 
-    The optional trace snapshot is the process price's already captured one. No refusal registry keys
+    The optional trace snapshot is the process price's already captured one; a snapshot captured
+    before JAX registered additional traced states is declined (None). No refusal registry keys
     this state: a saved price re-asks the launch facts that its own trace read.
     """
-    return _price_context_from(trace_context() if _trace is None else _trace)
+    trace = trace_context() if _trace is None else _trace
+    names = tuple(jax_config.trace_context_names())
+    if len(trace[0]) != len(names):
+        return None
+    return _price_context_from(trace, names)
 
 
 @functools.lru_cache(maxsize=64)
-def _price_context_from(trace: TraceContext) -> PriceContext | None:
+def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceContext | None:
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import report
@@ -1580,8 +1578,7 @@ def _price_context_from(trace: TraceContext) -> PriceContext | None:
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
     try:
-        states = tuple((name, _price_state(value))
-                       for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
+        states = tuple((name, _price_state(value)) for name, value in zip(names, traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
                             tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)

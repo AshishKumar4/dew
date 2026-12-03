@@ -39,7 +39,8 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -59,11 +60,15 @@ from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
-from dew.nn.kernels.templates import cost, emission
-from dew.nn.kernels.templates.gemm import rows_permuted
-from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form
+from dew.nn.kernels.templates import base, cost, emission
+from dew.nn.kernels.templates.gemm import pricing, rows_permuted
+from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form, hook_forms
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.sharding import computed_from
+
+if TYPE_CHECKING:
+    import tokamax
+
 
 FUSION_ROW = 'ledger 1295'
 """The fusion analysis's limits."""
@@ -238,11 +243,11 @@ class Region:
     """Its left operand's producer as the kernel's prologue takes it (`Formed`); None where XLA forms the
     operand before the launch either way."""
     forms: Mapping | None = None
-    """The special functions' forms its launch compiles its hooks' in (`grouped_matmul.special_forms`), its
+    """The special functions' forms its launch compiles its hooks' in (`special_forms`), its
     consumers' and its prologue's as `priced` counts them fused."""
     resident: bool = True
     """Whether its launch with its hooks keeps the residency of the product's launch as its unfused path
-    makes it, no hook and its declared result (`grouped_matmul.resident`)."""
+    makes it, no hook and its declared result (`resident`)."""
     permuted_bytes: float = 0.0
     """The device bytes a scattered product's fused arm moves permuting its consumers' row-indexed captured
     arrays to its rows' order before its launch (`_indexed_rows`): an XLA gather reading and writing each
@@ -380,11 +385,11 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def weighed(call):
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
-        # (`grouped_matmul.resident`) and the forms it compiles its hooks' special functions in
-        # (`grouped_matmul.special_forms`), where `analysis` collects the region.
+        # (`hooked_resident`) and the forms it compiles its hooks' special functions in
+        # (`special_forms`), where `analysis` collects the region.
         with grouped_matmul.weighed() as hooked:
             value = call()
-        return value, grouped_matmul.resident(hooked, unhooked), grouped_matmul.special_forms(hooked)
+        return value, hooked_resident(hooked, unhooked), special_forms(hooked)
 
     def unhooked():
         # The bare product's call as its unfused path makes it, weighed and its routes no program's; one the
@@ -1011,3 +1016,60 @@ def _shaped(aval, on_tiles: bool):
 def _unchecked(on_tiles: bool):
     """No check of manual axes on a kernel's tiles (`_on_tiles`); the context's on whole arrays."""
     return jax_config._check_vma(new_val=False) if on_tiles else contextlib.nullcontext()
+
+
+def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
+                    unhooked: Callable[[], Sequence[tuple[base.Call, str]]]) -> bool:
+    """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
+    them, each the last call `grouped_matmul.weighed` collected, `unhooked`'s weighed only where
+    `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
+    it still holds its residency and stays spill-free; KERNEL-TEMPLATES-13, row 9032): the programs a
+    multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
+    `mosaic.Family.kernel` launches at, its registers within the family's budget) at least those of the
+    tile it derives for the product unhooked, whatever launch that call selects. A hooked launch that
+    derives no tile holds none; any other launch, or no product unhooked, is not judged. On an A100 an
+    epilogue reading four float32 arrays of the product's shape derived 64 x 64 at one program a
+    multiprocessor, where the product alone takes two (FS-HOOKED-RES)."""
+    launched = _mosaic_launch(hooked)
+    if launched is None:
+        return True
+    kernel, template, ba = launched
+    target = generation.gpu_target()
+    config = template.derived(ba, target)
+    if config is None:
+        return False
+    bare = unhooked()
+    if not bare:
+        return True
+    plain_template, plain_ba = bare[-1][0].bound[kernel]
+    plain = plain_template.derived(plain_ba, target)
+    return plain is None or config.programs >= plain.programs
+
+
+def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
+    """The special functions' forms the last launch `grouped_matmul.weighed` collected compiles its hooks'
+    in, where it is a Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any
+    other launch, or none (one MUFU an element, `emission.operation_work`)."""
+
+    launched = _mosaic_launch(hooked)
+    if launched is None:
+        return None
+    _, template, ba = launched
+    target = generation.gpu_target()
+    config = template.derived(ba, target)
+    if config is None:
+        return None
+    return hook_forms(pricing.family_of(config, ba.arguments['tokens'].dtype, target))
+
+
+def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]
+                   ) -> "tuple[str, base.Template, tokamax.BoundArguments] | None":
+    """The last launch `grouped_matmul.weighed` collected where it is a Mosaic template's: its kernel's
+    name, its template and its call's bindings; None for any other launch, or none."""
+    if not hooked:
+        return None
+    call, kernel = hooked[-1]
+    if kernel != 'mosaic' or kernel not in call.bound:
+        return None
+    template, ba = call.bound[kernel]
+    return kernel, template, ba

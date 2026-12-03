@@ -402,7 +402,6 @@ PY
 
 The script prints the prepared version directory. Run that export line in the training shell and bind it as the TFDS Source's path:
 
-<!-- not run: needs the prepared TFDS directory the script above writes -->
 ```python
 import os
 from dew.data import TFDS, images, presets

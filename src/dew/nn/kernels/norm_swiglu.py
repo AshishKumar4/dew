@@ -1294,7 +1294,8 @@ def _product(gate, up, dtype, interpret: bool):
 def _gradients(gate, up, dy):
     """SwiGLU's fp32 gradients of its gate and up, SiLU recomputed from the gate (`activation_and_slope`)."""
     activated, slope = activation_and_slope(gate, 'silu')
-    return dy * slope * up, dy * activated
+    # Pull through SiLU(gate) * up before SiLU itself: dy * slope may already overflow.
+    return (dy * up) * slope, dy * activated
 
 
 def _row_tile(width: int, block: int) -> tuple[int, int]:
@@ -1386,6 +1387,10 @@ class _Rows(tuning.KernelOp):
 
     def _get_heuristics_config(self, ba) -> BlockConfig:
         return BlockConfig(ROW_BLOCK, 4)
+
+    def keeps(self, ba, config: Hashable) -> bool:
+        # Its block derived from its operands' shapes alone, read after their trace as during it.
+        return self.offered_again(ba, config)
 
     def variants(self, ba) -> tuple[BlockConfig, ...]:
         return _neighbours(ba.heuristics_config, block=(128, 4 * ROW_BLOCK), warps=WARPS)

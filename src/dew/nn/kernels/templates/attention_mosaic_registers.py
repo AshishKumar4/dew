@@ -249,8 +249,8 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     call's parts walk its weights at the scale its own fp32 weights (priced apart, its decode step's 292
     refused the 64 x 64 tile ptxas holds in 240, et-fp32decneed, and one fp32 tile fewer 212, et-parity-w); a
     family whose products read registers its values' fragments beside the parts' products (unpriced, an
-    A100's at width 128 spilled 128 bytes at 255). A register family issuing its next tile's logits `ahead`
-    holds them beside the walk's carry, a second fp32 logits tile across every phase.
+    A100's at width 128 spilled 128 bytes at 255). A register family deferring its weighted values a step
+    (`ahead`, FlashAttention 3's PV under the next softmax) carries the step's 16-bit weights across it.
     """
     block_q, block_k = tiles.block_q, tiles.block_k
     if family.places_on_role:
@@ -311,9 +311,9 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         narrow=tiles.narrow, lhs_swizzle=query_swizzle(family))
     carried = [] if kept else [(block_q, value_width, jnp.float32)]
     if ahead:
-        # The next tile's logits in flight in a register accumulator of their own across the step
-        # (`WgmmaIssuer.ahead_scoped`, FlashAttention 3's intra-warpgroup overlap).
-        carried.append(logits)
+        # The step before's weights, the left of its weighted values issued at this step's start
+        # (`attention_mosaic_forward._deferred_step`), held until that product retires.
+        carried.append((block_q, block_k, dtype))
     scored = resources.live_registers(family, carried, [logits, *hooked]) + vectors
     if codes:
         phases += _converted(block_k, depth, value_width)
@@ -497,8 +497,8 @@ class ForwardRegisters:
         plan = forward_block_plan(padded_v, columns or tiles.columns, self.out_dtype,
                                   has_output_mod=self.has_output_mod, training=self.residuals,
                                   output=self.output, rows=tiles.block_q)
-        # A register family issuing its next logits under this step's softmax holds them beside its own
-        # (`logits_ahead`), at the stages its config names (a shorter call's ring may hold fewer).
+        # A register family deferring its weighted values carries the step's weights (`logits_ahead`), at
+        # the stages its config names (a shorter call's ring may hold fewer).
         from dew.nn.kernels.templates.attention_mosaic_forward import logits_ahead
 
         ahead = tiles.ahead is not False and not scopes_products(family) and logits_ahead(

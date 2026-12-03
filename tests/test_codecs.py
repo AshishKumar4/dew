@@ -315,60 +315,36 @@ def v4_read(tensors: dict[str, np.ndarray], name: str, fp4_experts: bool = True)
 
 
 @pytest.mark.parametrize(
-    "refused, message",
+    "refused",
     [
-        (
-            lambda: codecs.source_quantization(
-                {"quantization_config": {**FP8_CONFIG, "scale_fmt": "float"}, "expert_dtype": "fp4"}
-            ),
-            "scale_fmt 'float'.*'ue8m0'",
+        lambda: codecs.source_quantization(
+            {"quantization_config": {**FP8_CONFIG, "scale_fmt": "float"}, "expert_dtype": "fp4"}
         ),
-        (
-            lambda: codecs.source_quantization(
-                {"quantization_config": {**FP8_CONFIG, "scale_fmt": "ue8m0", "expert_dtype": "nvfp4"}}
-            ),
-            "expert_dtype 'nvfp4'",
+        lambda: codecs.source_quantization(
+            {"quantization_config": {**FP8_CONFIG, "scale_fmt": "ue8m0", "expert_dtype": "nvfp4"}}
         ),
-        (
-            lambda: codecs.deepseek_v4(128, fp4_experts=True).names({"a.scale": E8M0_BYTE}),
-            r"a\.scale .*a\.weight",
+        lambda: codecs.deepseek_v4(128, fp4_experts=True).names({"a.scale": E8M0_BYTE}),
+        lambda: v4_read({EXPERT: E4M3_PAIR, EXPERT[:-6] + "scale": E8M0_BYTE}, EXPERT),
+        lambda: v4_read(
+            {EXPERT: np.zeros((2, 16), np.int8), EXPERT[:-6] + "scale": E8M0_BYTE},
+            EXPERT,
+            fp4_experts=False,
         ),
-        (
-            lambda: v4_read({EXPERT: E4M3_PAIR, EXPERT[:-6] + "scale": E8M0_BYTE}, EXPERT),
-            r"experts\.0\.w1\.weight .*int8 \[out, in / 2\].*got float8_e4m3fn \(2, 32\)",
+        lambda: v4_read(
+            {"l.wkv.weight": np.zeros((2, 32), ml_dtypes.bfloat16), "l.wkv.scale": E8M0_BYTE},
+            "l.wkv.weight",
         ),
-        (
-            lambda: v4_read(
-                {EXPERT: np.zeros((2, 16), np.int8), EXPERT[:-6] + "scale": E8M0_BYTE},
-                EXPERT,
-                fp4_experts=False,
-            ),
-            r"experts\.0\.w1\.weight .*float8_e4m3fn.*got int8 \(2, 16\)",
+        lambda: v4_read(
+            {"l.engram.embed.weight": E4M3_PAIR, "l.engram.embed.scale": E8M0_BYTE},
+            "l.engram.embed.weight",
         ),
-        (
-            lambda: v4_read(
-                {"l.wkv.weight": np.zeros((2, 32), ml_dtypes.bfloat16), "l.wkv.scale": E8M0_BYTE},
-                "l.wkv.weight",
-            ),
-            r"l\.wkv\.weight .*got bfloat16 \(2, 32\)",
-        ),
-        (
-            lambda: v4_read(
-                {"l.engram.embed.weight": E4M3_PAIR, "l.engram.embed.scale": E8M0_BYTE},
-                "l.engram.embed.weight",
-            ),
-            r"l\.engram\.embed\.weight .*\(2, 32\) and \(1, 1\)",
-        ),
-        (
-            lambda: codecs.deepseek_v4(128, fp4_experts=True).scale_dtype(
-                {
-                    "a.weight": E4M3_PAIR,
-                    "a.scale": E8M0_BYTE,
-                    "b.weight": E4M3_PAIR,
-                    "b.scale": np.ones((1, 1), np.float32),
-                }
-            ),
-            r"\['float32', 'float8_e8m0fnu'\]",
+        lambda: codecs.deepseek_v4(128, fp4_experts=True).scale_dtype(
+            {
+                "a.weight": E4M3_PAIR,
+                "a.scale": E8M0_BYTE,
+                "b.weight": E4M3_PAIR,
+                "b.scale": np.ones((1, 1), np.float32),
+            }
         ),
     ],
     ids=[
@@ -382,8 +358,8 @@ def v4_read(tensors: dict[str, np.ndarray], name: str, fp4_experts: bool = True)
         "mixed-scale-dtypes",
     ],
 )
-def test_a_v4_checkpoint_refuses_what_its_format_cannot_hold(refused, message):
-    """Each refusal names the tensor or the field, and what it holds."""
+def test_a_v4_checkpoint_refuses_what_its_format_cannot_hold(refused):
+    """Each checkpoint, a field or a tensor its format cannot hold, is refused."""
     with pytest.raises(ValueError):
         refused()
 
