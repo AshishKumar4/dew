@@ -57,7 +57,7 @@ SEGMENT_CASES = [
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
            among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
-           products: bool = False):
+           products: bool = False, deferred: bool = False):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
@@ -67,8 +67,10 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
     first consumer loading every ring where `fed` (`mosaic_sm90.FED`: no producer), each tile's steps two
     adjacent segments cut at `split` where given (`PersistentWalk`'s segments, their bounds traced), each
     step a warpgroup product of its first two streams' slots into its accumulator where `products` (its
-    reads the product's, asynchronous until a wait retires it): each warpgroup's program and the barriers'
-    arrivals (`ring_protocol.programs`)."""
+    reads the product's, asynchronous until a wait retires it), and where `deferred` a second product, of
+    its first stream's slot and its last stream's slot of the step before, issued at the step's start and
+    the last step's drained after the walk (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV): each
+    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
     family = mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
@@ -98,6 +100,23 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
 
                 stepped = _multiplying(family, *names[:2], interpret=False) if products else step
                 shapes = (BLOCK,) if products else ()
+                if deferred:
+                    def stepped(index, slots, carry, accumulators):
+                        del index
+                        fresh, summed = accumulators
+                        fresh = family.products(fresh, slots[names[0]], slots[names[1]], accumulate=False)
+                        summed = family.products(summed, slots[names[0]], slots.previous(names[-1]))
+                        family.read(fresh, pending=1)
+                        return carry, (fresh, summed)
+
+                    def drain(slots, carry, accumulators):
+                        # No stream's slot of its own past the walk's last step: the last step's alone.
+                        fresh, summed = accumulators
+                        before = slots.previous(names[-1])
+                        return carry, (fresh, family.products(summed, before, before))
+
+                    walk(stepped, None, (BLOCK, BLOCK), deferred=(names[-1],), drain=drain)
+                    return
                 if split is None:
                     walk(stepped, None, shapes)
                     return
@@ -248,6 +267,24 @@ def test_a_walk_issuing_its_logits_ahead_holds_every_property_in_every_interleav
     # Each step's two slots and each active tile's once block.
     loads = 2 * sum(case["tiles"]) + sum(steps > 0 for steps in case["tiles"])
     assert sum(event.kind == "load" for event in threads[-1]) == loads
+    assert explore(threads, arrivals) > 0
+
+
+DEFERRED_CASES = [dict(case, streams=("a", "b", "v")) for case in ring_protocol.configurations(
+    stages=(2, 3), consumers=(1, 2), tiles=((3,), (2, 1)), in_flight=(0,), unrolled=(False,))]
+"""A deferred walk's configurations: two or three slots, one or two consumers, a tile of one step among them,
+no other product in flight past its step."""
+
+
+@pytest.mark.parametrize("case", DEFERRED_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}" for c in DEFERRED_CASES])
+def test_a_walk_deferring_a_streams_products_holds_every_property_in_every_interleaving(case):
+    """A walk whose step issues its last stream's product of the step before's slot (`Slots.previous`),
+    the last step's drained after its walk: every interleaving explored, each property held, each slot of
+    the deferred stream given back once, a step late (the last by the drain), each of the others at its own
+    step."""
+    threads, arrivals = walked(**case, deferred=True)
+    assert sum(event.kind == "load" for event in threads[-1]) == 3 * sum(case["tiles"])
     assert explore(threads, arrivals) > 0
 
 
