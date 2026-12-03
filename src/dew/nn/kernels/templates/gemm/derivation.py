@@ -264,7 +264,7 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
 def _beyond_l2(block_m: int, block_n: int, depth: int | None, itemsize: int, target) -> bool:
     """Whether a tile's operand panels, its rows' and its columns' blocks over the call's whole `depth`,
     outgrow one L2 partition of `target` (`GpuTarget.l2_partition_bytes`): False where either is unknown."""
-    partition = getattr(target, 'l2_partition_bytes', None)
+    partition = target.l2_partition_bytes
     return depth is not None and partition is not None and (block_m + block_n) * depth * itemsize > partition
 
 
