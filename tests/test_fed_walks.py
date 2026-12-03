@@ -197,7 +197,7 @@ def test_consumers_feeding_their_own_ring_split_a_step_and_meet_before_the_store
     over two slots), each its share of a step's rows, and store their sum once, twice through one scratch:
     exactly the product and its double; a walk whose steps start past 0 (a later key block's), its ring
     counters from its own first (`first`), alike; a step's products running on past it or not, and the
-    walk a step a trip or a rotation of its ring a trip (`mosaic.stepping`: two whole rotations and the
+    walk a step a trip or a rotation of its ring a trip (`rings.stepping`: two whole rotations and the
     fifth step alone). `shared`: two mma.sync consumers over one cp.async pipeline alike (row 5272: the
     A100 backward's dK/dV on two consumers; an mma.sync program took one alone)."""
     p, x = _fed_operands()

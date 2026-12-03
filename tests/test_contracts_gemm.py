@@ -29,6 +29,7 @@ from dew.nn import precision
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, head_product, low_rank, projections, router
+from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.quantization import packed_values
 
@@ -1432,7 +1433,7 @@ def test_a_biased_xla_projection_in_its_layer_holds_every_order(edge):
 
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
-    """`gemm.symmetric_gram` (`X @ X^T` and `X^T @ X`) and `gemm.symmetric_polynomial`
+    """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`
     (`c0 * I + c1 * A + c2 * (A @ A)`), their custom VJPs declared through
     `derivatives.declared_derivative`: every reverse order, under a nested jit and a scan, finite wherever
     float64 is a normal float32 and wherever the plain formula is (row 11941)."""
@@ -1443,7 +1444,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def plain_gram(operand):
         return jax.lax.dot_general(operand, operand, (((2,), (2,)), ((0,), (0,))))
 
-    assert_contract(lambda operand: gemm.symmetric_gram(operand, out_dtype=operand.dtype),
+    assert_contract(lambda operand: symmetric_gram(operand, out_dtype=operand.dtype),
                     (x_fat,), (d_fat,), c_gram, f"symmetric_gram fat {edge}",
                     truth_fn=plain_gram, plain_fn=plain_gram, without=FORWARD_ORDERS)
 
@@ -1453,7 +1454,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def plain_gram_t(operand):
         return jax.lax.dot_general(operand, operand, (((1,), (1,)), ((0,), (0,))))
 
-    assert_contract(lambda operand: gemm.symmetric_gram(operand, transpose=True, out_dtype=operand.dtype),
+    assert_contract(lambda operand: symmetric_gram(operand, transpose=True, out_dtype=operand.dtype),
                     (x_tall,), (d_tall,), c_gram, f"symmetric_gram tall {edge}",
                     truth_fn=plain_gram_t, plain_fn=plain_gram_t, without=FORWARD_ORDERS)
 
@@ -1464,7 +1465,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
         sq = jax.lax.dot_general(operand, operand, (((2,), (1,)), ((0,), (0,))))
         return poly[0] * jnp.eye(operand.shape[-1], dtype=operand.dtype) + poly[1] * operand + poly[2] * sq
 
-    assert_contract(lambda operand, poly: gemm.symmetric_polynomial(operand, poly, out_dtype=operand.dtype),
+    assert_contract(lambda operand, poly: symmetric_polynomial(operand, poly, out_dtype=operand.dtype),
                     (mat, coeffs), (d_mat, d_coeffs), c_gram, f"symmetric_polynomial {edge}",
                     truth_fn=plain_poly, plain_fn=plain_poly, without=FORWARD_ORDERS)
 
@@ -1472,7 +1473,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     small_x = jnp.asarray([[[0.25]]], jnp.float32)
     big_dy = jnp.asarray([[[2.0 ** 127]]], jnp.float32)
     for transpose in (False, True):
-        _, pull = jax.vjp(lambda operand, t=transpose: gemm.symmetric_gram(operand, transpose=t), small_x)
+        _, pull = jax.vjp(lambda operand, t=transpose: symmetric_gram(operand, transpose=t), small_x)
         (dx_big,) = pull(big_dy)
         np.testing.assert_array_equal(np.asarray(dx_big), np.asarray([[[2.0 ** 126]]], jnp.float32))
 
@@ -1493,7 +1494,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def native_gram_bf(operand):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
         with generation.assumed("sm90"), choose:
-            return gemm.symmetric_gram(operand.astype(jnp.bfloat16), out_dtype=jnp.bfloat16,
+            return symmetric_gram(operand.astype(jnp.bfloat16), out_dtype=jnp.bfloat16,
                                        interpret_on_cpu=True)
 
     def plain_gram_bf(operand):
@@ -1507,7 +1508,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def native_poly_bf(operand, poly):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
         with generation.assumed("sm90"), choose:
-            return gemm.symmetric_polynomial(operand.astype(jnp.bfloat16), poly, out_dtype=jnp.bfloat16,
+            return symmetric_polynomial(operand.astype(jnp.bfloat16), poly, out_dtype=jnp.bfloat16,
                                              interpret_on_cpu=True)
 
     def plain_poly_bf(operand, poly):
@@ -1600,6 +1601,11 @@ def test_a_ternary_weight_product_holds_every_order(edge):
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.75))
     (x,) = normal_draw(1465, (64, 256), scale=1.0)
     (dx,) = normal_draw(1466, (64, 256), scale=1.0)
+    # Once rounded to bf16, each tangent entry is a small multiple of 1/32. Ternary products and
+    # all their partial sums (and the final 3/4 scale) are then exact in float32 in any order.
+    # Keep a non-bf16 residual to exercise the tangent's required operand rounding.
+    lattice = jnp.clip(jnp.round(dx * 32), -255, 255) / 32
+    dx = lattice + jnp.where(lattice != 0, jnp.float32(2**-17), jnp.float32(0))
     # Independent integer-dot forward oracle and unquantized STE activation + scale tangent oracles.
     w_bf16 = weights.unscaled(jnp.bfloat16)
     x_f32 = x.astype(jnp.float32)
@@ -1610,8 +1616,7 @@ def test_a_ternary_weight_product_holds_every_order(edge):
     dot_int = jax.lax.dot(x_int, w_bf16, preferred_element_type=jnp.float32)
     prod_int = prec.divided(dot_int, jnp.float32(127.0))
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
-    x_tan_oracle = jax.lax.dot(dx.astype(jnp.bfloat16), w_bf16,
-                               preferred_element_type=jnp.float32) * weights.scale
+    x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
     for kernel in ("mosaic", "xla"):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
