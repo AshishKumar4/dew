@@ -89,7 +89,6 @@ from arm_forms import (
     _arms,
     _arms_with,
     _bounded,
-    _declared,
     _given,
     _holds_program,
     _layers,
@@ -163,6 +162,7 @@ from dew.parity import (
     _staged,
     _term_leaves,
     _verdict,
+    float_leaf,
     heavy_masks,
     log_errors,
     recorded_kinds,
@@ -918,13 +918,18 @@ def _over_orders(first: list[Paired], later: list[Paired]) -> list[Paired]:
     return [over(one, other) for one, other in zip(first, later, strict=True)]
 
 
-def _conditioning(reference_fn, truth_fn, draw, seeds, ran=None, scale=None) -> Conditioning:
+def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioning:
     """Check 1's conditioning of `reference_fn` (dew.parity's `Conditioning`): its rounding scale at a draw as
     its arm runs (`summed_as_run`, a window loop's by window), or `scale(inputs, seed)` where its program is
-    not one here (`assert_as_exact`'s `conditioning_scale`), its heavy elements over `seeds` as `ran`, its
-    compiled arm where given, runs it; the reference and its truth unrewritten, as their arms run. A
-    recording that keeps no outputs gives its conditioning whole (`recorded_weighing`: the scale, the heavy
-    elements and the reference's weighed evidence, each read when it was made), and nothing here is run."""
+    not one here (`assert_as_exact`'s `conditioning_scale`), and its heavy elements over `seeds`: each
+    element's share of the reference's modelled squared rounding error there (its scale squared, the
+    float64 model every arm is weighed by) past its uniform share of its row (`heavy_masks`). Modelled, the
+    classes are the same in every process on every host, as the judge of a site whose map tasks ran on
+    several host classes needs (`Conditioning.digest`): read off the reference's own float32 errors, they
+    were its host's arithmetic, and a map task on an EPYC 7713 classed chunk_adaptation's one-token window
+    apart from those on a 9684X (train 1597). A recording that keeps no outputs gives its conditioning whole
+    (`recorded_weighing`: the scale, the heavy elements and the reference's weighed evidence, each read when
+    it was made), and nothing here is run."""
     from rounding_bound import rounding_scale
     if isinstance(scale, Conditioning):
         return scale
@@ -943,20 +948,22 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, ran=None, scale=None) -> 
             return jax.tree.map(lambda *scale: None if scale[0] is None else np.stack(scale), *each,
                                 is_leaf=lambda leaf: leaf is None)
 
-    # Its heavy elements over `seeds`' draws, each run as its arm runs (`summed_as_run`) beside its float64
-    # truth, `truth_fn`'s or its own, classed alike in every process that runs them.
-    # The reference as its arm runs (under the rewrite where `dew_path`), its truth unrewritten.
-    ran_fn = ran or reference_fn
-    ran_fn, true_fn = ran_fn if _declared(reference_fn) else unrewritten(ran_fn), unrewritten(truth_fn)
-
-    def ran_and_true(seed):
+    def modelled(seed):
+        # The scale beside a truth of zeros of its shape, each output leaf's: a leaf no rounding scale is
+        # stated for (a non-floating output's) a truth of its own dtype, which classes none.
         inputs = draw(seed)
-        with summed_as_run():
-            ran_here = jax.device_get(ran_fn(*inputs))
         with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
-            return ran_here, jax.device_get((true_fn or unrewritten(ran_fn))(*widened(inputs)))
+            truth = jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
+        structure = jax.tree.structure(truth)
+        scales = structure.flatten_up_to(scale_of(inputs, seed))
+        leaves = structure.flatten_up_to(truth)
+        filled = [np.zeros(np.shape(leaf), np.float64) if scale is None else np.asarray(scale)
+                  for leaf, scale in zip(leaves, scales, strict=True)]
+        return (structure.unflatten(filled),
+                structure.unflatten([np.zeros(np.shape(leaf), np.float64) if float_leaf(leaf) else leaf
+                                     for leaf in leaves]))
 
-    return Conditioning(scale_of, heavy_masks(map(ran_and_true, seeds)))
+    return Conditioning(scale_of, heavy_masks(map(modelled, seeds)))
 
 
 def _truth_and_terms(truth_fn, terms_fn, inputs):
