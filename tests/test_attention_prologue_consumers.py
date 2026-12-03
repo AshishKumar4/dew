@@ -10,6 +10,7 @@ import dataclasses
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import linen as nn
 from reference_error import assert_as_exact, dew_path, with_gradients
@@ -100,3 +101,22 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family,
                     draw, f"prologued {family} {implementation}", seeds=SEEDS,
                     truth_fn=with_gradients(_probed(wide)))
 
+
+@pytest.mark.parametrize("implementation", ["template", "xla"])
+def test_a_loaded_wider_norm_scale_is_taken_before_the_call(implementation):
+    """A float32 Qwen3 layer whose query norm's scale was loaded float64 at 2^130 (training keeps a loaded
+    leaf as wide as it came): the layer takes that norm itself, before the attention call, as its eager call
+    does (`RMSNorm.rows`; row 15217: narrowed to the fp32 a kernel keeps its sides at it was inf, the query
+    NaN), so its output is finite and the eager call's (the layer with nothing deferred)."""
+    layer = CausalSelfAttention(dataclasses.replace(_context(norm_eps=1e-6, scale_after_cast=True),
+                                                    dtype=jnp.float32))
+    with jax.enable_x64(new_val=True):
+        x = jax.random.normal(jax.random.key(0), (ROWS, TOKENS, WIDTH), jnp.float32)
+        params = nn.unbox(layer.init(jax.random.key(1), x))
+        scale = params["params"]["q_norm"]["scale"]
+        params["params"]["q_norm"]["scale"] = jnp.full(scale.shape, 2.0 ** 130, jnp.float64)
+        with generation.chosen(attention=implementation):
+            deferred = layer.apply(params, x)
+            eager = _probed(layer)(params, x)
+    assert bool(jnp.all(jnp.isfinite(deferred))), "the deferred call's output is finite"
+    np.testing.assert_array_equal(np.asarray(deferred), np.asarray(eager))

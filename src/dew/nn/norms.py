@@ -68,12 +68,16 @@ def normalized_in_fp32(normalize, static_argnums: tuple[int, ...] = ()):
 
 @functools.partial(normalized_in_fp32, static_argnums=(2, 3, 4, 5, 6, 7, 8))
 def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
-                        fp32_statistics: bool, activation=None, weight_first: bool = False):
+                        fp32_statistics: bool, activation=None, weight_first: bool = False,
+                        rounding: Callable = rounded_to):
     """Normalize `x` by its root mean square, then apply `scale`.
 
     The families differ on which side of the cast the weight goes, which
     `scale_after_cast` picks, and on its association, which `weight_first`
     picks (`precision.rms_weighted`). `scale` of None is the weightless norm.
+    `rounding` rounds where the reference stores a narrower tensor
+    (`precision.rounded_to`; a kernel's prologue rounds by the cast there,
+    `RowNorm`, holding no barrier).
     `fp32_statistics` of False computes the square, the mean and the
     normalization in the input's dtype. `activation` (None for none) runs
     on the result before its last cast to `dtype`, as `GroupNorm`'s does.
@@ -88,10 +92,10 @@ def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, sca
     else:
         # The reference rounds every step to the input dtype. XLA fuses the
         # chain and carries fp32 between the ops, so each rounding is explicit.
-        inverse = rounded_to(jax.lax.rsqrt(rounded_to(
-            rounded_to(jnp.mean(rounded_to(jnp.square(x), x.dtype), axis=-1, keepdims=True), x.dtype)
+        inverse = rounding(jax.lax.rsqrt(rounding(
+            rounding(jnp.mean(rounding(jnp.square(x), x.dtype), axis=-1, keepdims=True), x.dtype)
             + epsilon, x.dtype)), x.dtype)
-        normalized = functools.partial(rounded_to, dtype=x.dtype)
+        normalized = functools.partial(rounding, dtype=x.dtype)
     after_cast = weight is not None and scale_after_cast
     # The reference casts the activations, then multiplies by its weight: a
     # bf16 product for a bf16 weight, an fp32 one for an fp32 master that the
@@ -99,9 +103,9 @@ def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, sca
     # where XLA drops a narrowing cast that a widening one follows, and keeps
     # the weight's product and gradient in fp32.
     rounded = normalized if not after_cast else (
-        lambda y: rounded_to(y if normalized is None else normalized(y), dtype))
+        lambda y: rounding(y if normalized is None else normalized(y), dtype))
     y = activated(rms_weighted(x, inverse, weight=weight, rounded=rounded, weight_first=weight_first))
-    return (rounded_to(y, dtype) if after_cast else y).astype(dtype)
+    return (rounding(y, dtype) if after_cast else y).astype(dtype)
 
 
 def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
@@ -286,14 +290,11 @@ def _centered_spread(x: jax.Array) -> jax.Array:
 
 @dataclasses.dataclass(frozen=True)
 class RowNorm:
-    """An RMS norm's arithmetic on rows as plain jnp, its call's portable arithmetic (`_xla_rms_normalized`
-    with fp32 statistics, one group, no activation, the weight after the rows) with no module, kernel or
-    custom derivative of its own: what runs inside a kernel that takes the norm where it loads its operand
-    (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s `query_prologue`), which JAX
-    differentiates as written. Its statistics in at least fp32 at `epsilon`, its weight `1 + w` under
-    `scale_offset`, the normalized rows rounded to `dtype` before the weight under `scale_after_cast`, the
-    result in `dtype` (`RMSNorm.rows`). A rounding a widening follows may be held at the wider precision
-    where XLA's `xla_allow_excess_precision` drops it, as any JAX program's."""
+    """An RMS norm's arithmetic on rows as plain jnp: its call's portable arithmetic itself
+    (`_xla_rms_normalized` with fp32 statistics, one group, no activation, the weight after the rows), with
+    no module, kernel or custom derivative of its own: what runs inside a kernel that takes the norm where
+    it loads its operand (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s
+    `query_prologue`), which JAX differentiates as written (`RMSNorm.rows`)."""
 
     epsilon: float
     dtype: str
@@ -301,15 +302,14 @@ class RowNorm:
     scale_after_cast: bool
 
     def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
-        wide = x.astype(at_least_fp32(x.dtype))
-        normalized = wide * rms_statistics(wide, self.epsilon)[1]
-        if weight is None:
-            return normalized.astype(self.dtype)
-        # The offset added in the weight's own dtype, as the call's arithmetic adds it.
-        weight = (1.0 + weight if self.scale_offset else weight).astype(wide.dtype)
-        if self.scale_after_cast:
-            normalized = normalized.astype(self.dtype).astype(wide.dtype)
-        return (normalized * weight).astype(self.dtype)
+        return _xla_rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset,
+                                   self.scale_after_cast, fp32_statistics=True, rounding=_cast_through)
+
+
+def _cast_through(x: jax.Array, dtype) -> jax.Array:
+    """`x` rounded to `dtype` by the cast there and back (`RowNorm`'s rounding): the one a kernel's prologue
+    lowers, which holds no optimization barrier nor reduced precision."""
+    return x.astype(dtype).astype(x.dtype)
 
 
 class RMSNorm(nn.Module):
@@ -385,14 +385,17 @@ class RMSNorm(nn.Module):
             (width,), jnp.float32)
 
     @nn.nowrap
-    def rows(self, dtype) -> RowNorm | None:
-        """Its arithmetic on rows of `dtype` as plain jnp (`RowNorm`), its weight given apart (`weight`),
+    def rows(self, dtype, weight: jax.Array | None = None) -> RowNorm | None:
+        """Its arithmetic on rows of `dtype` as plain jnp (`RowNorm`), its `weight` (`weight`'s) given apart,
         where its call's portable arithmetic is that: statistics in fp32, one group, no activation, its
-        output in the rows' dtype (or its own `dtype`, the rows' too) rather than its weight's; None
-        elsewhere, where only its call computes it."""
+        output in the rows' dtype (or its own `dtype`, the rows' too) rather than its weight's, and a weight a
+        kernel holds as stored (no wider than the fp32 it keeps a side at, `templates.attention.kept_dtype`:
+        a loaded float64 scale of 2^130 narrowed there is inf, row 15217); None elsewhere, where only its
+        call computes it."""
         retyped = self.dtype is not None and jnp.dtype(self.dtype) != jnp.dtype(dtype)
+        wide = weight is not None and jnp.dtype(weight.dtype).itemsize > 4
         if (not self.fp32_statistics or self.groups != 1 or self.activation is not None
-                or self.weight_dtype_reads or retyped):
+                or self.weight_dtype_reads or retyped or wide):
             return None
         epsilon = float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
         return RowNorm(epsilon, jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast)
