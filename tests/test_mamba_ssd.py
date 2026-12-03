@@ -148,6 +148,14 @@ def test_the_documents_port_cases_are_as_exact_as_mamba_ssm(case):
     _port_holds_check_1(case)
 
 
+def seeded_case(name: str, stored: dict | None = None) -> tuple[tuple[int, ...], int, jnp.dtype, bool]:
+    """The seeded recording's `name` case: `(shape, chunk, dtype, documents)` as recorded in `SEEDED`
+    (`tools/mamba_ssd_reference.py`), shared across the port, template and compile-only regressions."""
+    loaded = recording(SEEDED) if stored is None else stored
+    return (tuple(int(dim) for dim in loaded[f"{name}.shape"]), int(loaded[f"{name}.chunk"]),
+            jnp.dtype(str(loaded[f"{name}.dtype"])), bool(loaded[f"{name}.documents"]))
+
+
 def _port_holds_check_1(case):
     """The port case's check 1 (`test_the_port_is_as_exact_as_mamba_ssm`)."""
     stored = recording(SEEDED)
@@ -156,13 +164,12 @@ def _port_holds_check_1(case):
         raise ValueError(f"{SEEDED} records {precision!r} for its matmuls, not 'ieee'; "
                          "regenerate it with IEEE matmuls")
     seeds = declared_seeds(SEEDED)[case]
-    chunk, dtype = int(stored[f"{case}.chunk"]), jnp.dtype(str(stored[f"{case}.dtype"]))
+    shape, chunk, dtype, documents = seeded_case(case, stored)
     if dtype == jnp.float32 and not INTERPRETED:
         # mamba_ssm recorded at IEEE products, which the interpreted port's exact ones meet; natively the port
         # takes mamba_ssm's own default, one TF32 (`fla_gdn._dot`), about 600 times an IEEE product's
         # error at these cases (row 10860, M-JS-164-gh200), a bar the port does not claim.
         pytest.skip("an fp32 case holds the port to mamba_ssm's IEEE products, an interpreted run's bar")
-    shape, documents = tuple(stored[f"{case}.shape"]), bool(stored[f"{case}.documents"])
     # The truth is Dew's float64 path, which the recorder held to mamba_ssm's float64 oracle at every seed.
     draw, reference, truth = indexed_recording(
         stored, case, seeds, inputs_of=lambda seed: mamba_ssd_draw(seed, shape, dtype, documents),
@@ -224,8 +231,7 @@ def the_template_is_as_exact_as_mamba_ssm():
     stored = recording(SEEDED)
     stored.pop(PRECISION, None)
     seeds = declared_seeds(SEEDED)[case]
-    chunk, dtype = int(stored[f"{case}.chunk"]), jnp.dtype(str(stored[f"{case}.dtype"]))
-    shape, documents = tuple(stored[f"{case}.shape"]), bool(stored[f"{case}.documents"])
+    shape, chunk, dtype, documents = seeded_case(case, stored)
     draw, reference, truth = indexed_recording(
         stored, case, seeds, inputs_of=lambda seed: mamba_ssd_draw(seed, shape, dtype, documents),
         truth_fn=jax.jit(lambda inputs: mamba_ssd_xla(inputs, chunk)))
@@ -244,8 +250,8 @@ def the_template_is_as_exact_as_mamba_ssm():
 
 def receipt_shape(name: str) -> tuple[tuple[int, ...], int]:
     """An SSD receipt's shape (tools/benchmark_recurrence.py's `SHAPES[name]`, the one statement of a
-    receipt's geometry, which tests/test_recurrence_cells.py's routes read too) as `mamba_ssd_draw` takes
-    it, `(rows, tokens, heads, head width, groups, state width)`, and its chunk."""
+    receipt's geometry) as `mamba_ssd_draw` takes it, `(rows, tokens, heads, head width, groups, state
+    width)`, and its chunk."""
     shape = load("benchmark_recurrence").SHAPES[name]
     return ((shape.batch, shape.length, shape.value_heads, shape.value_width, shape.key_heads,
              shape.key_width), shape.chunk)
@@ -392,6 +398,59 @@ def test_the_templates_ssd_training_at_the_4bs_widths_is_as_exact_as_the_ports(r
         assert_as_exact(jax.jit(on("mosaic_gpu")), jax.jit(on("pallas")), draw,
                         "Nemotron-H 4B's SSD training on the template", seeds=marked_seeds(request),
                         truth_fn=jax.jit(truth))
+
+
+def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_the_fused_score():
+    """A readout apart from its token's own write (`apart`, Mamba-3's) on the fused Lightning score gradient's
+    tiles, which keep the scores' diagonal: a write at token 0 and token 64, each a unit key and value, read
+    at 64 by a unit query, reads the first alone, so the query's gradient there is 1 and the token's own
+    key's 0, as the readout reads it, where a kept diagonal makes them 2 and 1 (row 15195)."""
+    from dew.nn.kernels.templates.recurrence import mainloop, template
+
+    x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
+    k = x.at[0, (0, 64), 0, 0].set(1.)
+    v = x.at[0, (0, 64), 0, 0].set(1.)
+    q = x.at[0, 64, 0, 0].set(1.)
+    beta = jnp.ones(v.shape[:-1], jnp.float32)
+    g = jnp.zeros_like(beta)
+    tiles = mainloop.Tiles(16, 1, chunk=64, local_scores=True)
+
+    def read(q, k):
+        out = template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1., apart=1,
+                                   tiles=tiles, decayed=False, unit_write=True)[0]
+        return out[0, 64, 0, 0].astype(jnp.float32)
+
+    with on_route('sm80'):
+        out, (dq, dk) = jax.jit(jax.value_and_grad(read, argnums=(0, 1)))(q, k)
+    np.testing.assert_array_equal(out, 1.)
+    np.testing.assert_array_equal(dq[0, 64, 0, 0], 1.)
+    np.testing.assert_array_equal(dk[0, (0, 64), 0, 0], [1., 0.])
+
+
+def test_entered_only_ssd_keeps_the_low_state_limb_for_dA():
+    """A BF16-midpoint checkpoint has a distinguishable rate derivative in its next chunk."""
+    from test_recurrence_chunk import on_route
+
+    from dew.nn.kernels.templates.recurrence import mainloop, template
+
+    x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
+    k = x.at[0, 0, 0, 0].set(1.).at[0, 1, 0, 0].set(2. ** -8)
+    v = x.at[0, :2, 0, 0].set(1.)
+    q = x.at[0, 64, 0, 0].set(1.)
+    beta = jnp.ones(x.shape[:-1], jnp.float32)
+    def read(mode, g):
+        tiles = mainloop.Tiles(16, 1, chunk=64, rate_boundary=mode)
+        return template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1.,
+                                    tiles=tiles)[0][0, 64, 0, 0].astype(jnp.float32)
+
+    with on_route('sm80'):
+        def run(mode):
+            return jax.jit(jax.value_and_grad(functools.partial(read, mode)))(jnp.zeros_like(beta))
+        normal, expected = run('both')
+        out, rate = run('entered')
+    np.testing.assert_array_equal(expected[0, 64, 0], 1. + 2. ** -8)
+    np.testing.assert_array_equal(out, normal)
+    np.testing.assert_array_equal(rate, expected)
 
 
 def test_the_port_takes_widths_padded_to_powers_of_two():
