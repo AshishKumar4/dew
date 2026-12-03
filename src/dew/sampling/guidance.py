@@ -483,9 +483,6 @@ class Autoguidance:
         return (self.model,)
 
     def walk(self, denoise: Denoiser, steps: int | jax.Array) -> Walk:
-        if "guide" not in denoise.params:
-            raise ValueError("autoguidance reads its guide's variables under `guide` in the "
-                             "denoiser's variables")
         main = replace(denoise, unconditional=None,
                        params={name: tree for name, tree in denoise.params.items() if name != "guide"})
         # The guide's calls are no policy's: they open nothing (`Denoiser.opened`).

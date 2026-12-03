@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import functools
+import logging
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -24,6 +25,8 @@ from jax._src import core
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
+_log = logging.getLogger(__name__)
+
 WIDTH = 110
 """The tree's line length (pyproject.toml's ruff), which every printed line keeps."""
 
@@ -33,7 +36,8 @@ own (a custom derivative's call is refused, its rule not a value's)."""
 
 IMPORTS = ({"functools": "import functools", "Callable": "from collections.abc import Callable"},
            {"jnp": "import jax.numpy as jnp", "np": "import numpy as np", "lax": "from jax import lax"},
-           {"_generated": "from dew.algebra import _generated", "precision": "from dew.nn import precision"})
+           {"_generated": "from dew.algebra import _generated",
+            "activations": "from dew.nn import activations", "precision": "from dew.nn import precision"})
 """The imports a printed function or a generated module may read, by the name it reads, in the tree's
 sections (the standard library's, the third parties', Dew's) and order (`imports`)."""
 
@@ -41,10 +45,21 @@ sections (the standard library's, the third parties', Dew's) and order (`imports
 def imports(text: str) -> list[str]:
     """The imports `text` reads (`IMPORTS`), each where it reads its name, a blank line between sections."""
     # A name read as a module's (`np.`) or a generic's (`Callable[`), never a keyword argument's.
-    found = [[line for name, line in section.items() if re.search(rf"(?<![\w.]){name}[.\[]", text)]
+    found = [_joined([line for name, line in section.items() if re.search(rf"(?<![\w.]){name}[.\[]", text)])
              for section in IMPORTS]
     return [line for number, lines in enumerate(section for section in found if section)
             for line in ([""] if number else []) + lines]
+
+
+def _joined(lines: list[str]) -> list[str]:
+    """`lines` with the names one module gives (`from m import a`, `from m import b`) in one import, as the
+    tree's import order writes them."""
+    joined: dict[str, list[str]] = {}
+    for line in lines:
+        module, _, name = line.partition(" import ")
+        joined.setdefault(module, []).append(name)
+    return [f"{module} import {', '.join(names)}" if module.startswith("from ") else module
+            for module, names in joined.items()]
 
 
 class Unprintable(ValueError):
@@ -116,7 +131,12 @@ class Binding:
             names += ","
         head = f"    {names} = " if names else "    "
         if isinstance(self.value, Call):
-            return wrapped(head + _callee(self.value.callee) + "(", _arguments(self.value), ")")
+            callee = _callee(self.value.callee) + "("
+            arguments = _arguments(self.value)
+            if len(self.targets) > 1 and len(head + callee) > WIDTH:
+                lhs = wrapped("    (", list(self.targets), ",")
+                return [*lhs, *wrapped("    ) = " + callee, arguments, ")")]
+            return wrapped(head + callee, arguments, ")")
         if self.constant and isinstance(self.value, Literal):
             assert isinstance(self.value.dtype, str)
             held = np.frombuffer(self.value.data, np.dtype(self.value.dtype)).reshape(self.value.shape)
@@ -196,6 +216,9 @@ class _Printer:
     pairs: dict[jcore.Var, str] = dataclasses.field(default_factory=dict)
     read: set[jcore.Var] = dataclasses.field(default_factory=set)
     dimensions: dict[int, Extent] = dataclasses.field(default_factory=dict)
+    placed: tuple[Ref, tuple] | None = None
+    """The input whose placement a broadcast to its shape takes, and that shape (`formed`'s
+    `borrow_placement`)."""
     count: int = 0
     used: bool = False
 
@@ -237,12 +260,18 @@ def source(closed: core.Jaxpr, name: str, *, compensated: bool = False,
     return text, used
 
 
-def formed(closed: core.Jaxpr, *, compensated: bool = False,
-           borrow_shapes: bool = False) -> tuple[Body, bool]:
-    """Collect bindings and their typed operands before rendering any component source."""
+def formed(closed: core.Jaxpr, *, compensated: bool = False, borrow_shapes: bool = False,
+           borrow_placement: bool = False) -> tuple[Body, bool]:
+    """Collect bindings and their typed operands before rendering any component source. With
+    `borrow_placement`, a broadcast to the shape of the first input of the largest rank takes that input's
+    placement as it runs (`_generated.placed_like`): a selection between it and the input is legal on an
+    explicit mesh, where an unplaced broadcast is replicated."""
     printer = _Printer()
     inputs = [printer.fresh("x") for _ in closed.jaxpr.invars]
     printer.names.update(zip(closed.jaxpr.invars, inputs, strict=True))
+    if borrow_placement and closed.jaxpr.invars:
+        widest = max(closed.jaxpr.invars, key=lambda var: len(_shaped(var).shape))
+        printer.placed = (Ref(printer.names[widest]), tuple(_shaped(widest).shape))
     if borrow_shapes:
         for var, arg in zip(closed.jaxpr.invars, inputs, strict=True):
             for axis, extent in enumerate(_shaped(var).shape):
@@ -306,16 +335,41 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
         if uses is not None and (transform := _eft(equation, uses.summed)) is not None:
             _compensated(printer, equation, transform)
             continue
+        if _dews_logistic(equation):
+            # Dew's one logistic, its derivative declared (`activations.logistic`), called as itself.
+            (out,), (operand,) = equation.outvars, equation.invars
+            printer.names[out] = printer.fresh()
+            printer.emit(printer.names[out], "activations.logistic", [printer.atom(operand)])
+            continue
         if getattr(lax, f"{primitive.name}_p", None) is not primitive:
             raise Unprintable(f"no plain call writes a {primitive.name} equation")
         outputs = [printer.fresh() for _ in equation.outvars]
         for var, named in zip(equation.outvars, outputs, strict=True):
             printer.names[var] = named
         operands = tuple(printer.operand(atom) for atom in equation.invars)
-        keywords = tuple((key, _layout(printer, value) if key == "shape" else _parameter(value))
+        keywords = tuple((key, _layout(printer, value) if key in _EXTENTS else _parameter(value))
                          for key, value in equation.params.items())
+        if (printer.placed is not None and primitive is lax.broadcast_in_dim_p
+                and equation.params.get("sharding") is None
+                and tuple(_shaped(equation.outvars[0]).shape) == printer.placed[1]):
+            keywords = tuple((key, Call("_generated.placed_like", (printer.placed[0],)) if key == "sharding"
+                              else value) for key, value in keywords)
         printer.lines.append(Binding(tuple(outputs), Call(Primitive(primitive), operands, keywords),
                                      unpack=primitive.multiple_results))
+
+
+def _dews_logistic(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` is Dew's one logistic as its declaration binds it (`recognize._read_as`): a form
+    the evaluator writes through it (`terms.value_of`) prints a call of it, its declared derivative kept."""
+    from dew.algebra import recognize
+
+    return (equation.primitive is jcore.primitives.custom_jvp_call_p
+            and recognize._read_as(equation) is lax.logistic_p)
+
+
+_EXTENTS = frozenset({"shape", "new_sizes"})
+"""The parameters a printed equation states extents in (a broadcast's shape, a reshape's sizes), each read
+from its declared inputs' shapes where they borrow them (`_layout`)."""
 
 
 def _layout(printer: _Printer, value) -> Operand:
@@ -470,25 +524,17 @@ def _compensated(printer: _Printer, equation: jcore.JaxprEqn, transform: str) ->
         printer.emit(pair, "_generated.added_words", [left, signed_right])
 
 
-def refused(closed: core.Jaxpr, *, compensated: bool = False) -> str | None:
-    """Why no plain call writes `closed` (`Unprintable`'s reason), compensated where asked (a compensated
-    sum returns its result strong, so a weak one's print is refused), None where it is printable."""
-    try:
-        source(closed, "printable", compensated=compensated)
-    except Unprintable as refusal:
-        return str(refusal)
-    return None
-
-
 def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None:
     """`function` over operands of `operands`' shapes as its printed text computes it (`source`, `loaded`),
     returning its outputs in their structure `tree`: what a generated module of it would compute, where a
     platform's choice takes its default branch; and that text, the program it computes. None where it is not
-    printable (`refused`)."""
+    printable (`Unprintable`)."""
     closed = jax.make_jaxpr(function)(*operands)
-    if refused(closed) is not None:
+    try:
+        text = source(closed, "reprinted")[0]
+    except Unprintable as unprintable:
+        _log.debug("not reprinted: %s", unprintable)
         return None
-    text = source(closed, "reprinted")[0]
     flat = loaded(text, "reprinted")
     return (lambda *values: jax.tree.unflatten(tree, list(flat(*values)))), text
 
@@ -496,10 +542,11 @@ def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None
 def loaded_module(text: str, name: str) -> Mapping[str, object]:
     """Compile the rendered module once, so every case runs its actual dispatch entrypoint."""
     from dew.algebra import _generated
-    from dew.nn import precision
+    from dew.nn import activations, precision
 
     namespace: dict[str, object] = {"Callable": Callable, "jax": jax, "jnp": jnp, "np": np, "lax": lax,
-                                    "precision": precision, "functools": functools, "_generated": _generated}
+                                    "precision": precision, "activations": activations,
+                                    "functools": functools, "_generated": _generated}
     exec(compile(text, f"<printed {name}>", "exec"), namespace)
     return namespace
 
