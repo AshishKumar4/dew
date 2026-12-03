@@ -1163,7 +1163,8 @@ class Hooks:
     indices, and `key`, `fn(k, k_pos, *sides)` on a key head's `[k, D]` alike, each a row's own (a row's
     reduction over its width is its own), returning the tile in its dtype, which the products take; their
     side operands a HEAD's, a QUERY's (a query prologue's) or a KEY's (a key prologue's), each `[rows, 1]`
-    there, and a WIDTH's `[1, D]` (`prologue_kinds`): a Mosaic consumer gives the last two as the tile's
+    there, a WIDTH's `[1, D]` and an OUTPUT's `[rows, D]` (`prologue_kinds`, the operand's layout, a
+    rotation's angles): a Mosaic consumer gives a row's and a width's as the tile's
     entries, `[rows, D]`, which a prologue reads alike where it broadcasts them. Its rows' indices are
     their places in the call's sequence; a position of another count (a document's own, under packed
     documents) is a QUERY's or KEY's side operand."""
@@ -1186,8 +1187,10 @@ class Hooks:
 
 def prologue_kinds(side: str) -> tuple[Kind, ...]:
     """The kinds a `side` ('query' or 'key') prologue's parameters take: a head's scalar, its rows' own (a
-    query prologue's QUERY, a key prologue's KEY) and a WIDTH's."""
-    return (Kind.HEAD, Kind.QUERY if side == "query" else Kind.KEY, Kind.WIDTH)
+    query prologue's QUERY, a key prologue's KEY), a WIDTH's, and an OUTPUT's, laid as the operand
+    `[B, T, H, D]` is, a row's width entries (a rotation's angles), its batch and head extents 1 where
+    every row or head shares them."""
+    return (Kind.HEAD, Kind.QUERY if side == "query" else Kind.KEY, Kind.WIDTH, Kind.OUTPUT)
 
 
 def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]) -> jax.Array:
@@ -1241,13 +1244,16 @@ def prologues_taken(query: jax.Array, key: jax.Array, hooks: Hooks | None
 
 def _prologue_param(param: Side, row: jax.Array, head: jax.Array) -> jax.Array:
     """A prologue's `param` as a batch row's and head's tile reads it (`prologued`): a head's scalar, its
-    rows' `[T, 1]`, a width's `[1, D]`, each from the row and head it shares (`shared_place`)."""
+    rows' `[T, 1]`, a width's `[1, D]`, a row's width entries `[T, D]` (`Kind.OUTPUT`, a rotation's angles),
+    each from the row and head it shares (`shared_place`)."""
     value = param.value
     match kind_of(param):
         case Kind.HEAD:
             return value[head]
         case Kind.WIDTH:
             return value[head if value.shape[0] > 1 else 0][None, :]
+        case Kind.OUTPUT:
+            return value[row if value.shape[0] > 1 else 0, :, head if value.shape[2] > 1 else 0]
         case _:
             row, head = shared_place(value.shape, row, head)
             return value[row, head][:, None]
