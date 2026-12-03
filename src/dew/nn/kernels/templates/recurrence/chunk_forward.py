@@ -285,17 +285,16 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
             o = unlaid(o)
         return o, final, (run.a, (run.w, run.h, run.corrected, run.stored,
                                   run.prefix if call.per_key else None))
-    if after is not None:
-        o = unlaid(o)
-        if later:
-            # The skip added and rounded as a launch with no norm rounds its output, then read by the norm.
-            o = recurrence.skip_added(o, skip, v, jnp.float32).astype(run.dtype)
-        read = o.astype(after.read_in or jnp.float32)
-        return norms.output_normed(after, read, gate, weight, out_dtype, jnp.float32), final, (
-            run.a, (run.w, run.h, run.corrected, run.stored, None))
+    # The output as a launch with no norm returns it, in its returned dtype (the raw landing apart): the
+    # skip added after the launch where it is not fused, then read by a norm that follows it in that dtype.
+    returned = jnp.dtype(jnp.float32 if wide else run.dtype)
     o = unlaid(o)
-    if fused is None and skip is not None:
-        o = recurrence.skip_added(o, skip, v, jnp.float32).astype(jnp.float32 if wide else run.dtype)
+    if later:
+        o = recurrence.skip_added(o, skip, v, jnp.float32).astype(returned)
+    if after is not None:
+        read = o.astype(after.read_in or jnp.float32)
+        return norms.output_normed(after, read, gate, weight, returned, jnp.float32), final, (
+            run.a, (run.w, run.h, run.corrected, run.stored, None))
     assert final is not None, "a forward runs its states launch"
     prefix = run.prefix if call.per_key else None
     return o, final, (run.a, (run.w, run.h, run.corrected, run.stored, prefix))
