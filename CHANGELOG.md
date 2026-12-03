@@ -69,16 +69,18 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A correctly rounded fp32 division compiles on a CPU through float64, in a fraction of its software form's
   operations and its correctly rounded results unchanged, and runs eagerly as one program rather than one
   an operation.
-- Dew requires its JAX build 0.12.2.post7, over upstream jax main of 2026-11-30 (version 0.12.2, which no JAX release
-  has yet; 0.12.1.post6 until now), with its jaxlib on Linux x86_64 and aarch64, macOS arm64 and Windows x86_64 and its
-  CUDA and PJRT plugins on Linux. Its fixes are the 0.12.1 builds' eight topics, rebased with their fixes folded in, and
+- Dew requires its JAX build 0.12.2.post8, over upstream jax main of 2026-11-30 (version 0.12.2, which no JAX release
+  has yet; 0.12.1.post6 until now), with its jaxlib 0.12.2.post7 on Linux x86_64 and aarch64, macOS arm64 and Windows
+  x86_64 and its CUDA and PJRT plugins 0.12.2.post7 on Linux (post8's native code is post7's). Its fixes are the 0.12.1 builds' eight topics, rebased with their fixes folded in, and
   four new ones: in a process driving more than one device, a command buffer's CUDA graph is created with its device
   idle; XLA:CPU's loop-fusion operand budget holds for a fusion pass that may not duplicate alone; XLA:CPU's YNNPACK
   fusion keeps a bfloat16 rounding the program states where excess precision is off; and XLA's deviceless CUB
   scratch-size estimates read tables for the CUB the build pins, on an A100, an H100 and a GH200. Two more since:
   XLA's simplifier, removing a reduce-precision that changes nothing, gives the value it passes on the checkpoint
   names the removed op carried, so a residual reduced to its own type before it is named keeps its name on a GPU;
-  and a Mosaic GPU contiguous copy at a multidimensional boundary issues bulk copies only of what lies inside it.
+  and a Mosaic GPU contiguous copy at a multidimensional boundary issues bulk copies only of what lies inside it. And
+  in post8: a nested checkpoint forwards a residual that is its own known operand, so an outer
+  `save_only_these_names` keeps that operand's checkpoint name.
 - On Linux, Dew's build of egglog is 14.0.0.post2 from Dew's package index: a repeated run of the e-graph costs
   what is new to it (a wholly added ruleset returned at once, declarations' hashes kept), Dew's attention
   derivations 4.069 s to 3.599 s of CPU a round.
