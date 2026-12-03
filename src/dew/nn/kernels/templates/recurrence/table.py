@@ -18,6 +18,18 @@ from jax.experimental import pallas as pl
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.recurrence.mainloop import Call
 
+TURN_LOAD_SCALE = 4.0
+"""Power-of-two scale carried out of a turned forked load (`Taking.before`) until each consumer applies its
+decay: scaling by `1 / 4` before rotating keeps the rotated sum and any entry write within fp32 (`<= (sqrt(2)
++ 1) / 4 * FLT_MAX`), and multiplying each chunk's decay by `4` restores the exact value without touching
+unturned calls."""
+
+
+def turn_load_scale(loads_ref, chunk):
+    """The power-of-two load scale (`TURN_LOAD_SCALE` or `1.0`) for `chunk` when `loads_ref` is given, else
+    None."""
+    return None if loads_ref is None else jnp.where(loads_ref[chunk] >= 0, TURN_LOAD_SCALE, 1.0)
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -99,23 +111,28 @@ class Memories:
     def views(self, ref, base) -> list:
         return [self.view(ref, base, i) for i in range(self.call.width // self.call.block)]
 
-    def read(self, ref, base, i):
-        """Key slice `i` of the memory at `base` of `ref`, in the walk's registers (`Family.tile_of`): a
-        walk reads a memory a slice at a time, each beside the slices it carries alone."""
-        return self.call.family.tile_of(self.view(ref, base, i))
+    def read(self, ref, base, i, by: int = 0):
+        """Key slice `i` of the memory at `base` of `ref`, shifted `by` rows, in the walk's registers
+        (`Family.tile_of`): a walk reads a memory a slice at a time, each beside the slices it carries
+        alone."""
+        return self.call.family.tile_of(self.view(ref, base, i, by))
+
+    def turn_coefficients(self, i, turning, n):
+        """Chunk `n`'s `(cos, after, before)` load-rotation coefficients `[block, 1]` for key slice `i`."""
+        call, family = self.call, self.call.family
+        span = pl.ds(self.head * call.width + i * call.block, call.block)
+        return tuple(family.rows_of(part.at[n, span])[:, None] for part in turning)
 
     def turned(self, ref, base, i, turning, n, sign: float = 1.0):
         """Key slice `i` of the memory at `base` of `ref` turned by chunk `n`'s load rotation (`turning`, its
         refs `[chunks, HV * Dk]`, `turning_rows`), back by it where `sign` is -1: each row's cosine times it
         and its partner's coefficient times the partner, read a row on or back."""
-        call, family = self.call, self.call.family
-        span = pl.ds(self.head * call.width + i * call.block, call.block)
-        rows, after, before = (family.rows_of(part.at[n, span])[:, None] for part in turning)
+        rows, after, before = self.turn_coefficients(i, turning, n)
 
         def partner(coefficient, by):
             # Selected, not multiplied, where a row has no partner: the row a step on or back may be one no
             # walk wrote yet (a slot's neighbour, a pad), whose bits are anything.
-            near = family.tile_of(self.view(ref, base, i, by))
+            near = self.read(ref, base, i, by)
             return jnp.where(coefficient != 0, sign * coefficient * near, 0.0)
 
         return rows * self.read(ref, base, i) + partner(after, 1) + partner(before, -1)
@@ -159,30 +176,37 @@ class Taking:
         given, loads, _, adds, entries = self.refs
         load = loads[n]
 
-        def read(ref, base, i):
-            # A turned call's memory turned by its document's load rotation as it is taken up.
-            if self.turning is None:
-                return self.slots.read(ref, base, i)
-            return self.slots.turned(ref, base, i, self.turning, n)
-
-        def slot(at, i):
+        def slot(at, i, by: int = 0):
             def from_given():
-                return lax.cond(at > 0, lambda: read(given, self.row * self.count + at - 1, i),
+                return lax.cond(at > 0, lambda: self.slots.read(given, self.row * self.count + at - 1, i, by),
                                 self.slots.zero)
 
             def from_stored():
-                return read(self.stored, self.row * self.held + at - self.count - 1, i)
+                return self.slots.read(self.stored, self.row * self.held + at - self.count - 1, i, by)
 
             return lax.cond(at > self.count, from_stored, from_given) if self.held else from_given()
 
-        def taken(i):
-            memory = slot(load, i)
+        inv = 1.0 if self.turning is None else 1.0 / TURN_LOAD_SCALE
+
+        def combined(i, by: int = 0):
+            memory = slot(load, i, by) * inv
             if adds is not None:
                 # The second slot a document adds to the one it enters (`Table.adds`), zero for none.
-                memory = memory + slot(adds[n], i)
-            return memory if entries is None else memory + self.slots.read(entries, n, i)
+                extra = slot(adds[n], i, by) * inv
+                if self.turning is not None:
+                    memory, extra = lax.optimization_barrier((memory, extra))
+                memory = memory + extra
+            return memory
 
-        # A slice at a time: each taken up beside the slices carried, the one it replaces dead after it.
+        def taken(i):
+            if self.turning is None:
+                memory = combined(i)
+                return memory if entries is None else memory + self.slots.read(entries, n, i)
+            # Both slot terms were scaled before adding, not after a potentially overflowing sum.
+            rows, after, before = self.slots.turn_coefficients(i, self.turning, n)
+            memory = (rows * combined(i, 0) + jnp.where(after != 0, after * combined(i, 1), 0.0)
+                      + jnp.where(before != 0, before * combined(i, -1), 0.0))
+            return memory if entries is None else memory + self.slots.read(entries, n, i) * inv
         return [lax.cond(load >= 0, functools.partial(taken, i), lambda part=part: part)
                 for i, part in enumerate(state)]
 

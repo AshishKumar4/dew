@@ -114,7 +114,6 @@ A task that loads its weights (`dew.pipeline`, `from_run`, `from_saved`) owns th
 
 `TextGeneration.quantized(Quantization(...))` returns a task that stores the language-model weights the `Quantization` matches as int8 or fp8 values with their scales. It goes through the same Qwix serving path as image tasks, needs the same `dewml[quantization]` extra, and keeps the processor, sampling policy and token budget. Weight quantization is separate from `KVCache.quantized`, which changes how the cache is stored, and `Server.from_task` can use both. On a GPU, an int8 task compiles its GEMMs on cuBLAS, because XLA's Triton fusion miscomputes some int8 dots ([Distributed training](distributed.md) has the details and the options for a program you compile yourself).
 
-<!-- not run: serves Qwen3-0.6B, which takes 7 GiB on CPU, past the docs test's 4 GiB budget -->
 ```python
 import jax.numpy as jnp
 
@@ -134,7 +133,6 @@ Weights that are already JAX arrays on devices keep their placement through Qwix
 
 On the RTX 4080, the 176M text-to-image model then holds 183 MiB of denoiser weights in place of 670 MiB. In bf16 with int8 weights and activations, its denoiser forward takes 21% less time, and its CLIP score stays within 0.002 of fp32 ([measurements](../performance.md#quantized-serving-of-the-176m-text-to-image-model-2026-09-28)). The time saved depends on the device: on an A100 the quantized forward is slower than the unquantized one, and on a TPU v6e int8 halves the fp32 forward's time but not the bf16 forward's. Qwix quantizes a grouped convolution as it does any other. The measurements kept the model's depthwise convolutions in float, because XLA:GPU (jax 0.11.2) computed quantized grouped convolutions wrongly or could not compile them, and this example leaves them out the same way:
 
-<!-- not run: loads the published 176M text-to-image model, 4.3 GiB on CPU, past the docs test's budget -->
 ```python
 import jax.numpy as jnp
 
@@ -159,7 +157,6 @@ Results hold global arrays sharded by row, including any filler rows that were a
 
 `SafetensorsBanks` and its `stream` run a decoder whose layer weights do not fit in device memory or in host RAM. The source reads a local Hugging Face safetensors checkpoint (a decoder, a media wrapper around one, or the native backbone of a decision release whose readout is stored apart) through read-only memory maps and `Pretrained.load`'s own native reader. The banked inference loop then fetches each layer when it runs, with one host read-ahead slot for the next layer, so the full decoder stack is never loaded or captured as a compiled constant.
 
-<!-- not run: needs a local gpt-oss-20b BF16 checkpoint -->
 ```python
 import jax
 import jax.numpy as jnp
@@ -219,7 +216,6 @@ A call takes `key`, either an integer seed or a JAX key; `key=n` means `jax.rand
 
 `task.sampling` holds the policy that a loaded checkpoint's `generation_config.json` declares. To change one control, replace it on that value, and the others, including the source's EOS IDs, still apply:
 
-<!-- not run: continues the Qwen3-0.6B task above, whose tokenizer lists the vocabulary stop strings need -->
 ```python
 from dataclasses import replace
 
@@ -249,7 +245,6 @@ A pixel mask has shape `[B, H, W, 1]`. Its masked-image conditions go to both gu
 
 Diffusers' `strength`, `denoising_end` and `denoising_start` each choose a partial grid in this way. `strength=s` over `steps` starts where Diffusers' `get_timesteps` starts. `denoising_end=f` on a base and `denoising_start=f` on its refiner split the grid where the model time falls below `round(T * (1 - f))`, with `T` the scheduler's `num_train_timesteps`. The base runs to that point and stops, and the refiner starts from it. `tests/test_native_diffusion.py` checks both against Diffusers' own pipelines:
 
-<!-- not run: needs an SDXL base and refiner -->
 ```python
 import dataclasses
 

@@ -38,8 +38,8 @@ from typing import NamedTuple
 
 import griffe
 
-# The scope analyzer as the checkout's tools package holds it: its launchers put the checkout root on
-# PYTHONPATH (tools/check_gates' api-pages, site/package.json), and pytest's run from the root has it there.
+# The scope analyzer as the checkout's tools package holds it: its launcher puts the checkout root on
+# PYTHONPATH (site/package.json).
 from tools import lint_scopes as scopes
 
 DEW_GROUPS: list[tuple[str, list[str]]] = [
