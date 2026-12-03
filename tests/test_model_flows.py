@@ -210,29 +210,3 @@ def test_a_truth_run_as_given_computes_in_no_prepare_and_is_held_to_float64_in_i
                             truth_fn=as_given(narrow))
 
 
-CHILD_ARM = """
-import json
-import jax
-import numpy as np
-from reference_error import ahead_arm
-from test_model_flows import CHILD_TRACED, child_scaled
-from truths_ahead import of_the_parent
-
-a = np.arange(6, dtype=np.float32)
-with of_the_parent():
-    made = ahead_arm(jax.jit(child_scaled), "a child's product")(a, a)
-print(json.dumps({"traced": len(CHILD_TRACED), "made": np.asarray(made).tolist()}))
-"""
-"""A child process's site-free arm (`test_a_child_process_prepares_and_runs_from_its_tests_store`), a function
-of this module, which its statement names (`truths_ahead.arm_role`)."""
-
-CHILD_TRACED: list[None] = []
-"""Each trace of `child_scaled` in its process."""
-
-
-def child_scaled(a, b):
-    """A child process's arm (`CHILD_ARM`), its traces counted."""
-    CHILD_TRACED.append(None)
-    return a * b + 1.0
-
-

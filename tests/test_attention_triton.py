@@ -59,13 +59,6 @@ def geometry(case: dict) -> tuple[int, int]:
     return case["shape"] if "shape" in case else core_geometry(case)
 
 
-FORWARD_TILES = tuple(attention_triton.Tiles(block_q, block_k, attention_triton.WARPS,
-                                            attention_triton.STAGES)
-                      for block_q in attention_triton.EXTENTS for block_k in attention_triton.EXTENTS)
-"""Every forward tile a derivation or a pin may run (`TritonForward.derived`, `tuning.pinned`): each of the
-extents by each."""
-
-
 PINNED = (attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(64, 32, 4, 2),
           attention_triton.Tiles(128, 64, 4, 2))
 """The configs each case runs at on the CPU, where interpreting every tile (`FORWARD_TILES`) would take
@@ -242,12 +235,6 @@ def test_the_forward_is_on_par_at_head_widths_padded_to_powers_of_two(width, val
     """The forward at each of `HEAD_WIDTHS`, on the Pallas-Triton mainloop and the plain-JAX one."""
     check(CASES["causal"], HOOKS["none"], jnp.bfloat16, PINNED[0], width=width, value_width=value_width,
           mainloop=mainloop)
-
-
-def every_config_on_a_gpu(case):
-    """Every tile a derivation or a pin may run (`FORWARD_TILES`), bf16, every hook, in one check: over
-    causal documents under a window, and over the irregular full and causal calls (`IRREGULAR`)."""
-    check_each({**CASES, **IRREGULAR}[case], HOOKS["all"], jnp.bfloat16, FORWARD_TILES, residuals=True)
 
 
 @pytest.mark.parametrize("case", IRREGULAR)

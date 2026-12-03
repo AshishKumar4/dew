@@ -102,17 +102,6 @@ ONE_TAP_SEEDS = {jnp.float32: 256, jnp.bfloat16: 256}
 """Each one-tap operand dtype's seeds, sized by `seeds_for` on armada (2026-10-20) on the whole tree."""
 
 
-def hook_id(form) -> str:
-    """A test id for a hook combination (`recurrence.Hooks`, or a form nested in it): its fields that differ
-    from their defaults, each `name=value`, so a field added or removed at its default renames no test (each
-    id the durations record holds; the whole repr renamed every id with `Hooks.floor`)."""
-    def value(given):
-        return f"{type(given).__name__}({hook_id(given)})" if dataclasses.is_dataclass(given) else str(given)
-
-    return ",".join(f"{field.name}={value(getattr(form, field.name))}" for field in dataclasses.fields(form)
-                    if field.default is dataclasses.MISSING or getattr(form, field.name) != field.default)
-
-
 def operands(hooks: recurrence.Hooks, seed: int = 0, state_dtype=jnp.float32,
              value_width: int = VALUE_WIDTH, key_width: int = KEY_WIDTH, rows: int = ROWS) -> recurrence.Step:
     """A decode token's operands for `hooks` over `rows` rows, `value_width` values and `key_width` keys a
@@ -240,14 +229,5 @@ SKIPPED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
 def skipped(skip, value):
     """The skip `D v` alone (`recurrence.skipped` over a zero output)."""
     return recurrence.skipped(SKIPPED, jnp.zeros_like(value), value, {'skip': skip}, jnp.float32)
-
-
-def forward_mode(fn):
-    """`fn`'s output and tangent under `jax.jvp`, and its tangent under `jax.linearize`, along a direction."""
-    def run(skip, value, d_skip, d_value):
-        output, tangent = jax.jvp(fn, (skip, value), (d_skip, d_value))
-        return output, tangent, jax.linearize(fn, skip, value)[1](d_skip, d_value)
-
-    return run
 
 

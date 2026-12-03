@@ -13,10 +13,6 @@ from dew.nn.kernels import generation, projections
 SEEDS = 8
 
 
-GROUP_BLOCKS = (1, 0, 2, 1)
-"""Each group's 128-row blocks: a one-block group, an empty one, two blocks, one."""
-
-
 def test_an_mxfp8_projections_training_step_is_on_par():
     """One training step through the MXFP8 recipe (`projections.mxfp8_projection`: its output and both
     gradients), the decoded arms in XLA, on par with the recipe in float64 (tests/mx_matrix.py's

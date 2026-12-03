@@ -558,17 +558,6 @@ def test_the_derived_delta_rule_chunks_hold_their_orders(per_key, taken):
     assert_derived_delta_contract(per_key, "near the least normal", taken)
 
 
-def derived_delta_cases() -> list:
-    """The derived delta rule's normal-draw parameters, a form and an order set each (`ORDER_SETS`), marked
-    from `CHECK1_SHARDS`."""
-    test = "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws"
-    cases = [(per_key, taken, f"{form}-{taken.replace(',', '').replace(' ', '-')}")
-             for per_key, form in ((False, "gated_delta"), (True, "kimi_delta")) for taken in ORDER_SETS]
-    return [pytest.param(per_key, taken, id=ident,
-                         marks=pytest.mark.check1_shards(**CHECK1_SHARDS[f"{test}[{ident}]"]))
-            for per_key, taken, ident in cases]
-
-
 def assert_derived_delta_contract(per_key: bool, edge: str, taken: str, seeds: int | None = None) -> None:
     """`dew.algebra.scan`'s chunk forms of the delta rule, its decay a scalar (the gated delta rule) or each
     key's own (Kimi's delta attention), walked over three chunks from a zero state through their custom

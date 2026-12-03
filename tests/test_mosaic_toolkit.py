@@ -1571,15 +1571,6 @@ def test_a_walk_whose_every_operand_is_a_once_stream_reads_them_at_each_step(bun
     np.testing.assert_array_equal(got, PERSISTED_STEPS * first)
 
 
-def _jaxprs(jaxpr):
-    """`jaxpr` and every program within it, at any depth."""
-    yield jaxpr
-    from jax.extend import core as jcore
-
-    for inner in jcore.subjaxprs(jaxpr):
-        yield from _jaxprs(inner)
-
-
 def _once_bundle(bundle: str):
     """`bundle`'s family, the target it is assumed on, and how its kernel is interpreted: a GPU family's by
     Mosaic GPU's interpreter, a TPU core's by Pallas's."""
