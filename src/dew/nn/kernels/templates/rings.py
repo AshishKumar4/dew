@@ -805,6 +805,13 @@ class Slots:
         first step's (`first`), within its branch."""
         return self._rings[name].acquire(self._turn)
 
+    def own(self, name: str):
+        """Stream `name`'s own slot where the walk reads it ahead, past its range's first step: the step
+        before waited for it (`following`), so it is read with no wait of its own."""
+        if name not in self._ahead:
+            raise ValueError(f"{name}'s own slot is read as `slots[{name!r}]`: the walk reads it at its step")
+        return self._rings[name].slot(self._turn)
+
     def following(self, name: str):
         """Stream `name`'s slot at the next step, which this one reads ahead of it where `more` steps follow:
         acquired here, given back by the next step."""
