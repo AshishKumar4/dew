@@ -191,8 +191,6 @@ def _tiled(operands: dict[str, jax.Array], tile: int) -> dict[str, jax.Array]:
     arrays = jnp.broadcast_arrays(*operands.values())
     common = dict(zip(operands, arrays, strict=True))
     shape = arrays[0].shape
-    if not shape:
-        raise ValueError("central-moment operands must have rank at least 1")
     length = shape[-1]
     if tile <= 0 or length <= 0 or length % tile != 0:
         raise ValueError(f"walked extent {length} must be a positive multiple of tile {tile}")
