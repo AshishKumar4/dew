@@ -1428,9 +1428,9 @@ def test_a_launch_body_is_staged_within_compile_time_evaluation():
     def body(x_ref, y_ref):
         y_ref[...] = x_ref[...] + pl.program_id(0).astype(x_ref.dtype)
 
-    call = launches.pallas_call(body, name="placed_rows",
-                                out_shape=jax.ShapeDtypeStruct((2, 8, 128), jnp.float32), grid=(2,), in_specs=[pl.BlockSpec((1, 8, 128), lambda i: (i, 0, 0))],
-                                out_specs=pl.BlockSpec((1, 8, 128), lambda i: (i, 0, 0)), interpret=True)
+    block = pl.BlockSpec((1, 8, 128), lambda i: (i, 0, 0))
+    call = launches.pallas_call(body, name="placed_rows", grid=(2,), in_specs=[block], out_specs=block,
+                                out_shape=jax.ShapeDtypeStruct((2, 8, 128), jnp.float32), interpret=True)
     with jax.ensure_compile_time_eval():
         placed = call(jnp.zeros((2, 8, 128), jnp.float32))
     np.testing.assert_array_equal(np.asarray(placed)[:, 0, 0], [0.0, 1.0])
