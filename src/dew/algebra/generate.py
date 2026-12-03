@@ -724,7 +724,7 @@ class _TangentCase:
             return False
         return True
 
-    def chosen(self, policy: str, target: str, label: str) -> tuple[error.Candidate, jcore.ClosedJaxpr]:
+    def chosen(self, policy: str, target: str, label: str) -> tuple[error.Candidate, jcore.Jaxpr]:
         """The candidate chosen for `policy` and `target`, judged beside its transpose (reverse mode's
         accuracy is the rule's too), in range strictly or, failing that, excused; and its live program."""
         from dew import algebra
