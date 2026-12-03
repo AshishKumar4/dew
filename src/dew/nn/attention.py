@@ -461,7 +461,7 @@ def triton_attention(query, key, value, causal: bool):
         implementation='triton'), query, key, value)
 
 
-def _routed(query, key, value, spans: template.KeySpans, hooks: template.Hooks, in_key: bool):
+def _on_template_route(query, key, value, spans: template.KeySpans, hooks: template.Hooks, in_key: bool):
     """`template_attention`'s call on the template's route (`attention_route.attend`), its prologues taken
     before it where no launch of it holds the query's (`attention_route.holds_prologue`), as the call's eager
     program takes them, its values then no longer the transformed keys' columns (`_key_applied`)."""
@@ -555,7 +555,7 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
             # operands its prologues give (`prologues_taken`): its rule encodes the query and keys it reads.
             query, key, hooks = template.prologues_taken(query, key, hooks)
             return attention_quantized.attend(query, key, value, spans, hooks)
-        return _routed(query, key, value, spans, hooks, in_key)
+        return _on_template_route(query, key, value, spans, hooks, in_key)
     # The GPU arms are Pallas launches, which have no partitioning rule, so each shard runs them on its own
     # rows and heads. A dropping call's draw takes each shard's global rows and heads from the query's own
     # split (`on_attention_shards`'s coordinates), so it does not depend on the mesh or on the rules of the
