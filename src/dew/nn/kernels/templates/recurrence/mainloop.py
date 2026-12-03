@@ -979,8 +979,13 @@ _ALONE = "recurrence_alone"
 def named(name: str, call: "Call | None") -> str:
     """The kernel `name` (`recurrence...`) as `call` launches it: a forward alone's `_ALONE...`
     (`Call.alone`), a prefix no other launch's name starts, as the template matches a kernel to its launch
-    (`template._owner`, the longest name it starts with)."""
-    return name.replace("recurrence", _ALONE, 1) if call is not None and call.alone else name
+    (`template._owner`, the longest name it starts with); a backward retried with the one accumulator's value
+    sum (`Call.compensated_values` false) its own `..._one_sum`, its scores' gradient another kernel than the
+    compensated backward's beside it in one program (`report.kernel_bodies`)."""
+    if call is None:
+        return name
+    name = name.replace("recurrence", _ALONE, 1) if call.alone else name
+    return name if call.compensated_values else f"{name}_one_sum"
 
 
 def ran_alone(kernel: str) -> bool:
