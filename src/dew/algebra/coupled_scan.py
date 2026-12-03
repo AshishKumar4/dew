@@ -51,6 +51,7 @@ from jax.custom_batching import custom_vmap
 
 from dew import _cache
 from dew.algebra import derive, linear_scan, program, scaled, terms
+from dew.algebra.contraction import subnormal_reader_scale
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
     _carry_type,
@@ -60,7 +61,6 @@ from dew.algebra.scan import (
     _token_types,
     _traces,
     _walked_tokens,
-    subnormal_reader_scale,
     token_terms,
 )
 from dew.nn.float_bits import exact_power2

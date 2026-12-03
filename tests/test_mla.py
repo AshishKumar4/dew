@@ -336,8 +336,7 @@ def test_a_decoder_on_the_mla_kind_runs_the_reference_block(name):
     """The kind lands the block at layers_0/self_attn with the translated
     tree's names, and there it computes what the standalone block does on
     the same weights, bit for bit, so it is on par with the reference where
-    the standalone block is (`test_mla_reproduces_the_v3_block`,
-    `test_mla_reproduces_the_v32_block`).
+    the standalone block is.
     """
     settings = CONFIG[SETTINGS[name]]
     tensors = fixture(name)

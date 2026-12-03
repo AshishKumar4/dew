@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact
 
-from dew.algebra import SATURATION, linear_scan, program, scan
+from dew.algebra import SATURATION, contraction, linear_scan, program, scan
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.precision import float32_matmul
 
@@ -2064,9 +2064,9 @@ def test_a_rank_one_subnormal_read_keeps_the_explicit_value_axis():
 
 def test_a_read_moving_its_reader_and_its_state_differentiates_its_tangent_along_one_alone():
     """A read's tangent where both its reader and its state move, its terms' products summed as one
-    contraction (`scan._joint_tangent`), differentiated along its reader alone: its state's infinite value
-    meets no zero direction of the reader's held term (the reader's own derivative, `dH`, is 1)."""
-    contract = scan._scaled_contract("j,ij->i", 1.0, None)
+    contraction (`contraction._joint_tangent`), differentiated along its reader alone: its state's infinite
+    value meets no zero direction of the reader's held term (the reader's own derivative, `dH`, is 1)."""
+    contract = contraction.scaled_contract("j,ij->i", 1.0, None)
     state = jnp.full((1, 1), jnp.inf, jnp.float32)
 
     def tangent(reader):
@@ -2079,12 +2079,12 @@ def test_a_read_moving_its_reader_and_its_state_differentiates_its_tangent_along
 
 def test_a_read_moving_its_reader_and_its_state_batches_its_directions_over_an_explicit_split():
     """The tangents of a read moving its reader and its state, batched over directions whose batch an
-    Explicit axis splits, its operands held whole: the batch stays split (`scan._joint_tangent` lays its
-    terms side by side so the held operands take the directions' split)."""
+    Explicit axis splits, its operands held whole: the batch stays split (`contraction._joint_tangent` lays
+    its terms side by side so the held operands take the directions' split)."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec, use_abstract_mesh
 
     mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
-    contract = scan._scaled_contract("j,ij->i", 1.0, None)
+    contract = contraction.scaled_contract("j,ij->i", 1.0, None)
 
     def laid(shape, *split):
         return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, PartitionSpec(*split)))
@@ -2101,12 +2101,12 @@ def test_a_read_moving_its_reader_and_its_state_batches_its_directions_over_an_e
 def test_a_read_moving_its_reader_split_apart_from_its_state_keeps_each_terms_placement():
     """The tangent of a read whose reader and state an Explicit mesh holds whole, along a reader direction
     split over its keys and a whole state direction: its two terms placed apart are taken apart
-    (`scan._joint_tangent`), each its own contraction, where laid side by side the one array needed one
+    (`contraction._joint_tangent`), each its own contraction, where laid side by side the one array needed one
     placement of both (JAX refuses to concatenate arrays placed apart)."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec, use_abstract_mesh
 
     mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
-    contract = scan._scaled_contract("j,ij->i", 1.0, None)
+    contract = contraction.scaled_contract("j,ij->i", 1.0, None)
 
     def laid(shape, *split):
         return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, PartitionSpec(*split)))

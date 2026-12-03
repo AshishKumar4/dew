@@ -31,7 +31,7 @@ import numpy as np
 from jax import lax
 from jax._src import ad_util, core as jax_core, pjit
 from jax._src.lax import control_flow
-from jax._src.pallas import mpmd, pallas_call, primitives as pallas
+from jax._src.pallas import mpmd, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.pallas.triton import core as triton_core
@@ -2139,7 +2139,7 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
     """`jaxpr` with its kernel's estimate counted (`_estimate`), the calls holding it (a custom batching
     rule's, `plgpu.kernel`'s) rewritten around it."""
     def rewritten(equation):
-        if equation.primitive in (mpmd.mpmd_map_p, pallas_call.pallas_call_p):
+        if equation.primitive in programs.NATIVE_KERNELS:
             launched = _LAUNCHED[_body(equation)] = _counted_once(equation, stated)
             work = launched.work
             return equation.replace(params={**equation.params, "cost_estimate": _estimate(work)})
