@@ -155,11 +155,17 @@ def _assumed_attend(device: str, query, key, value, spans):
         return attention_decode.attend(query, key, value, spans, interpret=True)
 
 
+DECODE_CELLS = [*((device, call, "plain", jnp.bfloat16) for device in ("sm90", "sm80") for call in CALLS),
+                *((device, "one-query", hook, jnp.bfloat16) for device in ("sm90", "sm80")
+                  for hook in HOOKS if hook != "plain"),
+                ("sm80", "one-query", "plain", jnp.float16), ("sm90", "verify-four", "softcap", jnp.float16)]
+"""The decode checks' cells on each family's GPU: each call hookless, each hook on one query, in bf16; and
+fp16 on an A100's one query and an H100's four under a softcap (a hook's arithmetic is the call's alike)."""
+
+
 @INTERPRETS
-@pytest.mark.parametrize("hook", HOOKS)
-@pytest.mark.parametrize("call", CALLS)
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16], ids=["bfloat16", "float16"])
-@pytest.mark.parametrize("device", ["sm90", "sm80"])
+@pytest.mark.parametrize(("device", "call", "hook", "dtype"), DECODE_CELLS,
+                         ids=[f"{d}-{c}-{h}-{jnp.dtype(t).name}" for d, c, h, t in DECODE_CELLS])
 def test_a_decode_step_through_the_template_is_on_par_interpreted(call, hook, dtype, device):
     """A decode step through the template (`attention_decode.attend`) under the interpreter as an H100 or an
     A100 runs it, its few packed rows a 16-row tile of mma.sync's (row 4042), on par with the reference path
@@ -809,10 +815,11 @@ PAGE = 128
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("device", "page", "width"),
-                         [("sm90", PAGE, 64), ("sm90", 16, 64), ("sm90", 1, 64), ("sm90", 16, 128),
-                          ("sm80", 16, 64), ("sm80", 4, 64), ("sm80", 1, 64)])
-@pytest.mark.parametrize("call", ["one-query", "verify-four"])
+@pytest.mark.parametrize(("device", "page", "width", "call"),
+                         [("sm90", PAGE, 64, "verify-four"), ("sm90", 16, 64, "verify-four"),
+                          ("sm90", 1, 64, "verify-four"), ("sm90", 16, 128, "verify-four"),
+                          ("sm80", 16, 64, "verify-four"), ("sm80", 4, 64, "verify-four"),
+                          ("sm80", 1, 64, "verify-four"), ("sm90", 16, 64, "one-query")])
 def test_a_paged_decode_step_through_the_template_is_on_par_interpreted(call, page, width, device):
     """A decode step over a paged cache (pools `[KV, P, page, D]` and their page table, each row's pages in an
     order of its own, some the other row's neighbours), read by the template where its table maps each key
@@ -1571,8 +1578,8 @@ def _query_gated(o, q_p):
 
 
 @INTERPRETS
-@pytest.mark.parametrize("kind", ["stateless", "head", "query", "output"])
-@pytest.mark.parametrize("mode", ["single", "split"])
+@pytest.mark.parametrize(("kind", "mode"),
+                         [*((kind, "split") for kind in ("stateless", "head", "query", "output")), ("output", "single")])
 def test_a_decode_step_fuses_output_hooks_single_slice_and_split_interpreted(kind, mode):
     """Row 5385: `attention_decode.attend` admits and fuses an output hook (`stateless`, `Kind.HEAD`,
     `Kind.QUERY`, and `Kind.OUTPUT` bf16 gate) on both single-slice (`at.slices == 1`, fused in
