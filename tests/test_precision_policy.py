@@ -1,6 +1,7 @@
 """Models' own dtype and attention fields, and the arithmetic their kernels honor."""
 
 import contextlib
+import dataclasses
 import functools
 from fractions import Fraction
 from types import SimpleNamespace
@@ -1707,24 +1708,30 @@ def test_a_gated_norms_gate_gradient_is_a_number_where_its_exp_overflows(activat
 
 
 @pytest.mark.parametrize("gate", [17.0, 20.0, -17.0])
-def test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_rounding_to_one(gate):
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_rounding_to_one(gate, forms):
     """A kernel's slope of the one logistic (`precision.activation_and_slope`, the recurrence conv's
-    backward) is the declared tangent's, `s(x) s(-x)` (`activations.logistic`'s, as JAX differentiates it),
-    bit for bit, and a number past zero at an fp32 gate of 17, where `s(x)` rounds to one and `s (1 - s)`
-    made the slope zero; silu's is `s + g s(x) s(-x)`, the product rule over it. Their values against
-    float64 are the logistic's contract's (`test_silu_holds_every_order`)."""
+    backward) is the declared tangent's (`activations.logistic`'s, as JAX differentiates it), bit for bit,
+    under either numerics: the fast forms' `s (1 - s)`, JAX's own, and under the accurate forms `s(x) s(-x)`,
+    a number past zero at an fp32 gate of 17, where `s(x)` rounds to one and `s (1 - s)` makes the slope zero
+    (the extreme range the accurate option holds, BIBLE §6); silu's is `s + g slope`, the product rule over
+    it. Their values against float64 are the logistic's contract's (`test_silu_holds_every_order`)."""
     from dew.nn.activations import logistic
     from dew.nn.precision import activation_and_slope, logistic_value
 
     value = jnp.asarray([gate], jnp.float32)
-    declared = jax.grad(lambda g: logistic(g)[0])(value)
-    _, slope = activation_and_slope(value, "sigmoid")
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
+        declared = jax.grad(lambda g: logistic(g)[0])(value)
+        _, slope = activation_and_slope(value, "sigmoid")
+        _, silu_slope = activation_and_slope(value, "silu")
     np.testing.assert_array_equal(np.asarray(slope), np.asarray(declared))
-    product = logistic_value(value) * logistic_value(-value)
-    np.testing.assert_array_equal(np.asarray(slope), np.asarray(product))
-    assert float(slope[0]) > 0
-    _, silu_slope = activation_and_slope(value, "silu")
-    np.testing.assert_array_equal(np.asarray(silu_slope), np.asarray(logistic_value(value) + value * slope))
+    sigmoid = logistic_value(value)
+    if forms == "accurate":
+        np.testing.assert_array_equal(np.asarray(slope), np.asarray(sigmoid * logistic_value(-value)))
+        assert float(slope[0]) > 0
+    else:
+        np.testing.assert_array_equal(np.asarray(slope), np.asarray(sigmoid * (1 - sigmoid)))
+    np.testing.assert_array_equal(np.asarray(silu_slope), np.asarray(sigmoid + value * slope))
 
 
 def _ones(digits: int, exponent: int) -> float:
