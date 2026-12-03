@@ -33,11 +33,12 @@ accumulator only where the epilogue's VJP reads it.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -47,6 +48,8 @@ from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
+from dew import _cache
+from dew._facts import Held
 from dew.algebra import bits
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
@@ -94,7 +97,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
-from dew.nn.precision import accumulated, at_least_fp32, stated_algorithm, twice_scaled
+from dew.nn.precision import accumulated, at_least_fp32, broadcast_summed, stated_algorithm, twice_scaled
 from dew.nn.programs import read_by
 from dew.nn.sharding import varying_like
 
@@ -238,6 +241,51 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                    kind=KernelGlue(), nested=not any(named), primal=primal))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside)
+
+
+_EPILOGUE_DECISIONS: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
+
+
+def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct,
+                   epilogue: Hook, *, out_dtype, precision: PrecisionLike = None) -> bool:
+    """Whether a launch takes `gemm(rows, matrix, epilogue=epilogue)`'s forward on the call's target, as
+    `gemm` selects it (`matrix` one `[depth, width]`): False where XLA's program runs it or a kernel the
+    call names (`generation.chosen`) refuses the hooked call (`selection.KernelRefused`: CUTLASS takes no
+    epilogue), where the caller runs the bare product and its epilogue apart. Read reporting nothing
+    (`generation.routes`' `alone`), decided once a key (`_cache.holding`, as `projections.launched`): the
+    operands' shapes and dtypes, the epilogue's function and its sides' shapes, dtypes and axes, and the
+    context a kernel is chosen in, so a layer's projections ask once for every layer of a model when their
+    epilogue's function is one."""
+    from dew.algebra.fusion import DECISIONS_HELD, choice_context
+
+    def typed(value):
+        return jax.ShapeDtypeStruct(value.shape, value.dtype)
+
+    sides = tuple(typed(side.value) for side in epilogue.sides)
+
+    def made() -> bool:
+        def traced(rows, matrix, *values):
+            stated = Hook(epilogue.fn, tuple(dataclasses.replace(side, value=value) for side, value
+                                             in zip(epilogue.sides, values, strict=True)))
+            return gemm(rows, matrix, epilogue=stated, out_dtype=out_dtype, precision=precision)
+
+        with generation.routes(alone=True) as found:
+            try:
+                jax.eval_shape(traced, typed(rows), typed(matrix), *sides)
+            except selection.KernelRefused:
+                return False
+        return any(route.choice == generation.Choice.GROUPED_MATMUL and route.kernel != 'xla'
+                   for route in found)
+
+    from dew.nn.kernels import tuning
+
+    # The epilogue by what it computes at its accumulator and sides (`tuning.program`), not its function
+    # object: each layer's own closure of one function asks once.
+    acc = jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), jnp.float32)
+    key = (typed(rows), typed(matrix), jnp.dtype(out_dtype), str(precision),
+           tuning.program(epilogue.fn, acc, *sides), tuple(side.axes for side in epilogue.sides),
+           choice_context())
+    return _cache.holding(_EPILOGUE_DECISIONS, key, made, DECISIONS_HELD)
 
 
 def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | None:
@@ -1601,6 +1649,22 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     return call, product
 
 
+def _spread_along_rows(sides: tuple, axes_of: tuple, acc: jax.Array) -> tuple:
+    """Each epilogue side as its reverse pass reads it: a floating side broadcast along the rows (its axes
+    rank-equal to the accumulator's, `None` at the rows', no `rows` among them: a bias `[1, width]`) spread
+    to the accumulator's rows at its width (`precision.broadcast_summed`), so its cotangent sums over them
+    at fp32 or wider and rounds once to the side's dtype, as `precision.biased` sums a layer's bias (float64
+    on a CPU running Dew's wide arithmetic); its values the side's own, every other side as it is."""
+    def read(side, axes):
+        if (len(axes) != acc.ndim or axes[0] is not None or 'rows' in axes
+                or not jnp.issubdtype(side.dtype, jnp.inexact)):
+            return side
+        shape = (acc.shape[0], *side.shape[1:])
+        return broadcast_summed(side, shape, tuple(range(side.ndim)), dtype=acc.dtype)
+
+    return tuple(read(side, axes) for side, axes in zip(sides, axes_of, strict=True))
+
+
 def _worked(d_accs: tuple, narrow: tuple, compute) -> tuple[tuple, tuple]:
     """Dew: each accumulator's cotangent (`_cotangents`' `d_accs`) as the products read it, and the dtype it
     works in: `compute`'s where that holds it exactly (`narrow`: a cotangent no wider, passed through), at
@@ -1674,8 +1738,10 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     accs = tuple(varying_like(each, *operands) for each in accs)
 
     def epilogued(*args):
-        # Each row's side values, whose transpose sums a groups axis's cotangents over each group's rows.
-        return kept(*args[:count], *rows(args[count:]))
+        # Each row's side values, whose transpose sums a groups axis's cotangents over each group's rows; a
+        # side broadcast along the rows (a bias, `_spread_along_rows`) read spread to every row at the
+        # accumulator's width, its cotangent summed over them by a bias's own rule.
+        return kept(*args[:count], *_spread_along_rows(rows(args[count:]), epilogue_axes, args[0]))
 
     outs, pull = jax.vjp(epilogued, *accs, *epilogue_arrays)
     pulled = pull(tuple(cotangents[at].astype(out.dtype) for at, out in zip(reached, outs, strict=True)))
