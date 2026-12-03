@@ -140,8 +140,29 @@ class Kept(NamedTuple):
 
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
-    """The fast backward's gradients (`kept_backward`'s first)."""
-    return kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)[0]
+    """The fast backward's gradients (`kept_backward`'s first). Where its scores' gradient compensates its
+    value products (`_compensates`) and a gradient is not finite, the backward again with the one
+    accumulator's value sum, behind a branch an ordinary call does not take, each element not finite its
+    retry's: a more accurate score near fp32's largest over a query read past the overflow's midpoint where
+    the one accumulator's, as float64's, rounded to the largest (row 15301's review)."""
+    out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
+    run = getattr(kept_, "run", None)
+    if run is None or not _compensates(run.call):
+        return out
+    floats = [x for x in jax.tree.leaves(out) if jnp.issubdtype(x.dtype, jnp.floating)]
+    escaped = functools.reduce(jnp.logical_or, [jnp.any(~jnp.isfinite(x)) for x in floats])
+    def again():
+        return kept_backward(q, k, v, g, beta, h0, do, dfinal, compensated_values=False, **options)[0]
+
+    retried = jax.lax.cond(escaped, again, lambda: out)
+    return jax.tree.map(lambda x, again: jnp.where(jnp.isfinite(x), x, again)
+                        if jnp.issubdtype(x.dtype, jnp.floating) else x, out, retried)
+
+
+def _compensates(call) -> bool:
+    """Whether the scores' gradient compensates its value products across the value blocks: operands in
+    fp32's parts (`_compensated_values`), as the call asks (`Call.compensated_values`)."""
+    return call.compensated_values and max(call.given.parts, call.held.parts) > 2
 
 
 def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None, firsts=None,
@@ -151,8 +172,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                   rounded: bool = False, apart: int = 0, values_gated: bool = False,
                   unit_pairs: bool = False, decay_bound: float | None = None, ranged: bool = False,
                   skip=None, forked: ForkedTable | None = None,
-                  reads=None, decayed: bool = True, unit_write: bool = False
-                  ) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
+                  reads=None, decayed: bool = True, unit_write: bool = False,
+                  compensated_values: bool = True) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
     """The fast backward of the gated delta rule, a decay a head (`forward`'s, `g` `[B, T, HV]`), in a 16-bit
     call, or of a call without it whose form it takes (`fast_backward_form`): `(dq, dk, dv, dg, dbeta, dh0,
     dskip, dentries, dreads)` for `do`, `dfinal`, fla's DAG through the algebra's backward tile functions
@@ -177,7 +198,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                    firsts=firsts, rounded=rounded, apart=apart, values_gated=values_gated,
                    unit_pairs=unit_pairs, decay_bound=decay_bound, ranged=ranged, forked=forked,
                    skipped=skip is not None, reads=reads, unit_write=unit_write)
-    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write))
+    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write,
+                                                            compensated_values=compensated_values))
     call = run.call
     rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
     laid_do = call.given.split(run.laid(zero_padded(do.astype(run.dtype), 3, columns)).reshape(rows, -1))
@@ -1717,8 +1739,7 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
 
             issuer = Issuer(call)
             # A call's value products in fp32's parts compensated across the value blocks (rows 15301, 15314).
-            value_issue = (functools.partial(_compensated_values, issuer) if max(given.parts, held.parts) > 2
-                           else None)
+            value_issue = functools.partial(_compensated_values, issuer) if _compensates(call) else None
             before: list = [None] * blocks
             for c in range(blocks):
                 span = pl.ds(first + c * pair, pair)

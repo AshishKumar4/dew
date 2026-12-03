@@ -472,6 +472,10 @@ class Call:
     local_scores: bool = False
     head_slope: bool = False
     unit_write: bool = False
+    compensated_values: bool = True
+    """Whether the scores' gradient compensates its value products across the value blocks where they take
+    fp32's parts (`mainloop_backward._compensated_values`, rows 15301, 15314); the backward's retry takes the
+    one accumulator's (`mainloop_backward.gradients`)."""
     alone: bool = False
     """Whether it is a forward no gradient follows, keeping nothing (`chunk_forward.kept_forward`'s `keeps`):
     its launches named apart (`named`), so a compile's refusal of one is the forward's alone and not a

@@ -620,6 +620,33 @@ def test_an_fp32_calls_value_blocks_summing_near_float32s_largest_stay_finite(pr
     assert abs(key_grad - exact) <= 2. ** 104, (key_grad, exact)
 
 
+
+def test_an_fp32_calls_correctly_rounded_score_against_a_query_near_float32s_largest_stays_finite():
+    """An fp32 rated call's key gradient under the accurate forms where its compensated score rounds to
+    `A + 1 ulp` and the kept query `Q = (177/128) 2^127` takes it past fp32's overflow midpoint, where the one
+    accumulator's `A`, as float64's product, rounds to fp32's largest: the backward retried with the one
+    accumulator's value sum, its key gradient the largest (row 15301's review of 91d8c2c76)."""
+    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, scale=1.0)
+    length, width, values = 64, 16, 256
+    query = np.zeros((1, length, 1, width), np.float32)
+    query[0, 1, 0, 0] = 177 / 128 * 2.0 ** 127
+    value, out_grad = (np.zeros((1, length, 1, values), np.float32) for _ in range(2))
+    for column, grad in ((0, 12_132_675 * 2. ** -23), (64, 9 * 2. ** -28), (128, 9 * 2. ** -28)):
+        out_grad[0, 1, 0, column] = grad
+        value[0, 0, 0, column] = 1.0
+    given = Chunk(jnp.asarray(query), jnp.zeros((1, length, 1, width), jnp.float32), jnp.asarray(value),
+                  beta=jnp.ones((1, length, 1), jnp.float32), rate=jnp.zeros((1,), jnp.float32),
+                  skip=jnp.zeros((1,), jnp.float32), state=jnp.zeros((1, 1, width, values), jnp.float32))
+
+    def read(key):
+        out, _ = chunk_on('mosaic_gpu', hooks, dataclasses.replace(given, key=key))
+        return jnp.sum(out * jnp.asarray(out_grad))
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+        key_grad = float(jax.jit(jax.grad(read))(given.key)[0, 0, 0, 0])
+    assert key_grad == LARGEST, key_grad
+
+
 @pytest.mark.parametrize('scaled', [False, True], ids=['unit', 'scaled'])
 @pytest.mark.parametrize('products', [
     [(0, 2. ** -30, 1.), (64, 1 + 2. ** -15, 1 - 2. ** -15), (128, -1., 1.)],
