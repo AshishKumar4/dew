@@ -380,11 +380,15 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
     wide = x.astype(at_least_fp32(x.dtype))
     count = cos.shape[-1]
     start = 0 if span == 'leading' else wide.shape[-1] - 2 * count
-    lead, turned, tail = wide[..., :start], wide[..., start:start + 2 * count], wide[..., start + 2 * count:]
+    lead, tail = wide[..., :start], wide[..., start + 2 * count:]
     if pairs == 'half':
-        first, second = turned[..., :count], turned[..., count:]
-        rotated = [first * cos - second * sin, second * cos + first * sin]
+        # Each half sliced from the row itself and the cosine's products formed before the sine is read: a
+        # kernel's prologue holds fewer tiles at once (`attention_mosaic_registers.prologue_registers`).
+        first, second = wide[..., start:start + count], wide[..., start + count:start + 2 * count]
+        first_cos, second_cos = first * cos, second * cos
+        rotated = [first_cos - second * sin, second_cos + first * sin]
     else:
+        turned = wide[..., start:start + 2 * count]
         split = turned.reshape(*turned.shape[:-1], count, 2)
         first, second = split[..., 0], split[..., 1]
         rotated = [jnp.stack([first * cos - second * sin, second * cos + first * sin],
@@ -403,10 +407,10 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
     `Kind.WIDTH` side) where given, then rotated as `rotate` rotates it (its halves, its `span`, `scale`
     inside the rotation), then times `after` in the operand's dtype where given (a latent attention's
     YaRN scale on its rotated query), at the angles `cos` and `sin` (`[S, P]` or `[B, S, P]`, one a pair,
-    a sequence of one broadcast over the call's `tokens`), its sides `[B or 1, tokens, 1, width]`
-    (`Kind.OUTPUT`, the angles in their first `P` entries and zeros past them, a row's every head reading
-    its own row's). Plain jnp, so a kernel taking it where it loads its operand runs it as written and JAX
-    differentiates it."""
+    a sequence of one broadcast over the call's `tokens`), its sides `[B or 1, tokens, 1, P]` (`Kind.OUTPUT`,
+    the angles at their own `P` columns, which a kernel holds beside its row tile, not padded to the head's
+    width; a row's every head reading its own row's). Plain jnp, so a kernel taking it where it loads its
+    operand runs it as written and JAX differentiates it."""
     from .kernels.templates.attention import Kind
     from .kernels.templates.hooks import Hook, Side
 
@@ -414,9 +418,7 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
 
     def side(table: jax.Array) -> Side:
         rows = table if table.ndim == 3 else table[None]
-        rows = jnp.broadcast_to(rows, (rows.shape[0], tokens, count))
-        padded = jnp.pad(rows, ((0, 0), (0, 0), (0, width - count)))
-        return Side(padded[:, :, None, :], Kind.OUTPUT)
+        return Side(jnp.broadcast_to(rows, (rows.shape[0], tokens, count))[:, :, None, :], Kind.OUTPUT)
 
     weights = () if norm is None or weight is None else (Side(weight[None, :], Kind.WIDTH),)
     return Hook(_RotatedRows(norm, bool(weights), count, span, scale, after),

@@ -129,3 +129,20 @@ test('the registry prepares the deploy\'s pinned commit over the last deploy\'s 
 		await worker.dispose();
 	}
 });
+
+test('the operator\'s session request passes no visitor challenge, and a visitor\'s is still checked', async () => {
+	// Turnstile's test-key answers refused, as production's Worker refuses them: no visitor passes.
+	const worker = await started({ TURNSTILE_TEST_KEYS: 'refuse' });
+	try {
+		const ask = (headers) => worker.dispatchFetch('https://live/v1/sessions', {
+			method: 'POST', body: JSON.stringify({}),
+			headers: { Origin: ORIGIN, 'CF-Connecting-IP': '203.0.113.9', 'Content-Type': 'application/json', ...headers },
+		});
+		const visitor = await ask({});
+		assert.deepEqual([visitor.status, (await visitor.json()).error], [400, 'turnstile']);
+		const operator = await ask({ Authorization: 'Bearer operator' });
+		assert.notEqual((await operator.json()).error, 'turnstile');
+	} finally {
+		await worker.dispose();
+	}
+});

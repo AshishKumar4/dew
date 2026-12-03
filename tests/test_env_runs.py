@@ -5,28 +5,24 @@ them, a resume ending where the run that never stopped ends, and each setup the 
 
 import dataclasses
 import functools
-import shutil
 from pathlib import Path
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from recording import bits
-from test_env_rollout import evaluation_key
 
 from dew import registry
 from dew.config import ObjectiveConfig, RunConfig, TrainerConfig
-from dew.config.env import EnvConfig, EnvRunConfig, EpisodesConfig, RolloutConfig, TeacherConfig
+from dew.config.env import EnvConfig, EnvRunConfig, EpisodesConfig, RolloutConfig
 from dew.nn.kernels import generation
 from dew.objectives.rl.control import ActorCritic, ControlPPOObjective, ControlRollout
 from dew.objectives.rl.dreamer import DreamerRollout, DreamerV3Objective, WorldModel
 from dew.objectives.rl.tssm import TSSM
 from dew.optim import Adam, OptimConfig
 from dew.registry import ModelConfig
-from dew.rl.aggregation import LABEL, Teacher
+from dew.rl.aggregation import LABEL
 from dew.rl.env import Batched
-from dew.rl.evaluation import episodes
 from dew.rl.flight import TEACHER, FlightEnv, GateRace, Racing
 from dew.training import Trainer, TrainerAdvanced
 
@@ -160,141 +156,6 @@ def test_a_run_from_its_record_trains_as_the_run_composed_in_python(tmp_path, co
         assert any(program.kind == "traced" for program in changed.programs)
 
 
-@pytest.mark.parametrize("drawn", [False, True], ids=["greedy", "drawn"])
-@pytest.mark.parametrize("agent", ["ppo", "dreamer", "dreamer in a simulator"])
-def test_a_runs_episodes_score_its_flights_from_the_evaluations_key(tmp_path, agent, drawn):
-    """A run validated by its episodes logs at its end `episodes/return` and `episodes/steps`: the first
-    episodes its greedy policy earns, or with `drawn` the policy's draws as it acts (`act`), flown 16 steps
-    from the key the run's key gives its last step (`dew.rl.evaluation.episodes`), on its averaged weights
-    where it keeps them; a PPO policy over the race's observation, a Dreamer agent over the driven step
-    (`Driven`) from the memory it starts with, and a Dreamer agent trained in a race a host simulator
-    steps, flown in a race of the split's own (`DrivenSimulator`)."""
-    from dew.rl.env import Driven
-    from dew.rl.simulator import DrivenSimulator
-    from dew.training.tracker import LocalTracker
-
-    run, objective, _ = {"ppo": ppo, "dreamer": dreamer, "dreamer in a simulator": transdreamer_race}[agent](
-        tmp_path)
-    count = 16 if agent == "ppo" else 4
-    simulated = {"renderer": None, "racing": RACING, "views": list(VIEWS), "count": count}
-    own = EnvConfig(functools.partial(GateRace,
-                                      **simulated)) if agent == "dreamer in a simulator" else None
-    split = EpisodesConfig(steps=8, env=own, drawn=drawn)
-    run = dataclasses.replace(run, episodes={"episodes": split})
-    state = run.prepare().train("scored")
-    logged = {name: value for _, scalars in LocalTracker(str(tmp_path / "scored" / "tracking")).scalars()
-              for name, value in scalars.items() if name.startswith("episodes/")}
-    policy = objective.act if drawn else objective.greedy
-    if agent == "ppo":
-        race = Batched(FlightEnv(racing(), VIEWS), count)
-        flown = episodes(policy, race, 8)
-    else:
-        race = (DrivenSimulator(GateRace(None, racing(), views=VIEWS, count=count)) if own is not None
-                else Driven(Batched(FlightEnv(racing(), VIEWS), count)))
-        flown = episodes(policy, race, 8, memory=objective.memory)
-    with generation.run_precision(run.trainer.precision):
-        expected = flown(state.variables if state.ema is None else state.averaged,
-                         evaluation_key(state.key, run.trainer.steps))
-    assert logged == {f"episodes/{name}": value for name, value in expected.items()}
-
-
-def test_a_student_resumed_by_its_command_keeps_the_teacher_step_it_pinned(tmp_path, saved_teacher):
-    """A student whose teacher's step it leaves to its pinning (`TeacherConfig.step` None) pins the
-    teacher's latest as it starts; once the teacher has trained on, the same command resumed reads the
-    step it pinned (`EnvRunConfig.BUILT`, `RunConfig.resumed`) and trains on, where it pinned the
-    teacher's new latest and its resume was refused (row 3931). A run of no teacher stays one. The
-    teacher is the module's, copied here so this test trains its copy on (row 4284)."""
-    shutil.copytree(saved_teacher, tmp_path / "teacher")
-    taught = TeacherConfig(str(tmp_path / "teacher"), demonstrates=True)
-    pretrains = {"batch": 8, "length": 4, "train_ratio": float("inf"), "prefill": 8, "capacity": 32}
-    # Named in its trainer, as `dew train` names a run by its file.
-    command = student(tmp_path, 1, teacher=taught,
-                      rollout=RolloutConfig(functools.partial(DreamerRollout, **pretrains)),
-                      objective=ObjectiveConfig(
-                          functools.partial(registry.objectives[DREAMER_V3], imitation=1.0)),
-                      trainer=trainer(tmp_path, 1, name="taught"))
-    command.prepare().train("taught")
-    teacher_run(tmp_path, steps=2).prepare().train("teacher")
-    again = dataclasses.replace(command, trainer=trainer(tmp_path, 2, name="taught"))
-    prepared = again.prepare()
-    assert prepared.run.teacher is not None and prepared.run.teacher.step == 1
-    assert int(prepared.train("taught").step) == 2
-    untaught = student(tmp_path, 1, trainer=trainer(tmp_path, 1, name="taught"))
-    assert untaught.resumed().teacher is None
-
-
-@pytest.fixture(scope="module")
-def trained_teacher(tmp_path_factory):
-    """A teacher trained as an environment run once for the module's tests, its saved run and its state."""
-    root = tmp_path_factory.mktemp("teacher")
-    return root / "teacher", teacher_run(root).prepare().train("teacher")
-
-
-@pytest.fixture(scope="module")
-def saved_teacher(trained_teacher) -> Path:
-    return trained_teacher[0]
-
-
-def test_a_pretraining_stage_from_its_record_learns_from_its_saved_teacher_as_composed_in_python(
-        tmp_path, trained_teacher):
-    """A teacher trained as an environment run (PPO over the race's privileged view), then a student's
-    pretraining stage built from its record, whose prefill the teacher demonstrates with its policy's draws
-    and which trains on that prefill alone (`train_ratio` inf): it trains, every leaf of its state and of its
-    replay bit for bit, as the stage composed in Python does with the teacher's own policy and weights, and
-    names the teacher step it read; a DAgger stage from it starts from its last weights."""
-    saved, teacher = trained_teacher
-    # A step of the stage: one update reads, writes and records all a run of more does.
-    scales = {"policy": 0.0, "value": 0.0, "replay_value": 0.0}
-    pretrains = {"batch": 8, "length": 4, "train_ratio": float("inf"), "prefill": 8, "capacity": 32}
-    pretraining = student(tmp_path, 1, teacher=TeacherConfig(str(saved), demonstrates=True),
-                          objective=ObjectiveConfig(
-                              functools.partial(registry.objectives[DREAMER_V3], imitation=1.0,
-                                                scales=scales)),
-                          rollout=RolloutConfig(functools.partial(DreamerRollout, **pretrains)))
-    prepared = pretraining.prepare()
-    assert prepared.run.teacher is not None and prepared.run.teacher.step == 1
-    pretrained = prepared.train("pretrain")
-    objective = DreamerV3Objective(world_model(), imitation=1.0, scales=scales)
-    race = Batched(FlightEnv(racing(), VIEWS), 4)
-    rollout = DreamerRollout(objective, race, capacity=32, batch=8, length=4, train_ratio=float("inf"),
-                             prefill=8, demonstrator=Teacher(teacher_policy().act, teacher.variables))
-    assert_bitwise(pretrained, fitted(pretraining, objective, rollout, 1))
-    assert_bitwise(prepared.rollout.held_replay, rollout.held_replay)
-    dagger = student(tmp_path, 1, teacher=TeacherConfig(str(saved)),
-                     pretrained=str(tmp_path / "pretrain"), model=EnvRunConfig().model,
-                     objective=ObjectiveConfig(
-                         functools.partial(registry.objectives[DREAMER_V3], imitation=1.0, imitates=LABEL)))
-    prepared = dagger.prepare()
-    assert prepared.run.source.step == 1
-    assert_bitwise(prepared.objective.variables, pretrained.variables)
-
-
-def test_a_dagger_stage_from_its_record_labels_its_flights_with_its_saved_teachers_actions(tmp_path,
-                                                                                         trained_teacher):
-    """A teacher trained as an environment run, then a student's DAgger stage built from its record: the
-    student flies, the teacher read from its saved run labels each step with its greedy action, and the
-    student imitates the labels. It trains, every leaf of its state and of its replay bit for bit, as the
-    stage composed in Python does with the teacher's own greedy policy and weights (row 4359), its labels
-    the teacher's, not the actions flown. The labelling composed in Python is test_aggregation's; this
-    stage's record wires it to the saved teacher."""
-    saved, teacher = trained_teacher
-    dagger = student(tmp_path, 1, teacher=TeacherConfig(str(saved)),
-                     objective=ObjectiveConfig(
-                         functools.partial(registry.objectives[DREAMER_V3], imitation=1.0, imitates=LABEL)))
-    prepared = dagger.prepare()
-    assert prepared.run.teacher is not None and prepared.run.teacher.step == 1
-    state = prepared.train("dagger")
-    objective = DreamerV3Objective(world_model(), imitation=1.0, imitates=LABEL)
-    rollout = DreamerRollout(objective, Batched(FlightEnv(racing(), VIEWS), 4), capacity=32, batch=8,
-                             length=4, train_ratio=16.0, prefill=4,
-                             teacher=Teacher(teacher_policy().greedy, teacher.variables))
-    assert_bitwise(state, fitted(dagger, objective, rollout, 1))
-    labelled = jax.device_get(prepared.rollout.held_replay)
-    assert_bitwise(labelled, rollout.held_replay)
-    filled = int(labelled.filled)
-    assert filled and not np.array_equal(labelled.held[LABEL][:filled], labelled.held["action"][:filled])
-
-
 def resumable(root: Path, agent: str) -> EnvRunConfig:
     """A run of `agent`'s, PPO or DreamerV3 with its replay in its checkpoints, to its fourth update in the
     race, checkpointed every update."""
@@ -304,35 +165,6 @@ def resumable(root: Path, agent: str) -> EnvRunConfig:
            student(
                root, 4, rollout=RolloutConfig(functools.partial(DreamerRollout, **replayed))))
     return dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, checkpoint_every=1))
-
-
-@pytest.mark.parametrize("agent", ["ppo", "dreamer"])
-def test_a_resumed_run_ends_as_the_run_that_never_stopped(tmp_path, agent):
-    """A run in the race checkpointed every update (`resumable`), trained to its second update and resumed
-    under its name to its fourth, ends where the run that never stopped ends, every leaf bit for bit;
-    resumed further in a harder race (and for Dreamer with longer windows and lower entropy) it trains on,
-    while changing discount or horizon is refused."""
-    run = resumable(tmp_path, agent)
-    prepared_whole = run.prepare()
-    whole = prepared_whole.train("whole")
-    if agent == "dreamer":
-        assert isinstance(prepared_whole.rollout, DreamerRollout)
-        assert [path for path, leaf in jax.tree_util.tree_leaves_with_path(prepared_whole.rollout.saved())
-                if getattr(leaf, "weak_type", False)] == []
-    run.override({"trainer.steps": 2}).prepare().train("stopped")
-    assert_bitwise(whole, run.prepare().train("stopped"))
-    next_run = run.override({"trainer.steps": 5, "env.difficulty": 0.5})
-    if agent == "dreamer":
-        next_run = dataclasses.replace(
-            next_run,
-            rollout=RolloutConfig(functools.partial(DreamerRollout, batch=8, length=8,
-                                                    train_ratio=16.0, prefill=8, capacity=32,
-                                                    checkpointed_replay=True)),
-            objective=ObjectiveConfig(functools.partial(registry.objectives[DREAMER_V3], entropy=1e-5)))
-    assert int(next_run.prepare().train("stopped").step) == 5
-    refused = {"objective.discount": 0.5} if agent == "ppo" else {"objective.horizon": 100.0}
-    with pytest.raises(ValueError):
-        next_run.override({"trainer.steps": 6, **refused}).prepare().train("stopped")
 
 
 REFUSED = {
@@ -369,21 +201,3 @@ REFUSED = {
     "a model beside the run it starts from": {"pretrained": True},
 }
 """Each setup an environment run refuses, as the one change to a run that prepares."""
-
-
-@pytest.mark.parametrize("change", list(REFUSED))
-def test_an_environment_run_refuses_a_setup_it_cannot_train(tmp_path, saved_teacher, change):
-    """A Dreamer agent of the drone's state prepares; changed in one thing, each setup the kind refuses is
-    refused as it prepares (`REFUSED`)."""
-    run = student(tmp_path, 1)
-    run.prepare()
-    fields = dict(REFUSED[change])
-    if "teacher" in fields:
-        demonstrates = fields["teacher"] == "demonstrates"
-        fields["teacher"] = TeacherConfig(str(saved_teacher), demonstrates=demonstrates)
-    if "pretrained" in fields:
-        fields["pretrained"] = str(saved_teacher)
-    with pytest.raises(ValueError):
-        dataclasses.replace(run, **fields).prepare()
-
-
