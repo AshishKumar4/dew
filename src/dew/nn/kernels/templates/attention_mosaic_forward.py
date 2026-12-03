@@ -1277,10 +1277,11 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
 
 
 def _staged_prologue(mod: Callable, tile: jax.Array, params: list):
-    """A query prologue `mod`'s program at `tile`'s and `params`' shapes, its dead equations dropped
-    (`dce_jaxpr`), and whether it reads its rows' positions (its second operand)."""
-    closed = jax.make_jaxpr(mod)(jax.ShapeDtypeStruct(tile.shape, tile.dtype),
-                                 jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *params)
+    """A query prologue `mod`'s program at `params`' shapes, flat (a load where `peak_hook_tiles` prices it),
+    its dead equations dropped (`dce_jaxpr`), and whether it reads its rows' positions (its operand 2)."""
+    with jax.disable_jit():
+        closed = jax.make_jaxpr(mod)(jax.ShapeDtypeStruct(tile.shape, tile.dtype),
+                                     jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *params)
     body, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)
     _, used = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True)
     return closed.replace(jaxpr=body), used[1]
