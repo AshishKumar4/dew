@@ -7,6 +7,8 @@ The last batch is filled out to the batch's rows with repeats that
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -16,7 +18,6 @@ from model_support import attending
 from objective_cases import cases
 from objective_data import corpus_windows
 from reference_error import assert_computes_the_oracle, chain_roundings
-from test_guidance_distillation import FIXTURES
 
 from dew import Evaluation
 from dew.batch import VALID_ROWS, padded_rows
@@ -30,7 +31,7 @@ from dew.registry import objectives
 
 ROWS = 8
 """A batch's rows: one per device of the lane's eight."""
-TOKEN_ACCURACY = FIXTURES / "token_accuracy"
+TOKEN_ACCURACY = Path(__file__).resolve().parent / "fixtures" / "token_accuracy"
 """TRL's token-accuracy references (`tools/token_accuracy_reference.py`)."""
 RECORDS = 9
 """The split: a batch and one record, so on two processes one share runs out

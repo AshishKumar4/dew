@@ -7,6 +7,7 @@ past the fold's reach, and the builders' inverse (`unpacked` of `packed`) and th
 covering each row's keys.
 """
 
+
 import functools
 import itertools
 import math
@@ -34,14 +35,22 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 KEYS = 256
+
+
 SEEDS = 8
+
+
 CALLS = {
     "one-query": (1, 8, 2),
     "verify-four": (4, 8, 2),
     "mha": (1, 4, 4),
 }
 """Decode steps by query positions, query heads and key heads (grouped 4 over 1 and 2, and not)."""
+
+
 HOOKS = ("plain", "sinks", "softcap")
+
+
 LENGTHS, STARTS = (200, 37), (0, 16)
 """Two rows' keys: the first from 0 to 200, the second from 16 to 37, a window's."""
 
@@ -558,5 +567,3 @@ def test_softcap_and_windowed_decode_compile_spill_free(generation_name, case):
     with generation.assumed(generation_name):
         found = compile_mosaic_kernels([KernelCase(case, lambda: (call, operands))], generation_name)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
-
-

@@ -16,7 +16,7 @@ from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_mosaic_certified
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
@@ -286,9 +286,9 @@ def compiled_spill_free(generation_name: str, shape: tuple[int, int, int, int], 
 @pytest.mark.parametrize(("dtype", "side"), [(jnp.bfloat16, "key"), (jnp.bfloat16, "both"),
                                              (jnp.float32, "both")], ids=["key", "both", "fp32"])
 def test_the_certify_form_takes_its_prologues_as_the_forward_does_interpreted(dtype, side):
-    """The forward's certify form (`attention_mosaic.certified`) under a key prologue alone, and beside a
-    query prologue, interpreted on a Hopper's tiles: its output on par with the reference's under the same
-    prologues (check 1), its operands taken under them as the forward takes them (`key_prologue_taken`,
+    """The forward's certify form (`attention_mosaic_certified.certified`) under a key prologue alone, and
+    beside a query prologue, interpreted on a Hopper's tiles: its output on par with the reference's under the
+    same prologues (check 1), its operands taken under them as the forward takes them (`key_prologue_taken`,
     `_forward_call`); an fp32 call, whose launch takes its operands as 16-bit parts and its query prologue
     before them, refused by the certify form, which walks 16-bit operands alone (`certified_walk`), not run
     over another call's parts."""
@@ -302,8 +302,9 @@ def test_the_certify_form_takes_its_prologues_as_the_forward_does_interpreted(dt
     def ours(query, key, value, query_weight, key_weight):
         # The certify form's own refusal of fp32, at the precision the Mosaic parts take (`MosaicForward`).
         with generation.assumed("sm90"), jax.default_matmul_precision("default"):
-            _, (out, _, _) = attention_mosaic.certified(query, key, value, spans,
-                                                        given(query_weight, key_weight), interpret=True)
+            _, (out, _, _) = attention_mosaic_certified.certified(query, key, value, spans,
+                                                                  given(query_weight, key_weight),
+                                                                  interpret=True)
         return out
 
     def reference(query, key, value, query_weight, key_weight):
