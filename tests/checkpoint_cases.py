@@ -100,8 +100,8 @@ experts (two routers), each linear mixer (Kimi's delta attention, Mamba 2, a gat
 convolutions), a multimodal wrapper of each tower, a bidirectional encoder, a masked diffusion LM and a looped
 stack."""
 
-WITNESSED = [name for name in PATHS if name in WITNESSES]
-"""`WITNESSES` among the paths the checkpoints declare."""
+WITNESSED = sorted(WITNESSES)
+"""`WITNESSES` in name order, each a checkpoint of `PATHS`' (a fixture gone fails its load, not the case)."""
 
 
 @functools.cache
