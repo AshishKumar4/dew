@@ -258,6 +258,10 @@ def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | j
     epilogue's function is one."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
+    if epilogue.fn is None:
+        raise ValueError("takes_epilogue asks of an epilogue; NO_HOOK given")
+    function = epilogue.fn
+
     def typed(value):
         return jax.ShapeDtypeStruct(value.shape, value.dtype)
 
@@ -265,7 +269,7 @@ def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | j
 
     def made() -> bool:
         def traced(rows, matrix, *values):
-            stated = Hook(epilogue.fn, tuple(dataclasses.replace(side, value=value) for side, value
+            stated = Hook(function, tuple(dataclasses.replace(side, value=value) for side, value
                                              in zip(epilogue.sides, values, strict=True)))
             return gemm(rows, matrix, epilogue=stated, out_dtype=out_dtype, precision=precision)
 
@@ -283,7 +287,7 @@ def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | j
     # object: each layer's own closure of one function asks once.
     acc = jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), jnp.float32)
     key = (typed(rows), typed(matrix), jnp.dtype(out_dtype), str(precision),
-           tuning.program(epilogue.fn, acc, *sides), tuple(side.axes for side in epilogue.sides),
+           tuning.program(function, acc, *sides), tuple(side.axes for side in epilogue.sides),
            choice_context())
     return _cache.holding(_EPILOGUE_DECISIONS, key, made, DECISIONS_HELD)
 

@@ -241,8 +241,6 @@ def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = T
     """Symmetric/Hermitian Gram product `x @ x^H` (`transpose=False`, `[..., m, k] -> [..., m, m]`) or
     `x^H @ x` (`transpose=True`, `[..., k, m] -> [..., m, m]`): upper-triangle Mosaic SYRK + mirror when
     selected on real 16-bit inputs, else XLA at `precision` (rows 11941, 11981)."""
-    if x.ndim < 2:
-        raise ValueError(f"symmetric_gram expects at least 2D input, got {x.shape}")
     out = x.dtype if out_dtype is None else jnp.dtype(out_dtype)
     if not _syrk_select(x, transpose=transpose, precision=precision, out_dtype=out,
                         interpret_on_cpu=interpret_on_cpu):
