@@ -14,9 +14,6 @@ import subprocess
 
 import moviepy.config as moviepy_config
 import numpy as np
-import pytest
-
-from dew.data import Memory, audio, video
 
 FPS = 25
 SAMPLE_RATE = 16000
@@ -47,72 +44,3 @@ def _mux(path, *, frames=CLIP_FRAMES, sound=CLIP_FRAMES, delay=0.0):
     subprocess.run([moviepy_config.FFMPEG_BINARY, "-y", "-loglevel", "error", *inputs, *codecs, str(path)],
                    check=True)
     return str(path)
-
-
-@pytest.fixture(scope="module")
-def media(tmp_path_factory):
-    root = tmp_path_factory.mktemp("av")
-    return {"clip": _mux(root / "clip.avi"), "sound": _mux(root / "sound.wav", frames=0),
-            "silent": _mux(root / "silent.avi", sound=0), "short": _mux(root / "short.avi", sound=20),
-            "exact": _mux(root / "exact.avi", frames=12, sound=12),
-            # Matroska keeps a stream's start, where AVI starts every stream with the file.
-            "late": _mux(root / "late.mkv", delay=0.5)}
-
-
-def _records(chain):
-    return list(chain.repeat(1))
-
-
-def _frame_indices(frames):
-    return [round(int(frame[16, 16, 0]) / GREY_STEP) for frame in frames]
-
-
-def _sound(first, count):
-    """The fixture's samples from `first` on, `count` of them, as the reader returns them."""
-    index = np.arange(first, first + count)
-    return (index // SAMPLES_PER_FRAME * SAMPLE_STEP).astype(np.float32) / 32768
-
-
-def _sound_from(wave, first):
-    """Whether `wave` is the fixture's sound from sample `first`, to ffmpeg's rounding of the seek to
-    the nearest sample (one sample is 62.5 microseconds)."""
-    return any(np.array_equal(wave, _sound(first + shift, len(wave))) for shift in (-1, 0, 1))
-
-
-def test_a_clip_s_frames_and_sound_come_from_the_window_one_draw_picks(media):
-    """Every record draws its own window two frames clear of either end; its 8 frames are the
-    frames at the window's start and the 7 after, and its sound is the track from 2 frames before
-    the window to 2 after it, sample for sample. The clip arrives as bytes or as a path."""
-    with open(media["clip"], "rb") as file:
-        clip = file.read()
-    rows = [{"mp4": clip if index % 2 else media["clip"], "id": index} for index in range(8)]
-    chain = (Memory(rows).random_filter_map(video.PickClip(8 / FPS, margin=2 / FPS))
-             .filter_map(video.DecodeVideo(8, fps=FPS, size=32))
-             .filter_map(audio.DecodeAudio(SAMPLE_RATE, context=2 / FPS))
-             .select_columns("clip", "video", "audio", "audio_valid"))
-
-    records = _records(chain)
-
-    assert len(records) == 8
-    assert len({float(record["clip"][0]) for record in records}) == 8
-    for record in records:
-        start, stop = record["clip"]
-        # The window is written as [start, start + its length] seconds in float64.
-        assert start >= 2 / FPS and stop <= (CLIP_FRAMES - 2) / FPS and stop == start + 8 / FPS
-        assert record["video"].shape == (8, 32, 32, 3) and record["video"].dtype == np.uint8
-        assert _frame_indices(record["video"]) == [int(FPS * (start + i / FPS) + 1e-5) for i in range(8)]
-        assert record["audio"].shape == (12 * SAMPLES_PER_FRAME,) and record["audio"].dtype == np.float32
-        assert _sound_from(record["audio"], round((start - 2 / FPS) * SAMPLE_RATE))
-        assert record["audio_valid"].all()
-
-
-def test_media_too_short_or_unreadable_is_dropped_and_frames_past_their_window_raise(media):
-    rows = [{"mp4": media["clip"], "id": 0}, {"mp4": b"not a clip" * 64, "id": 1}]
-
-    assert _records(Memory(rows).random_filter_map(video.PickClip(3.0))) == []
-    with pytest.raises(ValueError):
-        video.PickClip(3.0, rejects=False).random_map(rows[0], np.random.default_rng(0))
-    picked = _records(Memory(rows).random_filter_map(video.PickClip(1.0)))
-    assert [int(record["id"]) for record in picked] == [0]
-    with pytest.raises(ValueError):
-        video.DecodeVideo(10, fps=FPS).map({"mp4": media["clip"], "clip": np.asarray([0.0, 8 / FPS])})

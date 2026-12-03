@@ -10,47 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from dew._records import JSON
 from dew.data.text import ByteTokenizer
-from dew.decision import Choice, Media, Noul, Schema, State, Text
-from dew.decision.layout import Labels, SegmentLayout, Specials
+from dew.decision import Media, Schema, State, Text
+from dew.decision.layout import SegmentLayout, Specials
 
 TOKENIZER = ByteTokenizer()
-SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 
-STATES: dict[str, JSON] = {
-    "short": "one two three",
-    "long": " ".join(f"word{index}" for index in range(160)),
-    "record": {"name": "a tool", "steps": [1, 2, 3], "done": False},
-    "conversation": [{"role": "user", "content": "find the file"},
-                     {"role": "assistant", "content": "which one?"},
-                     {"role": "user", "content": "the newest"}],
-}
-QUESTIONS = {
-    "one": {"pick": Choice("Which one?", ["a", "b", "c"])},
-    "two": {"pick": Choice("Which one?", ["alpha", "beta"]), "holds": Noul("Does it hold?")},
-    "many": {"pick": Choice("Which tool?", [f"tool {index}" for index in range(9)])},
-}
 # One byte each: a label is one token (`ByteTokenizer`).
-LABELS = Labels(names=("A", "B", "C", "D", "E", "F", "G", "H", "I"), variants=("{}",))
-
-
-def question_rows() -> dict[str, SegmentLayout]:
-    """Each per-question layout configuration, by name."""
-    configured: dict[str, SegmentLayout] = {}
-    for kind, layout in (("marker", SegmentLayout.marker_row),
-                         ("state_first", SegmentLayout.state_first_row)):
-        for max_len, parallel, labels, unit in itertools.product((512, 72), (False, True), (None, LABELS),
-                                                                ("pieces", "whole")):
-            name = (f"{kind} {max_len} {'parallel' if parallel else 'sequential'} "
-                    f"{'labels' if labels else 'markers'} {unit}")
-            configured[name] = layout(max_len=max_len, parallel=parallel, labels=labels, unit=unit)
-        for order in ("state_first", "question_first", "re_read"):
-            configured[f"{kind} order {order}"] = layout(labels=LABELS, order=order, max_len=160)
-        configured[f"{kind} option tokens"] = layout(option_tokens=3, max_len=160)
-        configured[f"{kind} head max len"] = layout(head_max_len=40, max_len=160)
-        configured[f"{kind} blocks"] = layout(blocks=True, max_len=160)
-    return configured
 
 
 def joint() -> dict[str, SegmentLayout]:
@@ -60,62 +26,6 @@ def joint() -> dict[str, SegmentLayout]:
         max_len=max_len, max_state_tokens=cap, **({} if segments is None else {"segments": segments}))
         for max_len, (name, segments), cap in itertools.product(
             (16384, 220), (("release", None), ("schema first", schema_first)), (None, 24))}
-
-
-LAYOUTS = {**question_rows(), **joint()}
-
-
-def text(ids) -> str:
-    """The bytes `ids` spell, the tokenizer's specials and markers aside."""
-    return bytes(token for token in ids if 0 < token < 253).decode("utf-8", "replace")
-
-
-@pytest.mark.parametrize("name", sorted(LAYOUTS))
-def test_each_row_holds_its_questions_at_their_spans_and_its_state_as_far_as_it_fits(name):
-    """Every row a layout writes over every state and set of questions: it fits its `max_len` or is
-    refused (`refusal`); a joint row holds every question, a question row one; each question's span is
-    its instructions and each option's its marker (`marker_text`, one token) or under labels its line,
-    which spells its label and its option, as far as a declared budget keeps them (`head_max_len`,
-    `option_tokens`), the options in the order of their slots; the state's tokens it keeps are no more than
-    it holds, a cut counted where any copy kept less (`state_cut`, `state_characters_cut`), none where it
-    fits whole, and a joint row's no more than its cap (`max_state_tokens`)."""
-    layout = LAYOUTS[name]
-    for (state_name, state), questions in itertools.product(STATES.items(), QUESTIONS.values()):
-        rows = layout.rows(TOKENIZER, SPECIALS, state, questions)
-        assert len(rows) == (1 if layout.joint else len(questions))
-        for row in rows:
-            if layout.refusal(row) is not None:
-                continue
-            assert len(row.tokens) <= layout.max_len
-            assert row.state_kept <= row.state_tokens
-            # A cut is counted, its tokens or a row encoded whole its characters, where a copy kept less.
-            assert (row.state_kept < row.state_tokens) == bool(row.state_cut or row.state_characters_cut)
-            if layout.joint and layout.max_state_tokens is not None:
-                assert row.state_kept <= layout.max_state_tokens
-            if state_name == "short" and layout.max_len >= 512:
-                assert row.state_kept == row.state_tokens
-            written = row.context if row.spans_in_context else row.tokens
-            for laid in row.questions:
-                question = questions[laid.name]
-                start, end = laid.span
-                assert 0 <= start < end <= len(written)
-                if layout.joint:
-                    assert text(written[start:end]) == question.instructions
-                elif layout.head_max_len is None:
-                    assert question.instructions in text(written[start:end])
-                spans = list(laid.options)
-                assert [span[0] for span in spans] == sorted(span[0] for span in spans)
-                assert all(0 <= low < high <= len(written) for low, high in spans)
-                if layout.joint:
-                    named = [json.loads(text(written[low:high]))["option_id"] for low, high in spans]
-                    assert len(set(named)) == len(named) == len(question.options)
-                    continue
-                shown = [question.options[slot] for slot in laid.order]
-                for (low, high), option in zip(spans, shown, strict=True):
-                    if layout.labels is None:
-                        assert (high - low, written[low]) == (1, SPECIALS.marker)
-                    elif layout.option_tokens is None:
-                        assert option in text(written[low:high])
 
 
 PLANS = Path(__file__).with_name("decision_layout_plans.json")

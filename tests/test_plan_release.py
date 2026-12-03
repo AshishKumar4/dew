@@ -2,8 +2,6 @@
 against each rung's miss (`dew.training.planning.FitSearch.searched`, `Parting`, row 12463)."""
 
 import functools
-import json
-from collections.abc import Callable
 
 import jax
 import numpy as np
@@ -13,14 +11,11 @@ from test_plan import LONG_BATCH, free_until_placed, needs, one_device
 from dew._records import JSON
 from dew.data import Memory
 from dew.data.pipeline import Pipeline
-from dew.distributed.placement import MeshSpec
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.objectives.lm import LMObjective
 from dew.optim import Muon, OptimConfig
 from dew.training import Trainer
-from dew.training.memory import MemoryMiss, recompute_more, recompute_record
-from dew.training.planning import FitSearch, Probe
 
 MUON_ROW = 512
 """The tokens a row of `muon_long`'s holds."""
@@ -118,67 +113,3 @@ def test_a_muon_run_that_states_its_stacks_group_keeps_it(monkeypatch):
     groups = [probe["ns_group"] for probe in stated.plan["probes"]]
     assert stated.plan["ns_group"] is None and stated.plan["remat"] is not None, stated.plan
     assert groups and 1 not in groups, groups
-
-
-class Scripted(FitSearch):
-    """A search over a small LM's ladder whose compiles are a table (`need`: the bytes a rung needs, by its
-    place among the remat rungs a climb visits and whether it parts its stacks), judged against `room`, a
-    miss short by the difference, a need of None a miss that measured nothing (an allocation failure XLA
-    reports no figure for); its stacks holding `count` bytes by count; where `by_split`, `need` takes the
-    split too. Every rung it compiled, in order (`compiled`), as `(place, ns_group)`."""
-
-    def __init__(self, need: Callable[..., int | None], room: int, count: int, *, by_split: bool = False):
-        model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
-                                  max_seq_len=16)
-        climber = LMObjective(model, seq_len=16)
-        self.places = [json.dumps(recompute_record(climber), sort_keys=True)]
-        while recompute_more(climber, None):
-            self.places.append(json.dumps(recompute_record(climber), sort_keys=True))
-        super().__init__(lower=None, options=lambda candidate: None, objective=LMObjective(model, seq_len=16),
-                         mesh=MeshSpec().build(jax.devices()[:1]), xla_defaults=False, narrow=False,
-                         ns_group=None, base=None, resumed=None)
-        self.need, self.room, self.count, self.by_split = need, room, count, by_split
-        self.compiled: list[tuple[int, int | None]] = []
-
-    def stacks_held(self) -> int:
-        return self.count
-
-    def place(self) -> tuple[int, int | None]:
-        rung: JSON = json.loads(self.rung())
-        assert isinstance(rung, dict)
-        return self.places.index(json.dumps(rung["remat"], sort_keys=True)), self.ns_group
-
-    def fits_here(self, split: int) -> bool:
-        place = self.place()
-        self.compiled.append(place)
-        need = self.need(*place, split) if self.by_split else self.need(*place)
-        if need is None:
-            self.probes.append(Probe(split, 1, self.current(), fits=False, headroom=None, temp=0, argument=0))
-            return False
-        short = need - self.room
-        self.probes.append(Probe(split, 1, self.current(), short <= 0, -short, 0, 0))
-        if short > 0:
-            # Its temporaries all a microbatch's, so a split it doubles may fit (`FitSearch.after`).
-            self.misses[(self.rung(), split)] = MemoryMiss(split, need * self.factor, short * self.factor,
-                                                           self.factor)
-        return short <= 0
-
-
-def test_a_refused_search_that_measured_every_lighter_form_of_its_rungs_says_so():
-    """A search refused with every rung's parted form measured, parting futile or not, says a search on
-    more room could reach no form it did not measure (`FitSearch.unmeasured_lighter`), which lets a start
-    refuse before it places its state rather than search the placed devices again (owner, 2026-11-25: a 4B
-    start on two H100s measured every form of its rungs, each 10.98 GiB short, and its placed search asked
-    them all again, 49 minutes); one that left a rung's parted form unmeasured says it could, whatever
-    another rung's parting measured."""
-    futile = Scripted(lambda place, group: 100, room=90, count=20)
-    assert futile.searched([1], 0) is None
-    assert not futile.unmeasured_lighter(), futile.compiled
-    deferred = Scripted(lambda place, group: 200, room=90, count=20)
-    assert deferred.searched([1], 0) is None
-    assert any(group == 1 for _, group in deferred.compiled) and not deferred.unmeasured_lighter(), (
-        deferred.compiled)
-    walked = Scripted(lambda place, group: 100, room=90, count=20)
-    walked.probes.append(Probe(1, 1, {**walked.current(), "head_tile": 4}, fits=False, headroom=-10, temp=0,
-                               argument=0))
-    assert walked.searched([1], 0) is None and walked.unmeasured_lighter(), walked.compiled

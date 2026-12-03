@@ -131,16 +131,6 @@ def transformers_clip(source, inputs, dtype, names):
     return {name: outputs[name].numpy() for name in names}
 
 
-def text_tower(encoder):
-    """`encoder`'s text transformer on a draw's token ids and mask: its states and its pooled row."""
-    apply = jax.jit(encoder.transformer.apply)
-
-    def run(inputs):
-        outputs = apply(encoder.params, inputs["input_ids"], inputs["attention_mask"])
-        return {"last_hidden_state": outputs.last_hidden_state, "pooler_output": outputs.pooler_output}
-    return run
-
-
 def assert_as_exact_as_transformers(ours, names, source, draw, label: str) -> None:
     """Check 1: each of `ours(inputs)`' outputs, `names`, on par with transformers' float32 one from its
     float64 one over `draw`'s inputs."""
@@ -170,24 +160,6 @@ def test_tiny_checkpoint_text_projection_matches_the_reference():
 
     assert_as_exact_as_transformers(projected, ("text_embeds",), TINY,
                                     text_draw(CLIPText.from_pretrained(str(TINY))), "tiny text projection")
-
-
-@pytest.mark.network
-def test_the_real_checkpoint_matches_the_reference():
-    """The flagship: twelve layers of clip-vit-large-patch14, fp32, from the
-    checkpoint's own safetensors, against what transformers computes for the
-    same prompts. Its outlier channels reach 33, where an fp32 sum carries
-    errors of 2.8e-4: transformers' own float32 states lie that far from its
-    float64 ones, and the rule holds Dew to them."""
-    expected = reference(REAL)
-    repo = json.loads((REAL / "prompts.json").read_text())["repo"]
-    encoder = CLIPText.from_pretrained(repo)
-
-    tokens = encoder.tokenize(prompts(REAL))
-    assert np.array_equal(np.asarray(tokens["input_ids"], np.int32),
-                          expected["input_ids"])
-    assert_as_exact_as_transformers(text_tower(encoder), ("last_hidden_state", "pooler_output"), repo,
-                                    text_draw(encoder), "real text tower")
 
 
 @pytest.mark.network

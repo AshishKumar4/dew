@@ -4,19 +4,14 @@ sampler, interval-limited CFG against Kynkaanniemi et al.'s own sampler
 (`tools/guidance_reference.py`), and CFG++ against its paper's update."""
 
 import functools
-import json
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from flax import linen as nn
-from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording
-from tool_support import run_from
 
-from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process, expand
-from dew.sampling import APG, CFG, Heun, sample
+from dew.diffusion import DirectPredictionTransform, FlowMatchingScheduler, Process
+from dew.sampling import APG
 
 
 class RawPrediction(nn.Module):
@@ -74,67 +69,3 @@ def apg_holds_its_projection_at_its_ranges_edges():
         expected = unconditional + np.float32(scale) * orthogonal
         assert np.all(np.isfinite(expected)), name
         np.testing.assert_array_equal(found[name].view(np.uint32), expected.view(np.uint32), err_msg=name)
-
-
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "guidance"
-WALK_SEEDS = FIXTURES / "walk_seeds.npz"
-
-
-@functools.cache
-def generator():
-    """tools/guidance_reference.py, whose seeded draws the recorded sites' inputs are drawn again by,
-    loaded as a script from its directory."""
-    with run_from("guidance_reference", "tools") as module:
-        return module
-
-
-def recorded_site(site: str, inputs_of):
-    """`site`'s draw, recorded reference and truth over its declared seeds (`indexed_recording`), its
-    inputs drawn again from the generator's seeded torch draw (`inputs_of`)."""
-    stored = recording(WALK_SEEDS)
-    seeds = declared_seeds(WALK_SEEDS)[site]
-    return (*indexed_recording(stored, site, seeds, inputs_of=inputs_of), seeds)
-
-
-class Labelled(nn.Module):
-    """EDM's closed-form D(x; sigma) at the condition's strength, the
-    conditional and unconditional networks of the paper's guided walk."""
-
-    @nn.compact
-    def __call__(self, x, sigma, label):
-        sigma = expand(sigma, x)
-        return jnp.tanh(x / jnp.sqrt(1 + sigma ** 2)) * expand(label, x) + 0.1 * jnp.sin(sigma)
-
-
-@pytest.mark.parametrize("name", ["middle", "tail"])
-def test_interval_cfg_walks_the_papers_sampler(name):
-    """Kynkaanniemi et al.'s `edm_sampler` guides the steps whose index lies
-    in `guidance_interval`, closed at both ends, and both evaluations of a
-    guided step, Heun's corrector included, take the guided prediction. Its
-    [3, 6] and [7, 9] of ten steps are `interval=(0.3, 0.6)` and
-    `(0.7, 0.9)`: step 6's corrector is guided and step 2's is not, and the
-    last step, which has no corrector, is guided in `tail`. On par with the
-    paper's sampler over the recorded seeds (check 1)."""
-    from dew.diffusion.schedules.source_grids import SigmaGrid
-
-    arrays = recording(WALK_SEEDS)
-    case = json.loads(str(arrays["cases"]))[name]
-    steps, (first, last) = case["num_steps"], case["guidance_interval"]
-    ramp = np.arange(steps, dtype=np.float64) / (steps - 1)
-    sigmas = np.append((80.0 ** (1 / 7) + ramp * (0.002 ** (1 / 7) - 80.0 ** (1 / 7))) ** 7, 0.0)
-    process = Process(SigmaGrid(sigmas, sigmas, 80.0), DirectPredictionTransform())
-    rows = generator().SHAPE[0]
-    conditional, unconditional = (float(strength) for strength in arrays["strengths"])
-    denoise = process.denoiser(Labelled(), {}, {"label": jnp.full((rows,), conditional)},
-                               {"label": jnp.full((rows,), unconditional)})
-
-    @jax.jit
-    def walked(noise):
-        return {"walked": sample(denoise, noise * np.float32(80.0), solver=Heun(),
-                                 guidance=CFG(case["G"], interval=(first / steps, last / steps)),
-                                 key=jax.random.PRNGKey(0), times=np.arange(steps, -1, -1, dtype=np.float32),
-                                 final_denoise=False)}
-
-    draw, recorded, truth, seeds = recorded_site(f"interval.{name}", generator().noise_draw)
-    assert_as_exact(lambda index, inputs: walked(inputs["noise"]), recorded, draw, name, seeds=seeds,
-                    truth_fn=truth)

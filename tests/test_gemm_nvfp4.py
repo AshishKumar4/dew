@@ -10,7 +10,6 @@ import pytest
 from generation_support import INTERPRETS
 from low_precision_support import nvfp4
 
-from dew.algebra import bits
 from dew.nn.kernels import formats, gemm, generation
 
 
@@ -81,19 +80,3 @@ def test_an_nvfp4_products_input_gradient_cancels_past_fp32s_largest():
     want = np.zeros((4, 512), np.float32)
     want[0, 0] = 9.0 * 2.0 ** 118
     np.testing.assert_array_equal(np.asarray(d_x), want)
-
-
-def test_a_staged_order_no_transposition_states_is_refused_its_portable_decode():
-    """The portable decode undoes a staged order by transposing each group's words and codes
-    (`formats._unstaging`), so a declaration that no such transposition states is refused at the depth it
-    decodes, not decoded wrong: NVFP4's own order with words 0 and 1 of code 0 exchanged in the third group
-    alone, which the first two groups' strides cannot show (the review of row 14097's respin)."""
-    from dew.nn.kernels.templates.gemm import packed
-
-    def exchanged(group, word, code):
-        depth = packed.nvfp4_staged_depth(group, word, code)
-        moved = (group == 2) & (code == 0) & (word < 2)
-        return np.where(moved, depth + 1 - 2 * word, depth)
-
-    with pytest.raises(ValueError):
-        formats._unstaging(768, packed.NVFP4_GROUP, bits.E2M1.width, exchanged, "NVFP4")

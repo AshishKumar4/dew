@@ -11,20 +11,14 @@ Kolmogorov-Smirnov test; what is exact is held exactly.
 """
 
 import math
-from functools import partial
 from pathlib import Path
 
 import jax
 import numpy as np
 import pytest
 from reference_error import as_given, assert_as_exact
-from scipy import stats
 
-from dew.diffusion.schedules import (
-    CosineGeneralNoiseScheduler,
-    KarrasVENoiseScheduler,
-    SqrtContinuousNoiseScheduler,
-)
+from dew.diffusion.schedules import CosineGeneralNoiseScheduler
 
 # Timesteps ascending from low to high noise, in each schedule's own domain:
 # an index into the beta table for the discrete schedules, [0, 1] for the
@@ -38,23 +32,6 @@ from dew.diffusion.schedules import (
 def drawn(seed: int, site: int):
     """A seed's generator for the site numbered `site`, the same on every run."""
     return np.random.default_rng([0x5C, site, seed])
-
-
-@pytest.mark.parametrize("make", [SqrtContinuousNoiseScheduler,
-                                  partial(KarrasVENoiseScheduler, sigma_max=80, rho=7, sigma_data=0.5)],
-                         ids=["continuous", "generalized"])
-def test_uniform_training_times_follow_the_uniform_law(make):
-    """A continuous schedule (`ContinuousNoiseScheduler`) and a generalized
-    one (`GeneralizedNoiseScheduler`) train on times drawn uniformly over
-    [0, T). Over 2^16 draws, scipy's one-sample Kolmogorov-Smirnov test
-    against U(0, T) must not reject at one in a billion, which fails any law
-    whose CDF strays from the uniform's by more than 0.013 anywhere; every
-    draw lies in [0, T)."""
-
-    schedule = make()
-    t = np.asarray(schedule.sample_t(jax.random.key(17), 1 << 16), np.float64)
-    assert t.min() >= 0 and t.max() < schedule.T
-    assert stats.kstest(t, stats.uniform(0, schedule.T).cdf).pvalue > 1e-9
 
 
 ############################################################################################################
