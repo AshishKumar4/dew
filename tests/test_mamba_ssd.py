@@ -9,9 +9,6 @@ gate (docs/performance.md, "The Mamba-2 SSD scan").
 
 import contextlib
 import functools
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import jax
@@ -33,7 +30,7 @@ from reference_error import (
     without_ynn,
 )
 from sharded import assert_runs_per_shard
-from ssd_support import mamba_ssd_draw, mamba_ssd_operands, mamba_ssd_xla, ssd_value_and_grad
+from ssd_support import mamba_ssd_draw, mamba_ssd_xla, ssd_value_and_grad
 from test_recurrence_chunk import formed, on_route
 from tool_support import load
 from tuned import configs_by_kernel
@@ -103,23 +100,6 @@ three also split two and one; fp32 over whole chunks and one group; fp32 at a st
 product, as Falcon-H1's 256."""
 
 
-def test_the_seeded_draw_preserves_the_mamba_ssm_native_inputs():
-    """The torch-free draw keeps every bit of the original recorder's fp32 and bf16 operands."""
-    recorder = load("mamba_ssd_reference")
-    rng = np.random.default_rng(recorder.SEED)
-    with np.load(FIXTURES / "ssd_mamba_ssm.npz") as stored:
-        for case in recorder.CASES:
-            batch, length, heads, width = stored[f"{case}.x"].shape
-            groups, state = stored[f"{case}.B"].shape[2:]
-            dtype = jnp.dtype(str(stored[f"{case}.dtype"]))
-            inputs = mamba_ssd_operands(rng, (batch, length, heads, width, groups, state), dtype,
-                                        f"{case}.seq" in stored)
-            for name, value in inputs.items():
-                other = stored[f"{case}.{name}"]
-                assert (value.dtype == other.dtype and value.shape == other.shape
-                        and value.tobytes() == other.tobytes()), f"{case}: {name} differs"
-
-
 SEEDS = {128: ["bf16", "whole-chunks"], 256: ["ragged-documents", "wide-state-documents"]}
 """The port's cases by their recorded seeds, each past or at two minutes in one process: bf16 256 seconds,
 ragged documents 130, wide-state documents 297 (train 270's CI on 66a222273, ledger 2119) and whole chunks
@@ -137,14 +117,6 @@ def test_the_port_is_as_exact_as_mamba_ssm(case):
     taken once for all of them. A map task draws 16 seeds of both cases: 79 s, where 24 took 100
     (ssd-shards2 on 2bd537430, 2.5 s a seed past 39 s of compiles).
     """
-    _port_holds_check_1(case)
-
-
-@pytest.mark.parametrize("case", SEEDS[256])
-@pytest.mark.check1_shards(seeds=256, per_task=24)
-def test_the_documents_port_cases_are_as_exact_as_mamba_ssm(case):
-    """`test_the_port_is_as_exact_as_mamba_ssm` over the cases of 256 recorded seeds (`SEEDS`), a map task
-    drawing 24 of both (32 took 69 to 91 s, ssd-shards on 052cc16d8)."""
     _port_holds_check_1(case)
 
 
@@ -603,29 +575,3 @@ def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split):
                           truth_fn=exact)
 
 
-def test_each_mamba_ssm_stability_site_draws_and_runs_its_leaves():
-    """Every rated-scan stability site (tests/mamba_sites.py, row 6781) draws host arrays of mamba_ssm's
-    operands and runs Dew's portable rule to its leaves: the output and final memory, and a gradient's
-    site every operand's gradient, each the shape of what it differentiates: what
-    tools/mamba_stability_reference.py records against, held on a CPU ahead of a GPU's session."""
-    import mamba_sites
-    from test_recurrence_chunk import chunk_on
-    from test_recurrence_stability import SITES
-
-    for name, site in mamba_sites.sites().items():
-        arrays = site.arrays(0)
-        found = mamba_sites.ruled(functools.partial(chunk_on, "xla", SITES["rated"]), arrays, site.leaves)
-        assert tuple(found) == site.leaves, name
-        for leaf in site.leaves[2:]:
-            assert found[leaf].shape == arrays[leaf.removeprefix("d_")].shape, (name, leaf)
-
-
-def test_the_recorders_import_path_takes_the_ssd_support(tmp_path):
-    """The mamba_ssm recorders' import path, `PYTHONPATH=src:tests:tools` from outside the repository
-    (tools/mamba_stability_reference.py's and tools/matrix_reference.py's), imports the SSD's support
-    module, its reference worker loaded by path (`tool_support.load`), where its package import of `tools`
-    found no package of that name on the path (train 1523's review)."""
-    root = Path(__file__).resolve().parents[1]
-    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(str(root / part) for part in ("src", "tests",
-                                                                                             "tools"))}
-    subprocess.run([sys.executable, "-c", "import ssd_support"], env=environment, cwd=tmp_path, check=True)

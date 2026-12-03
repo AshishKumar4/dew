@@ -422,7 +422,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
                 unrolled: bool = False, products: Sequence[Product] = (), reads_ahead: tuple[str, ...] = (),
-                deferred: Sequence[str] = (), drain: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
+                deferred: Sequence[str] = (), drain: Callable | None = None
+                ) -> tuple[C, tuple[jax.Array, ...]]:
         """`mosaic.Family.walk`, its steps reading `reads_ahead`'s streams a step early beside its declared
         products' (`Slots.following`, `Slots.own`): a consumer rewriting its rows of the next step's slot in
         shared memory while this step's products run (its own writes published by `plgpu.commit_smem`, the
@@ -465,8 +466,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             raise ValueError(f"a walk reading {ahead} a step ahead holds two steps' slots of rings of "
                              f"{stages}")
         if reads_ahead and in_flight:
-            raise ValueError(f"a walk rewriting {reads_ahead} a step ahead keeps no step's products in flight "
-                             f"past it, not {in_flight}")
+            raise ValueError(f"a walk rewriting {reads_ahead} a step ahead keeps no step's products in "
+                             f"flight past it, not {in_flight}")
         if deferred and (in_flight or ahead or freed is not None or drain is None or not segments):
             raise ValueError(f"a walk deferring {tuple(deferred)} keeps no other product in flight nor reads "
                              "ahead, its rings refilled by a producer, and drains its last step")
