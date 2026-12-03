@@ -647,6 +647,10 @@ class MosaicForward(_Mainloop[Tiles]):
         if (config.ahead is not None or config.natural_form or scopes_products(family)
                 or ba.arguments.get("drop") is not None):
             return config
+        if ring_stages(family, config, self.keys) < 3:
+            # Its values' slot is held a step longer: two slots left the ring refilling behind the walk (a
+            # GH200's 64 x 64 at width 256 on two stages ran 1.84 FA3's time deferred, 1.34 not, M-NA-94).
+            return config
         deferring = dataclasses.replace(config, ahead=True)
         ahead = self._ahead(ba, deferring, target)
         registers = self.registers(ba, deferring, target=target) if ahead else None
