@@ -125,6 +125,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     def tiled_hooks(self, ba) -> bool:
         """Whether every hook the launch binds runs as a fragment of its whole program (`locality`)."""
         hooks = ba.arguments['hooks']
+        if hooks.handed is not None and not self.HANDED_EPILOGUE:
+            # A handed-off epilogue runs on the whole output only where the chosen route hands the call to
+            # it (`grouped_matmul._output_launch`); any other launch would run the bare product (row 15323).
+            return False
         if hooks.prologue is None and hooks.epilogue is None:
             return True
         from .templates.gemm.locality import admitted
@@ -150,11 +154,13 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     def pinned(self, ba, *, exact: bool = False):
         """`tuning.KernelOp.pinned`, no pin of a launch's own key read while a hook of the call is a user's
         not yet bound to a tile (keyed alike, `traced`: a pin taken for another hook's call would match it,
-        row 15303), its kind's pin still where not `exact`; the bound launch reads its own."""
+        row 15303) or its epilogue is handed off whole (no launch runs it: a bare call's pin would, row
+        15324), its kind's pin still where not `exact`; the bound launch reads its own."""
         from .templates.gemm.locality import tile_callable
 
         hooks = ba.arguments.get('hooks', NO_HOOKS)
-        if any(hook is not None and not tile_callable(hook) for hook in (hooks.prologue, hooks.epilogue)):
+        if hooks.handed is not None or any(hook is not None and not tile_callable(hook)
+                                           for hook in (hooks.prologue, hooks.epilogue)):
             pins = dict(_cache.KERNEL_PINS.value)
             return self.completed(ba, pins[type(self)]) if not exact and type(self) in pins else None
         return super().pinned(ba, exact=exact)
