@@ -22,6 +22,7 @@ import pytest
 from flax import linen as nn
 from generation_support import interpreted_projection
 from jax.sharding import NamedSharding, PartitionSpec as P
+from kernel_matrix import product_params
 from reference_error import (
     FEWEST_SEEDS,
     as_given,
@@ -133,13 +134,13 @@ def cases():
 
 
 @pytest.mark.usefixtures('x64')
-@pytest.mark.parametrize('case,master,input_dtype', [
-    ('random', jnp.float32, jnp.bfloat16), ('random', jnp.float64, jnp.bfloat16),
-    ('random', jnp.float32, jnp.float32), ('random', jnp.float64, jnp.float64),
-    ('forward-round-once', jnp.float32, jnp.bfloat16),
-    ('input-gradient-round-once', jnp.float32, jnp.bfloat16)])
-@pytest.mark.parametrize('expert,fsdp', LAYOUTS)
-@pytest.mark.parametrize('rows', [True, False], ids=['rows', 'columns'])
+@pytest.mark.parametrize('case,master,input_dtype,expert,fsdp,rows', product_params({
+    'case,master,input_dtype': [
+        ('random', jnp.float32, jnp.bfloat16), ('random', jnp.float64, jnp.bfloat16),
+        ('random', jnp.float32, jnp.float32), ('random', jnp.float64, jnp.float64),
+        ('forward-round-once', jnp.float32, jnp.bfloat16),
+        ('input-gradient-round-once', jnp.float32, jnp.bfloat16)],
+    'expert,fsdp': LAYOUTS, 'rows': [True, False]}))
 def test_a_projection_rounds_whole_contractions_once(case, master, input_dtype, expert, fsdp, rows):
     """Forward, kernel cotangent and input cotangent, with the kernel split on either of its dimensions
     and the gradient returned placed or replicated: on values whose every product and sum is exact
@@ -381,11 +382,11 @@ def test_a_bf16_projection_at_the_highest_precision_holds_the_contract(sizes):
 
 
 @pytest.mark.usefixtures('x64')
-@pytest.mark.parametrize('compute,input_dtype,master', [
-    (jnp.bfloat16, jnp.bfloat16, jnp.float32), (jnp.bfloat16, jnp.float32, jnp.float64),
-    (jnp.float32, jnp.float32, jnp.float32), (jnp.float64, jnp.float64, jnp.float64)])
-@pytest.mark.parametrize('expert,fsdp', LAYOUTS)
-@pytest.mark.parametrize('rows', [True, False], ids=['rows', 'columns'])
+@pytest.mark.parametrize('compute,input_dtype,master,expert,fsdp,rows', product_params({
+    'compute,input_dtype,master': [
+        (jnp.bfloat16, jnp.bfloat16, jnp.float32), (jnp.bfloat16, jnp.float32, jnp.float64),
+        (jnp.float32, jnp.float32, jnp.float32), (jnp.float64, jnp.float64, jnp.float64)],
+    'expert,fsdp': LAYOUTS, 'rows': [True, False]}))
 def test_a_projection_differentiates_the_same_law_in_every_direction(
         compute, input_dtype, master, expert, fsdp, rows):
     """JVP, VJP, forward-over-reverse and reverse-over-forward on the mesh on par with one device's by
@@ -675,10 +676,10 @@ def test_a_bf16_combine_weighs_its_experts_in_fp32_and_rounds_once():
         assert float(combined[0, 0]) == float(expected) == 2.0 ** -10
 
 
-@pytest.mark.parametrize('activation', ['swiglu', 'geglu', 'geglu_exact'])
-@pytest.mark.parametrize('skewed,scale_inputs,limit', [(False, False, None), (True, True, .7)])
-@pytest.mark.parametrize('expert,fsdp', (*MESH_LAYOUTS, DATA_LAYOUT))
-@pytest.mark.parametrize('implementation', ['xla', 'pallas'])
+@pytest.mark.parametrize('activation,skewed,scale_inputs,limit,expert,fsdp,implementation', product_params({
+    'activation': ['swiglu', 'geglu', 'geglu_exact'],
+    'skewed,scale_inputs,limit': [(False, False, None), (True, True, .7)],
+    'expert,fsdp': (*MESH_LAYOUTS, DATA_LAYOUT), 'implementation': ['xla', 'pallas']}))
 def test_both_dispatches_take_the_same_adam_steps_in_bf16(activation, skewed, scale_inputs, limit,
                                                           expert, fsdp, implementation):
     """Three Adam steps of a bf16 routed layer: outputs, gradients, parameters

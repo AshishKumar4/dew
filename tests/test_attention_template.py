@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from attention_oracle import exact_attention, kept
+from kernel_matrix import product_params
 from reference_error import assert_as_exact
 
 from dew.batch import coordinates
@@ -397,9 +398,10 @@ def test_the_scores_hide_exactly_the_keys_their_spans_hide(case):
 DTYPES = [jnp.float32, jnp.bfloat16]
 
 
-@pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: jnp.dtype(dtype).name)
-@pytest.mark.parametrize("hooks", HOOKS.values(), ids=HOOKS)
-@pytest.mark.parametrize("case", [CASES[name] for name in ARITHMETIC], ids=ARITHMETIC)
+@pytest.mark.parametrize("case,hooks,dtype", product_params({
+    "case": [pytest.param(CASES[name], id=name) for name in ARITHMETIC],
+    "hooks": [pytest.param(hooks, id=name) for name, hooks in HOOKS.items()],
+    "dtype": [pytest.param(dtype, id=jnp.dtype(dtype).name) for dtype in DTYPES]}))
 def test_the_templates_arithmetic_is_on_par_with_dews_reference_attention(case, hooks, dtype):
     """`template.reference` over each call form's spans and each hook, on par with Dew's reference path
     (`scaled_dot_product_attention`, 'reference', the same keys as a mask) over the site's draws, both
@@ -519,10 +521,11 @@ def halves(spans: template.KeySpans, half: int) -> tuple[template.KeySpans, temp
                                 key_ids=None if ids is None else ids[:, half:], keys=spans.keys - half))
 
 
-@pytest.mark.parametrize("split", ["sliced-at-a-tile-edge", "spanned-at-the-half"])
-@pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: jnp.dtype(dtype).name)
-@pytest.mark.parametrize("hooks", [HOOKS["none"], HOOKS["sinks"]], ids=["none", "sinks"])
-@pytest.mark.parametrize("case", [CASES[name] for name in ARITHMETIC], ids=ARITHMETIC)
+@pytest.mark.parametrize("case,hooks,dtype,split", product_params({
+    "case": [pytest.param(CASES[name], id=name) for name in ARITHMETIC],
+    "hooks": [pytest.param(HOOKS[name], id=name) for name in ("none", "sinks")],
+    "dtype": [pytest.param(dtype, id=jnp.dtype(dtype).name) for dtype in DTYPES],
+    "split": ["sliced-at-a-tile-edge", "spanned-at-the-half"]}))
 def test_a_resumed_partial_is_on_par_with_one_pass_over_its_keys(case, hooks, dtype, split):
     """The softmax over a call's first keys, its output, maxima and denominators resumed as the initial
     state of one over the rest (`template.Initial`, its numerator the output times the denominator, a

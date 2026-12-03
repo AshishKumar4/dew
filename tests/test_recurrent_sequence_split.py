@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from kernel_matrix import product_params
 from reference_error import as_given, assert_as_exact, widened
 from sequence_split_support import (
     SPLIT_BATCH,
@@ -46,8 +47,8 @@ SEEDS = {"all_valid": 64, "packed": 64, "right_padded": 64, "empty_shard_packed"
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("row", sorted(SEEDS))
-@pytest.mark.parametrize("name", sorted(MIXERS))
+@pytest.mark.parametrize("name,row", product_params({"name": sorted(MIXERS), "row": sorted(SEEDS)},
+                                                    pairs=False))
 def test_a_delta_rule_split_over_the_sequence_runs_its_rows_as_whole_ones(name, row):
     """Under a sequence axis of 4, the mixer runs each row as it runs it on one device: real tokens, packed
     documents (one continuing across a cut, one starting on a shard's first real token), right padding and
@@ -136,10 +137,10 @@ def heads_rules(rules: tuple) -> tuple:
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize(("mixers", "rules"), [(MIXERS, ()), (WIDE_HEADS, HEADS_BEFORE_TIME)],
-                         ids=["default rules", "heads before time, four key heads"])
-@pytest.mark.parametrize("row", ["packed", "empty_shard_packed"])
-@pytest.mark.parametrize("name", sorted(MIXERS))
+@pytest.mark.parametrize("name,row,mixers,rules", product_params({
+    "name": sorted(MIXERS), "row": ["packed", "empty_shard_packed"],
+    "mixers,rules": [pytest.param(MIXERS, (), id="default rules"),
+                     pytest.param(WIDE_HEADS, HEADS_BEFORE_TIME, id="heads before time, four key heads")]}))
 def test_a_delta_rule_split_over_the_sequence_and_its_heads_runs_its_rows_as_whole_ones(name, row, mixers,
                                                                                          rules):
     """Under a sequence axis of 2 beside a tensor axis of 2, which splits the mixer's heads (each device its
