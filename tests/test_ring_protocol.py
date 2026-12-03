@@ -21,7 +21,7 @@ from ring_protocol import Event, Violation, _Splat, explore, programs
 from test_mosaic_toolkit import _multiplying
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import assembled, mosaic, mosaic_sm90, rings, swizzling
+from dew.nn.kernels.templates import assembled, mosaic_sm90, rings, swizzling
 
 BLOCK = (64, 64)
 
@@ -53,11 +53,28 @@ SEGMENT_CASES = [
 """One walk's six steps in one segment or adjacent segments, including empty and short segments."""
 
 
+class _Rewriting(mosaic_sm90.Wgmma):
+    """The wgmma family with its producer rewriting a step's slots behind its loads
+    (`mosaic.Family.rewrite_producer`), as a launch choosing the rewrite runs it."""
+
+    rewrite_producer = 120
+
+
+REWRITING = _Rewriting()
+
+REWRITTEN_CASES = [
+    case for case in ring_protocol.configurations(
+        stages=(1, 2, 3, 4), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1),
+        unrolled=BOUNDS["unrolled"])
+    if case["in_flight"] < case["stages"]]
+"""A rewritten ring's configurations: its producer's lag (its slots less two) none, one and two."""
+
+
 @functools.cache
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
            among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
-           products: bool = False):
+           products: bool = False, rewritten: bool = False):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
@@ -67,9 +84,10 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
     first consumer loading every ring where `fed` (`mosaic_sm90.FED`: no producer), each tile's steps two
     adjacent segments cut at `split` where given (`PersistentWalk`'s segments, their bounds traced), each
     step a warpgroup product of its first two streams' slots into its accumulator where `products` (its
-    reads the product's, asynchronous until a wait retires it): each warpgroup's program and the barriers'
-    arrivals (`ring_protocol.programs`)."""
-    family = mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
+    reads the product's, asynchronous until a wait retires it), each step's slots rewritten by the producer
+    behind its loads where `rewritten` (`rings.loads_rewritten`: a read and a write of each, fenced and
+    published): each warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
+    family = REWRITING if rewritten else mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
 
@@ -108,9 +126,16 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
             def finish(*_, **__):
                 pass
 
+            def prepared(tile, index, slots):
+                del tile, index
+                for name in names:
+                    slots[name][0, 0] = slots[name][0, 0] + 1
+
             family.persist(walked_streams, (len(tiles),), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=(), interpret=False, in_flight=in_flight,
-                           unrolled=unrolled, pingpong=pingpong, once=held_streams)
+                           unrolled=unrolled, pingpong=pingpong, once=held_streams,
+                           **({"prepared": prepared, "producer": REWRITING.rewrite_producer}
+                              if rewritten else {}))
 
         ringed = family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
                                 1 if pingpong else consumers, joined=streams if joined else ())
@@ -181,74 +206,38 @@ def test_two_rings_drained_together_hold_every_property_in_every_interleaving(ca
     assert explore(threads, arrivals) > 0
 
 
-LOGITS = mosaic.Product("a", "s", left="o", ahead=True)
-"""A walk's product issued a step ahead of its read (`Issuer.scored`): the logits of stream `a`'s slots
-against the tile's once block `o`, as an attention forward's `Q Kᵀ`."""
-
-AHEAD_CASES = [case for case in ring_protocol.configurations(
-    stages=(2, 3), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1), unrolled=(False,))
-    if case["in_flight"] < case["stages"]]
-"""An ahead walk's configurations: two slots at least (`mosaic.ahead_stages`), its weighted product in flight
-past its step or not."""
-
-
-@functools.cache
-def ahead_walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool):
-    """The ring family's persistent walk over streams `a` and `b` and a once block `o`, each step reading its
-    logits (`LOGITS`: issued by the step before it into the walk's one accumulator, `ahead_scoped`, the
-    next step's issued after the read where more follow) and then issuing `o @ b` into its accumulator,
-    which runs past the step where `in_flight` (FlashAttention 3's PV under the next logits): each
-    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
-    family = mosaic_sm90.WGMMA
-    starts = [sum(tiles[:index]) for index in range(len(tiles))]
-
-    def body(x_gmem, out_gmem):
-        def scope(*, streams):
-            def schedule(index):
-                tile = index[0]
-                view = (x_gmem, lambda step: (tile_value(tile, starts) + step, 0))
-                held = {"o": (x_gmem, lambda step: (tile, 0))}
-                steps = tile_value(tile, tiles)
-                return steps > 0, steps, dict.fromkeys("ab", view), tile, held
-
-            def issue(wg, tile, walk, *, active):
-                held = walk.once()
-
-                def step(index, slots, carry, accumulators):
-                    (acc,) = accumulators
-                    family.scored(LOGITS, held["o"], index, slots, BLOCK, pending=in_flight)
-                    return carry, (family.products(acc, held["o"], slots["b"]),)
-
-                family.ahead_scoped(BLOCK, lambda: walk(step, None, (BLOCK,), products=(LOGITS,)))
-
-            family.persist(streams["walked"], (len(tiles),), schedule, issue, lambda *_, **__: None,
-                           consumers=consumers, axis="programs", outputs=(), interpret=False,
-                           in_flight=in_flight, unrolled=unrolled, once=streams["once"])
-
-        family.scoped(scope, streams={
-            "walked": family.streams(dict.fromkeys("ab", (BLOCK, jnp.bfloat16)), stages, consumers),
-            "once": family.streams({"o": (BLOCK, jnp.bfloat16)}, 1, consumers)})
-
-    kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
-                           grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
-    rows = max(sum(tiles), 1) * BLOCK[0]
-    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + 1)
-
-
-@pytest.mark.parametrize("case", AHEAD_CASES, ids=[
+@pytest.mark.parametrize("products", [False, True], ids=["read", "products"])
+@pytest.mark.parametrize("case", REWRITTEN_CASES, ids=[
     f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
-    for c in AHEAD_CASES])
-def test_a_walk_issuing_its_logits_ahead_holds_every_property_in_every_interleaving(case):
-    """A walk whose logits each step reads were issued by the step before it (`Issuer.scored`), its weighted
-    product kept in flight past its step or not: every interleaving explored, each property held, its
-    logits' stream read a step early, its slot given back by the step that reads its product (`Slots.held`),
-    the other a step later (`rings.released`), the last step's settle counting the products every run
-    issues (`sure_commits`)."""
-    threads, arrivals = ahead_walked(**case)
-    # Each step's two slots and each active tile's once block.
-    loads = 2 * sum(case["tiles"]) + sum(steps > 0 for steps in case["tiles"])
-    assert sum(event.kind == "load" for event in threads[-1]) == loads
+    f"-{'unrolled' if c['unrolled'] else 'stepped'}" for c in REWRITTEN_CASES])
+def test_a_ring_its_producer_rewrites_behind_its_loads_holds_every_property_in_every_interleaving(case,
+                                                                                                 products):
+    """Two rings whose every step's slots the producer rewrites behind its loads (`rings.loads_rewritten`,
+    step j once step j + lag is issued), its consumers waiting for each step's publish in its loads' place
+    and reading its slots or taking a warpgroup product of them: every interleaving explored, each property
+    held (no read before the rewrite's write lands, no refill before it is read), the producer loading and
+    rewriting every step."""
+    threads, arrivals = walked(**case, streams=STREAMS, rewritten=True, products=products)
+    producer = threads[-1]
+    steps = sum(case["tiles"])
+    assert sum(event.kind == "load" for event in producer) == len(STREAMS) * steps
+    assert sum(event.kind == "write" for event in producer) == len(STREAMS) * steps
     assert explore(threads, arrivals) > 0
+
+
+def test_a_rewrite_published_before_its_write_is_caught():
+    """The producer's first publish of a rewritten step moved before the step's writes: a consumer may read
+    the slot before the rewrite lands, which the checker gives."""
+    threads, arrivals = walked(3, 1, (3,), 0, unrolled=False, streams=STREAMS, rewritten=True)
+    producer = threads[-1]
+    write = _first(producer, "write")
+    publish = _first(producer, "arrive", after=write)
+    reordered = list(producer)
+    published = reordered.pop(publish)
+    reordered.insert(write, published)
+    with pytest.raises(Violation) as found:
+        explore([*threads[:-1], reordered], arrivals)
+    assert found.value.kind == "unordered"
 
 
 @functools.cache
