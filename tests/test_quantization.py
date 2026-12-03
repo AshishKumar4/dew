@@ -853,15 +853,17 @@ class _OnKernel:
         return function if self.kernel == "auto" else attending(self.kernel)(function)
 
 
-def _quantized_blocks(quantized: Callable[[nn.Module, str], nn.Module]) -> Callable[[str], _OnKernel]:
-    """A causal attention block of 4 heads over 2 key heads 32 wide, its attention on the implementation a
-    call names (`_OnKernel`), quantized by `quantized(block, implementation)`."""
+def _quantized_blocks(quantized: Callable[[nn.Module, str], nn.Module], **context: bool
+                      ) -> Callable[[str], _OnKernel]:
+    """A causal attention block of 4 heads over 2 key heads 32 wide (and `context`'s fields), its attention on
+    the implementation a call names (`_OnKernel`), quantized by `quantized(block, implementation)`."""
     from dew.nn.mixers import MixerContext
     from dew.nn.mixers.attention import CausalSelfAttention
 
     def block(implementation: str) -> _OnKernel:
-        context = MixerContext(emb_features=64, num_heads=4, num_kv_heads=2, head_dim=32, max_seq_len=64)
-        return _OnKernel(quantized(CausalSelfAttention(ctx=context), implementation), implementation)
+        context_ = MixerContext(emb_features=64, num_heads=4, num_kv_heads=2, head_dim=32, max_seq_len=64,
+                                **context)
+        return _OnKernel(quantized(CausalSelfAttention(ctx=context_), implementation), implementation)
 
     return block
 

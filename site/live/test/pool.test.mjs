@@ -15,7 +15,8 @@ async function scenario(name, bindings = {}) {
 		modules: [{ type: 'ESModule', path: 'pool.mjs', contents: bundle.outputFiles[0].text }], compatibilityDate: '2026-09-29',
 		durableObjects: { POOL: { className: 'Pool', useSQLite: true }, ORPHAN: { className: 'Orphan', useSQLite: true },
 			SHARED: { className: 'Host', useSQLite: true } },
-		bindings: { ...config.vars, ...bindings },
+		// The pool's warm minimum is a setting (production keeps none since 2026-12-02): its tests hold two.
+		bindings: { ...config.vars, MIN_HOSTS: '2', ...bindings },
 	}));
 	try { return await (await worker.dispatchFetch(`https://test/${name}`)).json(); }
 	finally { await worker.dispose(); }

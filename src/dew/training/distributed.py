@@ -25,17 +25,17 @@ from dew import _facts
 from dew._cache import holding, keep, kept_beside, read_kept
 from dew._coordination import from_every_process
 from dew._records import JSON, number, record
-from dew.batch import EXAMPLE_ROWS, Batch, Variables
+from dew.batch import EXAMPLE_ROWS, PHASE, Batch, Variables
 from dew.data.dataset import (
     Checkpointable,
     DataPartition,
     Loader,
     PhasedStream,
-    RampedStream,
     StepPhases,
     rows_of,
     stream_identity,
 )
+from dew.data.ramp import RampedStream
 from dew.distributed.batches import Signature
 from dew.distributed.placement import Layout, Placement, link_topology, placed_shapes
 from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes
@@ -337,24 +337,25 @@ class Produced:
     """What a training stream declares it hands each step, checked on each batch before its transfer
     (docs/design/training.md, the producer's contract; row 5724): its share's rows of a step, one of the
     global batches its loader states (`Loader.batch`, a schedule's phases' `Loader.batches`, a ramp's
-    stages'), and each field its chain fixes at its per-row shape (`Loader.fields`; row 9017). A batch of
-    other rows is refused naming both, where it would compile as another step, as is one missing a fixed
-    field or holding it at another shape, naming the field; its fields' dtypes may change, each its own
-    step's (a mixed-precision stream's). A batch measured in tokens (`Loader.batch_tokens`) holds rows as
-    its tokens fit, and states none."""
+    stages'), and each field its chain fixes at its per-row shape (`Loader.fields`; row 9017), the chain of
+    the phase it was read in where the run reads phases (`Loader.each_fields`, its host `PHASE`), whose
+    chains may fix other fields. A batch of other rows is refused naming both, where it would compile as
+    another step, as is one missing a fixed field or holding it at another shape, naming the field; its
+    fields' dtypes may change, each its own step's (a mixed-precision stream's). A batch measured in tokens
+    (`Loader.batch_tokens`) holds rows as its tokens fit, and states none."""
 
     rows: frozenset[int] | None
-    fields: Mapping[str, tuple[int | None, ...]] = dataclasses.field(default_factory=dict)
+    fields: tuple[Mapping[str, tuple[int | None, ...]], ...] = ({},)
 
     @classmethod
     def of(cls, loader: Loader, partition: DataPartition) -> Produced:
         if loader.batch_tokens is not None or any(tokens is not None for tokens in loader.token_batches):
-            return cls(None, loader.fields)
+            return cls(None, loader.each_fields)
         ramp = loader.ramp
         ramped = () if ramp is None else tuple(
             stage.batch for stage in ramp.stages(loader.batch, partition.window))
         batches = {loader.batch, *loader.batches, *ramped}
-        return cls(frozenset(partition.rows(batch) for batch in batches), loader.fields)
+        return cls(frozenset(partition.rows(batch) for batch in batches), loader.each_fields)
 
     def checked(self, batch: Batch) -> Batch:
         rows = rows_of(batch)
@@ -362,7 +363,8 @@ class Produced:
             raise ValueError(f"the training stream handed a step {rows} rows on this share, where its loader "
                              f"states {sorted(self.rows)}: a step after the batch changed its rows, which "
                              "would compile another step; batch where the rows are made")
-        for name, shape in self.fields.items():
+        fixed = self.fields[batch[PHASE].index if len(self.fields) > 1 else 0]
+        for name, shape in fixed.items():
             held = batch.get(name)
             if held is None:
                 raise ValueError(f"the training stream handed a step no field {name!r}, which its chain "

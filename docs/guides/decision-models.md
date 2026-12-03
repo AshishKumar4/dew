@@ -12,7 +12,6 @@ How many options a model can answer is its layout's: as many as its labels or re
 
 ## Answer questions
 
-<!-- not run: loads the Laya release, near 4 GiB on CPU, past the docs test's budget -->
 ```python
 from dew.decision import Choice, Decide, Noul, Score
 
@@ -33,7 +32,6 @@ Each question and the state form one row. Laya's layout puts the question first,
 
 `systemone` takes and returns Jev's wire format, so a client written for Jev talks to a `Decide` task unchanged:
 
-<!-- not run: asks the Laya task the block above loads -->
 ```python
 decide.systemone({
     "state": "I was charged twice for March, fix it today.",
@@ -85,7 +83,6 @@ A confidence is a statistic of the answer's distribution, and the task decides w
 
 `DecisionObjective` trains a decision head over any backbone that has hidden states. The backbone can be Laya's own checkpoint (head and layout included), a pretrained language model, adapted with LoRA or partly frozen, or a model built from scratch:
 
-<!-- not run: fine-tunes Qwen3-0.6B on BANKING77 for 2,000 steps, a GPU job -->
 ```python
 from dew import Trainer
 from dew.optim import OptimConfig
@@ -121,10 +118,12 @@ The head is a value too. Laya's `DecisionHead` scores one question per row at it
 
 A head may instead read the backbone's own answer. A question layout given `labels=Labels()` writes each option as a lettered line, `A. billing`, and ends its row with an answer cue, `Answer:`; `LabelReadout` scores each option as the backbone's own logit for its letter there, so before any training the decision is what the language model would answer. `untied=True` gives each letter a row of its own, drawn from the backbone's, to train. `SlotReadout` is the head of a published slot release, read by its own law. A decision run over a fresh backbone chooses its head by the `head` subcommand: `head:joint-shape` draws the joint schema head, `head:letters` the letter readout over rows a question to a row, lettered by its `labels` (`dew.decision.config.Letters`, up to `count` options, a none-of-the-above option among them), and none Laya's head. `--source.attention full_attention block_bidirectional` loads the backbone reading each of a row's blocks whole, and a fresh head's rows then lie in blocks, as a slot release's noncausal attention lays its own; a joint row lies in no blocks and is refused.
 
-<!-- not run: a fragment; the release is the reader's own, a directory or a Hub repo id -->
 ```python
-objective = DecisionObjective(Decide.from_pretrained(release), layout=SegmentLayout.joint_row(max_len=2048))
+objective = DecisionObjective(Decide.from_pretrained(release, param_dtype="float32"),
+                              layout=SegmentLayout.joint_row(max_len=2048))
 ```
+
+A task loads its weights in the dtype its release stores them, a bfloat16 release's in bfloat16, as it serves them; a run trains the weights it is given as they are, so a run from a release loads them as float32 masters (`param_dtype="float32"`).
 
 Training and validation pack rows first-fit into windows of the layout's `max_len` tokens, each row a segment the backbone and the head read apart from the others, so a step pays for its rows' tokens rather than `max_len` per row and every batch has one shape: a run compiles one step. A window holds as many rows, questions and options as the layout's token costs let `max_len` tokens hold (`Layout.bounds`), and at most the objective's `segments` rows, 16 by default, which the backbone's attention kernel works on a window whether or not they come; the packer closes a window at whichever comes first. A mix of rows shorter than `max_len / 16` tokens fills its windows better with a larger `segments`. The loss is the mean over the batch's scored questions: every scored question in a batch weighs the same, however many tokens its row spends, where a token budget's loss once weighed a question by its batch's budget. `tests/test_decision_packing.py` holds each row of a window to what it decides alone, through Qwen 3.5's Gated DeltaNet and attention.
 
@@ -132,9 +131,8 @@ The loss is a proper scoring rule: its expected value is smallest when the forec
 
 Other backbones are one line each:
 
-<!-- not run: loads Qwen3-8B, beyond a CI container's memory -->
 ```python
-DecisionObjective(Decide.from_pretrained("convaiinnovations/laya"))           # Laya, fully fine-tuned
+DecisionObjective(Decide.from_pretrained("convaiinnovations/laya", param_dtype="float32"))  # Laya, fully fine-tuned
 DecisionObjective(CausalTransformer(vocab_size=50368, num_layers=12, causal=False),
                   tokenizer=HFTokenizer("answerdotai/ModernBERT-base"))       # from scratch
 DecisionObjective(Pretrained.load("Qwen/Qwen3-8B").adapt(LoRA(rank=256, modules=("q_proj", "v_proj")), key=0))
@@ -152,7 +150,6 @@ python recipes/decision/train.py --trainer.epochs 3
 
 It starts from Laya's checkpoint, or from `--pretrained Qwen/Qwen3-0.6B --lora.rank 16 --lora.modules q_proj v_proj`. A table of your own is a run file that names its chains, which `dew train` reads. `decisions` reads CSV, JSON, JSONL and parquet files and Hub datasets: each row's `text` is the state, and its `label` the answer to one choice question.
 
-<!-- not run: the file `dew train tickets.py` reads -->
 ```python
 # tickets.py
 from dew.config import TrainerConfig
