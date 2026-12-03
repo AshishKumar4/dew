@@ -45,6 +45,8 @@ class MosaicPackedGmm(MosaicGmm):
     the matrix the products' rows, each stage of it decoded in registers into their left operand, the call's
     rows the columns."""
 
+    HANDED_EPILOGUE: ClassVar[bool] = False  # its launch is emitted as selected, no handoff
+
     STEPS: ClassVar[tuple[int, ...] | None] = (packed.NVFP4_STEP,)
 
     def _fwd(self, tokens: jax.Array, kernel: jax.Array, sizes: jax.Array,
@@ -234,7 +236,19 @@ class _ScaledGmm(MosaicGmm):
     """`MosaicGmm` of a product whose rows' and matrix's scales its binding takes as one operand (`scales`),
     reaching the mainloop as the keyword of `mosaic_gpu.gmm`'s its subclass names (`SCALES`)."""
 
+    HANDED_EPILOGUE: ClassVar[bool] = False  # its launch is emitted as selected, no handoff
+
     SCALES: ClassVar[str]
+
+    def lacks_hook_span(self, ba, target):
+        """Report a hook-domain refusal only if this same scaled product, operands, stores, register and
+        memory budgets admit a tile when we omit *only* the hook-span test. This diagnostic tile is
+        never returned for execution. A storage-format or hardware refusal remains a capability error."""
+        from .templates.gemm.locality import needs_whole_axes
+        if not needs_whole_axes(ba.arguments['hooks']) or not self._capable(ba, target):
+            return False
+        tile = self._derived(ba, target, candidate=self.candidate)
+        return tile is not None and self._held(ba, tile, target, self.candidate)
 
     def _swapped(self, ba, target):
         # Its scales are its rows' and columns': no swapped orientation reads them.
