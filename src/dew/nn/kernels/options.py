@@ -1560,14 +1560,19 @@ _UNSET_CONTEXT = object()
 def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
     """Portable selector options and semantic placement, or None where any live state is unknown.
 
-    The optional trace snapshot is the process price's already captured one. No refusal registry keys
+    The optional trace snapshot is the process price's already captured one; a snapshot captured
+    before JAX registered additional traced states is declined (None). No refusal registry keys
     this state: a saved price re-asks the launch facts that its own trace read.
     """
-    return _price_context_from(trace_context() if _trace is None else _trace)
+    trace = trace_context() if _trace is None else _trace
+    names = tuple(jax_config.trace_context_names())
+    if len(trace[0]) != len(names):
+        return None
+    return _price_context_from(trace, names)
 
 
 @functools.lru_cache(maxsize=64)
-def _price_context_from(trace: TraceContext) -> PriceContext | None:
+def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceContext | None:
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import report
@@ -1585,8 +1590,7 @@ def _price_context_from(trace: TraceContext) -> PriceContext | None:
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
     try:
-        states = tuple((name, _price_state(value))
-                       for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
+        states = tuple((name, _price_state(value)) for name, value in zip(names, traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
                             tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)

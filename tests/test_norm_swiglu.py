@@ -700,6 +700,24 @@ def test_a_decode_steps_gated_norm_of_an_fp32_input_by_a_bf16_gate_holds_the_flo
     assert_gated_norm_holds(draw, activation, output, "decode gated norm", SEEDS[shape])
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_large_swiglu_cotangent_is_scaled_by_up_before_the_silu_pull(packed):
+    gate = jnp.full((1, 32), 2, jnp.bfloat16)
+    up = jnp.full_like(gate, 0.5)
+    dy = jnp.full_like(gate, 1.9375 * 2.0 ** 127)
+    if packed:
+        _, pull = jax.vjp(fused_packed(), jnp.stack((gate, up), axis=-2))
+        dg = pull(dy)[0][..., 0, :]
+    else:
+        _, pull = jax.vjp(fused_swiglu(), gate, up)
+        dg, _ = pull(dy)
+    # Independent reference: evaluate the written product's derivative in FP64 before BF16 rounding.
+    with jax.enable_x64(new_val=True):
+        _, reference = jax.vjp(lambda x: jax.nn.silu(x) * up.astype(jnp.float64), gate.astype(jnp.float64))
+        (expected,) = reference(dy.astype(jnp.float64))
+    np.testing.assert_array_equal(dg, expected.astype(jnp.bfloat16))
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
 @pytest.mark.parametrize("shape", [(2, 3, 1000), (3, 4096), (3, 257, 17)])
 def test_swiglu_forward_and_both_gradients(dtype, shape):

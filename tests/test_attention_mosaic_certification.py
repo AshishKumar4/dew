@@ -199,6 +199,74 @@ print(json.dumps(records))
 
 
 @COMPILES_ON_CPU
+def test_a_launch_two_builds_judge_compiles_alone_once_and_takes_each_judges_verdict(tmp_path):
+    """Within `report.judged_alike`, an H100 forward certified under one build's judge and then another's (a
+    compile gate's two CUDA builds, `report.judging`, each its own verdicts' store) is compiled alone once,
+    the second judge remaking its own copy of that compile's kernels: each verdict its own judge's, the
+    second holding where the first refused every kernel in place. In a process of its own, whose Mosaic
+    compiles are the H100's alone."""
+    from process_support import fresh
+
+    found = fresh(JUDGED_ALIKE, cache_dir=tmp_path / "cache")
+    assert found["verdicts"][0] and set(found["verdicts"][0]) == {1} and found["verdicts"][1] == [], found
+    assert found["compiles"][0] >= 1 and found["compiles"][1] == 0, found
+
+
+JUDGED_ALIKE = """
+import contextlib
+import dataclasses
+import json
+import tempfile
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report
+
+
+class Judged:
+    # A certification's judge (`report.Judge`): each kernel kept as compiled, or where `refusing` refused
+    # (`Binary.blocked`) in the dict it is handed.
+    def __init__(self, *, refusing):
+        self.refusing = refusing
+
+    @contextlib.contextmanager
+    def compiling(self):
+        yield
+
+    def __call__(self, kernels):
+        for name, (module, binary) in list(kernels.items()):
+            if self.refusing:
+                kernels[name] = (module, dataclasses.replace(binary, blocked=1))
+        return kernels
+
+
+compiles = []
+jax.monitoring.register_event_duration_secs_listener(
+    lambda event, duration, **_: compiles.append(event)
+    if event == "/jax/core/compile/backend_compile_duration" else None)
+device = generation.compile_only_gpus("sm90")[0]
+placed = NamedSharding(Mesh([device], ("x",)), PartitionSpec())
+q, k = [jax.ShapeDtypeStruct((1, 640, heads, 128), jnp.bfloat16, sharding=placed) for heads in (4, 2)]
+verdicts, counts = [], []
+with generation.assumed("sm90"), report.certifying(device):
+    op, args = am._forward_call(q, k, k, a.spans(640, 640, 1, causal=True), None, scale=None,
+                                natural=am.NATURAL, bounded=True)
+    ba = op.bind(*args, interpret=False, residuals=a.Kept.NONE)
+    config = op.derived(ba, generation.gpu_target())
+    with report.judged_alike():
+        for build, judge in (("cuda13", Judged(refusing=True)), ("cuda12", Judged(refusing=False))):
+            before = len(compiles)
+            with (tempfile.TemporaryDirectory() as kept, tuning.verdicts_kept_in(kept), report.refusals(),
+                  report.judging(build, judge)):
+                refused = report.certified(op, ba, config)
+            verdicts.append([binary.blocked for binary in refused])
+            counts.append(len(compiles) - before)
+print(json.dumps({"verdicts": verdicts, "compiles": counts}))
+"""
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize(("first", "second"), [("NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB"),
                                               ("NVIDIA GH200 480GB", "NVIDIA H100 80GB HBM3")])
 def test_a_refused_forward_steps_only_where_its_program_is_the_same(first, second):
@@ -236,6 +304,56 @@ def test_a_launch_is_certified_once_a_machine(tmp_path):
     assert cold and not any(stored for _, stored, _ in cold), cold
     assert all(stored for _, stored, _ in warm), warm
     assert certified(warm) == certified(cold)
+
+BUNDLED_FORWARD = """
+import sys
+import remote_cache
+remote = remote_cache.install(sys.argv[1], "token")
+assert remote is not None
+remote.opened("tests/test_attention_mosaic_certification.py")
+""" + CERTIFIED_FORWARD + """
+remote.drain()
+"""
+"""`CERTIFIED_FORWARD` in a process whose cache restores and sends its file's bundle through the shared cache
+(tests/remote_cache.py), its certification stores among its entries (`VERDICTS`)."""
+
+
+@COMPILES_ON_CPU
+def test_a_launchs_verdict_reaches_a_fresh_machine_in_its_files_bundle_and_no_changed_kernel_reads_it(
+        cache_worker, tmp_path):
+    """A launch certified by one task is certified by its stored verdict in the next task, on a machine of an
+    empty cache, through its file's bundle in the shared cache (row 15095: every check-1 map task certified
+    its kernels again, 15.4 of train 1598's 38 check-1 task-hours in first draws), the store's entries read as
+    certification keys them: a task whose kernel's code changed (its logit scale, which its IR states) reads
+    no verdict of the one before, and certifies its launch again."""
+    import shutil
+
+    from check1_wire import DRAWS
+    from process_support import REPO_ROOT, fresh, keeping_picks
+
+    url, _, _ = cache_worker
+    tree = tmp_path / "src"
+    for name in ("dew", "_dew_torch"):
+        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
+
+    def run(machine: str) -> list:
+        # A machine's cache directory, which the shared cache watches as a task's run fills it.
+        (tmp_path / machine).mkdir()
+        return fresh(BUNDLED_FORWARD, url, cache_dir=tmp_path / machine, flags=keeping_picks(), source=tree,
+                     variables={DRAWS: "0:1"})
+
+    cold = run("first")
+    warm = run("second")
+    assert cold and not any(stored for _, stored, _ in cold), cold
+    assert warm and all(stored for _, stored, _ in warm), warm
+    scaled = tree / "dew" / "nn" / "kernels" / "templates" / "attention.py"
+    source = scaled.read_text()
+    assert "return width ** -0.5 if scale is None else scale" in source
+    scaled.write_text(source.replace("return width ** -0.5 if scale is None else scale",
+                                     "return 0.5 * width ** -0.5 if scale is None else scale"))
+    changed = run("third")
+    assert changed and not any(stored for _, stored, _ in changed), changed
+
 
 @COMPILES_ON_CPU
 def test_a_launchs_stored_verdict_is_read_where_its_ptxas_build_assembles_and_not_another(tmp_path):
@@ -483,6 +601,43 @@ def test_a_programs_launches_compile_beside_its_trace(tmp_path):
     assert warm_certs and all(stored for _, stored, _, _ in warm_certs), warm_certs
     assert not any(refused for _, _, refused, _ in warm_certs), warm_certs
     assert certified(warm_certs) == certified(cold_certs)
+
+
+REFUSED_MISSES = """
+import dataclasses
+import json
+from test_attention_mosaic_compile import _gated_backward
+from dew.nn.kernels import generation
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.templates import report
+
+op, arguments, derived = _gated_backward("sm90", 64, accurate=True)
+config = dataclasses.replace(derived, block_q=128)
+with generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]), report.refusals():
+    refused = report.certified(op, arguments, config)
+    report.missed(op, arguments, config, refused, stepped=True)
+    missed = [miss for miss in report.misses() if miss.op == type(op).__name__ and miss.config == config]
+print(json.dumps({"stored": [found.stored for found in report.certifications()],
+                  "misses": sorted(repr(miss) for miss in missed)}))
+"""
+"""`test_a_refused_launch_states_its_model_beside_the_assemblers_registers`'s refusal in a process of its
+own: whether its verdict was read back from its store, and each refused kernel's miss as its process recorded
+it."""
+
+
+@COMPILES_ON_CPU
+def test_a_refusal_read_back_from_a_warm_store_states_what_its_certification_did(tmp_path):
+    """A refused launch's verdict read back from its store (a warm start, or a task restoring its file's
+    bundle from the shared cache) states its refusal as the certification that stored it did: each kernel's
+    registers, spill and serialized notes, and the registers its launch's model stated (`Binary.modelled`), so
+    a warm store's refusal is a cold one's (a stored refusal held no model, which only a trace in its own
+    process stated: the register test failed on a second run on one machine)."""
+    from process_support import fresh, keeping_picks
+
+    cold = fresh(REFUSED_MISSES, cache_dir=tmp_path, flags=keeping_picks())
+    warm = fresh(REFUSED_MISSES, cache_dir=tmp_path, flags=keeping_picks())
+    assert cold["stored"] and not any(cold["stored"]) and all(warm["stored"]), (cold, warm)
+    assert cold["misses"] and warm["misses"] == cold["misses"], (cold, warm)
 
 
 @COMPILES_ON_CPU
