@@ -644,7 +644,8 @@ class MosaicForward(_Mainloop[Tiles]):
         128 at width 128 defers, faster than taking turns alone (M-NA-91: 1.26 and 1.20 FA3's time against
         1.35 and 1.33, causal and full); its 64 x 256 at width 64 holds two weights tiles and its logits
         beside its sums, past 240 (ptxas spilled 192 bytes), and does not."""
-        if config.ahead is not None or config.natural_form or scopes_products(family):
+        if (config.ahead is not None or config.natural_form or scopes_products(family)
+                or ba.arguments.get("drop") is not None):
             return config
         deferring = dataclasses.replace(config, ahead=True)
         ahead = self._ahead(ba, deferring, target)
