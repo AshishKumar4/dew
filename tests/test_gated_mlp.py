@@ -352,7 +352,7 @@ def test_a_gated_product_is_one_activation_region_and_computes_as_it_did(dtype, 
     on the XLA route, and the dispatcher's region over the Pallas kernel (`activations._dispatched`),
     interpreted on a CPU. An
     ungated MLP's named activation is one region of it ungated, at each place it runs."""
-    from jax.experimental.pallas import pallas_call_p
+    from jax._src.pallas.pallas_call import pallas_call_p
 
     from dew.nn import derivatives
     from dew.nn.kernels import norm_swiglu

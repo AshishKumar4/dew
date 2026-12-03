@@ -441,7 +441,7 @@ def test_a_compiles_residuals_are_read_by_its_backward_where_it_holds_them():
         return x.sum()
 
     device = gpus("sm90")[0]
-    placed = jax.sharding.SingleDeviceSharding(device)
+    placed = jax.sharding.make_single_device_sharding(device)
     tile = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=placed)
     compiled = jax.jit(jax.grad(step, argnums=(0, 1))).lower(tile, tile).compile()
     profile = LiveProfile.of(live_intervals(compiled), frozenset())

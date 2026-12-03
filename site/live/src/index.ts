@@ -1,7 +1,9 @@
 // live.dewml.dev. The page asks for a session with a Turnstile token, gets a
 // short-lived token back, and opens the session's WebSocket with it.
 //
-//   POST /v1/sessions            {"turnstile": "<token>"} -> {id, token, socket, limits}
+//   POST /v1/sessions            {"turnstile": "<token>"} -> {id, token, socket, limits}; the operator's
+//                                (Authorization: Bearer OPERATOR_SECRET) passes no visitor challenge: the site's
+//                                unattended cell check (scripts/run-cells.mjs --operator-secret-file)
 //   GET  /v1/sessions/<id>/ws?token=...   WebSocket to the session's kernel
 //   GET  /v1/status              {active, maxSessions, budgetUsedSeconds, budgetSeconds}
 
@@ -55,11 +57,14 @@ async function passesTurnstile(env: Env, token: string, ip: string): Promise<boo
 
 async function createSession(request: Request, env: Env, ctx: ExecutionContext, ip: string, cors: HeadersInit): Promise<Response> {
 	const body = await request.json<{ turnstile?: unknown }>().catch(() => ({ turnstile: undefined }));
-	if (typeof body.turnstile !== 'string' || body.turnstile.length === 0 || body.turnstile.length > 4096) {
-		return reply({ error: 'turnstile', message: 'The page did not send a Turnstile token.' }, 400, cors);
-	}
-	if (!(await passesTurnstile(env, body.turnstile, ip))) {
-		return reply({ error: 'turnstile', message: 'The bot check did not pass. Reload the page and try again.' }, 403, cors);
+	// The operator's own requests (the unattended cell check) pass no visitor challenge; every other limit holds.
+	if (!operatorAuthorized(request, env)) {
+		if (typeof body.turnstile !== 'string' || body.turnstile.length === 0 || body.turnstile.length > 4096) {
+			return reply({ error: 'turnstile', message: 'The page did not send a Turnstile token.' }, 400, cors);
+		}
+		if (!(await passesTurnstile(env, body.turnstile, ip))) {
+			return reply({ error: 'turnstile', message: 'The bot check did not pass. Reload the page and try again.' }, 403, cors);
+		}
 	}
 	const now = Date.now();
 	// Any Kernel object answers with the image of the deploy it runs in.

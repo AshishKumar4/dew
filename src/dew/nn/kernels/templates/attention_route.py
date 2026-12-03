@@ -428,15 +428,12 @@ def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: j
     query, key, value, spans, hooks = operands
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     query_only = live == (0,)
-    lift = None if config.out_dtype is None else _hook_lift(dout, narrow_query.dtype)
-    grads = _backward(narrow_query, narrow_key, narrow_value, spans, hooks,
-                      dout if lift is None else shifted(dout, -lift), residuals=saved,
-                      scale=config.scale, natural=config.natural, accurate=config.accurate,
-                      rounded=config.operand_dtypes is None, query_only=query_only, interpret=False)
-    if lift is not None:
-        # Every gradient is linear in the cotangent: each raised by the power it was taken beneath.
-        grads = jax.tree.map(lambda grad: shifted(grad, lift) if jnp.issubdtype(grad.dtype, jnp.floating)
-                             else grad, grads)
+    def backward(cotangent):
+        return _backward(narrow_query, narrow_key, narrow_value, spans, hooks, cotangent, residuals=saved,
+                         scale=config.scale, natural=config.natural, accurate=config.accurate,
+                         rounded=config.operand_dtypes is None, query_only=query_only, interpret=False)
+
+    grads = backward(dout) if config.out_dtype is None else _by_range(backward, dout, narrow_query.dtype)
     if query_only:
         dq = grads.query if isinstance(grads, Gradients) else grads
         # Only q is live: no parameter gradient (including key prologue or initial state) may depend
@@ -461,14 +458,46 @@ def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: j
     return tuple(leaves[index] for index in live)
 
 
-def _hook_lift(dout: jax.Array, dtype) -> jax.Array:
-    """The power of two, int32, a hooked call's cotangent (fp32, its hook's, `_Config.out_dtype`) is taken
-    beneath so its largest finite entry holds in the operands' `dtype`, at which every launch takes it
-    (`launch_cotangent`): 0 unless it reaches that dtype's largest binade (an fp16 call's past 2^15, where a
-    hook's derivative of 2^20 read inf and the reference's gradients are finite)."""
+def _by_range(backward: Callable, dout: jax.Array, dtype):
+    """`backward`'s gradients of a hooked call's cotangent `dout` (fp32, its hook's, `_Config.out_dtype`),
+    which every launch takes in the operands' `dtype` (`launch_cotangent`): taken in two parts, each beneath
+    the power of two that holds its largest entry there (`_lift`), the entries the first part's narrowing
+    would flush below `dtype`'s smallest normal the second's, run only where any is (`lax.cond`); each
+    part's gradients widened and raised by its power and summed, as the gradients are linear in the
+    cotangent, before the call's own casts. An fp16 call's hook ×2^32 on one column held a 2^-13 entry of
+    another at 0 taken in one part (row 15326), its derivative of 2^20 at inf taken unlifted."""
+    lift = _lift(dout, dtype, raise_small=False)
+    scaled = shifted(dout, -lift)
+    held = jnp.abs(scaled) >= jnp.finfo(dtype).smallest_normal
+    flushed = jnp.where(held, 0, dout)
+    grads = _raised(backward(jnp.where(held, scaled, 0)), lift)
+
+    def rest(flushed):
+        lifted = _lift(flushed, dtype, raise_small=True)
+        return _raised(backward(shifted(flushed, -lifted)), lifted)
+
+    def none(flushed):
+        return jax.tree.map(lambda grad: jnp.zeros(grad.shape, grad.dtype), jax.eval_shape(rest, flushed))
+
+    return jax.tree.map(jnp.add, grads, jax.lax.cond(jnp.any(flushed != 0), rest, none, flushed))
+
+
+def _lift(dout: jax.Array, dtype, *, raise_small: bool) -> jax.Array:
+    """The power of two, int32, `dout` is taken beneath so its largest finite entry lies a binade beneath
+    `dtype`'s largest (`maxexp - 1`): positive where it reaches it, else 0, or where `raise_small` the
+    negative power raising a cotangent of small entries alone into `dtype`'s normal range; 0 for no entry."""
     largest = jnp.max(jnp.where(jnp.isfinite(dout), jnp.abs(dout), 0), initial=0)
-    # `maxexp - 1` the dtype's largest binade: the lift leaves the largest entry a binade beneath it.
-    return jax.lax.stop_gradient(jnp.maximum(binade_of(largest) + 2 - jnp.finfo(dtype).maxexp, 0))
+    power = jnp.where(largest > 0, binade_of(largest) + 2 - jnp.finfo(dtype).maxexp, 0)
+    return jax.lax.stop_gradient(power if raise_small else jnp.maximum(power, 0))
+
+
+def _raised(grads, power: jax.Array):
+    """`grads` widened to at least fp32 and each floating one raised by `power` (`shifted`)."""
+    def raised(grad):
+        if not jnp.issubdtype(grad.dtype, jnp.floating):
+            return grad
+        return shifted(grad.astype(jnp.promote_types(grad.dtype, jnp.float32)), power)
+    return jax.tree.map(raised, grads)
 
 
 def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Array

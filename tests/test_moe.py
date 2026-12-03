@@ -148,7 +148,12 @@ def test_a_layers_paired_and_scaled_expert_products_are_one_launch_as_exact_as_a
     x, gate, up, scales, _ = draw(0)
     _, apart = moe.paired_projections(moe.Gathered(x, rows, where, scales), moe.Layered(gate, jnp.asarray(0)),
                                       moe.Layered(up, jnp.asarray(1)), sizes, jnp.bfloat16, "xla", None)
-    np.testing.assert_array_equal(np.asarray(apart), np.asarray(plain(x, gate, up, scales)[1]))
+    # The second stack read at its own layer is that layer's projection through the same route: an fp32 dot
+    # of the widened operands sums in another order (one element of 34,816 a bf16 ulp apart under JAX
+    # 0.12.1's CPU, train 1533).
+    layer = moe.expert_projection(moe.Gathered(x, rows, where, scales), up[1], sizes, jnp.bfloat16, "xla",
+                                  None)
+    np.testing.assert_array_equal(np.asarray(apart), np.asarray(layer))
 
 
 def _gated_case():
