@@ -612,3 +612,44 @@ def test_x64_router_bias_storage_survives_updates_and_restart(tmp_path, bias_dty
         for _ in range(3):
             restored, *_ = step(restored, batch)
         compare(restored, actual, exact=True)
+
+
+def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own():
+    """A source loaded as bfloat16 (`param_dtype`, as a release's own storage reads) trains float32 masters,
+    its every trainable leaf widened (`dew.state.drawn_in`, as MaxText's `weight_dtype`): a checkpoint's
+    storage says how it is read, not what a run trains in, and bfloat16 masters lose updates below their
+    resolution. A run stating bfloat16 (`TrainerAdvanced.param_dtype`) trains in it. An adapter's frozen base
+    stays as stored, its factors float32 (public change, 2026-12-03: a loaded base stayed as stored)."""
+    from pathlib import Path
+
+    from dew.batch import FROZEN
+    from dew.interop.pretrained import Pretrained
+    from dew.lora import LoRA
+    from dew.objectives.lm import LMObjective
+    from dew.training import Layout, MeshSpec
+
+    loaded = Pretrained.load(Path(__file__).parent / "fixtures" / "hf" / "llama-tiny", dtype="bfloat16",
+                             param_dtype="bfloat16")
+    floating = {leaf.dtype for leaf in jax.tree.leaves(loaded.variables["params"])
+                if jnp.issubdtype(leaf.dtype, jnp.floating)}
+    assert floating == {jnp.dtype(jnp.bfloat16)}, floating
+
+    def started(model, variables, **advanced):
+        objective = LMObjective(model, 8, variables=variables, ema_decay=None)
+        return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=2**30), **advanced)).initial_state()
+
+    def stored(tree):
+        return {leaf.dtype for leaf in jax.tree.leaves(tree) if jnp.issubdtype(leaf.dtype, jnp.floating)}
+
+    unstated = started(loaded.model, loaded.variables)
+    assert stored(unstated.variables["params"]) == {jnp.dtype(jnp.float32)}
+    assert stored(unstated.opt_state) == {jnp.dtype(jnp.float32)}
+    stated = started(loaded.model, loaded.variables, param_dtype="bfloat16")
+    assert stored(stated.variables["params"]) == {jnp.dtype(jnp.bfloat16)}
+
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(loaded.model, loaded.variables, key=0,
+                                                      layouts=loaded.layouts)
+    adapted = started(adapter.model, adapter.variables)
+    assert stored(adapted.variables[FROZEN]) == {jnp.dtype(jnp.bfloat16)}
+    assert stored(adapted.variables["params"]) == {jnp.dtype(jnp.float32)}

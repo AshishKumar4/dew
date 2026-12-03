@@ -497,7 +497,7 @@ class Trainer(Generic[Loss, Effects]):
         initialized = initializer(init_key)
         # The state's trees as dicts of its own, whichever Flax container they came in, so its placement,
         # updates, written-back collections (`write_back`) and restores share one structure.
-        params = drawn_in(owned_dicts(unboxed(initialized)), self.param_dtype, self.objective)
+        params = drawn_in(owned_dicts(unboxed(initialized)), self.param_dtype, self.objective, self.numerics)
         if "params" not in params:
             raise ValueError(
                 f"the objective's tree has no params collection, only {sorted(params)}; "
