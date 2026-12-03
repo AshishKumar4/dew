@@ -396,15 +396,15 @@ def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
     index, *operands = equation.invars
     branches = []
     for branch in equation.params["branches"]:
-        jaxpr = branch.jaxpr if isinstance(branch, core.ClosedJaxpr) else branch
+        # A branch is its jaxpr (JAX 0.12.2's), or a closed one with its constants.
+        jaxpr = getattr(branch, "jaxpr", branch)
         inner = _Printer(dimensions=printer.dimensions, placed=printer.placed, rows=printer.rows,
                          count=printer.count)
         inputs = [inner.fresh("x") for _ in jaxpr.invars]
         inner.names.update(zip(jaxpr.invars, inputs, strict=True))
-        if isinstance(branch, core.ClosedJaxpr):
-            for var, value in zip(jaxpr.constvars, branch.consts, strict=True):
-                inner.names[var] = inner.fresh("c")
-                inner.lines.append(Binding((inner.names[var],), _literal(value), constant=True))
+        for var, value in zip(jaxpr.constvars, getattr(branch, "consts", ()), strict=True):
+            inner.names[var] = inner.fresh("c")
+            inner.lines.append(Binding((inner.names[var],), _literal(value), constant=True))
         _body(inner, jaxpr, None)
         outputs = tuple(inner.operand(atom) for atom in jaxpr.outvars)
         printer.count = inner.count
