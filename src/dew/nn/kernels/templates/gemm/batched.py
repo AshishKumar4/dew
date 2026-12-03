@@ -108,7 +108,8 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
 
         def one(sliced):
             taken = iter(sliced)
-            each = [next(taken) if mapped else leaf for leaf, mapped in zip(leaves, mapped_along, strict=True)]
+            each = [next(taken) if mapped else leaf
+                    for leaf, mapped in zip(leaves, mapped_along, strict=True)]
             return dispatch_fn(*jax.tree.unflatten(structure, each))
 
         mapped = jax.lax.map(one, mapped_leaves)
