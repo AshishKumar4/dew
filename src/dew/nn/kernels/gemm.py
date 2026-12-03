@@ -254,8 +254,8 @@ def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | j
     epilogue), where the caller runs the bare product and its epilogue apart. Read reporting nothing
     (`generation.routes`' `alone`), decided once a key (`_cache.holding`, as `projections.launched`): the
     operands' shapes and dtypes, the epilogue's function and its sides' shapes, dtypes and axes, and the
-    context a kernel is chosen in, so a layer's projections ask once for every layer of a model when their
-    epilogue's function is one."""
+    context a kernel is chosen in, so a layer's projections ask once for every layer sharing one epilogue
+    function."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
     if epilogue.fn is None:
@@ -281,14 +281,10 @@ def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | j
         return any(route.choice == generation.Choice.GROUPED_MATMUL and route.kernel != 'xla'
                    for route in found)
 
-    from dew.nn.kernels import tuning
-
-    # The epilogue by what it computes at its accumulator and sides (`tuning.program`), not its function
-    # object: each layer's own closure of one function asks once.
-    acc = jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), jnp.float32)
-    key = (typed(rows), typed(matrix), jnp.dtype(out_dtype), str(precision),
-           tuning.program(function, acc, *sides), tuple(side.axes for side in epilogue.sides),
-           choice_context())
+    # The epilogue by its function itself: traced only by the forward the probe runs, at the signature
+    # `gemm` calls it at, never at a guessed one (a float64 call's accumulator, a groups' side's rows).
+    key = (typed(rows), typed(matrix), jnp.dtype(out_dtype), str(precision), function, sides,
+           tuple(side.axes for side in epilogue.sides), choice_context())
     return _cache.holding(_EPILOGUE_DECISIONS, key, made, DECISIONS_HELD)
 
 
@@ -823,11 +819,10 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     call = batched.batched_gemm_t(
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, pa, px, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, px,
-                                                    out_dtype=out_dtype, precision=precision,
-                                                    interpret_on_cpu=interpret_on_cpu),
-        portable, dense=dense, prologue_axes=prologue_axes, interpret_on_cpu=interpret_on_cpu,
-        hooked=prologue is not None)
+        lambda lf, rf, s, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, prologue_arrays,
+                                            prologue_axes, out_dtype=out_dtype, precision=precision,
+                                            interpret_on_cpu=interpret_on_cpu),
+        portable, dense=dense, interpret_on_cpu=interpret_on_cpu, hooked=prologue is not None)
     return _differentiable_gemm_t(call, portable, lhs, rhs, group_sizes, prologue_arrays, tables)
 
 
@@ -1608,12 +1603,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
         lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, ri, s, pa, px, ea, ex, *, dense: _gemm(
-            lf, ri, s, prologue, pa, px, epilogue, ea, ex, dtypes, several=several,
-            transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-            dense=dense, summed_as=summed_as, selected=selected),
-        portable, dense=dense, prologue_axes=prologue_axes, epilogue_axes=epilogue_axes,
-        interpret_on_cpu=interpret_on_cpu, hooked=prologue is not None or epilogue is not None)
+        lambda lf, ri, s, *, dense: _gemm(
+            lf, ri, s, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays, epilogue_axes,
+            dtypes, several=several, transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
+            precision=precision, dense=dense, summed_as=summed_as, selected=selected),
+        portable, dense=dense, interpret_on_cpu=interpret_on_cpu,
+        hooked=prologue is not None or epilogue is not None, named=selected is not None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 joined, beside, chained)
 
