@@ -2185,9 +2185,9 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                     kinds=kinds)
         # The rings opened once, before the roles' split (a gathered ring's barriers set once).
         streams = _opened(program, streams, located, read.spans, queries=queries)
-        # A deferring walk takes one turn a step, after issuing its logits and the deferred values
-        # (`deferred.step`: FlashAttention 3's ping-pong beside its overlap).
-        turns = not program.ahead if tiles.turns is None else tiles.turns
+        # A deferring walk takes no turns unless pinned (`deferred.step`: its one turn a step after issuing
+        # both products lost to the overlap alone on a GH200, 1.68 FA3's time against 1.31, M-NA-92).
+        turns = not (program.ahead or program.deferred) if tiles.turns is None else tiles.turns
         turn = functools.partial(family.turn, refs.schedule, consumers if turns else 1)
 
         placed = functools.partial(_placed, program, located, read.spans, queries=queries)
