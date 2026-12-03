@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import shaped, walked
 from reference_error import assert_as_exact
 
 from dew import algebra
@@ -130,21 +131,6 @@ def tile_of(values: dict, tile: int) -> dict:
     """Each operand's keys of key tile `tile` (the whole of an operand with no keys axis)."""
     keys = slice(tile * TILE, (tile + 1) * TILE)
     return {name: value[keys] if AXES[name][0] == "keys" else value for name, value in values.items()}
-
-
-def shaped(tile: dict) -> dict:
-    """A tile's operands' shapes and dtypes, by name: a walk's (`Derived.init`, `merge`, `finish`)."""
-    return {name: (value.shape, value.dtype) for name, value in tile.items()}
-
-
-def walked(forms: derive.Derived, tiles: list[dict], product=None, stepped=None):
-    """The state after stepping each of `tiles` (its operands' tiles) in order, from the empty state, each
-    product `product`'s where given (a mainloop's issuer), each step's sums `stepped`'s where given (a
-    mainloop's own step, `Derived.step`'s)."""
-    state = forms.init(shaped(tiles[0]))
-    for tile in tiles:
-        state = forms.step(state, tile, product=product, stepped=stepped)
-    return state
 
 
 def stepping(kind: type, own):
@@ -451,6 +437,7 @@ import sys
 sys.path[:0] = ["tests"]
 import jax.numpy as jnp
 import test_algebra_derive as held
+from algebra_support import shaped
 from egglog import eq, i64, rule, union, var
 
 from dew.algebra import SATURATION, derive, rules
@@ -462,7 +449,7 @@ import os
 from dew.algebra import stored
 
 forms = derive.derive(held.declared(held.attention), accurate=False, saturation=SATURATION)
-tiles = held.shaped(held.tile_of(held.operands(*held.draw(0)), 0))
+tiles = shaped(held.tile_of(held.operands(*held.draw(0)), 0))
 forms.init(tiles)
 first = len(report.rewrites())
 entries = len(os.listdir(stored.directory()))
@@ -603,13 +590,6 @@ def weights(q, k, v, rows, keys):
     del rows, keys
     s = q @ k.T
     return jnp.exp(s - jnp.max(s, axis=-1)[:, None])
-
-
-def one_tile(declaration: derive.Reduction, tile: dict):
-    """`declaration`'s derived walk over the one `tile`, finished."""
-    forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
-    shapes = shaped(tile)
-    return forms.finish(forms.step(forms.init(shapes), tile), tile, shapes=shapes)
 
 
 def test_a_walks_finish_is_its_own_whatever_walk_came_before():

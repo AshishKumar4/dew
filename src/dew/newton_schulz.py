@@ -284,7 +284,8 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
     GH200 the 4B's stacks' Newton-Schulz 330.5 to 305.9 ms, its decision step at four rows 3,768 to
     3,753 ms, its peak 84.5 to 84.7 GB)."""
     # The kernels' products load where an update orthogonalizes, not with the optimizer (row 5556).
-    from dew.nn.kernels.gemm import batched_product, symmetric_gram, symmetric_polynomial
+    from dew.nn.kernels.gemm import batched_product
+    from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 
     rows, columns = x.shape[-2:]
     tall = rows > columns

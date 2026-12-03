@@ -29,6 +29,7 @@ from dew.nn import precision
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, head_product, low_rank, projections, router
+from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.quantization import packed_values
 
@@ -774,12 +775,12 @@ def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(s
     """A softmax's derivative (`categorical.softmax_tangent`, a router's `moe.expert_softmax` and
     `categorical.probabilities` alike) at a cotangent near float32's largest (`EXTREME_COTANGENTS`): its first
     orders finite wherever float64 is a normal float32 and its sums stay in range; and every order, reverse
-    over forward and (but at unequal logits, row 14098) reverse over reverse among them, wherever the plain
-    formula's is too.
+    over forward and reverse over reverse among them, wherever the plain formula's is too (train 1455's
+    review: a where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite).
     Past the first order a probability's own cotangent, `g - sum p g` at the logits' scale, lies past the
-    range where the logits' does not, and reverse mode forms it before the softmax's pullback weighs it back,
-    as JAX's own softmax does (train 1455's review: a where's unselected `-inf` made reverse over forward NaN
-    where the plain formula's is finite)."""
+    range where the logits' does not; the softmax's second derivative takes the logits' directions whole,
+    each over its row's binade (`categorical.tangent_at_logits`), so no order forms it (row 14098: reverse
+    over reverse at unequal logits was NaN)."""
     logits, cotangent = EXTREME_COTANGENTS[point]
     (direction,) = normal_draw(14087, (1, len(logits)))
     args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
@@ -789,10 +790,72 @@ def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(s
         return jax.nn.softmax(x, axis=-1)
 
     assert_contract(_softmax(softmax), *args, truth_fn=plain, taking=ORDER_SETS["first orders"])
-    # At unequal logits reverse over reverse's probabilities' cotangent lies past the range before the outer
-    # pullback weighs it back (row 14098).
-    without = ("grad of grad",) if point == "unequal" else ()
-    assert_contract(_softmax(softmax), *args, truth_fn=plain, plain_fn=plain, without=without)
+    assert_contract(_softmax(softmax), *args, truth_fn=plain, plain_fn=plain)
+
+
+def test_a_softmaxs_second_derivative_reads_no_direction_at_a_class_no_probability_reaches():
+    """A softmax at logits `[0, -1, -inf]` differentiated twice, along `[1, 0, 0]` and along `[2^-40, 0, d]`:
+    the third class, which no probability reaches, moves nothing whatever its direction `d`, `2^127` and zero
+    alike, bit for bit, and the first class's second derivative `p0 (1 - p0) (1 - 2 p0) 2^-40` is no zero,
+    where the masked class's binade normalized the reached `2^-40` away."""
+    from dew.nn import categorical
+
+    logits = jnp.asarray([[0.0, -1.0, -jnp.inf]], jnp.float32)
+    moving = jnp.asarray([[1.0, 0.0, 0.0]], jnp.float32)
+
+    def tangent(z):
+        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
+
+    def second(along):
+        return jax.jvp(tangent, (logits,), (along,))[1]
+
+    large, still = (np.asarray(jax.jit(second)(jnp.asarray([[2.0 ** -40, 0.0, masked]], jnp.float32)))
+                    for masked in (2.0 ** 127, 0.0))
+    np.testing.assert_array_equal(large, still)
+    assert still[0, 0] != 0, still
+
+
+def test_a_softmaxs_second_derivative_keeps_a_small_direction_beside_large_ones_that_vanish():
+    """A softmax at four equal logits differentiated along `[1, -1, 0, 0]` and along `[2^-40, 0, 2^127,
+    -2^127]`, whose large entries meet no change of the first direction: `[2^-43, 0, -2^-44, -2^-44]`, bit
+    for bit, the small entry's share, where the large ones' binade flushed it and left zero."""
+    from dew.nn import categorical
+
+    logits = jnp.zeros((1, 4), jnp.float32)
+    moving = jnp.asarray([[1.0, -1.0, 0.0, 0.0]], jnp.float32)
+    along = jnp.asarray([[2.0 ** -40, 0.0, 2.0 ** 127, -(2.0 ** 127)]], jnp.float32)
+
+    def tangent(z):
+        return jax.jvp(categorical.probabilities, (z,), (moving,))[1]
+
+    second = jax.jit(lambda z: jax.jvp(tangent, (z,), (along,))[1])(logits)
+    np.testing.assert_array_equal(np.asarray(second),
+                                  np.float32([[2.0 ** -43, 0.0, -(2.0 ** -44), -(2.0 ** -44)]]))
+
+
+def test_a_softmaxs_tangent_differentiated_in_its_direction_keeps_its_logits_derivative():
+    """`probabilities`' tangent at logits `[0, -1]` differentiated in its direction along `C = [-3 2^126, 3
+    2^126]` and pulled back in the logits along the first: row 14098's reverse over reverse by another order
+    of the same second derivative, finite and bit for bit the pullback of `C`'s own gradient in the logits,
+    where the direction's derivative read the probabilities alone and their cotangent past the range made it
+    NaN."""
+    from dew.nn import categorical
+
+    logits = jnp.asarray([[0.0, -1.0]], jnp.float32)
+    seed = jnp.zeros((1, 2), jnp.float32)
+    large = jnp.asarray([[-3 * 2.0 ** 126, 3 * 2.0 ** 126]], jnp.float32)
+    first = jnp.asarray([[1.0, 0.0]], jnp.float32)
+
+    def directed(z):
+        return jax.jvp(lambda s: jax.jvp(categorical.probabilities, (z,), (s,))[1], (seed,), (large,))[1]
+
+    def pulled(z):
+        return jax.vjp(categorical.probabilities, z)[1](large)[0]
+
+    found = np.asarray(jax.jit(lambda z: jax.vjp(directed, z)[1](first)[0])(logits))
+    plain = np.asarray(jax.jit(lambda z: jax.vjp(pulled, z)[1](first)[0])(logits))
+    assert np.all(np.isfinite(found)), found
+    np.testing.assert_array_equal(found, plain)
 
 
 def test_a_softmax_tangents_derivative_in_its_probabilities_is_finite_where_a_centering_overflows():
@@ -1432,7 +1495,7 @@ def test_a_biased_xla_projection_in_its_layer_holds_every_order(edge):
 
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
-    """`gemm.symmetric_gram` (`X @ X^T` and `X^T @ X`) and `gemm.symmetric_polynomial`
+    """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`
     (`c0 * I + c1 * A + c2 * (A @ A)`), their custom VJPs declared through
     `derivatives.declared_derivative`: every reverse order, under a nested jit and a scan, finite wherever
     float64 is a normal float32 and wherever the plain formula is (row 11941)."""
@@ -1443,7 +1506,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def plain_gram(operand):
         return jax.lax.dot_general(operand, operand, (((2,), (2,)), ((0,), (0,))))
 
-    assert_contract(lambda operand: gemm.symmetric_gram(operand, out_dtype=operand.dtype),
+    assert_contract(lambda operand: symmetric_gram(operand, out_dtype=operand.dtype),
                     (x_fat,), (d_fat,), c_gram, f"symmetric_gram fat {edge}",
                     truth_fn=plain_gram, plain_fn=plain_gram, without=FORWARD_ORDERS)
 
@@ -1453,7 +1516,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def plain_gram_t(operand):
         return jax.lax.dot_general(operand, operand, (((1,), (1,)), ((0,), (0,))))
 
-    assert_contract(lambda operand: gemm.symmetric_gram(operand, transpose=True, out_dtype=operand.dtype),
+    assert_contract(lambda operand: symmetric_gram(operand, transpose=True, out_dtype=operand.dtype),
                     (x_tall,), (d_tall,), c_gram, f"symmetric_gram tall {edge}",
                     truth_fn=plain_gram_t, plain_fn=plain_gram_t, without=FORWARD_ORDERS)
 
@@ -1464,7 +1527,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
         sq = jax.lax.dot_general(operand, operand, (((2,), (1,)), ((0,), (0,))))
         return poly[0] * jnp.eye(operand.shape[-1], dtype=operand.dtype) + poly[1] * operand + poly[2] * sq
 
-    assert_contract(lambda operand, poly: gemm.symmetric_polynomial(operand, poly, out_dtype=operand.dtype),
+    assert_contract(lambda operand, poly: symmetric_polynomial(operand, poly, out_dtype=operand.dtype),
                     (mat, coeffs), (d_mat, d_coeffs), c_gram, f"symmetric_polynomial {edge}",
                     truth_fn=plain_poly, plain_fn=plain_poly, without=FORWARD_ORDERS)
 
@@ -1472,7 +1535,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     small_x = jnp.asarray([[[0.25]]], jnp.float32)
     big_dy = jnp.asarray([[[2.0 ** 127]]], jnp.float32)
     for transpose in (False, True):
-        _, pull = jax.vjp(lambda operand, t=transpose: gemm.symmetric_gram(operand, transpose=t), small_x)
+        _, pull = jax.vjp(lambda operand, t=transpose: symmetric_gram(operand, transpose=t), small_x)
         (dx_big,) = pull(big_dy)
         np.testing.assert_array_equal(np.asarray(dx_big), np.asarray([[[2.0 ** 126]]], jnp.float32))
 
@@ -1493,7 +1556,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def native_gram_bf(operand):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
         with generation.assumed("sm90"), choose:
-            return gemm.symmetric_gram(operand.astype(jnp.bfloat16), out_dtype=jnp.bfloat16,
+            return symmetric_gram(operand.astype(jnp.bfloat16), out_dtype=jnp.bfloat16,
                                        interpret_on_cpu=True)
 
     def plain_gram_bf(operand):
@@ -1507,7 +1570,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     def native_poly_bf(operand, poly):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
         with generation.assumed("sm90"), choose:
-            return gemm.symmetric_polynomial(operand.astype(jnp.bfloat16), poly, out_dtype=jnp.bfloat16,
+            return symmetric_polynomial(operand.astype(jnp.bfloat16), poly, out_dtype=jnp.bfloat16,
                                              interpret_on_cpu=True)
 
     def plain_poly_bf(operand, poly):

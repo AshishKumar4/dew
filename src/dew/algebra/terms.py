@@ -2043,7 +2043,7 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
     # An abstract scalar: the pass reads a jit's trace after it is made, where a process compiling for a
     # device it does not hold (a compile-only GPU) places no array.
     scalar = jax.ShapeDtypeStruct((), jnp.float32)
-    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, jnp.maximum(a, a), jnp.exp(a),
+    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, -a, jnp.maximum(a, a), jnp.exp(a),
                                        jnp.log1p(a), jnp.expm1(a), jax.lax.rsqrt(a),
                                        jax.lax.integer_pow(a, -1),
                                        *(a.astype(narrow).astype(jnp.float32) for narrow in WIDENED)))(scalar)
@@ -2086,14 +2086,7 @@ def spoken_as(equation: jcore.JaxprEqn) -> str | None:
     return operation.symbol if operation is not None else None
 
 
-def form_value(region_: Region, form: Term, values: list) -> jax.Array:
-    """One chosen `form`'s value over `region_`'s leaves' `values` (a region of the language alone, whose
-    leaves are its inputs), each shared term evaluated once."""
-    (made,) = forms_value(region_, [form], values)
-    return made
-
-
-def forms_value(region_: Region, forms: list[Term], values: list) -> list[jax.Array]:
+def forms_value(region_: Region, forms: Sequence[Term], values: Sequence) -> list[jax.Array]:
     """Chosen `forms`' values over `region_`'s leaves' `values` together, each term any of them shares
     evaluated once (`dew.algebra.program._splices`: roots priced together are made together)."""
     known: dict[Hashable, jax.Array] = {}

@@ -8,11 +8,13 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13734, 13740, 13743, 13751, 14208]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13734, 13740, 13743, 13751, 14208, 15242]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14462, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - XLA:CPU's YNNPACK fusion drops an explicit bfloat16 rounding. [14606]
+- A grouped launch's exact tuning pin keyed before its epilogue is bound reads a user's unbound hook as one marker ('unbound hook', grouped_launch.traced, row…. [15303]
+- A100 (sm80) Mosaic GEMM with a hook whose sides are bf16 vectors (a [rows] row vector, a [depth] depth vector) fails to lower. [15309]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 4519]
 - Performance measurements. [569, 1378]
@@ -22,8 +24,11 @@ This page is generated from the maintainers' findings ledger as each change land
 - Carried JAX fixes upstream. [5403, 10742]
 - Convolution repairs above their owner. [5665]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
-- The recurrence suite's wall: every case within CI's group target. [14410, 14446]
+- The recurrence suite's wall: every case within CI's group target. [14410, 14446, 15232, 15233, 15249, 15261]
 - A named grouped scaled GEMM (FP8 step-scaled, MX or packed Mosaic launch, generation.chosen(grouped_matmul='mosaic')) whose hook no fragment computes (a…. [15130]
+- Attention tests to the bible's §6 and §7 test rules. [15147, 15238, 15239, 15243, 15246, 15265, 15276]
+- Certification fidelity for Pallas-Triton launches. [15155]
+- Base escape (review of the hook-signature class, 2026-12-03). [15228]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
@@ -38,12 +43,13 @@ This page is generated from the maintainers' findings ledger as each change land
 - Spec-alignment pass (kernel-templates.md §4:208-211). [14191]
 - The register model does not hold an H100's one-consumer gated kernel gradient. [14297]
 - A query prologue held in an H100's consumers (attention_mosaic_forward._prologued) whose product reads a 16-bit operand tile against an fp32 width parameter…. [15127]
+- Base escape (review of the hook-signature class). [15230]
 - The JAX fork, releases and installs. [3569]
 - Sm120's scaled GEMM forwards are derived at a tile their compile spills. [12687]
 - Mosaic GPU async_copy's 1D bulk shortcut (jax fork, launch_context.py is_simple_contiguous_copy) clips a contiguous slice at the whole buffer's end, linearly. [12692]
 - The Mosaic GPU decode merge's device bytes (merged._launch_for_block's geometry) charge each block's columns of every slice three times, once a pass, where its…. [12699]
 - A Mosaic GPU kernel's reduction along a tile's rows issues its butterfly's shuffles (SHFL) and cross-lane combines, which emission does not count. [12889]
-- Exact on every path, every edge and every derivative order. [2656]
+- Exact on every path, every edge and every derivative order. [2656, 15205, 15301, 15315]
 - MoE transport, role-aware low precision and observability. [4515]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - A 4B decision start's cold fit spends 152.8 s (template) and 162.2 s (vendor) in 12 traces of templates/report.py's certification program pulled_back…. [6593]
@@ -54,8 +60,8 @@ This page is generated from the maintainers' findings ledger as each change land
 ## Models and interop
 
 - Every recurrence transition and state family. [1300, 1448, 1450, 1451, 1452, 1454, 1457, 1459, 1460, 1646]
-- The suite's wall. [5478, 14449, 14506, 15123]
-- Every decoder scans: one stacked program from training to serving. [15084]
+- The suite's wall. [5478, 14449, 14506, 15123, 15148, 15162, 15234, 15245, 15248, 15251, 15253, 15254, 15258, 15260, 15262, 15266, 15267, 15279]
+- Accuracy: Gemma 3n's MobileNet tower backward in float32 is about 1.5x the reference's (torch) error from float64 on every CPU class. [15310]
 - Dew's per-destination publication lock (dew._files._publishing, theme 63c) is keyed by the destination's name as given. [13744]
 - The remaining releases' media towers. [851, 879]
 - Formats read and written. [871, 2548]
@@ -68,7 +74,9 @@ This page is generated from the maintainers' findings ledger as each change land
 - Time to first step: the compile path's re-derivations. [5556]
 - A single process driving two H100s (Mesh fsdp=2, CUDA 12, driver 570.148.08, NCCL_RUNTIME_CONNECT=0, Dew's default XLA_FLAGS) deadlocks at the first execution…. [12714]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
-- CI time: every test within 120 seconds. [15125]
+- CI time: every test within 120 seconds. [15125, 15163, 15241, 15252, 15255, 15256, 15268, 15272]
+- 3.12:tests/test_step_memory_3.py#4/4 took 365 s. [15240]
+- 3.12:tests/test_step_memory_4.py#3/4 took 289 s. [15257]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - A fact and a question for the step's owner. [6646]
 - Gradients held to an update placed after the backward are parameter-sized temporaries. [6698]
@@ -79,6 +87,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## Data
 
+- 3.12:tests/test_per_shard.py#test_a_kernel_runs_per_shard[gated_delta_rule-mosaic_gpu-data] took 258 s. [15269]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
 - A device-plan search whose devices hold no plan walks the whole remat/head ladder before refusing. [8541]
@@ -93,6 +102,7 @@ This page is generated from the maintainers' findings ledger as each change land
 ## Algebra
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235]
+- 3.12:tests/test_algebra_laws.py#test_every_structure_of_the_forward_is_certified took 269 s. [15264]
 - Released checkpoints judged on GPUs. [1703, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
 - VLLM engine's last_loop cache diverges from its own model code past the sliding window. [638]

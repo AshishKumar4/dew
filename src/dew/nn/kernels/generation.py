@@ -1799,8 +1799,8 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
     attached = contracted("test_an_embedding_lookup_holds_every_order")(
         declared_tangent(kind, holding, tangent))
 
-    def run(*operands):
-        output, saved = forward(*jax.lax.stop_gradient(operands))
+    def run(*operands, **options):
+        output, saved = forward(*jax.lax.stop_gradient(operands), **options)
         return attached(output, *operands), saved
 
     return run
@@ -1841,7 +1841,8 @@ def _perturbed_tangent(portable: Callable, operands, live: Sequence[bool], movin
 def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
                    live_cotangents: bool = False, zero_cotangents: bool = False,
                    primal: Callable | None = None, nested: bool = True,
-                   unread: tuple[int, ...] = (), traced: bool = False) -> Callable:
+                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False
+                   ) -> Callable:
     """A fused kernel as one function of its operands, differentiated at every order through
     `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
     `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
@@ -1858,21 +1859,22 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     the caller's `kind` (`dew.nn.derivatives.declared_tangent`), which the algebra pass reads: a kernel's
     glue (`KernelGlue`), a rule its numerics need as written (`Protected`) or algebra's own (`Algebra`).
 
-    With `live_cotangents`, `backward(saved, operands, cotangent, live)` gives the cotangents of the
-    operands at the indices `live` alone, those a reverse pass differentiates, so a frozen operand's
-    cotangent is never formed. With `zero_cotangents`, an output no reverse pass reaches (its cotangent a
-    symbolic zero) reaches `backward` as None, so a kernel forms nothing for it (an output another product
-    reads in place of its derivative, `gemm`'s `applied`); a higher order's pullback reads zeros there. The
-    operands at `unread` positions, which no derivative reads (`portable` and `backward` alike: a value only
-    the forward multiplies, `gemm`'s `applied`), are no residual of the derivative: it holds each as an empty
-    array of its dtype, so a remat policy that saves the other operands recomputes nothing to form it.
-    `primal(*operands)` gives the output where no derivative is taken (a kernel that saves nothing),
-    `forward`'s where None. Without `nested`, a derivative's level runs `forward` on its operands held
-    still (`_held_still`), not as a custom JVP of its own: a value it names (`checkpoint_name`) is a
-    residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP
-    takes none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a
-    gradient through a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the
-    first differentiate `forward` and `backward` as written (row 8656: the turned rule's crossing form)."""
+    With `live_cotangents`, `backward(saved, operands, cotangent, live)` gives the cotangents of the operands
+    at the indices `live` alone, those a reverse pass differentiates, so a frozen operand's cotangent is never
+    formed; with `live_forward` (not `nested`) `forward(*operands, live=live)` is told that tuple, `saved` may
+    depend on it and `backward` reads it with it. With `zero_cotangents`, an output no reverse pass reaches
+    (its cotangent a symbolic zero) reaches `backward` as None, so a kernel forms nothing for it (an output
+    another product reads in place of its derivative, `gemm`'s `applied`); a higher order's pullback reads
+    zeros there. The operands at `unread` positions, which no derivative reads (`portable` and `backward`
+    alike: a value only the forward multiplies, `gemm`'s `applied`), are no residual of the derivative: it
+    holds each as an empty array of its dtype, so a remat policy that saves the other operands recomputes
+    nothing to form it. `primal(*operands)` gives the output where no derivative is taken (a kernel that saves
+    nothing), `forward`'s where None. Without `nested`, a derivative's level runs `forward` on its operands
+    held still (`_held_still`), not as a custom JVP of its own: a value it names (`checkpoint_name`) is a
+    residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP takes
+    none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a gradient through
+    a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the first differentiate
+    `forward` and `backward` as written (row 8656: the turned rule's crossing form)."""
     import jax
     import jax.numpy as jnp
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
@@ -1913,11 +1915,11 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     level = forward if traced else produced if nested else _held_still(forward, portable, kind)
 
     def bounded_jvp(primals, tangents):
-        output, saved = level(*primals)
         # Only the perturbed operands are the linear map's: its transpose takes no known zero.
         directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
         live = [index for index, direction in enumerate(directions)
                 if not isinstance(direction, SymbolicZero)]
+        output, saved = (functools.partial(level, live=tuple(live)) if live_forward else level)(*primals)
         if not live:
             return output, zero_from_primal(output)
 
@@ -2174,13 +2176,19 @@ def cutlass_built() -> dict[str, str | None]:
     """The generation of the installed dew_cutlass's kernels each CUDA GPU Dew names runs, as the wheel
     dispatches on its compute capability (`dew_cutlass.architecture`, the one statement of it), None for
     one it runs none on or where the wheel is not installed: what CUTLASS's eligibility reads
-    (`grouped_cutlass.cutlass_built_for`). A call's route reads the wheel's presence and its build, so a
+    (`cutlass_build`). A call's route reads the wheel's presence and its build, so a
     program lowered without it, or with another build, is another program, which no executable kept for the
     first is handed for (training.md §6)."""
     import importlib.util
 
     spec = importlib.util.find_spec('dew_cutlass')
     return _cutlass_built_by(None if spec is None else spec.origin)
+
+
+def cutlass_build(target: GpuTarget) -> str | None:
+    """The generation of the installed dew_cutlass's kernels `target` runs (`cutlass_built`'s), None where it
+    runs none or the wheel is not installed: what CUTLASS's eligibility and tile read."""
+    return cutlass_built().get(target.generation)
 
 
 @functools.cache
