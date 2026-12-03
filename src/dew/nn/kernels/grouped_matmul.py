@@ -206,12 +206,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """Whether a consumer thread's `registers` hold at `config`, the call as it runs (`_ran`), as its
         placement holds them (`resources.plan`): within its family's cap at its consumer roles and producer,
         at its residency."""
-        from .templates.gemm import pricing
+        from .templates.gemm import mosaic_gpu, pricing
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         if registers is None or not family.budgets_registers:
             return True
-        roles, producer = config.warpgroups + self.rewritten(ba, family), config.producers.of(self.KERNEL)
+        rewritten = self.rewritten(ba, family)
+        roles = config.warpgroups + mosaic_gpu.rewriters(family, rewritten)
+        producer = mosaic_gpu.producer_registers(config, family, rewritten, self.KERNEL)
         return (registers <= family.registers(roles, producer=producer)
                 and config.programs <= family.programs(roles, registers, producer))
 
@@ -745,7 +747,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """`launch_of`'s launch for the call `ba` as a launch at `config` runs it (`_ran`), a consumer thread
         at `registers`, the register model's for the call as given (`registers`)."""
         from .templates import resources
-        from .templates.gemm import pricing
+        from .templates.gemm import mosaic_gpu, pricing
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         steps = self._steps(ba, config)
@@ -759,10 +761,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         most = family.ring_slots or most
         # A family rewriting the staged rows in a role of its own runs it beside the consumers
         # (`mosaic_gpu.tgmm`'s `roles`).
-        roles = config.warpgroups + self.rewritten(ba, family)
+        rewritten = self.rewritten(ba, family)
+        roles = config.warpgroups + mosaic_gpu.rewriters(family, rewritten)
         # Its producer at the registers its tile states, as its kernel lowers it: a derived tile's its
-        # ladder's first rung (`producers.started`), a pin's as pinned.
-        return resources.Launch(scope, roles, registers, most=most, producer=config.producers.of(self.KERNEL))
+        # ladder's first rung (`producers.started`), a pin's as pinned, no fewer than a rewriting producer's.
+        producer = mosaic_gpu.producer_registers(config, family, rewritten, self.KERNEL)
+        return resources.Launch(scope, roles, registers, most=most, producer=producer)
 
     def rewritten(self, ba, family: mosaic.Family) -> bool:
         """Whether the launch's staged rows are rewritten by `family`'s own role (`rewrites_in_persist`): its

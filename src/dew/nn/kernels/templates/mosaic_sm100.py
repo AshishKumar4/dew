@@ -741,7 +741,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         # Its accumulator turns' barriers, filled and drained (`persist`), each rewritten ring's slots'
         # publish barriers (`prepared`), and its tensor memory's address.
         (accumulators,) = self.persist_schedule(consumers, 0).stated()
-        return ((*accumulators.barriers(), *_publish_barriers(rewrites)),
+        return ((*accumulators.barriers(), *rings.publish_barriers(rewrites)),
                 resources.TMEM_ADDRESS_BYTES)
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
@@ -837,7 +837,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
             rewriting = {}
             if prepared is not None:
-                rewritten = functools.partial(_rewritten, opened, masked, prepared)
+                rewritten = functools.partial(rings.rewritten, opened, masked, prepared)
 
                 def rewrite(index):
                     del index
@@ -848,7 +848,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
         (accumulated,) = roles.scratch(generation.gpu_target())
         # Each ring's slots' rewrites published, a barrier of the ring's own (`prepared`).
-        swizzling.run_scoped(scoped, accumulated, *_publish_barriers(rewrites), *staging,
+        swizzling.run_scoped(scoped, accumulated, *rings.publish_barriers(rewrites), *staging,
                              collective_axes="wg")
 
     def _read_out(self, store: Callable, index, tensor: "Tensor", held: Callable, running: tuple,
@@ -1005,33 +1005,6 @@ def _published(ring: rings.Ring, masked) -> CommittedRing:
     if isinstance(ring, CommittedRing):
         return dataclasses.replace(ring, full=masked)
     return CommittedRing(smem=ring.smem, full=masked, consumed=ring.consumed)
-
-
-def _publish_barriers(rewrites: tuple[int, ...]) -> tuple:
-    """Each rewritten ring's slots' publish barriers (`Tcgen05Rings.persist`'s `prepared`), by its slot count:
-    the one statement `persist` scopes and its planner prices (`persist_scratch`)."""
-    return tuple(plgpu.Barrier(num_barriers=stages) for stages in rewrites)
-
-
-def _rewritten(opened: dict, masked: dict, prepared: Callable, counter, scheduled, done) -> None:
-    """A rewriting role's visit of a persistent tile (`Tcgen05Rings.persist`'s `prepared`): each of its steps'
-    slots, once loaded, rewritten (`prepared(tile, index, slots)`), published to the tensor cores and each
-    ring's `masked` barrier of the step arrived at; none where the tile streams nothing."""
-    del done
-    active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
-
-    @pl.when(active)
-    def _():
-        def step(index, carry):
-            turn = rings.Turn.of(counter + index, min(ring.stages for ring in opened.values()))
-            slots = {name: ring.acquire(turn) for name, ring in opened.items()}
-            prepared(tile, index, slots)
-            plgpu.commit_smem()
-            for barriers in masked.values():
-                plgpu.barrier_arrive(barriers.at[rings.opaque(turn.slot)])
-            return carry
-
-        lax.fori_loop(0, steps, step, None)
 
 
 class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | jax.Array]):
