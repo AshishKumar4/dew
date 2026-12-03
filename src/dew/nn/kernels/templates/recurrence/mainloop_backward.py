@@ -69,7 +69,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     turn_load_scale,
 )
 from dew.nn.kernels.templates.resources import largest_live_set
-from dew.nn.precision import compensated_sum
+from dew.nn.precision import compensated_sum, compensated_total, two_sum
 
 
 def fast_backward_form(delta: bool, rounded: bool, dtype, *, per_key: bool = False,
@@ -714,22 +714,31 @@ def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> alg
     return functools.partial(_coarse_read_issue, issuer, scale=scale)
 
 
-def _leading_apart(issuer: Issuer, name: str, blocks: list) -> jax.Array:
-    """The sum of `blocks`' products `lhs @ rhs`, each operand in fp32's three bf16 parts, as two sums over
-    every block: the parts' smaller products in one accumulator, the leading parts' products in one of its
-    own, added after (row 15301: in one accumulator the leading product accumulated onto the corrections
-    lost their bits to a tensor core's truncation; each of the six its own, the turned fp32 call's launches
-    spilled at every config on an H100). Both run across the blocks, so a later block's leading product
-    meets an earlier one's before any rounds past fp32's range."""
+def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
+    """The sum of `blocks`' products `lhs @ rhs` (`algebra.scores_gradient`'s `ds`, operands in bf16 parts)
+    compensated across the blocks: each block's smaller parts' products in an accumulator of their own, then
+    its leading parts' product in another, every such partial added to a running total with its rounding
+    carried (TwoSum, as `templates.attention`'s compensated blocks), the total and its carry rounded once,
+    the plain total where that reaches an infinity (`precision.compensated_total`). A cancellation among the
+    blocks' products leaves no residual the compensated sum's precision does not (rows 15301, 15314); within
+    one product the tensor core's own order and truncation stand."""
     def part(operand: Parts, index: int) -> Parts:
-        return Parts((operand.refs[index],), jnp.bfloat16)
+        return Parts((operand.refs[index],), operand.dtype if len(operand.refs) == 1 else jnp.bfloat16)
 
     terms = product.terms(len(blocks[0][0].refs), len(blocks[0][1].refs))
     (lead_left, lead_right), smaller = terms[-1], terms[:-1]
-    corrections = issuer.summed([(name, part(lhs, i), part(rhs, j))
-                                 for lhs, rhs in blocks for i, j in smaller])
-    return corrections + issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))
-                                        for lhs, rhs in blocks])
+    partials = []
+    for lhs, rhs in blocks:
+        if smaller:
+            partials.append(issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller]))
+        partials.append(issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))]))
+    if len(partials) == 1:
+        return partials[0]
+    total, carried = two_sum(partials[0], partials[1])
+    for partial in partials[2:]:
+        total, dropped = two_sum(total, partial)
+        carried = carried + dropped
+    return compensated_total((total, carried), total)
 
 
 def _reverse_products(call: Call, bv: int) -> list:
@@ -1702,8 +1711,8 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
                             smem=landing["square"])
 
             issuer = Issuer(call)
-            # An fp32 call's value products, the leading parts' apart (`_leading_apart`, row 15301).
-            value_issue = (functools.partial(_leading_apart, issuer) if max(given.parts, held.parts) > 2
+            # A call's value products in fp32's parts compensated across the value blocks (rows 15301, 15314).
+            value_issue = (functools.partial(_compensated_values, issuer) if max(given.parts, held.parts) > 2
                            else None)
             before: list = [None] * blocks
             for c in range(blocks):

@@ -1463,35 +1463,20 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     rows past its columns' first, as `chunk_scores`'. Without `paired` no pair terms (a call taking no
     decay gradient, `mainloop.Call.decayed`): no scores' product, None in their place."""
     scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)]) if paired else None
-    # Where `value_issue` is given (an fp32 call's three parts), every value block's products as it issues
-    # them, the leading parts' products apart from the corrections: in one accumulator, the leading product
-    # accumulated onto them lost their bits to a tensor core's truncation, the keys' gradient of an fp32
-    # rated call 1.548 times the reference's distance from float64 on a GH200, 1.312 apart (row 15301,
-    # REC-15301-mechanism-gh200).
-    whole = summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)])
+    # Where `value_issue` is given (a call's operands in fp32's bf16 parts), the value blocks' products as it
+    # sums them, compensated across the blocks: in one accumulator, a later block's products accumulated onto
+    # the earlier ones' sum lost their bits to a tensor core's truncation, the keys' gradient of an fp32 rated
+    # call 1.548 times the reference's distance from float64 on a GH200 (row 15301), and a residual of the
+    # blocks' cancelling products stayed where float64 has none (row 15314).
+    ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
+          else value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)]))
+    if column_scale is not None:
+        ds = ds * column_scale[None, :]
     column_gate, column_low = (gate, low) if laid is None else laid
-    lag = _lags(whole.shape) + behind
-    kept = _later_groups(whole.shape, apart) if apart else lag >= 0
-
-    def finished(ds):
-        if column_scale is not None:
-            ds = ds * column_scale[None, :]
-        ds = jnp.where(kept, ds * decayed(gate, low, column_gate, column_low), 0.0) * scale
-        return ds, None if scores is None else jnp.where(lag > 0, ds * scores, 0.0)
-
-    ds, pairs = finished(whole)
-    if value_issue is not None:
-        # Where the leading products' sum apart from their corrections leaves the scaled scores' gradient or
-        # its pair terms past fp32's range, the single accumulator's interleaved sum stands, finite where its
-        # order keeps it so (review of row 15301's fix).
-        split, split_pairs = finished(value_issue("values_ds", [(out_grads(j), values(j).T)
-                                                                for j in range(blocks)]))
-        finite = jnp.isfinite(split)
-        if split_pairs is not None:
-            finite = finite & jnp.isfinite(split_pairs)
-        ds = jnp.where(finite, split, ds)
-        pairs = None if pairs is None else jnp.where(finite, split_pairs, pairs)
-    return ds.astype(dtype), pairs
+    lag = _lags(ds.shape) + behind
+    kept = _later_groups(ds.shape, apart) if apart else lag >= 0
+    ds = jnp.where(kept, ds * decayed(gate, low, column_gate, column_low), 0.0) * scale
+    return ds.astype(dtype), None if scores is None else jnp.where(lag > 0, ds * scores, 0.0)
 
 
 def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
