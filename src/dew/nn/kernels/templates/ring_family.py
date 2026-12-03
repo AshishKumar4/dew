@@ -499,7 +499,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         for at, (step, lo, hi) in enumerate(segments):
             run = stepping(functools.partial(turned, step, lo, hi), lo, hi, first, stages, unrolled=unrolled)
             last = run[-1]._replace(then=drained(lo, hi) if in_flight else None)
-            if deferred and at == len(segments) - 1:
+            if drain is not None and at == len(segments) - 1:
                 last = last._replace(finish=drained_deferred(hi, drain))
             loops += [*run[:-1], last]
         return self.accumulated(tuple(loops), start, shapes, interpret, initial)
