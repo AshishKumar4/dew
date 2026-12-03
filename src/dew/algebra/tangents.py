@@ -20,21 +20,36 @@ from jax.extend import core as jcore
 from dew.algebra import _generated
 
 
-def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> tuple[core.Jaxpr, int]:
+def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct], *,
+               coefficients: bool = False) -> tuple[core.Jaxpr, int]:
     """`spec`'s tangent at `primals`' types as one program over `(*primals, *directions, *values)`, and the
     count of its tangents: JAX's derivative of the meaning (`jax.jvp`), each of the meaning's outputs' values
     an operand of its own (`values`, the forward's), read wherever the derivative reads that output, so a
     tangent stated through its output (an exponential's, a logistic's) reads the value the forward computed,
     as accurately as it computed it. Its outputs are the tangents, then the meaning's outputs as the program
     computes them, which extraction holds equal to the values (`error.choose`'s `equal`): a library rule that
-    computes its primal again (a log-sum-exp's) reads the forward's value too."""
+    computes its primal again (a log-sum-exp's) reads the forward's value too. With `coefficients` (an
+    elementwise meaning's), each primal's coefficient is formed along a unit direction and the direction
+    multiplies it last, `sum_i (d f / d x_i) d_i`: no direction is scaled before its coefficient is whole,
+    so none passes the range where the tangent does not (exp2's `d e^x` past float32's largest where
+    `d (e^x ln 2)` is finite, row 15212; GELU's halved direction an FTZ target flushes, row 15213)."""
     from dew.nn import programs
 
     primals = tuple(primals)
 
     def jvp(*operands):
         count = len(primals)
-        return jax.jvp(spec, operands[:count], operands[count:])
+        if not coefficients:
+            return jax.jvp(spec, operands[:count], operands[count:])
+        at, along = operands[:count], operands[count:]
+        value, tangent = None, None
+        for index in range(count):
+            unit = tuple(jnp.ones_like(x) if place == index else jnp.zeros_like(x)
+                         for place, x in enumerate(at))
+            value, coefficient = jax.jvp(spec, at, unit)
+            term = jax.tree.map(lambda c, d=along[index]: c * d, coefficient)
+            tangent = term if tangent is None else jax.tree.map(jnp.add, tangent, term)
+        return value, tangent
 
     closed = jax.make_jaxpr(jvp)(*primals, *primals)
     jaxpr = closed.jaxpr
@@ -61,11 +76,11 @@ def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> tuple
 
 
 def derived_function(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct], *,
-                     values: bool = False) -> Callable:
+                     values: bool = False, coefficients: bool = False) -> Callable:
     """`derivative`'s program as a function of `(*primals, *directions, *values)`: its tangents (one array
     where `spec` returns one, else their tuple), or with `values` its whole result, the meaning's outputs
     after the tangents."""
-    closed, count = derivative(spec, primals)
+    closed, count = derivative(spec, primals, coefficients=coefficients)
 
     def tangent(*operands):
         found = jcore.jaxpr_as_fun(closed)(*operands)
