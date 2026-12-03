@@ -170,6 +170,18 @@ def operands(shape: Shape, seed: int = 0) -> dict[str, np.ndarray]:
              'beta': 1 / (1 + np.exp(-normal(batch, length, shape.value_heads))),
              'do': normal(batch, length, shape.value_heads, shape.value_width),
              'dfinal': normal(batch, shape.value_heads, shape.key_width, shape.value_width)}
+    if shape.kind == 'lightning':
+        # MiniMax layer zero: the release's ALiBi slopes times its layer factor 1 + 1e-5.
+        # A benchmark arm holds this vector constant; do not substitute random per-token gates
+        # for one implementation, nor FLA's different default head schedule for the other.
+        heads = shape.value_heads
+        base = 1 << (heads.bit_length() - 1)
+        # ALiBi's even schedule followed by odd-indexed heads of the next power of two. The
+        # live Torch reference process intentionally has no Dew/JAX dependency.
+        exponents = np.concatenate((np.arange(1, base + 1) / base,
+                                    np.arange(1, 2 * (heads - base), 2) / (2 * base)))
+        given['slope'] = -np.exp2(-8 * exponents).astype(np.float32) * np.float32(1. + 1e-5)
+        given['g'] = np.broadcast_to(given['slope'], (batch, length, shape.value_heads))
     if shape.kind == 'loglinear':
         # Each query's level weights, softplus as fla's layer forms them.
         given['scales'] = np.log1p(np.exp(normal(batch, length, shape.value_heads, _levels(length))))
@@ -294,16 +306,19 @@ def _loglinear_parts(shape: Shape, given: dict) -> tuple:
 
 def _lightning_parts(shape: Shape, given: dict) -> tuple:
     """A lightning shape's (`_ssd_parts`'s): no kernel of its own beside the template's, fla's port taking no
-    form without the delta rule."""
+    form without the delta rule. Its decay a constant of the call, as the layer's slopes are
+    (`dew.nn.mixers.lightning`) and fla's `g_gamma`: no gradient reaches it (differentiated, the template's
+    arm formed a decay gradient fla's never does)."""
     import jax.numpy as jnp
 
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
     from dew.nn.mixers.lightning import LIGHTNING
 
-    inputs = (*(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v')), given['g'])
+    inputs = tuple(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v'))
+    decay = given['slope']
 
-    def template(q, k, v, g):
-        return chunk(LIGHTNING, Chunk(q, k, v, log_decay=g), chunk_size=shape.chunk)
+    def template(q, k, v):
+        return chunk(LIGHTNING, Chunk(q, k, v, log_decay=decay), chunk_size=shape.chunk)
 
     return inputs, template, {}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
 
@@ -530,13 +545,11 @@ def _fla_loglinear_case(shape: Shape, given: dict, bf16) -> tuple:
 
 def _fla_lightning_case(shape: Shape, given: dict, bf16) -> tuple:
     del shape
-    attention = importlib.import_module('fla.ops.lightning_attn').chunk_lightning_attn
+    attention = importlib.import_module('fla.ops.simple_gla').chunk_simple_gla
     leaves = [given['q'].to(bf16), given['k'].to(bf16), given['v'].to(bf16)]
 
     def run(q, k, v):
-        # fla's MiniMax layer's call: its decay a head's own, from the layer's place (one layer of one,
-        # which times as any other), its scores unscaled as Dew's lightning layer's.
-        return attention(q, k, v, layer_idx=0, num_layers=1, scale=1.0, output_final_state=True)
+        return attention(q, k, v, g_gamma=given['slope'], scale=1.0, output_final_state=True)
 
     return leaves, run, (given['do'].to(bf16), given['dfinal'])
 
