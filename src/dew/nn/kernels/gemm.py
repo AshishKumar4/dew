@@ -1700,7 +1700,9 @@ def _broadcast_alone(epilogue, accs: tuple, sides: tuple, axes_of: tuple) -> tup
                 if eq.params['shape'][0] != rows:
                     return False
             # An entrywise operation broadcasting it implicitly against the accumulator's rows (`acc + b`).
-            elif not (programs.entrywise(eq.primitive) and eq.outvars[0].aval.shape[:1] == (rows,)):
+            elif not (programs.entrywise(eq.primitive)
+                      and isinstance(out := eq.outvars[0].aval, jax.core.ShapedArray)
+                      and out.shape[:1] == (rows,)):
                 return False
         return bool(uses)
 
