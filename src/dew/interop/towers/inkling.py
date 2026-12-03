@@ -73,14 +73,10 @@ def _inkling_weights(hf_tensors: Mapping[str, Stored], path_of: Callable[[str], 
         weight = held(tensors[patch])
         width, pixels = weight.shape
         side = round((pixels // 3) ** 0.5)
-        if 3 * side * side != pixels:
-            raise ValueError(f"{patch} holds {weight.shape}, not a square patch of three channels")
         tensors[patch] = held(np.asarray(weight).reshape(width, side, side, 3).transpose(0, 3, 1, 2)
                               .reshape(width, pixels), contiguous=True)
     if _CLASS_POSITION in tensors:
         table = "embeddings.position_embedding"
-        if table not in tensors:
-            raise ValueError(f"{_CLASS_POSITION} is the position table's first row, beside {table}")
         tensors[table] = held(np.concatenate([np.asarray(held(tensors.pop(_CLASS_POSITION)))[None],
                                               np.asarray(held(tensors[table]))]), contiguous=True)
     return placed(tensors, path_of, param_dtype)

@@ -369,10 +369,12 @@ def without_config_field(source: Path, directory: Path, *path: str) -> Path:
     return respelled(source, directory, dropped)
 
 
-def fixture_with_meta(path: Path) -> tuple[dict[str, np.ndarray], dict]:
-    """A recorded fixture's arrays and its JSON `meta` record, which it stores as bytes."""
-    arrays = fixture_arrays(path)
-    return arrays, json.loads(arrays.pop("meta").tobytes())
+def vae_tree(tensors: dict[str, np.ndarray]) -> dict:
+    """A Diffusers AutoencoderKL's tensors as the KL VAE binds them (`_vae_path`), read whole."""
+    from dew.interop.autoencoders.vae import _vae_path
+    from dew.interop.weights import placed
+
+    return placed(tensors, lambda name: _vae_path(name, np.ndim(tensors[name])))[0]
 
 
 def fixture_arrays(path: Path) -> dict[str, np.ndarray]:
@@ -517,15 +519,6 @@ def posterior_of(moments) -> tuple[jax.Array, jax.Array]:
 
     mean, log_variance = posterior_moments(moments)
     return mean, jnp.exp(0.5 * log_variance)
-
-
-def recorded_gradients(part, precision: str, inputs, names) -> np.ndarray:
-    """A source's recorded gradients at `precision` (`fp32`, `fp64`), raveled in one order: its
-    `inputs`' (`{precision}.grad_<input>`) then its parameters' (`{precision}.grad_param.<name>`),
-    each read through `part`."""
-    leaves = [part(f"{precision}.grad_{name}") for name in inputs]
-    leaves += [part(f"{precision}.grad_param.{name}") for name in names]
-    return np.concatenate([np.ravel(leaf) for leaf in leaves])
 
 
 def scaled_gap(actual, expected) -> float:
