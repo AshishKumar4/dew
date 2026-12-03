@@ -58,6 +58,7 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import itertools
 import math
 import re
 import sys
@@ -2034,6 +2035,22 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
         return [dataclasses.replace(leaf, array=part)
                 for part in split_columns(leaf.array, widths, axis=axis)]
     raise TypeError(f"a {type(leaf).__name__} is not a packed kernel this splits")
+
+
+def kernel_columns(leaf, spans: Sequence[tuple[int, int]], *, axis: int = -1) -> list | None:
+    """`leaf`'s columns along `axis` in each of `spans` (`[start, end)` each, disjoint), a leaf a span: a
+    packed projection's kernel read at its members' columns (`dew.nn.dense.column_product`, row 15047), as
+    `split_columns` splits one (a plain array; a Qwix QArray, its scales and zero points with it, a shared one
+    whole; the serving tree's annotated one, its recipe kept), each column's values and scales its own. None
+    where a span cuts a scale's tile: no product of its columns is then the whole kernel's."""
+    held = leaf.array if isinstance(leaf, Annotated) else leaf
+    size = np.shape(held.qvalue if isinstance(held, _qwix().QArray) else held)[axis]
+    edges = sorted({0, size, *(edge for span in spans for edge in span)})
+    try:
+        parts = split_columns(leaf, [end - start for start, end in itertools.pairwise(edges)], axis=axis)
+    except ValueError:
+        return None
+    return [parts[edges.index(start)] for start, _ in spans]
 
 
 def _rules(spec: Quantization, training: bool) -> list:
