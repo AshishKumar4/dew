@@ -558,6 +558,9 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
                 return step(index, carry, at)[0], jnp.ones((), jnp.int32)
 
             state = lax.fori_loop(loop.lo, loop.hi, stepped, state)
+            if loop.finish is not None:
+                raise ValueError(f"{self._HOME}: a walk issues no deferred product (its products' "
+                                 "barriers are its turn's)")
             if loop.then is not None:
                 loop.then()
         return state[0], accumulators
