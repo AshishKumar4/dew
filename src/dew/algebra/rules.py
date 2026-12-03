@@ -517,7 +517,7 @@ def _stable() -> tuple[RuleFamily, ...]:
             rewrite(one.binary("sub", x.unary("logistic", logged), subbed)).to(
                 x.unary("neg", negated).unary("logistic", logged), unit(one), plain(subbed),
                 eq(negated).to(stock("neg"))),),
-            (lambda x: 1 - jax.nn.sigmoid(x), lambda x: jax.nn.sigmoid(-x), _LOGISTIC)),
+            (lambda x: 1 - 1 / (1 + jnp.exp(-x)), lambda x: 1 / (1 + jnp.exp(x)), _LOGISTIC)),
         RuleFamily("one less than the exponential", (
             rewrite(x.unary("exp", exped).binary("sub", one, subbed)).to(
                 x.unary("expm1", minus_one), unit(one), plain(subbed), eq(minus_one).to(stock("expm1"))),),

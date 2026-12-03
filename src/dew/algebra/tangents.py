@@ -155,14 +155,15 @@ def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "
     (`dew.nn.derivatives.declared_tangent`) with its rule an `Algebra` span, which the program pass rewrites
     as any math, and its primal's span `kind` (`Protected` by default: an accurate primal's error-free
     transforms are kept as written)."""
-    from dew.nn.derivatives import Algebra, Protected, declared_tangent
+    from dew.nn.derivatives import Algebra, Protected, contracted, declared_tangent
 
     def value(*arguments):
         return declared(*arguments)
 
-    declared = declared_tangent(Protected() if kind is None else kind, primal,
-                                derived_rule(value, name, layout=layout, axes=axes),
-                                nondiff_argnums=nondiff_argnums, rule_kind=Algebra())
+    declared = contracted("test_every_derived_tangent_holds_every_order")(
+        declared_tangent(Protected() if kind is None else kind, primal,
+                         derived_rule(value, name, layout=layout, axes=axes),
+                         nondiff_argnums=nondiff_argnums, rule_kind=Algebra()))
     return declared
 
 

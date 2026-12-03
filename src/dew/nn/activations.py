@@ -81,6 +81,13 @@ def _logistic(x) -> jax.Array:
     return logistic_value(given).astype(given.dtype)
 
 
+def logistic_meaning(x):
+    """`1 / (1 + e^-x)` in at least float32, rounded once to `x`'s dtype: the one logistic's meaning, whose
+    JAX derivative the engine derives `logistic`'s tangent from (`dew.algebra.tangent_cases`' `logistic`)."""
+    wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))
+    return jax.nn.sigmoid(wide).astype(x.dtype)
+
+
 _logistic_rule = tangents.derived_rule(lambda x: logistic(x), "logistic")
 """Dew's one logistic's tangent rule, the engine's (`dew.algebra.tangent_cases`' `logistic`)."""
 

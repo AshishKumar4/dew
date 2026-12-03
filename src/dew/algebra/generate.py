@@ -555,12 +555,12 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
     held = in_range(function, operands, edged, truth=truth, primals=len(primals),
                     plain=function if form.excused else None)
     # The gate's operands: a cotangent of each tangent beside them (`tangents.with_transpose`).
-    results = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-                    for leaf in jax.tree.leaves(jax.eval_shape(function, *operands)))
-    pulled = (*operands, *results)
+    tangent_types = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                          for leaf in jax.tree.leaves(jax.eval_shape(function, *operands)))
+    pulled = (*operands, *tangent_types)
     pulled_cases = dataclasses.replace(cases, operands=(pulled,),
-                                       draw=tangents.cotangents_drawn(cases.draw, len(results)),
-                                       families={label: tangents.cotangents_drawn(drawn, len(results))
+                                       draw=tangents.cotangents_drawn(cases.draw, len(tangent_types)),
+                                       families={label: tangents.cotangents_drawn(drawn, len(tangent_types))
                                                  for label, drawn in cases.families.items()})
     for target in form.cases.targets:
         for policy in form.cases.policies:
@@ -599,8 +599,13 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
                 closed = closed.replace(jaxpr=programs.with_equations(
                     closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
             made[key] = tangents.sliced(candidate.function, count)
-            text, _ = printed.source(closed, "form", compensated=candidate.compensated,
-                                     borrow_shapes=True)
+            # A body of bindings (`printed.formed`), whose spans the module's other forms share factor into
+            # helpers (`_component_sharing`); a compensated form's printed text, checked as it prints.
+            if candidate.compensated:
+                text, _ = printed.source(closed, "form", compensated=True, borrow_shapes=True)
+            else:
+                text, _ = printed.formed(closed, borrow_shapes=True)
+                printed.held(printed.loaded(text.render("form"), "form"), closed)
             found.append(_Chosen(name, policy, target, case, operands, text,
                                  len(closed.jaxpr.outvars) == 1, shaped=False))
     return found

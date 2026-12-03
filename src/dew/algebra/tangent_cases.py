@@ -111,8 +111,10 @@ def softplus(x):
 
 
 def logistic(x):
-    """`1 / (1 + e^-x)` in at least float32, rounded once to `x`'s dtype: `activations.logistic`'s meaning."""
-    return jax.nn.sigmoid(_wide(x)).astype(x.dtype)
+    """`activations.logistic`'s meaning (`activations.logistic_meaning`, the one module calling JAX's)."""
+    from dew.nn import activations
+
+    return activations.logistic_meaning(x)
 
 
 def gelu_exact(x):
