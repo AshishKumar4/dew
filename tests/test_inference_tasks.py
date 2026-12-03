@@ -11,7 +11,7 @@ import optax
 import pytest
 from flax import linen as nn
 from model_support import attending, decoder
-from serving_support import assert_same_generation
+from serving_support import assert_same_draws, assert_same_generation
 
 from dew.data.dataset import Loader
 from dew.diffusion.block import BlockProcess
@@ -274,9 +274,9 @@ def test_a_task_moves_onto_a_mesh_with_the_variables_it_holds():
         jax.device_count()
     }
     rows = [[1, 2, 3], [4, 5, 6]]
-    assert_same_generation(
-        placed(rows, 5, key=jax.random.key(1)).host(), task(rows, 5, key=jax.random.key(1)).host()
-    )
+    # The draws to the bit; the likelihoods are two programs' of one arithmetic (each mesh's), which check
+    # 1 holds over meshes (test_serving's mesh rows), not here.
+    assert_same_draws(placed(rows, 5, key=jax.random.key(1)), task(rows, 5, key=jax.random.key(1)))
 
 
 @attending("xla")

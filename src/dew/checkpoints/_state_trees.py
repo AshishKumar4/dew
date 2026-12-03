@@ -234,8 +234,8 @@ def _stored_as_delta(average, live) -> bool:
     return (isinstance(average, jax.Array) and isinstance(live, jax.Array)
             and average.dtype == live.dtype and average.shape == live.shape
             and jnp.issubdtype(average.dtype, jnp.floating)
-            and isinstance(average.sharding, (jax.sharding.NamedSharding,
-                                              jax.sharding.SingleDeviceSharding))
+            and (isinstance(average.sharding, jax.sharding.NamedSharding)
+                 or jax.sharding.is_single_device_sharding(average.sharding))
             and "pinned_host" not in (average.sharding.memory_kind, live.sharding.memory_kind))
 
 

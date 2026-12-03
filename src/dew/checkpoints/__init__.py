@@ -636,7 +636,7 @@ def _host_read(*, from_local: bool) -> ocp.ArrayRestoreArgs:
     checkpoint knows device arrays only, so its leaves land on one of this
     process's devices and come home from there."""
     if from_local:
-        return ocp.ArrayRestoreArgs(sharding=jax.sharding.SingleDeviceSharding(jax.local_devices()[0]))
+        return ocp.ArrayRestoreArgs(sharding=jax.sharding.make_single_device_sharding(jax.local_devices()[0]))
     return ocp.ArrayRestoreArgs(restore_type=np.ndarray)
 
 
