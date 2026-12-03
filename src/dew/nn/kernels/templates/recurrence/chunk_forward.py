@@ -269,7 +269,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
 
     if epilogue is not None:
         assert fused is not None or skip is None, "the epilogue follows the skip"
-        if epilogue.emits:
+        if epilogue.emits and normed is not None:
             # Each head's totals `[HV, R]` laid as its rows are: the group's norm finished from them in one
             # pass over the output (`norms.grouped_finished`).
             o, totals = o
