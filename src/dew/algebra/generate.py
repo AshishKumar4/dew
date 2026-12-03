@@ -554,13 +554,28 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
                                                                 largest=True)})
     held = in_range(function, operands, edged, truth=truth, primals=len(primals),
                     plain=function if form.excused else None)
+    # The gate's operands: a cotangent of each tangent beside them (`tangents.with_transpose`).
+    results = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                    for leaf in jax.tree.leaves(jax.eval_shape(function, *operands)))
+    pulled = (*operands, *results)
+    pulled_cases = dataclasses.replace(cases, operands=(pulled,),
+                                       draw=tangents.cotangents_drawn(cases.draw, len(results)),
+                                       families={label: tangents.cotangents_drawn(drawn, len(results))
+                                                 for label, drawn in cases.families.items()})
     for target in form.cases.targets:
         for policy in form.cases.policies:
             label = f"{qualified} ({policy}, {target}, {case})"
-            checked = admits(function, operands, cases, label, truth=truth)
+            # Judged beside its transpose, as a gradient reads it: reverse mode's accuracy is the rule's too
+            # (a bias's broadcast summed in its own narrow dtype, a product's transposed precision).
+            checked = admits(tangents.with_transpose(function, len(primals), len(values)), pulled,
+                             pulled_cases, label,
+                             truth=tangents.with_transpose(truth, len(primals), len(values)))
 
             def gate(candidate: Callable, reference: Callable, checked=checked, count=count) -> bool:
-                return checked(tangents.sliced(candidate, count), tangents.sliced(reference, count))
+                def both(found: Callable) -> Callable:
+                    return tangents.with_transpose(tangents.sliced(found, count), len(primals), len(values))
+
+                return checked(both(candidate), both(reference))
             key = (policy, tangents.TARGET, signature)
             single = not isinstance(jax.eval_shape(function, *operands), tuple)
 

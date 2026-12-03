@@ -112,6 +112,34 @@ def drawn(meaning: Callable, draw: Callable, count: int, *, largest: bool = Fals
     return drawing
 
 
+def with_transpose(tangent_fn: Callable, primals: int, values: int) -> Callable:
+    """`tangent_fn` (over `(*primals, *directions, *values)`, a direction a primal) beside its transpose,
+    reverse mode's of it: over those operands and then a cotangent for each of its results,
+    `(tangent, the directions' cotangents)`, as a gradient reads the rule (`jax.vjp` along the directions,
+    the rule linear in them)."""
+    def both(*operands):
+        count = 2 * primals + values
+        fixed, moving = operands[:primals], operands[primals:2 * primals]
+        held, cotangents = operands[2 * primals:count], operands[count:]
+        found = tangent_fn(*fixed, *moving, *held)
+        _, pull = jax.vjp(lambda *d: tangent_fn(*fixed, *d, *held), *moving)
+        return found, pull(tuple(cotangents) if isinstance(found, tuple) else cotangents[0])
+
+    return both
+
+
+def cotangents_drawn(draw: Callable, count: int) -> Callable:
+    """`draw`'s operands and then `count` cotangents drawn standard normal at the last `count` operand
+    types (`with_transpose`'s)."""
+    def drawing(seed: int, operands):
+        given = tuple(draw(seed, operands[:-count]))
+        rng = np.random.default_rng([seed, 3])
+        return (*given, *(np.asarray(rng.standard_normal(operand.shape), operand.dtype)
+                          for operand in operands[-count:]))
+
+    return drawing
+
+
 GENERATED = "dew.algebra.tangent_cases_derived"
 """The generated module of every derived tangent's forms (`dew.algebra.tangent_cases`'s declarations)."""
 
