@@ -17,9 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import psutil
-from check1_wire import DRAWS, LATER, POOL, RECORDS
-
-from tools.armada import host
+from check1_wire import DRAWN_ON, DRAWS, LATER, POOL, RECORDS
 
 
 class PoolRefused(AssertionError):
@@ -131,11 +129,12 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     found = payload(start, stop)
     # Beside its own units, the plan's span its task draws (DRAWS), which a weighed check's units sit past.
     task_start, task_stop = (int(part) for part in span.split(":"))
-    # The CPU class its units were drawn on (`host.cpu_class`), which its judge says of the draws it pooled
-    # (ci.py's `site_classes`): a check-1 verdict is its draws' class's, never its judge's own host's.
+    # The CPU class its units were drawn on (DRAWN_ON, its task's), which its judge says of the draws it
+    # pooled (ci.py's `site_classes`): a check-1 verdict is its draws' class's, never its judge's own host's.
     seconds = {"site": site, "start": start, "stop": stop, "task_start": task_start, "task_stop": task_stop,
                "draws": time.perf_counter() - drawing, "before": began - psutil.Process().create_time(),
-               "cpu_class": host.cpu_class(), **(phases() if phases else {})}
+               **({"cpu_class": os.environ[DRAWN_ON]} if os.environ.get(DRAWN_ON) else {}),
+               **(phases() if phases else {})}
     path = Path(records) / f"{_file(site)}.{start}-{stop}.pkl"
     path.parent.mkdir(parents=True, exist_ok=True)
     _published(path.with_suffix(".seconds.json"), json.dumps(seconds).encode())
