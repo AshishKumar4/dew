@@ -228,7 +228,7 @@ def boot() -> None:
     importer = followed.imports(lambda item: write(owner(), item))
     sys.meta_path.insert(0, importer)
     sys.meta_path.append(followed.missed(lambda item: write(owner(), item), root))
-    followed.opening(kept, root)
+    followed.opening(kept, root, owner)
     sys.monitoring.use_tool_id(TOOL, "dew-test-cache")
     sys.monitoring.register_callback(TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(TOOL, sys.monitoring.events.PY_START)

@@ -461,3 +461,22 @@ def test_an_amperes_prologue_reads_its_16_bit_side_vectors_whole():
     with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
         actual = jax.jit(product)(x, w, r, g)
     np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+@pytest.mark.parametrize(("kernel", "x64", "capable"), [("cutlass", False, False), ("mosaic", False, True),
+                                                        ("mosaic", True, False)],
+                         ids=["cutlass", "template", "template under x64"])
+def test_epilogue_capable_answers_for_the_epilogue_a_call_hands_it(kernel, x64, capable):
+    """`gemm.epilogue_capable` of a real epilogue, a bfloat16 bias's `[1, N]` fp32 side
+    (`projections.bias_epilogue`), on abstract operands: CUTLASS named takes no epilogue, the template named
+    takes it, and the template named where x64 is enabled refuses the product itself, which answers False
+    rather than raising; each reporting nothing."""
+    from dew.nn.kernels.projections import bias_epilogue
+
+    rows = jax.ShapeDtypeStruct((ROWS, DEPTH), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((DEPTH, WIDTH), jnp.bfloat16)
+    hook = bias_epilogue(jnp.zeros((WIDTH,), jnp.bfloat16), WIDTH, jnp.bfloat16)
+    with (jax.enable_x64(new_val=x64), generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
+          generation.routes() as found):
+        assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16, epilogue=hook) is capable
+    assert not found
