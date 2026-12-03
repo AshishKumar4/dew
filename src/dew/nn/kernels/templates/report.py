@@ -1470,7 +1470,7 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tu
     # attached GPU's certification is the compile a deviceless build of its generation made (row 8372).
     with kernels_read():
         compiled = xla_compiled(lowered, None)
-    return {name: (modules[name], binary) for binary in binaries(compiled, spills=True)
+    return {name: (modules[name], binary.with_model(traced)) for binary in binaries(compiled, spills=True)
             if (name := launch_name(binary.kernel, binary.launch)) in modules}
 
 
@@ -2406,13 +2406,11 @@ def _recorded(found: list, *, stepped: bool) -> None:
     """Each of `found`'s misses recorded and logged, stepped down where `stepped` and its kernel a
     launch's."""
     for _, report, launch in found:
-        stated = None if report.launch is None else traced(report.launch)
-        model = None if stated is None else stated.kernels.get(report.kernel)
         miss = Miss(report.kernel, None if launch is None else launch.op,
                     None if launch is None else launch.config, report.registers, report.spills,
                     stepped and launch is not None,
                     serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
-                    modelled=None if model is None else model.registers)
+                    modelled=report.with_model(traced).modelled)
         if _record(None, miss):
             _log.warning("kernel %s %s at %s registers against its model's %s (%s at %s); %s", miss.kernel,
                          miss.reason, miss.registers, miss.modelled, miss.op, miss.config,
