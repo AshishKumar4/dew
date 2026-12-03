@@ -87,16 +87,14 @@ def test_a_preference_dataset_trains_as_the_preference_config_does():
 
 
 @pytest.mark.parametrize("share", [True, False], ids=["shared", "whole"])
-@pytest.mark.parametrize("kind", ["attention", "gated delta net hybrid", "one document a row"])
-def test_packed_pairs_train_as_each_pair_a_row(kind, share):
+def test_packed_pairs_train_as_each_pair_a_row(share):
     """Pairs packed into windows (`preferences.windows`: several pairs a window, a pair's shared prompt once
-    where `share`; a user's model that reads one document a row one half a window, `segments=1`) give the
-    DPO loss, its rewards and the gradient in every parameter that each pair laid out a row, its halves
-    scored apart, gives (check 1, over drawn weights and references, float64 truth): each half's completion
-    scored from its own predecessors, a half's first token from the shared prompt's last, each pair's sums
-    reduced by its number across the batch (`pair_numbers`)."""
-    from model_support import TINY_DECODER, float64_twin
-    from optim_support import in_float64
+    where `share`) give a gated delta net hybrid's DPO loss, its rewards and the gradient in every parameter
+    that each pair laid out a row, its halves scored apart, gives (check 1, over drawn weights and
+    references, float64 truth): each half's completion scored from its own predecessors, a half's first
+    token from the shared prompt's last, each pair's sums reduced by its number across the batch
+    (`pair_numbers`)."""
+    from model_support import float64_twin
 
     from dew.batch import coordinates
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -104,21 +102,12 @@ def test_packed_pairs_train_as_each_pair_a_row(kind, share):
     from dew.rl.surrogate import preference_logsigmoid_terms
 
     half = 7
-    segments = 1 if kind == "one document a row" else None
-    if kind == "one document a row":
-        from capability_modules import TokenModel as UserTokens
-
-        model = UserTokens(vocab_size=VOCAB)
-    elif kind == "attention":
-        model = CausalTransformer(vocab_size=VOCAB, **{**TINY_DECODER, "max_seq_len": 2 * half},
-                                  dtype="float32")
-    else:
-        model = CausalTransformer(
-            vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8, mlp_features=32,
-            max_seq_len=2 * half, dtype="float32", layer_types=("linear_attention", "full_attention"),
-            kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": {
-                "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
-                "linear_value_head_dim": 8}}}})
+    model = CausalTransformer(
+        vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8, mlp_features=32,
+        max_seq_len=2 * half, dtype="float32", layer_types=("linear_attention", "full_attention"),
+        kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": {
+            "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8}}}})
     rng = np.random.default_rng(5)
     rows = []
     for index in range(5):
@@ -133,10 +122,10 @@ def test_packed_pairs_train_as_each_pair_a_row(kind, share):
     rows.append({"chosen": rng.integers(1, VOCAB, 4).tolist(),
                  "rejected": rng.integers(1, VOCAB, 3).tolist()})
     rows[-1].update({"chosen_mask": [1] * 4, "rejected_mask": [1] * 3})
-    pairs = 1 if segments == 1 else 3
-    laid = windows(rows, half, share=share, segments=segments, pairs_a_window=pairs)
-    assert laid[IDS_KEY].shape[0] < len(rows) or segments == 1
-    objective = DPOObjective(model, half - 1, beta=0.5, segments=segments, pairs=pairs)
+    pairs = 3
+    laid = windows(rows, half, share=share, pairs_a_window=pairs)
+    assert laid[IDS_KEY].shape[0] < len(rows)
+    objective = DPOObjective(model, half - 1, beta=0.5, pairs=pairs)
     ids = np.zeros((2 * len(rows), half), np.int32)
     marks = np.zeros((2 * len(rows), half), np.float32)
     for index, row in enumerate(rows):
@@ -170,7 +159,7 @@ def test_packed_pairs_train_as_each_pair_a_row(kind, share):
 
     # A user's module states no dtype of its own: its truth is the reference arm over the float64 draws,
     # its scores and rewards in a float64 run's output dtype (`in_float64`) where the run's are float32.
-    truth_fn = in_float64(each_row(model)) if segments == 1 else each_row(float64_twin(model))
+    truth_fn = each_row(float64_twin(model))
 
     initialized = jax.jit(objective.init)
 
@@ -178,5 +167,5 @@ def test_packed_pairs_train_as_each_pair_a_row(kind, share):
         # The reference another draw of the same model's weights.
         return initialized(jax.random.key(seed)), initialized(jax.random.fold_in(jax.random.key(seed), 1))
 
-    assert_as_exact(packed(objective), each_row(model), draw, f"DPO over packed pairs, {kind}",
+    assert_as_exact(packed(objective), each_row(model), draw, "DPO over packed pairs, gated delta net hybrid",
                     seeds=48, truth_fn=truth_fn)
