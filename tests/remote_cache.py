@@ -182,13 +182,14 @@ class RemoteCache:
         self.fetched: dict[str, list[str]] = {}
         """The programs each bundle's GET brought, in the bundle's order."""
         self.held: dict[str, set[str]] = {}
-        """The programs each bundle holds on the Worker, as read or last written."""
+        """The entries each bundle holds on the Worker, as read or last written, each by its identity
+        (`_identity`)."""
         self.queued: dict[str, set[str]] = {}
-        """The compiled programs each bundle's last upload was made for: a bundle the cap cut short is not
-        sent again until its tests compile another."""
+        """The entries each bundle's last upload was made for, by their identities: a bundle the cap cut short
+        is not sent again until its tests compile another or certify another verdict."""
         self.chunked: dict[str, list[list[str]]] = {}
-        """The programs of each chunk of each bundle on the Worker, as read or last written: a chunk that
-        holds the same is not sent again."""
+        """The entries of each chunk of each bundle on the Worker, as read or last written, by their
+        identities: a chunk that holds the same is not sent again."""
         self.unrestored: set[str] = set()
         """The bundles whose fetched programs did not all reach the directory: never written back, so a
         partial restore does not replace a whole bundle."""
@@ -372,7 +373,10 @@ class RemoteCache:
                 self.unrestored.add(file)
                 self._failed(error)
             self.fetched[file] = keys
-            self.held[file] = {key for key, _ in entries}
+            # Each store as restored (`_restored_store`), so a store the run grows reads as changed.
+            self.held[file] = self._identities(file, (key for key, _ in entries))
+            self.chunked[file] = [[self._identity(file, key) for key in keys_]
+                                  for keys_ in self.chunked.get(file, [])]
         if keys and file not in self.unrestored:
             self._answered()
         with self.lock:
@@ -408,6 +412,21 @@ class RemoteCache:
             self.bytes_fetched += read
             self.programs_dropped += dropped
         return entries
+
+    def _identity(self, file: str, key: str) -> str:
+        """Entry `key` of bundle `file` as its chunks are compared: a program by its name, which names its
+        bytes (JAX's key); a certification store (`VERDICTS`), whose name stays as it gains entries, by its
+        name and the entries the bundle holds of it (`bundle_entries`), so one that gained a verdict is sent
+        again (row 15209: compared by name, a task that certified a verdict into a store its bundle held,
+        compiling no program, never sent it, and each cold task certified it again)."""
+        if not key.startswith(VERDICTS):
+            return key
+        own = sorted(json.dumps(sorted(entry)) for entry in self.bundle_entries.get(file, {}).get(key, set()))
+        return f"{key}#{hashlib.sha256(json.dumps(own).encode()).hexdigest()[:16]}"
+
+    def _identities(self, file: str, keys) -> set[str]:
+        """`keys` of bundle `file` by their identities (`_identity`)."""
+        return {self._identity(file, key) for key in keys}
 
     def _seeded(self, key: str, value: bytes) -> bool:
         return seeded(self.directory, key, value)
@@ -494,7 +513,8 @@ class RemoteCache:
                 # What it keeps: the fetched programs its run loaded (a recut group's, borrowed from its
                 # file's other cuts, `_siblings`, written under its own cut once), and those it compiled.
                 wanted = {*written, *fetched}
-                if not wanted or wanted == self.queued.get(file) or wanted == self.held.get(file):
+                identities = self._identities(file, wanted)
+                if not wanted or identities in (self.queued.get(file), self.held.get(file)):
                     return
             # Laid out by the programs' sizes alone, no payload read: one bundle's payloads read once, for the
             # chunks it sends.
@@ -506,16 +526,18 @@ class RemoteCache:
                 if displaced & set(written) - still:
                     fetched, layout = loaded, pruned
                     wanted = {*written, *fetched}
+                    identities = self._identities(file, wanted)
         except UNREACHABLE as error:
             self._failed(error)
             return
-        kept = {key for keys in layout for key in keys}
+        chunks = [[self._identity(file, key) for key in keys] for keys in layout]
+        kept = {identity for keys in chunks for identity in keys}
         with self.state:
             if not kept or kept == self.held.get(file, set()):
-                self.queued[file] = wanted
+                self.queued[file] = identities
                 return  # nothing new fits: the Worker's bundle stays as it is
             held = self.chunked.get(file, [])
-        changed = [index for index, keys in enumerate(layout) if index >= len(held) or keys != held[index]]
+        changed = [index for index, keys in enumerate(chunks) if index >= len(held) or keys != held[index]]
         # Its changed chunks' payloads read before anything is held sent: a close that cannot read one sends
         # nothing, and the next sends it.
         try:
@@ -524,9 +546,9 @@ class RemoteCache:
             self._failed(error)
             return
         with self.state:
-            self.queued[file] = wanted
+            self.queued[file] = identities
             self.held[file] = kept
-            self.chunked[file] = [list(keys) for keys in layout]
+            self.chunked[file] = chunks
         for index, body in bodies:
             self.uploads.put((self._chunk(file, index), body))
         # The chunks it held past those it now fills, deleted, so the next fetch ends where this bundle does.
