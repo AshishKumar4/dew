@@ -33,7 +33,10 @@ def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> jcore
     values = [jcore.Var(atom.aval) for atom in produced]
     swapped = {atom: value for atom, value in zip(produced, values, strict=True)
                if isinstance(atom, jcore.Var) and atom not in jaxpr.invars}
-    equations = [equation.replace(invars=[swapped.get(atom, atom) if isinstance(atom, jcore.Var) else atom
+    # AD's sum of cotangent or tangent contributions (`add_any`) is an addition, as the language reads it.
+    equations = [equation.replace(primitive=jax.lax.add_p if equation.primitive.name == "add_any"
+                                  else equation.primitive,
+                                  invars=[swapped.get(atom, atom) if isinstance(atom, jcore.Var) else atom
                                           for atom in equation.invars])
                  for equation in jaxpr.eqns]
     from dew.nn import programs
