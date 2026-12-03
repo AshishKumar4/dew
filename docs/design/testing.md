@@ -38,7 +38,7 @@ Every Pallas or FFI kernel runs per shard through `tests/sharded.py::assert_runs
 
 ## Settings and devices
 
-Each scenario runs a small covering set over the settings axes, chosen pairwise, so every pair of settings meets once:
+Each scenario runs a small covering set over the settings axes, in which every value of every setting occurs (the kernel and decision matrices keep their pairwise sets):
 
 - precision: fp32, bf16, fp8 where supported;
 - rows: padded, packed;
