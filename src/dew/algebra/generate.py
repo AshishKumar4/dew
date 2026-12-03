@@ -534,9 +534,16 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
             for policy in form.cases.policies:
                 label = f"{qualified} ({policy}, {target}, {case})"
                 gate = admits(function, operands, cases, label, truth=truth)
+
+                def own(candidate: Callable, policy: str = policy, operands=operands, held=held) -> bool:
+                    # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
+                    # differentiates as itself: its own form stands in for the site's while it is held.
+                    with _provisional(name, policy, operands, candidate):
+                        return held(candidate)
+
                 with _generating(policy, target):
                     choice = error.choose(function, operands, accurate=policy == "accurate",
-                                          saturation=algebra.SATURATION, admits=gate, in_range=held)
+                                          saturation=algebra.SATURATION, admits=gate, in_range=own)
                     candidate = choice.chosen
                     closed = jax.make_jaxpr(candidate.form or candidate.function)(*operands)
                 text, _ = printed.source(closed, "form", compensated=candidate.compensated,
@@ -659,6 +666,39 @@ def _bootstrapping() -> Iterator[None]:
             sys.modules.pop(tangents.GENERATED, None)
         else:
             sys.modules[tangents.GENERATED] = held
+
+
+@contextlib.contextmanager
+def _provisional(name: str, policy: str, operands: Sequence[jax.ShapeDtypeStruct],
+                 candidate: Callable) -> Iterator[None]:
+    """`candidate` as the derived tangent `name`'s form at its operands' dtype signature while it is held
+    (`_tangent_chosen`), in the generated module generation runs (`_bootstrap`), the module's own table
+    restored after it."""
+    import types
+
+    from dew.algebra import tangents
+
+    module = sys.modules.get(tangents.GENERATED)
+    if module is None:
+        module = sys.modules[tangents.GENERATED] = types.ModuleType(tangents.GENERATED)
+    table = _generated.table_name(name)
+    held = getattr(module, table, None)
+
+    def flat(*values):
+        found = candidate(*values)
+        return found if isinstance(found, tuple) else (found,)
+
+    single = not isinstance(jax.eval_shape(candidate, *operands), tuple)
+    cases = {} if held is None else dict(held.cases)
+    cases[policy, tangents.TARGET, _generated.dtypes_of(operands)] = flat
+    setattr(module, table, _generated.Forms(single=single, cases=cases, shaped=False))
+    try:
+        yield
+    finally:
+        if held is None:
+            delattr(module, table)
+        else:
+            setattr(module, table, held)
 
 
 def _bootstrap(module: str, chosen: Sequence[_Chosen], declared: Sequence[str]) -> None:
