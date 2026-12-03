@@ -1,3 +1,4 @@
+import dataclasses
 import gc
 import hashlib
 import http.server
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import lane_environment
 import apart_records
+import check1_wire
 import tier_wire
 
 # The lane's environment, before JAX reads it.
@@ -67,6 +69,7 @@ else:
         _cached = True
 
 
+
 def bundle(node) -> str:
     """The shared cache's bundle of `node`'s test file in this execution partition (`remote_cache.bundle`)."""
     return remote_cache.bundle(node.nodeid, node.config.getoption("ci_group", None),
@@ -99,10 +102,81 @@ def pytest_configure(config):
         _remote = remote_cache.install_from_environment()
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtestloop(session):
+    """Compile once before the first test, which fixes the flags set above: XLA parses XLA_FLAGS once, at
+    the first compile, not when the backend opens, and a test that edits the variable, such as
+    `without_deterministic_ops` or the apply_xla_flags tests, would otherwise hand its flags to the whole
+    run whenever it happens to run first: the cuda lane then loses --xla_gpu_deterministic_ops and its
+    bitwise checks see two compilations of one forward disagree. Here, not at import, so a process that only
+    collects (CI's planner, a job's prepare) opens no backend and starts none of its threads."""
+    if not session.config.option.collectonly:
+        jax.jit(lambda x: x + 1)(0).block_until_ready()
+
+
 def pytest_collection_finish(session):
     """The session's tests, of which a compile gate's process of its own runs those of one capability
     (`kernel_compile.compiled_apart`)."""
     apart_records.SESSION[:] = session.items
+
+
+def pytest_runtest_logreport(report):
+    """In a compile gate's process of its own, each test's outcome beside its records
+    (`apart_records.reported`)."""
+    apart_records.reported(report)
+
+
+def pytest_collectstart(collector):
+    """A module's bundle of the shared cache, restored as it is collected, before its tests run; none for a
+    collection that runs no test (`--collect-only`, ci.py's `collect`), which installs no shared cache
+    (`pytest_configure`) and compiles nothing a bundle holds (train 459: 6 GB of programs for 140 files none
+    of whose tests ran, 735 s of a 54 s collection)."""
+    if _remote is not None and isinstance(collector, pytest.Module):
+        _remote.opened(bundle(collector))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    """Each file's programs join its bundle of the shared cache, written back after each run of its tests,
+    every program they used so far; where a shared cache is installed, each test's programs compiled from
+    its setup on (`remote_cache.RemoteCache.mark`) are counted at its teardown
+    (`pytest_runtest_teardown`)."""
+    if _remote is not None:
+        _remote.opened(bundle(item))
+        item.stash[_COMPILE_MARK] = _remote.mark()
+    yield
+    if _remote is not None and (nextitem is None or bundle(nextitem) != bundle(item)):
+        _remote.closed(bundle(item))
+
+
+_COMPILE_MARK = pytest.StashKey[tuple]()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    """A test's programs compiled that the shared cache did not hold, from its setup through its teardown, as
+    its JUnit property `compiled` (where known): a test that compiled ran cold, its seconds a cold run's,
+    which CI's durations record keeps apart (tools/armada/grading.py `compiled_cold`, row 7939). None is
+    recorded where no shared cache is installed, so a local run's JUnit is as it was."""
+    yield
+    if _remote is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None:
+        compiled = _remote.compiled_since(mark)
+        if compiled:
+            item.user_properties.append(("compiled", compiled))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pyfunc_call(pyfuncitem):
+    """A sharded test's judge (`check1_wire.POOL`) judges the check-1 sites its map tasks' manifests name from
+    their records and runs none of its body (`check1_judge.judged_from_records`): every assertion of the
+    body ran in each map task, and a judge draws nothing. A test none of whose map tasks wrote a manifest,
+    or one whose sites judge units of their own (`map_judge.sharded`), runs its body."""
+    if os.environ.get(check1_wire.POOL):
+        import check1_judge
+
+        if check1_judge.judged_from_records(pyfuncitem.nodeid):
+            return True
+    return None
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -208,6 +282,20 @@ order they ran."""
 AT_RUN_SITES = pytest.StashKey[list]()
 """This run's tests whose sites' programs their prepare left to the run to compile on its GPU
 (`truths_ahead.AT_RUN`): their records, in the order they ran."""
+
+
+def pytest_terminal_summary(terminalreporter):
+    if _remote is not None:
+        terminalreporter.write_line(_remote.summary())
+    # Each test run unprepared, with every reason it gave, where and why (`truths_ahead.reasoned`).
+    for record in terminalreporter.config.stash.get(UNPREPARED_RUN, []):
+        terminalreporter.write_line(f"unprepared, its sites compiled on its GPU: {record['test']}")
+        for reason in record["reasons"]:
+            terminalreporter.write_line(f"  at {reason['where']}: {reason['error']}")
+    # Each test whose programs its run compiled on its GPU as its prepare declared (`truths_ahead.AT_RUN`).
+    for record in terminalreporter.config.stash.get(AT_RUN_SITES, []):
+        for reason in record["reasons"]:
+            terminalreporter.write_line(f"compiled at run on its GPU: {record['test']}: {reason['error']}")
 
 
 def pytest_runtest_setup(item):
@@ -379,6 +467,17 @@ def compiled_ahead(request):
 
 
 @pytest.fixture(autouse=True)
+def exact_oracle():
+    """Each template derivation's greedy extraction held to the exact optimum (`dew._cache.Passes.checked`):
+    a declaration greedy prices dearer is refused (`dew.algebra.extract.Dearer`) until it is extracted
+    exactly (`dew.algebra.derive.Reduction.exact`)."""
+    from dew._cache import ALGEBRA
+
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=True)):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def own_settings(monkeypatch, tmp_path_factory, request):
     """Each test's own rung records, data cache, Hub answers and, reaching no network, Hub cache
     (`lane_environment.per_test_settings`)."""
@@ -414,6 +513,21 @@ def release() -> None:
         options.release()
     jax.clear_caches()
     gc.collect()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def release_compilations():
+    """Each test file's compiled executables are released when it ends.
+
+    XLA:CPU maps every executable's code into the process, and JAX keeps an
+    executable for as long as its jit cache does. A run that goes on through
+    many files reached 65,391 mappings, past the 65,530 a Linux kernel allows
+    by default, and the next compile failed with "Failed to materialize
+    symbols". Ubuntu 24.04 allows 1,048,576, so GitHub's runners never saw
+    it; Debian and most kernels do.
+    """
+    yield
+    release()
 
 
 @pytest.fixture(autouse=True)

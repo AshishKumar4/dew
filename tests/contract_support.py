@@ -164,6 +164,16 @@ FORWARD_ORDERS = ("jvp", "second jvp", "jvp of grad", "jvp of grad, remat", "sec
 take (a row names each such seam's gap)."""
 
 
+GRADIENT_ORDERS = ("jvp of grad", "jvp of grad, remat", "jvp of grad, nested jit", "jvp of grad, scanned",
+                   "grad of grad")
+"""The orders that differentiate a gradient."""
+
+
+REVERSE_ORDERS = ("vjp", *GRADIENT_ORDERS)
+"""The orders a reverse derivative takes part in: those a forward mode alone, whose reverse mode is another
+seam's, does not take."""
+
+
 OWN_FORWARD_ORDERS = ("jvp", "second jvp", "second jvp, remat")
 """The orders that take a forward derivative of the seam itself, not of its gradient: those a custom VJP whose
 backward JAX differentiates does not run."""
