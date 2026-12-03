@@ -215,16 +215,15 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
 def _copied(source, destination, guarded: bool) -> None:
     """`destination` (a slot's share) copied from `source` by cp.async, one group: a 2-D block staged
     swizzled by Dew's own copies (`gathered.BlockCopies`) unless `guarded`; else, or a vector's, or a plain
-    block's, the native copy behind its warpgroup barrier."""
+    block's, the native copy behind its warpgroup barrier; `source`, a launch's input, read alone
+    (`gathered.BlockCopies.copied`)."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
     swizzle = swizzling.swizzle_of(destination)
     if guarded or len(destination.shape) != 2 or swizzle == swizzling.UNSWIZZLED:
         plgpu.copy_gmem_to_smem(source, destination, None, oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
         return
-    transforms = swizzling.swizzle_transforms(destination.dtype, swizzle)
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(transforms)))(
-        gathered_rows.BlockCopies(swizzle))(source, destination)
+    gathered_rows.BlockCopies(swizzle).copied(source, destination)
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
@@ -532,9 +531,7 @@ def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
 
         lax.fori_loop(0, slot.shape[0], copied, None)
         return
-    transforms = swizzling.swizzle_transforms(source.dtype, swizzle)
-    refs = (mosaic.READ, mosaic.READ, plgpu.RefType(transforms))
-    plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(swizzle))(source, table, slot)
+    gathered_rows.RowCopies(swizzle).copied(source, table, slot)
 
 
 def swizzled(shape: tuple[int, ...], dtype) -> tuple:

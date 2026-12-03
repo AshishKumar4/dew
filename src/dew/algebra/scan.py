@@ -640,7 +640,10 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
 
 def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h,
                       walked=None) -> tuple:
-    """`_replayed` for `Scan.readout_stride > 1` (row 9715): updates `stride` times per logical token."""
+    """`_replayed` for `Scan.readout_stride > 1` (row 9715): updates `stride` times per logical token, each
+    group's substeps written out in its step (`stride` is static), as the token walk's: a nested scan of the
+    substeps took their decay gradients at twice the token walk's error from float64 (a stride-3 forked
+    walk's 1.62 times the unstrided form's over check 1's 40 draws, the excess at the substeps alone)."""
     update_along, readout_only, dead_along, every, placeholders, _, count = _split_walked(
         declaration, names, affine, chunk)
     stride = _readout_stride(declaration, affine, count)
@@ -676,8 +679,8 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
     if walked is None:
         def plain_group(h, inputs):
             substeps, readout_step = inputs
-            h, _ = lax.scan(lambda state, sub: (advance(state, sub)[0], None),
-                            h, jax.tree.map(lambda x: x[:-1], substeps))
+            for place in range(stride - 1):
+                h, _ = advance(h, jax.tree.map(lambda x, place=place: x[place], substeps))
             return advance(h, jax.tree.map(lambda x: x[-1], substeps), readout_step)
 
         h, outputs = lax.scan(plain_group, h, (grouped, readout_only))
@@ -690,14 +693,11 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
         row, substeps, readout_step = inputs
         base = row * stride
 
-        def hooked_sub(inner, step):
-            ih, sub, iown = before(step[0], inner[0], step[1], inner[1])
-            ih, _ = advance(ih.astype(carried), sub)
-            _, iown = after(step[0], ih, None, iown)
-            return (ih, iown), None
-
-        (h, own), _ = lax.scan(hooked_sub, (h, own),
-                               (base + jnp.arange(stride - 1), jax.tree.map(lambda x: x[:-1], substeps)))
+        for place in range(stride - 1):
+            sub = jax.tree.map(lambda x, place=place: x[place], substeps)
+            h, sub, own = before(base + place, h, sub, own)
+            h, _ = advance(h.astype(carried), sub)
+            _, own = after(base + place, h, None, own)
         last = base + stride - 1
         h, sub, own = before(last, h, jax.tree.map(lambda x: x[-1], substeps), own)
         h, output = advance(h.astype(carried), sub, readout_step)
