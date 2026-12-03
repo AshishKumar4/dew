@@ -3,6 +3,7 @@ contracts): every order finite wherever its float64 truth is a normal float32 an
 finite."""
 
 import dataclasses
+import functools
 import types
 
 import jax
@@ -181,17 +182,19 @@ def test_every_derived_tangent_holds_every_order(name):
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_a_base_two_exponentials_tangent_is_finite_where_its_value_times_ln2_is(forms):
-    """Row 15212: `2^x`'s tangent at x = 127.75 and a direction of 1.4 (about 2.78e38, finite in float32),
-    where the direction times the value (about 4.1e38) is not: the derived form scales the value by ln 2
-    before the direction, as JAX's own rule does, and the tangent is past 2^127."""
+def test_a_base_two_exponentials_derived_tangent_is_finite_where_its_value_times_ln2_is(forms):
+    """Row 15212: Dew's own `2^x` (`precision._exp`, a device whose exp is not accurate)'s derived tangent at
+    x = 127.75 and a direction of 1.4 (about 2.78e38, finite in float32), where the direction times the value
+    (about 4.1e38) is not: its coefficient `2^x ln 2` formed before the direction multiplies it
+    (`tangents.derivative`'s `coefficients`). JAX's own rule, `ln 2 (g ans)`, is infinite there."""
     from dew.nn import precision
     from dew.nn.kernels import generation
 
-    x, d = jnp.float32(127.75), jnp.float32(1.4)
+    x, d, base2 = jnp.float32(127.75), jnp.float32(1.4), True
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
-        _, tangent = jax.jvp(lambda x: precision.accurate_exp(x, base2=True), (x,), (d,))
+        _, tangent = jax.jvp(functools.partial(precision._exp, base2), (x,), (d,))
     assert np.isfinite(float(tangent)) and float(tangent) > 2.0 ** 127
+    assert not np.isfinite(float(jax.jvp(jnp.exp2, (x,), (d,))[1]))
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])

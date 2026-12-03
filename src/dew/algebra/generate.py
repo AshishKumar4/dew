@@ -593,133 +593,188 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
 
 def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatures: set,
                   made: dict) -> list[_Chosen]:
-    """One case of `_tangent_chosen`, its forms by policy and target."""
-    from dew import algebra
-    from dew.algebra import tangents
-
-    name = qualified.rsplit(".", 1)[1]
+    """One case of `_tangent_chosen`, its forms by policy and target (`_TangentCase`)."""
+    held = _TangentCase.of(qualified, form, primals, made)
+    if held.signature in signatures:
+        raise ValueError(f"{qualified}: a second case of the dtype signature {held.signature}")
+    signatures.add(held.signature)
     found = []
-    values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-                   for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
-    operands = (*primals, *primals, *values)
-    if (signature := _generated.dtypes_of(operands)) in signatures:
-        raise ValueError(f"{qualified}: a second case of the dtype signature {signature}")
-    signatures.add(signature)
-    # An elementwise tangent's coefficients formed whole before its directions multiply them
-    # (`tangents.derivative`'s `coefficients`).
-    whole = tangents.derived_function(form.meaning, primals, values=True,
-                                      coefficients=form.layout == "elementwise")
-    count = len(jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
-    function = tangents.sliced(whole, count)
-    truth = tangents.true_tangent(form.meaning, len(primals), form.truth)
-    # Each recomputed meaning output equal to its forward value operand (`error.choose`'s `equal`).
-    equal = [(count + index, 2 * len(primals) + index) for index in range(len(values))]
-    # Each family's directions unit-scaled; held in range, the domain's again at a sixteenth of the dtype's
-    # largest too (the every-order contract's edge: a second order's products of two large directions),
-    # which check 1, an error's measure, does not judge.
-    cases = dataclasses.replace(form.cases, operands=(operands,),
-                                draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
-                                families={label: tangents.drawn(form.meaning, drawn, len(primals))
-                                          for label, drawn in form.cases.families.items()})
-    edged = dataclasses.replace(cases, families={
-        **cases.families, **{label: tangents.drawn(form.meaning, drawn, len(primals))
-                             for label, drawn in form.ranges.items()},
-        "directions near the largest": tangents.drawn(form.meaning, form.cases.draw, len(primals),
-                                                      largest=True),
-        # An elementwise form's alone: a reduction's sum of least normal directions can cancel into
-        # subnormals an FTZ target flushes whatever its order.
-        **({LEAST_NORMAL: tangents.drawn(form.meaning, form.cases.draw, len(primals), least=True)}
-           if form.layout == "elementwise" else {})})
-    # Held finite wherever the truth is; where no candidate is, excused where the meaning's own derivative
-    # is not finite either (`TangentForm.excused`).
-    strict = in_range(function, operands, edged, truth=truth, primals=len(primals))
-    excused = in_range(function, operands, edged, truth=truth, primals=len(primals), plain=function)
-    # The gate's operands: a cotangent of each tangent beside them (`tangents.with_transpose`).
-    tangent_types = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-                          for leaf in jax.tree.leaves(jax.eval_shape(function, *operands)))
-    pulled = (*operands, *tangent_types)
-    pulled_cases = dataclasses.replace(cases, operands=(pulled,),
-                                       draw=tangents.cotangents_drawn(cases.draw, len(tangent_types)),
-                                       families={label: tangents.cotangents_drawn(drawn, len(tangent_types))
-                                                 for label, drawn in cases.families.items()})
     for target in form.cases.targets:
         for policy in form.cases.policies:
-            label = f"{qualified} ({policy}, {target}, {case})"
-            # Judged beside its transpose, as a gradient reads it: reverse mode's accuracy is the rule's too
-            # (a bias's broadcast summed in its own narrow dtype, a product's transposed precision).
-            checked = admits(tangents.with_transpose(function, len(primals), len(values)), pulled,
-                             pulled_cases, label,
-                             truth=tangents.with_transpose(truth, len(primals), len(values)))
-
-            key = (policy, tangents.TARGET, signature)
-            single = not isinstance(jax.eval_shape(function, *operands), tuple)
-
-            def both(found: Callable, count=count) -> Callable:
-                return tangents.with_transpose(tangents.sliced(found, count), len(primals), len(values))
-
-            def transposable(candidate: Callable, *, key, single, count, label) -> bool:
-                # A candidate JAX cannot transpose (`jax.linear_transpose`: its form no longer linear in its
-                # directions as JAX reads it, a selection by a direction's value, its own site's compensated
-                # arithmetic over its directions) is no rule a gradient can read; its own form stands in for
-                # its site.
-                try:
-                    with _provisional(name, single, {**made, key: tangents.sliced(candidate, count)}):
-                        jax.eval_shape(both(candidate, count), *pulled)
-                except Exception as untransposed:
-                    _log.debug("%s: a candidate does not transpose: %r", label, untransposed)
-                    return False
-                return True
-
-            def gate(candidate: Callable, reference: Callable, checked=checked, count=count,
-                     label=label, key=key, single=single, both=both) -> bool:
-                if not transposable(candidate, key=key, single=single, count=count, label=label):
-                    return False
-                return checked(both(candidate, count), both(reference, count))
-
-            def own(candidate: Callable, held: Callable, key=key, single=single, count=count,
-                    label=label) -> bool:
-                # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
-                # differentiates as itself: its own form stands in for the site's while it is held. One JAX
-                # cannot transpose is none, so no reference a range filter leaves is one either.
-                if not transposable(candidate, key=key, single=single, count=count, label=label):
-                    return False
-                candidate = tangents.sliced(candidate, count)
-                with _provisional(name, single, {**made, key: candidate}):
-                    return held(candidate)
-
-            # Anywhere else the site is differentiated while its form is chosen, the meaning's own
-            # derivative, the form as written, stands in for it.
-            def chose(held: Callable, policy=policy, gate=gate, own=own) -> error.Choice:
-                return error.choose(whole, operands, accurate=policy == "accurate",
-                                    saturation=algebra.SATURATION, admits=gate,
-                                    in_range=functools.partial(own, held=held), equal=equal,
-                                    variants=TANGENT_VARIANTS)
-
-            with _generating(policy, target), _provisional(name, single, {**made, key: function}):
-                try:
-                    choice = chose(strict)
-                except error.OutOfRange as strictly:
-                    if not form.excused:
-                        raise error.OutOfRange(f"{label}: {strictly}") from strictly
-                    try:
-                        choice = chose(excused)
-                    except error.OutOfRange as excusing:
-                        raise error.OutOfRange(f"{label}: {excusing}") from excusing
-                candidate = choice.chosen
-                chosen = tangents.sliced(candidate.form or candidate.function, count)
-                closed = jax.make_jaxpr(chosen)(*operands)
-                # The form's own values alone: an evaluated candidate computes a term no root reads.
-                closed = closed.replace(jaxpr=programs.with_equations(
-                    closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
-            made[key] = tangents.sliced(candidate.function, count)
+            candidate, closed = held.chosen(policy, target, f"{qualified} ({policy}, {target}, {case})")
+            made[held.key(policy)] = tangents_sliced(candidate.function, held.count)
             # A body of bindings (`printed.formed`), a compensated one's sums kept as pairs, whose spans the
             # module's other forms share factor into helpers (`_component_sharing`).
             text, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True,
                                      borrow_placement=True)
             printed.held(printed.loaded(text.render("form"), "form"), closed)
-            found.append(_Chosen(name, policy, target, case, operands, text,
+            found.append(_Chosen(held.name, policy, target, case, held.operands, text,
                                  len(closed.jaxpr.outvars) == 1, shaped=False))
     return found
+
+
+def tangents_sliced(function: Callable, count: int) -> Callable:
+    """`dew.algebra.tangents.sliced`, imported where it runs."""
+    from dew.algebra import tangents
+
+    return tangents.sliced(function, count)
+
+
+@dataclasses.dataclass
+class _TangentCase:
+    """A derived tangent's case as its forms are chosen (`_tangent_case`): its derivative over
+    `(*primals, *directions, *values)` (`whole`, the meaning's outputs after its tangents; `function`, its
+    tangents), its truth, its draws, its range holds and its gate's operands, a cotangent of each tangent
+    beside them (`tangents.with_transpose`)."""
+
+    name: str
+    form: TangentForm
+    primals: tuple
+    values: tuple
+    operands: tuple
+    whole: Callable
+    function: Callable
+    count: int
+    truth: Callable
+    cases: Cases
+    strict: Callable
+    excused: Callable
+    pulled: tuple
+    pulled_cases: Cases
+    made: dict
+
+    @classmethod
+    def of(cls, qualified: str, form: TangentForm, primals, made: dict) -> _TangentCase:
+        from dew.algebra import tangents
+
+        values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                       for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
+        operands = (*primals, *primals, *values)
+        # An elementwise tangent's coefficients formed whole before its directions multiply them
+        # (`tangents.derivative`'s `coefficients`).
+        whole = tangents.derived_function(form.meaning, primals, values=True,
+                                          coefficients=form.layout == "elementwise")
+        count = len(values)
+        function = tangents.sliced(whole, count)
+        truth = tangents.true_tangent(form.meaning, len(primals), form.truth)
+
+        def drawn(draw, **scaled):
+            return tangents.drawn(form.meaning, draw, len(primals), **scaled)
+
+        cases = dataclasses.replace(form.cases, operands=(operands,), draw=drawn(form.cases.draw), families={
+            label: drawn(draw) for label, draw in form.cases.families.items()})
+        # Held in range on check 1's families, the declaration's range-only ones, the domain's at a sixteenth
+        # of the dtype's largest (the every-order contract's edge) and, elementwise, at its least normals as
+        # an FTZ target computes them (a reduction's sum of least normals can cancel into subnormals any
+        # order flushes).
+        edged = dataclasses.replace(cases, families={
+            **cases.families, **{label: drawn(draw) for label, draw in form.ranges.items()},
+            "directions near the largest": drawn(form.cases.draw, largest=True),
+            **({LEAST_NORMAL: drawn(form.cases.draw, least=True)} if form.layout == "elementwise" else {})})
+        tangent_types = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                              for leaf in jax.tree.leaves(jax.eval_shape(function, *operands)))
+        return cls(
+            qualified.rsplit(".", 1)[1], form, tuple(primals), values, operands, whole, function, count,
+            truth, cases,
+            # Finite wherever the truth is; where no candidate is, excused where the meaning's own derivative
+            # is not finite either (`TangentForm.excused`).
+            in_range(function, operands, edged, truth=truth, primals=len(primals)),
+            in_range(function, operands, edged, truth=truth, primals=len(primals), plain=function),
+            (*operands, *tangent_types),
+            dataclasses.replace(cases, operands=((*operands, *tangent_types),),
+                                draw=tangents.cotangents_drawn(cases.draw, len(tangent_types)),
+                                families={label: tangents.cotangents_drawn(draw, len(tangent_types))
+                                          for label, draw in cases.families.items()}),
+            made)
+
+    @property
+    def signature(self) -> tuple:
+        return _generated.dtypes_of(self.operands)
+
+    @property
+    def single(self) -> bool:
+        return not isinstance(jax.eval_shape(self.function, *self.operands), tuple)
+
+    def key(self, policy: str) -> tuple:
+        from dew.algebra import tangents
+
+        return policy, tangents.TARGET, self.signature
+
+    def both(self, found: Callable) -> Callable:
+        """`found` (a candidate of `whole`'s outputs) sliced to its tangents, beside their transpose."""
+        from dew.algebra import tangents
+
+        sliced = tangents.sliced(found, self.count)
+        return tangents.with_transpose(sliced, len(self.primals), len(self.values))
+
+    def standing(self, policy: str, function: Callable):
+        """`function` (of the tangents alone) standing in for the site at this case while a form is chosen,
+        beside the forms chosen before it (`_provisional`)."""
+        return _provisional(self.name, self.single, {**self.made, self.key(policy): function})
+
+    def transposable(self, candidate: Callable, policy: str, label: str) -> bool:
+        """Whether JAX transposes `candidate` (`jax.linear_transpose`), its own form standing in for its site:
+        one no longer linear in its directions as JAX reads it (a selection by a direction's value, its own
+        site's compensated arithmetic over its directions) is no rule a gradient can read."""
+        try:
+            with self.standing(policy, tangents_sliced(candidate, self.count)):
+                jax.eval_shape(self.both(candidate), *self.pulled)
+        except Exception as untransposed:
+            _log.debug("%s: a candidate does not transpose: %r", label, untransposed)
+            return False
+        return True
+
+    def chosen(self, policy: str, target: str, label: str) -> tuple[error.Candidate, jcore.ClosedJaxpr]:
+        """The candidate chosen for `policy` and `target`, judged beside its transpose (reverse mode's
+        accuracy is the rule's too), in range strictly or, failing that, excused; and its live program."""
+        from dew import algebra
+        from dew.algebra import tangents
+
+        checked = admits(self.both(self.whole), self.pulled, self.pulled_cases, label,
+                         truth=tangents.with_transpose(self.truth, len(self.primals), len(self.values)))
+
+        def gate(candidate: Callable, reference: Callable) -> bool:
+            return (self.transposable(candidate, policy, label)
+                    and checked(self.both(candidate), self.both(reference)))
+
+        def own(candidate: Callable, held: Callable) -> bool:
+            # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
+            # differentiates as itself; one JAX cannot transpose is none, so no reference a range filter
+            # leaves is one either.
+            if not self.transposable(candidate, policy, label):
+                return False
+            candidate = tangents.sliced(candidate, self.count)
+            with self.standing(policy, candidate):
+                return held(candidate)
+
+        def chose(held: Callable) -> error.Choice:
+            return error.choose(self.whole, self.operands, accurate=policy == "accurate",
+                                saturation=algebra.SATURATION, admits=gate,
+                                in_range=functools.partial(own, held=held), equal=self.equal,
+                                variants=TANGENT_VARIANTS)
+
+        # Anywhere else the site is differentiated while its form is chosen, the form as written stands in.
+        with _generating(policy, target), self.standing(policy, self.function):
+            try:
+                choice = chose(self.strict)
+            except error.OutOfRange as strictly:
+                if not self.form.excused:
+                    raise error.OutOfRange(f"{label}: {strictly}") from strictly
+                try:
+                    choice = chose(self.excused)
+                except error.OutOfRange as excusing:
+                    raise error.OutOfRange(f"{label}: {excusing}") from excusing
+            candidate = choice.chosen
+            closed = jax.make_jaxpr(tangents.sliced(candidate.form or candidate.function, self.count))(
+                *self.operands)
+            # The form's own values alone: an evaluated candidate computes a term no root reads.
+            return candidate, closed.replace(jaxpr=programs.with_equations(
+                closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
+
+    @property
+    def equal(self) -> list[tuple[int, int]]:
+        """Each recomputed meaning output equal to its forward value operand (`error.choose`'s `equal`)."""
+        return [(self.count + index, 2 * len(self.primals) + index) for index in range(len(self.values))]
 
 
 def _chosen(qualified: str, form: StableForm | ComponentForm | TangentForm) -> list[_Chosen]:
