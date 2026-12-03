@@ -870,6 +870,25 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     return entries
 
 
+def narrowed(entries: list[dict], taken: frozenset[str]) -> list[dict]:
+    """A plan made already (`entries`, `--from`) without the entries another runs (`taken`, their keys,
+    `--without`: the train CI's fleet's), as given otherwise: one plan, two executors, every row once between
+    them. Refused where a taken entry is a site's map or judge: a site runs whole on one executor, its maps,
+    its judge and its later draws together."""
+    keyed = {entry.get("key"): entry for entry in entries}
+    unknown = sorted(key for key in taken if key not in keyed)
+    if unknown:
+        raise SystemExit(f"plan: --without names keys no entry of the plan holds: {', '.join(unknown[:5])}")
+    names = {entry["name"] for entry in entries if entry.get("after")}
+    mapped = {name for entry in entries for name in entry.get("after") or []}
+    split = [entry["name"] for entry in entries if entry.get("key") in taken
+             and (entry.get("after") or entry["name"] in mapped or entry["name"] in names)]
+    if split:
+        raise SystemExit(f"plan: --without takes a site's map or judge, which run whole on one executor: "
+                         f"{', '.join(split[:5])}")
+    return [entry for entry in entries if entry.get("key") not in taken]
+
+
 def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None) -> list[dict]:
     """The matrix's entries: about `target` seconds of files each, for each Python. A file nothing has timed
     runs alone, so however long it takes it holds up no other file, and its time is known from then on. Files
@@ -2430,6 +2449,10 @@ def main() -> int:
         print(policy(args.base))
         return 0
     if args.operation == "plan":
+        if args.planned is not None:
+            taken = frozenset(args.without.read_text().split()) if args.without is not None else frozenset()
+            print(json.dumps({"include": narrowed(json.loads(args.planned.read_text())["include"], taken)}))
+            return 0
         print(json.dumps({"include": plan(args.target, json.loads(args.timings.read_text())
                                           if args.timings.is_file() else {}, census=args.census)}))
         return 0
