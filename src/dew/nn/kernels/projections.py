@@ -38,6 +38,7 @@ from dew.nn.kernels.gemm import (
     mxfp8_product,
     nvfp4_block_finished,
     nvfp4_block_product,
+    takes_epilogue,
 )
 from dew.nn.kernels.templates import axes
 from dew.nn.kernels.templates.gemm import as_given, as_groups
@@ -748,9 +749,12 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     6740). A `tensor_scale`, the rows' tensor scale under the run's delayed NVFP4 scaling, goes to the
     recipe's product (`recipe_general`); a product the recipe leaves reads none.
 
-    `rounded_once`, where the template's dense GEMM takes the product (`template_takes`), adds a bias wider
-    than the output (a 16-bit layer's fp32 bias, `dew.nn.dense._rounds_once`) in the epilogue too, its sum
-    rounded once to the output's dtype, as torch's addmm rounds it; a product no launch takes is refused.
+    A bias of one value a column, no wider than the output, joins a whole product the template's dense GEMM
+    takes with it in the launch's epilogue (`takes_bias`), added to its fp32 accumulator and rounded once
+    with it. `widened`, where given, is the caller's fp32 sums of its operands as it gave them (a 16-bit
+    layer whose fp32 bias rounds once with its product, as torch's addmm rounds it,
+    `dew.nn.dense._rounds_once`): that bias joins the epilogue where a launch takes it, else is added to
+    those sums and rounded once to the output's dtype, the recipe's product and an unlaunched one alike.
 
     `columns`, where given, takes the columns of the matrix `rhs` the product keeps (a packed projection's
     members' own, `dew.nn.dense.column_product`): the matrix placed and gathered whole as its own product's
@@ -759,17 +763,17 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     asked once, of them; the bias given as those columns already. A matrix product's alone: a batched one
     takes none."""
     def product(lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None, bias=None,
-                tensor_scale=None, rounded_once=False, **kwargs):
-        def unrounded():
-            # A bias its caller rounds once with the product is the template's epilogue's alone.
-            if rounded_once:
-                raise ValueError("a bias rounded once with its product is the template's epilogue's, and "
-                                 "another rule takes this product (`template_takes`)")
+                tensor_scale=None, widened=None, **kwargs):
+        given = (lhs, rhs)
 
         def added(out):
             # A product another rule takes, the bias added past it by its own (`precision.biased`).
-            unrounded()
             return out if bias is None else biased(out, bias)
+
+        def summed():
+            # A bias wider than the output rounded once with the product, where no epilogue takes it: the
+            # caller's fp32 sums of the operands as it gave them (`widened`), the bias added, rounded once.
+            return biased(widened(*given), bias).astype(out_dtype)
 
         (contracted, against), batch = dimension_numbers
         out_dtype = jnp.dtype(preferred_element_type or lhs.dtype)
@@ -785,13 +789,15 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
                                                       tensor_scale=tensor_scale, **whole)
 
         # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
-        if columns is None and (taken := recipe(rhs)) is not None:
+        if columns is None and widened is None and (taken := recipe(rhs)) is not None:
             return added(taken)
         plain = (nonempty and not kwargs and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
                  and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
                  and tuple(map(tuple, batch)) == ((), ()))
         if plain and path is not None and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype,
                                                                      precision)) is not None:
+            if widened is not None:
+                return summed()
             split, gathered = shards
             return added(on_shards(lambda lhs, rhs: product(lhs, rhs, dimension_numbers, precision,
                                                             preferred_element_type), split, (lhs, rhs),
@@ -802,19 +808,24 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             # Placed and gathered whole above, the columns the product keeps taken now, the recipe's scales of
             # the whole matrix beside them (`kept_columns`).
             rhs, whole = kept_columns(rhs, columns)
-            if (taken := recipe(rhs, **whole)) is not None:
+            if widened is None and (taken := recipe(rhs, **whole)) is not None:
                 return added(taken)
         if plain and rhs.size != 0:  # no launch takes no columns
             rows = lhs.reshape(-1, lhs.shape[-1])
-            if launched(rows, rhs, out_dtype, precision):
-                # A bias over the columns joins the product in its epilogue (`bias_epilogue`): added to the
-                # fp32 accumulator and rounded once with it, no product written apart.
-                if (hook := bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once)) is not None:
-                    out = gemm(rows, rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
-                    return out.reshape(*lhs.shape[:-1], rhs.shape[1])
+            # A bias over the columns joins a whole product in its launch's epilogue where one takes it
+            # (`takes_bias`): added to the fp32 accumulator and rounded once with it, no product written
+            # apart; one the output's promotion would widen is the caller's (`widened`) or its own.
+            narrow = bias is not None and jnp.result_type(out_dtype, bias.dtype) == out_dtype
+            if columns is None and (widened is not None or narrow) and takes_bias(rows, rhs, bias, out_dtype,
+                                                                                  precision):
+                hook = bias_epilogue(bias, rhs.shape[1])
+                out = gemm(rows, rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
+                return out.reshape(*lhs.shape[:-1], rhs.shape[1])
+            if widened is None and launched(rows, rhs, out_dtype, precision):
                 out = gemm(rows, rhs, out_dtype=out_dtype, precision=precision)
                 return added(out.reshape(*lhs.shape[:-1], rhs.shape[1]))
-        elif nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes():
+        elif nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes() and (
+                widened is None):
             # A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): one
             # grouped GEMM where a launch takes any of its products, as a dense one's (DeepSeek V4's
             # `o_a_proj`, a `DenseGeneral` over its groups; spec alignment SA20261119pm F36).
@@ -827,7 +838,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             if launched(rows, probed, out_dtype, precision):
                 return added(gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(
                     shape))
-        unrounded()
+        if widened is not None:
+            return summed()
         taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, **kwargs)
         return taken(lhs, (rhs,) if bias is None else (rhs, bias))
 
@@ -945,41 +957,28 @@ def extents(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...], dimension_nu
 def _bias_added(acc: jax.Array, bias: jax.Array) -> jax.Array:
     """A dense product's bias added to its accumulator in the GEMM's epilogue (`bias_epilogue`): widened to
     the accumulator's dtype (fp32; float64 under the test lane's wide CPU arithmetic), so the sum rounds once
-    to the output's, and the bias's gradient, the epilogue's derivative (`gemm._epilogue_vjp`), sums the
-    cotangent over the rows at the accumulator's width and rounds once into the bias, as `precision.biased`
-    sums it."""
+    to the output's. Its gradient is the epilogue's reverse pass, which sums a `[1, width]` side's cotangent
+    over the rows as the bias's own rule does (`precision.broadcast_summed`)."""
     return acc + bias.astype(acc.dtype)
 
 
-def bias_epilogue(bias: jax.Array | None, width: int, out_dtype, rounded_once: bool = False) -> Hook | None:
-    """The template's epilogue adding `bias` to a dense product of `width` columns (`dot_general`'s template
-    branch, `_bias_added`): a bias one a column, no wider than the output (its sum's dtype the output's, as
-    `precision.biased` promotes it), or a wider one the caller rounds once with the product (`rounded_once`,
-    `dew.nn.dense._rounds_once`). None for no bias or one of other axes, which `precision.biased` adds."""
-    if bias is None or tuple(jnp.shape(bias)) != (width,):
+def bias_epilogue(bias: jax.Array | None, width: int) -> Hook | None:
+    """The template's epilogue adding `bias` to a dense product of `width` columns (`_bias_added`): a bias of
+    one value a column (`[width]`, or a DenseGeneral's `[1, ..., width]`), laid `[1, width]` beside the
+    accumulator's rows (`(None, 'columns')`); None for no bias or one of other axes, which the product's
+    own rule adds (`precision.biased`)."""
+    if bias is None or jnp.size(bias) != width or jnp.shape(bias)[-1] != width:
         return None
-    if not rounded_once and jnp.result_type(out_dtype, bias.dtype) != jnp.dtype(out_dtype):
-        return None
-    return Hook(_bias_added, (Side(bias, ("columns",)),))
+    return Hook(_bias_added, (Side(jnp.reshape(bias, (1, width)), (None, "columns")),))
 
 
-def template_takes(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype, precision,
-                   path: tuple | None = None,
-                   columns: Callable[[jax.Array], jax.Array] | None = None) -> bool:
-    """Whether `dot_general`'s product of `lhs` and the matrix `rhs` over `dimension_numbers` (of the columns
-    `columns` keeps of it, where given) runs as the template's dense GEMM in its own program: a matrix product
-    of one dtype, no low-precision recipe taking it, no mesh mapping it per shard (`mapped_shards` of the
-    whole matrix at `path`), a launch taking it (`launched`). Where a bias rounds once with it in the epilogue
-    (`rounded_once`)."""
-    (contracted, against), batch = dimension_numbers
-    kept = rhs if columns is None else columns(rhs)
-    if not (lhs.size != 0 and kept.size != 0 and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
-            and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
-            and tuple(map(tuple, batch)) == ((), ()) and not recipe_takes(*kept.shape)):
-        return False
-    if path is not None and mapped_shards(lhs, (rhs,), (path,), jnp.dtype(out_dtype), precision) is not None:
-        return False
-    return launched(lhs.reshape(-1, lhs.shape[-1]), kept, out_dtype, precision)
+def takes_bias(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct,
+               bias: jax.Array | None, out_dtype, precision: PrecisionLike = None) -> bool:
+    """Whether the dense product `rows @ matrix` takes `bias` in its template launch's epilogue
+    (`bias_epilogue`, `gemm.takes_epilogue`): the product's whole call, which a read of some of its columns
+    keeps where it would (`dew.nn.dense.column_product`), as its rounding is the epilogue's."""
+    hook = bias_epilogue(bias, jnp.shape(matrix)[-1])
+    return hook is not None and takes_epilogue(rows, matrix, hook, out_dtype=out_dtype, precision=precision)
 
 
 def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype, *,
