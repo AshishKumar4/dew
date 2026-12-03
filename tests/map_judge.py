@@ -131,6 +131,8 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     found = payload(start, stop)
     # Beside its own units, the plan's span its task draws (DRAWS), which a weighed check's units sit past.
     task_start, task_stop = (int(part) for part in span.split(":"))
+    # The CPU class its units were drawn on (`host`), which its judge says of the draws it pooled (ci.py's
+    # `site_classes`): a check-1 verdict is its draws' class's, never its judge's own host's.
     seconds = {"site": site, "start": start, "stop": stop, "task_start": task_start, "task_stop": task_stop,
                "draws": time.perf_counter() - drawing, "before": began - psutil.Process().create_time(),
                "host": HOST.cpu_class(), **(phases() if phases else {})}

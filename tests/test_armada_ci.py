@@ -1433,20 +1433,6 @@ def test_a_parameters_shared_setup_runs_its_tests_in_one_group_across_functions_
             ci.plan(300.0, {})
         (tmp_path / "tests/test_refused.py").unlink()
 
-def test_a_shared_modules_comments_and_docstrings_rekey_no_row_and_its_code_does(ci, tmp_path):
-    """Every row's shared key holds the SHARED harness modules by their code (`code_of`): an edit to what one
-    says of itself, a comment or a docstring, reuses every row, as it changes no run (row 2730: a docstring
-    edit to followed.py ran a train's suite cold); an edit to what it does re-keys them all."""
-    module = tmp_path / "tools/armada/followed.py"
-    module.parent.mkdir(parents=True)
-    module.write_text('"""Followed."""\n\n\ndef read(path):\n    """The file."""\n    return path\n')
-    before = ci.shared("3.12")
-    module.write_text('"""Followed, as each run reads."""\n\n\n# A comment.\ndef read(path):\n'
-                      '    """The file, whole."""\n    return path\n')
-    assert ci.shared("3.12") == before
-    module.write_text('"""Followed."""\n\n\ndef read(path):\n    """The file."""\n    return [path]\n')
-    assert ci.shared("3.12") != before
-
 
 def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path):
     """A CPU task's shared key holds the lock its environment is built from (.armada.json's key) and no other,

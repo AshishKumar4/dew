@@ -302,11 +302,12 @@ def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
         return ()
 
     def loaded(read: Callable[[], int]) -> int | None:
-        # JAX's own reader raises where the library does not load, as JAX's plugin check takes it
-        # (jax_plugins/cuda: `_version_check`).
+        # JAX's own reader raises where the library does not load, whatever it raises (from 0.12.1 its
+        # binding's untranslated SystemError), as JAX's plugin check takes it (jax_plugins/cuda:
+        # `_version_check`, which catches the same).
         try:
             return read() // 100
-        except RuntimeError as refused:
+        except Exception as refused:
             _log.debug("a CUDA library does not load, so a compile writes none of its state: %s", refused)
             return None
 

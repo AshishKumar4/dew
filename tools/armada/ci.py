@@ -306,9 +306,16 @@ def armada_seen(text: str | None) -> str:
                        "command": task.get("command"), "secrets": task.get("secrets")}, sort_keys=True)
 
 
+UNKEYED_ENVIRONMENT = ("tools/armada/fixtures.epoch",)
+"""Environment key files no row's key covers: the fixture pins' epoch says only which pins the image's store
+was filled with (tools/armada/install.sh), and a pin's file is the input of the runs that open it already
+(`shared_parts`), so writing it anew rebuilds the image and reruns no row."""
+
+
 def environment_files() -> list[str]:
     """The files .armada.json builds the tasks' environments from: each environment's setup and
-    install scripts and its snapshot key's files. A shell script runs no Python a record could see."""
+    install scripts and its snapshot key's files, but those that key no row (`UNKEYED_ENVIRONMENT`). A
+    shell script runs no Python a record could see."""
     if not Path(".armada.json").is_file():  # a project armada does not run, as the CI tool's tests make
         return []
     config = json.loads(Path(".armada.json").read_text())
@@ -316,7 +323,7 @@ def environment_files() -> list[str]:
     return sorted({name for environment in environments
                    for name in (environment.get("setup"), environment.get("install"),
                                 *environment.get("key", ()))
-                   if name})
+                   if name and name not in UNKEYED_ENVIRONMENT})
 
 
 def shared(python: str, locks: tuple[str, ...] = ()) -> str:
@@ -429,12 +436,13 @@ packing = _sibling("packing")
     packing.at_commit, packing.borrowed, packing.COLD_SECONDS)
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, eager_sites, green_record, reused_classes, reused, fresh, LATER_JUDGED,
- rate, site_rate, site_costs, site_entries, plan, keyed, collect_entries, KEPT_UNFOUND, stale_row,
- unbaselined, stale_cost, sited, afforded, collect) = (
+ rate, site_rate, site_costs, site_classes, site_entries, plan, keyed, collect_entries, KEPT_UNFOUND,
+ stale_row, unbaselined, stale_cost, sited, afforded, collect) = (
     planning.CLASSES, planning.pinned_classes, planning.reusable, planning.eager_sites,
     planning.green_record, planning.reused_classes, planning.reused, planning.fresh,
-    planning.LATER_JUDGED, planning.rate, planning.site_rate, planning.site_costs, planning.site_entries,
-    planning.plan, planning.keyed, planning.collect_entries, planning.KEPT_UNFOUND, planning.stale_row,
+    planning.LATER_JUDGED, planning.rate, planning.site_rate, planning.site_costs, planning.site_classes,
+    planning.site_entries, planning.plan, planning.keyed, planning.collect_entries, planning.KEPT_UNFOUND,
+    planning.stale_row,
     planning.unbaselined, planning.stale_cost, planning.sited, planning.afforded, planning.collect)
 running = _sibling("running")
 (targeted, task, told, TOLD_LINES, site_environment, asked, later_file, later_judged, stages_file,
