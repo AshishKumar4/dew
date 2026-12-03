@@ -105,10 +105,12 @@ class GatedCase:
         projection separately takes a native launch."""
         if self.kernels is None or self.hook is None:
             return False
-        return _paired_launched(
-            self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
-            dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
-            scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu)
+        # A dense MLP runs under its template backend (`gated_mlp`), as it is admitted.
+        with contextlib.nullcontext() if self.grouped else _template_backend():
+            return _paired_launched(
+                self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
+                dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
+                scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu)
 
     def wide_launched(self) -> bool:
         """Whether the GEMM template launches the wide split-epilogue product (`wide.gated_product`) and
@@ -125,7 +127,7 @@ class GatedCase:
         sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
         epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names))
-        with generation.routes(alone=True), _wide_backend():
+        with generation.routes(alone=True), _template_backend():
             try:
                 call, product = gemm._gemm_call(
                     self.rows, wide_kernel, sizes, None, (), (), epilogue, (), (),
@@ -144,9 +146,11 @@ class GatedCase:
         return hook_lowers(self.hook, (tile, tile), gpu_target())
 
 
-def _wide_backend():
-    """Wide composes Mosaic launches. A bare product's measured fallback does not price the whole MLP;
-    an explicit product choice still controls both admission and execution."""
+def _template_backend():
+    """A fused MLP composes Mosaic launches, its children's derivatives among them (`gemm.gemm`'s execution
+    bound to the grouped selector, which a deferred pullback runs under): a bare product's measured fallback
+    does not price the whole MLP (a GH200's dense down dW, an XLA cell, under M-AL-15's paired cell, row
+    15167); an explicit product choice still controls both admission and execution."""
     return (chosen(grouped_matmul="mosaic") if forced(Choice.GROUPED_MATMUL) is None
             else contextlib.nullcontext())
 
@@ -491,7 +495,7 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
 
     # Each device reads its own rows and gathers the kernels, so gradients are reduce-scattered back.
     placement = case.placement
-    with _wide_backend() if form == 'wide' else contextlib.nullcontext():
+    with _template_backend():
         if placement is None:
             return products(inputs, *kernels)
         split, gathered, _ = placement
