@@ -578,10 +578,18 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
                              pulled_cases, label,
                              truth=tangents.with_transpose(truth, len(primals), len(values)))
 
-            def gate(candidate: Callable, reference: Callable, checked=checked, count=count) -> bool:
+            def gate(candidate: Callable, reference: Callable, checked=checked, count=count,
+                     label=label) -> bool:
                 def both(found: Callable) -> Callable:
                     return tangents.with_transpose(tangents.sliced(found, count), len(primals), len(values))
 
+                # A candidate JAX cannot transpose (its form no longer linear in its directions as JAX
+                # reads it, a selection by a direction's value) is no rule a gradient can read.
+                try:
+                    jax.eval_shape(both(candidate), *pulled)
+                except Exception as untransposed:
+                    _log.debug("%s: a candidate does not transpose: %r", label, untransposed)
+                    return False
                 return checked(both(candidate), both(reference))
             key = (policy, tangents.TARGET, signature)
             single = not isinstance(jax.eval_shape(function, *operands), tuple)
