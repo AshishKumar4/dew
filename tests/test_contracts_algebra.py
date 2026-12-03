@@ -178,6 +178,31 @@ def test_every_derived_tangent_holds_every_order(name):
                         f"the derived {name} {edge}", plain_fn=meaning)
 
 
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn])
+def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype):
+    """A derived tangent of a float its forms are not generated for (`tangent_cases.FLOATS`): worked in
+    float32 and rounded once, as its value is, the float32 tangent of the same widened operands rounded."""
+    from dew.nn import precision
+
+    x = jnp.linspace(-6.0, 6.0, 64).astype(dtype)
+    d = jnp.linspace(1.0, -1.0, 64).astype(dtype)
+    _, narrow = jax.jvp(precision.softplus, (x,), (d,))
+    _, wide = jax.jvp(precision.softplus, (x.astype(jnp.float32),), (d.astype(jnp.float32),))
+    assert narrow.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(narrow.astype(jnp.float32)),
+                                  np.asarray(wide.astype(dtype).astype(jnp.float32)))
+
+
+def test_a_float64_derived_tangent_is_its_truth_past_float64s_rounding():
+    """A float64 derived tangent is the truth's own (`tangent_meanings`): the logistic's slope at 40,
+    `s(40) s(-40)`, about 4.25e-18, where `s (1 - s)` rounds it to zero."""
+    from dew.nn import activations
+
+    with jax.enable_x64(new_val=True):
+        slope = jax.grad(activations.logistic)(jnp.float64(40.0))
+        assert float(slope) == pytest.approx(np.exp(-40.0) / (1 + np.exp(-40.0)) ** 2, rel=1e-12)
+
+
 def test_a_decayed_pair_holds_its_derivatives():
     keys = jnp.asarray([[2.0, 0.0], [0.0, 0.0]], jnp.float32)
     decay = jnp.zeros((2, 2, 2), jnp.float32).at[1, 0, 0].set(0.5)
