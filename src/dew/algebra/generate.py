@@ -563,6 +563,9 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
                     candidate = choice.chosen
                     chosen = tangents.sliced(candidate.form or candidate.function, count)
                     closed = jax.make_jaxpr(chosen)(*operands)
+                    # The form's own values alone: an evaluated candidate computes a term no root reads.
+                    closed = closed.replace(jaxpr=programs.with_equations(
+                        closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
                 made[key] = tangents.sliced(candidate.function, count)
                 text, _ = printed.source(closed, "form", compensated=candidate.compensated,
                                          borrow_shapes=True)

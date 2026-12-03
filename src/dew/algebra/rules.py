@@ -459,6 +459,8 @@ refuses."""
 _ROW_SCALED = Drawn(((64, 1024), (64,), (64, 1024)))
 
 
+_LOGISTIC = Drawn(((64, 1024),), scale=lambda rng, shape, drawn: rng.standard_normal(shape) * 30.0)
+"""A logistic's arguments across its tails, where `1 - s` rounds `s`'s complement to zero."""
 _LOGITS = Drawn(((64, 1024), (64, 1024)), scale=lambda rng, shape, drawn: rng.standard_normal(shape) * 5.0)
 """Logits of a spread of five, whose exponentials stay in float32's range, and their quotients and products
 too where the adversarial families cancel or repeat them (`Drawn.adversarial`): a logarithm of them is the
@@ -489,12 +491,14 @@ def _stable() -> tuple[RuleFamily, ...]:
     logarithm of a sum is never rounded into a value as large as the logits (a derived attention backward's
     mapped dK and dQ came to 1.6-1.7 times the reference's error without it), bounded where the total is at
     least one (`_FOLDED`); `log(1 + x)` as `log1p(x)`
-    and `exp(x) - 1` as `expm1(x)`, which keep a small `x`'s digits. Each costs what it costs: the program
+    and `exp(x) - 1` as `expm1(x)`, which keep a small `x`'s digits; `1 - logistic(x)` as `logistic(-x)`,
+    which keeps a large `x`'s tail (`s (1 - s)`, a logistic's derivative, rounds to zero from x near 17 in
+    float32 where `s(x) s(-x)` does not). Each costs what it costs: the program
     pass never runs them, and dev time takes a form of theirs only where its measured error asks it."""
     x, m, t, one = vars_("x m t one", Term)
     subbed, added, logged, exped = vars_("subbed added logged exped", i64)
     # The stock primitives' indices are read in a rule's conditions, where egglog allows a lookup.
-    divided, plus_one, minus_one = vars_("divided plus_one minus_one", i64)
+    divided, plus_one, minus_one, negated = vars_("divided plus_one minus_one negated", i64)
     return (
         RuleFamily("a sum's logarithm out of the exponent", (
             rewrite(x.binary("sub", m.binary("add", t.unary("log", logged), added), subbed)
@@ -509,6 +513,11 @@ def _stable() -> tuple[RuleFamily, ...]:
             rewrite(x.binary("add", one, added).unary("log", logged)).to(
                 x.unary("log1p", plus_one), unit(one), plain(added), eq(plus_one).to(stock("log1p")))),
             (lambda x: jnp.log(1 + x), jnp.log1p, _SMALL)),
+        RuleFamily("the logistic's complement", (
+            rewrite(one.binary("sub", x.unary("logistic", logged), subbed)).to(
+                x.unary("neg", negated).unary("logistic", logged), unit(one), plain(subbed),
+                eq(negated).to(stock("neg"))),),
+            (lambda x: 1 - jax.nn.sigmoid(x), lambda x: jax.nn.sigmoid(-x), _LOGISTIC)),
         RuleFamily("one less than the exponential", (
             rewrite(x.unary("exp", exped).binary("sub", one, subbed)).to(
                 x.unary("expm1", minus_one), unit(one), plain(subbed), eq(minus_one).to(stock("expm1"))),),
