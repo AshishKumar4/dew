@@ -576,8 +576,9 @@ class Dense(_LinearEnvelope, nn.Dense):
         decoded exactly, in the template's stages where it runs), its fp32 sum plus its bias
         rounded once to the layer's dtype. Frozen, as the codes are a
         checkpoint's; a quantization rule over the site (Qwix's) quantizes a kernel, which a packed one is
-        not, and is refused. An input quantization of other sites (a source's stored input scales) leaves
-        it as it is: a packed weight's source stores none for it (`codecs.SourceQuantization.as_nvfp4`).
+        not, and is refused. A source's stored input scale at the site (a W4A4 NVFP4 weight's, row 11674)
+        quantizes and dequantizes its input before the layer's call (`quantization.InputQuantization`), so
+        the rows this product reads are those, in bfloat16 as a W4A4 load serves them (`Pretrained.load`).
         `features`, the width of `matrix` and `bias` where they are columns of the layer's (`column_product`),
         else its own."""
         from dew.nn.kernels.gemm import nvfp4_product, ternary_weight_product, window_product
