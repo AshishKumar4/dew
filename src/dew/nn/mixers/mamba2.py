@@ -84,7 +84,7 @@ from dew.nn.linear import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step, log_index
-from dew.nn.norms import OutputNorm, gated_rows, weighted_rows
+from dew.nn.norms import OutputNorm, gated_rows, output_normed, weighted_rows
 from dew.nn.precision import accurate_exp, at_least_fp32, float32_dot_general, rms_statistics, softplus
 from dew.nn.residuals import Residual, recurrence_output
 
@@ -112,19 +112,23 @@ def chunk_ssd(x, dt, A, B, C, D, state=None, chunk_size: int = CHUNK_SIZE, start
 
 
 def _chunked(x, dt, A, B, C, D, held=None, chunk_size: int = CHUNK_SIZE, starts=None, forked=None,
-             dtype=None):
+             dtype=None, normed: OutputNorm | None = None, gate=None, weight=None):
     """`chunk_ssd` with its state `[B, H, N, P]`, keys by values, as the recurrence holds it
     (`recurrence.Step`'s): the layer's own, which its decode cache holds so (`Mamba2`), the output in `dtype`
     (`at_least_fp32` of the operands' where None). A forked call's documents from its table (`forked` its
-    `(loads, stores, held)`, `held` its given states `[B, S', H, N, P]`, `recurrence_chunk.Chunk.loads`)."""
+    `(loads, stores, held)`, `held` its given states `[B, S', H, N, P]`, `recurrence_chunk.Chunk.loads`).
+    With `normed`, the output leaves through the gated norm over `gate` `[B, S, H, P]` and `weight` `[H, P]`
+    (`recurrence.Hooks.output`): in the template's output launch where it runs the scan
+    (`Mamba2._in_scan`)."""
     operand = jnp.result_type(x, B, C)
     work = at_least_fp32(operand)
     x, B, C = (jnp.asarray(t, operand) for t in (x, B, C))
     dt, A, D = (jnp.asarray(t, work) for t in (dt, A, D))
     held = None if held is None else jnp.asarray(held, work)
     loads, stores, table = (None, None, 0) if forked is None else forked
-    return chunk(SSD, Chunk(C, B, x, beta=dt, rate=A, skip=D, state=held, starts=starts, loads=loads,
-                            stores=stores, held=table), chunk_size=chunk_size,
+    hooks = SSD if normed is None else dataclasses.replace(SSD, output=normed)
+    return chunk(hooks, Chunk(C, B, x, beta=dt, rate=A, skip=D, state=held, starts=starts, loads=loads,
+                              stores=stores, held=table, z=gate, weight=weight), chunk_size=chunk_size,
                  dtype=work if dtype is None else dtype)
 
 
@@ -348,6 +352,23 @@ class Mamba2(nn.Module):
                               **normal_kernel(self.init_std if self.output_init_std is None
                                               else self.output_init_std))
 
+    def _in_scan(self, compute) -> tuple[OutputNorm | None, jax.Array | None]:
+        """The gated norm the scan's output leaves through, with its weight `[H, P]` (`_ssd`'s `normed`):
+        where a norm group spans several heads (Nemotron-H's eight groups of twelve), its statistic no
+        program of the output launch holds whole, so the launch emits each head's sums of squares and the
+        group's norm is finished from them (`norms.OutputNorm.heads`). None where the norm runs after the
+        scan (`_gated`): no norm, a norm a head (its weight a head's own, which the launch's row hook reads as
+        every head's), groups that split heads, or an initialization, which makes the norm's parameters."""
+        if self.norm_order is None or self.is_initializing() or self.num_heads % self.norm_groups:
+            return None, None
+        heads = self.num_heads // self.norm_groups
+        if heads == 1:
+            return None, None
+        norm = OutputNorm(self.norm_eps, 'silu', read_in=jnp.dtype(compute).name,
+                          gate_first=self.norm_order == 'gate_first', rounded=not self.norm_scale_wide,
+                          heads=heads)
+        return norm, self.norm.variables['params']['weight'].reshape(self.num_heads, self.head_dim)
+
     def _gated(self, out, gate):
         """The scan's output gated by z: through the norm, or, with none, times silu(z) in at least
         fp32, cast back."""
@@ -440,30 +461,38 @@ class Mamba2(nn.Module):
                 normed=False) == 'fused':
             token = self._fused_token(taps, bias, dt, valid, tokens.starts, compute)
 
+        # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training
+        # step, no forks, no decode or admitted rows), its gate a token's own beside its step.
+        plain = not decode and admitted is None and tokens.forks is None
+        normed, weight = self._in_scan(compute) if plain else (None, None)
+
         def scanned(convolved, *, sides, **given):
             # Each token's step its own operand beside its convolved channels (`held_scan`'s `sides`).
-            return scan(convolved, sides, heads, **given)
+            step, z = sides if normed is not None else (sides, None)
+            return scan(convolved, step, heads, normed=normed, gate=z, weight=weight, **given)
 
         out = held_scan(self, mixed, taps, bias, scanned, state, decode=decode, coordinates=tokens,
                         spec=self.cache_spec(admitted.rows if admitted else batch) if decode else None,
-                        state_dtype=wide, conv_dtype=wide, dtype=compute, token=token, sides=dt,
-                        admitted=admitted)
+                        state_dtype=wide, conv_dtype=wide, dtype=compute, token=token,
+                        sides=dt if normed is None else (dt, gate), admitted=admitted)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
-        return self.out_proj(self._gated(out, gate).astype(gate.dtype))
+        return self.out_proj((self._gated(out, gate) if normed is None else out).astype(gate.dtype))
 
 
 
 def _ssd(convolved, dt, heads, *, num_heads: int, head_dim: int, n_groups: int,
          state_size: int, chunk_size: int, time_step_limit, starts=None, valid=None, held=None,
-         axis: str | None = None, forked=None):
+         axis: str | None = None, forked=None, normed: OutputNorm | None = None, gate=None, weight=None):
     """The scan after the conv: `convolved` `[B, S, conv_dim]` split into
     `x`, `B` and `C`, the step through softplus with its bias and the limit,
     then the recurrent step for one token and the chunked scan otherwise.
     Returns the output `[B, S, H * P]` in the operands' dtype, as mamba_ssm's kernels return it (rounded once:
     an fp32 output's write and its gradient's read took 340 us of Nemotron-H 4B's SSD training on an A100, a
     step 0.968 times mamba_ssm's at its dtype against 1.067 at fp32, M-JS-196), and the zero-start state
-    leaving it, `[B, H, N, P]` as `held` is.
+    leaving it, `[B, H, N, P]` as `held` is. With `normed` (`Mamba2._in_scan`), the output is the gated
+    norm's over `gate` `[B, S, H * P]` and `weight` `[H, P]`: the chunked scan's (`_chunked`), a decode
+    token's after its step.
 
     Under `axis` the scan runs from zero and the output gains `C_t . exp(acs_t)
     h` for the state `h` the earlier shards leave, `acs_t` the inclusive sum of
@@ -485,11 +514,18 @@ def _ssd(convolved, dt, heads, *, num_heads: int, head_dim: int, n_groups: int,
         # A zero step neither decays nor writes the state.
         step = jnp.where(valid[:, :, None], step, 0.0)
     operand = jnp.result_type(xs, B, C)
+    if normed is not None:
+        assert axis is None, "a sharded scan's output gains the earlier shards' state before its norm"
+        assert gate is not None and weight is not None, "a scan's norm reads its gate and weight"
+        gate = gate.reshape(batch, length, num_heads, head_dim)
     if length == 1 and axis is None and forked is None:
         out, final = decoded_ssd(xs, step, A, B, C, D, held, starts)
+        if normed is not None:
+            out = output_normed(normed, out, gate, weight, operand, at_least_fp32(operand))
     else:
         out, final = _chunked(xs, step, A, B, C, D, held, chunk_size, starts=starts, forked=forked,
-                              dtype=operand if axis is None else None)
+                              dtype=operand if axis is None else None, normed=normed, gate=gate,
+                              weight=weight)
     if axis is not None:
         log_decay = A * step                                # [B, S, H]
         if starts is not None:
