@@ -305,9 +305,10 @@ leaves the Mosaic template, with Mosaic's own reason."""
 
 
 def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, hooks: Hooks, unfitted, *,
-              interpret: bool = False) -> str:
+              interpret: bool = False, published: bool = True) -> str:
     """Choose a pass without preparing another mainloop. A candidate's own requirements run only when
-    reached: fit before certification, and a decode plan certifies its own walks."""
+    reached: fit before certification, and a decode plan certifies its own walks. Its route reported where
+    `published` (the pass that runs), else asked of nowhere (`selection.decided`: a plan a caller reads)."""
     @functools.cache
     def triton() -> selection.Refusal | None:
         from dew.nn.kernels.templates import attention_triton
@@ -315,15 +316,15 @@ def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, h
         return (attention_triton.refused(spans, hooks) or unfitted()
                 or (None if interpret else unfitted(certified=True)))
 
-    return selection.select(MAINLOOP, _Pass(on_gpu() or interpret, _on_mosaic() or interpret,
-                                            functools.cache(mosaic), triton)).kernel
+    case = _Pass(on_gpu() or interpret, _on_mosaic() or interpret, functools.cache(mosaic), triton)
+    return (selection.select if published else selection.decided)(MAINLOOP, case).kernel
 
 
 def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-             config: _Config, *, residuals: bool):
+             config: _Config, *, residuals: bool, published: bool = True):
     """`_forward`'s choices, `(kept, binding, decodes, mainloop)`: the residuals it keeps, its Mosaic op and
     bound arguments and whether a decode step serves it (each traced once, where asked), and its mainloop
-    (`_mainloop`)."""
+    (`_mainloop`, its route reported where `published`)."""
     form = {"scale": config.scale, "natural": config.natural}
     if hooks.rounds is not None:
         # A quantized call's weights round at each row's maximum, which the anchored training walk alone
@@ -364,7 +365,7 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         return attention_triton.unfitted(query, key, value, spans, hooks, residuals=kept,
                                          out_dtype=config.out_dtype, **form, **check)
 
-    return kept, binding, decodes, _mainloop(mosaic, spans, hooks, unfitted)
+    return kept, binding, decodes, _mainloop(mosaic, spans, hooks, unfitted, published=published)
 
 
 def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
@@ -378,7 +379,8 @@ def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         return False
     config = _Config(None, *run_forms(), None, in_key, jax.config.jax_default_matmul_precision)
     for residuals in (False, True):
-        _, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
+        _, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals,
+                                                 published=False)
         if mainloop != 'mosaic' or decodes() or binding()[0].query_mod is None:
             return False
     return True

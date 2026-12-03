@@ -32,7 +32,7 @@ from .precision import (
     rms_weighted,
     rounded_to,
 )
-from .sharding import LogicalAxes, declared
+from .sharding import LogicalAxes, constrain, declared
 
 
 class NormSite(enum.StrEnum):
@@ -306,14 +306,17 @@ class RowNorm:
     scale_offset: bool
     scale_after_cast: bool
     implementation: str = 'auto'
+    axes: LogicalAxes | None = None
+    """The rows' logical axes, which its module's call places its kernel by and constrains its output to."""
 
     def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
         return _rms_body(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
                          fp32_statistics=True, rounding=_cast_through)
 
     def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
-        return rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
-                              fp32_statistics=True, implementation=self.implementation)
+        normed = rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
+                                fp32_statistics=True, implementation=self.implementation, axes=self.axes)
+        return normed if self.axes is None else constrain(normed, self.axes)
 
 
 def _cast_through(x: jax.Array, dtype) -> jax.Array:
@@ -395,13 +398,13 @@ class RMSNorm(nn.Module):
             (width,), jnp.float32)
 
     @nn.nowrap
-    def rows(self, dtype, weight: jax.Array | None = None) -> RowNorm | None:
+    def rows(self, dtype, weight: jax.Array | None = None, axes: LogicalAxes | None = None) -> RowNorm | None:
         """Its arithmetic on rows of `dtype` as plain jnp (`RowNorm`), its `weight` (`weight`'s) given apart,
         where its call's portable arithmetic is that: statistics in fp32, one group, no activation, its
         output in the rows' dtype (or its own `dtype`, the rows' too) rather than its weight's, and a weight a
         kernel holds as stored (no wider than the fp32 it keeps a side at, `templates.attention.kept_dtype`:
-        a loaded float64 scale of 2^130 narrowed there is inf, row 15217); None elsewhere, where only its
-        call computes it."""
+        a loaded float64 scale of 2^130 narrowed there is inf, row 15217), at the rows' logical `axes` its
+        call places them by (`RowNorm.whole`); None elsewhere, where only its call computes it."""
         retyped = self.dtype is not None and jnp.dtype(self.dtype) != jnp.dtype(dtype)
         wide = weight is not None and jnp.dtype(weight.dtype).itemsize > 4
         if (not self.fp32_statistics or self.groups != 1 or self.activation is not None
@@ -409,7 +412,7 @@ class RMSNorm(nn.Module):
             return None
         epsilon = float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
         return RowNorm(epsilon, jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast,
-                       self.implementation)
+                       self.implementation, axes)
 
     def seam(self, x, branch=None, *, axes=None):
         """A pre-norm block's residual seam: `(stream, normed)` for the stream

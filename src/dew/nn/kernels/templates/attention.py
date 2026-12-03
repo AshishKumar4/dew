@@ -1215,7 +1215,7 @@ def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]
     if mod is None:
         return operand
     if isinstance(mod, WholePrologue):
-        return mod.whole(operand, *(param.value for param in params))
+        return mod.whole(operand, *(param.value for param in params)).astype(operand.dtype)
     batch, tokens, heads, _ = operand.shape
     positions = jnp.arange(tokens)[:, None]
 

@@ -463,13 +463,15 @@ def triton_attention(query, key, value, causal: bool):
 
 def _on_template_route(query, key, value, spans: template.KeySpans, hooks: template.Hooks, in_key: bool):
     """`template_attention`'s call on the template's route (`attention_route.attend`), its prologues taken
-    before it where no launch of it holds the query's (`attention_route.holds_prologue`), as the call's eager
-    program takes them, its values then no longer the transformed keys' columns (`_key_applied`)."""
+    before it where no launch of it holds the query's (`attention_route.holds_prologue`; a key's alone among
+    them, which every launch takes before it), as the call's eager program takes them, its values then no
+    longer the transformed keys' columns (`_key_applied`)."""
     from .kernels.templates import attention_route
 
-    if hooks.query.fn is not None and not attention_route.holds_prologue(query, key, value, spans, hooks,
-                                                                         in_key=in_key):
-        in_key = in_key and hooks.key.fn is None
+    prologues = (hooks.query, hooks.key)
+    if (any(hook.fn is not None for hook in prologues)
+            and not attention_route.holds_prologue(query, key, value, spans, hooks, in_key=in_key)):
+        in_key = _key_applied(prologues, in_key)
         query, key, hooks = template.prologues_taken(query, key, hooks)
     return attention_route.attend(query, key, value, spans, hooks, in_key=in_key)
 
