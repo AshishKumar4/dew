@@ -1024,7 +1024,7 @@ class LiveProfile:
             # backward's start is taken as the backward's, whatever op name its fusion took. An estimate, the
             # compile its judge: a forward branch XLA schedules after another's backward is read so too, and
             # charging every such read prices the miss-driven decoder's save_dot_except_mlp at 41 MB freed
-            # where XLA frees 210 MB, this rule at 209 MB (tests/test_miss_driven_rungs.py).
+            # where XLA frees 210 MB, this rule at 209 MB.
             uses = within(interval)
             # A read placed nowhere, or of no op name to tell its phase by (a fusion naming none), holds it
             # to its end: which phase read it is not known, and freeing it earlier would credit a release

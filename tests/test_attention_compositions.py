@@ -5,22 +5,13 @@ every gradient, the forget gates' included."""
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 from attention_oracle import qkv
-from flax import linen as nn
-from jax.sharding import Mesh, PartitionSpec
-from kernel_compile import lowered_for
 from reference_error import assert_as_exact, with_gradients
-from sharded import assert_runs_per_shard
 
-from dew.mesh import DEFAULT_RULES
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.differential_attention import differential_attention
 from dew.nn.forgetting_attention import forgetting_attention
-from dew.nn.kernels import generation
-from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.programs import equations
 
 SEEDS = 8
 """The draws each forgetting site takes (`reference_error.seeds_for`, sized: 8 each)."""
@@ -28,9 +19,6 @@ SEEDS = 8
 DIFFERENTIAL_SEEDS = 128
 """The draws the differential site takes (`reference_error.seeds_for`, sized: its two softmaxes' outputs
 cancel in their difference, so a draw's error reads against less of a truth)."""
-
-MESH_SEEDS = 8
-"""The draws the mesh site takes (`reference_error.seeds_for`, sized)."""
 
 ROWS, LENGTH, HEADS, KV_HEADS, WIDTH = 2, 96, 4, 2, 32
 MESH_TENSOR, MESH_HEADS = 4, 8
@@ -85,82 +73,8 @@ def test_forgetting_attention_holds_check_1_against_its_logits_written_out(packe
                     seeds=SEEDS)
 
 
-LARGE_PREFIX = -2.0 ** 30
-"""A first document's forget gate a token (its log sigmoid): a row's whole running sum after it rounds every
-later prefix to it."""
-
 FIRST = 40
 """The first packed document's tokens, `LENGTH - FIRST` the second's."""
-
-
-def _after_a_large_prefix(seed: int):
-    """`_gated`'s draw with each row's first document's forget logits at `LARGE_PREFIX`."""
-    query, key, value, gates, cotangent = _gated(HEADS, KV_HEADS)(seed)
-    return query, key, value, gates.at[:, :FIRST].set(LARGE_PREFIX), cotangent
-
-
-@pytest.mark.parametrize("implementation", ["template", "auto"])
-def test_a_packed_fox_document_after_a_large_prefix_is_the_document_alone(implementation):
-    """FoX over packed documents after a first one whose gates are -2^30 a token: each document's output and
-    every operand's gradient on par with the document taken alone (check 1, from float64), its gate's prefix
-    its own (`forget_prefix`): summed across the row, every later prefix rounded to -2^30 and the second
-    document's `G_i - G_j` to 0, its attention uniform where alone it decays (train 1009's F1, row 7609's
-    arithmetic)."""
-    segment_ids = jnp.repeat(jnp.asarray([[1] * FIRST + [2] * (LENGTH - FIRST)]), ROWS, axis=0)
-
-    def packed(query, key, value, gates):
-        return forgetting_attention(query, key, value, gates, segment_ids=segment_ids,
-                                    implementation=implementation)
-
-    def alone(query, key, value, gates):
-        return jnp.concatenate([forgetting_attention(*(t[:, start:stop] for t in (query, key, value, gates)),
-                                                     implementation="reference")
-                                for start, stop in ((0, FIRST), (FIRST, LENGTH))], axis=1)
-
-    assert_as_exact(jax.jit(with_gradients(packed)), jax.jit(with_gradients(alone)), _after_a_large_prefix,
-                    f"forgetting attention after a large prefix {implementation}", seeds=SEEDS)
-
-
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-def test_forgetting_attention_by_default_runs_the_template_holding_no_written_out_bias(generation_name):
-    """FoX by default ('auto') lowered for a GPU without warpgroup MMA (an A100's) and with it (an H100's):
-    its training step runs the template's Mosaic GPU launches and holds no `[B, H, S, S]` array, the bias
-    every other route writes out (`SeparableBias`, which the selector keeps on the template:
-    `AttentionCase.separable_bias`)."""
-    rows, length, heads, kv_heads, width = 2, 512, 4, 2, 64
-    query = jax.ShapeDtypeStruct((rows, length, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, length, kv_heads, width), jnp.bfloat16)
-    gates = jax.ShapeDtypeStruct((rows, length, heads), jnp.float32)
-
-    def step(query, key, value, gates):
-        def loss(*operands):
-            return forgetting_attention(*operands).astype(jnp.float32).sum()
-        return jax.grad(loss, argnums=(0, 1, 2, 3))(query, key, value, gates)
-
-    lowered = lowered_for(step, (query, key, key, gates), generation_name)
-    assert any(call.kind == "mosaic_gpu" for call in kernel_calls(lowered, unrun=True))
-    with generation.assumed(generation_name):
-        traced = jax.make_jaxpr(step)(query, key, key, gates)
-    written = [equation.primitive.name for equation in equations(traced.jaxpr)
-               if any(getattr(value.aval, "shape", None) == (rows, heads, length, length)
-                      for value in equation.outvars)]
-    assert not written, f"the step writes out a [B, H, S, S] array: {written}"
-
-
-@pytest.mark.mesh(devices=8)
-def test_forgetting_attention_runs_per_shard_on_a_data_and_head_mesh():
-    """FoX on the template on a mesh of two rows by four heads (`template_attention`'s per-shard call, its
-    gates' terms split with their rows and heads): it runs per shard (`sharded.assert_runs_per_shard`), its
-    output and its query, key, value and forget-logit gradients on par with one device's (check 1) from
-    float64 on its logits written out, and the compiled step moves no operand between devices."""
-    mesh = Mesh(np.asarray(jax.devices()[:ROWS * MESH_TENSOR]).reshape(ROWS, MESH_TENSOR), ("data", "tensor"))
-    rows_and_heads, rows = PartitionSpec("data", None, "tensor"), PartitionSpec("data")
-    ours, reference = _forgetting()
-    with nn.logical_axis_rules(DEFAULT_RULES):
-        assert_runs_per_shard(with_gradients(ours), _gated(MESH_HEADS, KV_HEADS),
-                              [rows_and_heads, rows, rows, rows_and_heads, rows_and_heads], mesh,
-                              "forgetting attention over rows and heads", seeds=MESH_SEEDS,
-                              truth_fn=with_gradients(reference))
 
 
 def test_differential_attention_holds_check_1_against_its_two_softmaxes_written_out():

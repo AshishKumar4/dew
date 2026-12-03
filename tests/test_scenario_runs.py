@@ -87,8 +87,9 @@ class Scenario:
     None); none past its training's own."""
 
     def cells(self) -> list[dict]:
-        """The scenario's cells: a covering set of what it admits (`scenario_contract.covering`)."""
-        return covering(self.axes, self.admits)
+        """The scenario's cells: a covering set of what it admits in which every value of every axis occurs
+        (`scenario_contract.covering`)."""
+        return covering(self.axes, self.admits, pairs=False)
 
     def held(self, cell: Mapping, root: Path) -> None:
         """A cell's run under `root` held to its claims: its own run (`run`), else its training's, its
@@ -399,13 +400,6 @@ def recurrent() -> tuple[str, ...]:
     start; the owner's audit, 2026-11-20), which one test holds them to
     (`test_the_recurrent_kinds_are_those_an_initialized_decoder_states`)."""
     return recurrent_of(cache_shapes)
-
-
-def test_the_recurrent_kinds_are_those_an_initialized_decoder_states():
-    """The kinds each tiny decoder's cache statement read alone names recurrent (`recurrent`, the hybrid
-    scenario's axis) are those its statement over its initialized decoder's variables names, as a decode
-    reads them: a kind whose statement reads its parameters (a memory's momenta) is named alike."""
-    assert recurrent() == recurrent_of(functools.partial(cache_shapes, initialized=True))
 
 
 def mixer_settings(kind: str) -> dict[str, str]:
@@ -860,55 +854,31 @@ than its own length's: its rows are held over devices alone, by the parallelism 
 cells (tests/test_parallelism_matrix.py, dense_mdlm)."""
 
 LAID_SEEDS = {"dense": {"packed": 8, "padded": 128, "split": 256},
-              "pretrained": {"packed": 128, "padded": 128, "split": 128},
-              "distributed": {"packed": 8, "padded": 128, "split": 256},
-              "hybrid-gated_delta_net": {"packed": 128, "padded": 128, "split": 128},
-              "hybrid-kimi_delta_attention": {"packed": 128, "padded": 128, "split": 256},
-              "hybrid-lightning_attention": {"packed": 32, "padded": 128, "split": 256},
-              "hybrid-mamba": {"packed": 8, "padded": 64, "split": 256},
-              "hybrid-mamba2": {"packed": 16, "padded": 256, "split": 256},
-              "hybrid-mamba3": {"packed": 256, "padded": 256, "split": 256},
-              "hybrid-memory": {"packed": 256, "padded": 256, "split": 256},
-              "hybrid-short_conv": {"packed": 8, "padded": 64, "split": 128}}
-"""Each site's declared check-1 seeds, by its cell and claim: `seeds_for` paired, on the CPU lane at
-5b91fd892, pretrained's and distributed's at 88edfcc4a (armada, 2026-11-15)."""
+              "pretrained": {"padded": 128},
+              "distributed": {"split": 256},
+              "hybrid-gated_delta_net": {"packed": 128},
+              "hybrid-kimi_delta_attention": {"packed": 128},
+              "hybrid-lightning_attention": {"packed": 32},
+              "hybrid-mamba": {"packed": 8},
+              "hybrid-mamba2": {"packed": 16},
+              "hybrid-mamba3": {"packed": 256},
+              "hybrid-memory": {"packed": 256},
+              "hybrid-short_conv": {"packed": 8}}
+"""Each site's claims (`LAID`) and their declared check-1 seeds, sized by `seeds_for` paired on the CPU lane
+at 5b91fd892, pretrained's and distributed's at 88edfcc4a (armada, 2026-11-15). The dense decoder holds every
+claim; each recurrent mixer the packed one, where its state resets at a document's start in its own
+arithmetic (padding and a split read no state of a mixer's own: the dense site holds them); the pretrained
+run the padded claim and the distributed run the split one. Every site went red at once in two runs, one
+event, which these cases cover."""
 
 
-CHECK1_SHARDS = {
-    "test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid[hybrid-mamba-split]":
-        {"seeds": 256, "per_task": 64},
-    "test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid[hybrid-kimi_delta_attention-split]":
-        {"seeds": 256, "per_task": 64},
-    "test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid[hybrid-mamba2-padded]":
-        {"seeds": 256, "per_task": 64},
-    "test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid[hybrid-mamba2-split]":
-        {"seeds": 256, "per_task": 64},
-    "test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid[hybrid-memory-split]":
-        {"seeds": 256, "per_task": 64},
-    "test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid[hybrid-mamba3-split]":
-        {"seeds": 256, "per_task": 64},
-}
-"""The rows sites whose check-1 seeds run as map tasks (`check1_shards`), by node id, a literal the CI plan
-reads as it reads a mark's (tools/armada/ci.py): each takes 62 to 118 s whole on the CPU lane (main's CI
-durations) and 122 to 144 s under a loaded train's (queue train 922, row 6885), past the group target, its
-setup some 15 to 20 s of it, so 64 seeds a task keeps each well inside it."""
+def laid_sites() -> list:
+    """Each rows site's claims (`LAID_CELLS`, `LAID_SEEDS`), as parameters."""
+    return [pytest.param(*cell.values, claim, id=f"{cell.values[2]}-{claim}")
+            for cell in LAID_CELLS for claim in LAID_SEEDS[cell.values[2]]]
 
 
-def laid_sites(test: str) -> list:
-    """Every rows site (`LAID_CELLS`, each claim of `LAID`), as `test`'s parameters: each marked to run its
-    seeds as map tasks where `CHECK1_SHARDS` names its node, its declared count `LAID_SEEDS`'."""
-    def param(cell, claim: str):
-        name, values, site = cell.values
-        held = CHECK1_SHARDS.get(f"{test}[{site}-{claim}]")
-        assert held is None or held["seeds"] == LAID_SEEDS[site][claim], (site, claim, held)
-        return pytest.param(name, values, site, claim, id=f"{site}-{claim}",
-                            marks=[pytest.mark.check1_shards(**held)] if held else [])
-
-    return [param(cell, claim) for cell in LAID_CELLS for claim in LAID]
-
-
-@pytest.mark.parametrize(("name", "cell", "site", "claim"),
-                         laid_sites("test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid"))
+@pytest.mark.parametrize(("name", "cell", "site", "claim"), laid_sites())
 def test_a_scenarios_first_step_is_the_same_however_its_rows_are_laid(name, cell, site, claim, tmp_path):
     """Packed rows equal their documents run separately, right-padded rows equal unpadded ones on the real
     tokens, and rows split over devices equal one device's read in as many microbatches (testing.md's

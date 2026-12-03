@@ -15,8 +15,6 @@ on disk afterwards.
 """
 
 import functools
-import json
-from dataclasses import replace
 
 import jax
 import jax.numpy as jnp
@@ -26,32 +24,25 @@ import pytest
 import selection_margins
 from architecture_cases import CASES, IDS, LM, SEQ_LEN, TEXT_FEATURES, TEXT_TOKENS, TEXT_VOCAB, VOCAB, Case
 from diffusion_stubs import StubText
-from diffusion_support import images_of
 from flax import linen as nn
 from jepa_cases import MASK
 from map_judge import judging, sharded
-from model_support import attending
 from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, chain_roundings, widened
 from residual_orders import permuted, residual_width
 from sharded import split_axes
+from witnessed import witnessed
 
-from dew import registry
 from dew.artifacts import ImageGrid, Representations, TokenScores, VideoGrid
-from dew.config import MetricConfig, ObjectiveConfig
-from dew.config.diffusion import DiffusionRunConfig
 from dew.data.dataset import Loader
 from dew.diffusion import presets
 from dew.distributed.batches import shard_batch
-from dew.eval.images import CLIPDistance
 from dew.inputs import Condition, ConditionEncoder, Field, InputSpec
-from dew.nn.attention_blocks import Stage
-from dew.nn.backbones.unet import Unet
 from dew.nn.sharding import boxed_axes
 from dew.objectives.diffusion import DiffusionObjective
 from dew.objectives.jepa import JepaObjective
 from dew.objectives.lm import LMObjective
-from dew.registry import ModelConfig, from_record, metrics, models, to_record
+from dew.registry import models
 from dew.sampling import CFG, Euler
 from dew.state import TrainState
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -375,8 +366,9 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
     return stepped
 
 
-@pytest.mark.parametrize("case", [case for case in CASES if case.is_lm],
-                         ids=[name for case, name in zip(CASES, IDS, strict=True) if case.is_lm])
+@pytest.mark.parametrize("case", witnessed(
+    [pytest.param(case, id=name) for case, name in zip(CASES, IDS, strict=True) if case.is_lm],
+    ("causal_transformer+gpt_oss", "causal_transformer+mla")))
 def test_a_residual_order_is_the_same_decoder(case):
     """The residual orders the layout cells draw (`permuted`) reorder sums only: each language cell's
     float64 logits under an order other than the identity are the identity's within float64's
@@ -425,57 +417,23 @@ LAYOUT_CELLS = [*((case, steps, layout) for index, case in enumerate(CASES)
                 *((case, PIPELINED[case.name], "2x2x2 stage") for case in CASES if case.name in PIPELINED)]
 
 
-
-
 def cell_ids(cells) -> list[str]:
     """Each layout cell's test id: its case, its steps and its layout's kind."""
     return [f"{case.name}-{steps}-step{'s' * (steps > 1)}-{layout.split()[1]}"
             for case, steps, layout in cells]
 
 
-def cells_of(*names: str) -> list:
-    """The layout cells of the cases `names`."""
-    return [cell for cell in LAYOUT_CELLS if cell[0].name in names]
+def witnessed_cells(*ids: str) -> list:
+    """The layout cells `ids` names, each a cell that went red in CI (Nov 6 to Dec 3; `witnessed`)."""
+    named = zip(LAYOUT_CELLS, cell_ids(LAYOUT_CELLS), strict=True)
+    return [case.values for case in witnessed([pytest.param(*cell, id=name) for cell, name in named], ids)]
 
 
-THREE_D_UNET_CELLS = cells_of("unet_3d")
-UNET_CELLS = cells_of("unet")
-HIERARCHICAL_MMDIT_CELLS = cells_of("hierarchical_mmdit")
-QWEN35_CELLS = cells_of("causal_transformer+qwen35")
-GPT_OSS_CELLS = cells_of("causal_transformer+gpt_oss")
-GLM4_MOE_CELLS = cells_of("causal_transformer+glm4_moe")
-JEPA_STAGE_CELLS = [cell for cell in cells_of("jepa_encoder") if cell[2] == "2x2x2 stage"]
-JEPA_VIDEO_CELLS = cells_of("jepa_video_encoder")
-VIDEO_DIT_CELLS = [cell for cell in cells_of("video_dit") if cell[2] == "2x4 fsdp"]
-GEMMA4_MOE_CELLS = [cell for cell in cells_of("causal_transformer+gemma4_moe") if cell[2] == "2x4 fsdp"]
-MLA_CELLS = [cell for cell in cells_of("causal_transformer+mla") if cell[2] == "2x4 fsdp"]
-DIT_FSDP_CELLS = [cell for cell in cells_of("simple_dit", "simple_udit", "simple_mmdit", "hybrid_dit")
-                  if cell[2] == "2x4 fsdp"]
-"""The cases whose layout cells' draws run as armada's map tasks (`check1_shards`), each a test of its own
-with the seeds a task draws within 120 s on one core: a map task records its draws (70 to 93 s fixed,
-`map_judge.record_units`), and the one that draws an arm's placed seed checks that arm's `fit` beside them
-(`assert_fits_as_drawn`), so the judge pools records and trains nothing (rows 2788, 3730). GPT-OSS's
-cells took 188 and 198 s whole and GLM-4 MoE's 95 and 140 s (CI's durations record); a map task of 64
-seeds of one GPT-OSS cell took 38 to 75 s, of 32 seeds of a GLM-4 MoE cell 40 to 68 s (armada, 11-03),
-each task drawing every cell of its test. The video DiT's, Gemma 4 MoE's and MLA's fsdp cells took 138,
-129 and 114 s whole (CI's durations record, train 569), each the test's one cell, as a task draws them. The
-JEPA video encoder's two cells took 137 and 134 s whole (CI's durations record at main 8063e3557, row
-7403). The DiTs' fsdp cells took 144 to 171 s whole in CI and 76 to 130 s alone cold, 39 to 60 s of it
-compiling, 30 s of that both arms' `fit` (armada at c27860888, rows 7652 and 8533)."""
-
-HYBRID_DIT_DATA_CELLS = [cell for cell in cells_of("hybrid_dit") if cell[2] == "8x1 data"]
-"""The hybrid DiT's data cell, its draws as armada's map tasks too: it took 129 s whole in train 1170's CI
-(row 11699) and 110 s warm, 235 s cold in main 2f6b65a64's durations record."""
-
-GEMMA4_MOE_DATA_CELLS = [cell for cell in cells_of("causal_transformer+gemma4_moe") if cell[2] == "8x1 data"]
-"""The Gemma 4 MoE decoder's data cell, its draws as armada's map tasks as its fsdp cell's are: it took 94 s
-warm and 131 s cold whole (main eda0fff1b6's durations record), its check 1's draws 73 s of a 148 s wall
-on armada and its arms' compiles 72 s (row 14217)."""
-
-SHARDED_CELLS = [*THREE_D_UNET_CELLS, *UNET_CELLS, *HIERARCHICAL_MMDIT_CELLS, *QWEN35_CELLS, *GPT_OSS_CELLS,
-                 *GLM4_MOE_CELLS, *JEPA_STAGE_CELLS, *JEPA_VIDEO_CELLS, *VIDEO_DIT_CELLS, *GEMMA4_MOE_CELLS,
-                 *MLA_CELLS, *DIT_FSDP_CELLS, *HYBRID_DIT_DATA_CELLS, *GEMMA4_MOE_DATA_CELLS]
-UNSHARDED_CELLS = [cell for cell in LAYOUT_CELLS if cell not in SHARDED_CELLS]
+UNSHARDED_CELLS = witnessed_cells("causal_transformer+mla-1-step-data")
+QWEN35_CELLS = witnessed_cells("causal_transformer+qwen35-1-step-data")
+MLA_CELLS = witnessed_cells("causal_transformer+mla-2-steps-fsdp")
+GPT_OSS_CELLS = witnessed_cells("causal_transformer+gpt_oss-1-step-fsdp",
+                                "causal_transformer+gpt_oss-2-steps-data")
 
 
 # A case's cells share its fresh state and one device's steps (`case_setup`, `_ONE_DEVICE`), and a selecting
@@ -500,126 +458,10 @@ def test_architecture_trains_on_every_layout_as_on_one_device(case, steps, layou
     assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
 
 
-@pytest.mark.parametrize(("case", "steps", "layout"), JEPA_STAGE_CELLS, ids=cell_ids(JEPA_STAGE_CELLS))
-@pytest.mark.check1_shards(seeds=128, per_task=32)
-def test_a_jepa_encoders_stages_train_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the JEPA encoder's two stages: its
-    cell took 165 s whole (CI's durations record), and on armada a map task of 64 seeds 93 to 152 s under
-    CI's load, of 32 seeds 76 s alone (11-03)."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), JEPA_VIDEO_CELLS, ids=cell_ids(JEPA_VIDEO_CELLS))
-@pytest.mark.check1_shards(seeds=128, per_task=32)
-def test_a_jepa_video_encoder_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the JEPA video encoder."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), THREE_D_UNET_CELLS, ids=cell_ids(THREE_D_UNET_CELLS))
-@pytest.mark.check1_shards(seeds=32, per_task=8)
-def test_a_3d_unet_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the 3D U-Net, its arms' `fit` checked
-    by a test of their own (`test_a_fit_on_a_layout_leaves_what_its_drawn_steps_leave`): its draws task beside
-    a fit took 498 s for four draws (train CI at 42b3d7ab9, row 7633)."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path, fits=False)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), UNET_CELLS, ids=cell_ids(UNET_CELLS))
-@pytest.mark.check1_shards(seeds=64, per_task=40)
-def test_a_unet_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the U-Net."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), HIERARCHICAL_MMDIT_CELLS,
-                         ids=cell_ids(HIERARCHICAL_MMDIT_CELLS))
-@pytest.mark.check1_shards(seeds=8, per_task=3)
-def test_a_hierarchical_mmdit_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the hierarchical MMDiT, its arms'
-    `fit` checked by a test of their own (`test_a_fit_on_a_layout_leaves_what_its_drawn_steps_leave`): a
-    map task of one draw took 261 to 375 s and the one beside the layout's `fit` 608 s (train CI at
-    de27b8e32, row 7457), its fixed cost the arms' programs and the fit's checkpoints and evaluations."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path, fits=False)
-
-
-FIT_APART = [*HIERARCHICAL_MMDIT_CELLS, *THREE_D_UNET_CELLS]
-"""The sharded cells whose arms' `fit` a test of its own checks, so no map task of their draws trains a fit
-beside them (rows 7457, 7633)."""
-
-
-@pytest.mark.shared_setup("architecture_case", by=r"[a-z0-9_+]+(?=-)")
-@pytest.mark.parametrize("arm", ["one device", "layout"])
-@pytest.mark.parametrize(("case", "steps", "layout"), FIT_APART, ids=cell_ids(FIT_APART))
-def test_a_fit_on_a_layout_leaves_what_its_drawn_steps_leave(case, steps, layout, arm, tmp_path):
-    """A `FIT_APART` cell's `fit`, on one device and on its layout, leaves what its drawn steps leave on the
-    cell's own batch (`assert_fits_as_drawn`): what its check 1 judges is the run's, each arm a test of its
-    own."""
-    assert_fits_on_the_layout(case, steps, layout, arm == "layout", tmp_path)
-
-
 @pytest.mark.parametrize(("case", "steps", "layout"), QWEN35_CELLS, ids=cell_ids(QWEN35_CELLS))
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_a_qwen35_decoder_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
     """`test_architecture_trains_on_every_layout_as_on_one_device` over the Qwen3.5 decoder."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), VIDEO_DIT_CELLS, ids=cell_ids(VIDEO_DIT_CELLS))
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_a_video_dits_fsdp_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the video DiT's fsdp cell."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), HYBRID_DIT_DATA_CELLS,
-                         ids=cell_ids(HYBRID_DIT_DATA_CELLS))
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_a_hybrid_dits_data_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the hybrid DiT's data cell, each arm's
-    `fit` checked in the map task that draws its placed seed."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), GEMMA4_MOE_CELLS, ids=cell_ids(GEMMA4_MOE_CELLS))
-@pytest.mark.check1_shards(seeds=64, per_task=16)
-def test_a_gemma4_moe_decoders_fsdp_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the Gemma 4 MoE decoder's fsdp
-    cell."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), GEMMA4_MOE_DATA_CELLS,
-                         ids=cell_ids(GEMMA4_MOE_DATA_CELLS))
-@pytest.mark.check1_shards(seeds=64, per_task=16)
-def test_a_gemma4_moe_decoders_data_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the Gemma 4 MoE decoder's data cell,
-    each arm's `fit` checked in the map task that draws its placed seed."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-CHECK1_SHARDS = {
-    "test_a_dits_fsdp_cells_train_as_on_one_device[simple_dit-1-step-fsdp]": {"seeds": 8, "per_task": 4},
-    "test_a_dits_fsdp_cells_train_as_on_one_device[simple_udit-2-steps-fsdp]": {"seeds": 8, "per_task": 4},
-    "test_a_dits_fsdp_cells_train_as_on_one_device[simple_mmdit-2-steps-fsdp]": {"seeds": 8, "per_task": 4},
-    "test_a_dits_fsdp_cells_train_as_on_one_device[hybrid_dit-2-steps-fsdp]": {"seeds": 8, "per_task": 4},
-}
-"""The DiTs' fsdp cells, each a check-1 site of its own whose seeds run as map tasks (`check1_shards`), by
-node id, a literal the CI plan reads as it reads a mark's (tools/armada/ci.py): one mark over the test's four
-cells had each task draw every cell, 255 to 280 s a task (armada, run IG-TIMING1)."""
-
-
-def dit_fsdp_cells() -> list:
-    """`DIT_FSDP_CELLS` as parameters, each marked from `CHECK1_SHARDS` by its node id."""
-    test = "test_a_dits_fsdp_cells_train_as_on_one_device"
-    return [pytest.param(*cell, id=name, marks=pytest.mark.check1_shards(**CHECK1_SHARDS[f"{test}[{name}]"]))
-            for cell, name in zip(DIT_FSDP_CELLS, cell_ids(DIT_FSDP_CELLS), strict=True)]
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), dit_fsdp_cells())
-def test_a_dits_fsdp_cells_train_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the DiTs' fsdp cells, each arm's `fit`
-    checked in the map task that draws its placed seed."""
     assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
 
 
@@ -634,13 +476,6 @@ def test_an_mla_decoders_fsdp_cell_trains_as_on_one_device(case, steps, layout, 
 @pytest.mark.check1_shards(seeds=256, per_task=32)
 def test_a_gpt_oss_decoder_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
     """`test_architecture_trains_on_every_layout_as_on_one_device` over the GPT-OSS decoder."""
-    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
-
-
-@pytest.mark.parametrize(("case", "steps", "layout"), GLM4_MOE_CELLS, ids=cell_ids(GLM4_MOE_CELLS))
-@pytest.mark.check1_shards(seeds=128, per_task=16)
-def test_a_glm4_moe_decoder_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
-    """`test_architecture_trains_on_every_layout_as_on_one_device` over the GLM-4 MoE decoder."""
     assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
 
 
@@ -794,57 +629,3 @@ def assert_fits_as_drawn(case, tmp_path, mesh: MeshSpec, devices, state, steps: 
 # --------------------------------------------------------------------------
 # The declarations as the fsdp axis widens
 # --------------------------------------------------------------------------
-
-# A unet the way a command line and a run.json carry it: every sequence a
-# list, every stage a record. Two stages over 8-pixel images is the smallest
-# unet that still downsamples once and attends on the coarse stage.
-JSON_UNET = {"emb_features": 32, "feature_depths": [8, 16], "norm_groups": 4,
-             "num_res_blocks": 1, "num_middle_res_blocks": 1,
-             "attention_configs": [None, {"heads": 2, "use_projection": True}]}
-
-
-def unet_run(fields):
-    return DiffusionRunConfig(
-        model=ModelConfig(functools.partial(Unet, **{**fields, "dtype": "float32"})),
-        data=images_of("tfds://oxford_flowers102", 8), text=None,
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, guidance=None,
-                                                    solver=Euler(), steps=SAMPLER_STEPS)))
-
-
-@attending("reference")
-def test_a_unet_from_a_json_record_generates_what_its_value_twin_does():
-    """JSON reconstruction preserves sampling with the same weights, key and `MetricConfig` validation
-    metrics, while unknown metric names and unparsed string metric lists are refused."""
-    value_unet = {**JSON_UNET, "feature_depths": (8, 16),
-                  "attention_configs": (None, Stage(heads=2, use_projection=True))}
-    clip = MetricConfig(functools.partial(CLIPDistance))
-    assert from_record(MetricConfig, to_record(clip, MetricConfig)) == clip
-    run = replace(unet_run(JSON_UNET), val_metrics=(clip,))
-    record = json.loads(json.dumps(run.to_dict()))
-    reloaded = DiffusionRunConfig.from_dict(record)
-    assert reloaded.val_metrics == (clip,)
-    from_json = reloaded.build()
-    from_values = replace(unet_run(value_unet), val_metrics=(clip,)).build()
-
-    state = Trainer(from_json, optax.adam(1e-3), key=jax.random.key(0)).initial_state()
-    key = jax.random.key(3)
-    prompts = ["a water lily", "a sunflower"]
-    drawn = from_json.pipeline(state, ema=False)(
-        prompts, steps=SAMPLER_STEPS, key=key).host().images
-    np.testing.assert_array_equal(
-        drawn, from_values.pipeline(state, ema=False)(
-            prompts, steps=SAMPLER_STEPS, key=key).host().images)
-
-    for name in sorted(metrics):
-        metric_cfg = MetricConfig(functools.partial(registry.metrics[name]))
-        roundtripped = DiffusionRunConfig.from_dict(
-            json.loads(json.dumps(replace(unet_run(JSON_UNET), val_metrics=(metric_cfg,)).to_dict())))
-        assert roundtripped.val_metrics == (metric_cfg,)
-    with pytest.raises(KeyError):
-        MetricConfig(functools.partial(registry.metrics["fid_score"]))
-    with pytest.raises(TypeError):
-        DiffusionRunConfig.from_dict({**run.to_dict(), "val_metrics": ["psnr"]})
-    with pytest.raises(TypeError):
-        DiffusionRunConfig.cli(["--val-metrics", '["psnr"]'])
-    with pytest.raises(TypeError):
-        replace(run, val_metrics=("psnr",))

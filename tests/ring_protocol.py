@@ -592,8 +592,7 @@ def _access(kind: str, indexed: int) -> Callable:
             at = _slot(ref, tree, values[indexed:])
             # An empty gather touches nothing: no access. A read states what it reads exactly.
             if at != frozenset():
-                covers = _slot_extent(ref, tree, values[indexed:]) if kind == "read" else None
-                self.emit(kind, at, covers=covers)
+                self.emit(kind, at, covers=_slot_extent(ref, tree, values[indexed:]))
             if kind == "read" and ref.value is not None:
                 # A known operand's read, through its transforms as JAX's state discharge reads one.
                 transforms = jax.tree_util.tree_unflatten(tree, values[indexed:])
@@ -612,14 +611,18 @@ def _product_wait(self: _Interpreter, equation, values) -> list:
     return self.emit("product_wait", (), equation.params["n"])
 
 
-def _operand_slots(params, lhs, rhs, leaves) -> tuple:
+def _operand_slots(params, lhs, rhs, leaves, *, extents: bool = False) -> tuple:
     """A product's shared-memory operands, each at its slot (`_slot`, its transforms' leaves of `leaves`,
-    the accumulator's, then `lhs`'s and `rhs`'s, `*_transforms_tree`), an operand in registers none."""
+    the accumulator's, then `lhs`'s and `rhs`'s, `*_transforms_tree`), an operand in registers none; where
+    `extents`, each as `(slot, extent)`, the extent it reads exactly (`_slot_extent`: a consumer's rows)."""
     trees = [params[name] for name in ("acc_transforms_tree", "a_transforms_tree", "b_transforms_tree")]
     split = np.cumsum([0, *(tree.num_leaves if tree is not None else 0 for tree in trees)])
-    return tuple(_slot(ref, tree, leaves[split[index]:split[index + 1]])
-                 for index, (ref, tree) in enumerate(zip((lhs, rhs), trees[1:], strict=True), start=1)
-                 if isinstance(ref, Ref))
+    read = [(ref, tree, leaves[split[index]:split[index + 1]])
+            for index, (ref, tree) in enumerate(zip((lhs, rhs), trees[1:], strict=True), start=1)
+            if isinstance(ref, Ref)]
+    if extents:
+        return tuple((_slot(*each), _slot_extent(*each)) for each in read)
+    return tuple(_slot(*each) for each in read)
 
 
 def _wgmma_product(self: _Interpreter, equation, values) -> list:
@@ -629,7 +632,9 @@ def _wgmma_product(self: _Interpreter, equation, values) -> list:
     was checked against the loads that refill it (row 8680's bounded walk showed none)."""
     acc, lhs, rhs = values[:3]
     del acc
-    return self.emit("product", (), _operand_slots(equation.params, lhs, rhs, values[3:]))
+    read = _operand_slots(equation.params, lhs, rhs, values[3:], extents=True)
+    # Each operand's exact extent beside its slot (`_meets`): two consumers' rows of one slot apart.
+    return self.emit("product", (), tuple(slot for slot, _ in read), covers=tuple(read))
 
 
 def _tcgen05_product(self: _Interpreter, equation, values) -> list:
@@ -1035,11 +1040,27 @@ def _commit_group(self: _Interpreter, body: gathered.CommitGroup, values, locate
     self.emit("cp_commit")
 
 
+def _block_copies(self: _Interpreter, body: gathered.BlockCopies, values, located, extent_of) -> None:
+    """A warpgroup's cp.async copies of a block (`gathered.BlockCopies`): copies into its slot, the view it
+    takes (its extent, nothing where none states it), committed as one group."""
+    del body, values
+    written = extent_of(1)
+    self.emit("cp_copy", located[1], covers=frozenset() if written is None else written)
+    self.emit("cp_commit")
+
+
+def _wait_group(self: _Interpreter, body: gathered.WaitGroup, values, located, extent_of) -> None:
+    """A wait for the thread's cp.async groups but the latest `pending` (`gathered.WaitGroup`)."""
+    del values, located, extent_of
+    self.emit("cp_wait", (), body.pending)
+
+
 INLINED: dict[type, Callable] = {gathered.Initialized: _initialized, gathered.Waited: _waited,
                                  gathered.Gathers: _gathers, gathered.Started: _started,
                                  gathered.Drained: _drain, gathered.Filled: _filled,
                                  across.LaneZero: _unsynchronized, across.ScaleSmem: _scale_smem,
                                  gathered.RowCopies: _row_copies, gathered.CommitGroup: _commit_group,
+                                 gathered.BlockCopies: _block_copies, gathered.WaitGroup: _wait_group,
                                  # One program a warpgroup orders its own threads already.
                                  mosaic.WarpgroupBarrier: _unsynchronized}
 """Each inlined body a checked kernel takes (`plgpu.inline_mgpu`'s function, by its type), as the `Event`s
@@ -1537,7 +1558,7 @@ class _Order:
             return issuer == thread
 
         for where, prior, prior_event in self.writes:
-            if _overlaps(where, at) and not _before(prior, clock):
+            if _meets(prior_event, where, event, at) and not _before(prior, clock):
                 if same_pipeline(prior_event, None):
                     continue
                 raise Violation(
@@ -1554,7 +1575,7 @@ class _Order:
                 raise Violation("unordered", said, [(None, prior_event), (None, event)])
         if write:
             for where, prior, prior_event in self.reads:
-                if _overlaps(where, at) and not _before(prior, clock):
+                if _meets(prior_event, where, event, at) and not _before(prior, clock):
                     if same_pipeline(prior_event, None):
                         continue
                     raise Violation(
@@ -1564,7 +1585,7 @@ class _Order:
             # tcgen05 product no commit's completion has ended) ends after this write, whatever orders the
             # write.
             for _, where, prior_event, _, (prior_thread, _), _ in flying:
-                if _overlaps(where, at):
+                if _meets(prior_event, where, event, at):
                     if same_pipeline(prior_event, prior_thread):
                         continue
                     said = f"write of {at} while the {prior_event.kind} reading {where} is in flight"
@@ -1683,8 +1704,13 @@ class _Order:
         product's operands, each read until the wait that retires it (`retired`) or, a tcgen05 product's, its
         completion (`landed`); each held with its issue's clock and place."""
         sources = (event.at,) if event.kind in ("store", "tmem_load") else event.argument
-        if event.kind == "store" and any(_overlaps(event.at, at) for at in self.unfenced[thread]):
-            raise Violation("unfenced", f"a store reads {event.at} past a generic write no fence follows",
+        # A store's or a product's asynchronous read of shared memory its own thread wrote through the generic
+        # proxy needs a fence between them (`plgpu.commit_smem`), or it may read the memory as it was.
+        if event.kind in ("store", "product") and any(_overlaps(source, at) for source in
+                                                      ((event.at,) if event.kind == "store" else sources)
+                                                      for at in self.unfenced[thread]):
+            read = event.at if event.kind == "store" else sources
+            raise Violation("unfenced", f"a {event.kind} reads {read} past a generic write no fence follows",
                             [(thread, event)])
         for source in sources:
             self.ordered(source, clock, event, write=False)
@@ -1760,6 +1786,26 @@ def _shares(copy: Event, event: Event) -> bool:
     return any(one[0] == other[0] and all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
                                           for a, b in zip(one[1:], other[1:], strict=False))
                for one in _each(mine) for other in _each(theirs))
+
+
+def _meets(prior: Event, where, event: Event, at) -> bool:
+    """Whether an access `event` of `at` and an earlier one `prior` of `where` may touch one entry: by the
+    extents both state exactly of those locations (`_extent_at`: two consumers' rows of one slot apart, their
+    spans meeting on every axis both index), else by the locations (`_overlaps`)."""
+    mine, theirs = _extent_at(prior, where), _extent_at(event, at)
+    if not mine or not theirs:
+        return _overlaps(where, at)
+    return any(one[0] == other[0] and all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
+                                          for a, b in zip(one[1:], other[1:], strict=False))
+               for one in _each(mine) for other in _each(theirs))
+
+
+def _extent_at(event: Event, location) -> "tuple | frozenset[tuple] | None":
+    """The extent `event` states exactly at `location`: a warpgroup product's of that operand (its covers,
+    each operand's slot and extent), a read's or a write's where it is of that location, else None."""
+    if event.kind == "product":
+        return next((extent for slot, extent in event.covers or () if slot == location), None)
+    return event.covers if event.at == location else None
 
 
 def _touched(event: Event) -> "tuple | frozenset[tuple]":

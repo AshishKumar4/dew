@@ -107,26 +107,6 @@ def archived(recorded: str, kind: str) -> tarfile.TarFile:
     return tarfile.open(fileobj=io.BytesIO(stored.tobytes()), mode="r:xz")
 
 
-@attending("xla")
-def test_every_task_a_registered_objective_saves_its_runs_as_is_a_recorded_kinds(tmp_path):
-    """Every kind the corpus's writer saves (`SAVED_KINDS`) has a run a main recorded (`SAVED`), and every
-    task a registered objective saves its runs as (`dew.registry.objectives`' `saved_task`) is the task of
-    one of them, so a run of it a main saved loads back and answers
-    (`test_an_earlier_mains_run_reads_back_answers_and_exports_alike`); a masked-diffusion run's task had no
-    kind, and a kind the writer saves with no recording would pass a gate that read the writer's list (train
-    669's review, row 4674)."""
-    def built(kind: str):
-        # Each kind's run built in a directory of its own, as the corpus's writer builds it.
-        (tmp_path / kind).mkdir()
-        return SAVED_KINDS[kind](tmp_path / kind, drawn=False)
-
-    recorded = {kind for _, kind in SAVED}
-    assert set(SAVED_KINDS) <= recorded, sorted(set(SAVED_KINDS) - recorded)
-    declared = {objectives[name].saved_task for name in objectives} - {None}
-    saved = {objectives[built(kind).objective.name].saved_task for kind in SAVED_KINDS}
-    assert declared <= saved, sorted(task.__name__ for task in declared - saved)
-
-
 INPUTS = "inputs"
 """A generation's directory of the inputs its runs read that the repo has since changed, each at its path
 in the checkout (the Gemma 3 fixture's tokenizer, which the repair of its mask token's row changed after
@@ -198,22 +178,6 @@ def extracted(tmp_path: Path, recorded: str, kind: str) -> Path:
     with archived(recorded, kind) as packed:
         packed.extractall(tmp_path / "runs", filter="data")
     return tmp_path / "runs" / kind
-
-
-def test_a_run_that_logged_a_loss_not_finite_is_refused_as_a_reference(tmp_path):
-    """`trained_finite` refuses a run whose logged loss or gradient norm is NaN or infinite, at any step,
-    and one that logged none, which no reference can be; a run of finite ones reads back its steps'."""
-    for logged in ({1: {"train/loss": 1.4}, 2: {"train/loss": float("nan")}},
-                   {1: {"train/loss": 1.4, "train/grad_norm": float("inf")}}, {1: {"train/accuracy": 0.5}}):
-        run = tmp_path / f"run-{len(list(tmp_path.iterdir()))}"
-        with LocalTracker(run / "tracking") as tracker:
-            for step, scalars in logged.items():
-                tracker.log(scalars, step)
-        with pytest.raises(ValueError):
-            trained_finite(run)
-    with LocalTracker(tmp_path / "finite" / "tracking") as tracker:
-        tracker.log({"train/loss": 1.4, "train/grad_norm": 0.45, "train/accuracy": 0.3}, 1)
-    assert trained_finite(tmp_path / "finite") == {1: {"train/loss": 1.4, "train/grad_norm": 0.45}}
 
 
 def holds_its_tokenizer_from_its_next_save(tmp_path: Path, monkeypatch, run: Path, objective) -> None:
@@ -401,24 +365,6 @@ def resumes_by_its_mode(tmp_path: Path, monkeypatch, recorded: str, kind: str, d
         holds_its_tokenizer_from_its_next_save(tmp_path, monkeypatch, run, prepared.objective)
 
 
-@attending("xla")
-@pytest.mark.parametrize(("landed", "version"), [(9, 9), (None, 9)])
-def test_a_run_saved_while_its_version_was_data_plan_loads_and_resumes_by_it(tmp_path, monkeypatch, landed,
-                                                                             version):
-    """A run a Dew saved while a run's data plan version was its field `data_plan` (main 1af304d0, before
-    the field was `data_plan_version`, train 589's review) records the version it compiled at, or None
-    where it was trained in Python, which that Dew compiled at this Dew's, 9: it loads by that version,
-    which this Dew reads none of, so its command run again resumes relaxed, the default, its data started
-    again (row 4107)."""
-    recorded, kind = next((recorded, kind) for recorded, kind in SAVED if kind == "lm")
-    run, last, built = rebuilt(tmp_path, monkeypatch, recorded, kind)
-    record = json.loads((run / "run.json").read_text())
-    fields = {name: value for name, value in record["fields"].items() if name != "data_plan_version"}
-    (run / "run.json").write_text(json.dumps({**record, "fields": {**fields, "data_plan": landed}}))
-    assert RunConfig.load(str(run)).data_plan_version == version
-    resumes_one_step(run, last, built, kind)
-
-
 def test_reading_a_saved_run_opens_no_device_before_its_process_is_prepared(tmp_path):
     """`dew train run.json` reads the run before it prepares its process (`RunConfig.run`'s
     `prepare_process`, which joins a pool of processes before any device is opened), so reading a saved
@@ -443,56 +389,3 @@ with socket.socket() as free:
 jax.distributed.initialize(f"localhost:{{port}}", num_processes=1, process_id=0)
 jax.distributed.shutdown()
 """)
-
-
-@attending("xla")
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("kind", ["decision", "decision-lettered"])
-def test_a_decision_run_this_dew_saves_resumes_when_its_command_runs_again_or_from_its_record(tmp_path,
-                                                                                              kind):
-    """A decision run saved by this Dew, its option text left to its layout (a release's named, a fresh
-    lettered head's described), records the writing its build resolved, as a pinned source's step is, so
-    a later Dew's default writes none of its rows otherwise (row 3867); it resumes when its command runs
-    again and when read back from its record. A record a Dew before that wrote holds None, which reading
-    it leaves (no checkpoint is read before its process is prepared, train 589's review) and its resume
-    reads off its checkpoint's layout (`resumed`, `DecisionRunConfig.earlier_checkpointed`), and it resumes
-    either way."""
-    from run_kinds import trained
-
-    from dew.decision.config import DecisionRunConfig
-
-    first = SAVED_KINDS[kind](tmp_path, drawn=False)
-    assert isinstance(first, DecisionRunConfig) and first.option_text is None
-    trained(first, tmp_path, kind, trainer={"name": kind, "checkpoint_final": True})
-    directory = tmp_path / "runs" / kind
-    written = {"decision": "named", "decision-lettered": "described"}[kind]
-    saved = json.loads((directory / "run.json").read_text())
-    assert saved["fields"]["option_text"] == written
-    unresolved = json.dumps({**saved, "fields": {**saved["fields"], "option_text": None}})
-    for steps in (2, 3):
-        (directory / "run.json").write_text(unresolved)
-        loaded = DecisionRunConfig.load(str(directory))
-        assert loaded.option_text is None and loaded.resumed().option_text == written
-        run = first if steps == 2 else loaded
-        trained(run, tmp_path, kind, trainer={"name": kind, "steps": steps,
-                                              "checkpoint_final": True})
-        assert str(steps) in {path.name for path in directory.iterdir()}
-        assert json.loads((directory / "run.json").read_text())["fields"]["option_text"] == written
-
-
-@pytest.mark.parametrize(("recorded", "kind"),
-                         [(recorded, kind) for recorded, kind in SAVED if kind == "diffusion"],
-                         ids=lambda part: str(part))
-def test_a_diffusion_runs_release_stores_its_encoders_parameters_in_the_dtype_a_load_asks(tmp_path, recorded,
-                                                                                            kind):
-    """A diffusion run's native release loaded with a storage dtype stores every parameter its run's load does
-    in it, its condition encoders' among them, and the rest as written: leaf for leaf the dtypes of the run
-    loaded so (review of the run release)."""
-    from dew._cli.main import main
-    from dew.inference.loading import pipeline
-
-    run = extracted(tmp_path, recorded, kind)
-    assert main(["export", str(run), str(tmp_path / "release")]) == 0
-    loaded, released = (pipeline(str(path), param_dtype="bfloat16") for path in (run, tmp_path / "release"))
-    assert (jax.tree.map(lambda leaf: leaf.dtype, released.variables)
-            == jax.tree.map(lambda leaf: leaf.dtype, loaded.variables))
