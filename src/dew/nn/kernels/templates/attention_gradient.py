@@ -498,10 +498,11 @@ def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax
     total, ratio = dq_denominator(prior, state_total, sums.mass)
     over = inverse(total)
     mass, residual = sums.mass * over, sums.residual * ratio
-    refined = refinement(residual, mass, peak0, shares, peak, total, anchor, delta)
+    refined, below = refinement(residual, mass, peak0, shares, peak, total, anchor, delta)
     grads = tuple(grad * ratio - refined * (weighed * over)
                   for grad, weighed in zip(sums.grads, sums.weighed, strict=True))
     refined_delta, lost = two_sum(delta, refined)
+    lost = lost + below
     if not accurate:
         return sums.dq * expand(ratio, sums.dq), refined_delta, lost, total, mass, grads
     # refined · mass · 2^shift · keyed, each factor's mantissa and exponent apart (`_split`), so no partial
@@ -551,18 +552,26 @@ def dropped_products(products: jax.Array, multiplier: jax.Array | None) -> jax.A
 
 
 def refinement(residual: jax.Array, mass: jax.Array, peak0: jax.Array, shares: tuple[jax.Array, jax.Array],
-               peak: jax.Array, total: jax.Array, anchor: jax.Array, delta: jax.Array) -> jax.Array:
+               peak: jax.Array, total: jax.Array, anchor: jax.Array, delta: jax.Array
+               ) -> tuple[jax.Array, jax.Array]:
     """D's one refinement from the main pass's own sums: the score cotangents of a query and of its
     initial state (`shares`: its denominator and its values' mean's term at the state's maximum `peak0`,
     `off_anchor_start`) sum to 0 by the softmax's shift, and what they sum to here (`residual`, over the
     keys' weights `mass`) is D's rounding. Moving D by it over the weights' total lets dK/dV, the initial
     state's gradients and the head and query parameters' take the D whose cotangents do. The state's
-    weight is taken whole before any product, so a state whose sums are near fp32's largest stays finite."""
+    weight is taken whole before any product, so a state whose sums are near fp32's largest stays finite.
+    Returns the refinement and what its sum's rounding lost (`two_sum`), each over the weights' total: where
+    the first pass's D is an ulp off the state's term, that term takes the sum's leading bits and the keys'
+    residual falls below its ulp, the part an initial state's maximum's gradient is (`dq_finish`'s `lost`):
+    an fp16 call beside a state near fp32's largest read 0 there in 4 of its first 10 rows where the truth's
+    is about 1e-34, 1.6 times the reference's error once JAX 0.12.1's reference held no outlier (row 6302)."""
     carried = jnp.where(peak0 == -jnp.inf, 0.0, jnp.exp(jnp.minimum(peak0 - peak, 0.0)))
     weight = (shares[0] * carried) * inverse(total)
-    whole_residual = residual + (shares[1] - (anchor + delta)) * weight
+    whole_residual, below = two_sum(residual, (shares[1] - (anchor + delta)) * weight)
     whole_mass = mass + weight
-    return jnp.where(whole_mass > 0, whole_residual / jnp.where(whole_mass > 0, whole_mass, 1.0), 0.0)
+    held = whole_mass > 0
+    divisor = jnp.where(held, whole_mass, 1.0)
+    return jnp.where(held, whole_residual / divisor, 0.0), jnp.where(held, below / divisor, 0.0)
 
 
 class Centre(NamedTuple):

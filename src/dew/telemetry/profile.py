@@ -148,13 +148,10 @@ def active_profile() -> Profiler | None:
 
 
 def _drain() -> None:
-    """Wait for the work in flight: every live array, then the effects.
-
-    An array can list as live with one of its buffers deleted, one whose
-    shard's buffer its holder deleted, and waiting on it raises. The step's
-    outputs are the arrays to wait on, so it is passed over."""
-    jax.block_until_ready([array for array in jax.live_arrays()
-                           if not any(shard.data.is_deleted() for shard in array.addressable_shards)])
+    """Wait for the work in flight: every live array, then the effects. An array one of whose buffers its
+    holder deleted (a shard's, a donation's) is deleted whole and lists as live no more (jax 0.12.1), so
+    none of them raises."""
+    jax.block_until_ready(jax.live_arrays())
     jax.effects_barrier()
 
 

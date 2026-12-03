@@ -22,7 +22,14 @@ from arm_forms import dew_path
 from flax import linen as nn
 from interop_support import extract_fixture, scaled_gap as relative_gap
 from model_support import attending
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, torch_with_gradients, with_gradients
+from reference_error import (
+    FEWEST_SEEDS,
+    as_given,
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    torch_with_gradients,
+    with_gradients,
+)
 
 from dew.diffusion.schedules.source import SourceSchedule
 from dew.interop.diffusion import component_tensors, sd3_fields, translate_sd3_weights
@@ -278,9 +285,17 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
     so this is the actual sharded seam rather than a declaration about it. The
     case is deliberately awkward: a CLIP-length 77 context beside a
     rectangular 12x6 latent, so the joint sequence is 95 queries over 2
-    shards, and the loss and the parameter gradient are on par with the same
-    walk on a mesh that keeps sequences whole over drawn contexts and probes
-    (check 1).
+    shards, and the output and the parameter gradient of its loss are on par
+    with the same walk on a mesh that keeps sequences whole over drawn contexts
+    and probes (check 1): every element of the output, where the loss alone is
+    one value a draw, which the gate's draws leave undecided once the two
+    programs' sums round apart (JAX 0.12.1's pin: pooled 1.150, its interval
+    [0.757, 1.834] over 40 draws). The loss each program reduces is held, at
+    every draw the check runs and from the same call, within two fp32
+    reductions' bound of its own output's products summed exactly
+    (`assert_fp32_reduction_bound`): a reduction across the split that dropped
+    or repeated a shard's part is caught where no count of draws would resolve
+    the ratio.
     """
     from dew.training import Layout, MeshSpec
 
@@ -302,14 +317,18 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
     def loss(variables, context, probe):
         output = model.apply({"params": variables, "buffers": buffers}, latent, times,
                              DenoisingCondition(context, pooled))
-        return jnp.sum(output * probe)
+        return jnp.sum(output * probe), output
+
+    def stepped(variables, context, probe):
+        (value, output), gradient = jax.value_and_grad(loss, has_aux=True)(variables, context, probe)
+        return value, output, gradient
 
     def placed(spec):
-        """The loss and its parameter gradient on `spec`'s mesh, the parameters placed as training places
-        them."""
+        """The loss, the output and the loss's parameter gradient on `spec`'s mesh, the parameters placed as
+        training places them."""
         mesh = spec.build()
         placement = Layout().shardings(mesh, {"params": params})["params"]
-        step = jax.jit(jax.value_and_grad(loss))
+        step = jax.jit(stepped)
 
         def run(context, probe):
             with jax.set_mesh(mesh):
@@ -317,8 +336,20 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
 
         return run
 
+    def checked(run):
+        """`run`'s output and gradient, its loss held within two fp32 reductions' bound of the output's
+        products summed exactly, from the same call (`assert_fp32_reduction_bound`)."""
+        def outputs(context, probe):
+            value, output, gradient = run(context, probe)
+            products = np.asarray(output, np.float64) * np.asarray(probe, np.float64)
+            assert_fp32_reduction_bound(value, products.sum(), np.abs(products).sum(), products.size + 1)
+            return output, gradient
+
+        return outputs
+
     # Two programs of Dew's, the sequence split against it whole: held so, and not bit for bit.
-    split, whole = (as_given(placed(spec)) for spec in (MeshSpec(fsdp=2, sequence=2), MeshSpec(fsdp=4)))
+    split, whole = (as_given(checked(placed(spec)))
+                    for spec in (MeshSpec(fsdp=2, sequence=2), MeshSpec(fsdp=4)))
     wide = model.clone(dtype=jnp.float64)
     held = float64_held({"params": params, "buffers": buffers,
                          "inputs": (latent, times, pooled)})
@@ -328,9 +359,10 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
         def wide_loss(variables, context):
             output = wide.apply({"params": variables, "buffers": held["buffers"]}, held["inputs"][0],
                                 held["inputs"][1], DenoisingCondition(context, held["inputs"][2]))
-            return jnp.sum(output * probe)
+            return jnp.sum(output * probe), output
 
-        return jax.value_and_grad(wide_loss)(held["params"], context)
+        (_, output), gradient = jax.value_and_grad(wide_loss, has_aux=True)(held["params"], context)
+        return output, gradient
 
     assert_as_exact(split, dew_path(whole), draw, "SD3 on a sequence-sharded mesh", seeds=FEWEST_SEEDS,
                     truth_fn=truth)
@@ -502,11 +534,12 @@ def test_the_published_t5_tower_over_its_whole_window_is_on_par_with_the_referen
     """The pipeline's T5 tower in float32 over its prompts' whole 256-token window, every key attended as
     the pipeline's encode attends them (no mask): its last hidden state on par with transformers' float32
     encoder from its float64 one over drawn token ids (check 1), on the reference route and on the one its
-    selector takes (`auto`, a CPU's xla where a process computes as a user's does). One fp32 dot over the
-    256 keys of its attention's probability-value product rounded 2.2 times as far from float64 as torch's
-    CPU attention, which sums keys in blocks (`attention.weighted_values`, row 13655); tests/
-    test_users_process.py runs both cells in a user's arithmetic, where the reference route's blocked sum
-    is the one it takes (train 1373's F5: 1.555 times with the one dot there)."""
+    selector takes (`auto`). One fp32 dot over the 256 keys of its attention's probability-value product
+    rounded 2.2 times as far from float64 as torch's CPU attention, which sums keys in blocks
+    (`attention.weighted_values`, row 13655); tests/test_users_process.py runs both cells in a user's
+    arithmetic, where jax.nn's xla attention, which takes that product in one dot, hands the call to the
+    reference route's blocked sum (`attention_kernels.XLA_SUPPORTS`' 'cpu_long_sums'; 1.56 to 1.60 times
+    with the one dot there: train 1373's F5, the 0.12.1 pin)."""
     import torch
     from transformers import T5EncoderModel
 
