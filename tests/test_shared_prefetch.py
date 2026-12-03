@@ -167,8 +167,8 @@ def test_an_amperes_walk_of_two_consumers_lowers_its_narrow_copies():
     """The same walk lowered for an A100 on any host, its 16-deep rows' blocks staged at a 32-byte swizzle,
     so each consumer's 32-row share of a slot is 8 bytes a thread: copied through L1 (`.ca`), the only form
     cp.async takes for fewer than 16 bytes (`gathered._Tiled.copied`; an 8-byte `.cg` copy is not a valid
-    cp.async)."""
-    rows, columns, depth, steps = 64, 64, 16, 10
+    cp.async); its 128 columns' blocks shared by columns."""
+    rows, columns, depth, steps = 64, 128, 16, 10
     x = jax.ShapeDtypeStruct((rows, depth * steps), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((depth * steps, columns), jnp.bfloat16)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
