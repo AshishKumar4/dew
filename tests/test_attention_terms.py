@@ -177,52 +177,44 @@ def test_a_clipped_heads_small_component_keeps_its_derivative_both_ways():
     np.testing.assert_array_equal(np.asarray(gradient), expected)
 
 
-def test_a_giant_heads_tiny_gain_keeps_its_representable_derivative():
-    """`[2^127, 0, ...]` clipped to `2^-50`, its gain `2^-177` below fp32's range: a tangent or cotangent
-    `2^100` across the head moves its clip by `2^-77`, bit for bit, where the gain rounded to zero first
-    lost it (row 13137's review)."""
+@pytest.mark.parametrize(("width", "head", "threshold", "eps", "seed", "expected", "dtype"), [
+    (8, {0: 2.0 ** 127}, 2.0 ** 126, 1e-6, {1: 2.0 ** -100}, {1: 2.0 ** -101}, np.float32),
+    (32, dict.fromkeys(range(16), 2.0 ** 62), 2.0 ** 63, 1e-6, {16: 2.0 ** 65}, {16: 2.0 ** 64}, np.float32),
+    (8, {0: 2.0 ** 127}, 2.0 ** -50, 1e-6, {1: 2.0 ** 100}, {1: 2.0 ** -77}, np.float32),
+    (8, {0: 2.0 ** 70}, 2.0 ** 69, 1.0, {0: 1.0}, {0: 2.0 ** -71}, np.float32),
+    (8, {0: 2.0 ** 62, 1: 2.0 ** 62}, 2.0 ** 63, 1e-6, {0: 1.0, 1: 2.0 ** -30}, {0: 1.0, 1: 2.0 ** -30},
+     np.float32),
+    (8, dict.fromkeys(range(4), 2.0 ** 127), 2.0, 1e-6, {5: 2.0 ** 127}, {5: 1.0}, np.float32),
+    (8, {0: 2.0 ** 1023}, 1.0, 1e-6, {5: 2.0 ** 1023}, {5: 1.0}, np.float64),
+], ids=["half-gain-small-seed", "half-gain-large-seed", "tiny-gain", "radial-eps-share", "unclipped-identity",
+        "subnormal-gain-near-one", "float64-subnormal-gain"])
+def test_a_giant_heads_derivative_moves_its_seed_bit_for_bit_both_ways(width, head, threshold, eps, seed,
+                                                                        expected, dtype):
+    """A giant head's clip (`clipped`) moves a seed across it, a tangent forward and a cotangent back, bit
+    for bit (row 13137's and 13169's reviews), where each case once lost it:
+    - clipped to half its length, by half at either end of the range (`2^-100` to `2^-101`, `2^65` to
+      `2^64`): a gain applied in factors lost the first to a subnormal and overflowed the second;
+    - `[2^127, 0, ...]` clipped to `2^-50`, its gain `2^-177` below fp32's range: by `2^-77`, where the gain
+      rounded to zero first;
+    - `[2^70, 0, ...]` clipped to `2^69` with epsilon 1, along the head: by epsilon's share alone, `g eps /
+      (|x| + eps)` = `2^-71`, where `1 - r` cancelled it to zero;
+    - `[2^62, 2^62, 0, ...]` under `2^63`, left as it is: unchanged, where subtracting and adding back its
+      part along the head lost the small component;
+    - four channels `2^127` clipped to 2, its gain subnormal: a seed `2^127` on another channel by 1, where
+      `2^127 * 2` overflowed before the head's length scaled it back;
+    - a float64 head `[2^1023, 0, ...]` clipped to 1: by 1, in float64, where the balanced product taken in
+      float32 read the head's scale as zero."""
     from dew.nn.attention_terms import clipped
 
-    x, seed, expected = (np.zeros(8, np.float32) for _ in range(3))
-    x[0], seed[1], expected[1] = 2.0 ** 127, 2.0 ** 100, 2.0 ** -77
-    _, moved = jax.jvp(lambda x: clipped(x, 2.0 ** -50, 1e-6), (jnp.asarray(x),), (jnp.asarray(seed),))
-    np.testing.assert_array_equal(np.asarray(moved), expected)
-    _, pull = jax.vjp(lambda x: clipped(x, 2.0 ** -50, 1e-6), jnp.asarray(x))
-    np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(seed))[0]), expected)
-
-
-@pytest.mark.parametrize(("width", "head", "threshold", "seed", "expected"), [
-    (8, {0: 2.0 ** 127}, 2.0 ** 126, {1: 2.0 ** -100}, {1: 2.0 ** -101}),
-    (32, dict.fromkeys(range(16), 2.0 ** 62), 2.0 ** 63, {16: 2.0 ** 65}, {16: 2.0 ** 64}),
-], ids=["half-gain-small-seed", "half-gain-large-seed"])
-def test_a_giant_heads_normal_gain_scales_its_seeds_whole(width, head, threshold, seed, expected):
-    """A giant head clipped to half its length moves a seed across it (a tangent forward, a cotangent back)
-    by half, bit for bit, at either end of the range: `2^-100` to `2^-101`, `2^65` to `2^64`, where the
-    gain applied in factors lost the first to a subnormal and overflowed the second (row 13137's review)."""
-    from dew.nn.attention_terms import clipped
-
-    x, seeded, wanted = (np.zeros(width, np.float32) for _ in range(3))
-    for held, values in ((x, head), (seeded, seed), (wanted, expected)):
-        for at, value in values.items():
-            held[at] = value
-    _, moved = jax.jvp(lambda x: clipped(x, threshold, 1e-6), (jnp.asarray(x),), (jnp.asarray(seeded),))
-    np.testing.assert_array_equal(np.asarray(moved), wanted)
-    _, pull = jax.vjp(lambda x: clipped(x, threshold, 1e-6), jnp.asarray(x))
-    np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(seeded))[0]), wanted)
-
-
-def test_a_giant_heads_radial_derivative_keeps_epsilons_share():
-    """`[2^70, 0, ...]` clipped to `2^69` with epsilon 1: along the head, where its length's share of
-    `|x| + eps` rounds to 1, its derivative is epsilon's alone, `g eps / (|x| + eps)` = `2^-71`, both ways,
-    where `1 - r` cancelled it to zero (row 13137's review)."""
-    from dew.nn.attention_terms import clipped
-
-    x, seed, expected = (np.zeros(8, np.float32) for _ in range(3))
-    x[0], seed[0], expected[0] = 2.0 ** 70, 1.0, 2.0 ** -71
-    _, moved = jax.jvp(lambda x: clipped(x, 2.0 ** 69, 1.0), (jnp.asarray(x),), (jnp.asarray(seed),))
-    np.testing.assert_array_equal(np.asarray(moved), expected)
-    _, pull = jax.vjp(lambda x: clipped(x, 2.0 ** 69, 1.0), jnp.asarray(x))
-    np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(seed))[0]), expected)
+    with jax.enable_x64(new_val=dtype == np.float64):
+        x, seeded, wanted = (np.zeros(width, dtype) for _ in range(3))
+        for held, values in ((x, head), (seeded, seed), (wanted, expected)):
+            for at, value in values.items():
+                held[at] = value
+        _, moved = jax.jvp(lambda x: clipped(x, threshold, eps), (jnp.asarray(x),), (jnp.asarray(seeded),))
+        np.testing.assert_array_equal(np.asarray(moved), wanted)
+        _, pull = jax.vjp(lambda x: clipped(x, threshold, eps), jnp.asarray(x))
+        np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(seeded))[0]), wanted)
 
 
 def test_a_subnormal_gain_keeps_a_normal_small_output():
@@ -234,49 +226,6 @@ def test_a_subnormal_gain_keeps_a_normal_small_output():
     x, expected = np.zeros(32, np.float32), np.zeros(32, np.float32)
     x[:16], x[16], expected[:16], expected[16] = 2.0 ** 126, 2.0, 0.5, 2.0 ** -126
     np.testing.assert_array_equal(np.asarray(clipped(jnp.asarray(x), 2.0, 1e-6)), expected)
-
-
-def test_an_unclipped_giant_heads_derivative_is_the_identity():
-    """`[2^62, 2^62, 0, ...]` under `2^63`, a giant head the clip leaves as it is: a seed `[1, 2^-30, 0,
-    ...]` passes through it unchanged both ways, where subtracting and adding back its part along the head
-    lost the small component (row 13137's review)."""
-    from dew.nn.attention_terms import clipped
-
-    x, seed = np.zeros(8, np.float32), np.zeros(8, np.float32)
-    x[:2], seed[0], seed[1] = 2.0 ** 62, 1.0, 2.0 ** -30
-    _, moved = jax.jvp(lambda x: clipped(x, 2.0 ** 63, 1e-6), (jnp.asarray(x),), (jnp.asarray(seed),))
-    np.testing.assert_array_equal(np.asarray(moved), seed)
-    _, pull = jax.vjp(lambda x: clipped(x, 2.0 ** 63, 1e-6), jnp.asarray(x))
-    np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(seed))[0]), seed)
-
-
-def test_a_subnormal_gains_tangent_near_one_stays_finite_both_ways():
-    """A head of four channels `2^127` (the rest zero) clipped to 2, its gain subnormal: a tangent or a
-    cotangent `2^127` across it, on the sixth channel, moves its clip by 1 there, bit for bit, both ways,
-    where the product `2^127 * 2` overflowed before the head's length scaled it back (row 13169)."""
-    from dew.nn.attention_terms import clipped
-
-    x, seed, expected = (np.zeros(8, np.float32) for _ in range(3))
-    x[:4], seed[5], expected[5] = 2.0 ** 127, 2.0 ** 127, 1.0
-    _, moved = jax.jvp(lambda x: clipped(x, 2.0, 1e-6), (jnp.asarray(x),), (jnp.asarray(seed),))
-    np.testing.assert_array_equal(np.asarray(moved), expected)
-    _, pull = jax.vjp(lambda x: clipped(x, 2.0, 1e-6), jnp.asarray(x))
-    np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(seed))[0]), expected)
-
-
-def test_a_float64_giant_heads_subnormal_gain_tangent_stays_in_float64():
-    """A float64 head `[2^1023, 0, ...]` clipped to 1, its gain subnormal in float64: a tangent or a
-    cotangent `2^1023` across it moves its clip by 1 there, both ways, bit for bit, where the balanced
-    product taken in float32 read the head's scale as zero (row 13169's review)."""
-    from dew.nn.attention_terms import clipped
-
-    with jax.enable_x64(new_val=True):
-        x, seed, expected = (np.zeros(8, np.float64) for _ in range(3))
-        x[0], seed[5], expected[5] = 2.0 ** 1023, 2.0 ** 1023, 1.0
-        _, moved = jax.jvp(lambda x: clipped(x, 1.0, 1e-6), (jnp.asarray(x),), (jnp.asarray(seed),))
-        np.testing.assert_array_equal(np.asarray(moved), expected)
-        _, pull = jax.vjp(lambda x: clipped(x, 1.0, 1e-6), jnp.asarray(x))
-        np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(seed))[0]), expected)
 
 
 def test_a_tiny_epsilons_radial_share_survives_a_giant_head():
@@ -330,6 +279,89 @@ def test_a_subnormal_scaled_epsilons_share_rounds_once():
     pulled = jax.jit(lambda x, seed: jax.vjp(clip, x)[1](seed)[0])(jnp.asarray(x), jnp.asarray(seed))
     for derivative in (np.asarray(moved), np.asarray(pulled)):
         assert derivative[0] == np.float32(2.0 ** -7 + 2.0 ** -26), derivative
+
+
+FOUR_CHANNELS = dict.fromkeys(range(4), 2.0 ** 62)
+"""A head of four equal channels `2^62` (the rest zero), past an 8-wide head's bound: giant."""
+
+
+@pytest.mark.parametrize(("head", "threshold", "epsilon", "seed", "expected"), [
+    (FOUR_CHANNELS, 2.0 ** 62, 1e-6, dict.fromkeys(range(4), 2.0 ** 127),
+     dict.fromkeys(range(4), float(np.float32(1e-6)) * 2.0 ** 63)),
+    (FOUR_CHANNELS, 2.0 ** 62, 1e-6, {0: -1.75 * 2.0 ** 127, 1: 1.25 * 2.0 ** 127, 2: 1.25 * 2.0 ** 127,
+                                      3: 1.25 * 2.0 ** 127},
+     {0: -1.125 * 2.0 ** 127, 1: 0.375 * 2.0 ** 127, 2: 0.375 * 2.0 ** 127, 3: 0.375 * 2.0 ** 127}),
+    ({0: 2.0 ** 62, 1: 2.0 ** 42}, 2.0 ** 61, 1.0, {0: 1.0},
+     {0: 2.0 ** -41 * (1 + 2.0 ** -22), 1: -(2.0 ** -21)}),
+    ({0: 2.0 ** 62}, 2.0 ** 61, 1.0, {1: 2.0 ** 127, 2: 2.0 ** -30}, {1: 2.0 ** 126, 2: 2.0 ** -31}),
+    (FOUR_CHANNELS, 2.0 ** 62, 1.0, {0: 2.0 ** -30, 4: 2.0 ** 127},
+     {0: 3 * 2.0 ** -33, 1: -(2.0 ** -33), 2: -(2.0 ** -33), 3: -(2.0 ** -33), 4: 2.0 ** 126}),
+    (FOUR_CHANNELS, 2.0 ** 62, 1.0, {0: 3 * 2.0 ** -24, 4: 2.0 ** 127},
+     {0: 9 * 2.0 ** -27, 1: -3 * 2.0 ** -27, 2: -3 * 2.0 ** -27, 3: -3 * 2.0 ** -27, 4: 2.0 ** 126}),
+], ids=["its-projection-past-the-range", "its-part-across-past-the-range", "its-part-across-near-an-axis",
+        "a-small-seed-beside-a-large-one", "a-small-seed-along-a-head-beside-a-large-one",
+        "a-seed-the-large-ones-binade-takes-subnormal"])
+def test_a_giant_heads_derivative_holds_a_seed_of_any_size_and_its_part_across_near_an_axis(
+        head, threshold, epsilon, seed, expected):
+    """A giant head clipped to half its length moves a seed (a tangent forward, a cotangent back) to its
+    exact derivative, bit for bit: four seeds `2^127` along four equal channels to epsilon's share alone
+    (`eps 2^63`), where their projection `2^128` overflowed and the channels across met `0 * inf` (row 13232's
+    (d)); `[-7/4, 5/4, 5/4, 5/4] 2^127` to `[-9/8, 3/8, 3/8, 3/8] 2^127`, where its part across, `-9/4 2^127`
+    at the first, overflowed before the gain brought it back (its (f)); and a unit seed along a head `[2^62,
+    2^42]` near its first axis to `2^-41 (1 + 2^-22)` there, its part across `2^-40` the other channel's
+    square, where `1 - u_0^2` cancelled to leave epsilon's `2^-63` (its (g)); and a seed `2^-30` beside one
+    `2^127` keeps its share, across the head (`2^-31`) and along four channels (`3 2^-33` at its own and
+    `-2^-33` at the others'), where the large seed's binade flushed it; and one `3 2^-24`, which that binade
+    takes subnormal, wholly in the lower part (`9 2^-27`, `-3 2^-27`), where a backend keeping subnormals
+    rounded it to `2^-149` and left a negative remainder."""
+    from dew.nn.attention_terms import clipped
+
+    x, seeded, wanted = (np.zeros(8, np.float32) for _ in range(3))
+    for held, values in ((x, head), (seeded, seed), (wanted, expected)):
+        for at, value in values.items():
+            held[at] = value
+
+    def clip(x):
+        return clipped(x, threshold, epsilon)
+
+    moved = jax.jit(lambda x, seed: jax.jvp(clip, (x,), (seed,))[1])(jnp.asarray(x), jnp.asarray(seeded))
+    np.testing.assert_array_equal(np.asarray(moved), wanted)
+    pulled = jax.jit(lambda x, seed: jax.vjp(clip, x)[1](seed)[0])(jnp.asarray(x), jnp.asarray(seeded))
+    np.testing.assert_array_equal(np.asarray(pulled), wanted)
+
+
+def test_a_giant_heads_second_derivative_at_its_tie_takes_half_the_gains():
+    """A giant head `[2^62, 0, ...]` whose length plus epsilon `2^62` is its threshold `2^63`, its gain one at
+    the tie: its tangent across the head (along the second channel), differentiated along the head, moves by
+    half the gain's derivative, `-2^-64` there, jitted, as JAX's minimum takes half its operand's derivative
+    at a tie."""
+    from dew.nn.attention_terms import clipped
+
+    x, across, along, expected = (np.zeros(8, np.float32) for _ in range(4))
+    x[0], across[1], along[0], expected[1] = 2.0 ** 62, 1.0, 1.0, -(2.0 ** -64)
+
+    def tangent(x):
+        return jax.jvp(lambda x: clipped(x, 2.0 ** 63, 2.0 ** 62), (x,), (jnp.asarray(across),))[1]
+
+    second = jax.jit(lambda x: jax.jvp(tangent, (x,), (jnp.asarray(along),))[1])(jnp.asarray(x))
+    np.testing.assert_array_equal(np.asarray(second), expected)
+
+
+def test_a_giant_heads_derivative_in_its_seed_keeps_a_channels_square_below_the_range():
+    """A giant head `[2^62, 2^-18, 0, ...]` clipped to `2^61` with epsilon `2^-100`, its tangent
+    differentiated in its seed along `2^127` on its first channel: `g t u_1^2` there, `2^-1 2^127 2^-160 =
+    2^-34`, bit for bit, the other channel's square `2^-160` a factor of its own beside the seed's binade
+    where squared first it flushed (row 13232)."""
+    from dew.nn.attention_terms import clipped
+
+    x, seed, expected = (np.zeros(8, np.float32) for _ in range(3))
+    x[0], x[1], seed[0], expected[0] = 2.0 ** 62, 2.0 ** -18, 2.0 ** 127, 2.0 ** -34
+
+    def tangent(seed):
+        return jax.jvp(lambda x: clipped(x, 2.0 ** 61, 2.0 ** -100), (jnp.asarray(x),), (seed,))[1]
+
+    moved = jax.jit(lambda seed: jax.jvp(tangent, (jnp.zeros_like(seed),), (seed,))[1])(jnp.asarray(seed))
+    assert np.asarray(moved)[0] == expected[0], moved
 
 
 def test_an_ordinary_heads_clip_differentiates_as_its_formula():

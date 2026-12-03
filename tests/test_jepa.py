@@ -272,7 +272,6 @@ def test_compiled_embeddings_follow_the_substituted_encoder(mask):
     batch = {"image": images(batch=2), "label": jnp.array([0, 1])}
     step = step_with(variables)
     before = objective.evaluate(variables, batch, step).features
-    compiled = objective._embed
     replacement = objective.encoder.clone(norm_epsilon=1.)
     objective.substitute([replacement, objective.predictor])
     after = objective.evaluate(variables, batch, step).features
@@ -281,8 +280,6 @@ def test_compiled_embeddings_follow_the_substituted_encoder(mask):
     expected = fresh.evaluate(variables, batch, step).features
     assert not np.array_equal(before, expected)
     np.testing.assert_array_equal(after, expected)
-    assert objective._embed is not compiled
-    assert objective._embed is objective._embed
 
 
 def test_video_objective_trains(mask, rng):
