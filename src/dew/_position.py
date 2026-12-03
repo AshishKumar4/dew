@@ -21,7 +21,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from dew._records import JSON, integer, json_value, listed, record, text
 
@@ -234,8 +234,22 @@ reader's position (`position`, base64), which is what a process count reads."""
 def per_share(position: bytes) -> Mapping[str, object]:
     """A per-share read's saved position (`dew.data.readers`): its data plan's record (`PLAN`) and its
     iterator, under an elastic read's envelope (`REPLICATED`) or bare, as the share wrote it."""
-    held = replicated(position)
-    return record(json.loads(position), "saved per-share position") if held is None else held
+    return per_share_read(position)[1]()
+
+
+def per_share_read(position: bytes) -> tuple[bool, Callable[[], Mapping[str, object]]]:
+    """Whether a per-share read's saved `position` is an elastic read's (`REPLICATED`), and what it holds
+    (`per_share`), its bytes parsed once for both: bytes that are not JSON, or JSON of no object, refused
+    as `per_share` refuses them where what it holds is asked, after a reader of the other kind is refused
+    its topology (`dew.data.readers`)."""
+    try:
+        stored = json.loads(position)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False, lambda: record(json.loads(position), "saved per-share position")
+    held = stored.get(REPLICATED) if isinstance(stored, dict) else None
+    if isinstance(held, dict):
+        return True, lambda: held
+    return False, lambda: record(stored, "saved per-share position")
 
 
 def saved_plan(position: bytes) -> Mapping[str, object] | None:

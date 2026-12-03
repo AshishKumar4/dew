@@ -457,3 +457,15 @@ def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping
             corpus = key(pipeline)
             drawn = key.coordinates(pipeline).drawn(before.get(corpus, _Trained()), count)
             consumed[corpus] = consumed.get(corpus, _Trained()).union(drawn)
+
+
+def _reorders(pipeline: Pipeline) -> bool:
+    """Whether `pipeline`'s order moves its rows past the places its corpora are drawn at (`_Trained`): a
+    shuffle, slice, take or repeat after a mix, or a shuffle after a corpus's first repeat, where the records
+    it read hold no prefix of each corpus's draws."""
+    source = pipeline.source
+    if isinstance(source, Mixture):
+        return (any(isinstance(stage, (Shuffle, Slice, Limit, Repeat)) for stage in pipeline.stages)
+                or any(_reorders(child) for child in source.pipelines))
+    repeat = place_of(pipeline)
+    return repeat is not None and any(isinstance(stage, Shuffle) for stage in pipeline.stages[repeat + 1:])
