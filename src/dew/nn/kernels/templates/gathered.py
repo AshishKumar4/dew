@@ -276,7 +276,7 @@ class _Tiled:
                 optimized=False):
             yield base_index(), smem_ptr
 
-    def thread(self, strides: tuple[int, int]):
+    def thread(self, strides: tuple[int, ...]):
         """The calling thread's offset into a piece at `strides` (its lane's and warp's place, i32)."""
         i32 = mgpu_ir.IntegerType.get_signless(32)
         tiled = [mgpu_arith.constant(i32, stride) for stride in self.layout.tiling.tile_strides(strides)[2:]]
