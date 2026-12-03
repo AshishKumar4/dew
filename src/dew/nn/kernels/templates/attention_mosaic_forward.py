@@ -1368,16 +1368,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         def walked(streams, lo, hi, counted):
             if not training:
                 run = whole_run if (segmented and not program.ahead and certified is None) else None
-                ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
-
-                def segment(step, lo, hi):
-                    return program.segmented(step, run, lo, hi)
-
-                if walking is not None:
-                    return inference(_persisted_walk(family, walking, lo, hi, products=program.products,
-                                                     ahead=ahead, segment=segment))
-                return inference(_walk_of(family, streams, lo, hi, counted, interpret=interpret,
-                                          products=program.products, ahead=ahead, segment=segment))
+                return inference(_consumer_walk(program, family, streams, walking, (lo, hi), counted, run,
+                                                interpret=interpret))
             assert anchors is not None
             known = algebra.Argmax(family.rows_of(anchors[0].at[state_rows]),
                                    family.rows_of(anchors[1].at[state_rows]))
@@ -1734,6 +1726,22 @@ def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool
         return walked() if ahead is None else family.ahead_scoped(ahead, walked)
 
     return walk
+
+def _consumer_walk(program: _Program, family: mosaic.Family, streams, walking, reach: tuple, counted, run, *,
+                   interpret: bool) -> Callable:
+    """A consumer's inference walk of key tiles `reach`, its whole run unmasked (`run`, `_Program.segmented`):
+    over its program's `streams` (`_walk_of`) or a persistent tile's walk (`walking`, `_persisted_walk`)."""
+    ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
+
+    def segment(step, lo, hi):
+        return program.segmented(step, run, lo, hi)
+
+    if walking is not None:
+        return _persisted_walk(family, walking, *reach, products=program.products, ahead=ahead,
+                               segment=segment)
+    return _walk_of(family, streams, *reach, counted, interpret=interpret, products=program.products,
+                    ahead=ahead, segment=segment)
+
 
 def _persisted_walk(family: mosaic.Family, walking, lo, hi, *, products: Sequence[mosaic.Product],
                     ahead: tuple[int, int] | None, segment: Callable) -> Callable:

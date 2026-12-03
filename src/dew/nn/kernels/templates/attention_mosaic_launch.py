@@ -485,7 +485,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                 segmented=(segmented and not (training or peaks or decides or certified)
                                            and not program.ahead and spec.form == "causal"), parts=parts)
     grid, grid_names = (heads, batch, queries // pair * splits), ("heads", "batch", "q_tiles")
-    if persistent:
+    if persistent and multiprocessors is not None:
         grid, grid_names = (min(math.prod(grid), multiprocessors),), ("tiles",)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
                        # A decided walk's second, scaled, reads its keys' magnitudes in the kernel too.
@@ -573,6 +573,7 @@ def _persisted(program: _Program, streams, located: Callable, spans: _Spans | No
     count, width = queries // pair, heads * batch
 
     def place(index) -> _Program:
+        (index,) = index if isinstance(index, tuple) else (index,)
         rank, rest = lax.div(index, width), lax.rem(index, width)
         tile = count - 1 - rank if program.causal else rank
         return dataclasses.replace(program, place=(lax.div(rest, heads), lax.rem(rest, heads), tile))
@@ -583,6 +584,7 @@ def _persisted(program: _Program, streams, located: Callable, spans: _Spans | No
                           for index in range(tiles.consumers)])
 
     def schedule(index) -> persisting.Scheduled:
+        (index,) = index if isinstance(index, tuple) else (index,)
         at = place(index)
         row, _, _, views = located(at)
         lo, hi = reach(at, row)
