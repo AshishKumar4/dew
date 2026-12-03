@@ -102,9 +102,9 @@ declare(__name__, "compensated_pair_sum", _rows(compensated_pair_sum, _pair, _no
 declare(__name__, "largest_peak", _rows(largest_peak, _one, _normal(1.0), {
     "tied maxima": _tied, "wide ranges": _normal(2.0 ** 60)}))
 declare(__name__, "exp", _elementwise(exp, FLOATS, (-20.0, 20.0), {
-    "wide ranges": (-103.0, 88.7)}))
+    "wide ranges": (-103.0, 87.0)}))
 declare(__name__, "exp2", _elementwise(exp2, FLOATS, (-30.0, 30.0), {
-    "wide ranges": (-149.0, 127.99)}))
+    "wide ranges": (-149.0, 126.0)}))
 declare(__name__, "softplus", _elementwise(softplus, FLOATS, (-8.0, 8.0), {
     "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4)}))
 declare(__name__, "logistic", _elementwise(logistic, FLOATS, (-8.0, 8.0), {

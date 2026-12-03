@@ -234,9 +234,26 @@ def derived_rule(primal: Callable, name: str | Callable[..., str], *, layout: st
         value = primal(*fixed, *primals)
         named = name(*fixed) if callable(name) else name
         reduced = None if axes is None else axes(*fixed)
-        return value, tangent(named, layout, primals, directions, value, axes=reduced)
+        if not any(_narrow(operand) for operand in primals):
+            return value, tangent(named, layout, primals, directions, value, axes=reduced)
+        # A narrower float's tangent worked in float32, its value the primal's there (its narrow value,
+        # rounded, is no float32 value a form reads), rounded once to the value's dtype.
+        wide, along = (tuple(_widened(operand) for operand in operands) for operands in (primals, directions))
+        found = tangent(named, layout, wide, along, primal(*fixed, *wide), axes=reduced)
+        return value, jax.tree.map(lambda leaf, of: leaf.astype(of.dtype), found, value)
 
     return rule
+
+
+def _narrow(operand) -> bool:
+    """Whether `operand` is a float narrower than float32 (bfloat16, float16, a float8)."""
+    dtype = jnp.dtype(jnp.result_type(operand))
+    return jnp.issubdtype(dtype, jnp.floating) and dtype.itemsize < 4
+
+
+def _widened(operand):
+    """A narrow float in float32; any other operand as it is."""
+    return operand.astype(jnp.float32) if _narrow(operand) else operand
 
 
 def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, value, *,
@@ -247,9 +264,9 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     operand broadcast to their common shape, the form over its last axis; rows, the primals and directions
     with `axes` (every axis where None) moved last, the form over the last kept axis (one of extent one
     where none is kept) and the reduced ones, each value of the primals' shape laid alike and each other
-    one (the reduction's, its reduced dims kept or not) at the kept axes. Operands of a dtype its forms
-    were not generated for (a float8) are worked in at least float32, as the sites' values are, and its
-    tangent rounded back; float64's, the precision truths are taken in, is the truth's own (`_truth`)."""
+    one (the reduction's, its reduced dims kept or not) at the kept axes. Float64's tangent, the precision
+    truths are taken in, is the truth's own (`_truth`); a narrower float's is worked in float32 by its rule
+    (`derived_rule`)."""
     values, structure = jax.tree.flatten(value)
     forms = _forms(name)
 
@@ -262,9 +279,7 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
             return run(operands)
         if any(jnp.dtype(operand.dtype) == jnp.float64 for operand in operands):
             return _truth(name, operands, len(values))
-        work = tuple(operand.astype(jnp.float32) if jnp.issubdtype(operand.dtype, jnp.floating) else operand
-                     for operand in operands)
-        return tuple(leaf.astype(of.dtype) for leaf, of in zip(run(work), values, strict=True))
+        raise KeyError(f"no generated form of {name} for operands of {_generated.dtypes_of(operands)}")
 
     if layout == "elementwise":
         shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in (*primals, *values)))

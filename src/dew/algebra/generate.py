@@ -578,21 +578,24 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
                              pulled_cases, label,
                              truth=tangents.with_transpose(truth, len(primals), len(values)))
 
+            key = (policy, tangents.TARGET, signature)
+            single = not isinstance(jax.eval_shape(function, *operands), tuple)
+
             def gate(candidate: Callable, reference: Callable, checked=checked, count=count,
-                     label=label) -> bool:
+                     label=label, key=key, single=single) -> bool:
                 def both(found: Callable) -> Callable:
                     return tangents.with_transpose(tangents.sliced(found, count), len(primals), len(values))
 
                 # A candidate JAX cannot transpose (its form no longer linear in its directions as JAX
-                # reads it, a selection by a direction's value) is no rule a gradient can read.
+                # reads it: a selection by a direction's value, its own site's compensated arithmetic over
+                # its directions) is no rule a gradient can read; its own form stands in for its site.
                 try:
-                    jax.eval_shape(both(candidate), *pulled)
+                    with _provisional(name, single, {**made, key: tangents.sliced(candidate, count)}):
+                        jax.eval_shape(both(candidate), *pulled)
                 except Exception as untransposed:
                     _log.debug("%s: a candidate does not transpose: %r", label, untransposed)
                     return False
                 return checked(both(candidate), both(reference))
-            key = (policy, tangents.TARGET, signature)
-            single = not isinstance(jax.eval_shape(function, *operands), tuple)
 
             def own(candidate: Callable, held: Callable, key=key, single=single, count=count) -> bool:
                 # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
