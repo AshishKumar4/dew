@@ -659,6 +659,11 @@ def test_4b_gh200_selects_paired_only_for_its_measured_geometries_and_rungs():
     assert route(keep=False) == ["fused"]
     assert route(keep=False, products=True) == {"mosaic"}
     assert route(keep=False, tokens=TOKENS // 2) == ["apart"]
+    # The A100's ordinary rung's measured cell (M-AL-17): wide; its retaining rung and other geometries apart.
+    a100 = "NVIDIA A100-SXM4-40GB"
+    assert route(device=a100, keep=False) == ["wide"]
+    assert route(device=a100) == ["apart"]
+    assert route(device=a100, keep=False, tokens=TOKENS // 2) == ["apart"]
     assert route(device="NVIDIA H100 80GB HBM3") == ["apart"]
     assert route(limit=7.0) == ["apart"]
     assert route(precision="highest") == ["apart"]
