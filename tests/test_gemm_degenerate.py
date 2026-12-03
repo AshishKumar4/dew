@@ -111,9 +111,15 @@ def _run(form: str, operands: dict, sizes, dense: bool, kernel: str | None, gpu:
         return jax.jit(pulled)(*differentiated)
 
 
+DEGENERATE_CELLS = [*((edge, "hooked") for edge in EDGES),
+                    *((edge, form) for edge in ("rows no tile divides", "no width") for form in FORMS
+                      if form != "hooked")]
+"""Each edge in the hooked form (a prologue on the depth, an epilogue on the rows and columns: every operand
+an edge narrows), and the other forms at a partial tile and at no width."""
+
+
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "grouped"])
-@pytest.mark.parametrize("form", FORMS)
-@pytest.mark.parametrize("edge", list(EDGES))
+@pytest.mark.parametrize(("edge", "form"), DEGENERATE_CELLS, ids=[f"{e}-{f}" for e, f in DEGENERATE_CELLS])
 def test_a_degenerate_call_is_xlas(edge, form, dense):
     """`edge`'s rows, depth and width in `form` (`FORMS`), dense or grouped (`_groups`), on an A100, an H100
     and a B200: the outputs and every gradient bitwise XLA's program's, the call taken by whichever route

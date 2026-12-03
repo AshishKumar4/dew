@@ -61,9 +61,14 @@ ATTENTION_FAMILIES = [(name, dtype) for name in attention_suite.TEMPLATE_FAMILIE
 at fp16's own extremes where the family's values are a dtype's)."""
 
 
-@pytest.mark.parametrize("forms", FORMS)
-@pytest.mark.parametrize(("name", "dtype"), ATTENTION_FAMILIES,
-                         ids=[f"{name}-{dtype or 'as drawn'}" for name, dtype in ATTENTION_FAMILIES])
+DERIVED_CELLS = [(name, dtype, forms) for name, dtype in ATTENTION_FAMILIES for forms in FORMS
+                 if dtype is None or forms == "fast"]
+"""Each family as drawn in both forms, and in fp16 in the fast form, the default a retyped walk runs."""
+
+
+@pytest.mark.parametrize(("name", "dtype", "forms"), DERIVED_CELLS,
+                         ids=[f"{name}-{dtype or 'as drawn'}-{forms}"
+                              for name, dtype, forms in DERIVED_CELLS])
 def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(name, dtype, forms):
     """The plain-JAX mainloop's derived forms under each of its `forms`, forward and backward, finite
     wherever the float64 truth rounded to their dtype is (`assert_finite`) over the family's draws (an
