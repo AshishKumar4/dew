@@ -52,6 +52,10 @@ class Cost:
     spans: tuple[tuple[int, int, float], ...] = ()
     """Each measured span's own seconds a unit (`timed`'s `span_word`), its start and stop: a site's units
     need not cost alike (row 8611: a rung walk's first three places took 192 s, the rest 54 to 83 s)."""
+    told: bool = True
+    """Whether a task of two units or more measured its unit's seconds (`recorded`, `fitted`): a task of one
+    has no later draw, so what its first draw paid once (traces, lowerings, kernels' certification) reads
+    as its unit's, and a cut by it is cut no finer than its mark declares (`cut`)."""
 
     def unit_at(self, index: int) -> float:
         """Unit `index`'s seconds: its measured span's, else every span's median (`unit`)."""
@@ -65,14 +69,21 @@ class Cost:
         """Units `first` to `stop` in tasks of at most `declared` and at least `least` each (the last may be
         less), each as many as fit within `most` seconds by each unit's own seconds (`unit_at`), so a heavy
         span is a task alone and light ones merge; where its setup alone fills them, the declared cut, as
-        every finer task pays the setup again. A unit of a span measured past `most` is a task alone: its
-        span's rate is its units' mean, which a heavy unit beside light ones hides, so a cut that moved one
-        of them into a neighbour's task could swing back and forth past `most` run after run; alone, each is
-        measured by itself next."""
-        if self.setup >= most:
+        every finer task pays the setup again; and where no task of two units or more measured a unit
+        (`told`), the declared cut too: a cut of one unit a task measures no later draw, its first draw's
+        once-paid seconds read as its unit's, and stays there (train 1598: test_attention_mosaic's hook site,
+        declared 8 seeds a task, ran 128 tasks of one, 8.8 of check 1's 38 task-hours; one seed a task took
+        493 s, eight 515 s). A unit of a span measured past `most` is a task alone: its span's rate is its
+        units' mean, which a heavy unit beside light ones hides, so a cut that moved one of them into a
+        neighbour's task could swing back and forth past `most` run after run; alone, each is measured by
+        itself next. A span whose two units fit `most` beside the setup holds no unit that heavy: past it
+        only for its count, it is cut by its rate, never to units alone, which measure no later draw and
+        would be cut at the declared again, swinging between the two."""
+        if self.setup >= most or not self.told:
             return evenly(first, stop, declared)
-        alone = {index for start, stop_, rate in self.spans if self.setup + rate * (stop_ - start) > most
-                 for index in range(start, stop_)}
+        # A span past `most` whose two units do not fit beside the setup either (`min` of its count and two).
+        alone = {index for start, stop_, rate in self.spans
+                 if self.setup + rate * min(stop_ - start, 2) > most for index in range(start, stop_)}
         spans, start = [], first
         while start < stop:
             end = start + 1
@@ -101,7 +112,8 @@ def recorded(task: str, costs: Mapping[str, float], *, weighed: bool) -> Cost | 
     prefix = costed(task, span_word(0, 0, weighed=weighed)).removesuffix("0-0")
     spans = tuple(sorted((int(start), int(stop), rate) for key, rate in costs.items()
                          if key.startswith(prefix) for start, _, stop in [key[len(prefix):].partition("-")]))
-    return None if setup is None or unit is None else Cost(setup, unit, spans)
+    told = not spans or any(stop - start >= 2 for start, stop, _ in spans)
+    return None if setup is None or unit is None else Cost(setup, unit, spans, told)
 
 
 def fitted(timed: Sequence[tuple[int, float]]) -> Cost | None:
@@ -113,7 +125,7 @@ def fitted(timed: Sequence[tuple[int, float]]) -> Cost | None:
         return None
     sizes, seconds = [count for count, _ in timed], [taken for _, taken in timed]
     if len(set(sizes)) < 2:
-        return Cost(0.0, sum(seconds) / sum(sizes))
+        return Cost(0.0, sum(seconds) / sum(sizes), told=sizes[0] >= 2)
     unit, setup = statistics.linear_regression(sizes, seconds)
     if unit < 0:
         return Cost(statistics.fmean(seconds), 0.0)

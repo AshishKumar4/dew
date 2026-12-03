@@ -29,6 +29,18 @@ class MosaicWindowPackedGmm(grouped_quantized.MosaicWordPackedGmm):
 
 WINDOW = gemm.word_packed_op("window", WINDOW_ROW, "M-NG-49")
 
+WINDOW_COLUMNS = 64
+"""The column unit a `MosaicWindowPackedGmm` tile takes whole: a window of a multiple of it takes the launch,
+one of no whole multiple no legal Mosaic window-packed tile holds (widths 64, 128, 192 and 256 taken, 96 and
+160 refused, run-tests/ig13-win-d540dba6e on an interpreted H100), its partial tile not padded."""
+
+
+def takes_width(width: int) -> bool:
+    """Whether a window of `width` output columns is one the launch's tiles take whole (`WINDOW_COLUMNS`): a
+    product of some of a window's columns takes the route the whole window's does only where it is (row
+    15047, `dew.nn.dense.column_product`)."""
+    return width % WINDOW_COLUMNS == 0
+
 
 @jax.checkpoint
 def _decoded_dot(rows: jax.Array, window: Bf16Window, group_sizes: jax.Array | None) -> jax.Array:

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from dew.interop.layouts import Renames, renamed
-from dew.interop.weights import ParamTree, indexed_path, stored_shape, translate_parameters
+from dew.interop.weights import indexed_path, stored_shape
 
 from .common import check_class
 
@@ -35,24 +35,6 @@ def _vae_path(torch_name: str, rank: int) -> tuple[str, ...]:
     module, _, stored = torch_name.rpartition(".")
     leaf = "bias" if stored == "bias" else ("scale" if rank == 1 else "kernel")
     return (*indexed_path(renamed(module, _VAE_ATTENTION).split(".")), leaf)
-
-
-def translate_vae_weights(torch_tensors: ParamTree) -> ParamTree:
-    """Convert diffusers AutoencoderKL tensors into this module's param tree.
-
-    Convolution kernels transpose from torch's [out, in, kh, kw] to linen's
-    [kh, kw, in, out], and dense kernels from [out, in] to [in, out]; norms
-    and biases keep their layout. Every tensor maps, so an unknown name
-    raises rather than loading half an autoencoder.
-    """
-    def stored(name: str) -> np.ndarray:
-        tensor = torch_tensors[name]
-        if isinstance(tensor, dict):
-            raise ValueError(f"{name} is a subtree; a diffusers VAE table is flat")
-        return np.asarray(tensor, dtype=np.float32)
-
-    tensors = {name: stored(name) for name in torch_tensors}
-    return translate_parameters(tensors, lambda name: _vae_path(name, tensors[name].ndim))
 
 
 FLAX_REVISIONS = ("bf16", "flax")
