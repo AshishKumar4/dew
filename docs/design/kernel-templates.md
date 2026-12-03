@@ -903,8 +903,10 @@ and wide forms mark the same down input. A recipe keeping only quantized tiles i
 separate projections when a policy explicitly requests a materialized gated residual. The Ampere `wide`
 candidate uses one accumulator but held the same
 eight resident warps as two accumulators at the production width: 255 vs 236 registers and 81,920 shared
-bytes in the compile probes. No default is qualified by those resource counts or the earlier Hopper
-training loss (M-NG-23).
+bytes in the compile probes. Only native whole-MLP receipts change the default. M-AL-15's retained GH200
+BF16 SwiGLU (8192×2560→9216→2560) took 0.914× apart in forward and 1.004× in full training. Fresh allocator
+peaks (apart → paired, bytes) were 805,306,368 → 536,870,912 forward and 1,248,855,296 → 1,097,860,096
+training. M-AL-12's first Ampere wide form took 0.989× forward but 1.148× in training; it stays off.
 
 ### Table 2: consumer-to-op map
 
