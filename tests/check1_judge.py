@@ -110,14 +110,15 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
         raise Inconclusive(_with_mode(unresolveds, mode()))
 
 
-def _pooled_draws(label: str, references: int):
-    """A judge's draws (`pooled_units`) and the YNNPACK mode its map tasks ran the arms in, which must be
+def _pooled_draws(label: str, references: int, pieces: list | None = None):
+    """A judge's draws (`pooled_units`, or `pieces` where read already) and the YNNPACK mode its map tasks ran
+    the arms in, which must be
     one, as must, weighed, their classes' digest: `drawn_for(index)` over its map tasks' records of this
     site, `drawn(start, stop)` the pooled draws of those seeds, refused past the seeds the records hold
     from seed 0 on. Draws from map tasks on several host classes pool (`map_judge.host_class`): each draw
     holds both arms' errors from the float64 truth its own host computed, so a pool of classes judges Dew's
     arithmetic as one class's pool does (owner, 2026-12-02: CI pins no CPU); the classes are logged."""
-    pieces = pooled_units(label)
+    pieces = pooled_units(label) if pieces is None else pieces
     held = pieces[-1][1]
     modes = {payload["refused"] for _, _, payload in pieces}
     if len(modes) > 1:
@@ -163,24 +164,26 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
     ulp-sized errors shifted between the classes). A class short of its stage's draws, or not passing
     alone, keeps the pooled verdict; a pooled decided failure (GateFailure) is the site's, never judged by
     class (Main, 2026-12-03)."""
-    drawn_for, refused = _pooled_draws(label, len(verdict.labels))
+    pieces = pooled_units(label)
+    drawn_for, refused = _pooled_draws(label, len(verdict.labels), pieces)
     try:
         _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused)
     except Inconclusive:
-        classes = _by_class(label, len(verdict.labels))
-        if len(classes) < 2 or not all(_passes_alone(host, drawn, verdict, refused)
-                                       for host, drawn in classes.items()):
+        classes = _by_class(label, len(verdict.labels), pieces)
+        if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused)
+                                       for host, (drawn, held) in classes.items()):
             raise
         logger.info("%s: undecided pooled over host classes %s, each passing alone", label, sorted(classes))
 
 
-def _by_class(label: str, references: int) -> dict[str, Callable]:
-    """Site `label`'s draws by the host class its map tasks ran on (`map_judge.host_class`), each class's
-    joined in seed order and read from its first as seed 0 on (`drawn_for(index)(start, stop)`, as
-    `_pooled_draws`'), refused (PoolRefused) past the draws the class holds."""
-    pieces: dict[str, list] = {}
-    for _, _, payload in pooled_units(label):
-        pieces.setdefault(str(payload.get("host")), []).append(payload)
+def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Callable, int]]:
+    """Site `label`'s draws by the host class its map tasks ran on (`map_judge.host_class`), from the pool's
+    `pieces` (`pooled_units`, read once), each class's joined in seed order and read from its first as
+    seed 0 on (`drawn_for(index)(start, stop)`, as `_pooled_draws`'), refused (PoolRefused) past the draws
+    the class holds, beside that count."""
+    classes: dict[str, list] = {}
+    for _, _, payload in pieces:
+        classes.setdefault(str(payload.get("host")), []).append(payload)
 
     def read(host: str, payloads: list):
         joined = [functools.reduce(_Draws.joined, (payload["draws"][index] for payload in payloads))
@@ -194,15 +197,20 @@ def _by_class(label: str, references: int) -> dict[str, Callable]:
                                       f"class drew {held}", held)
                 return joined[index].between(start, stop)
             return drawn
-        return drawn_for
-    return {host: read(host, payloads) for host, payloads in pieces.items()}
+        return drawn_for, held
+    return {host: read(host, payloads) for host, payloads in classes.items()}
 
 
-def _passes_alone(host: str, drawn_for: Callable, verdict: Verdict, refused) -> bool:
-    """Whether one host class's draws (`_by_class`) pass `verdict`'s check on their own, its labels named
-    with the class (its findings and its stage lines, `_logged`): a class short of a stage's draws does
-    not."""
-    named = dataclasses.replace(verdict, labels=tuple(f"{label} on {host}" for label in verdict.labels))
+def _passes_alone(host: str, drawn_for: Callable, held: int, verdict: Verdict, refused) -> bool:
+    """Whether one host class's draws (`_by_class`, `held` of them) pass `verdict`'s check on their own,
+    every draw the class holds judged at once (its verdict's seeds `held`), its labels named with the class
+    (its findings and its stage lines, `_logged`): a class holding fewer than the site's first stage
+    (`verdict.seeds`), or any draw left undecided past them, does not (row 15169: judged on its first
+    stage's prefix, a class passed with a fault on a later draw of its own unread)."""
+    if held < verdict.seeds:
+        return False
+    named = dataclasses.replace(verdict, seeds=held,
+                                labels=tuple(f"{label} on {host}" for label in verdict.labels))
     try:
         _verdicts(drawn_for, named, _narrow(drawn_for(0)(0, 1)), lambda: refused)
     except (GateFailure, Inconclusive, PoolRefused):
