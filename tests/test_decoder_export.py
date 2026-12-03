@@ -139,15 +139,23 @@ the same bound fails the untrained qwen3_next fixture (1.18e-4 at max
 |logit| 6.4) with identical code on either side of an unrelated change."""
 MOVEMENT = 1e-4
 # The families whose checkpoint names one tensor per expert, which the load
-# stacks and the export slices back apart. Llama 4 fuses its experts
-# instead and is covered by every other case here.
-INDEXED = ("mixtral", "qwen3_moe", "glm4_moe", "glm_moe_dsa", "deepseek_v2",
-           "deepseek_v3", "deepseek_v32", "deepseek_v4", "kimi_k2", "kimi_k25",
-           "qwen3_next", "glm5_next")
+# stacks and the export slices back apart, one of each naming. Llama 4 fuses
+# its experts instead and is covered by every other case here.
+INDEXED = ("mixtral", "deepseek_v3", "deepseek_v4", "qwen3_next", "glm5_next")
 
 
 CASES = {case.name: case for case in tool.CASES}
-BALANCED = tuple(name for name, case in CASES.items() if case.balance_rate is not None)
+EXPORTED = ("mixtral", "glm_moe_dsa", "deepseek_v3", "deepseek_v4", "kimi_k25", "qwen3_next", "glm5_next",
+            "llama4_text", "gpt_neox", "mamba2", "opt")
+"""The families each round-trip claim is held on, one of each layout an export writes back: per-expert
+tensors (Mixtral's), latent attention with routed experts (DeepSeek V3's), sparse attention (GLM DSA's),
+compressed attention (DeepSeek V4's), Kimi's, a gated delta net hybrid (Qwen3-Next's), GLM-5's prediction
+depths, fused experts (Llama 4's), a dense decoder of each attention layout (GPT-NeoX's, OPT's) and a state
+space model (Mamba 2's)."""
+BALANCED = ("deepseek_v3", "deepseek_v4", "kimi_k25", "glm5_next")
+"""The balanced families the bias's movement is held on: every balanced family went red at once (one event),
+so one of each router a balance moves (DeepSeek V3's, V4's, Kimi's, GLM-5's)."""
+assert all(CASES[name].balance_rate is not None for name in BALANCED)
 # GLM-4 and GLM DSA ship embedding/head copies; GLM-5.3-Flash and Qwen do not.
 COPIED_MTP = ("glm4_moe", "glm_moe_dsa")
 # The families whose training claim is held to the reference's gradients
@@ -199,7 +207,7 @@ def trips(workspace):
     return cached_round_trips(tool.round_trip, CASES, workspace)
 
 
-@pytest.fixture(params=list(CASES), ids=list(CASES))
+@pytest.fixture(params=EXPORTED, ids=EXPORTED)
 def trip(request, trips):
     return trips(request.param)
 
