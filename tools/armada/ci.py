@@ -45,8 +45,8 @@ own seconds; and a file that never started has none: its row says
 timed by those alone). A check-1 site too long for one task, marked
 check1_shards(seeds, per_task) on its test
 (`sites`), runs apart from its file's tasks as armada's map and judge
-(`site_entries`): map tasks of per_task of its seeds each, or fewer where their
-measured seconds put a task past four group targets (`cut_draws`), which draw them into
+(`site_entries`): map tasks of per_task of its seeds each, or as many as two group
+targets hold once their seconds are measured (`cut_draws`), which draw them into
 their artifacts and judge nothing, and a judge that waits on them, pools their
 draws from its inputs and reports the site's row, `<file>#<test>`, as a run
 that drew every seed itself would; a map task that does not pass exits 1, and
@@ -306,9 +306,16 @@ def armada_seen(text: str | None) -> str:
                        "command": task.get("command"), "secrets": task.get("secrets")}, sort_keys=True)
 
 
+UNKEYED_ENVIRONMENT = ("tools/armada/fixtures.epoch",)
+"""Environment key files no row's key covers: the fixture pins' epoch says only which pins the image's store
+was filled with (tools/armada/install.sh), and a pin's file is the input of the runs that open it already
+(`shared_parts`), so writing it anew rebuilds the image and reruns no row."""
+
+
 def environment_files() -> list[str]:
     """The files .armada.json builds the tasks' environments from: each environment's setup and
-    install scripts and its snapshot key's files. A shell script runs no Python a record could see."""
+    install scripts and its snapshot key's files, but those that key no row (`UNKEYED_ENVIRONMENT`). A
+    shell script runs no Python a record could see."""
     if not Path(".armada.json").is_file():  # a project armada does not run, as the CI tool's tests make
         return []
     config = json.loads(Path(".armada.json").read_text())
@@ -316,7 +323,7 @@ def environment_files() -> list[str]:
     return sorted({name for environment in environments
                    for name in (environment.get("setup"), environment.get("install"),
                                 *environment.get("key", ()))
-                   if name})
+                   if name and name not in UNKEYED_ENVIRONMENT})
 
 
 def shared(python: str, locks: tuple[str, ...] = ()) -> str:
@@ -366,14 +373,22 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
     return parts
 
 
+GPU_LANE = ("tools/armada/ci.py", "tools/armada/prepares.py", "tools/armada/lanes.py",
+            "tools/armada/running.py")
+"""The modules a GPU lane's file runs under beyond what every file's run shares (`SHARED`), each by its code
+(`code_of`): the environment a file runs in on a GPU (a user's process's, `VARIANTS`; its pool's fraction,
+preallocation and threads, `lanes.gpu_lane`), its share and deadline, its prepare (prepares.py) and the
+process that runs it (`running.tested`), where a CPU task's are the session's (row 15331: the lane's
+environment moved to lanes.py, which its key did not read, and an edit to it reused a green row)."""
+
+
 def lane_inputs(python: str) -> str:
     """The hash of what a GPU lane's file shares (`gpu_lane`): what every test file's run shares (`shared`),
-    and this file and prepares.py, which set the environment (a user's process's, `VARIANTS`), share and
-    deadline each file runs under on a GPU, where a CPU task's are the session's; and, under a tier's word
+    and the modules that set its environment and run it (`GPU_LANE`); and, under a tier's word
     (`tier_wire.GPU_TIER`, its caller's), that its files run their gpu-marked tests alone, so a submitted
     job's run of every test it names is never a tier's row of the same file, nor a tier's a job's."""
     locks = tuple(map(str, Path("locks").glob("*.txt")))
-    own = code_of(__file__).hex() + code_of(str(HERE / "prepares.py")).hex()
+    own = "".join(code_of(name).hex() for name in GPU_LANE)
     if os.environ.get(tier_wire().GPU_TIER) == "1":
         own += "\0gpu-marked"
     common = shared(python, locks)
@@ -421,12 +436,13 @@ packing = _sibling("packing")
     packing.at_commit, packing.borrowed, packing.COLD_SECONDS)
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, eager_sites, green_record, reused_classes, reused, fresh, LATER_JUDGED,
- rate, site_rate, site_costs, site_entries, plan, keyed, collect_entries, KEPT_UNFOUND, stale_row,
- unbaselined, stale_cost, sited, afforded, collect) = (
+ rate, site_rate, site_costs, site_classes, site_entries, plan, keyed, collect_entries, KEPT_UNFOUND,
+ stale_row, unbaselined, stale_cost, sited, afforded, collect) = (
     planning.CLASSES, planning.pinned_classes, planning.reusable, planning.eager_sites,
     planning.green_record, planning.reused_classes, planning.reused, planning.fresh,
-    planning.LATER_JUDGED, planning.rate, planning.site_rate, planning.site_costs, planning.site_entries,
-    planning.plan, planning.keyed, planning.collect_entries, planning.KEPT_UNFOUND, planning.stale_row,
+    planning.LATER_JUDGED, planning.rate, planning.site_rate, planning.site_costs, planning.site_classes,
+    planning.site_entries, planning.plan, planning.keyed, planning.collect_entries, planning.KEPT_UNFOUND,
+    planning.stale_row,
     planning.unbaselined, planning.stale_cost, planning.sited, planning.afforded, planning.collect)
 running = _sibling("running")
 (targeted, task, told, TOLD_LINES, site_environment, asked, later_file, later_judged, stages_file,

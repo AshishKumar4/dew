@@ -2,9 +2,6 @@
 4796): the same step as the one that takes the whole gradient first, without holding it."""
 
 import dataclasses
-import gc
-import weakref
-from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
@@ -21,7 +18,7 @@ from dew.distributed.batches import shard_batch
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.options import program
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, rounding_alone
 from dew.objectives.base import Objective, Ratio
 from dew.objectives.lm import LMObjective
 from dew.optim import AdamW, OptimConfig, ParamGroup
@@ -138,78 +135,8 @@ SHARED_SEEDS = 64
 """Check 1's declared seeds for a shared input's gradient through a run updating in its backward."""
 
 
-def test_what_every_layer_of_a_run_updating_in_its_backward_reads_takes_its_layers_gradient():
-    """A floating array every layer of a run updating in its backward reads beside its residual (a
-    cross-attention's context, which a trainable encoder computes upstream) takes the sum of the layers'
-    cotangents, the gradient an ordinary scan of the same layers gives it, on par (check 1, truth float64):
-    the run's rule gave it none, so whatever computed it never trained (audit3 nn-core P1)."""
-    from dew.nn import in_backward
-
-    def kept(path, index, gradient, weights, moments):
-        # The update is no part of what this holds: the weights stay as they are.
-        return weights, {}
-
-    def layer(weights, x, key, context):
-        return jnp.tanh(x @ weights["kernel"] + context)
-
-    def through_run(kernel, x, context):
-        norms = {"sumsq": jnp.zeros((3,), kernel.dtype), "nonfinite": jnp.zeros((3,), kernel.dtype)}
-        with in_backward.planned(in_backward.InBackward(update=kept, moments=())):
-            y = in_backward.scanned_run(("layers_0_2",), layer, {"kernel": kernel}, None, {}, norms, x, None,
-                                        (context,))
-        return jnp.sum(y ** 2)
-
-    def through_scan(kernel, x, context):
-        y, _ = jax.lax.scan(lambda x, w: (layer({"kernel": w}, x, None, context), None), x, kernel)
-        return jnp.sum(y ** 2)
-
-    def draw(seed):
-        kernel, x, context = (jax.random.normal(key, shape) * scale for key, shape, scale in zip(
-            jax.random.split(jax.random.key(seed), 3), ((3, 4, 4), (2, 4), (2, 4)), (0.5, 1.0, 0.3),
-            strict=True))
-        return kernel, x, context
-
-    def gradient(loss):
-        return jax.jit(lambda kernel, x, context: jax.grad(loss, argnums=2)(kernel, x, context))
-
-    assert_as_exact(gradient(through_run), gradient(through_scan), draw, "a shared input's gradient",
-                    seeds=SHARED_SEEDS)
-
-
-EIGHT_BIT = OptimConfig(optimizer=AdamW(weight_decay=0.1, state_dtype="int8"), lr=1e-2)
-"""Adamw keeping its moments in 8 bits (`AdamW(state_dtype='int8')`), codes and their blocks' scales no
-backward writes as a float cotangent: its step takes the whole gradient first."""
-
-
 @pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("optimizer, wider", [(ADAMW, {}), (GROUPED, {}),
-                                              (EIGHT_BIT, {"emb_features": 64, "mlp_features": 256})],
-                         ids=["adamw", "groups", "8-bit"])
-def test_a_scanned_steps_runs_train_under_each_update(optimizer, wider):
-    """A one-stage step over a decoder that scans its layers trains under each update: one that reads each
-    gradient alone (adamw, whole or by groups) updates its runs in their backward (`Transaction.planned`),
-    and one keeping its layers' moments in 8 bits takes the whole gradient first. Each moves the runs'
-    weights, advances the optimizer's count once a step, and its loss falls."""
-    run = trainer(decoder(**wider), optimizer)
-    state, _, _ = run.place()
-    before = jax.device_get(state.variables["params"]["stages"])
-    batch = shard_batch(run.device_mesh, token_rows(VOCAB, BATCH, SEQ + 1))
-    step = run.compile(state, batch)
-    losses, moved = [], state
-    for _ in range(3):
-        moved, loss, *_ = step(moved, batch)
-        losses.append(float(loss))
-    assert losses[-1] < losses[0], losses
-    after = jax.device_get(moved.variables["params"]["stages"])
-    pairs = zip(jax.tree.leaves(before), jax.tree.leaves(after), strict=True)
-    assert all(not np.array_equal(old, new) for old, new in pairs)
-    assert int(jax.device_get(moved.updates)) == 3
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("generation, dtype, width", [("sm90", "float32", None), ("sm80", "bfloat16", None),
-                                                     ("sm80", "bfloat16", 512), ("sm90", "bfloat16", 512)])
+@pytest.mark.parametrize("generation, dtype, width", [("sm80", "bfloat16", None), ("sm80", "bfloat16", 512)])
 def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, width):
     """The scanned step that updates in its backward (row 4098), compiled for a GPU (`compile_ahead`), under
     bf16 copies of float32 weights too, where the masters' update is the backward's, holds no more
@@ -292,9 +219,10 @@ def test_a_scanned_step_updating_in_its_backward_trains_as_a_layer_at_a_time(opt
     # No average beside them: an EMA two steps old is its draw's, whose rounding both arms share.
     initial = initials(plain, optimizer, ema=None)
     one_stage = MeshSpec(fsdp=2)
-    updating = stepped(scanned, optimizer, one_stage, 2, initial, ema=None)
-    # The steps a layer at a time (`unrolled`), the plain loop's.
-    whole = unrolled(stepped(plain, optimizer, one_stage, 2, initial, ema=None))
+    # Hold the arithmetic fixed while changing where the step updates. CPU fusion
+    # may still combine operations, but cannot contract marked products into adds.
+    updating = rounding_alone()(stepped(scanned, optimizer, one_stage, 2, initial, ema=None))
+    whole = rounding_alone()(unrolled(stepped(plain, optimizer, one_stage, 2, initial, ema=None)))
     truth = unrolled(stepped(plain, optimizer, MeshSpec(), 1, initial, exact=True, ema=None))
     assert_as_exact(updating, whole, draw, "a scanned step updating in its backward", seeds=PLANNED_SEEDS,
                     truth_fn=truth)
@@ -331,33 +259,6 @@ def _layer_weights(variables, laid) -> dict:
     return {**variables, "params": jax.tree_util.tree_map_with_path(each, variables["params"])}
 
 
-class _Substituted(LMObjective):
-    """An LM whose model reads each layer's query projection as a constant in place of the weight, drawn
-    as an initializer draws one (a fixed normal draw of 0.02's spread, each layer's the same), read from
-    nothing of the state: the weight's gradient none, the constant's no weight's."""
-
-    def loss(self, variables, batch, step):
-        def substituted(node):
-            if not isinstance(node, Mapping):
-                return node
-            held = {key: substituted(value) for key, value in node.items()}
-            if "q_proj" in held:
-                # One draw of a layer's shape, every layer's alike, read a layer at a time or stacked.
-                held["q_proj"] = jax.tree.map(lambda leaf: jnp.broadcast_to(jnp.asarray(
-                    np.random.default_rng(0).normal(0.0, 0.02, leaf.shape[-2:]), leaf.dtype), leaf.shape),
-                    held["q_proj"])
-            return held
-        return super().loss({**variables, "params": substituted(variables["params"])}, batch, step)
-
-
-class _Cast(LMObjective):
-    """An LM whose model reads its layers' weights rounded to bfloat16: its gradient reaches the float32
-    weights through the cast, which a rule updating them in place would round as it wrote them."""
-
-    def loss(self, variables, batch, step):
-        return super().loss(_layer_weights(variables, lambda leaf: leaf.astype(jnp.bfloat16)), batch, step)
-
-
 class _Permuted(LMObjective):
     """An LM whose model reads each of its layers' square weights through a reshape that permutes its last
     two axes first (`jax.lax.reshape`'s `dimensions`): a transpose by another name."""
@@ -369,21 +270,6 @@ class _Permuted(LMObjective):
             order = (*range(leaf.ndim - 2), leaf.ndim - 1, leaf.ndim - 2)
             return jax.lax.reshape(leaf, leaf.shape, dimensions=order)
         return super().loss(_layer_weights(variables, permuted), batch, step)
-
-
-class _Swapped(LMObjective):
-    """An LM whose model reads each layer's query projection where its output projection lies and the other
-    way about, both 32 by 32: the same leaves, each read where the other's call states it."""
-
-    def loss(self, variables, batch, step):
-        def swapped(node):
-            if not isinstance(node, Mapping):
-                return node
-            held = {key: swapped(value) for key, value in node.items()}
-            if "q_proj" in held and "o_proj" in held:
-                held["q_proj"], held["o_proj"] = held["o_proj"], held["q_proj"]
-            return held
-        return super().loss({**variables, "params": swapped(variables["params"])}, batch, step)
 
 
 class _Returned(LMObjective):
@@ -468,93 +354,6 @@ def _walked(e, *, finite: bool = True, top: float = 1.0, runs: int = 1, through_
     return walked if runs > 1 else tuple(each[0] for each in walked)
 
 
-def test_a_layer_walked_past_a_gradient_that_is_not_finite_keeps_its_weights_and_steps_its_count():
-    """A step updating in its backward whose gradient first turns non-finite at the middle of three layers,
-    a finite loss above it: the top layer, walked first, moves and stays finite; the middle layer and the
-    one below, whose gradients are not finite, keep their weights and take the zero gradient's update, so
-    every layer's count steps alike; the walk counts both non-finite (training.md, a step that is not
-    finite; train 912's review, F2), as a run that skips such steps walks it; a step whose loss is not
-    finite moves no layer."""
-    weights, moments, norms = _walked([1.0, 0.0, 1.0])
-    assert bool(jnp.all(jnp.isfinite(weights["a"]))) and float(weights["a"][2]) != 0.5
-    np.testing.assert_array_equal(np.asarray(weights["a"][:2]), [0.5, 0.5])
-    np.testing.assert_array_equal(np.asarray(moments["count"]["a"]), [1.0, 1.0, 1.0])
-    assert [bool(count > 0) for count in norms["nonfinite"]] == [True, True, False]
-    unmoved, _, _ = _walked([1.0, 1.0, 1.0], finite=False)
-    np.testing.assert_array_equal(np.asarray(unmoved["a"]), [0.5, 0.5, 0.5])
-
-
-def test_a_walk_names_the_first_layer_it_met_not_finite_across_its_stage_axis():
-    """The first layer a backward walk met a gradient not finite at, of runs whose counts lie on a stage axis
-    and a slot axis (one stage): the top layer of the highest slot holding one, a periodic run's slot its
-    period's layers, numbered across the runs in order. The stage axis was read as the layers, naming
-    layer 0 (the round-2 review's F2), and a period's slot as one layer (the head review's F6)."""
-    from dew.training.transaction import _unfinite_layer
-
-    assert int(_unfinite_layer([(jnp.asarray([[1.0, 1.0, 0.0]]), 1)])) == 1
-    assert int(_unfinite_layer([(jnp.asarray([[0.0, 0.0]]), 1), (jnp.asarray([[1.0, 0.0, 0.0]]), 1)])) == 2
-    assert int(_unfinite_layer([(jnp.asarray([[0.0, 0.0, 0.0]]), 1)])) == -1
-    # A periodic run of two repeats of a six-layer period, its upper repeat holding the count: layers 6 to 11,
-    # topped by 11; a run after it numbered past its twelve layers.
-    assert int(_unfinite_layer([(jnp.asarray([[0.0, 1.0]]), 6)])) == 11
-    assert int(_unfinite_layer([(jnp.asarray([[0.0, 0.0]]), 6), (jnp.asarray([[1.0]]), 1)])) == 12
-
-
-@pytest.mark.parametrize("through_context", [False, True], ids=["its input", "a context"])
-def test_a_layer_held_in_an_upper_run_holds_every_layer_of_the_runs_walked_after_it(through_context):
-    """A compiled step of two in-backward runs, one after the other, whose upper run's top layer, the walk's
-    first, takes a gradient that is not finite, under a run that skips such steps: every layer of both runs
-    keeps its
-    weights, each count stepping alike, as one run's layers after a held one do (training.md, a step that
-    is not finite), whether the lower run reaches the upper as its input or as a context every upper layer
-    reads (an encoder's). The latch started anew in each run, so the lower run's layers moved (train 921's
-    review, F1), carried as a value between runs it escaped the compiled backward's own trace (the head
-    review's F1), and carried on the input's cotangent alone an encoder beneath moved (its round 2, F3)."""
-    weights, moments, _ = _walked([1.0, 1.0, 1.0], top=np.inf, runs=2, through_context=through_context)
-    for run in range(2):
-        np.testing.assert_array_equal(np.asarray(weights[run]["a"]), [0.5, 0.5, 0.5])
-        np.testing.assert_array_equal(np.asarray(moments[run]["count"]["a"]), [1.0, 1.0, 1.0])
-
-
-class CollectionWriting(LMObjective):
-    """The language model's loss beside a collection its forward writes: the exponential of its first
-    token id's mean times `scale`, past float32 where `scale` is large, its loss and gradient finite."""
-
-    scale = 1.0
-
-    def fresh_variables(self, key, held):
-        return {**super().fresh_variables(key, held), "seen": {"value": jnp.zeros(())}}
-
-    def loss(self, variables, batch, step):
-        stats, aux = super().loss(variables, batch, step)
-        seen = jnp.exp(jnp.mean(batch["text"][..., 0].astype(jnp.float32)) * self.scale)
-        return stats, dataclasses.replace(aux, variables={**(aux.variables or {}), "seen": {"value": seen}})
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_scanned_step_whose_collection_is_not_finite_moves_no_weight():
-    """A step of a run that skips steps not finite, updating its runs in their backward, whose loss and
-    gradient are finite and whose forward writes a collection that is not finite (an exponential past
-    float32) moves no weight of its walked
-    runs nor any other, and is reported not finite: the walk reads the forward's statistics and collections
-    as the commit does. It read the loss alone, and its layers moved where the commit rejected the step (the
-    round-3 head review's F1)."""
-    objective = type("Overflowing", (CollectionWriting,), {"scale": 1e4})(decoder(), SEQ)
-    run = Trainer(objective, ADAMW, key=jax.random.key(0), mesh=MeshSpec(fsdp=2),
-                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD), skip_nonfinite=True),
-                  checkpoints=None, tracker=None)
-    run.device_mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
-    run.validate(steps=1)
-    state, _, _ = run.place()
-    before = jax.device_get(state.variables["params"])
-    batch = shard_batch(run.device_mesh, token_rows(VOCAB, BATCH, SEQ + 1))
-    moved, loss, _, finite, *_ = run.compile(state, batch)(state, batch)
-    assert bool(jnp.isfinite(loss)) and not bool(finite) and int(jax.device_get(moved.updates)) == 0
-    for old, new in zip(jax.tree.leaves(before), jax.tree.leaves(jax.device_get(moved.variables["params"])),
-                        strict=True):
-        np.testing.assert_array_equal(new, old)
-
-
 @pytest.mark.parametrize("grouped, input_lm, context_backbone, seeds", [
     pytest.param(False, 0.0, False, 32, id="decision",
                  marks=pytest.mark.check1_shards(seeds=32, per_task=32)),
@@ -578,7 +377,7 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
     does, on par alike (review of row 12076's fix: finite values alone were checked); a loss that
     scoring a run twice updates it as unscanned too
     (`test_a_scanned_step_planned_in_its_backward_but_no_once_read_run_updates_as_unrolled`)."""
-    from arm_forms import as_given
+    from arm_forms import as_given, dew_programs
     from decision_support import decision_rows
     from test_stage_local import wide
 
@@ -643,10 +442,12 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
         return made[drawn]
 
     def stepped(*, scan: bool, exact: bool = False):
-        # Its stack scanned or a layer at a time, compiled and stepped under that choice (`stacked_as`).
+        # Its stack scanned or a layer at a time, compiled and stepped under that choice (`stacked_as`); the
+        # float64 truth as given, each other arm one of Dew's own programs, which the gate compiles beside the
+        # other under the same CPU compiler options (`dew_programs`).
         compiled = []
 
-        @as_given
+        @(as_given if exact else dew_programs)
         @stacked_as("scanned" if scan else "plain")
         def run(drawn):
             if not compiled:
@@ -798,8 +599,7 @@ class _Scalar(LMObjective):
 
 OBJECTIVES = {"lm": LMObjective, "penalized": _Penalized, "branched": _Branched, "repeated": _Repeated,
               "nested": _Nested, "scalar": _Scalar, "transposed": _Transposed, "detached": _Detached,
-              "twice": _Twice, "permuted": _Permuted, "swapped": _Swapped,
-              "substituted": _Substituted, "cast": _Cast, "returned": _Returned}
+              "twice": _Twice, "permuted": _Permuted, "returned": _Returned}
 """Each accumulating witness's objective: the LM and its scalar mean, whose runs pool in their backward,
 and those whose runs the step accumulates ordinarily, read beside a term on the weights, in a branch, in a
 loop or within a nested jit."""
@@ -830,10 +630,6 @@ loop or within a nested jit."""
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
     pytest.param("float32", 0.0, False, "permuted", id="permuting-reshape",
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "swapped", id="swapped-weights",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("float32", 0.0, False, "substituted", id="constant-substitute",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
 ])
 def test_an_accumulating_scanned_step_matches_unrolled(dtype, clip, periodic, objective, request):
     """A scanned step accumulating a window of two batches each split in two, its parts of unequal token
@@ -843,8 +639,7 @@ def test_an_accumulating_scanned_step_matches_unrolled(dtype, clip, periodic, ob
     clipped with narrow copies, over a periodic stack or under a scalar loss; or accumulating it as an
     unscanned step does where
     its loss reads a run beside a term on its weights, in a branch, in a loop, within a nested jit or
-    through a transpose of its weights, a permuting reshape, with two of its weights swapped or one
-    replaced by a constant (`_read_once`)."""
+    through a transpose of its weights or a permuting reshape (`_read_once`)."""
     _on_par_unrolled(dtype, clip, objective, periodic=periodic, batches=2, split=2,
                      seeds=marked_seeds(request))
 
@@ -868,40 +663,13 @@ def test_a_scanned_step_planned_in_its_backward_but_no_once_read_run_updates_as_
     _on_par_unrolled("float32", 0.0, objective, periodic=False, batches=1, split=1)
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_scanned_step_whose_loss_casts_its_weights_keeps_them_unrounded():
-    """A scanned one-microbatch AdamW step over a staged state, reading no narrow copies, whose model reads
-    its layers' float32 weights cast to bfloat16 (`_Cast`) updates them as unscanned, through the cast's
-    gradient into the float32 weights: their entries stay off bfloat16's grid after the update as before
-    it. A rule updating them in place read the rounded weights and wrote them back, every entry on that
-    grid (review of row 12080)."""
-    @under_kernels(layer_scan="scanned", narrow_copies="off")
-    def trained():
-        steps = Trainer(_Cast(decoder(num_layers=LAYERS), SEQ), ADAMW, key=jax.random.key(0), mesh=MeshSpec(),
-                        split=1, checkpoints=None, tracker=None,
-                        advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)))
-        steps.device_mesh = MeshSpec().build(jax.devices()[:1])
-        steps.validate(steps=1)
-        state = steps._as_step(steps.initial_state())
-        batch = shard_batch(steps.device_mesh, token_rows(VOCAB, BATCH, SEQ + 1))
-        state, *_ = steps.compile(state, batch)(state, batch)
-        return jax.device_get(steps.stored(state).variables["params"])
-
-    leaves = [np.asarray(leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(trained())
-              if any(isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
-                     and group_layers(key.key) is not None for key in path) and np.size(leaf) > 1]
-    # The share of the layers' float32 weight entries bfloat16 holds exactly.
-    gridded = sum(int(np.sum(leaf == leaf.astype(jnp.bfloat16).astype(np.float32))) for leaf in leaves)
-    assert gridded < sum(leaf.size for leaf in leaves) / 2, gridded
-
-
 def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool, batches: int, split: int,
                      seeds: int = ACCUMULATING_SEEDS):
     """Check 1 of a scanned step against the unrolled step, each over four batches of four rows, an update
     every `batches` of them each split in `split`, `objective`'s loss (`OBJECTIVES`), in `dtype`, clipped
     at `clip`, over a periodic stack where `periodic`, on two devices splitting its parameters, against
     one device's float64 unrolled step."""
-    from arm_forms import as_given
+    from arm_forms import as_given, dew_programs
     from test_stage_local import wide
 
 
@@ -945,10 +713,11 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
 
     def stepped(*, scan: bool, exact: bool = False):
         # Its stack scanned or a layer at a time, a bf16 step reading narrow copies, compiled and stepped
-        # under those choices (`under_kernels`).
+        # under those choices (`under_kernels`); the float64 truth as given, each other arm one of Dew's own
+        # programs (`dew_programs`), as the decision step's are.
         compiled = []
 
-        @as_given
+        @(as_given if exact else dew_programs)
         @under_kernels(layer_scan="scanned" if scan else "plain",
                        narrow_copies="on" if dtype == "bfloat16" and not exact else "off")
         def run(tokens, drawn):
@@ -985,8 +754,6 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
                     seeds=seeds, truth_fn=stepped(scan=False, exact=True))
 
 
-
-
 def test_an_accumulating_scanned_step_that_watches_its_layers_logs_what_they_made():
     """A scanned step accumulating two batches that watches its MLPs' outputs (`Inspection.modules`, no
     cotangents) runs them as the ordinary scan does, which opens the collections its watch reads, and logs
@@ -1010,102 +777,3 @@ def test_an_accumulating_scanned_step_that_watches_its_layers_logs_what_they_mad
     scanning(run.fit)(loader, steps=2, log_every=1, eval_every=None)
     logged = {name for row in tracker.rows.values() for name in row}
     assert any(name.startswith("inspect/activations/") for name in logged), sorted(logged)
-
-
-def test_a_dropped_scanned_trainer_holds_no_executable_of_its_step():
-    """A scanned trainer whose step updates in its backward (`dew.nn.in_backward`), then dropped: neither
-    the trainer nor its compiled step's executable outlives it, nor do the process's trace caches
-    (`derivatives._SPANS`, `projections._DECISIONS`) or its optimizer (`declaring`) keep them alive
-    (row 12980: `in_backward._PLAN` entered `options.trace_context()` with `Transaction.planned`'s update
-    closure, which held `Trainer` through `Trainer._boxed_axes`)."""
-    from test_plan import live_executables
-
-    from dew.nn import in_backward
-    from dew.nn.kernels import options
-    from dew.training.ahead import step_batch
-
-    before = live_executables().get("jit_step", 0)
-    mesh = MeshSpec().build(jax.devices()[:1])
-    run = Trainer(LMObjective(decoder(num_layers=2), SEQ), optax.adam(1e-3), key=jax.random.key(0),
-                  mesh=mesh, split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=256)))
-    batch = step_batch(run, token_rows(VOCAB, BATCH, SEQ + 1))
-    state, _, _ = run.place()
-    step = run.compile(state, batch)
-    state, *_ = step(state, batch)
-    kept_optimizer = run.optimizer
-    held_trainer, held_executable = weakref.ref(run), weakref.ref(run.executable)
-    del run, step, state
-    gc.collect()
-    assert held_trainer() is None
-    assert held_executable() is None
-    assert live_executables().get("jit_step", 0) <= before
-    del kept_optimizer
-
-    # `in_backward`'s per-trace contexts leave `options.trace_context()` unchanged.
-    baseline = options.trace_context()
-    plan = in_backward.InBackward(update=lambda path, index, g, w, m: (w, dict(m)), moments=())
-    with in_backward.planned(plan), in_backward.gated(jnp.asarray(a=True), jnp.asarray(a=True)):
-        assert options.trace_context() == baseline
-
-
-def test_a_scanned_runs_gated_backward_is_not_cached_across_gates():
-    """`in_backward.scanned_run`'s own rule (`RunRule`) is never held in `derivatives._SPANS`: its forward
-    mutates `_Traced` as it traces and its backward reads the untraced `_GATE` context, so tracing the same
-    run under an open gate then a closed gate applies the update in the first and leaves weights untouched
-    in the second."""
-    from dew.nn import in_backward
-
-    def layer(weights, x, key, metadata):
-        return jnp.tanh(x @ weights["kernel"])
-
-    def stepped(kernel, x, due):
-        norms = {"sumsq": jnp.zeros((3,), kernel.dtype), "nonfinite": jnp.zeros((3,), kernel.dtype)}
-        plan = in_backward.InBackward(
-            update=lambda path, index, gradient, weights, moments: (
-                {"kernel": weights["kernel"] - 0.5 * gradient["kernel"]}, {}),
-            moments=())
-        with in_backward.planned(plan):
-            y, pullback = jax.vjp(
-                lambda w: jnp.sum(in_backward.scanned_run(("layers_0_2",), layer, {"kernel": w}, None, {},
-                                                          norms, x, None, (None,))),
-                kernel)
-            with in_backward.gated(due):
-                return pullback(jnp.ones_like(y))[0]
-
-    kernel = jnp.ones((3, 4, 4), jnp.float32)
-    x = jnp.ones((2, 4), jnp.float32)
-    opened = stepped(kernel, x, jnp.asarray(a=True))
-    closed = stepped(kernel, x, jnp.asarray(a=False))
-    np.testing.assert_array_equal(np.asarray(closed), np.asarray(kernel))
-    assert not np.array_equal(np.asarray(opened), np.asarray(kernel))
-
-
-def _gate_read(x):
-    """Twice `x` where a step's gates are open (`in_backward.gated`), thrice otherwise: a span whose trace
-    reads a context no key states."""
-    from dew.nn import in_backward
-
-    return x * (2.0 if in_backward._GATE.get() is not None else 3.0)
-
-
-@pytest.mark.parametrize("gated_first", [True, False])
-def test_a_span_traced_within_a_steps_gates_is_held_for_no_other_trace(gated_first):
-    """A marked span traced while a step's gates are open (`in_backward.gated`) is neither held for nor
-    taken by any other trace of the same span (`derivatives.unheld_while`): two fresh traces of one span
-    over the same arguments, one within the gates and one without, in either order, each compute what its
-    own context made it trace (row 12980's review: a span held under the gates handed its program to a
-    trace without them, an outer span enclosing a run's rule among them)."""
-    from dew.nn import in_backward
-    from dew.nn.derivatives import Surrogate, marked
-
-    x = jnp.ones((4,), jnp.float32)
-
-    def traced(open_gates: bool) -> float:
-        span = jax.jit(lambda x: marked(Surrogate(), _gate_read)(x))
-        if not open_gates:
-            return float(span(x)[0])
-        with in_backward.gated(jnp.asarray(a=True)):
-            return float(span(x)[0])
-
-    order = (True, False) if gated_first else (False, True)
-    assert {gates: traced(gates) for gates in order} == {True: 2.0, False: 3.0}

@@ -351,7 +351,7 @@ class CompiledTruths:
                                     memory_only=memory_only,
                                     **({} if compiled is None else {"compiled": compiled}))
         devices = jax.devices("cpu" if host else None)[:1]
-        placed = jax.sharding.SingleDeviceSharding(devices[0])
+        placed = jax.sharding.make_single_device_sharding(devices[0])
         compile_one = compiled or jax.jit
 
         def built(function, shapes):
