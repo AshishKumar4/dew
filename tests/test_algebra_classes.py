@@ -6,8 +6,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import shaped, walked
 from reference_error import assert_as_exact
-from test_algebra_derive import AXES, WIDTH, attention, declared, drawn, shaped, walked, whole
+from test_algebra_derive import AXES, WIDTH, attention, declared, drawn, whole
 
 from dew.algebra import SATURATION, derive
 from dew.nn import precision

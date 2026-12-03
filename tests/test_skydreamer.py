@@ -298,7 +298,7 @@ def test_a_fisheye_lens_samples_the_pinhole_at_each_pixels_direction():
 
 def test_a_world_model_reads_its_proprioceptive_entries_beside_its_image():
     """A world model reading proprioceptive entries beside its image sets apart, in its posterior's
-    log-probabilities, two drones that see the same image and differ in those entries alone, where one
+    log-probabilities, a drone's two steps that see the same image and differ in its plan alone, where one
     reading the image alone holds them alike; its agent acts on such steps, and its loss over windows of them,
     the posterior scanned over each, is finite."""
     from dew.objectives.base import Step
@@ -323,9 +323,12 @@ def test_a_world_model_reads_its_proprioceptive_entries_beside_its_image():
         objective = DreamerV3Objective(WorldModel(0, 4, proprio=reading, **shared), imagination=3)
         variables = objective.init(jax.random.key(0))
         bound = objective.model.bind(variables)
-        tokens = bound.embed(bound.seen(step["observation"]))
-        posterior = np.asarray(bound.posterior(jnp.zeros((2, 32)), tokens))
-        assert (not np.array_equal(posterior[0], posterior[1])) == apart
+        # The first drone's row over two runs of the batch, its plan alone changed (the drones' plans
+        # swapped): one program, shape and row position, where two rows of one batch may round apart on an
+        # AVX2 host.
+        posterior = [np.asarray(bound.posterior(jnp.zeros((2, 32)), bound.embed(bound.seen(observation))))[0]
+                     for observation in (seen, {**seen, "plan": seen["plan"][::-1]})]
+        assert (not np.array_equal(*posterior)) == apart
         acted, _, _ = objective.greedy(variables, step, jax.random.key(1), objective.memory(2))
         assert np.isfinite(np.asarray(acted)).all() and np.asarray(acted).shape == (2, 4)
         if reading:

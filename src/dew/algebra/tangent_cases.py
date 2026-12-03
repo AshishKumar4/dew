@@ -1,0 +1,117 @@
+"""The derivatives the engine derives in place of written tangent rules (`dew.algebra.tangents`,
+docs/design/algebra.md §1.3): each declared by its meaning as written, the function whose JAX derivative its
+tangent is, at the cases its sites call it at, drawn over its domain and over the ranges its written rule was
+made to hold (the adversarial families), and generated beside this module (`tangent_cases_derived.py`,
+`python -m dew.algebra.generate`). A site binds its declaration by name (`tangents.derived`). Each is
+generated over those declared before it (`generate._bootstrap`): a declaration whose meaning reads another's
+site follows it."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from dew.algebra.generate import Cases, TangentForm, declare
+from dew.algebra.tangent_meanings import (
+    compensated_pair_sum,
+    compensated_sum,
+    exp,
+    exp2,
+    gelu_exact,
+    largest_peak,
+    logistic,
+    logistic_truth,
+    softplus,
+)
+
+ELEMENTS = 4096
+"""An elementwise case's length: its form reads the extent from its operands, so one length serves all."""
+
+ROWS = (64, 48), (64, 6, 8), (64, 3, 4, 5), (64, 2, 3, 4, 5)
+"""A row reduction's cases: rows first, then one to four reduced axes (a rank-four operand reduced whole),
+each axis an extent of its own, which its form reads from its operands."""
+
+FLOATS = (jnp.float32,)
+"""The working dtype a tangent is generated for: a narrower float's (bfloat16, float16, a float8) tangent
+works in it and rounds once, as its value does, and float64's is the truth's own (`tangents.tangent`)."""
+
+
+def _uniform(low: float, high: float):
+    """Primals drawn uniform on `[low, high]` at their operands' shapes and dtypes."""
+    def drawn(seed: int, operands) -> tuple:
+        rng = np.random.default_rng(seed)
+        return tuple(np.asarray(rng.uniform(low, high, operand.shape), operand.dtype) for operand in operands)
+    return drawn
+
+
+def _normal(scale: float):
+    """Primals drawn standard normal times `scale`."""
+    def drawn(seed: int, operands) -> tuple:
+        rng = np.random.default_rng(seed)
+        return tuple(np.asarray(rng.standard_normal(operand.shape) * scale, operand.dtype)
+                     for operand in operands)
+    return drawn
+
+
+def _tied(seed: int, operands) -> tuple:
+    """Rows whose largest magnitude is held by several entries, of either sign: a maximum's tie, whose
+    derivative shares the direction among them."""
+    rng = np.random.default_rng(seed)
+    found = []
+    for operand in operands:
+        x = rng.standard_normal(operand.shape)
+        axes = tuple(range(1, len(operand.shape)))
+        peak = np.abs(x).max(axis=axes, keepdims=True) + 1.0
+        tied = rng.random(operand.shape) < 0.1
+        x = np.where(tied, np.sign(rng.standard_normal(operand.shape)) * peak, x)
+        found.append(np.asarray(x, operand.dtype))
+    return tuple(found)
+
+
+def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *, seeds: int = 16,
+                 truth=None, ranges: dict | None = None) -> TangentForm:
+    """An elementwise meaning's declaration: one rank-one case a dtype of `dtypes`, drawn uniform on
+    `domain`, and each family's range drawn alike; each of `ranges` held in range alone
+    (`TangentForm.ranges`)."""
+    cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
+    return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families={
+        label: _uniform(*bounds) for label, bounds in families.items()}), truth=truth,
+        ranges={label: _uniform(*bounds) for label, bounds in (ranges or {}).items()})
+
+
+def _rows(meaning, operands_of, draw, families: dict, *, seeds: int = 16) -> TangentForm:
+    """A row reduction's declaration: a case a dtype of `FLOATS` and a count of reduced axes (`ROWS`), its
+    operands `operands_of(shape, dtype)`."""
+    cases = tuple(operands_of(shape, dtype) for dtype in FLOATS for shape in ROWS)
+    return TangentForm(meaning, Cases(cases, draw, seeds=seeds, families=families), layout="rows")
+
+
+def _one(shape, dtype) -> tuple:
+    return (jax.ShapeDtypeStruct(shape, dtype),)
+
+
+def _pair(shape, dtype) -> tuple:
+    """A compensated pair's words: the high word, and its residual in the high word's working dtype."""
+    return (jax.ShapeDtypeStruct(shape, dtype),
+            jax.ShapeDtypeStruct(shape, jnp.promote_types(dtype, jnp.float32)))
+
+
+declare(__name__, "compensated_sum", _rows(compensated_sum, _one, _normal(1.0), {
+    "wide ranges": _normal(2.0 ** 60)}))
+declare(__name__, "compensated_pair_sum", _rows(compensated_pair_sum, _pair, _normal(1.0), {
+    "wide ranges": _normal(2.0 ** 60)}))
+declare(__name__, "largest_peak", _rows(largest_peak, _one, _normal(1.0), {
+    "tied maxima": _tied, "wide ranges": _normal(2.0 ** 60)}))
+declare(__name__, "exp", _elementwise(exp, FLOATS, (-20.0, 20.0), {
+    "wide ranges": (-103.0, 87.0)}, ranges={"the top binade": (87.0, 88.72)}))
+declare(__name__, "exp2", _elementwise(exp2, FLOATS, (-30.0, 30.0), {
+    "wide ranges": (-149.0, 126.0)}, ranges={"the top binade": (127.0, 127.99)}))
+declare(__name__, "softplus", _elementwise(softplus, FLOATS, (-8.0, 8.0), {
+    "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4)}))
+declare(__name__, "logistic", _elementwise(logistic, FLOATS, (-8.0, 8.0), {
+    "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4),
+    # The tail where `s (1 - s)` rounds the slope to zero, which the accurate policy holds (BIBLE §6).
+    "the upper tail": (17.0, 85.0)}, truth=logistic_truth))
+declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
+    "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))

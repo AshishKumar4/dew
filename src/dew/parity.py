@@ -1797,6 +1797,26 @@ def heavy_masks(runs) -> list:
     return masks
 
 
+def modelled_heavy_masks(draws) -> list:
+    """Check 1's heavy elements of each floating output leaf (`heavy_masks`' rule) over `draws`, each a
+    truth beside the reference's modelled rounding scale at it, by the truth's leaves (None for a leaf
+    stated none, a non-floating output's): each element's share of the reference's modelled squared error,
+    its scale squared as a recording keeps it (float32), past its uniform share of its row. The one
+    classing of a live site's weighing (tests/reference_error.py) and a recorded reference's
+    (tools/recorded_references.py), the same in every process on every host: read off the reference's
+    measured errors, it was its host's arithmetic (train 1597: an EPYC 7713's map task classed apart from
+    9684Xs'), and a recording classed what its live site would not (row 15168)."""
+    def paired(truth, scales):
+        leaves = jax.tree.leaves(truth)
+        modelled = [np.zeros(np.shape(leaf), np.float64) if scale is None
+                    else np.asarray(scale, np.float32).astype(np.float64)
+                    for leaf, scale in zip(leaves, scales, strict=True)]
+        zeros = [np.zeros(np.shape(leaf), np.float64) if float_leaf(leaf) else leaf for leaf in leaves]
+        structure = jax.tree.structure(truth)
+        return structure.unflatten(modelled), structure.unflatten(zeros)
+    return heavy_masks(paired(truth, scales) for truth, scales in draws)
+
+
 @dataclasses.dataclass(frozen=True)
 class Conditioning:
     """Check 1's conditioning (`judge`'s `conditioning`, tests/reference_error.py's `assert_as_exact`'s):
