@@ -691,7 +691,7 @@ def test_site():
     assert sorted(costs) == sorted(ci.costs.costed(task, word) for word in words)
     assert all(seconds > 0 for seconds in costs.values()), costs
     # The judge says the class its pooled draws were drawn on, here this host's, never its own as such.
-    assert row["draw_classes"] == [ci.host.cpu_class()]
+    assert row["draw_classes"] == [ci.run_keys.cpu_class()]
     shutil.rmtree(inputs / "job/0")
     assert entry_task(ci, monkeypatch, judge, out, inputs=inputs) == 0
     [row] = json.loads(out.read_text())["rows"]
