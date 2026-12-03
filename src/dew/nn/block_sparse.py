@@ -39,7 +39,7 @@ from dew.nn.inspection import INDEXER_COLLECTION, QK
 from dew.nn.kernels.templates import attention_route
 from dew.nn.kv_cache import cached_validity
 from dew.nn.mixer_base import MixerContext
-from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention
+from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention, gated
 from dew.nn.mla import indexer_log_target, sow_selection
 from dew.nn.precision import at_least_fp32, compensated_sum, float32_einsum
 from dew.nn.residuals import Residual
@@ -601,7 +601,15 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     takes them so (`CausalSelfAttention.prologued`)."""
 
     def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
-                  prologues=None):
+                  prologues=None, gate=None):
+        """`_selection_attended`'s attention, its output gate (`CausalSelfAttention._gated_here`) applied
+        after it (`mixers.attention.gated`), as no attention call of its own takes it."""
+        attention = self._selection_attended(masking, positions, append, sinks, train, bias=bias,
+                                             hidden=hidden, prologues=prologues)
+        return attention if gate is None else gated(attention, gate, self.ctx.output_gate_activation)
+
+    def _selection_attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
+                            prologues=None):
         """The attention over each query's selected chunks (`selected_attention`), its selection MoBA's over
         the call's keys in each document's chunks (`moba_chunks`): an uncached call's its own tokens, by
         their documents and validity; a cached call's its cache's filled slots (`cached_validity`), its

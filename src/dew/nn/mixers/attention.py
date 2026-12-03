@@ -73,7 +73,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.selection import select
 from dew.nn.kernels.templates import attention as template, band
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
@@ -118,6 +118,22 @@ def temperature_scale(positions, floor_scale: float, attn_scale: float, *, dtype
     first `floor_scale` positions scale by 1."""
     positions = jnp.asarray(positions, dtype)
     return jnp.log1p(jnp.floor((positions + 1.0) / floor_scale)) * attn_scale + 1.0
+
+
+def gated(attention: jax.Array, gate: jax.Array, activation: str) -> jax.Array:
+    """The attended values times their gate's activation in their dtype: the sigmoid of its gate, as the
+    reference multiplies before its projection (modeling_qwen3_5.py:701, modeling_qwen4_exp.py:836 the
+    same), or K2 Horizon's SiLU or softplus at beta log 2 (modeling_k2_horizon.py:500-506 at cca48b66)."""
+    return attention * GATE_ACTIVATIONS[activation](gate).astype(attention.dtype)
+
+
+@functools.cache
+def _gate_of(activation: str) -> Callable:
+    """`gated` under `activation` as an output hook's function (`CausalSelfAttention._gate_hook`), one an
+    activation, so a call's hooks compare equal where their arithmetic is one."""
+    def gate_hooked(output, gate):
+        return gated(output, gate, activation)
+    return gate_hooked
 
 
 def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Array:
@@ -1295,9 +1311,11 @@ class CausalSelfAttention(nn.Module):
                                  f"{masking.key.shape[-3]} keys are not its {S} tokens")
             relative = self._relative_bias(x, places, query_slots, key_slots, banded=indexed and bias is None)
             bias = relative if bias is None else bias + dense_bias(relative, key.shape[-3])
+        # The gate taken by the attention call where nothing comes between it and the call (`_gated_here`).
+        taken = gate if self._gated_here(gate, own_value) else None
         attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x,
-                                   prologues=prologues)
-        return self._output(attention, gate, B, S, own_value, progress)
+                                   prologues=prologues, gate=taken)
+        return self._output(attention, None if taken is not None else gate, B, S, own_value, progress)
 
     @property
     def _whole_norm(self) -> bool:
@@ -1793,16 +1811,19 @@ class CausalSelfAttention(nn.Module):
         return self.ctx.attention_chunk is not None or self.alibi
 
     def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
-                  hidden=None, prologues: tuple[Hook, Hook] | None = None):
+                  hidden=None, prologues: tuple[Hook, Hook] | None = None, gate=None):
         """The attention output through the kernel the masking chose: the
         paged kernel or a per-row key count for a plain decode step, the
         general kernel otherwise, with the per-head logit maxima sown for
         QK-Clip when a caller opened that collection. `hidden` is the layer's
         input before its projections, which a selection that reads it takes
         (`dew.nn.block_sparse`'s MSA index branch); this kernel reads none of it. `prologues`, the query's
-        and keys' (`_prologues`), reach the general kernel's call, which takes them on its every route."""
+        and keys' (`_prologues`), reach the general kernel's call, which takes them on its every route; a
+        `gate` (`_gated_here`) its output hook (`_gate_hook`), or past a plain decode step, which no attention
+        call takes."""
         del hidden
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
+        output_hook = None if gate is None else self._gate_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
          key_places, groups, valid, runs, query_places, query_slots) = masking
         B, S = query.shape[:2]
@@ -1838,8 +1859,8 @@ class CausalSelfAttention(nn.Module):
                 block_groups=blocks, image_groups=images, key_valid=valid, key_runs=runs, places=held,
                 query_slots=query_slots, dropout_rate=self.ctx.attention_dropout_rate,
                 dropout_rng=self.make_rng("dropout"),
-                deterministic=False, query_prologue=query_prologue, key_prologue=key_prologue),
-                Residual.CONTEXT)
+                deterministic=False, query_prologue=query_prologue, key_prologue=key_prologue,
+                output_hook=output_hook), Residual.CONTEXT)
         # A chunk or metadata mask replaces `cursor` and keeps the gather; a window the kernels read
         # as each row's first key (`starts`).
         plain_step = (append is not None and mask is cursor and S == 1 and bias is None and not sowing
@@ -1867,6 +1888,8 @@ class CausalSelfAttention(nn.Module):
                                         lambda module: step(module, None, route=unstarted), self)
             else:
                 attention = step(self, starts)
+            if gate is not None:
+                attention = gated(attention, gate, self.ctx.output_gate_activation)
         else:
             attention = checkpoint_name(scaled_dot_product_attention(
                 query, key, value, dtype=self.ctx.dtype, precision=self.ctx.precision,
@@ -1875,8 +1898,8 @@ class CausalSelfAttention(nn.Module):
                 sliding_window=window, mask=mask, bias=bias, sinks=sinks,
                 softcap=self.ctx.attn_logit_softcap, segment_ids=documents, max_segments=max_segments,
                 block_groups=blocks, image_groups=images, key_valid=valid, key_runs=runs, places=held,
-                query_slots=query_slots, query_prologue=query_prologue, key_prologue=key_prologue),
-                Residual.CONTEXT)
+                query_slots=query_slots, query_prologue=query_prologue, key_prologue=key_prologue,
+                output_hook=output_hook), Residual.CONTEXT)
         return attention
 
     @staticmethod
@@ -2196,6 +2219,18 @@ class CausalSelfAttention(nn.Module):
         return tuple(name for name in sorted(self.reads - self.honours[route])
                      if getattr(metadata, name) is not None)
 
+    def _gated_here(self, gate, own_value) -> bool:
+        """Whether the attention call takes the output gate (`_gate_hook`): a gate, and nothing `_output`
+        takes between the attention and it (no DEX differential, own value excluded or nGPT's gain)."""
+        return (gate is not None and self.ctx.dex is None and self.ctx.ngpt is None
+                and not (self.exclusive_self_attention and own_value is not None))
+
+    def _gate_hook(self, gate) -> Hook:
+        """The output gate as the attention call's output hook (`scaled_dot_product_attention`'s
+        `output_hook`): `gated`'s arithmetic on each output entry, its gate laid as the output is
+        (`Kind.OUTPUT`)."""
+        return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, template.Kind.OUTPUT),))
+
     def _output(self, attention, gate, batch: int, length: int, own_value, progress):
         """Take the differential on the chosen heads where the layer carries DEX (`dew.nn.dex`), its lambda
         annealed over the call's `progress` (`AttentionMetadata.progress`), exclude the own value where
@@ -2218,11 +2253,7 @@ class CausalSelfAttention(nn.Module):
             logits = gate.astype(wide) * jnp.square(scale).reshape(self.ctx.num_heads, self.ctx.head_dim)
             attention = (attention.astype(wide) * logistic(logits)).astype(attention.dtype)
         elif gate is not None:
-            # The branch multiplies by the sigmoid of its gate, then projects (modeling_qwen3_5.py:701,
-            # modeling_qwen4_exp.py:836 the same), or by K2 Horizon's SiLU or softplus at beta log 2
-            # (modeling_k2_horizon.py:500-506 at cca48b66).
-            attention = attention * GATE_ACTIVATIONS[self.ctx.output_gate_activation](gate).astype(
-                attention.dtype)
+            attention = gated(attention, gate, self.ctx.output_gate_activation)
         attention = constrain(attention, HEADS)
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
