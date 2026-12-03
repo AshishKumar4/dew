@@ -431,3 +431,33 @@ def test_epilogue_capable_answers_whether_the_selected_launch_takes_an_epilogue(
     with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
         assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16) is capable
     assert not found
+
+
+def _row_and_depth_scaled(x, r, g):
+    return x * r[:, None] * g[None, :]
+
+
+def test_an_amperes_prologue_reads_its_16_bit_side_vectors_whole():
+    """A prologue of bf16 side vectors, one over its rows and one over its depth, on an A100's template: its
+    launch lowers (row 15309: a bf16 depth vector's slice read from global memory took no whole 32-byte
+    sector), and interpreted its value is XLA's exactly over small integers, the side read at fp32 and
+    rounded back to its own dtype before the prologue sees it."""
+    from kernel_compile import lowered_for
+
+    draw = np.random.default_rng(71)
+    x = jnp.asarray(draw.integers(-3, 4, (128, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (128, 128)), jnp.bfloat16)
+    r = jnp.asarray(draw.integers(-2, 3, (128,)), jnp.bfloat16)
+    g = jnp.asarray(draw.integers(-2, 3, (128,)), jnp.bfloat16)
+
+    def product(x, w, r, g):
+        prologue = Hook(_row_and_depth_scaled, (Side(r, ('rows',)), Side(g, ('depth',))))
+        return gemm.gemm(x, w, prologue=prologue, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.chosen(grouped_matmul="mosaic"):
+        lowered_for(product, (x, w, r, g), "sm80")
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="xla"):
+        expected = jax.jit(product)(x, w, r, g)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
+        actual = jax.jit(product)(x, w, r, g)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
