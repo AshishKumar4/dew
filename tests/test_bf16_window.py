@@ -228,6 +228,35 @@ def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
 
 
+def test_a_windows_columns_below_its_launchs_tile_decode_and_multiply_as_its_own():
+    """A window's columns in spans that cut its launch's tiles and the depth's 32-deep groups' columns (5 to
+    37 and 64 to 96, `Bf16Window.columns`): each column's bases and escapes its own, they decode to those
+    columns of its decode (`decoded`), and multiply on XLA's route as those columns of its whole product,
+    bit for bit, each weight's bits again (row 15047)."""
+    spans = ((5, 37), (64, 96))
+    weights = _two_steps()
+    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1))
+    kept = window.columns(spans)
+    decoded = np.asarray(window.decoded())
+    sliced = np.concatenate([decoded[:, start:end] for start, end in spans], -1)
+    np.testing.assert_array_equal(np.asarray(kept.decoded()).view(np.uint16), sliced.view(np.uint16))
+    rows = jnp.asarray(np.eye(window.shape[0], dtype=jnp.bfloat16))
+
+    def product(window):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), generation.routes() as seen:
+            got = jax.jit(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32))(rows)
+        assert any(route.kernel == "xla" for route in seen), seen
+        return np.asarray(got)
+
+    whole = product(window)
+    want = np.concatenate([whole[:, start:end] for start, end in spans], -1)
+    got = product(kept)
+    # A column holding an infinity is NaN in every row (its zeros times it); every other entry its bits.
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+    finite = ~np.isnan(want)
+    np.testing.assert_array_equal(got[finite].view(np.uint32), want[finite].view(np.uint32))
+
+
 def test_a_window_products_rows_cotangent_keeps_an_infinite_weight():
     """A window holding one infinite weight, its product's cotangent of ones pulled back on the template's
     route (interpreted) and XLA's: the rows' cotangent is XLA's plain product's of the weights (the
