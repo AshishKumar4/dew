@@ -648,7 +648,7 @@ def test_a_run_under_the_accurate_forms_keeps_its_program_as_written():
     """Under the run's accurate numerics (`precision="accurate"`, `generation.run_precision`) the pass admits
     the `exact` sets alone (docs/design/algebra.md §1.4): two products of a shared operand, summed, which the
     default numerics rewrite into a cheaper form, are spliced into none."""
-    from dew.nn.precision import ACCURATE
+    from dew.nn.numerics import ACCURATE
 
     operands_ = rows(1, (256, 64), (64, 64), (64, 64))
     with generation.run_precision(ACCURATE), report.refusals():

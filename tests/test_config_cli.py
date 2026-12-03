@@ -424,7 +424,7 @@ def test_a_jepa_runs_predictor_computes_as_its_encoder_where_the_run_derives_the
 
     from dew.config import TrainerConfig
     from dew.data import TFDS, presets
-    from dew.nn.precision import numerics_of
+    from dew.nn.numerics import numerics_of
     from dew.registry import ModelConfig
 
     root = REPO_ROOT / "tests" / "fixtures" / "tfds" / "dew_images" / "1.0.0"

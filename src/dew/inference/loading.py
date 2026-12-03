@@ -25,7 +25,7 @@ from dew.checkpoints import PYTHON_RUN, RUN_FILE
 from dew.inference.images import TextToImage
 from dew.inference.tasks import BlockGeneration, MaskedGeneration, TextGeneration
 from dew.interop.source_options import SourceOptions
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.objectives.base import SavedTask
 from dew.registry import dtype_name, import_trusted
 

@@ -33,7 +33,7 @@ from dew.inference.images import TextToImage
 from dew.inference.tasks import BlockGeneration, MaskedGeneration, TextGeneration
 from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.precision import Numerics, numerics_of
+from dew.nn.numerics import Numerics, numerics_of
 from dew.objectives.rl.preference import DPOObjective
 from dew.registry import ModelConfig
 from dew.training.budget import Pause
