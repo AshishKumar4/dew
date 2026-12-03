@@ -873,16 +873,15 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
 def narrowed(entries: list[dict], taken: frozenset[str]) -> list[dict]:
     """A plan made already (`entries`, `--from`) without the entries another runs (`taken`, their keys,
     `--without`: the train CI's fleet's), as given otherwise: one plan, two executors, every row once between
-    them. Refused where a taken entry is a site's map or judge: a site runs whole on one executor, its maps,
-    its judge and its later draws together."""
+    them. Refused where a taken entry is a site's map or judge, or holds a site's kept rows (`site`): a site
+    runs whole on one executor, its maps, its judge, its later draws and its kept rows together."""
     keyed = {entry.get("key"): entry for entry in entries}
     unknown = sorted(key for key in taken if key not in keyed)
     if unknown:
         raise SystemExit(f"plan: --without names keys no entry of the plan holds: {', '.join(unknown[:5])}")
-    names = {entry["name"] for entry in entries if entry.get("after")}
     mapped = {name for entry in entries for name in entry.get("after") or []}
     split = [entry["name"] for entry in entries if entry.get("key") in taken
-             and (entry.get("after") or entry["name"] in mapped or entry["name"] in names)]
+             and (entry.get("after") or entry["name"] in mapped or entry.get("site"))]
     if split:
         raise SystemExit(f"plan: --without takes a site's map or judge, which run whole on one executor: "
                          f"{', '.join(split[:5])}")
@@ -959,9 +958,15 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups.
+        # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups. A
+        # check-1 site's kept rows are packed apart from the rest, each such task marked `site`: on a lookup's
+        # miss it runs its site's judge, which only the executor holding the site's maps may run (the train
+        # CI's split).
+        sited = {(name, test) for name, held in marked.items() for test in held}
         tasks: list[tuple[list[tuple[str, str]], float]] = [
-            (held, float(len(held))) for held in kept_tasks(python, found, target)]
+            (held, float(len(held))) for kept in ({row: at for row, at in found.items() if row not in sited},
+                                                  {row: at for row, at in found.items() if row in sited})
+            for held in kept_tasks(python, kept, target)]
         tasks += [([(name, "")], target) for name, seconds in timed.items()
                   if seconds is None and (name, "") not in found]
         tasks += [([(name, group)], weight) for name, cut in groups.items() for group, weight in cut
@@ -982,7 +987,9 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
                             "split": alone, "rows": [row(python, name, group) for name, group in held_rows],
                             "weight": weight + (COLD_SECONDS if cache != "on" and any(
-                                each not in found for each in held_rows) else 0.0), **stamped})
+                                each not in found for each in held_rows) else 0.0),
+                            **({"site": True} if any(each in sited for each in held_rows) else {}),
+                            **stamped})
         # The sites to run whose judge's last run needed its later map tasks draw them at once
         # (`eager_sites`).
         eager = eager_sites(python, [(name, test) for name, held in marked.items() for test in held
