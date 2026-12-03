@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from algebra_support import shaped, walked
 from generation_support import COMPILES_ON_CPU
+from jax.extend import core as jcore
 from jax.sharding import Mesh
 from reference_error import assert_as_exact
 
@@ -135,7 +136,8 @@ def _raw_peaks(program) -> list[bool]:
     readers: dict = {}
     for equation in program.eqns:
         for atom in equation.invars:
-            readers.setdefault(atom, []).append(equation)
+            if isinstance(atom, jcore.Var):
+                readers.setdefault(atom, []).append(equation)
 
     def sliced(atom) -> bool:
         # The input itself, or a slice of it (a tile of the walk's products).
@@ -152,7 +154,7 @@ def _raw_peaks(program) -> list[bool]:
             raw = sliced(equation.invars[0])
             scaled = list(readers.get(equation.outvars[0], []))
             found.append(raw and bool(scaled) and all(
-                reader.primitive is jax.lax.mul_p and any(isinstance(atom, jax.extend.core.Literal)
+                reader.primitive is jax.lax.mul_p and any(isinstance(atom, jcore.Literal)
                                                            for atom in reader.invars) for reader in scaled))
     return found
 
