@@ -1014,8 +1014,10 @@ def extents(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...], dimension_nu
 def _bias_added(acc: jax.Array, bias: jax.Array) -> jax.Array:
     """A 16-bit layer's fp32 bias added to its product in the GEMM's epilogue (`bias_epilogue`) and rounded
     once with it, as torch's addmm rounds them (`dew.nn.dense._rounds_once`, row 634): the bias taken at the
-    accumulator's width, the sum rounded once to the output's dtype by the epilogue's store."""
-    return acc + bias.astype(acc.dtype)
+    accumulator's width and spread as the bias's own rule spreads it (`precision.biased_value`), so JAX's
+    derivative of the epilogue sums its gradient over the rows at fp32 or wider and rounds once, the sum
+    rounded once to the output's dtype by the epilogue's store."""
+    return biased_value(acc, bias.astype(acc.dtype))
 
 
 @functools.cache
@@ -1025,7 +1027,9 @@ def _rounded_then_biased(dtype: str) -> Callable[[jax.Array, jax.Array], jax.Arr
     layer's values unchanged (kernel-templates.md, `dew.nn.dense`); one function a dtype, so a call's hooks
     compare equal where their arithmetic is one."""
     def added(acc: jax.Array, bias: jax.Array) -> jax.Array:
-        return acc.astype(dtype) + bias.astype(dtype)
+        # The bias spread as its own rule spreads it (`precision.biased_value`): its gradient, JAX's
+        # derivative of the epilogue, sums over the rows at fp32 and rounds once, as the layer's does.
+        return biased_value(acc.astype(dtype), bias.astype(dtype))
     return added
 
 
