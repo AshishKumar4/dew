@@ -281,14 +281,16 @@ def _truth_read(truth_fn, followed, result):
     return _truth_program(as_given(bound) if _given(followed.truth) else bound)
 
 
-def _own_truth(prepared, followed, result, inputs, truth, arm):
+def _own_truth(prepared, followed, result, inputs, truth, arm, clock: ArmClock):
     """`arm`'s result and its truth on `inputs`: at a site of followed roundings (`prepared`, its truth as
-    the gate runs it) its judged leaves and the truth of its own decisions (`_followed_truth`), each live
-    arm's a `Rounded` (a reference or a further arm returning bare leaves would be held to Dew's truth with
-    no decision of its own: spec alignment, 8999); a recording's its recorded decisions where it holds them,
-    else its leaves held to Dew's; at any other site the two as given."""
+    the gate runs it) its judged leaves and the truth of its own decisions (`_followed_truth`, its seconds
+    the truth's on `clock`), each live arm's a `Rounded` (a reference or a further arm returning bare leaves
+    would be held to Dew's truth with no decision of its own: spec alignment, 8999); a recording's its
+    recorded decisions where it holds them, else its leaves held to Dew's; at any other site the two as
+    given."""
     if isinstance(result, Rounded):
-        return result.judged, _followed_truth(prepared, followed, result, inputs)
+        own = functools.partial(_followed_truth, prepared, followed, result, inputs)
+        return result.judged, clock.timed("truth", own)
     if prepared is not None and not getattr(arm, "recorded", False):
         raise AssertionError("a live arm at a site of followed roundings returns its judged leaves and its "
                              "roundings' decisions (`Rounded`)")
@@ -1000,17 +1002,18 @@ def _truth_of(truth_fn, wide):
     return store.called(label, "truth", wide)
 
 
-def _draw_truth(truth_and_terms, prepared, followed, dew_fn, inputs):
+def _draw_truth(truth_and_terms, prepared, followed, dew_fn, inputs, clock: ArmClock):
     """A draw's truth and its terms, and where the site follows roundings (`prepared`, its `followed` as
     the gate runs a truth) Dew's result (`Rounded`, else None): run first, its truth its own decisions'
     (`_followed_truth`), with no terms. Each reference's truth is then its own decisions' too, a recorded
     one's the recording's (`indexed_recording`), paired with Dew's rows only where the two are the same
-    values."""
+    values. Each run's seconds go to its own arm on `clock`, Dew's to Dew's and the truth's to the truth
+    (row 15203: Dew's run, timed as the truth's, left Dew's arm none)."""
     if prepared is None:
-        return (*truth_and_terms(inputs), None)
+        return (*clock.timed("truth", lambda: truth_and_terms(inputs)), None)
     with summed_as_run():
-        ran = dew_fn(*inputs)
-    return _followed_truth(prepared, followed, ran, inputs), None, ran
+        ran = clock.timed("dew", lambda: dew_fn(*inputs))
+    return clock.timed("truth", lambda: _followed_truth(prepared, followed, ran, inputs)), None, ran
 
 
 def _first_timed(timed: dict, rows_at: Callable, seed):
@@ -1089,8 +1092,7 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
         # on the programs the arms run (their scope, `summed_as_run`).
         with summed_as_run():
             _ynn_decided(label, [dew_fn, *arms], inputs)
-        truth, terms, ran = clock.timed(
-            "truth", lambda: _draw_truth(truth_and_terms, prepared_followed, followed, dew_fn, inputs))
+        truth, terms, ran = _draw_truth(truth_and_terms, prepared_followed, followed, dew_fn, inputs, clock)
         # Else held (`arm_store.compile_site`).
         if site_first and (running() is None or _given(truth_or_reference)):
             _of_float64(label, _truth_read(truth_or_reference, followed, ran), inputs, truth)
@@ -1098,7 +1100,8 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
             their_inputs, their_truth, their_terms = inputs, truth, terms
         else:
             their_inputs = draw(reference_seeds[at])
-            their_truth, their_terms = (None, None) if followed else truth_and_terms(their_inputs)
+            their_truth, their_terms = (None, None) if followed else clock.timed(
+                "truth", lambda: truth_and_terms(their_inputs))
         # Each arm in units of the reference's rounding at its truth's inputs, the truth ones.
         weighed = None if conditioning is None else conditioning.at(
             ((truth, inputs, seed), (their_truth, their_inputs, seed if reference_seeds is None
@@ -1132,7 +1135,7 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
                             if site_first and mine_at is ordered[0][0] else None)
                     other = clock.timed(ArmClock.kind(arm, reference_fn, library_fn), functools.partial(
                         _arm_ran, label, arm, dew_fn, dew, here, mine_at, true_here, name))
-                other, true_here = _own_truth(prepared_followed, followed, other, here, true_here, arm)
+                other, true_here = _own_truth(prepared_followed, followed, other, here, true_here, arm, clock)
                 if at_arm == 0 and mine_at is ordered[0][0]:
                     _record_draw(captured, seed, capture_seeds, inputs, dew, other, true_here)
                 shared = true_here is truth
