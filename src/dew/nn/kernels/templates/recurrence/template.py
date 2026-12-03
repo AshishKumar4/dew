@@ -331,6 +331,12 @@ def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool
                                                                    wide=wide)
 
 
+def _narrowest(*operands) -> jnp.dtype:
+    """The narrowest of `operands`' own dtypes (None among them skipped), which the rule's cotangents
+    return to (`mainloop_backward.gradients`' retry)."""
+    return min((jnp.dtype(x.dtype) for x in operands if x is not None), key=lambda d: float(jnp.finfo(d).max))
+
+
 def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                 max_segments: int | None = None, scale: float | None = None, delta: bool = True,
                 wide: bool = False, family=None, bound: float | None = None,
@@ -370,10 +376,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     dtype = jnp.result_type(query, key, value)
     device, interpret = mainloop.issued(dtype)
     issuing = family or device
-    # The narrowest of the operands' own dtypes, which the rule's cotangents return to
-    # (`mainloop_backward.gradients`' retry).
-    given = (query, key, value, g, beta) + (() if reads is None else (reads,))
-    narrowest = min((jnp.dtype(x.dtype) for x in given), key=lambda d: float(jnp.finfo(d).max))
+    narrowest = _narrowest(query, key, value, g, beta, reads)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     reads = None if reads is None else reads.astype(dtype)
     # The delta rule's write gate in the operands' dtype, as fla's layer holds it; without the delta rule the
