@@ -102,8 +102,8 @@ def entry_task(ci, monkeypatch, entry: dict, out: Path, artifacts: Path | None =
     filled = [re.sub(r"\{(\w+)\}", lambda field, values=values: str(values[field[1]]), word)
               for word in command]
     for name, path in (("ARMADA_ARTIFACTS", artifacts), ("ARMADA_INPUTS", inputs)):
-        # A place of the test's own where it gives none, empty, never the container's default (run_keys' /armada/...),
-        # which a host other than armada's (the train CI's fleet) has no such place for (ledger 15231).
+        # A place of the test's own where it gives none, empty, never the container's default (run_keys'
+        # /armada/...), which a host other than armada's (the train CI's fleet) has no place for (ledger 15231).
         if path is None:
             path = out.parent / f"{name.lower()}-unnamed"
             path.mkdir(parents=True, exist_ok=True)
