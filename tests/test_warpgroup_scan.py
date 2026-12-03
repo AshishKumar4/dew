@@ -10,8 +10,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.sharding import Mesh
 from reference_error import assert_fp32_reduction_bound
 
+from dew.nn.kernels import generation
 from dew.nn.kernels.templates import mosaic, scan
 
 pytestmark = pytest.mark.kernel
@@ -78,6 +80,30 @@ def _assert_walked(found, decays, writes, reverse: bool, exclusive: bool) -> Non
     assert_fp32_reduction_bound(last, [past], [size], positions)
     b = np.asarray(writes, np.float64)
     assert_fp32_reduction_bound(total, [b.sum()], [np.abs(b).sum()], positions)
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("positions", POSITIONS)
+def test_the_interpreted_scan_walks_the_recurrence(positions, reverse, exclusive):
+    """Interpreted, the scan's states are the recurrence's from the carried state, forward and reverse,
+    each position's own or the one before it, and the sum the writes'."""
+    decays, writes = _recurrence(positions)
+    found = _scanned(decays, writes, reverse=reverse, exclusive=exclusive,
+                     interpret=plgpu.InterpretGPUParams())
+    _assert_walked(found, decays, writes, reverse, exclusive)
+
+
+@pytest.mark.parametrize("target", ["sm80", "sm90"])
+@pytest.mark.parametrize("exclusive", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_the_scan_lowers_for_each_family(target, reverse, exclusive):
+    """The scan's Mosaic GPU form lowers for an A100 and an H100 on any host, as the GPU gate runs it."""
+    vector = jax.ShapeDtypeStruct((POSITIONS[-1],), jnp.float32)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), target)
+    scanned = functools.partial(_scanned, reverse=reverse, exclusive=exclusive, interpret=None)
+    with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(scanned).trace(vector, vector).lower(lowering_platforms=("cuda",))
 
 
 def the_scan_walks_the_recurrence_on_this_gpu(positions: int, reverse: bool, exclusive: bool) -> None:
