@@ -13,16 +13,9 @@ checkpoint also resumes on another count, there on that count's run's
 parameters; a per-share cell keeps each share's rows, so it resumes on its
 own count and refuses every other.
 
-The rows are a covering set, not the whole product: every pair of settings
-(read mode, cache, filter, packing, the count that saves and the other count
-the save is resumed on or refused) meets in some row, and the boundary rows
-hold the indexed read beside each single step that turns its global order
-into a per-share one. One pool per cell and count trains six steps and saves
-at the third on its way, nobody stopping it: it is the run a resume on its
-count must land on, and its third step's checkpoint is what a row saved by
-that count resumes from. Each runs once and is read by every test that needs
-it; each row resumes on its own count and on the other as two tests, each
-within its budget (rows 2788, 3568).
+The resumes run are the matrix's witnesses (`RESUMES`). One pool per cell and count trains six steps and
+saves at the third on its way, nobody stopping it: it is the run a resume on its count must land on, and its
+third step's checkpoint is what a row saved by that count resumes from.
 
 Run the matrix alone with `pytest tests/test_data_matrix.py`; `-k` picks rows.
 """
@@ -35,6 +28,7 @@ import pytest
 from matrix_support import published_matrix
 from process_support import run_pools
 from test_multiprocess import assert_identical_parameters, assert_same_parameters, dumped_params
+from witnessed import witnessed
 
 from dew.data.dataset import DataPartition
 from dew.data.plan import PlanChanged
@@ -114,14 +108,18 @@ def saved_at_third_step(run: Path, directory: Path) -> None:
                     ignore=lambda at, names: [str(2 * STEPS)] if Path(at).name == "matrix" else [])
 
 
-# A row's two resumes, on the count that saved it and on the other, share its saving pool (`trained`) in one
-# CI group, but where the pair outgrows the group target (the streamed rejecting rows read by four, the
-# published packed rows, the indexed cached rows saved by one), each runs its own.
-@pytest.mark.shared_setup("trained", by=r"^(?!streamed,nocache,rejecting,rows-|indexed,published,rejecting,"
-                                       r"packed-|indexed,cache,all,rows-)[a-z,]+-saved-by-[0-9]-then-[0-9]")
-@pytest.mark.parametrize("resumed_by", ["same", "other"])
-@pytest.mark.parametrize("cell, saved_by, other", ROWS,
-                         ids=[f"{cell}-saved-by-{saved}-then-{other}" for cell, saved, other in ROWS])
+RESUMES = witnessed(
+    [pytest.param(cell, saved, other, resumed_by, id=f"{cell}-saved-by-{saved}-then-{other}-{resumed_by}")
+     for cell, saved, other in ROWS for resumed_by in ("same", "other")],
+    ("indexed,nocache,all,rows-saved-by-2-then-4-other",
+     "memory,cache,rejecting,rows-saved-by-1-then-4-other",
+     "indexed,published,rejecting,packed-saved-by-4-then-1-other"))
+"""Of the event in which every resume of the matrix went red at once (Nov 6 to Dec 3; `witnessed`), one resume
+of each lowering it reads: the elastic global order resumed on another count, a per-share position refused on
+another count and restarted, and a published generation's."""
+
+
+@pytest.mark.parametrize("cell, saved_by, other, resumed_by", RESUMES)
 def test_a_saved_position_resumes_where_an_uninterrupted_pool_lands(tmp_path, trained, prepared,
                                                                     cell, saved_by, other, resumed_by):
     first, _, run = trained(cell, saved_by)

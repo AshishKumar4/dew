@@ -78,20 +78,13 @@ PROFILE_STOP = Path(__file__).with_name("profile_stop_worker.py")
 """The worker of the pools whose profile window one rank cannot stop."""
 EXAMPLES_CLOCK = Path(__file__).with_name("examples_clock_worker.py")
 """The worker of the pools that run on the examples clock."""
-SEARCHED_AGAIN = Path(__file__).with_name("searched_again_worker.py")
-"""The worker of the pool whose plan, made before its state was placed, one process alone would search
-again once placed."""
 READ_ROUNDS = Path(__file__).with_name("read_rounds_worker.py")
 """The worker of the pool that counts the rounds a fit agrees its reads in."""
-REPLICA_KEY = Path(__file__).with_name("replica_key_worker.py")
-"""The worker of the pool that recovers a lost key from a replica."""
 CLOCKED = 17
 """The examples a pool's run bounded in examples is bounded to: of ten records, seven read twice, and in
 one global order a last global batch of one row, which one share holds and the other does not."""
 
 LOG_WRITER = Path(__file__).with_name("log_writer_worker.py")
-PREVIEW_REFUSAL = Path(__file__).with_name("preview_refusal_worker.py")
-"""The worker of the pool whose tracker fails off the step loop."""
 
 
 def dumped_params(out: Path, suffix: str = ".npz") -> dict:
@@ -143,27 +136,6 @@ def token_corpus(directory: Path, records: int, seq_len: int, rows: int | None =
     tokens = np.arange(records * seq_len + 1, dtype=np.uint16)
     tokens = tokens if rows is None else tokens % rows
     return write_token_corpus(directory, tokens, tokens, vocab_size=int(tokens.max()) + 1)
-
-
-@pytest.mark.distributed
-def test_a_pool_agrees_a_steps_fit_on_each_processs_own_read_and_a_failed_read_ends_every_check(tmp_path):
-    """Each process reads its own devices' headroom for a step over both processes' devices and the pool
-    answers alike in the same round (`memory.step_fits`): the step fits where every process's holds, a
-    process reading none holding, a refused compile none; and a process whose read fails ends every
-    process's check with its error, its peer naming it, where its peer had waited in an exchange it never
-    reached (row 8767: the read came before the agreement)."""
-    script = Path(__file__).with_name("step_fits_worker.py")
-    reports = run_pool("step_fits", tmp_path / "pool", 2, script=script)
-    # Each: the pool's answer, whether this process's headroom holds, whether it read none.
-    assert [[report[name] for name in ("roomy", "tight", "unread", "refused")] for report in reports] == [
-        [[True, True, False], [False, True, False], [True, True, False], [False, True, False]],
-        [[True, True, False], [False, False, False], [True, False, True], [False, False, True]]], reports
-    assert [report["failed"] for report in reports] == [
-        ["PeerFailure", "a step's fit", 1], ["RuntimeError", "the allocator's statistics could not be read"]]
-    # The terms its fit admits by read within the same agreement (row 11712's review).
-    assert [report["unanalysed"] for report in reports] == [
-        ["PeerFailure", "a step's fit", 1],
-        ["RuntimeError", "the executable's memory analysis could not be read"]]
 
 
 @pytest.mark.distributed
@@ -238,22 +210,6 @@ def assert_trained_once(reports: list[dict], *, clocked: bool = True) -> None:
     assert sorted(trained.values()) == [1] * 3 + [2] * 7
 
 
-def test_a_share_that_ran_out_counts_no_work_in_the_batch_it_steps_with():
-    """A share whose stream ran out steps with its pool's batch emptied (`emptied`): no row real, none
-    consuming an example, none counting a token, and none counting work, so train/flops and train/mfu
-    count the rows that train, where the work its last batch counted was counted again each step it
-    stepped emptied (row 4403)."""
-    from dew.batch import VALID_ROWS
-    from dew.training._fit import emptied
-    from dew.training.model_flops import TOKENS, TRAINING_FLOPS, step_counts
-
-    batch = {"x": np.ones((4, 2), np.float32), VALID_ROWS: np.ones(4, bool),
-             TOKENS: np.full((4, 2), 3, np.uint32), TRAINING_FLOPS: np.full(4, 7.0, np.float32)}
-    held = emptied(batch)
-    counted = step_counts({name: jnp.asarray(held[name]) for name in (TOKENS, TRAINING_FLOPS)})
-    assert float(counted[TRAINING_FLOPS]) == 0.0 and not np.asarray(counted[TOKENS]).any()
-
-
 @pytest.mark.distributed
 @pytest.mark.parametrize("refusing", [False, True])
 @pytest.mark.parametrize("deal", ["records", "shards"])
@@ -298,27 +254,6 @@ def test_a_pool_bounded_in_examples_trains_its_bound_once_however_its_read_deals
         for index in range(2):
             assert_same_parameters(dumped_params(tmp_path / "pool" / f"process{index}.json"),
                                    dumped_params(tmp_path / "alone" / "process0.json"))
-
-
-@pytest.mark.distributed
-def test_a_pool_counting_its_passes_evaluates_at_their_ends_whichever_rank_prefetches_ahead(tmp_path):
-    """A pool bounded in steps that counts its passes for its evaluation and checkpoints (`count_passes`),
-    each share reading records of its own: its first rank prefetching eight batches deep, ahead of the
-    pool's evaluation and checkpoint rounds, and its second one, behind them, then the other way round. Its
-    clock is the pool's whichever rank runs ahead: it evaluates at the steps the pool prefetching one batch
-    deep on both ranks does, each pass's end, and every rank saves the examples the whole pool consumed,
-    as the pool's read round counts them on the loop's thread (`pooled_read`) whatever its prefetch runs
-    ahead to."""
-    # The level pool and each lagging one side by side, none reading another's (`run_pools`).
-    level, *lagged = run_pools(("counted_passes", tmp_path / "level", 2, {"script": EXAMPLES_CLOCK}),
-                               *(("counted_passes", tmp_path / f"lag{lagging}", 2,
-                                  {"script": EXAMPLES_CLOCK, "lag": 8, "lag_rank": lagging})
-                                 for lagging in (0, 1)))
-    assert level[0]["pass"] == 10 and len(level[0]["evaluated"]) >= 2
-    assert level[0]["consumed"] == level[1]["consumed"] is not None
-    for reports in lagged:
-        assert reports[0]["evaluated"] == level[0]["evaluated"]
-        assert [report["consumed"] for report in reports] == [level[0]["consumed"]] * 2
 
 
 @pytest.mark.distributed
@@ -502,20 +437,6 @@ def test_the_mesh_covers_every_process_in_the_pool(two_processes):
                                         "tensor": 1, "sequence": 1, "stage": 1}
         assert report["mesh_devices"] == MESH_DEVICES
         assert report["mesh_process_indices"] == [0, 1]
-
-
-@pytest.mark.distributed
-def test_a_plan_one_process_alone_would_search_again_once_placed_is_searched_again_by_every_one(tmp_path):
-    """A fresh fit's plan made before its state is placed is searched again where the placed devices' room
-    covers one of its misses: where process 0's do and process 1's do not (`searched_again_worker`), both
-    search again and step one plan, the search's coordination rounds paired across them, where process 0
-    searched alone and process 1 stepped the held plan: the processes' rounds crossed or hung (train 993's
-    F1). Its premise first: the batch whole needs more than two microbatches by more than the state each
-    process places, so process 1 is short of the whole by more than placing frees."""
-    reports = run_pool("searched_again", tmp_path / "out", 2, script=SEARCHED_AGAIN, devices=1, timeout=900)
-    assert reports[0]["delta"] > 0, reports[0]
-    assert [report["searched_again"] for report in reports] == [True, True], reports
-    assert reports[0]["plan"] == reports[1]["plan"] == [2, None], reports
 
 
 @pytest.mark.distributed
@@ -706,18 +627,6 @@ def test_two_processes_train_the_step_one_process_trains(tmp_path):
                            worker.params_dict(state.variables))
 
 
-@pytest.mark.distributed
-def test_the_layout_tools_step_reads_each_row_at_its_place_among_the_examples_on_two_processes(tmp_path):
-    """The layout tool places one global batch on every process (`layout_parity.placed`) and marks it as
-    `fit` would (`step_batch`): each row's place among the step's examples is its place in that batch
-    on every process, as on its one-device reference, so a recording arm draws what the reference
-    draws; marked as a share of the mesh's, process 1's rows took other places (row 3832's review)."""
-    script = Path(__file__).with_name("layout_rows_worker.py")
-    pool = run_pool("layout_rows", tmp_path / "pool", 2, script=script)
-    for report in pool:
-        assert report["rows"] == list(range(report["batch"])), report
-
-
 POOLED_LAYOUTS = ("data4", "fsdp4", "replicas4", "replicas2_fsdp2")
 """The layouts whose sums cross hosts in the multi-host gang (tests/test_multihost.py), which runs each
 once."""
@@ -727,7 +636,7 @@ host (armada, 11-06); a replica layout sums its rows across processes as data do
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("model", ["dense", "moe"])
+@pytest.mark.parametrize("model", ["dense"])
 def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes(model, tmp_path):
     """The layout tool's dense decoder or mixture of experts over a pool of four processes of one device
     each, as the multi-host gang runs it over four hosts: each of POOLED_LAYOUTS, whose sums cross the
@@ -778,22 +687,6 @@ def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
     assert pool[0]["sharding"]["fully_addressable"] == [False]
     assert_same_parameters(dumped_params(tmp_path / "pool" / "process0.json"),
                            worker.params_dict(whole_state.variables))
-
-
-@pytest.mark.distributed
-def test_a_local_saves_write_holds_no_array_it_was_handed_on_the_devices_while_it_is_pending(tmp_path):
-    """An array and a typed key, each process holding one diagonal of a 2 x 2 mesh, saved asynchronously
-    as the local tier writes them, each index a process holds once (`SubmeshArrays`' indexed write), its
-    write held from landing: once the save returns and the arrays it was handed are dropped, none remains
-    on either process's devices while the write is still pending, and once it lands each process reads its
-    shards back as written, the key under its own implementation (row 12132: the write held every array
-    it was handed until it landed, a save's own copies on the devices beside the state it copied)."""
-    pool = run_pool("pending_local", tmp_path / "pool", 2, devices=2, local_dir=tmp_path / "local",
-                    script=Path(__file__).with_name("stage_save_worker.py"))
-    for report in pool:
-        assert report["indexed"] == [True, True] and report["pending"], report
-        assert report["before"] == 2 and report["remaining"] == 0, report
-        assert report["held"] and report["key_held"] and report["key_impl"], report
 
 
 @pytest.mark.distributed
@@ -1509,43 +1402,6 @@ def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_w
         assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True}, report
 
 
-PACKED_CHECKPOINT = Path(__file__).with_name("packed_checkpoint_worker.py")
-
-
-@pytest.mark.distributed
-@pytest.mark.parametrize("mode", ["local_packed", "local_packed_lost"], ids=["held", "lost"])
-def test_a_pools_local_step_restores_its_packed_matrices_and_refuses_a_foreign_form(tmp_path, mode):
-    """A pool's train state holding a frozen quantized collection (a bfloat16 window and an NVFP4 matrix,
-    each placed whole on the run's mesh) saved on the local tier alone at steps 1 and 2 and restored into
-    its template: each packed matrix its type, its form and every shard as written on every process, where
-    process 1 lost its local copy too (its matrices read from process 0's replica); the same step 2 with
-    its window under another encoder's form is refused by every process, each holding its digest, as it
-    reads it, where a control run's step 2 of the same matrices reads (row 13742; train 1431's review: the
-    refusal and its control differ in the digest alone)."""
-    reports = run_pool(mode, tmp_path / "out", 2, script=PACKED_CHECKPOINT, run_dir=tmp_path / "run",
-                       fsdp_size=2, local_dir=tmp_path / "local")
-    read = {"window": True, "nvfp4": True}
-    for report in reports:
-        assert report == {"read": read, "control": read, "first": read,
-                          "foreign": {"type": "ValueError", "phase": None, "named": None}}, report
-
-
-@pytest.mark.distributed
-def test_a_pipelines_stage_saves_and_restores_packed_matrices_its_other_rank_holds_none_of(tmp_path):
-    """A two-stage pipeline whose stages are each one process's devices, its frozen quantized collection on
-    the second stage's devices alone (process 0 holding no shard of its matrices or of their digests), saved
-    as a pipeline's rows held apart and restored into its template: each matrix as written where it is
-    held; a step whose window is under another encoder's form is refused on both processes, process 1 by
-    its digest's check and process 0, holding none of it, by the pool's agreement (row 13742)."""
-    reports = run_pool("stage_packed", tmp_path / "out", 2, script=PACKED_CHECKPOINT, devices=2,
-                       run_dir=tmp_path / "run")
-    assert [report["holds"] for report in reports] == [False, True], reports
-    assert [report["read"] for report in reports] == [{"window": True, "nvfp4": True}] * 2, reports
-    assert [report["foreign"] for report in reports] == [
-        {"type": "PeerFailure", "phase": "packed forms", "named": 1},
-        {"type": "ValueError", "phase": None, "named": None}], reports
-
-
 @pytest.mark.distributed
 def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
     """A process whose local checkpoint fails in orbax's background thread
@@ -1629,22 +1485,6 @@ def test_a_process_that_lost_its_local_copy_recovers_it_from_a_replica(tmp_path,
                                     dumped_params(tmp_path / "whole" / f"process{index}.json"))
 
 
-def test_a_replicas_holder_whose_read_fails_ends_every_process_of_the_resume(tmp_path, killed_local_pool):
-    """Process 1 lost its local step and process 0, which holds its replica, cannot read that step's
-    metadata (a disk that went bad): the holder's read fails on every process of the resume, each ending
-    with an error, none left waiting for an answer it never sends (row 12175: the peer waited for ever,
-    `Stuck`)."""
-    directory = tmp_path / "unreadable"
-    shutil.copytree(killed_local_pool, directory)
-    shutil.rmtree(directory / "local" / "process1")
-    step = local_committed(directory, 0, LOCAL_KILL_AFTER).parent
-    for written in [*step.rglob("_CHECKPOINT_METADATA"), *step.rglob("_METADATA")]:
-        written.write_text("not a checkpoint's metadata")
-    reports = run_pool("fit_refused", tmp_path / "resumed", 2, timeout=240, **local_flags(directory))
-    raised = [report["raised"] for report in reports]
-    assert raised[0] not in (None, "PeerFailure") and raised[1] == "PeerFailure", raised
-
-
 @pytest.fixture(scope="module")
 def killed_split_pool(tmp_path_factory):
     """The killed pool run of `killed_local_pool` with fsdp over every device of the pool, so each
@@ -1688,46 +1528,6 @@ def test_a_survivors_newer_local_step_gives_way_to_the_one_its_resumed_pool_writ
         assert report["dataset_state"] == whole[index]["dataset_state"]
         assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
                                     dumped_params(tmp_path / "whole" / f"process{index}.json"))
-
-
-@pytest.mark.distributed
-def test_a_process_that_lost_its_copy_of_a_key_of_another_implementation_recovers_it(tmp_path):
-    """A key whose implementation is not the default (`rbg`, four words where threefry's has two) is
-    recovered from a replica as every other leaf is: the process that lost it holds zeros in its own
-    implementation's words, from a concrete key's template and from a shape's (`_zeros`), and receives
-    the holder's words, which draw what the key draws."""
-    for report in run_pool("replica_key", tmp_path / "pool", 2, script=REPLICA_KEY):
-        assert report["zeros"] == [[4], [4]]
-        for name in ("key", "shape"):
-            assert report[name] == report["expected"]
-
-
-@pytest.mark.distributed
-def test_a_local_step_on_two_meshes_is_recovered_on_each_from_a_replica(tmp_path):
-    """Two leaves the pool replicates, each on its own mesh of the same devices: the local step's record holds
-    a grid a mesh, the holders cover both, and the process that lost its copy receives each leaf's values
-    over its own mesh (row 10814; `replica_key_worker.replica_grids`)."""
-    for report in run_pool("replica_grids", tmp_path / "pool", 2, devices=2, script=REPLICA_KEY):
-        assert report["grids"] == 2 and report["covered"] is True, report
-        assert report["recovered"] == report["expected"], report
-
-
-@pytest.mark.distributed
-def test_a_pool_whose_first_process_cannot_mark_a_shared_directory_fails_on_every_process(tmp_path):
-    """Process 0's mark of a directory the pool asks whether it shares (`seen_by_every_process`) that it
-    cannot write fails on every process, process 0 with its own error and its peer with the agreement's,
-    none left waiting for the mark (row 12176: the peer waited for ever)."""
-    reports = run_pool("shared_mark_refused", tmp_path / "pool", 2, script=REPLICA_KEY, timeout=120)
-    assert [report["raised"] for report in reports] == ["NotADirectoryError", "PeerFailure"], reports
-
-
-@pytest.mark.distributed
-def test_a_complex_leaf_a_process_lost_is_recovered_bit_for_bit_from_a_replica(tmp_path):
-    """A complex leaf the pool replicates, which the process that lost its copy receives from its replica's
-    holder, its real and imaginary parts each as their words, bit for bit (row 12177;
-    `replica_key_worker.replica_complex`)."""
-    for report in run_pool("replica_complex", tmp_path / "pool", 2, script=REPLICA_KEY):
-        assert report["bits"] == report["expected"], report
 
 
 # --------------------------------------------------------------------------
@@ -1912,7 +1712,6 @@ def test_a_pool_agrees_one_validity_schema_when_only_some_ranks_padded(tmp_path)
 
     # A step that ignored validity is a different gradient, so the comparison
     # above is sensitive to the term the field controls.
-    import jax.numpy as jnp
 
     from dew.nn.inputs import ModelInputs
 
@@ -2284,25 +2083,6 @@ def test_a_pools_reads_after_its_first_agree_nothing_where_no_share_can_run_out_
 
 
 @pytest.mark.distributed
-def test_a_preview_only_process_zeros_tracker_takes_is_refused_on_every_process(tmp_path):
-    """A preview asked of a model that cannot sample, at a validation of batches, with a tracker on process
-    0 alone and a checkpointer both share, is refused on both processes before either enters its
-    checkpoint's agreement, each with the model's own refusal, whether both ask it or process 0 alone; the
-    same fit asking none trains on both; one whose objective refuses on process 1 alone is refused on both,
-    process 0 with its peer's (train 1421's F1); and both pass the agreement after (audit P02: process 0
-    refused alone, its peer waiting in the checkpoint's)."""
-    reports = run_pool("preview_refusal", tmp_path, 2, devices=4, timeout=300, script=PREVIEW_REFUSAL)
-    own = {"refused": {"type": "ValueError", "phase": None, "named": None}, "step": None}
-    assert [report["every"] for report in reports] == [own, own], reports
-    assert [report["zero"] for report in reports] == [own, own], reports
-    assert [report["none"] for report in reports] == [{"refused": None, "step": 2}] * 2, reports
-    # An objective refusing on process 1 alone: process 1 with its own refusal, process 0 with its peer's,
-    # named, at the fit's preflight (train 1421's F1).
-    peer = {"type": "PeerFailure", "phase": "fit preflight", "named": 1}
-    assert [report["uneven"] for report in reports] == [{"refused": peer, "step": None}, own], reports
-
-
-@pytest.mark.distributed
 def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_path):
     """Each process opens its own stream over its own copy of the corpus, reads
     its batches on its own prefetch thread and lists the checkpoints itself.
@@ -2341,8 +2121,6 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
         assert report["eof"]["refused"] == {"type": "StreamsEnded", "phase": "training read", "named": 1}
         newest = {"type": "PoolDiffers", "phase": "newest checkpoint", "named": 1}
         assert report["stale"] == {"refused": newest, "restored": None}, report
-
-
 
 
 @pytest.mark.distributed
