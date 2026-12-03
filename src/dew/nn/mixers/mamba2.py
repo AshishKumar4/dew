@@ -462,8 +462,9 @@ class Mamba2(nn.Module):
             token = self._fused_token(taps, bias, dt, valid, tokens.starts, compute)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training
-        # step, no forks, no decode or admitted rows), its gate a token's own beside its step.
-        plain = not decode and admitted is None and tokens.forks is None
+        # step, no forks, no decode or admitted rows) and no masked row (its readout masked before the norm
+        # reads it, `_gated`'s), its gate a token's own beside its step.
+        plain = not decode and admitted is None and tokens.forks is None and valid is None
         normed, weight = self._in_scan(compute) if plain else (None, None)
 
         def scanned(convolved, *, sides, **given):
@@ -474,7 +475,8 @@ class Mamba2(nn.Module):
         out = held_scan(self, mixed, taps, bias, scanned, state, decode=decode, coordinates=tokens,
                         spec=self.cache_spec(admitted.rows if admitted else batch) if decode else None,
                         state_dtype=wide, conv_dtype=wide, dtype=compute, token=token,
-                        sides=dt if normed is None else (dt, gate), admitted=admitted)
+                        sides=dt if normed is None else (dt, gate), admitted=admitted,
+                        named=normed is None)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
         return self.out_proj((self._gated(out, gate) if normed is None else out).astype(gate.dtype))
@@ -521,7 +523,8 @@ def _ssd(convolved, dt, heads, *, num_heads: int, head_dim: int, n_groups: int,
     if length == 1 and axis is None and forked is None:
         out, final = decoded_ssd(xs, step, A, B, C, D, held, starts)
         if normed is not None:
-            out = output_normed(normed, out, gate, weight, operand, at_least_fp32(operand))
+            # The readout named before its norm reads it (`recurrence_output`), as `_normed` names it.
+            out = output_normed(normed, recurrence_output(out), gate, weight, operand, at_least_fp32(operand))
     else:
         out, final = _chunked(xs, step, A, B, C, D, held, chunk_size, starts=starts, forked=forked,
                               dtype=operand if axis is None else None, normed=normed, gate=gate,
