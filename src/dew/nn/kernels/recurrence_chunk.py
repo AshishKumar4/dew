@@ -2051,8 +2051,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     def product_kernel(product: str, **fused) -> str:  # its epilogue's (`_normed`'s probe) unreported
         return scan_kernel(query, key, value, g, beta, state, starts, chunk_size=chunk_size,
                            max_segments=max_segments, product=product, skip=taken, report=not fused,
-                           wide=False if fused else not narrow, forked=forked, rounded=fast, firsts=firsts,
-                           **fused)
+                           wide=not narrow, forked=forked, rounded=fast, firsts=firsts, **fused)
 
     def run(kernel, query, key, value, g, beta, rate, skip, state, starts, firsts, *walked, **fused):
         carried = None if forked is None else forked.carrying(*walked)
@@ -2064,7 +2063,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
             out, final = template_rule(query, key, value, g, beta, state, starts, firsts,
                                        skip=skip if hooks.skip else None, forked=forked,
                                        max_segments=max_segments, scale=1.0, delta=False,
-                                       wide=False if fused else not narrow, rounded=fast, **fused)
+                                       wide=not narrow, rounded=fast, **fused)
             return (out if fused else out.astype(work)), final  # an epilogue's normed, in `dtype`
         operand = jnp.result_type(query, key, value)
         x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))

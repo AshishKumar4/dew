@@ -116,7 +116,8 @@ def _gated_queries(call: Call, refs: tuple, row, h, scale: float, staged, *, mem
         operands.staged(call, algebra.key_gated(query, decays, scale, memory_scale=memory_scale), tile)
 
 
-def _output_swizzle(call: Call, bv: int, staging: tuple, landing: dict, *, normed: bool = False) -> int:
+def _output_swizzle(call: Call, bv: int, staging: tuple, landing: dict, *,
+                    normed: Normed | None = None) -> int:
     """The swizzle `output_launch` stages its keys at under a decay a head (`Kᵀ` read transposed, each load a
     whole swizzle of its depth, `Family.rhs_fragment_depth`): the widest its key rows fill, and where products
     read their operands from shared memory the memory's value-block rows too, whose consumer thread's
@@ -139,21 +140,29 @@ def _output_swizzle(call: Call, bv: int, staging: tuple, landing: dict, *, norme
     return swizzle
 
 
-def _normed_carried(chunk: int, bv: int, steps: int, normed: bool) -> list:
+def _normed_carried(rows: int, bv: int, steps: int, normed: Normed | None, blocks: int) -> list:
     """An epilogue's carried tiles (`_normed_step`): its rows' sums of squares, a row's vector, and where the
-    row is one value block, the block read back itself."""
-    if not normed:
+    row is one value block, the block read back itself; an emitting one's (`Normed.emits`) a row's vector
+    for each of the chunk's `blocks` blocks of `rows` (`_output_walk`), none read back."""
+    if normed is None:
         return []
-    return [(chunk, 1, jnp.float32), *([f32(chunk, bv)] if steps == 1 else [])]
+    if normed.emits:
+        return [(rows, 1, jnp.float32)] * blocks
+    return [(rows, 1, jnp.float32), *([f32(rows, bv)] if steps == 1 else [])]
 
 
-def _normed_phases(chunk: int, bv: int, normed: bool) -> tuple:
+def _normed_phases(rows: int, bv: int, normed: Normed | None) -> tuple:
     """An epilogue's read (`_normed_read`): a block's read-back row, its gate and its normalized values, with
-    the weight's column vector."""
-    return ([f32(chunk, bv)] * 3 + [(1, bv, jnp.float32)],) if normed else ()
+    the weight's column vector; an emitting one's (`Normed.emits`) its statistic of a block of rows as
+    stored, the block widened beside each side the statistic reads, and no read past the walk."""
+    if normed is None:
+        return ()
+    if normed.emits:
+        return ([f32(rows, bv)] * (1 + len(normed.reads)),)
+    return ([f32(rows, bv)] * 3 + [(1, bv, jnp.float32)],)
 
 
-def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: bool = False) -> Held:
+def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Normed | None = None) -> Held:
     """What `output_launch`'s consumer thread holds. Under a decay a head: a value block's phase, its output's
     fp32 sum (the memory's and the local product's, each its own accumulator where products overlap,
     `Family.products_overlap`), its values and one product's fragments (`product_fragments`); and the first
@@ -181,7 +190,7 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: boo
         # (`_gated_queries`), one block's gating at a time beside them.
         query = held_tile(given, chunk, call.block) if given.parts == 1 else [f32(chunk, call.block)]
         read = (query + [f32(chunk, call.block)] * call.prefix_limbs) * (call.width // call.block - 1)
-        return Held(carried=_normed_carried(chunk, bv, call.value_width // bv, normed),
+        return Held(carried=_normed_carried(chunk, bv, call.value_width // bv, normed, call.pair_blocks),
                     phases=(values, [f32(chunk, call.block)] * (2 + call.prefix_limbs) + read,
                             *_normed_phases(chunk, bv, normed)))
     # Accurate three-part products each take a fresh accumulator (`Issuer.apart`), the memory's output
@@ -232,7 +241,8 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: boo
     # of several, an A100's bf16 output with no delta rule was stated 304 registers at a 32-wide block and
     # 272 at 16 and taken at neither, where ptxas held them at 255 and 238 spilling none (row 6233); its
     # compile certifies what this states (`tuning`'s spill refusal).
-    return Held(carried=prefixes + _normed_carried(rows, bv, call.value_width // bv, normed),
+    steps = call.value_width // bv
+    return Held(carried=prefixes + _normed_carried(rows, bv, steps, normed, call.pair_blocks),
                 phases=(values + products, *(stage + scored for stage in stages),
                         *_normed_phases(rows, bv, normed)))
 
@@ -521,7 +531,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
              else 2 * pair * pair * paired * (width + value_width))
     model = local + 2 * chunk * width * value_width
     staging = _normed_staging(normed, pair, bv, value_width, staging)
-    swizzle = None if call.per_key else _output_swizzle(call, bv, staging, landing, normed=normed is not None)
+    swizzle = None if call.per_key else _output_swizzle(call, bv, staging, landing, normed=normed)
     keys = None if swizzle is None else {f"keys{p}": swizzle for p in range(call.given.parts)}
     # Its kernel named `recurrence_output` as the profiles and the gate know it (`launch_kernel` names a
     # launch for the function its program is defined in, here `output_launch`).
@@ -530,7 +540,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
                          name="recurrence_output", grid_names=("chunks", "heads"), blocks=streamed, stages=1,
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,
-                         held=_output_held(call, bv, swizzle, normed=normed is not None), staging=staging,
+                         held=_output_held(call, bv, swizzle, normed=normed), staging=staging,
                         landing=landing,
                         # Persistent, an epilogue's rows normalized past each tile's walk (`Walk.read`).
                         persistent=True, reduces=held.parts > 1 or normed is not None,

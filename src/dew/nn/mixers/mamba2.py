@@ -84,7 +84,7 @@ from dew.nn.linear import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step, log_index
-from dew.nn.norms import OutputNorm, gated_rows, output_normed, weighted_rows
+from dew.nn.norms import OutputNorm, gated_rows, weighted_rows
 from dew.nn.precision import accurate_exp, at_least_fp32, float32_dot_general, rms_statistics, softplus
 from dew.nn.residuals import Residual, recurrence_output
 
@@ -208,10 +208,15 @@ class MambaRMSNormGated(nn.Module):
     dtype: Dtype | None = None
 
     @nn.compact
+    def weight(self, width: int) -> jax.Array:
+        """The norm's weight over its `width` features, its parameter's one statement (`__call__`'s, and a
+        scan's whose output launch takes the norm, `Mamba2._in_scan`)."""
+        return self.param('weight', nn.initializers.ones, (width,), jnp.float32)
+
     def __call__(self, x, gate):
         dtype = self.dtype if self.dtype is not None else x.dtype
         wide = at_least_fp32(x.dtype)
-        scale = self.param('weight', nn.initializers.ones, (x.shape[-1],), jnp.float32)
+        scale = self.weight(x.shape[-1])
 
         def grouped(value):
             return value.reshape(*value.shape[:-1], self.groups, -1)
@@ -367,7 +372,7 @@ class Mamba2(nn.Module):
         norm = OutputNorm(self.norm_eps, 'silu', read_in=jnp.dtype(compute).name,
                           gate_first=self.norm_order == 'gate_first', rounded=not self.norm_scale_wide,
                           heads=heads)
-        return norm, self.norm.variables['params']['weight'].reshape(self.num_heads, self.head_dim)
+        return norm, self.norm.weight(self.num_heads * self.head_dim).reshape(self.num_heads, self.head_dim)
 
     def _gated(self, out, gate):
         """The scan's output gated by z: through the norm, or, with none, times silu(z) in at least
@@ -462,9 +467,10 @@ class Mamba2(nn.Module):
             token = self._fused_token(taps, bias, dt, valid, tokens.starts, compute)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training
-        # step, no forks, no decode or admitted rows) and no masked row (its readout masked before the norm
+        # step of more than a token, which the chunked scan's output launch takes, no forks, no decode or
+        # admitted rows) and no masked row (its readout masked before the norm
         # reads it, `_gated`'s), its gate a token's own beside its step.
-        plain = not decode and admitted is None and tokens.forks is None and valid is None
+        plain = not decode and length > 1 and admitted is None and tokens.forks is None and valid is None
         normed, weight = self._in_scan(compute) if plain else (None, None)
 
         def scanned(convolved, *, sides, **given):
@@ -521,10 +527,8 @@ def _ssd(convolved, dt, heads, *, num_heads: int, head_dim: int, n_groups: int,
         assert gate is not None and weight is not None, "a scan's norm reads its gate and weight"
         gate = gate.reshape(batch, length, num_heads, head_dim)
     if length == 1 and axis is None and forked is None:
+        assert normed is None, "a token's step has no output launch to take its norm (`Mamba2._in_scan`)"
         out, final = decoded_ssd(xs, step, A, B, C, D, held, starts)
-        if normed is not None:
-            # The readout named before its norm reads it (`recurrence_output`), as `_normed` names it.
-            out = output_normed(normed, recurrence_output(out), gate, weight, operand, at_least_fp32(operand))
     else:
         out, final = _chunked(xs, step, A, B, C, D, held, chunk_size, starts=starts, forked=forked,
                               dtype=operand if axis is None else None, normed=normed, gate=gate,
