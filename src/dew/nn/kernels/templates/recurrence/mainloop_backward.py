@@ -6,6 +6,7 @@ template's (`template.planned`, `template.backward_holds`)."""
 import dataclasses
 import functools
 import math
+import typing
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
@@ -21,7 +22,7 @@ from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, product, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
-from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, prepared
+from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, prepared
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
@@ -152,9 +153,11 @@ def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
     narrowest = options.pop("narrowest", None)
     out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
     # A decay a key dimension's backward (`key_backward.KeyKept`) takes no compensated value products.
-    if not isinstance(kept_, Kept) or not _compensates(kept_.run.call):
+    if not isinstance(kept_, Kept):
         return out
-    run = kept_.run
+    run = typing.cast(_Run, kept_.run)
+    if not _compensates(run.call):
+        return out
     batch, returned = q.shape[0], jnp.dtype(narrowest or jnp.float32)
 
     def valid(x):
