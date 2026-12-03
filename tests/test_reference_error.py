@@ -2108,3 +2108,51 @@ def test_a_tpu_twin_as_written_runs_on_its_host_only_where_the_tpu_lowers_no_tra
         assert twin(np.ones((3,), np.float32), scale=np.float32(2)) == "the TPU's"
         assert twin(np.zeros((3,), np.float32), scale=np.float32(3)) == "the TPU's"
         assert len(twin._compiled) == 1
+
+
+def labelled_reference(scale: float, label: str):
+    """A label's reference, built again for it as a site's loop over a form or a family builds one: a closure
+    of `scale` and of nothing `label` names."""
+    def reference(x):
+        return jnp.tanh(x) * scale
+    return jax.jit(reference)
+
+
+def test_a_reference_a_site_builds_again_for_each_label_compiles_once():
+    """A site that loops a form or a family over one reference builds the reference again for each label, a
+    closure equal in identity to the last (`dew._stated.stated`: its code and what it reads); the gate traces,
+    lowers and compiles it, its truth and its twin once for all of them (`arm_arithmetic.shared`), where each
+    label traced and lowered them and read them back from the cache again (the attention hook site's map task:
+    30 of its 40 reference compiles, 39% of the HLO it lowered). A reference that reads what sets two labels
+    apart (its scale here, a hook or a direction at a site) compiles for each."""
+    from jax._src import dispatch, monitoring
+
+    traced: list[str] = []
+
+    def listen(event: str, seconds: float, **kwargs) -> None:
+        # A trace JAX runs where its caches hold none of the function's (a lowering of one it traced is
+        # served from its lowering cache).
+        if event == dispatch.JAXPR_TRACE_EVENT and "reference" in str(kwargs.get("fun_name")):
+            traced.append(str(kwargs.get("fun_name")))
+
+    def draw(seed):
+        return (np.random.default_rng([0x5EED, seed]).standard_normal(32).astype(np.float32),)
+
+    def ours(x):
+        return jnp.tanh(x) * 2.0
+
+    def ours_thrice(x):
+        return jnp.tanh(x) * 3.0
+
+    counts = []
+    monitoring.register_event_duration_secs_listener(listen)
+    try:
+        for label, (arm, scale) in {"default": (ours, 2.0), "accurate": (ours, 2.0),
+                                    "thrice": (ours_thrice, 3.0)}.items():
+            before = len(traced)
+            assert_as_exact(arm, labelled_reference(scale, label), draw, f"a labelled reference, {label}",
+                            seeds=8)
+            counts.append(len(traced) - before)
+    finally:
+        monitoring.unregister_event_duration_listener(listen)
+    assert counts[0] > 0 and counts[1] == 0 and counts[2] > 0, counts
