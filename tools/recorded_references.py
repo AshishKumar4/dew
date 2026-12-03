@@ -40,10 +40,10 @@ from dew.parity import (
     RecordedLeaf,
     example_mse,
     example_worst,
-    heavy_masks,
     leaf_summaries,
     log_errors,
     log_mean_square,
+    modelled_heavy_masks,
     recorded_kinds,
     rows_summary,
     seeds_resolving,
@@ -398,11 +398,17 @@ def _scales(held: _Records, record, scale: Callable) -> Callable[[int], dict[str
 def _weighed(label: str, records, scaled) -> dict[str, np.ndarray]:
     """The reference's side of a summarized recording's weighed check, over `records`, its draws from the
     first, each (inputs, reference, truth), their rounding scales `scaled(seed)`: each leaf's heavy
-    elements over those draws (`heavy_masks`, as the test's own classing reads them of a reference it
-    can run), `<label>.heavy.<leaf>` where a leaf has any; and the reference's weighed evidence a draw
-    (`Conditioning.recorded_evidence`), kept as a recording's evidence is (`_evidence`) under
-    `<label>.weighed`, its leaves the classes' paths and its truths their zeros."""
-    heavy = heavy_masks((reference, truth) for _, reference, truth in records)
+    elements over those draws, classed by those scales as the test's own weighing classes a reference it
+    can run (`parity.modelled_heavy_masks`, row 15168: classed by the reference's measured errors, a
+    recording changed the check), `<label>.heavy.<leaf>` where a leaf has any; and the reference's
+    weighed evidence a draw (`Conditioning.recorded_evidence`), kept as a recording's evidence is
+    (`_evidence`) under `<label>.weighed`, its leaves the classes' paths and its truths their zeros. A
+    recording's stored masks read as they were written, however they were classed."""
+    # A truth's leaves in their tree's order, the masks' and the scales' by name (`heavy_masks`, `_scales`).
+    names = [jax.tree_util.keystr(path, simple=True, separator="/")
+             for path, _ in jax.tree_util.tree_leaves_with_path(records[0][2])]
+    heavy = modelled_heavy_masks((truth, [scaled(seed).get(name) for name in names])
+                                 for seed, (_, _, truth) in enumerate(records))
     conditioning = Conditioning(lambda inputs, seed: scaled(seed), heavy)
 
     def evidence():
@@ -412,9 +418,6 @@ def _weighed(label: str, records, scaled) -> dict[str, np.ndarray]:
 
     nested = f"{label}.weighed"
     result = _kept(nested, _evidence(nested, range(len(records)), evidence()), len(records))
-    # A truth's leaves in their tree's order, the masks' (`heavy_masks`).
-    names = [jax.tree_util.keystr(path, simple=True, separator="/")
-             for path, _ in jax.tree_util.tree_leaves_with_path(records[0][2])]
     result.update({f"{label}.heavy.{name}": mask for name, mask in zip(names, heavy, strict=True)
                    if mask is not None})
     return result

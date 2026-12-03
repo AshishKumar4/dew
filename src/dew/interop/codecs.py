@@ -1773,13 +1773,15 @@ def _modelopt_as_nvfp4(tensors: Mapping[str, Stored], name: str, *, method: str 
     it): its U8 pairs `[out, in / 2]` as E2M1 nibbles `[in, out]`, its scales `[out, in / 16]` as
     `[in / 16, out]`, its global scale the tensor's, decoding to the stored `[out, in]`; for a load that
     reads no values (`weights=False`), their shapes and dtypes (`jax.ShapeDtypeStruct`), so it holds the tree
-    a load of values holds. Dense for an FP8 or NVFP4 weight, whose stored input scale its product quantizes
-    its input under (`dew.interop.quantized_loads.input_quantization`). An expert's (`experts.<k>.` in its
-    name) is its own matrix under its own tensor scale, which a load stacks with its stack's other members
-    into one bank, each member's tensor scale its own (`quantized_loads.with_banks`, row 11674)."""
+    a load of values holds. A W4A4 NVFP4 weight's (`NVFP4`) are stored as a W4A16 weight's; its stored input
+    scale stays its layer's input quantization (`dew.interop.quantized_loads.input_quantization`), its input
+    quantized and dequantized before the packed product reads it (row 11674). Dense for an FP8 weight,
+    whose codes its product multiplies. An expert's (`experts.<k>.` in its name) is its own matrix under its
+    own tensor scale, which a load stacks with its stack's other members into one bank, each member's
+    tensor scale its own (`quantized_loads.with_banks`, row 11674)."""
     algo = _modelopt_algo(name, method, layers)
-    if algo != 'W4A16_NVFP4':
-        return f"it is stored as {algo}, whose product quantizes its input"
+    if algo not in ('W4A16_NVFP4', 'NVFP4'):
+        return f"it is stored as {algo}, whose product multiplies its FP8 codes"
     from dew.nn.kernels.formats import unstaged
 
     stored = (unread.held(tensors[part]) for part in (name, *_modelopt_layer_parts(name, 'W4A16_NVFP4')))

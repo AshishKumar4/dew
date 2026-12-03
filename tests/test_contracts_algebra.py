@@ -2,6 +2,8 @@
 contracts): every order finite wherever its float64 truth is a normal float32 and its plain float32 formula is
 finite."""
 
+import dataclasses
+import functools
 import types
 
 import jax
@@ -145,6 +147,128 @@ def test_the_convex_mean_holds_every_order(taken):
         direction = (along[0] * scale, along[1] * scale, along[2])
         assert_contract(_merged, primals, direction, cotangent, f"the convex mean {edge}", plain_fn=_plain,
                         taking=ORDER_SETS[taken])
+
+
+def _declared_tangents() -> list[str]:
+    """Every derived tangent's declaration (`dew.algebra.tangent_cases`), by name."""
+    from dew.algebra import generate, tangent_cases
+
+    return [qualified.rsplit(".", 1)[1] for qualified in generate.DECLARATIONS
+            if qualified.rsplit(".", 1)[0] == tangent_cases.__name__]
+
+
+@pytest.mark.parametrize("name", _declared_tangents())
+def test_every_derived_tangent_holds_every_order(name):
+    """Each tangent the engine derived (`dew.algebra.tangents.derived`, its generated form), bound to its
+    declaration's meaning over a leading axis of its own (a site's batch, which the binder maps the form
+    over) at extents of no case: every order, forward and reverse, finite wherever its float64 run is a
+    normal float32 and the meaning's own JAX derivatives are, at each edge (`EDGES`)."""
+    from dew.algebra import generate, tangent_cases, tangents
+
+    form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
+    assert isinstance(form, generate.TangentForm)
+    (primals,) = [case for case in form.cases.operands
+                  if all(p.dtype == jnp.float32 for p in case) and len(case[0].shape) <= 3][-1:]
+    shapes = [(3, 5, *(extent + 1 for extent in primal.shape[1:])) for primal in primals]
+    meaning = jax.vmap(form.meaning)
+    reduced = None if form.layout == "elementwise" else (lambda: tuple(range(2, len(shapes[0]))))
+    bound = tangents.derived(meaning, name, layout=form.layout, axes=reduced)
+    drawn = normal_draw(6201, *shapes)
+    along = normal_draw(6202, *shapes)
+    (cotangent,) = normal_draw(6203, jax.eval_shape(meaning, *drawn).shape)
+    for edge, scale in EDGES.items():
+        assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
+                        f"the derived {name} {edge}", plain_fn=meaning)
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_a_base_two_exponentials_derived_tangent_is_finite_where_its_value_times_ln2_is(forms):
+    """Row 15212: Dew's own `2^x` (`precision._exp`, a device whose exp is not accurate)'s derived tangent at
+    x = 127.75 and a direction of 1.4 (about 2.78e38, finite in float32), where the direction times the value
+    (about 4.1e38) is not: its coefficient `2^x ln 2` formed before the direction multiplies it
+    (`tangents.derivative`'s `coefficients`). JAX's own rule, `ln 2 (g ans)`, is infinite there."""
+    from dew.nn import precision
+    from dew.nn.kernels import generation
+
+    x, d, base2 = jnp.float32(127.75), jnp.float32(1.4), True
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
+        _, tangent = jax.jvp(functools.partial(precision._exp, base2), (x,), (d,))
+    assert np.isfinite(float(tangent)) and float(tangent) > 2.0 ** 127
+    assert not np.isfinite(float(jax.jvp(jnp.exp2, (x,), (d,))[1]))
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_an_exact_gelus_tangent_keeps_a_least_normal_direction_on_an_ftz_target(forms):
+    """Row 15213: exact GELU's tangent at x = 1 along float32's least normal, about 1.0833 times it, as an FTZ
+    target computes it (each subnormal intermediate flushed, `generate._flushing`): the same bits as without
+    flushing, a normal number: the derived form takes the direction after its coefficient, so no halved
+    direction flushes to zero."""
+    from dew.algebra import generate
+    from dew.nn import activations
+    from dew.nn.kernels import generation
+
+    tiny = float(jnp.finfo(jnp.float32).tiny)
+    x, d = jnp.ones((8,), jnp.float32), jnp.full((8,), tiny, jnp.float32)
+    def tangent(x, d):
+        return jax.jvp(activations.exact_gelu, (x,), (d,))[1]
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
+        flushed, kept = generate._flushing(tangent)(x, d), tangent(x, d)
+    assert (np.asarray(kept) > tiny).all()
+    np.testing.assert_array_equal(np.asarray(flushed), np.asarray(kept))
+
+
+def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
+    """A derived tangent's form on an operand an explicit mesh splits (softplus's, whose form selects
+    between its operand and a broadcast zero, `printed.formed`'s `borrow_placement`): its forward and
+    reverse derivatives the same bits as unplaced."""
+    from dew.nn import precision
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    x = jnp.linspace(-4.0, 4.0, 8)
+
+    def derivatives(x):
+        _, tangent = jax.jvp(precision.softplus, (x,), (jnp.ones_like(x),))
+        return tangent, jax.grad(lambda x: precision.softplus(x).sum())(x)
+
+    unplaced = jax.jit(derivatives)(x)
+    with jax.set_mesh(mesh):
+        placed = jax.jit(derivatives)(jax.device_put(x, jax.NamedSharding(mesh, jax.P("data"))))
+    for mine, other in zip(placed, unplaced, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn])
+def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype):
+    """A derived tangent of a float its forms are not generated for (`tangent_cases.FLOATS`): worked in
+    float32 and rounded once, as its value is, the float32 tangent of the same widened operands rounded."""
+    from dew.nn import precision
+
+    x = jnp.linspace(-6.0, 6.0, 64).astype(dtype)
+    d = jnp.linspace(1.0, -1.0, 64).astype(dtype)
+    _, narrow = jax.jvp(precision.softplus, (x,), (d,))
+    _, wide = jax.jvp(precision.softplus, (x.astype(jnp.float32),), (d.astype(jnp.float32),))
+    assert narrow.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(narrow.astype(jnp.float32)),
+                                  np.asarray(wide.astype(dtype).astype(jnp.float32)))
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_a_float64_derived_tangent_is_its_truth_by_policy(forms):
+    """A float64 derived tangent is the truth's own (`tangent_meanings`), by policy as the kernels' slope is
+    (`precision.logistic_and_slope`): the logistic's at 40 under the accurate forms `s(40) s(-40)`, about
+    4.25e-18, and under the fast ones `s (1 - s)`, which rounds it to zero."""
+    from dew.nn import activations, precision
+    from dew.nn.kernels import generation
+
+    with (jax.enable_x64(new_val=True),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
+        x = jnp.float64(40.0)
+        slope = jax.grad(activations.logistic)(x)
+        _, kernels = precision.logistic_and_slope(x)
+    np.testing.assert_array_equal(np.asarray(slope), np.asarray(kernels))
+    assert (float(slope) > 0) == (forms == "accurate")
 
 
 def test_a_decayed_pair_holds_its_derivatives():
