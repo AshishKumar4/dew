@@ -294,16 +294,19 @@ def _loglinear_parts(shape: Shape, given: dict) -> tuple:
 
 def _lightning_parts(shape: Shape, given: dict) -> tuple:
     """A lightning shape's (`_ssd_parts`'s): no kernel of its own beside the template's, fla's port taking no
-    form without the delta rule."""
+    form without the delta rule. Its decay a constant of the call, as the layer's slopes are
+    (`dew.nn.mixers.lightning`) and fla's `g_gamma`: no gradient reaches it (differentiated, the template's
+    arm formed a decay gradient fla's never does)."""
     import jax.numpy as jnp
 
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
     from dew.nn.mixers.lightning import LIGHTNING
 
-    inputs = (*(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v')), given['g'])
+    inputs = tuple(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v'))
+    decay = given['g']
 
-    def template(q, k, v, g):
-        return chunk(LIGHTNING, Chunk(q, k, v, log_decay=g), chunk_size=shape.chunk)
+    def template(q, k, v):
+        return chunk(LIGHTNING, Chunk(q, k, v, log_decay=decay), chunk_size=shape.chunk)
 
     return inputs, template, {}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
 

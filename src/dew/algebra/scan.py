@@ -528,9 +528,9 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
     float64.
 
     A walk's own hooks (`walked`, `(before, after, carried)`) take part in the tokens' steps:
-    `before(t, h, carried)` the state token `t` enters and the walk's own values (a forked walk's document
-    taking its memory up from its table), `after(t, h, carried)` its values after the token (a document
-    leaving its memory in a slot); then `(outputs, h, carried)`."""
+    The before hook supplies the entering state, token operands and walk-owned carry in compatible
+    coordinates; the after hook emits an output and updates the walk-owned carry (for example, storing a
+    document's memory). The result is `(outputs, h, carried)`."""
     if declaration.readout_stride > 1:
         return _replayed_strided(declaration, names, affine, chunk, h, walked)
     along, every = _walked_tokens(declaration, chunk)
@@ -591,9 +591,10 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
         # A document's memory taken up at its first token, which begins a group (a position's ranks, a
         # group, are one document's), so its group's state is that memory (`token`'s `apart`).
         ((h, apart, index), own), (t, step) = state, step
-        h, own = before(t, h, own)
+        h, step, own = before(t, h, step, own)
         (h, apart, index), output = token((h.astype(carried), apart, index), step)
-        return ((h, apart, index), after(t, h, own)), output
+        output, own = after(t, h, output, own)
+        return ((h, apart, index), own), output
 
     ((h, _, _), own), outputs = lax.scan(hooked, ((h, h, 0), own), (jnp.arange(count), along))
     return outputs, h, own
@@ -690,16 +691,18 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
         base = row * stride
 
         def hooked_sub(inner, step):
-            ih, iown = before(step[0], inner[0], inner[1])
-            ih, _ = advance(ih.astype(carried), step[1])
-            return (ih, after(step[0], ih, iown)), None
+            ih, sub, iown = before(step[0], inner[0], step[1], inner[1])
+            ih, _ = advance(ih.astype(carried), sub)
+            _, iown = after(step[0], ih, None, iown)
+            return (ih, iown), None
 
         (h, own), _ = lax.scan(hooked_sub, (h, own),
                                (base + jnp.arange(stride - 1), jax.tree.map(lambda x: x[:-1], substeps)))
         last = base + stride - 1
-        h, own = before(last, h, own)
-        h, output = advance(h.astype(carried), jax.tree.map(lambda x: x[-1], substeps), readout_step)
-        return (h, after(last, h, own)), output
+        h, sub, own = before(last, h, jax.tree.map(lambda x: x[-1], substeps), own)
+        h, output = advance(h.astype(carried), sub, readout_step)
+        output, own = after(last, h, output, own)
+        return (h, own), output
 
     (h, own), outputs = lax.scan(hooked_group, (h, own), (jnp.arange(readouts), grouped, readout_only))
     return outputs, h, own
