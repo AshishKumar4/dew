@@ -9,7 +9,7 @@ import optax
 import pytest
 from flax import linen as nn
 from model_support import attending, decoder
-from serving_support import assert_same_draws, assert_same_generation
+from serving_support import assert_same_draws
 
 from dew.data.dataset import Loader
 from dew.inference import BlockGeneration, TextGeneration

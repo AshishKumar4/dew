@@ -6,11 +6,18 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
+import types
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from fla_gdn_support import KernelCase
+from generation_support import lowers
+from kernel_compile import compile_mosaic_kernels
+from low_precision_support import StageRef, decoded_weight_dot
+from reference_error import assert_as_exact
 
 from dew.nn import precision
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul
@@ -1076,3 +1083,116 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
         grad = jax.jit(jax.shard_map(each_device, mesh=mesh, in_specs=specs, out_specs=PartitionSpec(),
                                      check_vma=True))(rows, cotangent, scale, local)
     np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
+
+
+def test_a_packed_products_rescue_keeps_a_subnormal_remainder():
+    """Codes +1, -1 and +1 at a scale of 4 under cotangents 2**126, 2**126 and 2**-149: the first two
+    cancel past fp32's largest and the remainder, 2**-147, is subnormal; the rescue rounds it in integers,
+    so a process whose float32 arithmetic flushes subnormals still returns it (rows 1464, 12403)."""
+    codes = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0).at[0, 2].set(1.0)
+    weights = dataclasses.replace(formats.TernaryWeights.of(codes, scale=jnp.float32(1.0)),
+                                  scale=jnp.float32(4.0))
+    _, pull = jax.vjp(lambda x: gemm.ternary_weight_product(x, weights, quantize_activations=False,
+                                                            out_dtype=jnp.float32),
+                      jnp.zeros((16, 256), jnp.float32))
+    cotangent = jnp.zeros((16, 64), jnp.float32).at[0, :3].set(
+        jnp.asarray([2.0 ** 126, 2.0 ** 126, 2.0 ** -149], jnp.float32))
+    (d_rows,) = pull(cotangent)
+    want = np.zeros((16, 256), np.float32)
+    want[0, 0] = np.float32(2.0 ** -147)
+    np.testing.assert_array_equal(np.asarray(d_rows).view(np.uint32), want.view(np.uint32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_packed_products_rescue_is_exact_within_a_row_and_across_replicas():
+    """A ternary product's rescue sums its products exactly before one rounding (rows 12392, 12403): within
+    one row, codes +1, -1, +1 under cotangents 2**39, 2**39, 2**-1 at a scale of 2**126 leave 2**125 of
+    2**165 - 2**165 + 2**125; across two replicas of a checked `shard_map` (the rows and codes +1, -1 every
+    device's, each its own scale and cotangent), 2**126 under 4, 4 beside 2**100 under 1, 0 leaves 2**100,
+    and 2**126 under 4, 2**-26 beside 2**100 under -2**28, 0 leaves -2**100."""
+    rows = jnp.zeros((16, 256), jnp.float32).at[0, 0].set(1.0)
+    three = jnp.zeros((256, 32), jnp.float32).at[0, :3].set(jnp.asarray([1.0, -1.0, 1.0]))
+    within = dataclasses.replace(formats.TernaryWeights.of(three, scale=jnp.float32(1.0)),
+                                 scale=jnp.float32(2.0 ** 126))
+    product = functools.partial(gemm.ternary_weight_product, weights=within, quantize_activations=False,
+                                out_dtype=jnp.float32)
+    cotangent = jnp.zeros((16, 32), jnp.float32).at[0, :3].set(jnp.asarray([2.0 ** 39, 2.0 ** 39, 0.5]))
+    (d_rows,) = jax.vjp(product, rows)[1](cotangent)
+    want = np.zeros((16, 256), np.float32)
+    want[0, 0] = 2.0 ** 125
+    np.testing.assert_array_equal(np.asarray(d_rows), want)
+
+    codes = jnp.zeros((256, 32), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0)
+    weights = formats.TernaryWeights.of(codes, scale=jnp.float32(1.0))
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
+    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
+
+    def each_device(x, scale, dy):
+        scaled = dataclasses.replace(weights, scale=scale[0])
+        replica = functools.partial(gemm.ternary_weight_product, weights=scaled, quantize_activations=False,
+                                    out_dtype=jnp.float32)
+        return jax.vjp(replica, x)[1](dy)[0]
+
+    mapped = jax.jit(jax.shard_map(each_device, mesh=mesh, in_specs=(whole, data, data), out_specs=whole,
+                                   check_vma=True))
+    scales = jnp.asarray([2.0 ** 126, 2.0 ** 100], jnp.float32)
+    for first, second, expected in (((4.0, 4.0), (1.0, 0.0), 2.0 ** 100),
+                                    ((4.0, 2.0 ** -26), (-(2.0 ** 28), 0.0), -(2.0 ** 100))):
+        dy = jnp.zeros((32, 32), jnp.float32).at[0, :2].set(jnp.asarray(first)).at[16, :2].set(
+            jnp.asarray(second))
+        want = np.zeros((16, 256), np.float32)
+        want[0, 0] = expected
+        np.testing.assert_array_equal(np.asarray(mapped(rows, scales, dy)), want)
+
+
+@pytest.mark.parametrize("use_bias", [False, True], ids=["no bias", "bias"])
+def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use_bias):
+    """A Dense layer whose `quantization` collection holds a packed BitNet b1.58 kernel
+    (`formats.TernaryWeights`, a checkpoint's weight served as its codes, row 1464) holds no kernel parameter
+    and computes BitNet's product of it plus its bias, rounded once to its dtype, bitwise: its inputs
+    quantized a token at a time to int8, times the unpacked {-1, 0, 1} codes, summed exactly, then the
+    scales; its scale frozen (no cotangent), its inputs' straight through."""
+    from dew.nn.dense import QUANTIZATION, Dense
+
+    rng = np.random.default_rng(1464)
+    codes = rng.integers(-127, 128, size=(16, 256)).astype(np.float32)
+    codes[:, 0] = 127
+    values = codes * 2.0 ** -7
+    # One entry off the int8 grid (2^-9 beside a peak of 127 * 2^-7): its code is zero, which an
+    # unquantized product would not read.
+    values[0, 1] = 2.0 ** -9
+    codes[0, 1] = 0
+    x = jnp.asarray(values.reshape(2, 8, 256), jnp.bfloat16)
+    weights = formats.TernaryWeights.of(jnp.asarray(rng.standard_normal((256, 64)), jnp.float32), scale=0.5)
+    bias = jnp.asarray(rng.standard_normal((64,)) * 4, jnp.float32).astype(jnp.bfloat16).astype(jnp.float32)
+    layer = Dense(64, dtype=jnp.bfloat16, use_bias=use_bias)
+
+    def run(x, weights):
+        variables = {QUANTIZATION: {"kernel": weights}, **({"params": {"bias": bias}} if use_bias else {})}
+        return layer.apply(variables, x)
+
+    out = jax.jit(run)(x, weights)
+    # BitNet's arithmetic written out (as `test_a_ternary_weight_product_quantizes_its_activations_as_...`):
+    # each row's largest is 127 * 2^-7, so its int8 codes are `codes`; their exact products with the
+    # unpacked codes, then the row's largest over 127 and the matrix's scale.
+    exact = jax.lax.dot(jnp.asarray(codes, jnp.bfloat16), weights.unscaled(jnp.bfloat16),
+                        preferred_element_type=jnp.float32)
+    summed = precision.twice_scaled(precision.divided(exact, jnp.float32(127.0)),
+                                    jnp.full((16, 1), 127 * 2.0 ** -7, jnp.float32), jnp.float32(0.5))
+    expected = (summed + (bias if use_bias else 0)).astype(jnp.bfloat16).reshape(2, 8, 64)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(expected))
+    _, pull = jax.vjp(run, x, weights)
+    d_x, d_weights = pull(jnp.ones((2, 8, 64), jnp.bfloat16))
+    assert not np.any(np.asarray(d_weights.scale)) and np.any(np.asarray(d_x, np.float32))
+
+
+def test_a_dense_layer_of_no_depth_serves_its_packed_ternary_kernel():
+    """A Dense layer over inputs of no width and a packed ternary kernel of no depth (`[0, 64]`) is its
+    bias: the empty contraction's zeros (row 1464's review: its rows inferred from no width failed)."""
+    from dew.nn.dense import QUANTIZATION, Dense
+
+    weights = formats.TernaryWeights.of(jnp.zeros((0, 64), jnp.float32))
+    bias = jnp.arange(64, dtype=jnp.float32)
+    out = Dense(64, dtype=jnp.float32).apply({QUANTIZATION: {"kernel": weights}, "params": {"bias": bias}},
+                                             jnp.zeros((2, 3, 0), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(out), np.broadcast_to(np.asarray(bias), (2, 3, 64)))
