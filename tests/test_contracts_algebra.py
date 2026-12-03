@@ -158,20 +158,24 @@ def _declared_tangents() -> list[str]:
 @pytest.mark.parametrize("name", _declared_tangents())
 def test_every_derived_tangent_holds_every_order(name):
     """Each tangent the engine derived (`dew.algebra.tangents.derived`, its generated form), bound to its
-    declaration's meaning: every order, forward and reverse, finite wherever its float64 run is a normal
-    float32 and the meaning's own JAX derivatives are, at each edge (`EDGES`), at its declaration's float32
-    case's shape."""
+    declaration's meaning over a leading axis of its own (a site's batch, which the binder maps the form
+    over) at extents of no case: every order, forward and reverse, finite wherever its float64 run is a
+    normal float32 and the meaning's own JAX derivatives are, at each edge (`EDGES`)."""
     from dew.algebra import generate, tangent_cases, tangents
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
-    (primals,) = [case for case in form.cases.operands if all(p.dtype == jnp.float32 for p in case)]
-    bound = tangents.derived(form.meaning, name, layout=form.layout)
-    drawn = normal_draw(6201, *(primal.shape for primal in primals))
-    along = normal_draw(6202, *(primal.shape for primal in primals))
-    (cotangent,) = normal_draw(6203, jax.eval_shape(form.meaning, *primals).shape)
+    (primals,) = [case for case in form.cases.operands
+                  if all(p.dtype == jnp.float32 for p in case) and len(case[0].shape) <= 3][-1:]
+    shapes = [(3, 5, *(extent + 1 for extent in primal.shape[1:])) for primal in primals]
+    meaning = jax.vmap(form.meaning)
+    reduced = None if form.layout == "elementwise" else (lambda: tuple(range(2, len(shapes[0]))))
+    bound = tangents.derived(meaning, name, layout=form.layout, axes=reduced)
+    drawn = normal_draw(6201, *shapes)
+    along = normal_draw(6202, *shapes)
+    (cotangent,) = normal_draw(6203, jax.eval_shape(meaning, *drawn).shape)
     for edge, scale in EDGES.items():
         assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
-                        f"the derived {name} {edge}", plain_fn=form.meaning)
+                        f"the derived {name} {edge}", plain_fn=meaning)
 
 
 def test_a_decayed_pair_holds_its_derivatives():

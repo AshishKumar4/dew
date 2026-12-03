@@ -42,8 +42,8 @@ class Forms:
 
 
 def dtypes_of(operands: Sequence) -> tuple:
-    """A shape-general form's key: its operands' dtypes, by name."""
-    return tuple(jnp.dtype(value.dtype).name for value in operands)
+    """A shape-general form's key: its operands' dtypes, by name, each with its rank (`float32[2]`)."""
+    return tuple(f"{jnp.dtype(value.dtype).name}[{len(value.shape)}]" for value in operands)
 
 
 def _key(forms: Forms, operands: Sequence) -> tuple:

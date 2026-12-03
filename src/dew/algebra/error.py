@@ -42,6 +42,10 @@ class Candidate:
     tells one proposed program from another; None where no plain call writes it."""
 
 
+class OutOfRange(ValueError):
+    """No candidate `choose` proposed is in range (its `in_range`)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Choice:
     """The candidate chosen and every candidate proposed."""
@@ -109,7 +113,7 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
         proposed_all = tuple(candidates)
         candidates = [candidate for candidate in candidates if in_range(candidate.function)]
         if not candidates:
-            raise ValueError("no candidate is finite wherever its truth is: the engine holds no rule "
+            raise OutOfRange("no candidate is finite wherever its truth is: the engine holds no rule "
                              f"reaching a form in range (proposed {[found.name for found in proposed_all]})")
         if written not in candidates:
             written = candidates[0]
