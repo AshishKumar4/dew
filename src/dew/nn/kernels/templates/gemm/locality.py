@@ -390,8 +390,18 @@ def tile_callable(hook) -> bool:
     if isinstance(hook, tuning.Prepared):
         hook = hook.source
     if isinstance(hook, functools.partial) and hook.func is _unsqueezed:
-        return _program(hook.args[0]) is not None
-    return _program(hook) is not None or _declared_local(hook)
+        hook = hook.args[0]
+        return _restricts(hook)
+    return _restricts(hook) or _declared_local(hook)
+
+
+def _restricts(hook) -> bool:
+    """Whether `hook` is Dew's restriction of a whole program to a fragment (`_program`): a cell of rows that
+    computes it, never a whole program handed off (`RowProgram.cell` None), which is called only whole."""
+    rule = _program(hook)
+    if isinstance(rule, RowProgram):
+        return rule.cell is not None
+    return rule is not None
 
 
 def _declared_local(hook) -> bool:
@@ -663,16 +673,30 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
     before = bind('prologue', ba['tokens'].shape[-1], ba['tokens'].dtype, 1, 1)
-    after = hooks.epilogue
+    after, handed = hooks.epilogue, hooks.handed
     if after is not None and (bool(ba.get('dense')) if epilogue is None else epilogue):
         width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1]
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
         after = bind('epilogue', width, jnp.float32, hooks.accumulators, unit)
+        if not ba.get('dense') and not _restricts_whole(after):
+            # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
+            after, handed = None, hooks.epilogue
     return dataclasses.replace(
-        hooks, prologue=before, epilogue=after, prologue_broadcast=() if before is not hooks.prologue
-        else hooks.prologue_broadcast, epilogue_broadcast=() if after is not hooks.epilogue
-        else hooks.epilogue_broadcast)
+        hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
+        if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
+        if after is not hooks.epilogue else hooks.epilogue_broadcast)
+
+
+def _restricts_whole(epilogue) -> bool:
+    """Whether a grouped epilogue as bound (`bound`) computes each fragment of its output: a declared hook
+    or a restriction with a cell (`RowProgram.cell`), a quantizer's by its activation's."""
+    from .quantized import QuantizedRows
+
+    rule = _program(epilogue)
+    if isinstance(rule, QuantizedRows):
+        rule = rule.activation
+    return not isinstance(rule, RowProgram) or rule.cell is not None
 
 
 def epilogue_restriction(ba):
@@ -680,13 +704,8 @@ def epilogue_restriction(ba):
     fragment; a hook its maker declares local as it is; a quantizer's block reader where its activation
     restricts), None where no fragment computes it (`grouped_matmul._output_launch` then hands the call
     to XLA's whole-output program)."""
-    from .quantized import QuantizedRows
-
-    epilogue = bound(ba.arguments['hooks'], ba.arguments, epilogue=True).epilogue
-    rule = _program(epilogue)
-    if isinstance(rule, QuantizedRows):
-        rule = rule.activation
-    return epilogue if not isinstance(rule, RowProgram) or rule.cell is not None else None
+    held = bound(ba.arguments['hooks'], ba.arguments, epilogue=True)
+    return None if held.handed is not None else held.epilogue
 
 
 def effective_hooks(ba):

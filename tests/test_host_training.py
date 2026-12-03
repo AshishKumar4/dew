@@ -1867,8 +1867,9 @@ def test_a_ramped_fit_plans_and_compiles_its_first_step_once():
     reads, so that compile takes the plan, traced and compiled once, where it planned it again, tracing its
     step a second time (row 8671; the executable the first plan held spared its compile)."""
     from dew.data.compile import compile
-    from dew.data.dataset import Ramp, ramped
+    from dew.data.dataset import Ramp
     from dew.data.pipeline import Pipeline
+    from dew.data.ramp import ramped
     from dew.telemetry.compiles import Compiles
     from dew.training.ahead import stand_in_gpus
     from dew.training.memory import host_memory_stated
@@ -1893,8 +1894,9 @@ def test_a_ramped_fits_streamed_step_is_priced_over_its_first_stage_read_whole()
     prices it, not at the split the trainer was given; and a later fit of the trainer, its batch not
     ramped, reads it in that split again (row 8671's review)."""
     from dew.data.compile import compile
-    from dew.data.dataset import Ramp, ramped
+    from dew.data.dataset import Ramp
     from dew.data.pipeline import Pipeline
+    from dew.data.ramp import ramped
     from dew.training.ahead import stand_in_gpus
     from dew.training.memory import host_memory_stated
 

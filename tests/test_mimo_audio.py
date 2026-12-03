@@ -26,9 +26,10 @@ from reference_error import as_given, assert_as_exact, assert_rounds_where_the_r
 from tool_support import run_from
 
 from dew.interop.towers.mimo_audio import (
+    _TOKENIZER_ENCODER,
+    MIMO_AUDIO,
     tokenizer_mel,
     translate_mimo_audio_config,
-    translate_mimo_audio_weights,
 )
 from dew.nn.mimo_audio import AudioTokenizerEncoder, MiMoAudioCodeEncoder, MiMoAudioTokenizer, batch_longest
 from dew.nn.norms import RMSNorm
@@ -38,15 +39,19 @@ from dew.registry import towers
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hf" / "mimo-audio-tiny"
 
 
+def bundled(refs: dict) -> dict:
+    """The fixture's tokenizer and encoder tensors under a MiMo bundle's names (`MIMO_AUDIO`'s roots): the
+    tokenizer's in its directory's encoder, the audio encoder's and speech embeddings' as recorded."""
+    return {(_TOKENIZER_ENCODER + name.removeprefix("tokenizer/") if name.startswith("tokenizer/")
+             else name.removeprefix("encoder/")): value
+            for name, value in refs.items() if name.startswith(("tokenizer/", "encoder/"))}
+
+
 def load():
     config = json.loads((FIXTURE / "config.json").read_text())
     refs = ieee_fixture(FIXTURE / "model.npz")
-    tokenizer = {name.removeprefix("tokenizer/"): value for name, value in refs.items()
-                 if name.startswith("tokenizer/")}
-    encoder = {name.removeprefix("encoder/").removeprefix("audio_encoder."): value
-               for name, value in refs.items() if name.startswith("encoder/")}
     record = translate_mimo_audio_config(config["audio_config"], config["tokenizer"])
-    return towers.from_record(record), translate_mimo_audio_weights(tokenizer, encoder), refs
+    return towers.from_record(record), MIMO_AUDIO.variables(bundled(refs), "float32")[0], refs
 
 
 MEL = FIXTURE / "mel.npz"
@@ -223,11 +228,7 @@ def test_a_bf16_checkpoint_binds_in_its_own_dtype_and_runs():
     refs = ieee_fixture(FIXTURE / "model.npz")
     narrow = {name: np.asarray(value, ml_dtypes.bfloat16) for name, value in refs.items()
               if name.startswith(("tokenizer/", "encoder/")) and np.issubdtype(value.dtype, np.floating)}
-    tokenizer = {name.removeprefix("tokenizer/"): value for name, value in narrow.items()
-                 if name.startswith("tokenizer/")}
-    encoder = {name.removeprefix("encoder/").removeprefix("audio_encoder."): value
-               for name, value in narrow.items() if name.startswith("encoder/")}
-    variables = translate_mimo_audio_weights(tokenizer, encoder, param_dtype="auto")
+    variables = MIMO_AUDIO.variables(bundled(narrow), "auto")[0]
     keys = variables["params"]["tokenizer"]["layers_0"]["self_attn"]["k_proj"]
     assert keys["bias"].dtype == keys["kernel"].dtype == ml_dtypes.bfloat16
     tower = towers.from_record(translate_mimo_audio_config(config["audio_config"], config["tokenizer"]))
