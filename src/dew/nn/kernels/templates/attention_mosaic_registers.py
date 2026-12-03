@@ -8,7 +8,11 @@ from collections.abc import Callable
 from typing import Any
 
 import jax
+import jax.extend.core as jax_core
 import jax.numpy as jnp
+import numpy as np
+from jax import lax
+from jax._src.interpreters import partial_eval
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import mosaic, resources, swizzling
@@ -24,13 +28,15 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     dq_shared,
     finishes_whole,
     forward_block_plan,
-    peak_hook_tiles,
     powered_in_kernel,
     query_swizzle,
     scopes_products,
     split_queries,
+    tile_lifetimes,
+    tile_values,
     value_columns,
 )
+from dew.nn.programs import branches, called, flattened
 
 
 def _fused_held(logits: tuple, dtype, *, dropped: bool) -> list:
@@ -508,16 +514,67 @@ class ForwardRegisters:
             scaled_products=self.scaled_products, block_plan=plan, masked=masked))
 
 
+def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None,
+                    late: tuple[int, ...] = ()):
+    """The heaviest simultaneous two-dimensional values: output-hook tiles at their replayed chunk
+    width, or query prologue tiles of the candidate's rows and each value's own width; the inputs at the
+    positions `late` held from where the program first reads them (`tile_lifetimes`)."""
+    best = ()
+    peak_bits = 0
+
+    def take(values):
+        nonlocal best, peak_bits
+        tiles = tuple((tile[0], chunk or v.aval.shape[1], v.aval.dtype) for v in values)
+        bits = sum(rows * width * jax.dtypes.itemsize_bits(dtype) for rows, width, dtype in tiles)
+        if bits > peak_bits:
+            best, peak_bits = tiles, bits
+
+    def opened(eq):
+        if eq.primitive is lax.cond_p and isinstance(eq.invars[0], jax_core.Literal):
+            # on_tile runs the selected branch of a literal index, not the more expensive alternative.
+            branch = branches(eq)[int(np.asarray(eq.invars[0].val))]
+            return branch, tuple(branch.consts), eq.invars[1:], None
+        body = called(eq)
+        return None if body is None else (body, tuple(body.consts), eq.invars, None)
+
+    def visit(body, held, aliases, loaded=()):
+        def together(values):
+            return held | {outer for v in values if isinstance(outer := aliases.get(v, v), jax_core.Var)}
+        body, _, _ = flattened(body, opened)
+        # A conditional may return several values of which its caller reads just one. Let JAX prune
+        # the unused branch results and their producers before pricing the surviving program.
+        body, _ = partial_eval.dce_jaxpr(body, used_outputs=True, instantiate=True)
+        take(together(tile_values(body.outvars, tile)))
+        for eq, before, across, during in tile_lifetimes(body, tile, [body.invars[i] for i in loaded]):
+            if eq.primitive is lax.cond_p:
+                take(together(before))
+                for branch in branches(eq):
+                    mapped = {v: aliases.get(arg, arg) if isinstance(arg, jax_core.Var) else arg
+                              for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
+                    visit(branch, together(across), mapped)
+            else:
+                take(together(during))
+
+    visit(jaxpr, set(), {}, late)
+    return best
+
+
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
-                       kinds: tuple[Kind, ...], dtypes: tuple[str, ...]) -> int:
+                       kinds: tuple[Kind, ...], dtypes: tuple[str, ...], widths: tuple[int, ...]) -> int:
     """The registers a consumer's query prologue holds before its walk
     (`attention_mosaic_forward._prologued`): the peak overlapping tiles of `block_q` rows, each at the
-    width and dtype of its own value, including the positions and the prologue's parameters."""
-    params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else (block_q, width), kept)
-              for kind, kept in zip(kinds, dtypes, strict=True)]
+    width and dtype of its own value, including the positions and the prologue's parameters, each a tile of
+    its own columns (a width's the query's) held from where the prologue first reads it, where the consumer
+    loads it (`peak_hook_tiles`' `late`)."""
+    def shape(kind: Kind, columns: int) -> tuple[int, ...]:
+        return () if kind is Kind.HEAD else (block_q, columns if kind is Kind.OUTPUT else width)
+
+    params = [jax.ShapeDtypeStruct(shape(kind, columns), kept)
+              for kind, kept, columns in zip(kinds, dtypes, widths, strict=True)]
     closed = jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
                                   jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
-    return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None)))
+    late = tuple(range(2, 2 + len(params)))
+    return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None), late=late))
 
 
 DQ_ROWS = 7
