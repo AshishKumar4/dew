@@ -528,7 +528,7 @@ def test_a_bf16_projection_with_an_fp32_bias_rounds_its_product_and_bias_once(ge
 
 def _routed(grouped_matmul: str):
     """The context a projection's dispatch runs under: the GEMM template named (`'mosaic'`) on an assumed
-    H100, so a launch takes its product, or XLA's program named (`'xla'`), which takes none."""
+    H100, its launches interpreted on this CPU, or XLA's program named (`'xla'`), which takes none."""
     from dew.nn.kernels import generation
 
     stack = contextlib.ExitStack()
@@ -537,14 +537,22 @@ def _routed(grouped_matmul: str):
     return stack
 
 
-def _epilogues(layer, params, x) -> list:
-    """The epilogues of the launches `layer`'s forward over `x` binds on the template (`_routed('mosaic')`),
-    each launch's `hooks` (`templates.gemm.hooks.Hooks`)."""
-    from dew.nn.kernels import tuning
+def _bound(layer, params, x) -> list:
+    """The bias sides the Mosaic GPU launches of `layer`'s forward over `x` read, lowered for a compile-only
+    H100 with the template named (`kernel_compile.lowered_for`): each launch's operands of the bias's own
+    `[N]` shape, fp32 (`projections.bias_epilogue`), as its live program reads them."""
+    from kernel_compile import lowered_for
 
-    with _routed("mosaic"), tuning.seen() as launches:
-        jax.eval_shape(layer.apply, params, x)
-    return [observed.arguments.arguments["hooks"].epilogue for observed in launches]
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    width = params["params"]["bias"].shape[-1]
+    shapes = tuple(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), held)
+                   for held in (params, x))
+    with generation.chosen(grouped_matmul="mosaic"):
+        calls = kernel_calls(lowered_for(layer.apply, shapes, "sm90"))
+    return [typed for call in calls if call.kind == "mosaic_gpu" for typed in call.signature[0]
+            if typed == ((width,), "f32")]
 
 
 BOUNDARY = 257
@@ -554,11 +562,12 @@ accumulator and rounded once, 258; rounded to 256 first and the bias added after
 
 @pytest.mark.parametrize("general", [False, True], ids=["dense", "general"])
 def test_a_biased_layers_template_launch_adds_its_bias_in_its_epilogue_and_rounds_once(general):
-    """A bfloat16 Dense, and an unbatched DenseGeneral whose bias it shapes `[1, N]`, its bias bfloat16, on
-    the GEMM template (`_routed('mosaic')`): its launch takes the bias in its epilogue, added to the fp32
-    accumulator and rounded once, so a product `BOUNDARY` and a bias of 1 give 258, where XLA's program
-    (`_routed('xla')`) rounds the product to 256 first and adds the bias to 256; its forward and gradients
-    run under rank promotion refused, each gradient its parameter's dtype on both routes."""
+    """A bfloat16 Dense, and an unbatched DenseGeneral whose bias it shapes `[1, N]`, its bias bfloat16: its
+    forward's live program lowered for an H100 with the template named reads the bias in its launch
+    (`_bound`), and run on the template (`_routed('mosaic')`) adds it to the fp32 accumulator and rounds
+    once, so a product `BOUNDARY` and a bias of 1 give 258, where XLA's program (`_routed('xla')`) rounds the
+    product to 256 first and adds the bias to 256; its forward and gradients run under rank promotion refused,
+    each gradient its parameter's dtype on both routes."""
     width, depth = 128, 384
     layer = (DenseGeneral(width, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16) if general
              else Dense(width, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16))
@@ -567,7 +576,7 @@ def test_a_biased_layers_template_launch_adds_its_bias_in_its_epilogue_and_round
     kernel[:BOUNDARY] = 1.0
     params = {"params": {"kernel": jnp.asarray(kernel, jnp.bfloat16),
                          "bias": jnp.ones((width,), jnp.bfloat16)}}
-    assert any(epilogue is not None for epilogue in _epilogues(layer, params, x))
+    assert _bound(layer, params, x)
     found = {}
     for route in ("mosaic", "xla"):
         with _routed(route), jax.numpy_rank_promotion("raise"):
@@ -579,11 +588,11 @@ def test_a_biased_layers_template_launch_adds_its_bias_in_its_epilogue_and_round
 
 
 def test_an_fp32_biased_layers_epilogue_is_its_once_rounded_product():
-    """A bfloat16 Dense whose bias is stored at fp32 (`_rounds_once`) on the GEMM template takes that bias in
-    its launch's epilogue (the projection's one dispatch, `projections.takes_bias`), added to the fp32
-    accumulator and rounded once: its output and every gradient the once-rounded product's of XLA's program
-    (`_routed('xla')`, fp32 sums and the bias rounded once), bit for bit (small integer operands: every sum
-    exact), a product `BOUNDARY` and a bias of 1 258 on both, its bias's gradient fp32."""
+    """A bfloat16 Dense whose bias is stored at fp32 (`_rounds_once`): its forward's live H100 program reads
+    the bias in its launch (`_bound`, the projection's one dispatch, `projections.bias_hook`), and run on the
+    template its output and every gradient are the once-rounded product's of XLA's program (`_routed('xla')`,
+    fp32 sums and the bias rounded once), bit for bit (small integer operands: every sum exact), its bias's
+    gradient fp32."""
     rng = np.random.default_rng(15130)
     x = jnp.asarray(rng.integers(-3, 4, size=(64, 128)), jnp.bfloat16)
     kernel = rng.integers(-3, 4, size=(128, 192)).astype(np.float32)
@@ -591,7 +600,7 @@ def test_an_fp32_biased_layers_epilogue_is_its_once_rounded_product():
     cotangent = jnp.asarray(rng.integers(-2, 3, size=(64, 192)), jnp.bfloat16)
     layer = Dense(192, dtype=jnp.bfloat16, param_dtype=jnp.float32)
     params = {"params": {"kernel": jnp.asarray(kernel), "bias": jnp.asarray(bias)}}
-    assert any(epilogue is not None for epilogue in _epilogues(layer, params, x))
+    assert _bound(layer, params, x)
     found = []
     for route in ("mosaic", "xla"):
         with _routed(route), jax.numpy_rank_promotion("raise"):
@@ -601,6 +610,103 @@ def test_an_fp32_biased_layers_epilogue_is_its_once_rounded_product():
         assert templated.dtype == xla.dtype, (templated.dtype, xla.dtype)
         np.testing.assert_array_equal(np.asarray(templated, np.float32), np.asarray(xla, np.float32))
     assert found[0][1][0]["params"]["bias"].dtype == jnp.float32
+
+
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "nvfp4"])
+def test_a_biased_layer_under_a_recipe_quantizes_its_product_on_every_route(recipe):
+    """A bfloat16 Dense whose fp32 bias rounds once with its product (`_rounds_once`), its run training in a
+    low-precision `recipe` that takes its block-aligned projection: the recipe quantizes its product whichever
+    route is named (no epilogue takes the bias past the recipe, `projections.bias_hook`), so the template's
+    output is XLA's under the recipe, bit for bit, and neither is the product unquantized (its kernel's
+    `1 + 2^-5` entries beside ones, which no FP8 or FP4 block holds)."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+
+    rng = np.random.default_rng(15132)
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    kernel = np.where(rng.random((128, 256)) < 0.5, 1.0, 1.0 + 2.0 ** -5).astype(np.float32)
+    layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+    params = {"params": {"kernel": jnp.asarray(kernel), "bias": jnp.ones((256,), jnp.float32)}}
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe))
+    found = {}
+    for route in ("mosaic", "xla"):
+        with _routed(route), run_precision(numerics), projection_role("mixer"):
+            found[route] = np.asarray(layer.apply(params, x), np.float32)
+    with _routed("xla"):
+        plain = np.asarray(layer.apply(params, x), np.float32)
+    np.testing.assert_array_equal(found["mosaic"], found["xla"])
+    assert not np.array_equal(found["xla"], plain)
+
+
+def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
+    """Three bfloat16 Dense calls of distinct parameter sets and inputs, vmapped on the template
+    (`_routed('mosaic')`: GEMM's batching folds the bias's `[N]` side to `[B, N]`), are each call's own, its
+    output and every gradient, bit for bit (small integer operands: every sum exact), under rank promotion
+    refused."""
+    rng = np.random.default_rng(15133)
+    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+
+    def drawn(shape, scale=3):
+        return jnp.asarray(rng.integers(-scale, scale + 1, size=shape), jnp.bfloat16)
+
+    params = {"params": {"kernel": drawn((3, 256, 128)), "bias": drawn((3, 128), 8)}}
+    x, cotangent = drawn((3, 32, 256)), drawn((3, 32, 128), 2)
+    with _routed("mosaic"), jax.numpy_rank_promotion("raise"):
+        out, pull = jax.vjp(jax.vmap(layer.apply), params, x)
+        mapped = (out, pull(cotangent))
+        alone = []
+        for member in range(3):
+            own = jax.tree.map(lambda leaf, member=member: leaf[member], (params, x))
+            out, pull = jax.vjp(layer.apply, *own)
+            alone.append((out, pull(cotangent[member])))
+    stacked = jax.tree.map(lambda *leaves: jnp.stack(leaves), *alone)
+    for found, want in zip(jax.tree.leaves(mapped), jax.tree.leaves(stacked), strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(want, np.float32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_biased_layer_whose_bias_alone_a_mesh_splits_runs_its_bare_launch():
+    """A bfloat16 Dense whose rows and kernel are whole on two devices and whose bias alone an Explicit axis
+    splits, jitted outside the mesh's context on the template (`_routed('mosaic')`): its launch takes no split
+    side (`launched_whole`), so it runs bare and adds the bias after it, XLA's program's output bit for bit
+    (small integer operands), where the epilogue's hook was admitted and its launch refused."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    rng = np.random.default_rng(15134)
+    whole, split = NamedSharding(mesh, PartitionSpec()), NamedSharding(mesh, PartitionSpec("data"))
+    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    params = {"params": {
+        "kernel": jax.device_put(jnp.asarray(rng.integers(-3, 4, (256, 128)), jnp.bfloat16), whole),
+        "bias": jax.device_put(jnp.asarray(rng.integers(-8, 9, (128,)), jnp.bfloat16), split)}}
+    x = jax.device_put(jnp.asarray(rng.integers(-3, 4, (16, 256)), jnp.bfloat16), whole)
+    found = {}
+    for route in ("mosaic", "xla"):
+        with _routed(route):
+            found[route] = np.asarray(jax.jit(layer.apply)(params, x), np.float32)
+    np.testing.assert_array_equal(found["mosaic"], found["xla"])
+
+
+def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutlass_launch(monkeypatch):
+    """A biased bfloat16 Dense whose run names CUTLASS on an H100 (a stand-in wheel's trace,
+    `test_grouped_cutlass._stand_in_cutlass`), which takes no epilogue: its dispatch asks the hooked launch
+    (`gemm.takes_epilogue`), which CUTLASS refuses, and its forward reaches CUTLASS's bare FFI call, which
+    reads no `[N]` bias, the bias added after it, no refusal raised."""
+    from reference_error import equations
+    from test_grouped_cutlass import _stand_in_cutlass
+
+    from dew.nn.kernels import generation
+
+    _stand_in_cutlass(monkeypatch)
+    layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((128, 256), jnp.bfloat16)
+    params = {"params": {"kernel": jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
+                         "bias": jax.ShapeDtypeStruct((256,), jnp.bfloat16)}}
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="cutlass"):
+        graph = jax.make_jaxpr(layer.apply)(params, x)
+    calls = [eqn for eqn in equations(graph, platform="cuda") if eqn.primitive.name == "ffi_call"]
+    assert {eqn.params["target_name"] for eqn in calls} == {"dew_cutlass_gmm"}, calls
+    assert not any(tuple(var.aval.shape) == (256,) for eqn in calls for var in eqn.invars)
 
 
 BIAS_EPILOGUE_SEEDS = 8
@@ -636,19 +742,6 @@ def test_a_bfloat16_bias_added_in_the_epilogue_is_on_par_with_one_added_past_the
 
     assert_as_exact(run(layer, jnp.bfloat16, "mosaic"), dew_path(run(layer, jnp.bfloat16, "xla")), draw,
                     "bfloat16 bias in the epilogue", seeds=BIAS_EPILOGUE_SEEDS, truth_fn=truth)
-
-
-def test_a_biased_layer_under_a_kernel_taking_no_epilogue_runs_its_bare_launch():
-    """A biased bfloat16 Dense whose run names CUTLASS (`generation.chosen(grouped_matmul='cutlass')`), which
-    takes no epilogue: its dispatch asks the hooked launch (`gemm.takes_epilogue`), which CUTLASS refuses,
-    and traces its bare launch with the bias added after it, as before, no refusal raised."""
-    from dew.nn.kernels import generation
-
-    layer = Dense(256, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    x = jnp.ones((128, 256), jnp.bfloat16)
-    params = layer.init(jax.random.key(0), x)
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="cutlass"):
-        jax.eval_shape(layer.apply, params, x)
 
 
 def test_an_adapter_adds_its_branch_to_the_layers_rounded_output():
