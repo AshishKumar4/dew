@@ -85,7 +85,7 @@ class GatedCase:
     def cell(self) -> tuple[str, tuple | None]:
         """The whole-MLP comparison: per-device geometry, exact SKU, compute mode and installed rung."""
         target = device_generation()
-        if (target not in ("sm80", "sm90") or self.grouped or not self.unclamped_swiglu or self.kernels is None
+        if (self.grouped or not self.unclamped_swiglu or self.kernels is None
                 or self.precision is not None or jax.config.jax_default_matmul_precision is not None):
             return target, None
         gate, down = self.kernels
