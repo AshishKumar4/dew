@@ -17,7 +17,6 @@ from flax.training.dynamic_scale import DynamicScale
 from jax.typing import DTypeLike
 
 from dew.batch import FROZEN, Batch, Variables, at_path, merge, placed_at, without
-from dew.nn.precision import at_least_fp32
 from dew.optim import parameter_name
 
 if TYPE_CHECKING:
@@ -380,26 +379,29 @@ def drawn_in[LossT, EffectsT](variables: Variables, dtype: DTypeLike | None,
     """`variables` with each floating parameter the run trains stored as the run states its storage: every
     leaf of `params` it draws fresh (its objective holds no loaded tree for it, or a module drawn beside a
     loaded base, `Objective.fresh_modules`) in `dtype`, as Flax's `param_dtype` would draw it, None leaving
-    it as its module drew it; and every leaf its objective loaded in `dtype`, else `numerics`' parameter
-    dtype, else in at least float32. A checkpoint's storage says how it is read (`Pretrained.load`'s
-    `param_dtype`, a release's own), never what a run trains in, as MaxText's `weight_dtype`: a bfloat16
-    release trains float32 masters unless the run states bfloat16 (`TrainerAdvanced.param_dtype`), whose
-    updates below bfloat16's resolution would be lost (a public change, 2026-12-03: a loaded base stayed as
-    its source stored it). Frozen trees (`FROZEN`, an adapter's base, a teacher) are no parameters a run
-    trains and stay as stored; an adapter's factors are (`dew.lora.FACTOR_DTYPE`, float32)."""
+    it as its module drew it; and every leaf its objective loaded widened to `dtype`, else `numerics`'
+    parameter dtype, else float32, where it is stored narrower, and none narrowed. A checkpoint's narrower
+    storage says how it is read (`Pretrained.load`'s `param_dtype`, a release's own), not what a run trains
+    in, as MaxText's `weight_dtype`: a bfloat16 release trains float32 masters unless the run states
+    bfloat16 (`TrainerAdvanced.param_dtype`), whose updates below bfloat16's resolution would be lost (a
+    public change, 2026-12-03: a loaded base stayed as its source stored it). A leaf held wider stays so: a
+    float64 load, an adapter's float32 factors under bfloat16 parameters (`dew.lora.FACTOR_DTYPE`, as PEFT
+    keeps them). Frozen trees (`FROZEN`, an adapter's base, a teacher) are no parameters a run trains and
+    stay as stored."""
     held = objective.held_variables() or {}
     kept = {path for path, _ in jax.tree_util.tree_leaves_with_path(held.get("params", {}))}
     if dtype is None and not kept:
         return variables
     fresh = tuple(f"{module}/" for module in objective.fresh_modules())
     stated = dtype if dtype is not None else None if numerics is None else numerics.dtypes.params
+    least = jnp.dtype(jnp.float32 if stated is None else stated)
 
     def stored(path, leaf):
         if not jnp.issubdtype(leaf.dtype, jnp.floating):
             return leaf
         if path not in kept or f"{parameter_name(path)}/".startswith(fresh):
             return leaf if dtype is None else leaf.astype(dtype)
-        return leaf.astype(at_least_fp32(leaf.dtype) if stated is None else stated)
+        return leaf.astype(jnp.promote_types(leaf.dtype, least))
     return {**variables, "params": jax.tree_util.tree_map_with_path(stored, variables["params"])}
 
 
