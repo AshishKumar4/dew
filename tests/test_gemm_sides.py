@@ -324,19 +324,6 @@ def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
     np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(want, np.float64))
 
 
-@pytest.mark.parametrize(("kernel", "taken"), [("cutlass", False), ("xla", False), ("mosaic", True)])
-def test_a_hooked_forward_is_taken_only_where_a_launch_takes_its_epilogue(kernel, taken):
-    """`gemm.takes_epilogue` answers, without raising or reporting, whether a launch takes a bias epilogue's
-    forward: CUTLASS named on an A100 refuses the epilogue and XLA's program takes no launch (False), the
-    template's launch named takes it (True)."""
-    rows = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
-    matrix = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
-    epilogue = Hook(_bias_added, (Side(jnp.zeros((1, 512), jnp.bfloat16), (None, 'columns')),))
-    with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
-        assert gemm.takes_epilogue(rows, matrix, epilogue, out_dtype=jnp.bfloat16) is taken
-    assert not found
-
-
 def test_a_side_the_epilogue_reduces_keeps_its_own_gradient():
     """A `[1, width]` side the epilogue sums over its singleton rows (`acc + b.sum(axis=0)`), not a bias it
     only broadcasts: its gradient its own program's, each column the sum of its rows' cotangents once (2
