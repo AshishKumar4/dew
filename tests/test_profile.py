@@ -87,15 +87,14 @@ def test_a_capture_another_owner_stopped_leaves_that_owners_next_trace_running(t
 
 @pytest.mark.mesh(devices=2)
 def test_a_capture_drains_past_a_live_array_with_a_deleted_buffer(tmp_path, native_reports):
-    """An array can list as live with one of its buffers deleted, and waiting on it raises: one whose
-    shard's buffer its holder deleted (on jax 0.11.2, too, one a donation consumed but a host read kept
-    listed). The capture's drain waits on the work in flight without waiting on such an array."""
+    """An array one of whose shards' buffers its holder deleted, which waiting on raises, held beside a
+    capture: the capture's drain waits on the work in flight without waiting on it (jax 0.12.1 deletes such an
+    array whole and lists it live no more; on 0.12.0 it listed, and a drain of every live array raised)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     mesh = jax.make_mesh((jax.device_count(),), ("data",))
     held = jax.device_put(jnp.asarray(0, jnp.int32), NamedSharding(mesh, P()))
     held.addressable_shards[1].data.delete()
-    assert any(array is held for array in jax.live_arrays())
     with pytest.raises(jax.errors.JaxRuntimeError):
         jax.block_until_ready(held)
     stepped = jax.jit(lambda value: value + 1)(jnp.asarray(1, jnp.int32))

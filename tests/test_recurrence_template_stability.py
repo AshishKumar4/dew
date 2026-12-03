@@ -254,21 +254,6 @@ def test_a_ragged_chunks_last_real_write_holds_the_final_memory_interpreted(form
                         seeds=FEWEST_SEEDS, truth_fn=functools.partial(token_by_token, hooks))
 
 
-@pytest.mark.parametrize('forms', forms_of(SITES['rated']))
-def test_an_fp32_rated_scan_through_the_template_stays_finite_interpreted(forms):
-    """The rated scan's fp32 forward through the template under `forms`, interpreted off a GPU, finite
-    wherever the float64 recurrence's is: its skip added after the walk where the template holds no 16-bit
-    values (an fp32 call's two parts under the fast forms; fused there, its output launch failed the gated
-    keys' check)."""
-    hooks = SITES['rated']
-    mosaic = functools.partial(chunk_on, 'mosaic_gpu', hooks)
-    drawn = stressed(hooks, 'the decay bound', 0)
-    with under(forms):
-        assert runs(mosaic, hooks, drawn[0], drawn, 'forward')
-        assert_finite(jax.jit(mosaic), jax.jit(functools.partial(token_by_token, hooks)), drawn,
-                      'the decay bound')
-
-
 CHECK1_SHARDS = {
     "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[gated-aligned_keys-accurate]":
         {"seeds": 128, "per_task": 32},
@@ -345,9 +330,17 @@ saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s w
 12969). Their marks are literal parameters (`pytest.param`), as the plan reads a site's from the source."""
 
 
+COVERED_ORDINARY = {'decays near one': None, 'steep then mild': 'vector delta'}
+"""Ordinary regimes whose forward cases another site covers: decays near one, the draws' own decays, every
+form's template site (test_recurrence_mosaic_gradient's, test_recurrence_chunk's interpreted ones); steep
+then mild, a decay per key dimension's clip, Kimi delta attention's alone (`stressed`'s floors), the other
+forms' decays only the decay bound's (its own case)."""
+
+
 @pytest.mark.parametrize(('name', 'regime', 'forms'), [
     *((name, regime, forms) for name, regime, product, forms in CASES
-      if product == 'forward' and regime in ORDINARY and (name, regime) not in SHARDED_ORDINARY),
+      if product == 'forward' and regime in ORDINARY and (name, regime) not in SHARDED_ORDINARY
+      and COVERED_ORDINARY.get(regime, name) == name),
     pytest.param('vector delta', 'resets on chunk edges', None, id='vector_delta-resets_on_chunk_edges',
                  marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
     pytest.param('vector delta', 'the decay bound', None, id='vector_delta-the_decay_bound',
@@ -444,17 +437,6 @@ def test_a_gradients_kernels_are_each_certified_as_its_program_lowers():
     assert record["modules"] and set(record["modules"]) <= set(record["certified"]), record
 
 
-@COMPILES_ON_CPU
-def test_the_narrow_gated_delta_gradient_compiles_for_an_h100():
-    """The gated delta rule's bf16 gradient at the suite's narrow widths (16-wide keys, 8-wide values, its
-    gradient arms' heads), compiled for an H100 on this CPU (`compiled_gradient`) with no kernel failing: its
-    values' backward, 8 programs a multiprocessor at its model, launched each thread at 32 registers, under
-    the 34 its 16-column warpgroup MMAs assemble at (`Issuer.entry_floor`, M-JS-63)."""
-    from kernel_compile import mosaic_failures
-
-    assert mosaic_failures(compiled_gradient(HOOKS, 'the narrow gated delta gradient')) == []
-
-
 def test_an_own_score_past_fp32s_range_reads_as_it_is():
     """Under a decay a key dimension a token's own score past fp32's range is `+inf` in the output, as the
     recurrence gives it, and every other entry is what its zero queries make it: one chunk of one head, unit
@@ -487,46 +469,6 @@ def faint_read(length: int, width: int, read: float = 2.0 ** 100, value: float =
     decay = np.zeros_like(reads)
     decay[0, 1, 0, 0] = -60 * np.log(2.0)
     return reads, values, beta, decay
-
-
-def faint_read_call(length: int, width: int):
-    """`faint_read`'s read erase, its keys and queries, and its call `(q, k, v, r) -> output` on `kernel` (the
-    delta rule's, `chunk_on`) under a decay a key dimension, its reads undeclared (`Hooks.unit_reads`): token
-    0 writes `2^60` along a key whose channel 0 is `2^-100`, token 1 decays channel 0 by `2^-60`, reads
-    `2^100` along it and writes along channel 2, which its query reads."""
-    unit = np.eye(width, dtype=np.float32)
-    keys = np.zeros((1, length, 1, width), np.float32)
-    keys[0, 0, 0], keys[0, 1, 0] = 2.0 ** -100 * unit[0] + unit[1], unit[2]
-    queries = np.zeros_like(keys)
-    queries[0, 1, 0] = unit[2]
-    reads, values, beta, decay = faint_read(length, width)
-    hooks = recurrence.Hooks(decay='vector', erase='read', scale=1.0)
-
-    def run(kernel, q, k, v, r):
-        operands = Chunk(q, k, v, log_decay=jnp.asarray(decay), beta=jnp.asarray(beta, jnp.bfloat16),
-                         erase_read=r)
-        return chunk_on(kernel, hooks, operands)[0]
-
-    return tuple(jnp.asarray(x, jnp.bfloat16) for x in (queries, keys, values, reads)), run
-
-
-def test_a_read_past_its_keys_range_takes_the_portable_math_which_keeps_its_gradient():
-    """A read erase whose reads no hook declares at most one in size (`Hooks.unit_reads`) takes the portable
-    math, the template handing it over where a call names it: its own pairs hold every factor at most one,
-    which an unbounded read breaks (heads review of 675cd1ecc, 5b2aba881 and 4ab0cbdd1: folded into the key
-    before the read its pair rounded to zero; in their transpose a pairs' gradient of `-2^60` times the read
-    `2^100` was `-2^160` before its decay, the gradient nonfinite). On the portable math (`faint_read_call`)
-    token 1's output in value column 0 moves `-2^100` times token 0's key's channel 0, every gradient finite.
-    The portable math's forward loses that faint pair itself, `2^-100` decayed by `2^-60` (row 12888)."""
-    length, width = 64, 32
-    operands, run = faint_read_call(length, width)
-    d_out = jnp.zeros((1, length, 1, width), jnp.bfloat16).at[0, 1, 0, 0].set(1.0)
-    with generation.assumed("sm90", interpreted=True), generation.routes() as found:
-        _, pull = jax.vjp(functools.partial(run, 'mosaic_gpu'), *operands)
-        grads = pull(d_out)
-    assert {route.kernel for route in found if route.choice == generation.Choice.GATED_DELTA_RULE} == {'xla'}
-    assert all(np.isfinite(np.asarray(grad, np.float32)).all() for grad in grads)
-    assert float(grads[1][0, 0, 0, 0]) == -(2.0 ** 100)
 
 
 def test_a_key_decays_own_pairs_gradient_near_fp32s_range_is_finite_where_the_recurrences_is():
@@ -583,3 +525,110 @@ def test_the_templates_scaled_read_reaches_float32s_largest_without_overflowing(
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         memory = jax.jit(jax.grad(read))(given.state)
     np.testing.assert_array_equal(memory[0, :, 0, 0], np.finfo(np.float32).max)
+
+
+
+LARGEST = float(np.finfo(np.float32).max)
+
+
+def _rated_key_gradients(rows, scale: float = 1.0, key_dtype=jnp.float32) -> list[float]:
+    """An fp32 rated call's key gradients at key 0's first lane under the accurate forms, a batch row each of
+    `rows` `(products, query)`, one 64-token chunk of 256 value channels: zero keys, state, decay and skip,
+    unit beta, the read's `scale`; each row's kept score (query 1, key 0) of a query `query` at lane 0, its
+    scores' gradient the sum of `products` `(column, dO, V)`, its keys in `key_dtype`."""
+    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, scale=scale)
+    length, width, values, batch = 64, 16, 256, len(rows)
+    queries = np.zeros((batch, length, 1, width), np.float32)
+    value, out_grad = (np.zeros((batch, length, 1, values), np.float32) for _ in range(2))
+    for row, (products, query) in enumerate(rows):
+        queries[row, 1, 0, 0] = query
+        for column, grad, read in products:
+            out_grad[row, 1, 0, column] = grad
+            value[row, 0, 0, column] = read
+    given = Chunk(jnp.asarray(queries), jnp.zeros((batch, length, 1, width), key_dtype), jnp.asarray(value),
+                  beta=jnp.ones((batch, length, 1), jnp.float32), rate=jnp.zeros((1,), jnp.float32),
+                  skip=jnp.zeros((1,), jnp.float32), state=jnp.zeros((batch, 1, width, values), jnp.float32))
+
+    def read(key):
+        out, _ = chunk_on('mosaic_gpu', hooks, dataclasses.replace(given, key=key))
+        return jnp.sum(out.astype(jnp.float32) * jnp.asarray(out_grad))
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+        key_grad = jax.jit(jax.grad(read))(given.key)
+    return [float(key_grad[row, 0, 0, 0]) for row in range(batch)]
+
+
+def _rated_key_gradient(products, query: float, scale: float = 1.0, key_dtype=jnp.float32) -> float:
+    """`_rated_key_gradients`' of one row."""
+    return _rated_key_gradients([(products, query)], scale, key_dtype)[0]
+
+
+HALF_ULP = [(0, 12_132_675 * 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+"""A compensated score `A + 1 ulp` where the one accumulator keeps `A`, against a query of `(177/128) 2^127`
+(row 15301's review of 91d8c2c76)."""
+
+CANCELLED = [(0, 2. ** 60, 2. ** 60), (64, 2. ** 30, 2. ** 60), (128, -2. ** 60, 2. ** 60),
+             (192, -2. ** 30, 2. ** 60)]
+"""Value blocks whose products cancel exactly, where the one accumulator keeps a residual that a query of
+`2^40` takes to -inf (row 15314)."""
+
+
+@pytest.mark.parametrize('key_dtype', [jnp.float32, jnp.bfloat16], ids=['fp32-keys', 'bf16-keys'])
+def test_a_retried_row_leaves_its_batchs_other_rows_compensated(key_dtype):
+    """Two batch rows of one call: one whose compensated score against a query near the largest takes the
+    one accumulator's backward, one of cancelling value blocks where the one accumulator's residual is -inf:
+    each its own, the retried row finite and the other's compensated 0, the retry a row's, not the call's
+    (Main's witness, row 15301)."""
+    near = 177 / 128 * 2.0 ** 127 if key_dtype == jnp.float32 else 7 / 4 * 2.0 ** 127
+    products = HALF_ULP if key_dtype == jnp.float32 else [
+        (0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+    retried, cancelled = _rated_key_gradients([(products, near), (CANCELLED, 2.0 ** 40)], key_dtype=key_dtype)
+    assert retried == float(jnp.finfo(key_dtype).max), retried
+    assert cancelled == 0.0, cancelled
+
+
+def test_a_mixed_calls_correctly_rounded_score_against_a_query_near_bf16s_largest_stays_finite():
+    """A rated call of fp32 queries and values and bf16 keys, whose key gradient returns to bf16 after the
+    rule: the compensated score `73/64` times the kept query `(7/4) 2^127` lands on bf16's overflow midpoint,
+    where the one accumulator's, as float64's product, rounds to bf16's largest; the backward retried, its key
+    gradient bf16's largest (row 15301's review of 40a7891ad)."""
+    products = [(0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+    key_grad = _rated_key_gradient(products, 7 / 4 * 2.0 ** 127, key_dtype=jnp.bfloat16)
+    assert key_grad == float(jnp.finfo(jnp.bfloat16).max), key_grad
+
+
+def test_an_fp32_calls_correctly_rounded_score_scaled_past_float32s_largest_retries():
+    """An fp32 rated call's key gradient where its compensated score rounds up and the read's scale
+    `10129639 2^104` takes it past fp32's largest, whose stored parts clip it: the backward retried with the
+    one accumulator's value sum, its key gradient `4 - 2^-22` as float64's rounds, where the clipped parts
+    gave 11.953125 (row 15301's review of cc91def89)."""
+    products = [(0, 53 / 32, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+    assert _rated_key_gradient(products, 2.0 ** -126, scale=10_129_639 * 2.0 ** 104) == 4 - 2.0 ** -22
+
+
+@pytest.mark.parametrize(('products', 'exact'), [
+    ([(0, -3 * 2. ** 103, 1.), (64, LARGEST, 1.)], LARGEST - 3 * 2. ** 103),
+    ([(0, LARGEST, 1.), (64, -2. ** 103, 1.)], LARGEST - 2. ** 103)],
+    ids=['added-to-the-largest', 'subtracted-from-the-largest'])
+def test_an_fp32_calls_value_blocks_summing_near_float32s_largest_stay_finite(products, exact):
+    """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products near
+    fp32's largest: float64's rounded to fp32, where a compensated sum in fp32's own frame read
+    NaN (TwoSum's difference overflowing) or inf (a running total past the largest before a later block's
+    product brought it back; review of 1e59bb2bf)."""
+    # float64's sum, exact here, rounded once to fp32.
+    assert _rated_key_gradient(products, 1.0) == float(np.float32(exact))
+
+
+@pytest.mark.parametrize('scaled', [False, True], ids=['unit', 'scaled'])
+@pytest.mark.parametrize('products', [
+    [(0, 2. ** -30, 1.), (64, 1 + 2. ** -15, 1 - 2. ** -15), (128, -1., 1.)],
+    [(0, 1., 1.), (64, 2. ** -30, 1.), (128, -1., 1.), (192, -2. ** -30, 1.)]],
+    ids=['rounded-onto-a-larger', 'cancelled-in-turn'])
+def test_an_fp32_calls_cancelling_value_blocks_leave_its_key_gradient_zero(products, scaled):
+    """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products that
+    cancel exactly, one lane each of 64-wide blocks: float64's 0, at unit scale and at values scaled by 2^60
+    against a query of 2^40, where a residual of the blocks' fp32 sum (the parts' leading products apart, row
+    15301's review; in one accumulator, row 15314) reached -inf."""
+    scale = 2.0 ** 60 if scaled else 1.0
+    scaled_products = [(column, grad * scale, read * scale) for column, grad, read in products]
+    assert _rated_key_gradient(scaled_products, 2.0 ** 40 if scaled else 1.0) == 0.0

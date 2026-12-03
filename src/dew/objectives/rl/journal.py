@@ -1,6 +1,5 @@
 """Durable episode boundaries and pending actions in a per-rank SQLite WAL."""
 
-import fcntl
 import hashlib
 import json
 import sqlite3
@@ -12,6 +11,7 @@ from pathlib import Path
 import jax
 import numpy as np
 
+from dew._files import Unlocking, locked
 from dew._hashing import array_fingerprint
 from dew.batch import Variables
 from dew.inference.rollouts import Draw
@@ -151,11 +151,12 @@ class EpisodeJournal:
         directory = Path(self.directory)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"rank-{jax.process_index()}.sqlite"
-        with path.with_suffix(".lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The rank's lock file holds no bytes, which a Windows lock would keep from other readers (`locked`);
+        # its close releases the lock first (`Unlocking`).
+        with Unlocking(path.with_suffix(".lock"), "a+") as lock:
+            locked(lock, wait=False)
             connection = sqlite3.connect(path)
             try:
                 yield JournalRun(connection, cohort, _cohort(connection, cohort, signature, binding))
             finally:
                 connection.close()
-                fcntl.flock(lock, fcntl.LOCK_UN)

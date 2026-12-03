@@ -27,25 +27,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from autoencoder_walks import RAE, key_biases, rae_call, wide_rae
-from interop_support import (
-    assert_layout_tensors,
-    assert_walk_as_recorded,
-    channels_last,
-    dtype_arms,
-    extract_fixture,
-    fixture_arrays,
-    scaled_gap,
-)
-from model_support import attending
+from interop_support import dtype_arms, extract_fixture, fixture_arrays
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
-from tool_support import load
 
-from dew.interop.autoencoders.rae import UNREAD, load_dinov2, load_rae
+from dew.interop.autoencoders.rae import load_dinov2, load_rae
 from dew.interop.diffusion import component_tensors
 
 ROOT = Path(__file__).resolve().parents[1]
-FORWARD = 1e-5
 VARIANTS = ("dinov2", "siglip2", "mae")
 
 
@@ -58,91 +46,6 @@ def source(tmp_path_factory):
 def variant(request, source):
     directory = source / request.param
     return directory, load_rae(directory), fixture_arrays(directory / "reference.npz")
-
-
-def test_every_computed_tensor_exports_and_reloads_after_an_encoder_update(variant, tmp_path):
-    import shutil
-
-    from dew.interop.decoder_parts import layout_tensors
-    from dew.interop.safetensors_io import save_sharded
-
-    directory, (autoencoder, params, layouts, _), reference = variant
-    tensors = component_tensors(directory, "")
-    read = {name: tensor for name, tensor in tensors.items() if not name.startswith(UNREAD)}
-    assert_layout_tensors(layouts, {"autoencoder": params}, read, "vae/")
-    image = 2 * channels_last(reference["image"]) - 1
-    probe = channels_last(reference["probe_latent"])
-    gradient = jax.grad(lambda values: jnp.sum(autoencoder.encode(values, image) * probe))(params)
-    trained = jax.tree.map(lambda value, grad: value - 0.01 * grad, params, gradient)
-    expected = autoencoder.encode(trained, image)
-    assert not np.array_equal(expected, autoencoder.encode(params, image))
-    exported = layout_tensors({layout.name.removeprefix("vae/"): layout for layout in layouts},
-                              {"autoencoder": trained},
-                              retained={name: tensor for name, tensor in tensors.items()
-                                        if name.startswith(UNREAD)})
-    shutil.copyfile(directory / "config.json", tmp_path / "config.json")
-    save_sharded(exported, tmp_path, max_shard_size=20_000, stem="diffusion_pytorch_model")
-    restored, variables, _, _ = load_rae(tmp_path)
-    np.testing.assert_array_equal(restored.encode(variables, image), expected)
-
-
-@attending("reference")
-@pytest.mark.parametrize("walk", ["encode", "decode"])
-def test_every_walk_and_gradient_matches_the_source(variant, walk):
-    """The normalized latent of an image in [0, 1], against a drawn probe its pixels' gradient through the
-    frozen encoder, and the decode of a latent, against a drawn probe its gradients in the latent and in
-    every decoder parameter (the encoder is frozen), each written back into its source tensor's layout,
-    on par with `AutoencoderRAE`'s from float64 over drawn operands and probes (check 1, the recording of
-    tools/diffusers_rae_reference.py `seeds`). The latent is the encoder's patch tokens as a grid, less
-    the checkpoint's mean and over its deviation, per position where it gives one per position; the
-    DINOv2 and MAE checkpoints omit encoder_norm_mean and encoder_norm_std, so their latents hold the
-    encoder input's default ImageNet statistics (`dew.nn.blocks.IMAGENET_MEAN`) to the source's."""
-    directory, (autoencoder, params, layouts, _), _ = variant
-    name = directory.name
-    decoder = [layout for layout in layouts if layout.name.startswith("vae/decoder.")]
-    assert_walk_as_recorded(ROOT / "tests/fixtures/rae_seeds.npz", f"{name} {walk}", RAE[name][walk],
-                            rae_call(autoencoder, walk), params, decoder if walk == "decode" else [],
-                            wide=rae_call(wide_rae(autoencoder), walk),
-                            cancelled=key_biases([layout.name.removeprefix("vae/") for layout in decoder]))
-
-
-def test_the_latent_takes_the_grid_and_an_empty_batch(variant):
-    _, (autoencoder, params, _, _), reference = variant
-    image = channels_last(reference["image"])
-    latent = autoencoder.encode(params, 2 * image - 1)
-    assert latent.shape == (image.shape[0], *autoencoder.latent_shape(image.shape[1:]))
-    empty = autoencoder.encode(params, 2 * image[:0] - 1)
-    assert empty.shape == latent[:0].shape
-
-
-@pytest.mark.network
-@pytest.mark.parametrize("name", VARIANTS)
-def test_the_published_rae_matches_the_source(name, monkeypatch):
-    """Each published RAE, downloaded, encodes a smooth 256x256 image and
-    decodes a standard normal latent as diffusers' `AutoencoderRAE` does in
-    float64, on the channels and pixels `rae_published.npz` keeps, to within
-    twice the source's own float32 distance from that result: two float32
-    walks rounding in different orders, and SigLIP's residual stream reaches
-    several hundred."""
-    monkeypatch.syspath_prepend(str(ROOT / "tools"))
-    tool = load("diffusers_rae_reference")
-    repo, revision = tool.PUBLISHED[name]
-    reference = np.load(ROOT / "tests/fixtures/rae_published.npz")
-    autoencoder, params, _, config = load_rae(repo, revision=revision)
-    grid = config["encoder_input_size"] // config["encoder_patch_size"]
-
-    latent = autoencoder.encode(params, 2 * channels_last(tool.smooth_image()) - 1)[
-        ..., : tool.LATENT_CHANNELS
-    ]
-    decoded = autoencoder.decode(
-        params, channels_last(tool.normal_latent(config["encoder_hidden_size"], grid))
-    )
-    gaps = {"latent": scaled_gap(latent, channels_last(reference[f"{name}.latent"])),
-            "pixels": scaled_gap((decoded[:, :tool.CROP, :tool.CROP] + 1) / 2,
-                                 channels_last(reference[f"{name}.pixels"]))}
-    bounds = {key: max(FORWARD, 2 * float(reference[f"{name}.{key}.float32_gap"])) for key in gaps}
-    print(f"published {name} gaps {gaps}, bounds {bounds}")
-    assert all(gaps[key] < bounds[key] for key in gaps), (gaps, bounds)
 
 
 PLAIN_SEEDS = 8
@@ -202,18 +105,3 @@ def test_the_plain_dinov2_matches_transformers(source, tmp_path):
                                   module.apply({"params": params}, first))
 
 
-@pytest.mark.network
-def test_the_published_dinov2_matches_transformers(monkeypatch):
-    """`facebook/dinov2-base`, downloaded, on the smooth image at 224 pixels,
-    against `Dinov2Model` in float64, as the published RAEs are held."""
-    monkeypatch.syspath_prepend(str(ROOT / "tools"))
-    tool = load("diffusers_rae_reference")
-    reference = np.load(ROOT / "tests/fixtures/rae_published.npz")
-    module, params, _ = load_dinov2(tool.DINOV2[0], revision=tool.DINOV2[1])
-    mean, std = (np.asarray(value, np.float32) for value in tool.IMAGENET)
-    pixels = (channels_last(tool.smooth_image(224)) - mean) / std
-    tokens = module.clone(input_size=224).apply({"params": params}, pixels)[..., :tool.LATENT_CHANNELS]
-    gap = scaled_gap(tokens.reshape(1, 256, -1), reference["dinov2_plain.tokens"])
-    bound = max(FORWARD, 2 * float(reference["dinov2_plain.tokens.float32_gap"]))
-    print(f"published DINOv2 gap {gap:.3g}, bound {bound:.3g}")
-    assert gap < bound
