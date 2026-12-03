@@ -590,10 +590,15 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
     from dew.nn.cross_attention import CrossAttention
 
     team = Choice("Which team?", ["billing", "technical"])
+    # A step of eight rows over a context the backbone encodes, two elsewhere: its cross attention's (1,) gate
+    # trains from the first step, its error a few ulps of Adam's normalized update, and over two rows its
+    # gradient left the scanned and unrolled steps' roundings ulps apart wherever XLA:CPU's AVX2 code
+    # contracted them otherwise (train 1598: Inconclusive over 800 seeds pooled from an EPYC 7713 and 9684Xs).
+    rows = 8 if context_backbone else 2
     examples = [
         Example(text, {"team": team}, {"team": label}, context={"plan": "pro"} if context_backbone else None)
         for text, label in (("charged twice", 0), ("site down", 1))
-    ] * 2
+    ] * rows
 
     def backbone(*, dtype: str = "float32"):
         model = decoder(dtype=dtype, vocab_size=256, max_seq_len=32, num_layers=3)
@@ -612,7 +617,7 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
             "layout": layout, "input_lm": input_lm,
             "context_encoder": "backbone" if context_backbone else "table"}
     seed = DecisionObjective(backbone(), **opts)
-    batch = next(decision_rows(examples, 2, objective=seed.data()).train(DataPartition()))
+    batch = next(decision_rows(examples, rows, objective=seed.data()).train(DataPartition()))
 
     def built(*, exact: bool = False) -> Trainer:
         model = backbone(dtype="float64" if exact else "float32")
