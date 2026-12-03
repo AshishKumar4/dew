@@ -353,13 +353,18 @@ FUSED_CELLS: dict[tuple[str | None, tuple | None], tuple[Kernel[GatedCase], str]
               (), (Residual.GATED_PRODUCT,))): (FUSED, "M-AL-15"),
     ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
               (), ())): (FUSED, "M-AL-16"),
+    ("sm80", ("NVIDIA A100-SXM4-40GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
+              (), ())): (WIDE, "M-AL-17"),
 }
 """Whole-MLP receipts only. The retained GH200 producer met parity or better in forward and full training;
 the ordinary GH200 rung's paired gate/up, ordinary SwiGLU and plain down (3d4dd42c56, M-AL-16) met parity in
 both (fused/apart 1.00501 forward, 1.03824 training; A/A 0.98684, 1.00206) at no larger training peak
 (1248855040 against 1248855296 bytes) with native Check 1 green. M-AL-12's original wide form, and its
-packed-pull and ordinary-packed challengers (1.579 training, +30.8% training peak), lost on the A100.
-Grouped calls have no measurement."""
+packed-pull and ordinary-packed challengers (1.579 training, +30.8% training peak), lost on the A100, where
+its pull's dense tangent summed in fp32 ran its derivative GEMMs in fp32; in 16 bits (M-AL-17) the A100's
+ordinary rung's wide form met parity (wide/apart 0.97123 forward, 1.01946 training; A/A 0.99993, 1.00003)
+at no larger peak (536870912 against 805306368 bytes forward, 1343227136 against 1343227648 training) with
+native Check 1 green. Grouped calls have no measurement."""
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)),
                               lambda case: 'apart', declared=FUSED_CELLS)
