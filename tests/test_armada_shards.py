@@ -139,15 +139,15 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
     plain = [entry for entry in whole if not entry.get("after")
              and entry["name"] not in {name for each in whole for name in each.get("after") or []}]
     taken = frozenset(entry["key"] for entry in plain[::2])
-    narrowed = ci.narrowed(whole, taken)
+    narrowed = ci.narrowing.narrowed(whole, taken)
     fleet = [entry for entry in whole if entry["key"] in taken]
     assert sorted(entry["key"] for entry in fleet + narrowed) == sorted(entry["key"] for entry in whole)
     assert all(entry in narrowed for entry in whole if entry.get("after"))
     judge = next(entry for entry in whole if entry.get("after"))
     with pytest.raises(SystemExit):
-        ci.narrowed(whole, frozenset({judge["key"]}))
+        ci.narrowing.narrowed(whole, frozenset({judge["key"]}))
     with pytest.raises(SystemExit):
-        ci.narrowed(whole, frozenset({"nokey"}))
+        ci.narrowing.narrowed(whole, frozenset({"nokey"}))
 
 
 @KINDS
@@ -159,7 +159,7 @@ def test_a_sites_kept_rows_are_packed_apart_marked_as_the_sites_and_never_taken(
     site_checkout(tmp_path, site)
     monkeypatch.setenv("DEW_TEST_CACHE", "on")
     monkeypatch.setattr(ci, "reusable",
-                        lambda python, rows, *rest: {each: "AuthenticAMD-25-17:abc" for each in rows})
+                        lambda python, rows, *rest: dict.fromkeys(rows, "AuthenticAMD-25-17:abc"))
     whole = ci.plan(30.0, {})
     site_row = "3.12:tests/test_site.py#test_site"
     holding = [entry for entry in whole if site_row in (entry.get("rows") or [])]
@@ -167,7 +167,7 @@ def test_a_sites_kept_rows_are_packed_apart_marked_as_the_sites_and_never_taken(
     assert all(row == site_row or "#" in row for entry in holding for row in entry["rows"])
     assert any(not entry.get("site") for entry in whole if entry["python"] == "3.12")
     with pytest.raises(SystemExit):
-        ci.narrowed(whole, frozenset({holding[0]["key"]}))
+        ci.narrowing.narrowed(whole, frozenset({holding[0]["key"]}))
 
 
 def test_a_sites_kept_row_a_task_did_not_find_is_stale_never_run_without_its_maps(ci):

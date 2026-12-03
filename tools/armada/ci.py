@@ -195,6 +195,7 @@ partition = _loaded(HERE / "partition.py")
 prepares = _loaded(HERE / "prepares.py")
 VARIANTS = prepares.VARIANTS
 fold = _loaded(HERE / "fold.py")
+narrowing = _loaded(HERE / "narrowing.py")
 command_line = _loaded(HERE / "arguments.py")
 row, parsed_row, row_place, key_parts = rows.row, rows.parsed_row, rows.row_place, rows.key_parts
 grouped_rows = rows.grouped_rows
@@ -868,24 +869,6 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                                 "tests": name, "split": test, "after": [each["name"] for each in maps],
                                 "weight": measured.get(row(python, name, test)) or target}]
     return entries
-
-
-def narrowed(entries: list[dict], taken: frozenset[str]) -> list[dict]:
-    """A plan made already (`entries`, `--from`) without the entries another runs (`taken`, their keys,
-    `--without`: the train CI's fleet's), as given otherwise: one plan, two executors, every row once between
-    them. Refused where a taken entry is a site's map or judge, or holds a site's kept rows (`site`): a site
-    runs whole on one executor, its maps, its judge, its later draws and its kept rows together."""
-    keyed = {entry.get("key"): entry for entry in entries}
-    unknown = sorted(key for key in taken if key not in keyed)
-    if unknown:
-        raise SystemExit(f"plan: --without names keys no entry of the plan holds: {', '.join(unknown[:5])}")
-    mapped = {name for entry in entries for name in entry.get("after") or []}
-    split = [entry["name"] for entry in entries if entry.get("key") in taken
-             and (entry.get("after") or entry["name"] in mapped or entry.get("site"))]
-    if split:
-        raise SystemExit(f"plan: --without takes a site's map or judge, which run whole on one executor: "
-                         f"{', '.join(split[:5])}")
-    return [entry for entry in entries if entry.get("key") not in taken]
 
 
 def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None) -> list[dict]:
@@ -2472,7 +2455,8 @@ def main() -> int:
     if args.operation == "plan":
         if args.planned is not None:
             taken = frozenset(args.without.read_text().split()) if args.without is not None else frozenset()
-            print(json.dumps({"include": narrowed(json.loads(args.planned.read_text())["include"], taken)}))
+            given = json.loads(args.planned.read_text())["include"]
+            print(json.dumps({"include": narrowing.narrowed(given, taken)}))
             return 0
         print(json.dumps({"include": plan(args.target, json.loads(args.timings.read_text())
                                           if args.timings.is_file() else {}, census=args.census)}))
