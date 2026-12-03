@@ -11,7 +11,7 @@ import pytest
 from generation_support import lowers
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import gemm, generation, grouped_cutlass
+from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
@@ -177,7 +177,7 @@ def test_vmap_folds_singleton_group_sides_and_preserves_named_dispatch():
             jax.jit(jax.vmap(lambda x, w: gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16,
                                                     interpret_on_cpu=True)))(xs, gw)
         assert any(r.kernel == "xla" for r in seen), seen
-        if grouped_cutlass.cutlass_built_for("sm90") is None:
+        if generation.cutlass_built().get("sm90") is None:
             with generation.chosen(grouped_matmul="cutlass"), pytest.raises(selection.KernelRefused):
                 jax.jit(jax.vmap(lambda x, w: gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16,
                                                         interpret_on_cpu=True)))(xs, gw)
