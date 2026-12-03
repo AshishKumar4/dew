@@ -46,6 +46,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
+from jax.core import ShapedArray
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
@@ -1701,7 +1702,7 @@ def _broadcast_alone(epilogue, accs: tuple, sides: tuple, axes_of: tuple) -> tup
                     return False
             # An entrywise operation broadcasting it implicitly against the accumulator's rows (`acc + b`).
             elif not (programs.entrywise(eq.primitive)
-                      and isinstance(out := eq.outvars[0].aval, jax.core.ShapedArray)
+                      and isinstance(out := eq.outvars[0].aval, ShapedArray)
                       and out.shape[:1] == (rows,)):
                 return False
         return bool(uses)
