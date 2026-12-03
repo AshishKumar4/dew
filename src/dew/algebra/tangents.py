@@ -283,11 +283,12 @@ def _widened(operand):
 def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, value, *,
             axes: int | Sequence[int] | None = None):
     """The derived tangent `name`'s generated form at these primals, directions and forward value, its
-    result in `value`'s structure and shape. A form is generated at its layout's rank and mapped over
-    every other axis (`jax.vmap`), no axis merged into another (a mesh may split either): elementwise, every
+    result in `value`'s structure and shape. A form runs over its layout's axes and is mapped over every
+    other axis (`jax.vmap`), no axis merged into another (a mesh may split either): elementwise, every
     operand broadcast to their common shape, the form over its last axis; rows, the primals and directions
     with `axes` (every axis where None) moved last, the form over the last kept axis (one of extent one
-    where none is kept) and the reduced ones, each value of the primals' shape laid alike and each other
+    where none is kept) and the reduced ones, however many (a rows form is printed over its operands' rank,
+    `_generated.reduced`), each value of the primals' shape laid alike and each other
     one (the reduction's, its reduced dims kept or not) at the kept axes. Float64's tangent, the precision
     truths are taken in, is the truth's own (`_truth`); a narrower float's is worked in float32 by its rule
     (`derived_rule`)."""
@@ -297,7 +298,7 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     def form(*operands) -> tuple:
         # Keyed by its operands' dtypes and ranks alone: a placed or weakly typed operand runs the same
         # arithmetic (the generated ABI's refusals are a written program's, `_generated.refused`).
-        if (entry := forms.cases.get((policy(), TARGET, _generated.dtypes_of(operands)))) is not None:
+        if (entry := forms.cases.get((policy(), TARGET, _generated.key(forms, operands)))) is not None:
             return tuple(entry(*operands))
         if any(jnp.dtype(operand.dtype) == jnp.float64 for operand in operands):
             return _truth(name, operands, len(values))
