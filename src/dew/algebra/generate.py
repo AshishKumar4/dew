@@ -542,15 +542,17 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
     truth = tangents.true_tangent(form.meaning, len(primals))
     # Each recomputed meaning output equal to its forward value operand (`error.choose`'s `equal`).
     equal = [(count + index, 2 * len(primals) + index) for index in range(len(values))]
-    # Each family's directions unit-scaled, and the domain's again at a sixteenth of the dtype's largest
-    # (the every-order contract's edge: a second order's products of two large directions).
+    # Each family's directions unit-scaled; held in range, the domain's again at a sixteenth of the dtype's
+    # largest too (the every-order contract's edge: a second order's products of two large directions),
+    # which check 1, an error's measure, does not judge.
     cases = dataclasses.replace(form.cases, operands=(operands,),
                                 draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
-                                families={**{label: tangents.drawn(form.meaning, drawn, len(primals))
-                                             for label, drawn in form.cases.families.items()},
-                                          "directions near the largest": tangents.drawn(
-                                              form.meaning, form.cases.draw, len(primals), largest=True)})
-    held = in_range(function, operands, cases, truth=truth, primals=len(primals),
+                                families={label: tangents.drawn(form.meaning, drawn, len(primals))
+                                          for label, drawn in form.cases.families.items()})
+    edged = dataclasses.replace(cases, families={**cases.families, "directions near the largest":
+                                                 tangents.drawn(form.meaning, form.cases.draw, len(primals),
+                                                                largest=True)})
+    held = in_range(function, operands, edged, truth=truth, primals=len(primals),
                     plain=function if form.excused else None)
     for target in form.cases.targets:
         for policy in form.cases.policies:
