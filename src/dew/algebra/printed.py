@@ -219,6 +219,9 @@ class _Printer:
     placed: tuple[Ref, tuple] | None = None
     """The input whose placement a broadcast to its shape takes, and that shape (`formed`'s
     `borrow_placement`)."""
+    rows: tuple[Ref, tuple] | None = None
+    """A rows form's widest input and its shape, whose reduced axes and kept shape are printed over its rank
+    (`formed`'s `rows`, `_rank_free`)."""
     count: int = 0
     used: bool = False
 
@@ -261,17 +264,22 @@ def source(closed: core.Jaxpr, name: str, *, compensated: bool = False,
 
 
 def formed(closed: core.Jaxpr, *, compensated: bool = False, borrow_shapes: bool = False,
-           borrow_placement: bool = False) -> tuple[Body, bool]:
+           borrow_placement: bool = False, rows: bool = False) -> tuple[Body, bool]:
     """Collect bindings and their typed operands before rendering any component source. With
     `borrow_placement`, a broadcast to the shape of the first input of the largest rank takes that input's
     placement as it runs (`_generated.placed_like`): a selection between it and the input is legal on an
-    explicit mesh, where an unplaced broadcast is replicated."""
+    explicit mesh, where an unplaced broadcast is replicated. With `rows` (a rows form's, rows first), a
+    reduction over every axis of that input after its first and a shape of its first extent and ones are
+    printed over its rank (`_generated.reduced`, `_generated.kept`), so the text runs at every rank; the
+    generator holds it to the program at each rank it was chosen at."""
     printer = _Printer()
     inputs = [printer.fresh("x") for _ in closed.jaxpr.invars]
     printer.names.update(zip(closed.jaxpr.invars, inputs, strict=True))
-    if borrow_placement and closed.jaxpr.invars:
+    if (borrow_placement or rows) and closed.jaxpr.invars:
         widest = max(closed.jaxpr.invars, key=lambda var: len(_shaped(var).shape))
-        printer.placed = (Ref(printer.names[widest]), tuple(_shaped(widest).shape))
+        held = (Ref(printer.names[widest]), tuple(_shaped(widest).shape))
+        printer.placed = held if borrow_placement else None
+        printer.rows = held if rows else None
     if borrow_shapes:
         for var, arg in zip(closed.jaxpr.invars, inputs, strict=True):
             for axis, extent in enumerate(_shaped(var).shape):
@@ -347,7 +355,8 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
         for var, named in zip(equation.outvars, outputs, strict=True):
             printer.names[var] = named
         operands = tuple(printer.operand(atom) for atom in equation.invars)
-        keywords = tuple((key, _layout(printer, value) if key in _EXTENTS else _parameter(value))
+        keywords = tuple((key, _rank_free(printer, key, value)
+                          or (_layout(printer, value) if key in _EXTENTS else _parameter(value)))
                          for key, value in equation.params.items())
         if (printer.placed is not None and primitive is lax.broadcast_in_dim_p
                 and equation.params.get("sharding") is None
@@ -370,6 +379,20 @@ def _dews_logistic(equation: jcore.JaxprEqn) -> bool:
 _EXTENTS = frozenset({"shape", "new_sizes"})
 """The parameters a printed equation states extents in (a broadcast's shape, a reshape's sizes), each read
 from its declared inputs' shapes where they borrow them (`_layout`)."""
+
+
+def _rank_free(printer: _Printer, key: str, value) -> Call | None:
+    """A rows form's parameter printed over its widest input's rank (`formed`'s `rows`): a reduction's axes
+    that are every axis after the first (`_generated.reduced`), and an extent tuple of its first extent and
+    ones (`_generated.kept`); None for any other."""
+    if printer.rows is None or not isinstance(value, tuple) or not all(isinstance(v, int) for v in value):
+        return None
+    ref, shape = printer.rows
+    if key == "axes" and value == tuple(range(1, len(shape))):
+        return Call("_generated.reduced", (ref,))
+    if key in _EXTENTS and value == (shape[0], *(1,) * (len(shape) - 1)):
+        return Call("_generated.kept", (ref,))
+    return None
 
 
 def _layout(printer: _Printer, value) -> Operand:

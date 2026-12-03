@@ -181,6 +181,41 @@ def test_every_derived_tangent_holds_every_order(name):
                         f"the derived {name} {edge}", plain_fn=meaning)
 
 
+@pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "split over a reduced axis"])
+def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
+    """Row 15327: a reduction over more axes than any declared case (a rank-five FP32 operand reduced whole)
+    runs the derived tangent's one form over its rank (`_generated.reduced`), in reverse mode through both
+    public operators: the compensated sum's gradient is ones, the largest peak's the float maximum's, shared
+    between its two tied maxima; and where an Explicit mesh splits a reduced axis, each gradient keeps the
+    operand's placement (no axis merged into another, `tangents.tangent`)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn import precision
+    from dew.nn.fake_quant import largest_peak
+
+    x = np.ones((2, 2, 2, 2, 2), np.float32)
+    x[1, 0, 1, 0, 1], x[0, 1, 0, 1, 0] = -3.0, 3.0
+    peak = np.zeros(x.shape, np.float32)
+    peak[1, 0, 1, 0, 1], peak[0, 1, 0, 1, 0] = -0.5, 0.5
+    every = (0, 1, 2, 3, 4)
+
+    def gradients(x):
+        return (jax.grad(lambda x: precision.compensated_sum(x, every))(x),
+                jax.grad(lambda x: largest_peak(None, x))(x))
+
+    if not placed:
+        summed, peaked = jax.jit(gradients)(jnp.asarray(x))
+    else:
+        mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+        with jax.set_mesh(mesh):
+            split = jax.device_put(jnp.asarray(x), NamedSharding(mesh, PartitionSpec(None, "data")))
+            summed, peaked = jax.jit(gradients)(split)
+        for found in (summed, peaked):
+            assert jax.typeof(found).sharding.spec == jax.typeof(split).sharding.spec
+    np.testing.assert_array_equal(np.asarray(summed), np.ones(x.shape, np.float32))
+    np.testing.assert_array_equal(np.asarray(peaked), peak)
+
+
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
 def test_a_base_two_exponentials_derived_tangent_is_finite_where_its_value_times_ln2_is(forms):
     """Row 15212: Dew's own `2^x` (`precision._exp`, a device whose exp is not accurate)'s derived tangent at
