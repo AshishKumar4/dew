@@ -1035,11 +1035,27 @@ def _commit_group(self: _Interpreter, body: gathered.CommitGroup, values, locate
     self.emit("cp_commit")
 
 
+def _block_copies(self: _Interpreter, body: gathered.BlockCopies, values, located, extent_of) -> None:
+    """A warpgroup's cp.async copies of a block (`gathered.BlockCopies`): copies into its slot, the view it
+    takes (its extent, nothing where none states it), committed as one group."""
+    del body, values
+    written = extent_of(1)
+    self.emit("cp_copy", located[1], covers=frozenset() if written is None else written)
+    self.emit("cp_commit")
+
+
+def _wait_group(self: _Interpreter, body: gathered.WaitGroup, values, located, extent_of) -> None:
+    """A wait for the thread's cp.async groups but the latest `pending` (`gathered.WaitGroup`)."""
+    del values, located, extent_of
+    self.emit("cp_wait", (), body.pending)
+
+
 INLINED: dict[type, Callable] = {gathered.Initialized: _initialized, gathered.Waited: _waited,
                                  gathered.Gathers: _gathers, gathered.Started: _started,
                                  gathered.Drained: _drain, gathered.Filled: _filled,
                                  across.LaneZero: _unsynchronized, across.ScaleSmem: _scale_smem,
                                  gathered.RowCopies: _row_copies, gathered.CommitGroup: _commit_group,
+                                 gathered.BlockCopies: _block_copies, gathered.WaitGroup: _wait_group,
                                  # One program a warpgroup orders its own threads already.
                                  mosaic.WarpgroupBarrier: _unsynchronized}
 """Each inlined body a checked kernel takes (`plgpu.inline_mgpu`'s function, by its type), as the `Event`s
