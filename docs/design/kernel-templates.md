@@ -205,10 +205,15 @@ A device that needs a formulation the set lacks gets it added to the algebra onc
 
 A hook is a traced JAX callable plus typed parameters (HEAD, QUERY, KEY, TILE, ROW, OUTPUT): one type for every template and the fuser, `templates.hooks.Hook(fn, sides)`, its side operands each a `hooks.Side(value, axes)` naming the launch axis each dimension follows (`templates/axes.py`'s vocabulary; attention's `Kind`s are such axes, a GEMM's `('rows', 'depth')` and `('rows', 'columns')`). A hook is a pytree: a launch flattens it, its leaves the side operands it loads tiles of, its structure the static hook its kernel traces. Attention's score, output and prologue hooks (`attention.Hooks`' `score`, `output`, `query`, `key`), a GEMM's prologue and epilogue (`gemm.gemm`'s `prologue`, `epilogue`) and the stages the Pallas fuser lifts off a product (`fused_gemm`) are each one; a site states how its sides reach the hook (attention's laid over its tile's axes, `hooks.laid`; a GEMM's squeezed to their own, Mosaic GPU's layouts taking no dimension of one), and whether a launch's kernel takes a hook is one check, a lowering rule for each of its primitives (`hooks.lowers`). Its backward is `jax.vjp` of the callable, traced inside the backward kernel: Flex's joint graph, done by JAX. Its parameter cotangents are the algebra's per-kind reductions, each owned by one scan (§3). A hook that needs a cross-tile reduction is algebra, not a hook.
 
-A public grouped GEMM's epilogue is a program of the complete accumulator rows and the group side
-values expanded onto them. A tiled kernel may run a restriction of this program only where each
-row and output block reads the values that fragment supplies. The epilogue still acts on zero
-accumulators beyond the final group's rows; those output rows and their cotangents are not padding.
+A grouped GEMM hook acts on the logical rows after gathering; each group side is repeated on its rows.
+Its tiled implementation derives a fragment from that whole program: each live input of one row and
+output-form block must follow its declared coordinate independently of the tile's origin. Otherwise the
+whole program runs. A fixed-shape hook identity or a sample tile lowering cannot prove row locality.
+The epilogue still acts on zero accumulators beyond the final group's rows; those output rows and their
+cotangents are not padding. A dense hook may instead use its complete logical domain. A row-independent
+reduction may run on fewer rows when its entire feature axis is covered. The gate uses the issuer's real
+fragment width, not the requested output width alone. Recipe-owned quantizers keep their native block
+reader; their caller-provided activations are restricted separately before a fused route is admitted.
 
 **A template's kernel is opaque to XLA; its hooks are how neighbouring work fuses** (owner, 2026-11-13: "All I wanted was for things to be built such that we could do such analysis without much overheads and fuse things better or configure things to run most efficiently"; 2026-11-14, asked whether the spec keeps fused hooks as the design, row 5743: "OFCOURSE! Thats why i wanted templates in the first place! So neighbouring ops can easily be fused into the kernels by xla itself"). A hook is a JAX function the template lowers into its kernel's body: a neighbouring operation written as JAX joins the kernel as the program XLA would have run beside it, traced once with the template's own math. XLA fuses nothing into or across a Pallas launch, so an operation beside a template's products (a norm, an activation, a gate, a bias, a routing weight, a low-rank product) joins the kernel only as its prologue or epilogue hook; otherwise it runs as XLA's program around the launch. A neighbour is fused where the kernel with it still holds its residency and stays spill-free, as the derivation's models decide it from the device's facts and the hook's traced program, never by a timing run; where it does not, it stays outside the kernel. (Today this is the rule's target, not its practice: only the GEMM's epilogue is decided by a model, and by price alone, its fused against its unfused seconds (`fused_gemm.priced`), with no residency or spill rule; attention takes the score and output hooks a call passes, its derivation refusing the tiles that do not hold them, and nothing decides to pull a neighbour in. Most neighbours are not yet wired as hooks: the activation as the GEMM's epilogue and the norm as its prologue, row 1958; RoPE and QK-norm as attention's Q and K prologues, row 5743; hook operands loaded by the producer, row 5741.) Gaps in JAX's Pallas fuser (`jax.experimental.pallas.fuser`, through `kernels/fused_gemm.py`) are fixed in Dew's JAX fork.
 
@@ -893,18 +898,20 @@ Status is each row's highest qualification on base/kernels as of 766585d2bc (row
 | 29 | BitNet b1.58 ternary weights + per-token int8 activations (`fla` `fused_bitlinear`) | 2-bit packed `formats.TernaryWeights` (`{-1, 0, +1}`, 16 codes/uint32, absmean `scale`) + `gemm.ternary_weight_product` (`MosaicTernaryPackedGmm` inline mainloop decode, exact int8 bf16 activations with STE, row 1464) | 256-depth staged groups (`16` uint32 words/col) decode bit-exact into bf16 `{-1, 0, +1}` with zero LUT, multiplying exact int8 bf16 activations in fp32 and scaling once by `act_scale * weights.scale` | built + check 1 + sm80/sm90 compile (`test_gemm_ternary.py`) |
 | 30 | A frozen bfloat16 matrix's lossless 13-bit window (row 5387) | `formats.Bf16Window` (each column's 128-deep group a base exponent and four exact escapes, each weight its sign, mantissa and a 4-bit offset of a 15-binade window) + `gemm.window_product` (`MosaicWindowPackedGmm`: its three sixteen-word blocks a group and its meta halves, `gmm`'s `scales`, streamed in 256-deep steps, each stage decoded in place by `formats.window_bits`, one decode with the whole-matrix one, which unpacks its planes by shifts and reshapes alone; selector `window`, measured `M-NG-49`, row 13647; a launch reads its planes whole, so planes placed across devices take XLA's decoded product, row 13724) | every weight its bits again, signed zeros, subnormals and escapes among them; bf16 rows, each product exact, fp32 sums rounded once; a staged matrix alone (a swapped call's rows stream no columns' meta); frozen, its gradient the rows' through the decoded matrix | built + interpreted check (`test_bf16_window.py`), every order (`test_contracts_gemm.py`); native and timing pending M-NG-49 |
 
-When a decoder rung explicitly retains `gated_product`, down dW reads the same rounded activation its
-paired producer wrote for down forward. Its dX epilogue writes only gate/up cotangents. A direct caller
-or checkpoint without an installed rung, or a rung recomputing the activation, keeps the unread path and
-forms the operand beside the pullback. No existing checkpoint preset saves the extra residual. A grouped
-epilogue takes the same VJP for a row-and-column-local hook; unrouted tail cotangents are zero. A scatter
+On the dense paired path, a rung explicitly retaining the gated product without recomputing gate or up feeds its rounded rows
+straight to down. Down dW reads those rows and plain down dX writes their cotangent. The paired producer's
+pullback reads its saved gate and up; inference stores neither. Without that explicit request, including a
+decoder with no local remat inside an outer checkpoint, keep the formed-operand path. No existing preset saves the
+extra hidden residual. Grouped epilogues keep their row-and-column-local VJP and zero unrouted tails. A scatter
 changes the cotangent's row order, not the kept operand's; dW still pairs them in expert order. The apart
 and wide forms mark the same down input. A recipe keeping only quantized tiles in registers takes its
 separate projections when a policy explicitly requests a materialized gated residual. The Ampere `wide`
 candidate uses one accumulator but held the same
 eight resident warps as two accumulators at the production width: 255 vs 236 registers and 81,920 shared
-bytes in the compile probes. No default is qualified by those resource counts or the earlier Hopper
-training loss (M-NG-23).
+bytes in the compile probes. Only native whole-MLP receipts change the default. M-AL-15's retained GH200
+BF16 SwiGLU (8192×2560→9216→2560) took 0.914× apart in forward and 1.004× in full training. Fresh allocator
+peaks (apart → paired, bytes) were 805,306,368 → 536,870,912 forward and 1,248,855,296 → 1,097,860,096
+training. M-AL-12's first Ampere wide form took 0.989× forward but 1.148× in training; it stays off.
 
 ### Table 2: consumer-to-op map
 

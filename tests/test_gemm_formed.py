@@ -38,10 +38,7 @@ def _glu(gate, up):
 
 
 def _composed(x, gate, up, down, *, names=None, interpret: bool = False):
-    """A gated MLP's three products on the template's hooks (`dew.nn.gated_mlp.fused_products`, SwiGLU's,
-    whose rounded arithmetic is `_glu`'s): the paired gate|up product whose epilogue writes the projections
-    and their SwiGLU, then the down product of that formed operand (`applied`) with the SwiGLU its prologue
-    over the gate and the up projection."""
+    """The paired gated MLP through the same projection and retention boundaries as the model."""
     return fused_products(x, (gate, up, down), "swiglu", names=names, interpret_on_cpu=interpret)
 
 
@@ -241,7 +238,7 @@ def test_an_output_no_reverse_pass_reaches_costs_its_reverse_mode_nothing(genera
     assert launches("held") == launches("projections") < launches("read")
 
 
-def test_a_rung_that_keeps_the_formed_activation_writes_one_less_hidden_matrix():
+def test_retaining_the_formed_activation_removes_down_pull_side_tiles():
     from kernel_compile import lowered_for
 
     from dew.nn.backbones.decoder_block import RematPolicy, recomputed_inside
@@ -254,16 +251,20 @@ def test_a_rung_that_keeps_the_formed_activation_writes_one_less_hidden_matrix()
         policy = RematPolicy(save=(*names, Residual.GATED_PRODUCT) if keep_hidden else names)
 
         def loss(x, gate, up, down):
-            with recomputing(recomputed_inside(policy)):
+            with recomputing(recomputed_inside(policy), retained=policy.save):
                 return jnp.sum(_composed(x, gate, up, down, names=names).astype(jnp.float32))
 
         rested = jax.checkpoint(loss, policy=policy.checkpoint_policy())
         return jax.value_and_grad(rested, argnums=(0, 1, 2, 3))
 
-    inputs = _draw(0)[:4]
-    shapes = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in inputs)
-    backward = {}
-    values = []
+    def reference(*, truth=False):
+        def loss(*xs):
+            out = _apart(*xs, truth=truth)
+            return jnp.sum(out.astype(jnp.float64 if truth else jnp.float32))
+
+        return jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2, 3)))
+
+    shapes = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _draw(0)[:4])
     with generation.chosen(grouped_matmul="mosaic"):
         for keep in (False, True):
             step = adjoint(keep)
@@ -272,15 +273,15 @@ def test_a_rung_that_keeps_the_formed_activation_writes_one_less_hidden_matrix()
                             and call.operands.count((1, FEATURES, HIDDEN)) == 2)
             assert sum(all(shape == (ROWS, HIDDEN) for shape, _ in call.signature[1])
                        for call in gated_writes) == 1
-            # Unlike gate/up forward this reads the transposed down matrix and both hidden side tiles.
-            (pull,) = [call for call in calls if (1, HIDDEN, FEATURES) in call.operands
-                       and call.operands.count((ROWS, HIDDEN)) >= 2 and call.kind == "mosaic_gpu"]
-            backward[keep] = sum(shape == (ROWS, HIDDEN) for shape, _ in pull.signature[1])
+            (pull,) = [call for call in calls if call.kind == "mosaic_gpu"
+                       and (1, HIDDEN, FEATURES) in call.operands and (ROWS, FEATURES) in call.operands
+                       and any(shape == (ROWS, HIDDEN) for shape, _ in call.signature[1])]
+            assert pull.operands.count((ROWS, HIDDEN)) == (0 if keep else 2), pull
+            assert pull.signature[1] == (((ROWS, HIDDEN), "bf16"),) * (1 if keep else 3), pull
             with generation.assumed("sm90", interpreted=True):
-                values.append(jax.jit(step)(*inputs))
-    assert backward == {False: 3, True: 2}
-    for left, right in zip(*map(jax.tree.leaves, values), strict=True):
-        np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
+                assert_as_exact(jax.jit(step), reference(), lambda seed: _draw(seed)[:4],
+                                f"rematted paired MLP, retaining hidden {keep}", seeds=SEEDS,
+                                truth_fn=reference(truth=True))
 
 
 @pytest.mark.parametrize("keep", [False, True], ids=["recomputed", "retained"])

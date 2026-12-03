@@ -1937,10 +1937,15 @@ def _probes(primitive, fmt: Format) -> list[np.ndarray]:
         value[:quarter] = 4.0 ** rng.integers(-74, 64, quarter)
         drawn = [value]
     elif primitive is jax.lax.tanh_p:
-        # Across (-20, 20), past which it is ±1 within exp(-40), and a quarter at every binade near zero,
-        # where it is its argument to within a last bit.
+        # Across (-20, 20), past which it is ±1 within exp(-40); a quarter at every binade near zero, where it
+        # is its argument to within a last bit; a quarter dense across (-1, 1), where XLA's float32 tanh turns
+        # its polynomial and rounds farthest (five steps past faithful at -0.030191008, 0xbcf75322, on every
+        # CPU class: a cross-pass cut site's check 2 met it where 19 probes in (0.01, 0.1) reached 3), and
+        # that witness.
         value = rng.uniform(-20, 20, PROBES)
         value[:quarter] = scaled(fmt.emin - fmt.precision + 1, 0)[:quarter]
+        value[quarter:2 * quarter] = rng.uniform(-1, 1, quarter)
+        value[1] = np.float32(np.uint32(0xBCF75322).view(np.float32))
         value[0] = 0.0
         drawn = [value]
     elif primitive in (jax.lax.sin_p, jax.lax.cos_p):

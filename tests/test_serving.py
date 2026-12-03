@@ -386,7 +386,7 @@ def test_prepacked_serving_keeps_the_source_and_reloads_its_original_tree():
 
 PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8}
 """Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
-armada."""
+an EPYC 7713 (x86-64-v3, the level that needs most) and a 9684X, the decoder's heads 16 wide."""
 
 
 @attending("reference")
@@ -402,8 +402,8 @@ def test_inference_projection_layout_preserves_special_attention_logits(case):
     from dew.nn.projections import inference_projections
 
     model = CausalTransformer(
-        vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, num_kv_heads=1, head_dim=8,
-        mlp_features=32, max_seq_len=64,
+        vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1, head_dim=16,
+        mlp_features=64, max_seq_len=64,
         kv_shared_layers=(1,) if case == "kv_shared" else None, attention_k_eq_v=case == "k_eq_v",
         v_norm=case == "k_eq_v", output_gate=case == "output_gate")
     init = jax.jit(lambda key, tokens: nn.unbox(model.init(key, tokens)))

@@ -195,6 +195,7 @@ partition = _loaded(HERE / "partition.py")
 prepares = _loaded(HERE / "prepares.py")
 VARIANTS = prepares.VARIANTS
 fold = _loaded(HERE / "fold.py")
+narrowing = _loaded(HERE / "narrowing.py")
 command_line = _loaded(HERE / "arguments.py")
 row, parsed_row, row_place, key_parts = rows.row, rows.parsed_row, rows.row_place, rows.key_parts
 grouped_rows = rows.grouped_rows
@@ -947,9 +948,15 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups.
+        # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups. A
+        # check-1 site's kept rows are packed apart from the rest, each such task marked `site`: on a lookup's
+        # miss it runs its site's judge, which only the executor holding the site's maps may run (the train
+        # CI's split).
+        sited = {(name, test) for name, held in marked.items() for test in held}
         tasks: list[tuple[list[tuple[str, str]], float]] = [
-            (held, float(len(held))) for held in kept_tasks(python, found, target)]
+            (held, float(len(held))) for kept in ({row: at for row, at in found.items() if row not in sited},
+                                                  {row: at for row, at in found.items() if row in sited})
+            for held in kept_tasks(python, kept, target)]
         tasks += [([(name, "")], target) for name, seconds in timed.items()
                   if seconds is None and (name, "") not in found]
         tasks += [([(name, group)], weight) for name, cut in groups.items() for group, weight in cut
@@ -970,7 +977,9 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
                             "split": alone, "rows": [row(python, name, group) for name, group in held_rows],
                             "weight": weight + (COLD_SECONDS if cache != "on" and any(
-                                each not in found for each in held_rows) else 0.0), **stamped})
+                                each not in found for each in held_rows) else 0.0),
+                            **({"site": True} if any(each in sited for each in held_rows) else {}),
+                            **stamped})
         # The sites to run whose judge's last run needed its later map tasks draw them at once
         # (`eager_sites`).
         eager = eager_sites(python, [(name, test) for name, held in marked.items() for test in held
@@ -1064,6 +1073,14 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
     return sum(own.get(node, 0.0) for node in nodes) + COLD_SECONDS
 
 
+def sited(group: str) -> bool:
+    """Whether a row's `group` is a check-1 site's judge's (`session.SITE`, its test's own, not a map task's
+    draws span): never a file's whole (""), a cut file's part (`k/n`) or a dry prepare's variant
+    (`k/n@prepare-...`)."""
+    site = session.SITE.fullmatch(group)
+    return site is not None and site["start"] is None
+
+
 def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple[str, str]],
              left: float) -> tuple[list[str], list[dict]]:
     """Of `tests` a task still has to run, those it runs and the rows of those it does not: a row its plan
@@ -1074,6 +1091,12 @@ def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple
     another)."""
     fitting, stale_rows, reading = [], [], run_keys.Reading()
     for name in tests:
+        # A check-1 site's kept row not found is never run here, where its judge would read no maps' draws:
+        # said stale, the queue runs its site again whole (review of the train CI's site split).
+        if name in kept and sited(group):
+            stale_rows.append(stale_row(python, name, group,
+                                        f"{KEPT_UNFOUND}a check-1 site's judge runs only beside its maps"))
+            continue
         # A lookup candidate not found on this worker's own key (`run_keys.LIMIT_ONLY`) is never run here.
         if name in kept and kept[name][1] == run_keys.LIMIT_ONLY:
             stale_rows.append(stale_row(python, name, group,
@@ -2437,6 +2460,11 @@ def main() -> int:
         print(policy(args.base))
         return 0
     if args.operation == "plan":
+        if args.planned is not None:
+            taken = frozenset(args.without.read_text().split()) if args.without is not None else frozenset()
+            given = json.loads(args.planned.read_text())["include"]
+            print(json.dumps({"include": narrowing.narrowed(given, taken)}))
+            return 0
         print(json.dumps({"include": plan(args.target, json.loads(args.timings.read_text())
                                           if args.timings.is_file() else {}, census=args.census)}))
         return 0
