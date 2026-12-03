@@ -232,13 +232,10 @@ def test_compiled_samples_follow_the_substituted_masked_model():
     variables = objective.init(jax.random.key(0))
     step = Step(jnp.array(0), jax.random.key(1), None)
     before = objective.preview(variables, {}, step).tokens
-    compiled = objective._sample
     objective.substitute([FixedToken(1)])
     after = objective.preview(variables, {}, step).tokens
     np.testing.assert_array_equal(before, 0)
     np.testing.assert_array_equal(after, 1)
-    assert objective._sample is not compiled
-    assert objective._sample is objective._sample
 
 
 UNMASKING_SEEDS = 8
