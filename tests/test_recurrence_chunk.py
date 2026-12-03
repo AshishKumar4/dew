@@ -17,14 +17,7 @@ import numpy as np
 import pytest
 import tiny_models
 from arm_arithmetic import on_float64_device
-from contract_support import (
-    ADDS,
-    CANCELLING_LEVELS,
-    FORKED,
-    GIVEN,
-    HELD,
-    normal_float32,
-)
+from contract_support import ADDS, CANCELLING_LEVELS, FORKED, GIVEN, HELD, normal_float32
 from delta_rule_support import stacked_documents
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec as P
@@ -38,11 +31,7 @@ from reference_error import (
 )
 
 from dew.nn import norms
-from dew.nn.kernels import (
-    generation,
-    recurrence,
-    recurrence_chunk,
-)
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kernels.templates import bundles
 from dew.nn.precision import l2norm
