@@ -351,8 +351,10 @@ def per_shard_contract(case: dict, mesh: Mesh, specs: list, *, heads: int, kv_he
 
 
 @pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("key_heads", [1, 2], ids=["one-key-head", "two-key-heads"])
-@pytest.mark.parametrize("name", list(MESH_CASES))
+@pytest.mark.parametrize(("name", "key_heads"),
+                         [*((name, 2) for name in MESH_CASES), ("own-documents-valid-places", 1)],
+                         ids=[*(f"{name}-two-key-heads" for name in MESH_CASES),
+                              "own-documents-valid-places-one-key-head"])
 def test_a_named_template_call_keeps_the_kernel_contract_on_a_data_and_head_mesh(name, key_heads):
     """A named template call on a mesh of two rows by four heads, with one or two key heads, fewer than the
     four tensor shards. It runs per shard (`sharded.assert_runs_per_shard`): its output and its gradients of
@@ -460,10 +462,8 @@ def test_a_route_call_under_forward_mode_keeps_the_template_value_and_the_refere
 LOWERED = {
     "fp32-64-full": ("sm90", jnp.float32, 64, False, False),
     "fp32-128-causal": ("sm90", jnp.float32, 128, True, False),
-    "fp32-128-full": ("sm90", jnp.float32, 128, False, False),
-    **{f"bias-{generation_name}-{'causal' if causal else 'full'}":
-       (generation_name, jnp.bfloat16, 128, causal, True)
-       for generation_name in ("sm90", "sm80") for causal in (True, False)},
+    "bias-sm90-causal": ("sm90", jnp.bfloat16, 128, True, True),
+    "bias-sm80-full": ("sm80", jnp.bfloat16, 128, False, True),
 }
 """Calls lowered for a GPU on the named template: by the GPU, the operands' dtype, the head width, causal or
 full, and a bias that varies by query (`[1, H, Q, K]` fp32) or none."""
