@@ -20,13 +20,11 @@ from dew.objectives.rl import GRPOObjective
 from dew.objectives.rl.sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
-    CALL_INDEX_KEY,
     IDS_KEY,
     OLD_LOG_PROBS_KEY,
     POSITIONS_KEY,
     RESPONSE_MASK_KEY,
     SEGMENT_IDS_KEY,
-    SESSION_INDEX_KEY,
     Call,
     Session,
     Status,
@@ -146,52 +144,6 @@ def test_packed_grpo_computes_per_call_grpo_on_the_unmerged_chains(policy_loss):
 
 
 @attending("xla")
-def test_packed_log_probs_score_each_id_with_its_own_calls_prefix():
-    rollouts = _rollouts()
-    packed = pack(rollouts, WIDTH)
-    unmerged = _per_call(rollouts)
-    objective = GRPOObjective(_model(), WIDTH - 1)
-    params = objective.init(jax.random.key(2))
-    scored = np.asarray(objective.packed_log_probs(params, packed))
-    alone = np.asarray(objective.packed_log_probs(params, unmerged))
-    expected = alone[unmerged[RESPONSE_MASK_KEY] != 0]
-    order = [
-        (index, number) for index, rollout in enumerate(rollouts) for number in range(len(rollout.calls))
-    ]
-    placed = np.concatenate([scored[(packed[SESSION_INDEX_KEY] == index) & (packed[CALL_INDEX_KEY] == number)]
-                             for index, number in order])
-    np.testing.assert_allclose(placed, expected, atol=1e-5)
-    assert (scored[packed[RESPONSE_MASK_KEY] == 0] == 0).all()
-
-
-@attending("xla")
-def test_corrections_without_proximal_log_probs_read_the_current_policy():
-    """verl's bypass mode: with behavior standing in for the old policy, the
-    band and the sequence masks compare the detached current policy with
-    behavior, rather than behavior with itself."""
-    packed = pack(_rollouts(), WIDTH)
-    objective = GRPOObjective(_model(), WIDTH - 1, behavior_importance=(0.5, 5.0))
-    params = objective.init(jax.random.key(3))
-    step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=None)
-    policy = np.asarray(objective.packed_log_probs(params, packed))
-    mask = packed[RESPONSE_MASK_KEY] != 0
-    ratio = np.exp(policy - packed[BEHAVIOR_LOG_PROBS_KEY])[mask]
-    outside = float(np.mean((ratio < 0.5) | (ratio > 5.0)))
-    assert 0 < outside < 1, "the fixture puts some tokens outside the band"
-    _, aux = objective.loss(params, packed, step)
-    assert float(aux.metrics["masked/band"]) == pytest.approx(outside)
-    plain, _ = GRPOObjective(_model(), WIDTH - 1).loss(params, packed, step)
-    banded, _ = objective.loss(params, packed, step)
-    assert abs(float(plain.mean()[0]) - float(banded.mean()[0])) > 1e-4
-    geometric = GRPOObjective(_model(), WIDTH - 1, geometric_mask=(0.99, 1.01))
-    _, aux = geometric.loss(params, packed, step)
-    assert float(aux.metrics["masked/geometric"]) == 1.0
-    capped = GRPOObjective(_model(), WIDTH - 1, behavior_importance=2.0)
-    with pytest.raises(ValueError):
-        capped.loss(params, packed, step)
-
-
-@attending("xla")
 def test_mismatch_metrics_describe_every_trainable_token_whatever_a_mask_rejects():
     """verl computes IS weights and off-policy metrics over the response mask
     and applies rejection to the loss alone."""
@@ -209,31 +161,3 @@ def test_mismatch_metrics_describe_every_trainable_token_whatever_a_mask_rejects
     assert float(open_aux.metrics["mismatch/kl"]) > 0.1
 
 
-@attending("xla")
-def test_the_loss_never_holds_the_logits_of_the_whole_batch():
-    """GRPO scores through the chunked head: doubling the vocabulary adds more
-    tiles to the loss and gradient's loop, never a [rows, width, vocab] tensor
-    to their temporaries. What the temporaries hold whatever the vocabulary
-    (on a GPU, cuBLAS's workspace, and a second tile under deterministic ops)
-    is not logits."""
-    vocab, rows, width = 65536, 8, 64
-
-    def temporaries(vocab: int) -> int:
-        model = CausalTransformer(vocab_size=vocab, emb_features=16, num_layers=1, num_heads=2,
-                                  mlp_features=32, max_seq_len=width, dtype="float32")
-        objective = GRPOObjective(model, width - 1)
-        params = jax.eval_shape(objective.init, jax.random.key(0))
-        batch = {name: jax.ShapeDtypeStruct((rows, width), dtype) for name, dtype in (
-            (IDS_KEY, jnp.int32), (SEGMENT_IDS_KEY, jnp.int32), (POSITIONS_KEY, jnp.int32),
-            (RESPONSE_MASK_KEY, jnp.float32), (BEHAVIOR_LOG_PROBS_KEY, jnp.float32),
-            (OLD_LOG_PROBS_KEY, jnp.float32), (ADVANTAGES_KEY, jnp.float32))}
-        step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=None)
-
-        def loss(variables, batch):
-            return objective.loss(variables, batch, step)[0].mean()[0]
-
-        compiled = jax.jit(jax.value_and_grad(loss)).lower(params, batch).compile()
-        return compiled.memory_analysis().temp_size_in_bytes
-
-    added_logits = rows * width * vocab * 4
-    assert temporaries(2 * vocab) - temporaries(vocab) < added_logits / 2

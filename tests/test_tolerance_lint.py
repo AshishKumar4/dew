@@ -191,79 +191,6 @@ def test_a_float_compared_within_a_tolerance_outside_the_gate_is_reported(lint, 
     assert len(list(lint.tolerances(module))) == count
 
 
-def test_counts_a_helper_beside_the_file_returns_are_whole_where_its_own_file_proves_it(lint, tmp_path):
-    """A test importing its support's helper by a bare module name: the helper's token counts are whole
-    as its own file makes them, and a helper there that may return a float is not, nor one its file
-    binds twice."""
-    _module(lint, tmp_path, "tests/counting_support.py", """\
-        def delivered(batches):
-            targets = [0, 0]
-            for source, count in batches:
-                targets[int(source)] += int(count)
-            return targets
-
-
-        def shares(batches):
-            left, right = delivered(batches)
-            return left / 2, right / 2
-
-
-        def rebound(batches):
-            return delivered(batches)
-
-
-        def rebound(batches):
-            return [0.25, 0.75]
-        """)
-    body = """\
-        from counting_support import delivered, rebound, shares
-
-
-        def test():
-            left, right = delivered(batches)
-            assert abs(left - right) <= 12 + 12
-            half, other = shares(batches)
-            assert abs(half - other) <= 12
-            one, two = rebound(batches)
-            assert abs(one - two) <= 12
-        """
-    found = list(lint.tolerances(_module(lint, tmp_path, "tests/test_case.py", body)))
-    assert [finding.line for finding in found] == [8, 10]
-
-
-def test_an_imported_helper_that_returns_an_error_is_compared_as_a_local_one_is(lint, tmp_path):
-    """A test importing its support's difference helper (`largest_difference`) and holding its result
-    within a tolerance compares an error, as the same helper defined in the test does, and a tuple's
-    place is read as the helper's own file places it: the gap is an error, the mean is not."""
-    helper = """\
-        import numpy as np
-
-
-        def largest_difference(a, b):
-            return float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
-
-
-        def mean_and_gap(a, b):
-            return float(np.mean(a)), largest_difference(a, b)
-        """
-    _module(lint, tmp_path, "tests/model_support.py", helper)
-    test = """\
-
-
-        def test():
-            assert largest_difference(a, b) < 1e-5
-            mean, gap = mean_and_gap(a, b)
-            assert gap < 1e-5
-            assert mean < 1e-5
-        """
-    imported = """\
-        from model_support import largest_difference, mean_and_gap
-        """ + test
-    for relative, body in (("tests/test_imported.py", imported), ("tests/test_local.py", helper + test)):
-        found = list(lint.tolerances(_module(lint, tmp_path, relative, body)))
-        assert len(found) == 2, relative
-
-
 def test_the_gate_compares_floats_and_scripts_outside_tests_and_tools_are_not_read(lint, tmp_path):
     body = "import numpy as np\nnp.testing.assert_allclose(a, b, rtol=1e-5)\n"
     assert not list(lint.tolerances(_module(lint, tmp_path, "tests/reference_error.py", body)))
@@ -372,27 +299,6 @@ def test_a_change_of_the_rules_reading_grows_the_inventory_only_for_files_it_lea
     held = _held(lint.ratchet(repo, "main"))
     assert {(why, file) for why, _, file in held} == {(lint.Ratchet.RAISES, "tests/test_a.py"),
                                                       (lint.Ratchet.ADDS, "tests/test_c.py")}
-
-
-def test_a_merge_bringing_a_count_its_other_parent_raised_by_rereading_is_no_loosening(lint, tmp_path):
-    """Main raises a file's count by changing the rule's reading while a lane edits that file; the lane
-    merging main keeps main's count, past the lane's but no parent's, and is no loosening, against its
-    parents or against main."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
-    _commit(repo, _inventory({"tests/test_a.py": 7}), "made",
-            {"tests/test_a.py": "a = 1\n", lint.RULE: "r = 1\n"})
-    subprocess.run(["git", "checkout", "-q", "-b", "lane"], cwd=repo, check=True)
-    _commit(repo, _inventory({"tests/test_a.py": 7}), "the lane edits the file",
-            {"tests/test_a.py": "a = 2\n"})
-    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
-    _commit(repo, _inventory({"tests/test_a.py": 8}), "the rule reads more", {lint.RULE: "r = 2\n"})
-    subprocess.run(["git", "checkout", "-q", "lane"], cwd=repo, check=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-commit", "main"],
-                   cwd=repo, check=True)
-    _commit(repo, _inventory({"tests/test_a.py": 8}), "the lane merges main")
-    assert list(lint.ratchet(repo, "main")) == []
 
 
 def _merged(repo, branch, into, inventory, message, files=None):

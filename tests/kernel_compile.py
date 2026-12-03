@@ -999,23 +999,27 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
     if builds is not None and not set(builds) <= set(ordered):
         raise ValueError(f"{generation}'s GPUs run {ordered} under this environment, not {builds}")
     found: list[dict] = []
+    judged = ordered if builds is None else tuple(build for build in ordered if build in builds)
     for case in cases:
         runs: dict[str, dict] = {}
-        for build in (ordered if builds is None else tuple(build for build in ordered if build in builds)):
-            run = _header(case, generation)
-            if runs:
-                run["name"] = f"{case.name} under {build}"
-            # This process's compiler's run binds its certifications' dumps alone (`_Bound`); another
-            # build's remakes them as that build assembles them (`_Rebuilt`).
-            rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
-            _run(case, generation, run, build, judge=rebuilt or _Bound(),
-                 earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
-            if rebuilt is not None:
-                run["unjudged"], run["rejected"] = rebuilt.unjudged, rebuilt.rejected
-                run["unqualified"] = sorted({*rebuilt.unqualified, *(
-                    assembled.launch_name(kernel["kernel"], kernel["launch"])
-                    for kernel in run.get("kernels", ()) if kernel["kind"] != "mosaic_gpu")})
-            runs[build] = run
+        # Each launch lowered and compiled alone once for every build's certification of it, each build's
+        # judge remaking that compile's kernels (`report.judged_alike`).
+        with report.judged_alike():
+            for build in judged:
+                run = _header(case, generation)
+                if runs:
+                    run["name"] = f"{case.name} under {build}"
+                # This process's compiler's run binds its certifications' dumps alone (`_Bound`); another
+                # build's remakes them as that build assembles them (`_Rebuilt`).
+                rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
+                _run(case, generation, run, build, judge=rebuilt or _Bound(),
+                     earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
+                if rebuilt is not None:
+                    run["unjudged"], run["rejected"] = rebuilt.unjudged, rebuilt.rejected
+                    run["unqualified"] = sorted({*rebuilt.unqualified, *(
+                        assembled.launch_name(kernel["kernel"], kernel["launch"])
+                        for kernel in run.get("kernels", ()) if kernel["kind"] != "mosaic_gpu")})
+                runs[build] = run
         record, *others = runs.values()
         record["builds"] = dict(zip(list(runs)[1:], others, strict=True))
         found.append(record)

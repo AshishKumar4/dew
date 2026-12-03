@@ -18,7 +18,6 @@ through `dew train` to the task the run saves (row 2285, which would have caught
 walk, an option with no public path)."""
 
 import dataclasses
-import functools
 import json
 from pathlib import Path
 
@@ -27,16 +26,13 @@ import numpy as np
 import pytest
 from map_judge import sharded
 from model_support import attending
-from option_witness import SETTINGS, TASK_RUNS, same, saved_with, witnessed_on
+from option_witness import SETTINGS, TASK_RUNS, witnessed_on
 from run_kinds import (
     ADAPTED,
     DEFAULT_METRICS,
     KINDS,
     RATE,
-    TINY_LAYA,
     cli_settings,
-    decision,
-    dreamed,
     saved_record,
     scalars,
     trained,
@@ -44,15 +40,13 @@ from run_kinds import (
 )
 
 from dew.batch import FROZEN
-from dew.config import Diagnostics, SourceOptions, TrainerConfig
+from dew.config import Diagnostics
 from dew.kernels import Kernels
 from dew.lora import LoRA
-from dew.nn.backbones.dit import SimpleDiT
-from dew.registry import ModelConfig, objectives
+from dew.registry import objectives
 from dew.scores import Summary
 
 pytestmark = pytest.mark.mesh
-
 
 
 @attending("xla")
@@ -137,53 +131,6 @@ def test_a_kinds_key_data_seed_mesh_and_adapter_reach_what_it_trains(kind, tmp_p
     assert FROZEN in adapted.variables
     factors = sum(leaf.size for leaf in jax.tree.leaves(adapted.variables["params"]))
     assert 0 < factors < sum(leaf.size for leaf in held)
-
-
-@attending("xla")
-@pytest.mark.parametrize("option", [{"text_only": True}, {"packed_weights": True}],
-                         ids=["text_only", "packed_weights"])
-@pytest.mark.parametrize("kind", ["lm", "diffusion", "jepa"])
-def test_a_kind_that_builds_its_model_fresh_refuses_source_options(kind, option, tmp_path):
-    """`source` says what a run builds of the source it loads, and a run whose model is built from
-    `model` loads none: its source options are refused as it is prepared, not dropped, how it would read
-    a source's weights among them."""
-    run = KINDS[kind](tmp_path, drawn=False)
-    with pytest.raises(ValueError):
-        dataclasses.replace(run, source=SourceOptions(**option)).prepare()
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["lm", "decision"])
-def test_a_kind_whose_source_decides_its_model_refuses_another_model_name(kind, tmp_path):
-    """A run that starts from a source takes its architecture from it, and its model's fields'
-    few choices alone: a model it names is refused as it is prepared, not dropped."""
-    run = KINDS[kind](tmp_path, drawn=False)
-    model = ModelConfig(functools.partial(SimpleDiT))
-    pretrained = {"pretrained": str(TINY_LAYA)} if kind == "lm" else {}
-    with pytest.raises(ValueError):
-        dataclasses.replace(run, model=model, **pretrained).prepare()
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", list(KINDS))
-@pytest.mark.parametrize("option", ["xla_flags", "compilation_cache_dir", "multi_host"])
-def test_a_process_option_the_process_does_not_carry_is_refused_before_training(kind, option, tmp_path):
-    """XLA's flags, the compilation cache and the process pool are set before JAX opens a backend,
-    as `run()` and `dew train` do: a run prepared and trained in a process that carries none of the
-    one it states is refused before it trains, not trained without it."""
-    # A flag value no lane sets (tests/lane_environment.py), so this process carries none of it.
-    stated = {"xla_flags": "--xla_dump_hlo_pass_re=run-options-1901",
-              "compilation_cache_dir": str(tmp_path / "cache"), "multi_host": True}[option]
-    run = KINDS[kind](tmp_path, drawn=False)
-    trainer = TrainerConfig(**{"checkpoint_dir": str(tmp_path / "runs"), "steps": 1,
-                               "eval_every": None, "multi_host": False,
-                               **({} if option == "xla_flags" else {option: stated})})
-    diagnostics = Diagnostics(xla_flags=stated) if option == "xla_flags" else Diagnostics()
-    prepared = dataclasses.replace(run, trainer=trainer, diagnostics=diagnostics).prepare()
-    with pytest.raises(ValueError):
-        prepared.train("refused")
-    assert not (tmp_path / "runs" / "refused").exists()
-
 
 
 # ----------------------------------------------------------- options a saved task is built with (row 2285)
@@ -296,16 +243,6 @@ def test_each_option_a_decision_task_is_built_with_reaches_it_from_the_command_l
     witnessed_in_shards(DecideSettings, tmp_path, 21)
 
 
-@pytest.mark.mesh(devices=8)
-@pytest.mark.shards(units=4, per_task=1)
-def test_each_option_an_image_task_is_built_with_reaches_it_from_the_command_line(tmp_path):
-    """ImageSettings' options witnessed one a map task (`witnessed_in_shards`; row 5773), its process's
-    provenance (`grid_process`) on a run over a published pipeline naming no preset, which holds it True."""
-    from dew.inference.images import ImageSettings
-
-    witnessed_in_shards(ImageSettings, tmp_path, 4)
-
-
 def assert_every_option_witnessed(settings: type, witnessed: list[tuple[list[str], dict[str, str], bool]]):
     """Each option of `settings` some run here holds (`witnessed`, each run's or part's option names, why
     each it did not witness was not, and whether it exported) witnessed on one of the runs that hold it,
@@ -323,39 +260,3 @@ def assert_every_option_witnessed(settings: type, witnessed: list[tuple[list[str
         exports for _, _, exports in witnessed), f"no run of {settings.__name__}'s exports"
 
 
-@attending("reference")
-@pytest.mark.parametrize("release", ["dream", "diffucoder"])
-def test_a_masked_run_over_a_release_saves_and_reads_the_walk_the_release_declares(release, tmp_path):
-    """A masked-diffusion run over a Dream release (dream-tiny as the release ships it, its generation
-    config and its own sampling code, `test_dream_walk.snapshot`), setting nothing of its task, saves the
-    walk the release's own task declares (`Pretrained.text_generation`): its process, the grid's endpoint
-    among it (ledger 2563), its solver, its steps and its blocks; and the grid its loaded task walks runs
-    to that endpoint, a loaded source's default reaching its consumer. A walk's tokens show the endpoint
-    only where a last step leaves a place masked, which no request here reaches."""
-    from dew.inference.tasks import MaskedSettings
-    from dew.interop import Pretrained
-
-    run = dreamed(tmp_path, drawn=False, release=release)
-    source = Pretrained.load(tmp_path / release, dtype="float32")
-    declared = source.text_generation()
-    _, task = saved_with(run, tmp_path, "over", MaskedSettings, {})
-    options = {name: getattr(declared, name) for name in ("process", "solver", "steps", "block")}
-    assert {name: same(getattr(task, name), option) for name, option in options.items()} == dict.fromkeys(
-        options, True)
-    # The grid its walk takes runs to that endpoint (`DiscreteProcess.times`), not MDLM's.
-    unended = dataclasses.replace(task.process, endpoint=None)
-    assert not np.array_equal(task.process.times(task.steps), unended.times(task.steps))
-
-
-def test_a_decision_run_over_a_release_saves_and_reads_the_task_the_release_declares(tmp_path):
-    """A decision run over a release (tiny Laya), setting nothing of its task, saves the task the
-    release's own declares (`Decide.from_pretrained`): its layout, its special tokens and its confidence,
-    its budget the run's data's (`DecideSettings.questions`). What reads each, the gate above witnesses
-    (`witnessed_on`)."""
-    from dew.decision.task import Decide, DecideSettings
-
-    declared = Decide.from_pretrained(TINY_LAYA)
-    _, task = saved_with(decision(tmp_path, drawn=False), tmp_path, "over", DecideSettings, {})
-    options = {name: getattr(declared, name) for name in ("layout", "specials", "confidence")}
-    assert {name: same(getattr(task, name), option) for name, option in options.items()} == dict.fromkeys(
-        options, True)

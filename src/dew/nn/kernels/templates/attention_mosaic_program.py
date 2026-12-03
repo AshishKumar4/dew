@@ -20,7 +20,6 @@ import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 
@@ -69,7 +68,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.cost import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
-from dew.nn.programs import branches, called, equations, flattened, is_inlined_call, live, on_tile
+from dew.nn.programs import branches, called, equations, is_inlined_call, live, on_tile
 
 
 def few_rows(family: mosaic.Family, rows: int | None) -> bool:
@@ -781,6 +780,14 @@ def _off_tile(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
     return False
 
 
+def _prologue_tile(param: Side, rows: int, width: int) -> tuple[int, ...]:
+    """A query prologue parameter's shape as a consumer's prologue reads it (`attention_mosaic_forward.
+    _prologued`): a head's scalar, a row's entries at their own columns (`Kind.OUTPUT`), else the tile's."""
+    if param.axes == Kind.HEAD:
+        return ()
+    return (rows, param.value.shape[-1]) if param.axes == Kind.OUTPUT else (rows, width)
+
+
 def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
                  differentiated: bool = False, query: tuple | None = None,
                  output: jax_core.Jaxpr | None = None) -> list[jax_core.Jaxpr]:
@@ -793,7 +800,7 @@ def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
         rows, width, dtype = query
         traced.append(jax.make_jaxpr(hooks.query.fn)(
             jax.ShapeDtypeStruct((rows, width), dtype), jax.ShapeDtypeStruct((rows, 1), jnp.int32),
-            *(jax.ShapeDtypeStruct(() if param.axes == Kind.HEAD else (rows, width), param.value.dtype)
+            *(jax.ShapeDtypeStruct(_prologue_tile(param, rows, width), param.value.dtype)
               for param in hooks.query.sides)).jaxpr)
     # A keyed launch's hook is its fingerprint (`tuning.program`), whose lowering its live call established.
     if callable(hooks.score.fn):
@@ -2233,58 +2240,26 @@ def tile_values(values, tile):
             and (columns is None or v.aval.shape[1] == columns)}
 
 
-def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None]):
+def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], late: Iterable = ()):
     """A live equation, its tile operands still needed before it runs, its unrelated tiles that survive it,
-    and the tiles held as its result is made. Walk backwards so last uses need no separate index."""
+    and the tiles held as its result is made. Walk backwards so last uses need no separate index. An input
+    in `late` (a prologue's parameter its consumer loads where the program first reads it) is held from
+    that first read, not from the program's start."""
+    eqns = live(jaxpr.eqns, jaxpr.outvars)
+    late = set(late)
+    first = {}
+    for index, eqn in enumerate(eqns):
+        for v in eqn.invars:
+            if isinstance(v, jax_core.Var) and v in late:
+                first.setdefault(v, index)
     needed = tile_values(jaxpr.outvars, tile)
-    for eqn in reversed(live(jaxpr.eqns, jaxpr.outvars)):
+    for index in reversed(range(len(eqns))):
+        eqn = eqns[index]
         made = tile_values(eqn.outvars, tile)
         across = needed - made
         needed = across | tile_values(eqn.invars, tile)
         yield eqn, needed, across, needed | made
-
-
-def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None):
-    """The heaviest simultaneous two-dimensional values: output-hook tiles at their replayed chunk
-    width, or query prologue tiles of the candidate's rows and each value's own width."""
-    best = ()
-    peak_bits = 0
-
-    def take(values):
-        nonlocal best, peak_bits
-        tiles = tuple((tile[0], chunk or v.aval.shape[1], v.aval.dtype) for v in values)
-        bits = sum(rows * width * jax.dtypes.itemsize_bits(dtype) for rows, width, dtype in tiles)
-        if bits > peak_bits:
-            best, peak_bits = tiles, bits
-
-    def opened(eq):
-        if eq.primitive is lax.cond_p and isinstance(eq.invars[0], jax_core.Literal):
-            # on_tile runs the selected branch of a literal index, not the more expensive alternative.
-            branch = branches(eq)[int(np.asarray(eq.invars[0].val))]
-            return branch, tuple(branch.consts), eq.invars[1:], None
-        body = called(eq)
-        return None if body is None else (body, tuple(body.consts), eq.invars, None)
-
-    def visit(body, held, aliases):
-        def together(values):
-            return held | {outer for v in values if isinstance(outer := aliases.get(v, v), jax_core.Var)}
-        body, _, _ = flattened(body, opened)
-        # A conditional may return several values of which its caller reads just one. Let JAX prune
-        # the unused branch results and their producers before pricing the surviving program.
-        body, _ = partial_eval.dce_jaxpr(body, used_outputs=True, instantiate=True)
-        take(together(tile_values(body.outvars, tile)))
-        for eq, before, across, during in tile_lifetimes(body, tile):
-            if eq.primitive is lax.cond_p:
-                take(together(before))
-                for branch in branches(eq):
-                    mapped = {v: aliases.get(arg, arg) if isinstance(arg, jax_core.Var) else arg
-                              for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
-                    visit(branch, together(across), mapped)
-            else:
-                take(together(during))
-
-    visit(jaxpr, set(), {})
-    return best
+        needed = needed - {v for v, at in first.items() if at == index}
 
 
 def entrywise_hook(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],

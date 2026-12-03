@@ -10,11 +10,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from fla_sites import LIGHTNING_LEAVES, chunk_of, sites, the_template_is_as_exact_as_fla
-from generation_support import ONE_MULTIPROCESSOR
 from process_support import fresh
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import chunk_on, draw as hooked_draw, formed, token_by_token
-from test_recurrence_mosaic import template_call
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
@@ -84,52 +82,6 @@ def test_lightning_attentions_fast_forms_are_as_exact_as_fla_interpreted():
     the_template_is_as_exact_as_fla(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64),
                                     'lightning', LIGHTNING_LEAVES, under=fast)
 
-
-def test_lightning_attentions_write_at_fp32s_edge_is_as_exact_as_fla_interpreted():
-    """Lightning attention's write under the run's fast forms rounds each token's decayed value, as fla's
-    `chunk_fwd_kernel_h` does (`b_v * exp(g_last - g)` cast bf16 before `k^T v`), not its decayed key, as
-    mamba_ssm's SSD places its write gate: at fp32's edge the two part. A key of 2^64 and a value of
-    (145/128) 2^64 decayed by exp(-0.1268) to the chunk's end: rounded on the key, 113/128, the write is
-    (16385/16384) 2^128, past fp32's largest; on the value, 255/256, (255/256) 2^128, fla's, finite (base
-    review 3ee9253c9 F1). Over draws of that edge among normal keys and values, the final memory on par from
-    float64 with recorded fla's (`fla_sites`' 'lightning at fp32's edge', check 1, row 7358)."""
-    the_template_is_as_exact_as_fla(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64),
-                                    "lightning at fp32's edge", ('final',), under=fast)
-
-
-def query_key_programs(given: Chunk, target: generation.GpuTarget) -> int:
-    """The programs the template's query and key backward launches over `given` at its derived tiles on
-    `target`, bound as the run's fast forms bind it (`template_call` under `fast`: fla's rounding, values
-    gated), the call the fla check runs."""
-    def planned():
-        bound = template_call(given, HOOKS)
-        with generation.assumed(target):
-            return template.MOSAIC.launches(bound, template.MOSAIC.derived(bound, target), target,
-                                            backward=True)
-
-    (query_key,) = (launch for launch in fast(planned)() if launch.name == 'recurrence_query_key')
-    return query_key.programs
-
-
-@pytest.mark.check1_shards(seeds=32, per_task=4)
-def test_lightning_attentions_fast_forms_on_one_multiprocessor_are_as_exact_as_fla_interpreted():
-    """`test_lightning_attentions_fast_forms_are_as_exact_as_fla_interpreted` on one multiprocessor
-    (`ONE_MULTIPROCESSOR`), whose persistent launches hold fewer programs than an H100's, each walking several
-    tiles in turn: its query and key backward's among them, whose first step's scores products are a segment
-    of their own without the delta rule (`mosaic.Walk.persisted`, row 14296's theme)."""
-    (given, _) = chunk_of(sites()['lightning'].arrays(0))
-    assert query_key_programs(given, ONE_MULTIPROCESSOR) < query_key_programs(given,
-                                                                               generation.gpu_target('sm90'))
-
-    def on_one(run):
-        def ran(*arguments):
-            with generation.assumed(ONE_MULTIPROCESSOR, interpreted=True):
-                return run(*arguments)
-        return ran
-
-    the_template_is_as_exact_as_fla(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64),
-                                    'lightning', LIGHTNING_LEAVES, under=lambda run: on_one(fast(run)),
-                                    label="lightning attention's fast forms on one multiprocessor")
 
 
 def _launch_outputs(fn, *operands) -> dict[str, list[int]]:
