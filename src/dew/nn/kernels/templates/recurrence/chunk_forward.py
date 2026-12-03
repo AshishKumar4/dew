@@ -241,25 +241,31 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     # added to the output after it, landed fp32 (the output rounded once).
     fused = skip if call.gated_keys else None
     epilogue, sides = None, ()
-    # The epilogue normalizes a row whole across its value blocks; a chunk walked a block of rows at a time
-    # (`Call.pair`) stores its rows a block at a time, so there the layers' norm follows the launch, but for
-    # one whose group spans several heads, whose launch emits its rows' sums a block at a time (`heads`).
-    after = normed if normed is not None and call.pair_blocks > 1 and normed.heads == 1 else None
-    if normed is not None and after is None:
+    # The epilogue in the launch where it follows the skip there and normalizes the rows the launch stores: a
+    # row whole across its value blocks, but where a chunk walks a block of rows at a time (`Call.pair`), or
+    # a group spanning several heads, whose launch emits its rows' sums a block at a time (`heads`). Else the
+    # layers' norm follows the launch, the skip added first.
+    in_launch = (normed is not None and (skip is None or fused is not None)
+                 and (call.pair_blocks == 1 or normed.heads > 1))
+    after = normed if normed is not None and not in_launch else None
+    if in_launch:
         # The norm a row hook over the head's real values (`norms.norm_row_hook`): its gate laid as the
-        # output's rows and heads are, its weight every head's, each padded to the launch's value width.
+        # output's rows and heads are, its weight every head's, each padded to the launch's value width; a
+        # group's over several heads reads no weight (its norm finished from the launch's sums).
         columns = call.value_width
-        assert gate is not None and weight is not None, "an epilogue reads its gate and weight"
+        assert normed is not None and gate is not None and weight is not None, "an epilogue reads its sides"
+        padded = None if normed.heads > 1 else zero_padded(weight, 0, columns).astype(jnp.float32)
         hook = norms.norm_row_hook(normed, run.value_width, out_dtype,
-                                        run.laid(zero_padded(gate, 3, columns)).reshape(call.rows, call.heads,
-                                                                                         columns),
-                                        zero_padded(weight, 0, columns).astype(jnp.float32))
+                                   run.laid(zero_padded(gate, 3, columns)).reshape(call.rows, call.heads,
+                                                                                    columns), padded)
         epilogue = Normed.of(hook, jnp.dtype(normed.read_in or jnp.float32).name)
         sides = tuple(side.value for side in hook.sides)
     turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
     # Read back by the norm after the launch, its rows land in the norm's read dtype, as the epilogue reads
-    # the launch's fp32 sums.
-    landed = jnp.dtype(after.read_in or jnp.float32) if after is not None else out_dtype
+    # the launch's fp32 sums; fp32 where the skip is added after it (the output rounded once).
+    later = fused is None and skip is not None
+    landed = (jnp.dtype(jnp.float32 if later else after.read_in or jnp.float32) if after is not None
+              else out_dtype)
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
                       scale=run.scale, out_dtype=landed, scores=run.scores, skip=fused, normed=epilogue,
                       sides=sides, turn_loads=turn_loads)
@@ -269,7 +275,6 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
         return run.unlaid(o.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
 
     if epilogue is not None:
-        assert fused is not None or skip is None, "the epilogue follows the skip"
         if epilogue.emits and normed is not None:
             # Each head's totals `[HV, R]` laid as its rows are: the group's norm finished from them in one
             # pass over the output (`norms.grouped_finished`).
@@ -281,7 +286,11 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
         return o, final, (run.a, (run.w, run.h, run.corrected, run.stored,
                                   run.prefix if call.per_key else None))
     if after is not None:
-        read = unlaid(o).astype(after.read_in or jnp.float32)
+        o = unlaid(o)
+        if later:
+            # The skip added and rounded as a launch with no norm rounds its output, then read by the norm.
+            o = recurrence.skip_added(o, skip, v, jnp.float32).astype(run.dtype)
+        read = o.astype(after.read_in or jnp.float32)
         return norms.output_normed(after, read, gate, weight, out_dtype, jnp.float32), final, (
             run.a, (run.w, run.h, run.corrected, run.stored, None))
     o = unlaid(o)

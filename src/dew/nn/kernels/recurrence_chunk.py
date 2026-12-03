@@ -500,8 +500,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
 
 def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[..., str], run,
             product_kernel, operands: tuple, walked: tuple, gate, weight, *, work, dtype, fuses: bool,
-            parameters: tuple[int, ...] = (5,), decay: int | None = 3,
-            recurrent: tuple[int, ...] = (0, 1, 2, 3, 4, 6)):
+            parameters: tuple = (5,), decay: int | None = 3, recurrent: tuple = (0, 1, 2, 3, 4, 6)):
     """`_on_kernels`' call whose output leaves through the epilogue's gated norm `norm` (`hooks.output`): the
     recurrence on its kernels (`_per_product`), its output named as the recurrence's
     (`residuals.recurrence_output`), normed after the launches outside their rule (`recurrence.normed`),
@@ -509,9 +508,8 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
     derivative is taken, the forward's output launch takes the norm where the call `fuses` it, its plan holds
     it and its gate and weight vary where the recurrence does. In the rule in training a rung kept the normed
     output beside the output the norm read (the gate scales after the norm, so the norm's gradient takes the
-    latter): 3.42 GiB a GPU of Qwen3.5-4B's two-device step (row 14433). `parameters` and `decay` are the
-    call's as `_per_product` takes them, and `recurrent` its operands the recurrence varies with:
-    `_on_kernels`' by default, `_rated_scan`'s its own."""
+    latter): 3.42 GiB a GPU of Qwen3.5-4B's two-device step (row 14433). `parameters`, `decay` and
+    `recurrent` (the operands the recurrence varies with) are `_on_kernels`' by default."""
     def through(out, gate, weight):
         read = recurrence_output(out.astype(norm.read_in or work))
         normalized = recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype,
@@ -1920,9 +1918,10 @@ def _template_launch(query, key, value, g, beta, state, starts, firsts, skip, fo
         # The table's memories a row's and head's, and the documents' operands as `Forked` places them.
         memory = P(four[0], None, four[2], None, None)
         walked = forked.specs(four[0], four[2])
-    # An epilogue's gate the values' and its weight every shard's whole.
+    # An epilogue's gate the values', and its weight every shard's whole, a head's own split with its heads.
+    held = P() if weight is None or weight.ndim == 1 else P(four[2], None)
     optional = [(state, memory), (starts, resets), (firsts, resets), (skip, P(four[2])), (reads, four),
-                (gate, four), (weight, P())]
+                (gate, four), (weight, held)]
     operands = (query, key, value, g, beta, *(x for x, _ in optional if x is not None),
                 *(() if forked is None else forked.walked))
     specs = (four, four, four, decays, three, *(spec for x, spec in optional if x is not None),
@@ -2034,8 +2033,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     `Chunk.loads`) walks its documents in place on the portable math and the TPU's scan, each taking its
     memory up at its first token (`ssd.tpu_documents`), their table's given memories `state` `[B, S', Hv, Dk,
     Dv]`; mamba_ssm's port takes none (`SSD_SUPPORTS`). With `normed` (`hooks.output`), the output leaves
-    through its gated norm in `dtype` (`_normed`): in the template's output launch after its skip where the
-    forward fuses it, its rows' totals emitted where a norm group spans several heads (Mamba-2's)."""
+    through its gated norm in `dtype` (`_normed`), in the template's launch where the forward fuses it."""
     rate = given['rate'].astype(work)
     skip = given['skip'].astype(work) if hooks.skip else jnp.zeros(rate.shape, work)
     # The skip the template's own and its gradient's (`chunk_forward.forward`, `_local_back`) as mamba_ssm
@@ -2045,12 +2043,13 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     # forward, 0.094 of its gradient (ssd-rounded-h100-fdab2424c). Decided once, for the call the run makes.
     operand = jnp.dtype(jnp.result_type(query, key, value))
     fast = fast_rounding(operand)
-    narrow = hooks.output is None and jnp.dtype(dtype) == operand
+    narrow = jnp.dtype(dtype) == operand and (hooks.output is None or jnp.dtype(hooks.output.read_in or work)
+                                               == operand)
     taken = skip if hooks.skip else None
 
-    def product_kernel(product: str, **fused) -> str:  # its epilogue's (`_normed`) in the operands' dtype
+    def product_kernel(product: str, **fused) -> str:  # its epilogue's (`_normed`'s probe) unreported
         return scan_kernel(query, key, value, g, beta, state, starts, chunk_size=chunk_size,
-                           max_segments=max_segments, product=product, skip=taken,
+                           max_segments=max_segments, product=product, skip=taken, report=not fused,
                            wide=False if fused else not narrow, forked=forked, rounded=fast, firsts=firsts,
                            **fused)
 
@@ -2065,8 +2064,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                                        skip=skip if hooks.skip else None, forked=forked,
                                        max_segments=max_segments, scale=1.0, delta=False,
                                        wide=False if fused else not narrow, rounded=fast, **fused)
-            # A run given the epilogue returns its output normed, in `dtype`.
-            return (out if fused else out.astype(work)), final
+            return (out if fused else out.astype(work)), final  # an epilogue's normed, in `dtype`
         operand = jnp.result_type(query, key, value)
         x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))
         head_dim, state_size = x.shape[-1], B.shape[-1]
@@ -2088,13 +2086,15 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                                   scale=1.0, delta=False, dtype=work, forked=forked)
         return recurrence.skipped(hooks, out, wide, {'skip': skip}, work), final
 
-    # The rate and the skip's `D` (operands 5 and 6) are the call's parameters; the norm in the launch where
-    # no kernel is named for it (`_on_kernels`' rule), after the skip the output launch adds (`gated_keys`).
+    # The rate and the skip's `D` (operands 5 and 6) the call's parameters; a norm as `_on_kernels` takes it.
     operands = (query, key, value, g, beta, rate, skip, state, starts, firsts)
     walked = () if forked is None else forked.walked
     if normed is None:
         return _per_product(SCAN.bound(product_kernel), run, *operands, *walked, parameters=(5, 6))
-    fuses = jnp.dtype(dtype) == operand and forced(Choice.RMS_NORM) is None
+    # A launch reads what it stores (the norm's read dtype the operands'), a head split each group whole.
+    eligible = (_shard_specs(value.shape, key.shape[2], g.ndim)[0][2] is None
+                or (value.shape[2] // key.shape[2]) % normed.heads == 0) and forced(Choice.RMS_NORM) is None
+    fuses = jnp.dtype(dtype) == operand == jnp.dtype(normed.read_in or work) and eligible
     return _normed(hooks, normed, SCAN.bound(product_kernel), run, product_kernel, operands, walked,
                    given['z'], given['weight'], work=work, dtype=dtype, fuses=fuses, parameters=(5, 6),
                    decay=None, recurrent=(0, 1, 2, 3, 4, 7))
@@ -2264,14 +2264,14 @@ def chunk_rounding(delta: bool, dtype, *, released: bool = False) -> bool:
 def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_size: int,
                 max_segments: int | None = None, product: str = 'forward', skip=None,
                 wide: bool = True, forked: Forked | None = None, rounded: bool | None = None,
-                firsts=None, normed: norms.OutputNorm | None = None, gate=None, weight=None) -> str:
+                firsts=None, normed: norms.OutputNorm | None = None, gate=None, weight=None,
+                report: bool = True) -> str:
     """The kernel the scan's selector (`SCAN`) gives a rated scan over these operands (`_rated_scan`'s:
     `value` the SSD's `x`, `key` its `B`, `query` its `C`) for `product` ('forward', 'training'), the
     template's implementations bound to it as the run calls it (its fused `skip`, None where added after,
-    its output `wide` or in the operands' dtype, and its epilogue's gated norm `normed` over `gate` and
-    `weight` where its output launch takes it, as `port_kernel` binds it), on the target (`generation`'s, an
-    assumed one's within `assumed`), at the call's numbers `rounded` (`fast_rounding`'s where None;
-    `port_kernel`'s rule), reported as its route."""
+    its output `wide` or in the operands' dtype, its epilogue's norm `normed` over `gate` and `weight` as
+    `port_kernel` binds it), on the target (`generation`'s, an assumed one's within `assumed`), at the call's
+    numbers `rounded` (`fast_rounding`'s where None; `port_kernel`'s rule), reported unless `not report`."""
     # The scan launches its operands in their common dtype (`_rated_scan`'s `launched`), which its cell and
     # its rounding read.
     dtype = jnp.dtype(jnp.result_type(query, key, value))
@@ -2284,7 +2284,7 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
     case = scan_case(value, key, chunk_size, padded=True, call=call, product=product,
                      forked=forked is not None, packed=starts is not None or firsts is not None,
                      shards=(shard_value, shard_key), dtype=dtype, wide=wide, tables=tables)
-    return select(SCAN, case).kernel
+    return select(SCAN, case).kernel if report else selected(SCAN, case).name
 
 
 SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
