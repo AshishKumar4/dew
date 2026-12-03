@@ -210,8 +210,7 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
     epilogue, epilogue_axes, epilogue_operands = _joined(
         joined, lhs, paired, (epilogue, epilogue_axes, epilogue_operands), transpose_lhs=transpose_lhs,
         parts=(prologue, packed_flag, step_scales, mx_scales, gather), packed_rows=packed_rows)
-    k = k if linked is None else linked.depth
-    rows = rows if gather is None else gather.shape[0]
+    k, rows = k if linked is None else linked.depth, rows if gather is None else gather.shape[0]
     dtypes, forms = quantized.typed_outputs(out_dtypes or (out_dtype,), out_forms, tiles, dense=dense)
     if 0 in (k, rows):
         return no_depth.outputs(side_by_side, (rows, n), group_sizes, paired, scatter, dtypes, out_dtypes,
@@ -224,9 +223,9 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
     row_tile = tiles.block_m * tiles.cluster
     table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
-    prologue_operands = sides_extended(prologue_operands, prologue_axes, held)
+    prologue, prologue_operands = _sector_read(fam, prologue, sides_extended(prologue_operands, prologue_axes,
+                                                                             held), prologue_axes, 'depth')
     epilogue_operands = sides_extended(epilogue_operands, epilogue_axes, held)
-    prologue, prologue_operands = _sector_read(fam, prologue, prologue_operands, prologue_axes, 'depth')
     can_balance = dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
     tail = _dense_tail(tiles, dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
                        balanced=can_balance and balanced, stored=quantized.stored_bytes(dtypes, forms))
