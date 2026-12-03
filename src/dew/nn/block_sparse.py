@@ -138,18 +138,6 @@ def moba_selection(gate: jax.Array, keep: jax.Array, top_k: int) -> jax.Array:
     return top_k_selection(gate, keep[:, None], top_k - 1)
 
 
-def moba_attention(query: jax.Array, key: jax.Array, value: jax.Array, *, block: int, top_k: int,
-                   implementation: AttentionImpl = "auto") -> jax.Array:
-    """MoBA's causal attention over one sequence a row: each query head reads its own block up to it and
-    the earlier blocks its gate selects (`moba_selection`, `top_k` of them with its own), the template's
-    indexed form a head a row (`selected_attention`). `query` `[B, S, H, D]`, `key` and `value`
-    `[B, S, G, D]`; `[B, S, H, Dv]` out."""
-    chunks = moba_chunks(key.shape[1], block, rows=key.shape[0])
-    selected = moba_selection(*moba_gate(query, key, chunks, block), top_k)
-    return selected_attention(query, key, value, selected, window_runs(chunks.windows), own=chunks.own,
-                              implementation=implementation)
-
-
 def nsa_selection(compressed_weights: jax.Array, *, stride: int, length: int, block: int, top_k: int,
                   queries: int, initial: int = 1, local: int = 2) -> jax.Array:
     """NSA's selection (arXiv 2502.11089 §3.3.2): a GQA group's compressed branch's attention weights

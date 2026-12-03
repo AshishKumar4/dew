@@ -9,7 +9,6 @@ from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype
 
@@ -17,7 +16,7 @@ from dew import _records
 from dew.interop.components import bind_component, component_source
 from dew.interop.config_records import NativeFields, native_fields
 from dew.interop.unread import Stored
-from dew.interop.weights import ParamTree, equal, translate_parameters
+from dew.interop.weights import equal
 from dew.nn.kernels.options import owned_program
 from dew.nn.text_checkpoints import DEFAULT_MODEL
 from dew.nn.text_encoders import CLIP, CLIPTextTransformer, CLIPVisionTransformer, T5EncoderTransformer
@@ -215,13 +214,6 @@ def _clip_path(hf_name: str) -> tuple[str, ...] | None:
     raise ValueError(f"unknown tensor name {hf_name!r}")
 
 
-def translate_weights(
-    hf_tensors: Mapping[str, np.ndarray], *, param_dtype: str = "float32"
-) -> ParamTree:
-    """Text-tower parameters; storage precision is independent of compute dtype."""
-    return translate_parameters(hf_tensors, _text_path, param_dtype)
-
-
 def bind_text_tower[Tower: nn.Module](
     name: str, translate: Callable[[Mapping[str, object]], NativeFields[Tower]],
     path_of: Callable[[str], tuple[str, ...] | None], name_or_dir: str, revision: str | None,
@@ -383,14 +375,4 @@ def t5_embedding(hf_tensors: Mapping[str, Stored]) -> None:
         raise ValueError(f"{present[0]} and {present[1]} are one tied embedding, and this "
                          f"checkpoint's two copies differ")
 
-def translate_t5_weights(
-    hf_tensors: Mapping[str, np.ndarray], *, param_dtype: str = "float32"
-) -> ParamTree:
-    """HF T5 encoder tensors into a parameter tree at the requested precision.
-
-    Dense kernels transpose from torch to Linen; embeddings, norms and
-    relative bias tables keep their layout.
-    """
-    t5_embedding(hf_tensors)
-    return translate_parameters(hf_tensors, _t5_path, param_dtype)
 

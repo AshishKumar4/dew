@@ -2057,8 +2057,8 @@ def _scaled_exp_tangent(primals, tangents):
 
     def pulled(held, index, cotangent):
         value, exponent = held
-        return (_summed_to(_scaled_exp(cotangent, exponent), value) if index == 0
-                else _summed_to(_times_decayed(exponent, value, cotangent), exponent))
+        return (sharding.summed_like(_scaled_exp(cotangent, exponent), value) if index == 0
+                else sharding.summed_like(_times_decayed(exponent, value, cotangent), exponent))
 
     return out, _linear_tangent(primals, tangents, out, moved, pulled)
 
@@ -2263,7 +2263,7 @@ def _decayed_terms_linear(terms, primals, tangents, out):
         derived = derivative(index, len(operands))
         if not derived:
             return jnp.zeros_like(like, dtype=jnp.promote_types(like.dtype, jnp.float32))
-        return _summed_to(_decayed_terms(derived, exponent, *operands, cotangent), like)
+        return sharding.summed_like(_decayed_terms(derived, exponent, *operands, cotangent), like)
 
     return _linear_tangent(primals, tangents, out, None, pulled, joined)
 
@@ -2271,13 +2271,8 @@ def _decayed_terms_linear(terms, primals, tangents, out):
 def _broadcast_to(tangent, like):
     """`tangent` over `like`'s shape, varying over the manual mesh axes `like` varies over
     (`sharding.varying_like`), and placed as `like` is where an Explicit axis places it: a tangent formed
-    from fewer operands than its primal, `_summed_to`'s dual."""
+    from fewer operands than its primal, `sharding.summed_like`'s dual."""
     return sharding.placed_like(sharding.varying_like(jnp.broadcast_to(tangent, like.shape), like), like)
-
-
-def _summed_to(cotangent, like):
-    """`cotangent` as `like`'s cotangent, every sum taken wide (`sharding.summed_like`)."""
-    return sharding.summed_like(cotangent, like)
 
 
 _decayed_products = contracted("test_a_decayed_sum_of_products_holds_every_order")(

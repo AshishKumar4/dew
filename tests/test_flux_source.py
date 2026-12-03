@@ -462,7 +462,7 @@ def test_the_tied_t5_embedding_maps_under_either_name(source):
     carrying neither is refused rather than initialized.
     """
     from dew.interop.diffusion import component_tensors
-    from dew.interop.text_encoders import _t5_path, translate_t5_weights
+    from dew.interop.text_encoders import _t5_path, t5_embedding
     from dew.interop.weights import record_layouts
 
     tensors = dict(component_tensors(source / "pipeline", "text_encoder_2"))
@@ -478,13 +478,11 @@ def test_the_tied_t5_embedding_maps_under_either_name(source):
         bound = [entry.name for entry in layouts
                  if entry.paths[0][-2:] == ("embed_tokens", "embedding")]
         assert sorted(bound) == sorted(f"text_encoder_2/{name}" for name in stored)
-        np.testing.assert_array_equal(
-            translate_t5_weights(variant)["embed_tokens"]["embedding"], embedding)
     disagreeing = dict(tensors)
     disagreeing["shared.weight"] = np.asarray(embedding) + 1.0
     disagreeing["encoder.embed_tokens.weight"] = np.asarray(embedding)
     with pytest.raises(ValueError):
-        translate_t5_weights(disagreeing)
+        t5_embedding(disagreeing)
     with pytest.raises(ValueError):
-        translate_t5_weights({name: value for name, value in tensors.items()
-                              if name not in ("shared.weight", "encoder.embed_tokens.weight")})
+        t5_embedding({name: value for name, value in tensors.items()
+                      if name not in ("shared.weight", "encoder.embed_tokens.weight")})
