@@ -42,10 +42,21 @@ sections (the standard library's, the third parties', Dew's) and order (`imports
 def imports(text: str) -> list[str]:
     """The imports `text` reads (`IMPORTS`), each where it reads its name, a blank line between sections."""
     # A name read as a module's (`np.`) or a generic's (`Callable[`), never a keyword argument's.
-    found = [[line for name, line in section.items() if re.search(rf"(?<![\w.]){name}[.\[]", text)]
+    found = [_joined([line for name, line in section.items() if re.search(rf"(?<![\w.]){name}[.\[]", text)])
              for section in IMPORTS]
     return [line for number, lines in enumerate(section for section in found if section)
             for line in ([""] if number else []) + lines]
+
+
+def _joined(lines: list[str]) -> list[str]:
+    """`lines` with the names one module gives (`from m import a`, `from m import b`) in one import, as the
+    tree's import order writes them."""
+    joined: dict[str, list[str]] = {}
+    for line in lines:
+        module, _, name = line.partition(" import ")
+        joined.setdefault(module, []).append(name)
+    return [f"{module} import {', '.join(names)}" if module.startswith("from ") else module
+            for module, names in joined.items()]
 
 
 class Unprintable(ValueError):
