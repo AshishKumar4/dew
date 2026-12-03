@@ -28,9 +28,9 @@ from dew.algebra.tangent_meanings import (
 ELEMENTS = 4096
 """An elementwise case's length: its form reads the extent from its operands, so one length serves all."""
 
-ROWS = (64, 48), (64, 6, 8), (64, 3, 4, 5)
-"""A row reduction's cases: rows first, then one, two and three reduced axes, each axis an extent of its own,
-which its form reads from its operands."""
+ROWS = (64, 48), (64, 6, 8), (64, 3, 4, 5), (64, 2, 3, 4, 5)
+"""A row reduction's cases: rows first, then one to four reduced axes (a rank-four operand reduced whole),
+each axis an extent of its own, which its form reads from its operands."""
 
 FLOATS = (jnp.float32,)
 """The working dtype a tangent is generated for: a narrower float's (bfloat16, float16, a float8) tangent

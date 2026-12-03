@@ -50,6 +50,13 @@ def _key(forms: Forms, operands: Sequence) -> tuple:
     return case_of(operands) if forms.shaped else dtypes_of(operands)
 
 
+def placed_like(value):
+    """`value`'s placement on an explicit mesh, as a broadcast beside it takes it; None elsewhere (a form's
+    broadcast unplaced, as traced): `printed.formed`'s `borrow_placement`."""
+    sharding = jax.typeof(value).sharding
+    return None if sharding.mesh.empty else sharding
+
+
 def table_name(name: str) -> str:
     """The name of a generated module's table of `name`'s forms (`Forms`)."""
     return f"_{name}_forms"

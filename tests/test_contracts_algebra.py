@@ -2,6 +2,7 @@
 contracts): every order finite wherever its float64 truth is a normal float32 and its plain float32 formula is
 finite."""
 
+import dataclasses
 import types
 
 import jax
@@ -193,17 +194,21 @@ def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype)
                                   np.asarray(wide.astype(dtype).astype(jnp.float32)))
 
 
-def test_a_float64_derived_tangent_is_its_truth_past_float64s_rounding():
-    """A float64 derived tangent is the truth's own (`tangent_meanings`): the logistic's slope at 40,
-    `s(40) s(-40)`, about 4.25e-18, where `s (1 - s)` rounds it to zero."""
-    from dew.nn import activations
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_a_float64_derived_tangent_is_its_truth_by_policy(forms):
+    """A float64 derived tangent is the truth's own (`tangent_meanings`), by policy as the kernels' slope is
+    (`precision.logistic_and_slope`): the logistic's at 40 under the accurate forms `s(40) s(-40)`, about
+    4.25e-18, and under the fast ones `s (1 - s)`, which rounds it to zero."""
+    from dew.nn import activations, precision
+    from dew.nn.kernels import generation
 
-    with jax.enable_x64(new_val=True):
+    with (jax.enable_x64(new_val=True),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
         x = jnp.float64(40.0)
         slope = jax.grad(activations.logistic)(x)
-        truth = activations.logistic_meaning(x) * activations.logistic_meaning(-x)
-        assert float(truth) > 0
-        np.testing.assert_array_equal(np.asarray(slope), np.asarray(truth))
+        _, kernels = precision.logistic_and_slope(x)
+    np.testing.assert_array_equal(np.asarray(slope), np.asarray(kernels))
+    assert (float(slope) > 0) == (forms == "accurate")
 
 
 def test_a_decayed_pair_holds_its_derivatives():
