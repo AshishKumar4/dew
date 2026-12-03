@@ -284,9 +284,7 @@ def _entered_dot(reader, memory, live, first, second, third, scale):
     exceeds FP32 do we need to move its leading decay into the reader. The final scale belongs
     to the state representation, not to the reader before contraction.
     """
-    reader = _gate_rows(live, reader)
-    raw = _mm(reader, memory)
-    decayed = jnp.where(jnp.isfinite(raw), raw * first[:, None], _mm(reader * first[:, None], memory))
+    decayed = _decayed_dot(_gate_rows(live, reader), memory, first)
     return _gate_rows(live, ((decayed * second[:, None]) * third[:, None]) * scale)
 
 
@@ -349,7 +347,16 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     for k in range(last - step, -1, -step):
         reads = reads + _mm(dy_f1[k:k + step].T, wc[k:k + step])
     dnext_live = _gate_matrix(alpha_live, dnext)
-    dstate = reads + ((dnext_live * af1) * af2) * af3
+    carry = ((dnext_live * af1) * af2) * af3
+    dstate = reads + carry
+    # Past fp32's range, the reads and the carry summed at half (exact for all but subnormals) and doubled
+    # after: reads of one sign past 2^128 that the carry brings back in range stay finite (review of row
+    # 15306's fix).
+    halved = jnp.float32(0.5)
+    half_reads = _mm(dy_f1[last:].T * halved, wc[last:])
+    for k in range(last - step, -1, -step):
+        half_reads = half_reads + _mm(dy_f1[k:k + step].T * halved, wc[k:k + step])
+    dstate = jnp.where(jnp.isfinite(dstate), dstate, (half_reads + carry * halved) * 2)
 
     dleaving = jnp.sum(db_write * b_live, axis=1)
     dsegments = (jnp.where(active, outer * gram * decay, 0.0)
