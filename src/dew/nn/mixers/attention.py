@@ -73,6 +73,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.selection import select
 from dew.nn.kernels.templates import attention as template, band
+from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
@@ -104,7 +105,7 @@ from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rounded
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.qsa import QSA, QSAIndexer, qsa_selection
 from dew.nn.residuals import QKV_RESIDUALS, Residual
-from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate
+from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
 from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared
 from dew.nn.short_conv_site import ShortConvs, ShortConvSite
 from dew.nn.value_experts import RoutedValues
@@ -117,6 +118,22 @@ def temperature_scale(positions, floor_scale: float, attn_scale: float, *, dtype
     first `floor_scale` positions scale by 1."""
     positions = jnp.asarray(positions, dtype)
     return jnp.log1p(jnp.floor((positions + 1.0) / floor_scale)) * attn_scale + 1.0
+
+
+def gated(attention: jax.Array, gate: jax.Array, activation: str) -> jax.Array:
+    """The attended values times their gate's activation in their dtype: the sigmoid of its gate, as the
+    reference multiplies before its projection (modeling_qwen3_5.py:701, modeling_qwen4_exp.py:836 the
+    same), or K2 Horizon's SiLU or softplus at beta log 2 (modeling_k2_horizon.py:500-506 at cca48b66)."""
+    return attention * GATE_ACTIVATIONS[activation](gate).astype(attention.dtype)
+
+
+@functools.cache
+def _gate_of(activation: str) -> Callable:
+    """`gated` under `activation` as an output hook's function (`CausalSelfAttention._gate_hook`), one an
+    activation, so a call's hooks compare equal where their arithmetic is one."""
+    def gate_hooked(output, gate):
+        return gated(output, gate, activation)
+    return gate_hooked
 
 
 def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Array:
@@ -426,6 +443,11 @@ class CausalSelfAttention(nn.Module):
     """Every `MIXING` field of its call (`dew.nn.inputs.MixerCall`): it masks by a pairwise mask or key
     runs, places keys, adds a position bias and runs a server's mixed step; forks it reads as each
     token's ancestors' keys and its own (`call_visibility`)."""
+
+    prologued: ClassVar[bool] = True
+    """Whether its general kernel takes its heads' norm and rotation as the attention call's prologues
+    (`_defers`): a kind whose attention reads the heads themselves (a selection gating on them,
+    `dew.nn.block_sparse.BlockSparseSelfAttention`) takes them normed and rotated."""
 
     honours: ClassVar[Mapping[str, frozenset[str]]] = MappingProxyType({
         "mixed": frozenset({"admitted"}), "local": frozenset({"key_valid", "key_positions"}),
@@ -858,13 +880,15 @@ class CausalSelfAttention(nn.Module):
         return stashed
 
     def _projected_kv(self, x, whole: bool, projected=None,
-                      sites: Mapping[str, jax.Array] | None = None, call: MixerCall = PLAIN_CALL):
+                      sites: Mapping[str, jax.Array] | None = None, call: MixerCall = PLAIN_CALL,
+                      normed: bool = True):
         """Project the keys and values, norm them, and split them into heads.
 
         `whole` norms the key projection before the head split, which is
         OLMo 3's scope. Otherwise the key norm runs per head, after it.
         With `sites` (`MixerCall.site_inputs`) the keys project the 'k' site's input and the values the
-        'v' site's, where a looped pass merged its message into each apart.
+        'v' site's, where a looped pass merged its message into each apart. Without `normed` the per-head
+        key norm is left to the attention call's key prologue (`_prologues`).
         """
         batch, length, _ = x.shape
         keys = x if sites is None else sites['k']
@@ -894,7 +918,7 @@ class CausalSelfAttention(nn.Module):
         if whole:
             key = self.k_norm(key)
         key = key.reshape(batch, length, self.ctx.num_kv_heads, self.ctx.head_dim)
-        if self.ctx.qk_norm and not whole and not self.qk_norm_after_rotary:
+        if self.ctx.qk_norm and not whole and not self.qk_norm_after_rotary and normed:
             key = self.k_norm(key, axes=KV_HEADS)
         if self.qk_clip is not None:
             key = clipped(key, self.qk_clip.threshold, self.qk_clip.eps)
@@ -927,6 +951,49 @@ class CausalSelfAttention(nn.Module):
                 query = rotate(self._turned(query), freqs_cos, freqs_sin, pairs=self.rotary_pairs,
                                scale=ratio)
         return query, freqs_cos, freqs_sin
+
+    def _defers(self, decode: bool, kv_store, local: bool) -> bool:
+        """Whether this call leaves its query's and keys' per-head norm and rotation to the attention call's
+        prologues (`_prologues`): an uncached call (no cache written, whose keys are kept rotated; no store a
+        sharing layer reads them from) through the general kernel (not `local` attention, the call's route, a
+        selection or a logits probe), its heads rotated by halves leading them (no NoPE, per-axis halves or
+        adjacent pairs) and normed per head before it, if at all, with nothing between the norm and the
+        rotation nor after it (no QK-Clip, nGPT or temperature); a kind whose attention reads its heads
+        themselves takes them normed and rotated (`prologued`)."""
+        ctx = self.ctx
+        if decode or ctx.kv_shared or (kv_store is not None and ctx.kv_store_key is not None):
+            return False
+        if self.nope or self.rotary_pairs != 'half' or self.rotary_per_axis:
+            return False
+        if ctx.qk_norm and (self._whole_norm or self.qk_norm_after_rotary):
+            return False
+        if (self.qk_clip is not None or ctx.ngpt is not None or self.temperature_tuning is not None
+                or self.qsa is not None or self._sows or not self.prologued):
+            return False
+        return not local
+
+    def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int
+                   ) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook]]:
+        """The query's and keys' prologues (`rope.rotation_prologue`: the per-head norm as plain jnp,
+        `RMSNorm.rows`, its weight read apart, `RMSNorm.weight`; then the rotation, the query's carrying the
+        logit scale its checkpoint asks for, as `_placed_query` folds it), and the heads they take: `query`
+        and `key` as given, but a norm whose arithmetic has no rows' form (its output another dtype than
+        the heads') taken here as the layer's own call takes it."""
+        width = self.ctx.head_dim
+        ratio = None if self.ctx.attention_scale is None else self.ctx.attention_scale * math.sqrt(width)
+        hooks = []
+        for heads, norm, axes, scale in ((query, 'q_norm', HEADS, ratio), (key, 'k_norm', KV_HEADS, None)):
+            rows = weight = None
+            if self.ctx.qk_norm:
+                module = getattr(self, norm)
+                weight = module.weight(width)
+                rows = module.rows(heads.dtype, weight, axes)
+                if rows is None:
+                    heads, weight = constrain(module(heads, axes=axes), axes), None
+            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
+                                                   weight=weight, scale=scale)))
+        (query, query_hook), (key, key_hook) = hooks
+        return query, key, (query_hook, key_hook)
 
     def _tuned(self, query, places):
         """The query times its position's temperature (`temperature_tuning`), the last thing done to
@@ -1138,12 +1205,19 @@ class CausalSelfAttention(nn.Module):
         # Each token's logical place (`Coordinates.places`); a cached call's default is its slot.
         positions, segment_ids = tokens.positions if decode else tokens.places(), tokens.segments
         logical_positions = positions
-        query, gate, projected_kv = self._query(x, sites=call.site_inputs)
+        # An uncached call through the general kernel leaves its heads' norm and rotation to the attention
+        # call's prologues (`_defers`, `_prologues`), which the template takes where it loads them.
+        # The call's route: local attention, which takes no prologues, but under training dropout.
+        local = (self._runs_local(attention_metadata, decode)
+                 and not (self.ctx.attention_dropout_rate and train))
+        deferred = self._defers(decode, kv_store, local)
+        query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=not deferred)
         held = None
         if self.ctx.kv_shared:
             key, value, positions, *held = self._shared_kv(kv_store, decode)
         else:
-            key, value = self._projected_kv(x, self._whole_norm, projected_kv, call.site_inputs, call)
+            key, value = self._projected_kv(x, self._whole_norm, projected_kv, call.site_inputs, call,
+                                            normed=not deferred)
 
         kv_len = key.shape[-3]
         # A whole call whose places are its indices (none given, none counted), its keys more than a band
@@ -1167,21 +1241,9 @@ class CausalSelfAttention(nn.Module):
         rotary_positions = places
         if attention_metadata is not None and attention_metadata.rotary_positions is not None:
             rotary_positions = attention_metadata.rotary_positions
-        query, freqs_cos, freqs_sin = self._placed_query(query, rotary_positions, places,
-                                                         None if decode else tokens)
         own_value = value
-        if not self.ctx.kv_shared:
-            if freqs_cos is not None and freqs_sin is not None:
-                key = rotate(self._turned(key), freqs_cos, freqs_sin, pairs=self.rotary_pairs)
-            if self.qk_norm_after_rotary:
-                key = self.k_norm(key, axes=KV_HEADS)
-            if self.ctx.ngpt is not None:
-                query, key = self._ngpt_rotated(self.ctx.ngpt, query, key)
-            if kv_store is not None and self.ctx.kv_store_key is not None:
-                # Post-norm, post-rope, the same tensors the reference hands
-                # its sharing layers (modeling_gemma4.py, Gemma4TextAttention).
-                kv_store[self.ctx.kv_store_key] = (key, value, positions, places, {})
-        query = self._tuned(query, places)
+        query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
+                                                   tokens, deferred, decode, kv_store)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             if self.relative_bias is not None or self.projected_sinks or self.short_convs is not None:
                 raise ValueError(f"{self.name}: a server's mixed step attends its rows' caches by pages, "
@@ -1190,7 +1252,7 @@ class CausalSelfAttention(nn.Module):
             attention = self._mixed_attended(query, key, value, positions, attention_metadata)
             return self._output(attention, gate, B, S, own_value, progress)
         sinks = self.sink_proj(x).astype(at_least_fp32(x.dtype)) if self.projected_sinks else self.sinks
-        if self._runs_local(attention_metadata, decode) and not (self.ctx.attention_dropout_rate and train):
+        if local:
             attention = checkpoint_name(local_attention(
                 query, key, value, window=self.ctx.sliding_window, chunk=self.ctx.attention_chunk,
                 places=None if logical_positions is None else counted,
@@ -1210,29 +1272,67 @@ class CausalSelfAttention(nn.Module):
                                 prefix, kv_len, kv_store, segment_ids, attention_metadata, decode)
         if self.qsa is not None:
             masking = self._selected(masking, x, rotary_positions, counted, append, decode)
+        bias = self._logit_bias(x, masking, query, key, positions, places, counted, attention_metadata,
+                                decode, indexed)
+        # The gate taken by the attention call where nothing comes between it and the call (`_gated_here`).
+        taken = gate if self._gated_here(gate, own_value) else None
+        attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x,
+                                   prologues=prologues, gate=taken)
+        return self._output(attention, None if taken is not None else gate, B, S, own_value, progress)
+
+    def _placed_heads(self, query, key, value, positions, places, rotary_positions, tokens, deferred: bool,
+                      decode: bool, kv_store) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook] | None]:
+        """The call's query and keys rotated at their places and normed after it where the layer norms so,
+        with the prologues that take their norm and rotation where the call defers them (`_defers`,
+        `_prologues`); nGPT's rotated heads; the keys handed to a sharing layer's store post-norm and
+        post-rope, as the reference hands them (modeling_gemma4.py, Gemma4TextAttention); and the query
+        tuned (`_tuned`)."""
+        prologues = None
+        if deferred:
+            freqs_cos, freqs_sin = self._rotary_angles(rotary_positions, query, tokens, places)
+            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, query.shape[1])
+        else:
+            query, freqs_cos, freqs_sin = self._placed_query(query, rotary_positions, places,
+                                                             None if decode else tokens)
+        if not self.ctx.kv_shared:
+            if freqs_cos is not None and freqs_sin is not None and prologues is None:
+                key = rotate(self._turned(key), freqs_cos, freqs_sin, pairs=self.rotary_pairs)
+            if self.qk_norm_after_rotary:
+                key = self.k_norm(key, axes=KV_HEADS)
+            if self.ctx.ngpt is not None:
+                query, key = self._ngpt_rotated(self.ctx.ngpt, query, key)
+            if kv_store is not None and self.ctx.kv_store_key is not None:
+                kv_store[self.ctx.kv_store_key] = (key, value, positions, places, {})
+        return self._tuned(query, places), key, prologues
+
+    def _logit_bias(self, x, masking: _Masking, query, key, positions, places, counted,
+                    attention_metadata: AttentionMetadata | None, decode: bool, indexed: bool):
+        """The bias the call's logits take, or None: ALiBi's at its keys' places, the caller's position bias,
+        and a relative bias over the stream's slots, as the reference's (`get_relative_distance`): a cached
+        step's write slots against the cache's, a scored row's tokens counted within their documents
+        (`counted`) on both sides, whatever places the caller gives; banded where the call is `indexed` and
+        nothing else biases it (`RelativeTerms`), written out over the call's own `key`s beside another
+        bias."""
         bias = None
         if self.alibi:
             bias = alibi_bias(masking.key_places, self.ctx.num_heads, dtype=query.dtype)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
             position_bias = attention_metadata.position_bias
             bias = position_bias if bias is None else bias + position_bias
-        if self.relative_bias is not None:
-            # Its distances in the stream's slots, as the reference's (`get_relative_distance`): a cached
-            # step's write slots against the cache's, a scored row's tokens counted within their documents
-            # (`counted`) on both sides, whatever places the caller gives.
-            if decode:
-                query_slots, key_slots = positions, jnp.arange(masking.key.shape[-3])
-            elif masking.key.shape[-3] == S:
-                # A scored call's keys are its own tokens: the same counted slots, whatever places its
-                # visibility counts keys at (`attention_key_positions`).
-                query_slots = key_slots = counted
-            else:
-                raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
-                                 f"{masking.key.shape[-3]} keys are not its {S} tokens")
-            relative = self._relative_bias(x, places, query_slots, key_slots, banded=indexed and bias is None)
-            bias = relative if bias is None else bias + dense_bias(relative, key.shape[-3])
-        attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x)
-        return self._output(attention, gate, B, S, own_value, progress)
+        if self.relative_bias is None:
+            return bias
+        length, keys = x.shape[1], masking.key.shape[-3]
+        if decode:
+            query_slots, key_slots = positions, jnp.arange(keys)
+        elif keys == length:
+            # A scored call's keys are its own tokens: the same counted slots, whatever places its
+            # visibility counts keys at (`attention_key_positions`).
+            query_slots = key_slots = counted
+        else:
+            raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
+                             f"{keys} keys are not its {length} tokens")
+        relative = self._relative_bias(x, places, query_slots, key_slots, banded=indexed and bias is None)
+        return relative if bias is None else bias + dense_bias(relative, key.shape[-3])
 
     @property
     def _whole_norm(self) -> bool:
@@ -1249,7 +1349,8 @@ class CausalSelfAttention(nn.Module):
             return ('q',)
         return ('q', 'k') if self.ctx.k_eq_v else ('q', 'k', 'v')
 
-    def _query(self, x, keys: bool = True, sites: Mapping[str, jax.Array] | None = None):
+    def _query(self, x, keys: bool = True, sites: Mapping[str, jax.Array] | None = None,
+               normed: bool = True):
         """The query heads of `x` `[B, S, E]`, `[B, S, heads, head_dim]`, normed as the layer norms
         them and column-parallel under a tensor axis (each shard a run of whole heads); the output gate
         where it gates, else None; and the keys and values projected with the query, else None: those
@@ -1258,7 +1359,8 @@ class CausalSelfAttention(nn.Module):
         them). The projections carry the names a remat policy saves or offloads
         (residuals.RESIDUALS). With `sites` (`MixerCall.site_inputs`) the keys and values read their own
         sites' inputs: a packed `qkv_proj` projects each distinct input by its own members' columns
-        (`joined.members_apart`), and their own projections read theirs (`_projected_kv`)."""
+        (`joined.members_apart`), and their own projections read theirs (`_projected_kv`). Without
+        `normed` the per-head query norm is left to the attention call's query prologue (`_prologues`)."""
         B, S, _ = x.shape
         projected_kv = None
         group = self._group()
@@ -1294,7 +1396,7 @@ class CausalSelfAttention(nn.Module):
         if self.ctx.output_gate and self.gate_projection != 'query':
             gate = checkpoint_name(self.gate_proj(x), Residual.OUTPUT_GATE)
             gate = gate.reshape(B, S, self.ctx.num_heads, -1)
-        if self.ctx.qk_norm and not self._whole_norm and not self.qk_norm_after_rotary:
+        if self.ctx.qk_norm and not self._whole_norm and not self.qk_norm_after_rotary and normed:
             query = self.q_norm(query, axes=HEADS)
         if self.qk_clip is not None:
             query = clipped(query, self.qk_clip.threshold, self.qk_clip.eps,
@@ -1726,14 +1828,19 @@ class CausalSelfAttention(nn.Module):
         return self.ctx.attention_chunk is not None or self.alibi
 
     def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
-                  hidden=None):
+                  hidden=None, prologues: tuple[Hook, Hook] | None = None, gate=None):
         """The attention output through the kernel the masking chose: the
         paged kernel or a per-row key count for a plain decode step, the
         general kernel otherwise, with the per-head logit maxima sown for
         QK-Clip when a caller opened that collection. `hidden` is the layer's
         input before its projections, which a selection that reads it takes
-        (`dew.nn.block_sparse`'s MSA index branch); this kernel reads none of it."""
+        (`dew.nn.block_sparse`'s MSA index branch); this kernel reads none of it. `prologues`, the query's
+        and keys' (`_prologues`), reach the general kernel's call, which takes them on its every route; a
+        `gate` (`_gated_here`) its output hook (`_gate_hook`), or past a plain decode step, which no attention
+        call takes."""
         del hidden
+        query_prologue, key_prologue = (None, None) if prologues is None else prologues
+        output_hook = None if gate is None else self._gate_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
          key_places, groups, valid, runs, query_places, query_slots) = masking
         B, S = query.shape[:2]
@@ -1769,11 +1876,13 @@ class CausalSelfAttention(nn.Module):
                 block_groups=blocks, image_groups=images, key_valid=valid, key_runs=runs, places=held,
                 query_slots=query_slots, dropout_rate=self.ctx.attention_dropout_rate,
                 dropout_rng=self.make_rng("dropout"),
-                deterministic=False), Residual.CONTEXT)
+                deterministic=False, query_prologue=query_prologue, key_prologue=key_prologue,
+                output_hook=output_hook), Residual.CONTEXT)
         # A chunk or metadata mask replaces `cursor` and keeps the gather; a window the kernels read
         # as each row's first key (`starts`).
         plain_step = (append is not None and mask is cursor and S == 1 and bias is None and not sowing
                       and not self.projected_sinks)
+        assert not (plain_step and prologues), "a cached step's heads are rotated as its cache keeps them"
         if plain_step:
             at = jnp.asarray(positions).reshape(B, S)[:, 0]
             reads = _decode_reads(at)
@@ -1796,6 +1905,8 @@ class CausalSelfAttention(nn.Module):
                                         lambda module: step(module, None, route=unstarted), self)
             else:
                 attention = step(self, starts)
+            if gate is not None:
+                attention = gated(attention, gate, self.ctx.output_gate_activation)
         else:
             attention = checkpoint_name(scaled_dot_product_attention(
                 query, key, value, dtype=self.ctx.dtype, precision=self.ctx.precision,
@@ -1804,7 +1915,8 @@ class CausalSelfAttention(nn.Module):
                 sliding_window=window, mask=mask, bias=bias, sinks=sinks,
                 softcap=self.ctx.attn_logit_softcap, segment_ids=documents, max_segments=max_segments,
                 block_groups=blocks, image_groups=images, key_valid=valid, key_runs=runs, places=held,
-                query_slots=query_slots), Residual.CONTEXT)
+                query_slots=query_slots, query_prologue=query_prologue, key_prologue=key_prologue,
+                output_hook=output_hook), Residual.CONTEXT)
         return attention
 
     @staticmethod
@@ -2124,6 +2236,18 @@ class CausalSelfAttention(nn.Module):
         return tuple(name for name in sorted(self.reads - self.honours[route])
                      if getattr(metadata, name) is not None)
 
+    def _gated_here(self, gate, own_value) -> bool:
+        """Whether the attention call takes the output gate (`_gate_hook`): a gate, and nothing `_output`
+        takes between the attention and it (no DEX differential, own value excluded or nGPT's gain)."""
+        return (gate is not None and self.ctx.dex is None and self.ctx.ngpt is None
+                and not (self.exclusive_self_attention and own_value is not None))
+
+    def _gate_hook(self, gate) -> Hook:
+        """The output gate as the attention call's output hook (`scaled_dot_product_attention`'s
+        `output_hook`): `gated`'s arithmetic on each output entry, its gate laid as the output is
+        (`Kind.OUTPUT`)."""
+        return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, template.Kind.OUTPUT),))
+
     def _output(self, attention, gate, batch: int, length: int, own_value, progress):
         """Take the differential on the chosen heads where the layer carries DEX (`dew.nn.dex`), its lambda
         annealed over the call's `progress` (`AttentionMetadata.progress`), exclude the own value where
@@ -2146,11 +2270,7 @@ class CausalSelfAttention(nn.Module):
             logits = gate.astype(wide) * jnp.square(scale).reshape(self.ctx.num_heads, self.ctx.head_dim)
             attention = (attention.astype(wide) * logistic(logits)).astype(attention.dtype)
         elif gate is not None:
-            # The branch multiplies by the sigmoid of its gate, then projects (modeling_qwen3_5.py:701,
-            # modeling_qwen4_exp.py:836 the same), or by K2 Horizon's SiLU or softplus at beta log 2
-            # (modeling_k2_horizon.py:500-506 at cca48b66).
-            attention = attention * GATE_ACTIVATIONS[self.ctx.output_gate_activation](gate).astype(
-                attention.dtype)
+            attention = gated(attention, gate, self.ctx.output_gate_activation)
         attention = constrain(attention, HEADS)
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:

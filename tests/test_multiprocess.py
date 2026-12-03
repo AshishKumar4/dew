@@ -207,11 +207,16 @@ def test_a_real_token_budget_agrees_across_processes_after_logging_ticks(tmp_pat
     assert [report["logged"] for report in reports] == [3, 0]
 
 
+def clocked(directory: Path, processes: int, devices: int = 1, **flags) -> tuple:
+    """The pool of `processes` processes of `devices` each training a run bounded to CLOCKED examples as
+    `flags` set it (`examples_clock_worker.examples_clock`), as `run_pools` launches it beside others."""
+    return ("examples_clock", directory, processes,
+            {"script": EXAMPLES_CLOCK, "devices": devices, "examples": CLOCKED, **flags})
+
+
 def clocked_pool(directory: Path, processes: int, devices: int = 1, **flags) -> list[dict]:
-    """`processes` processes of `devices` each training a run bounded to CLOCKED examples as `flags` set it
-    (`examples_clock_worker.examples_clock`), each's report."""
-    return run_pool("examples_clock", directory, processes, script=EXAMPLES_CLOCK, devices=devices,
-                    examples=CLOCKED, **flags)
+    """The `clocked` pool's reports, each process's."""
+    return run_pools(clocked(directory, processes, devices, **flags))[0]
 
 
 def assert_trained_once(reports: list[dict], *, clocked: bool = True) -> None:
@@ -261,12 +266,13 @@ def test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound
     end leaves unconsumed credited to the pool's first row; paused at half its examples and resumed, it
     ends where the run that never paused does, to its parameters (row 3329)."""
     flags = {"deal": deal, "further": True, **({"refusing": True} if refusing else {})}
-    reports = clocked_pool(tmp_path / "whole", 2, **flags)
+    # Run side by side, as neither reads the other's (`run_pools`).
+    reports, paused = run_pools(clocked(tmp_path / "whole", 2, **flags),
+                                clocked(tmp_path / "paused", 2, pause=0.5, **flags))
     assert len({report["step"] for report in reports}) == 1
     assert [report["consumed"] for report in reports] == [CLOCKED] * 2
     logged = reports[0]["logged"]
     assert logged == sorted(logged) and logged[-1] == CLOCKED
-    paused = clocked_pool(tmp_path / "paused", 2, pause=0.5, **flags)
     assert [report["step"] for report in paused] == [report["step"] for report in reports]
     for index in range(2):
         assert_same_parameters(dumped_params(tmp_path / "paused" / f"process{index}.json"),
@@ -283,11 +289,12 @@ def test_a_pool_bounded_in_examples_trains_its_bound_once_however_its_read_deals
     both have, on the examples clock; in one order, the pool plans its steps as one process of two devices
     does and trains its batches, to its parameters. Either way it trains its bound once
     (`assert_trained_once`)."""
-    reports = clocked_pool(tmp_path / "pool", 2, deal=deal)
+    # The pool and, read in one order, its one process of two devices side by side (`run_pools`).
+    alone = [clocked(tmp_path / "alone", 1, devices=2, deal=deal)] if deal == "order" else []
+    reports, *ran = run_pools(clocked(tmp_path / "pool", 2, deal=deal), *alone)
     assert_trained_once(reports, clocked=deal != "order")
-    if deal == "order":
-        alone = clocked_pool(tmp_path / "alone", 1, devices=2, deal=deal)
-        assert reports[0]["counts"] == alone[0]["counts"]
+    for one in ran:
+        assert reports[0]["counts"] == one[0]["counts"]
         for index in range(2):
             assert_same_parameters(dumped_params(tmp_path / "pool" / f"process{index}.json"),
                                    dumped_params(tmp_path / "alone" / "process0.json"))
@@ -302,12 +309,14 @@ def test_a_pool_counting_its_passes_evaluates_at_their_ends_whichever_rank_prefe
     deep on both ranks does, each pass's end, and every rank saves the examples the whole pool consumed,
     as the pool's read round counts them on the loop's thread (`pooled_read`) whatever its prefetch runs
     ahead to."""
-    level = run_pool("counted_passes", tmp_path / "level", 2, script=EXAMPLES_CLOCK)
+    # The level pool and each lagging one side by side, none reading another's (`run_pools`).
+    level, *lagged = run_pools(("counted_passes", tmp_path / "level", 2, {"script": EXAMPLES_CLOCK}),
+                               *(("counted_passes", tmp_path / f"lag{lagging}", 2,
+                                  {"script": EXAMPLES_CLOCK, "lag": 8, "lag_rank": lagging})
+                                 for lagging in (0, 1)))
     assert level[0]["pass"] == 10 and len(level[0]["evaluated"]) >= 2
     assert level[0]["consumed"] == level[1]["consumed"] is not None
-    for lagging in (0, 1):
-        reports = run_pool("counted_passes", tmp_path / f"lag{lagging}", 2, script=EXAMPLES_CLOCK, lag=8,
-                           lag_rank=lagging)
+    for reports in lagged:
         assert reports[0]["evaluated"] == level[0]["evaluated"]
         assert [report["consumed"] for report in reports] == [level[0]["consumed"]] * 2
 
@@ -326,8 +335,8 @@ def test_a_pool_paused_inside_its_uneven_tail_resumes_to_the_run_that_never_paus
     where one share's stream ends steps before the other's, and resumed: a share that ran out reads none
     from its first read on, and steps with a batch of the pool's emptied, so the resumed run trains its
     bound once (`assert_trained_once`), to the parameters of the run that never paused, bit for bit."""
-    paused = clocked_pool(tmp_path / "paused", 2, deal="records", pause=0.9)
-    whole = clocked_pool(tmp_path / "whole", 2, deal="records")
+    paused, whole = run_pools(clocked(tmp_path / "paused", 2, deal="records", pause=0.9),
+                              clocked(tmp_path / "whole", 2, deal="records"))
     assert_trained_once(paused)
     assert [report["step"] for report in paused] == [report["step"] for report in whole]
     assert paused[0]["counts"] == whole[0]["counts"]
@@ -343,12 +352,13 @@ def test_a_pools_cooldown_across_its_uneven_tail_reads_its_shares_as_its_run_doe
     the pool's (a share that ran out stepping emptied), so it runs to its end on every process and scores
     once, and the run reads on after it and trains its bound once (`assert_trained_once`). A pool planned
     in one order cools as one process of two devices does, to the bit."""
-    reports = clocked_pool(tmp_path / "pool", 2, deal="records", cooldown=True)
+    reports, planned, alone = run_pools(
+        clocked(tmp_path / "pool", 2, deal="records", cooldown=True),
+        clocked(tmp_path / "planned", 2, deal="order", cooldown=True),
+        clocked(tmp_path / "alone", 1, devices=2, deal="order", cooldown=True))
     assert max(reports[0]["batches"]) > min(reports[0]["batches"]), "the shares' streams end at one step"
     assert_trained_once(reports)
     assert len(reports[0]["cooled"]) == 1 and np.isfinite(reports[0]["cooled"]).all()
-    planned = clocked_pool(tmp_path / "planned", 2, deal="order", cooldown=True)
-    alone = clocked_pool(tmp_path / "alone", 1, devices=2, deal="order", cooldown=True)
     # The same programs over the same rows, a sum of two devices' parts in either order: one SPMD program
     # over one two-device mesh, whichever processes hold its devices (row 3177).
     assert len(planned[0]["cooled"]) == 1 and planned[0]["cooled"] == alone[0]["cooled"]
@@ -362,8 +372,8 @@ def test_a_schedule_ends_its_stage_at_one_step_on_every_process(tmp_path):
     # Fifteen windows of four, whose tokens all stand in the model's vocabulary of 64.
     corpus = token_corpus(tmp_path / "tokens", records=15, seq_len=4)
     flags = {"tokens": corpus.train, "seq_len": 4, "steps": 6}
-    pool = run_pool("schedule_fit", tmp_path / "pool", 2, **flags)
-    alone = run_pool("schedule_fit", tmp_path / "alone", 1, **flags)
+    pool, alone = run_pools(("schedule_fit", tmp_path / "pool", 2, flags),
+                            ("schedule_fit", tmp_path / "alone", 1, flags))
     assert [report["step"] for report in pool + alone] == [6, 6, 6]
     ends = {tuple(report["stage_ends"]) for report in pool + alone}
     assert len(ends) == 1, ends
@@ -990,9 +1000,9 @@ def test_a_pool_position_resumes_on_another_process_count(tmp_path, request, rec
         "name": "online", "online": request.getfixturevalue("online_server"), "environment": ONLINE}
     flags |= {"fsdp_size": 1, "steps": 2 * POOL_STEPS, "records": RECORDS}
 
-    resumed = run_pool("fit", tmp_path / "resumed", processes, run_dir=directory, **flags)
-    whole = run_pool("fit", tmp_path / "whole", processes,
-                     run_dir=tmp_path / "whole-run", **flags)
+    resumed, whole = run_pools(("fit", tmp_path / "resumed", processes, {"run_dir": directory, **flags}),
+                               ("fit", tmp_path / "whole", processes,
+                                {"run_dir": tmp_path / "whole-run", **flags}))
 
     for index, report in enumerate(resumed):
         assert report["restored_step"] == POOL_STEPS
@@ -1137,8 +1147,8 @@ def test_a_pool_fetching_its_shares_online_resumes_where_it_stopped(tmp_path, on
     saved = online_run(tmp_path / "saved", online_server, shared=True)
     flags = {"name": "online", "online": online_server, "shared": True, "fsdp_size": 1,
              "steps": 2 * POOL_STEPS, "records": RECORDS, "environment": ONLINE}
-    resumed = run_pool("fit", tmp_path / "resumed", 2, run_dir=saved["run_dir"], **flags)
-    whole = run_pool("fit", tmp_path / "whole", 2, run_dir=tmp_path / "whole-run", **flags)
+    resumed, whole = run_pools(("fit", tmp_path / "resumed", 2, {"run_dir": saved["run_dir"], **flags}),
+                               ("fit", tmp_path / "whole", 2, {"run_dir": tmp_path / "whole-run", **flags}))
     for index, report in enumerate(resumed):
         assert report["restored_step"] == POOL_STEPS
         assert report["step"] == 2 * POOL_STEPS

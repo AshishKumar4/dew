@@ -7,6 +7,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Grouped GEMM evaluates cross-row hooks with their whole-array semantics, including at ragged
+  expert boundaries. Hooks that provably use only their tile's values still run in the kernel.
+- A dense GEMM hook that needs its whole feature axis no longer runs on partial column tiles. A
+  full-width tile can still compute it; recipe quantizers run at their own complete block widths.
+- Muon's symmetric products, `symmetric_gram` and `symmetric_polynomial`, move from
+  `dew.nn.kernels.gemm` to `dew.nn.kernels.symmetric` with their `SYRK` selector.
 - Removed `images.MaxAspect`, `images.NotFlat` and `text.MinChars`: a predicate of your own counts its drops
   under the reason you give it (`Pipeline.filter(predicate, reason=...)`). `images.MinSide` stays.
 - A trainable parameter a run loads stored narrower than its params dtype (`TrainerAdvanced.param_dtype`, its
