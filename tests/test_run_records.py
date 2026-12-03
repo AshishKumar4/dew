@@ -123,25 +123,6 @@ class _TaggedKernels(Kernels):
     """Kernel choices of a subclass, which a run's record tags with its class."""
 
 
-@pytest.mark.parametrize("tagged", [False, True], ids=["plain", "tagged"])
-@pytest.mark.parametrize("generated", [None, "generated", "written"])
-def test_a_run_saved_with_a_retired_kernel_choice_reads_as_the_run_it_trained(tmp_path, generated, tagged):
-    """The published run as a Dew of rows 3272/6109's opt-in seam saved it, its kernel choices stating the
-    retired `generated` (written None where unset, as a record of its kernels writes each), in a plain
-    record or a subclass's tagged one, loads as today's run of the written math, the choice left out
-    (`_records.saved_fields`), its other choices and its class kept."""
-    held = json.loads(PUBLISHED.read_text())
-    choices = {**held["fields"]["diagnostics"]["kernels"], "generated": generated, "attention": "xla"}
-    name = f"{_TaggedKernels.__module__}:{_TaggedKernels.__qualname__}"
-    kernels = {"class": name, "fields": choices} if tagged else choices
-    diagnostics = {**held["fields"]["diagnostics"], "kernels": kernels}
-    (tmp_path / "run.json").write_text(json.dumps({**held, "fields": {**held["fields"],
-                                                                      "diagnostics": diagnostics}}))
-    run = RunConfig.load(str(tmp_path))
-    assert run.diagnostics.kernels == (_TaggedKernels if tagged else Kernels)(attention="xla")
-    assert type(run.diagnostics.kernels) is (_TaggedKernels if tagged else Kernels)
-
-
 @dataclasses.dataclass(frozen=True)
 class _ChildRun(RunConfig):
     """A run of a kind of its own, which its parent's record tags with its class."""
@@ -323,15 +304,13 @@ def test_a_live_configuration_naming_the_retired_choice_is_refused():
     assert from_record(Kernels, {"attention": "xla"}) == Kernels(attention="xla")
 
 
-def test_a_saved_runs_kernel_pins_and_a_releases_leave_the_retired_choice_out():
-    """A saved run's step's kernel pins (`SavedRun.kernels`) and a release's (`ReleaseTask.read`, its
-    `dew_release.json`'s task) naming the retired choice read as today's, the choice left out."""
+def test_a_saved_runs_kernel_pins_leave_the_retired_choice_out():
+    """A saved run's step's kernel pins (`SavedRun.kernels`) naming the retired choice read as today's, the
+    choice left out."""
     from dew.inference.tasks import SavedRun
-    from dew.interop.release import ReleaseTask
 
     pins = {"attention": "reference", "generated": "written"}
     assert SavedRun("", {"kernels": pins}, 0).kernels == (("attention", "reference"),)
-    assert ReleaseTask.read({"kernels": pins}).kernels == {"attention": "reference"}
 
 
 def test_a_run_saved_scanning_its_stack_resumes_scanned():

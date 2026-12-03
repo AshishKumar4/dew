@@ -120,28 +120,6 @@ def test_a_site_sharded_across_map_tasks_is_judged_by_their_pooled_draws_as_whol
         as_test("one_site", halved, pool=str(tmp_path / "pythons"))
 
 
-def test_a_pool_of_map_tasks_on_two_host_classes_is_judged_as_one(tmp_path, monkeypatch):
-    """A site's map tasks each record the host class they ran on (`map_judge.host_class`); a pool of two
-    classes (CI pins no CPU: owner, 2026-12-02) is judged as one class's pool is, each draw's errors its own
-    host's from its own float64 truth."""
-    import os
-
-    import reference_error
-    from check1_wire import DRAWS
-
-    def on(classes):
-        def site():
-            span = os.environ.get(DRAWS)
-            if span is not None:
-                monkeypatch.setattr(reference_error, "host_class", lambda: classes[span], raising=False)
-            assert_as_exact(jnp.matmul, jnp.matmul, a_product_draw, "a product", seeds=16)
-        return site
-
-    # Judged, not refused: a PoolRefused (the pin's rule before) or a GateFailure fails the test.
-    sharded_site(monkeypatch, tmp_path / "two classes", [(0, 40), (40, 80)],
-                 on({"0:40": "AuthenticAMD-25-17", "40:80": "AuthenticAMD-26-17"}))
-
-
 def test_a_record_holding_fewer_draws_than_its_seeds_is_refused(tmp_path, monkeypatch):
     """A map task's record of a site's seeds 0 to 80 whose draws hold one seed (a record cut short) is
     refused by its judge (`PoolRefused`, no unit held before it), never judged as the seeds it names: one

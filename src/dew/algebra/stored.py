@@ -578,8 +578,6 @@ def _primitive_name(primitive) -> str:
 
 def _primitive(name) -> Primitive:
     """A primitive read from JSON by its name (`_primitives`)."""
-    if not isinstance(name, str):
-        raise ValueError(f"a primitive named {name!r}")
     return _primitives()[name]
 
 
