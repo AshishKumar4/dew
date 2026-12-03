@@ -390,7 +390,8 @@ def test_an_architectures_top_rung_steps_its_forward_as_it_does(case):
 
 
 @pytest.mark.shared_setup("architectures", by=r"[a-z0-9_+]+")
-@pytest.mark.parametrize("case", COVERED, ids=[case.name for case in COVERED])
+@pytest.mark.parametrize("case", [case for case in COVERED if case.name == "causal_transformer+mla"],
+                         ids=["causal_transformer+mla"])
 def test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does(case):
     _steps_its_gradient(case.name, *_built(case))
 

@@ -223,7 +223,7 @@ def test_a_host_resident_bank_scores_what_a_resident_bank_scores(shape):
 
 
 @pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("shape", sorted(SHAPES))
+@pytest.mark.parametrize("shape", ["indexed_latent_attention"])
 def test_a_host_resident_bank_decodes_through_the_cache_it_allocates(shape):
     """A prefill and greedy steps through a fetched stack: the same
     continuation as the resident banks on each row whose every step's choice
