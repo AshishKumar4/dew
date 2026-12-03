@@ -48,6 +48,7 @@ from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 from jax.custom_derivatives import zero_from_primal
+from jax.extend import core
 
 from dew import _cache
 from dew._facts import Held
@@ -1655,59 +1656,84 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     return call, product
 
 
-def _spread_along_rows(sides: tuple, axes_of: tuple, acc: jax.Array, broadcast: tuple) -> tuple:
-    """Each epilogue side as its reverse pass reads it: a floating side the epilogue only broadcasts along
-    the rows (`broadcast`, `_broadcast_alone`'s; its axes rank-equal to the accumulator's, `None` at the
-    rows': a bias `[1, width]` added) spread to the accumulator's rows at its width
-    (`precision.broadcast_summed`), so its cotangent sums over them at fp32 or wider and rounds once to the
-    side's dtype, as `precision.biased` sums a layer's bias (float64 on a CPU running Dew's wide arithmetic);
-    its values the side's own. Every other side as it is: one the epilogue reduces, or reads otherwise, is
-    its own program's (row 15193: `acc + b.sum(axis=0)` read spread summed every row's copy)."""
-    def read(side, spread):
-        if not spread:
-            return side
-        shape = (acc.shape[0], *side.shape[1:])
-        return broadcast_summed(side, shape, tuple(range(side.ndim)), dtype=acc.dtype)
-
-    return tuple(read(side, spread) for side, spread in zip(sides, broadcast, strict=True))
-
-
-def _broadcast_alone(epilogue, accs: tuple, sides: tuple, axes_of: tuple) -> tuple[bool, ...]:
-    """For each of the epilogue's sides, whether the epilogue's program (traced at `accs` and `sides`) reads
-    a floating side rank-equal to the accumulator with `None` at the rows' axis only through its conversions,
-    broadcasts of its singleton rows to the accumulator's and entrywise operations broadcasting it so: a bias
-    the epilogue adds, whose values the
-    program reads the same spread to every row (`_spread_along_rows`). A nested program's or any other read
-    of it is not proven so (a reduction over the side reads its one row once)."""
-    rows = accs[0].shape[0]
-    candidates = tuple(len(axes) == len(accs[0].shape) and axes[0] is None and 'rows' not in axes
-                       and side.shape[0] == 1 and jnp.issubdtype(side.dtype, jnp.inexact)
-                       for side, axes in zip(sides, axes_of, strict=True))
-    if not any(candidates):
-        return candidates
+def _bias_summed(epilogue, count: int, accs: tuple, sides: tuple, axes_of: tuple) -> Callable:
+    """The epilogue as its reverse pass differentiates it: its own program, staged once at `accs` and `sides`,
+    with each broadcast along the rows of a side it reads only through conversions and such broadcasts (a
+    bias it adds, `_broadcasts`) made by `precision.broadcast_summed`, whose transpose sums the side's
+    cotangent over the rows at fp32 or wider and rounds once, as `precision.biased` sums a layer's bias
+    (float64 on a CPU running Dew's wide arithmetic). Its values and dtypes the program's own: no hook is
+    called again at another shape (row 15207: a hook branching on its side's shape took another branch), and
+    a side it reads otherwise keeps its program's own transpose (row 15193: `acc + b.sum(axis=0)`)."""
     closed = jax.make_jaxpr(lambda *values: _tupled(epilogue, *values))(*accs, *sides)
-    eqns = closed.jaxpr.eqns
-    leaves = closed.jaxpr.invars[len(accs):]
+    spread = _broadcasts(closed.jaxpr, count, sides, axes_of, rows=accs[0].shape[0])
+    if not spread:
+        return functools.partial(_tupled, epilogue)
 
-    def broadcast_only(var) -> bool:
-        uses = [eq for eq in eqns if any(var is v for v in eq.invars)]
-        if any(var is out for out in closed.jaxpr.outvars):
-            return False
+    def evaluated(*values):
+        env = dict(zip(closed.jaxpr.constvars, closed.consts, strict=True))
+        env.update(zip(closed.jaxpr.invars, values, strict=True))
+
+        def read(var):
+            return var.val if isinstance(var, core.Literal) else env[var]
+
+        for eq in closed.jaxpr.eqns:
+            values_in = list(map(read, eq.invars))
+            if (eq.primitive is jax.lax.broadcast_in_dim_p and isinstance(eq.invars[0], core.Var)
+                    and eq.invars[0] in spread):
+                (value,) = values_in
+                out = broadcast_summed(value, eq.params['shape'], eq.params['broadcast_dimensions'],
+                                       dtype=value.dtype)
+            else:
+                if eq.primitive is not jax.lax.convert_element_type_p:
+                    # An entrywise operation broadcasting a spread side implicitly: spread it first.
+                    typed = eq.outvars[0].aval
+                    shape = typed.shape if isinstance(typed, ShapedArray) else ()
+                    values_in = [broadcast_summed(value, shape, tuple(range(len(shape))), dtype=value.dtype)
+                                 if isinstance(var, core.Var) and var in spread and value.shape != shape
+                                 else value for var, value in zip(eq.invars, values_in, strict=True)]
+                with eq.ctx.manager:
+                    out = eq.primitive.bind(*values_in, **eq.params)
+            env.update(zip(eq.outvars, out if eq.primitive.multiple_results else (out,), strict=True))
+        return tuple(map(read, closed.jaxpr.outvars))
+
+    return evaluated
+
+
+def _broadcasts(jaxpr, count: int, sides: tuple, axes_of: tuple, *, rows: int) -> frozenset:
+    """The variables of `jaxpr` (an epilogue's, its `count` accumulators then `sides`) holding a floating side
+    rank-equal to the accumulator with `None` at the rows' axis, and its conversions, where the program reads
+    them only through conversions, broadcasts of their singleton rows to the accumulator's rows and entrywise
+    operations broadcasting them so: a bias the epilogue adds. A nested program's or any other read of a side
+    leaves none of its variables (a reduction over the side reads its one row once)."""
+    eqns = jaxpr.eqns
+    found: set = set()
+
+    def broadcast_only(var) -> list | None:
+        """`var` and the conversions of it the program reads only so, else None."""
+        if any(var is out for out in jaxpr.outvars):
+            return None
+        held, uses = [var], [eq for eq in eqns if any(var is v for v in eq.invars)]
         for eq in uses:
             if eq.primitive is jax.lax.convert_element_type_p:
-                if not broadcast_only(eq.outvars[0]):
-                    return False
+                converted = broadcast_only(eq.outvars[0])
+                if converted is None:
+                    return None
+                held += converted
             elif eq.primitive is jax.lax.broadcast_in_dim_p:
                 if eq.params['shape'][0] != rows:
-                    return False
+                    return None
             # An entrywise operation broadcasting it implicitly against the accumulator's rows (`acc + b`).
             elif not (programs.entrywise(eq.primitive)
                       and isinstance(out := eq.outvars[0].aval, ShapedArray)
                       and out.shape[:1] == (rows,)):
-                return False
-        return bool(uses)
+                return None
+        return held if uses else None
 
-    return tuple(candidate and broadcast_only(var) for candidate, var in zip(candidates, leaves, strict=True))
+    for side, axes, var in zip(sides, axes_of, jaxpr.invars[count:], strict=True):
+        if (len(axes) == len(side.shape) and axes[0] is None and 'rows' not in axes and side.shape[0] == 1
+                and jnp.issubdtype(side.dtype, jnp.inexact) and (held := broadcast_only(var)) is not None):
+            found.update(held)
+    return frozenset(found)
 
 
 def _worked(d_accs: tuple, narrow: tuple, compute) -> tuple[tuple, tuple]:
@@ -1781,14 +1807,12 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # in the product's order, no scatter table among its operands, though its cotangent is the scattered
     # one's, read back through it.
     accs = tuple(varying_like(each, *operands) for each in accs)
-    broadcast = _broadcast_alone(kept, (acc,) * count, sides, epilogue_axes)
+    # The epilogue's own program, a bias it adds summed over the rows by the bias's rule (`_bias_summed`).
+    summed = _bias_summed(kept, count, (acc,) * count, sides, epilogue_axes)
 
     def epilogued(*args):
-        # Each row's side values, whose transpose sums a groups axis's cotangents over each group's rows; a
-        # side the epilogue only broadcasts along the rows (a bias it adds, `_broadcast_alone`) read spread to
-        # every row at the accumulator's width, its cotangent summed over them by a bias's own rule.
-        return kept(*args[:count], *_spread_along_rows(rows(args[count:]), epilogue_axes, args[0],
-                                                       broadcast))
+        # Each row's side values, whose transpose sums a groups axis's cotangents over each group's rows.
+        return summed(*args[:count], *rows(args[count:]))
 
     outs, pull = jax.vjp(epilogued, *accs, *epilogue_arrays)
     pulled = pull(tuple(cotangents[at].astype(out.dtype) for at, out in zip(reached, outs, strict=True)))

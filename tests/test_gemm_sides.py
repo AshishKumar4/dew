@@ -344,3 +344,23 @@ def test_a_side_the_epilogue_reduces_keeps_its_own_gradient():
 
     (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
     np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
+
+
+def test_a_side_the_epilogue_branches_on_keeps_its_own_shape_and_gradient():
+    """An epilogue branching on its side's shape (`acc + b` for a `[1, width]` side, `acc + 2 b` otherwise):
+    its reverse pass differentiates the program its forward ran, the side never given it at another shape, so
+    the bias's gradient is each column's two rows' unit cotangents summed once, 2 (row 15207: called again
+    with the side spread to every row it took the other branch, 4)."""
+    x = jnp.ones((2, 8), jnp.float32)
+    w = jnp.ones((8, 4), jnp.float32)
+    bias = jnp.zeros((1, 4), jnp.float32)
+
+    def branching(acc, b):
+        return acc + b if b.shape[0] == 1 else acc + 2 * b
+
+    def hooked(bias):
+        epilogue = Hook(branching, (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
