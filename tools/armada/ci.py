@@ -251,9 +251,8 @@ NEWEST_FILES = (
     "tests/test_config.py", "tests/test_encoders.py", "tests/test_registry_records.py",
     "tests/test_records.py", "tests/test_record_keys.py", "tests/test_linen_records.py",
     "tests/test_run_records.py",
-    # The command line, through tyro's reading of those annotations, and the API report's reading of every
-    # public signature (3082: a union printed `Optional[X]` on 3.12 and `X | None` on 3.14).
-    "tests/test_config_cli.py", "tests/test_tpu_cli.py", "tests/test_api_report.py",
+    # The command line, through tyro's reading of those annotations.
+    "tests/test_config_cli.py", "tests/test_tpu_cli.py",
     # Serialization.
     "tests/test_pickle_sources.py",
     # Data loading: providers without TensorFlow (5cec9cc9d, ee7fa9ee0, 20294b686) and a
@@ -281,9 +280,8 @@ not. A file red on the newest Python alone (the census's, a lane's run) joins th
 COLLECT_SECONDS = 6.0
 """A file's collection where armada recorded none: past the slowest rate it has run at (train 459: 5.1 s a
 file on a Genoa host, 1.0 on a Turin one)."""
-SKIPPED = {"tests/test_gen_api.py", "tests/test_multihost.py"}
-"""CI runs the first in the lint job, under the griffe it pins, and the second in the multihost job,
-across the containers of an armada gang."""
+SKIPPED = {"tests/test_multihost.py"}
+"""CI runs it in the multihost job, across the containers of an armada gang."""
 
 
 SHARED = ("pyproject.toml", "constraints.txt", "tools/armada/session.py", "tools/armada/child_groups.py",

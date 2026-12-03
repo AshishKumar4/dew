@@ -154,7 +154,6 @@ def tiny_gpt_oss() -> GptOssForCausalLM:
 
 def write_exchange_cases() -> None:
     """Tiny fp32 full-MLP VJPs from the pinned transformers implementation."""
-    import json
     from importlib.metadata import version
 
     from reference_releases import require
@@ -163,7 +162,6 @@ def write_exchange_cases() -> None:
     build = version("torch")
     if build != f"{pins['torch']}+cpu":
         raise RuntimeError(f"the exchange fixtures are recorded on torch's CPU build, not {build}")
-    reference = {**pins, "torch": build}
     for skewed in (False, True):
         config = GptOssConfig(hidden_size=8, intermediate_size=12, num_local_experts=4,
                              num_experts_per_tok=2)
@@ -198,9 +196,6 @@ def write_exchange_cases() -> None:
             arrays['grad.' + name] = parameter.grad.numpy()
         name = 'exchange_skewed' if skewed else 'exchange_random'
         np.savez(FIXTURES / (name + '.npz'), allow_pickle=False, **arrays)
-    (FIXTURES / 'exchange_reference.json').write_text(json.dumps({
-        **reference, 'seed': 141, 'dtype': 'float32', 'loss': 'mean(sin(output))',
-        'hidden_size': 8, 'intermediate_size': 12, 'experts': 4, 'top_k': 2}, indent=2) + '\n')
 
 
 
