@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 import jax
 import jax.numpy as jnp
 import numpy as np
-from arm_arithmetic import Unrewritten, Written, as_written, unrewritten
+from arm_arithmetic import Unrewritten, Written, as_written, once, shared, unrewritten
 from check1_judge import SWITCHED
 from check1_wire import CENSUS
 
@@ -399,6 +399,8 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     `_written_twin`), a `without_ynn`
     program from its own function; else with them, as Dew's arm is."""
     run = unrewritten if reference and not _declared(fn) else _as_is
+    # One program for each reference identity, however many labels built it (`shared`).
+    fn = shared(fn) if reference else fn
     if isinstance(fn, _RunToRun):
         return _RunToRun(_compiled(fn.fn, compile, pairing, reference=reference, written=written), fn.why)
     own = own_options(fn) if written else None
@@ -416,9 +418,18 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     if isinstance(fn, _Windowed):
         return _Windowed(_compiled(fn.fn, compile, pairing, reference=reference, written=written))
     if written:
-        return run(Written(fn, own_options=own)) if compile is jax.jit else _Paired(
-            pairing, run(Written(fn, compile, own_options=own)), run(Written(fn, own_options=own)))
-    return run(compile(fn)) if compile is jax.jit else _Paired(pairing, run(compile(fn)), run(jax.jit(fn)))
+        owned = None if own is None else tuple(sorted(own.items()))
+        return run(once(_twin, fn, jax.jit, owned)) if compile is jax.jit else _Paired(
+            pairing, run(once(_twin, fn, compile, owned)), run(once(_twin, fn, jax.jit, owned)))
+    # Each jit made once a function (`once`), so a reference every label shares is traced once.
+    return run(once(compile, fn)) if compile is jax.jit else _Paired(
+        pairing, run(once(compile, fn)), run(once(jax.jit, fn)))
+
+
+def _twin(fn, compile, owned: tuple | None) -> Written:
+    """`fn`'s twin as written (`Written`) by `compile`, with the compiler options its caller gave it
+    (`owned`, `own_options`' items)."""
+    return Written(fn, compile, own_options=None if owned is None else dict(owned))
 
 
 def _own_function(fn):
