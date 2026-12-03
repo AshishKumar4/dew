@@ -581,25 +581,35 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             key = (policy, tangents.TARGET, signature)
             single = not isinstance(jax.eval_shape(function, *operands), tuple)
 
-            def gate(candidate: Callable, reference: Callable, checked=checked, count=count,
-                     label=label, key=key, single=single) -> bool:
-                def both(found: Callable) -> Callable:
-                    return tangents.with_transpose(tangents.sliced(found, count), len(primals), len(values))
+            def both(found: Callable, count=count) -> Callable:
+                return tangents.with_transpose(tangents.sliced(found, count), len(primals), len(values))
 
-                # A candidate JAX cannot transpose (its form no longer linear in its directions as JAX
-                # reads it: a selection by a direction's value, its own site's compensated arithmetic over
-                # its directions) is no rule a gradient can read; its own form stands in for its site.
+            def transposable(candidate: Callable, *, key, single, count, label) -> bool:
+                # A candidate JAX cannot transpose (`jax.linear_transpose`: its form no longer linear in its
+                # directions as JAX reads it, a selection by a direction's value, its own site's compensated
+                # arithmetic over its directions) is no rule a gradient can read; its own form stands in for
+                # its site.
                 try:
                     with _provisional(name, single, {**made, key: tangents.sliced(candidate, count)}):
-                        jax.eval_shape(both(candidate), *pulled)
+                        jax.eval_shape(both(candidate, count), *pulled)
                 except Exception as untransposed:
                     _log.debug("%s: a candidate does not transpose: %r", label, untransposed)
                     return False
-                return checked(both(candidate), both(reference))
+                return True
 
-            def own(candidate: Callable, held: Callable, key=key, single=single, count=count) -> bool:
+            def gate(candidate: Callable, reference: Callable, checked=checked, count=count,
+                     label=label, key=key, single=single, both=both) -> bool:
+                if not transposable(candidate, key=key, single=single, count=count, label=label):
+                    return False
+                return checked(both(candidate, count), both(reference, count))
+
+            def own(candidate: Callable, held: Callable, key=key, single=single, count=count,
+                    label=label) -> bool:
                 # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
-                # differentiates as itself: its own form stands in for the site's while it is held.
+                # differentiates as itself: its own form stands in for the site's while it is held. One JAX
+                # cannot transpose is none, so no reference a range filter leaves is one either.
+                if not transposable(candidate, key=key, single=single, count=count, label=label):
+                    return False
                 candidate = tangents.sliced(candidate, count)
                 with _provisional(name, single, {**made, key: candidate}):
                     return held(candidate)
@@ -627,7 +637,8 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             made[key] = tangents.sliced(candidate.function, count)
             # A body of bindings (`printed.formed`), a compensated one's sums kept as pairs, whose spans the
             # module's other forms share factor into helpers (`_component_sharing`).
-            text, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True)
+            text, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True,
+                                     borrow_placement=True)
             printed.held(printed.loaded(text.render("form"), "form"), closed)
             found.append(_Chosen(name, policy, target, case, operands, text,
                                  len(closed.jaxpr.outvars) == 1, shaped=False))

@@ -127,14 +127,16 @@ def drawn(meaning: Callable, draw: Callable, count: int, *, largest: bool = Fals
 def with_transpose(tangent_fn: Callable, primals: int, values: int) -> Callable:
     """`tangent_fn` (over `(*primals, *directions, *values)`, a direction a primal) beside its transpose,
     reverse mode's of it: over those operands and then a cotangent for each of its results,
-    `(tangent, the directions' cotangents)`, as a gradient reads the rule (`jax.vjp` along the directions,
-    the rule linear in them)."""
+    `(tangent, the directions' cotangents)`, as a gradient reads the rule (`jax.linear_transpose` along the
+    directions, the rule linear in them)."""
     def both(*operands):
         count = 2 * primals + values
         fixed, moving = operands[:primals], operands[primals:2 * primals]
         held, cotangents = operands[2 * primals:count], operands[count:]
         found = tangent_fn(*fixed, *moving, *held)
-        _, pull = jax.vjp(lambda *d: tangent_fn(*fixed, *d, *held), *moving)
+        # Transposed as JAX transposes the rule a gradient reads (`jax.linear_transpose`): a form JAX cannot
+        # read as linear in its directions (a selection by a direction's value) raises.
+        pull = jax.linear_transpose(lambda *d: tangent_fn(*fixed, *d, *held), *moving)
         return found, pull(tuple(cotangents) if isinstance(found, tuple) else cotangents[0])
 
     return both
@@ -193,11 +195,11 @@ def stand_in(tables: Mapping[str, _generated.Forms]) -> None:
 def _forms(name: str) -> _generated.Forms:
     """The derived tangent `name`'s forms: generation's standing in (`overridden`), else the generated
     module's."""
-    from dew.algebra import tangent_cases_derived
-
     held = _OVERRIDES.get()
     if held is not None and name in held.tables:
         return held.tables[name]
+    from dew.algebra import tangent_cases_derived
+
     return _generated.table(tangent_cases_derived, name)
 
 
@@ -298,36 +300,35 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     kept = tuple(axis for axis in range(rank) if axis not in reduced)
     order = (*kept, *reduced)
 
-    def laid(operand):
-        if jnp.shape(operand) == shape:
-            return jnp.transpose(operand, order)
-        # A reduction's value: its reduced dims dropped where it kept them.
+    def reduction(operand):
+        # A reduction's value (each of a rows declaration's, `tangent_cases`): its reduced dims dropped
+        # where it kept them.
         return jnp.squeeze(operand, reduced) if jnp.ndim(operand) == rank else operand
 
-    operands = [laid(jnp.broadcast_to(operand, shape)) for operand in (*primals, *directions)]
-    operands += [laid(operand) for operand in values]
+    operands = [jnp.transpose(jnp.broadcast_to(operand, shape), order) for operand in (*primals, *directions)]
+    operands += [reduction(operand) for operand in values]
     if kept:
         found = _mapped(form, len(kept) - 1)(*operands)
     else:
         found = tuple(leaf[0] for leaf in form(*(operand[None] for operand in operands)))
 
     def back(leaf, of):
-        if jnp.shape(of) == shape:
-            return jnp.transpose(leaf, tuple(order.index(axis) for axis in range(rank)))
         return jnp.expand_dims(leaf, reduced) if jnp.ndim(of) == rank else leaf
 
     return jax.tree.unflatten(structure, [back(leaf, of) for leaf, of in zip(found, values, strict=True)])
 
 
 def _truth(name: str, operands: Sequence, values: int) -> tuple:
-    """The derived tangent `name`'s truth at `(*primals, *directions, *values)` laid as its form reads them:
-    its meaning's own JAX derivative, or its stated truth where that rounds the tangent away
-    (`dew.algebra.tangent_meanings`)."""
+    """The derived tangent `name`'s float64 tangent at `(*primals, *directions, *values)` laid as its form
+    reads them: its meaning's own JAX derivative, or under the accurate policy its stated truth where that
+    rounds the tangent away (`dew.algebra.tangent_meanings`)."""
     from dew.algebra import tangent_meanings
 
     count = (len(operands) - values) // 2
     primals, directions = tuple(operands[:count]), tuple(operands[count:2 * count])
-    if (stated := tangent_meanings.TRUTHS.get(name)) is not None:
+    # The stated truth under the accurate policy; the meaning's own derivative under the fast one, as its
+    # float32 forms are (a logistic's `s (1 - s)`, BIBLE §6).
+    if policy() == "accurate" and (stated := tangent_meanings.TRUTHS.get(name)) is not None:
         found = stated(*primals, *directions)
     else:
         found = jax.jvp(tangent_meanings.MEANINGS[name], primals, directions)[1]

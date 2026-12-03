@@ -211,6 +211,9 @@ class _Printer:
     pairs: dict[jcore.Var, str] = dataclasses.field(default_factory=dict)
     read: set[jcore.Var] = dataclasses.field(default_factory=set)
     dimensions: dict[int, Extent] = dataclasses.field(default_factory=dict)
+    placed: tuple[Ref, tuple] | None = None
+    """The input whose placement a broadcast to its shape takes, and that shape (`formed`'s
+    `borrow_placement`)."""
     count: int = 0
     used: bool = False
 
@@ -252,12 +255,18 @@ def source(closed: core.Jaxpr, name: str, *, compensated: bool = False,
     return text, used
 
 
-def formed(closed: core.Jaxpr, *, compensated: bool = False,
-           borrow_shapes: bool = False) -> tuple[Body, bool]:
-    """Collect bindings and their typed operands before rendering any component source."""
+def formed(closed: core.Jaxpr, *, compensated: bool = False, borrow_shapes: bool = False,
+           borrow_placement: bool = False) -> tuple[Body, bool]:
+    """Collect bindings and their typed operands before rendering any component source. With
+    `borrow_placement`, a broadcast to the shape of the first input of the largest rank takes that input's
+    placement as it runs (`_generated.placed_like`): a selection between it and the input is legal on an
+    explicit mesh, where an unplaced broadcast is replicated."""
     printer = _Printer()
     inputs = [printer.fresh("x") for _ in closed.jaxpr.invars]
     printer.names.update(zip(closed.jaxpr.invars, inputs, strict=True))
+    if borrow_placement and closed.jaxpr.invars:
+        widest = max(closed.jaxpr.invars, key=lambda var: len(_shaped(var).shape))
+        printer.placed = (Ref(printer.names[widest]), tuple(_shaped(widest).shape))
     if borrow_shapes:
         for var, arg in zip(closed.jaxpr.invars, inputs, strict=True):
             for axis, extent in enumerate(_shaped(var).shape):
@@ -335,6 +344,11 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
         operands = tuple(printer.operand(atom) for atom in equation.invars)
         keywords = tuple((key, _layout(printer, value) if key in _EXTENTS else _parameter(value))
                          for key, value in equation.params.items())
+        if (printer.placed is not None and primitive is lax.broadcast_in_dim_p
+                and equation.params.get("sharding") is None
+                and tuple(_shaped(equation.outvars[0]).shape) == printer.placed[1]):
+            keywords = tuple((key, Call("_generated.placed_like", (printer.placed[0],)) if key == "sharding"
+                              else value) for key, value in keywords)
         printer.lines.append(Binding(tuple(outputs), Call(Primitive(primitive), operands, keywords),
                                      unpack=primitive.multiple_results))
 
