@@ -70,8 +70,9 @@ def _ramped():
     batch shapes, each a step of its own, then 32 rows a step on."""
     from dew.data import Loading, Memory
     from dew.data.compile import compile
-    from dew.data.dataset import Ramp, ramped
+    from dew.data.dataset import Ramp
     from dew.data.pipeline import Pipeline
+    from dew.data.ramp import ramped
 
     x = np.random.default_rng(0).normal(size=(256, FEATURES)).astype(np.float32)
     records = [{"x": row, "y": 2 * row[:2]} for row in x]
