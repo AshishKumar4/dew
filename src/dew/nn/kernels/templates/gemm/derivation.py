@@ -263,9 +263,15 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
 
 def _beyond_l2(block_m: int, block_n: int, depth: int | None, itemsize: int, target) -> bool:
     """Whether a tile's operand panels, its rows' and its columns' blocks over the call's whole `depth`,
-    outgrow one L2 partition of `target` (`GpuTarget.l2_partition_bytes`): False where either is unknown."""
-    partition = target.l2_partition_bytes
-    return depth is not None and partition is not None and (block_m + block_n) * depth * itemsize > partition
+    outgrow one L2 partition of `target` (its L2 over `GpuTarget.l2_partitions`): False where either is
+    unknown. On an A100 a 128 x 128 tile's bf16 panels at 20 MiB (8192 x 40960 -> 5120 input gradient) ran
+    1.105x cuBLAS at 32-deep steps, at 22.5 MiB (46080 deep) 1.682x, its L2 hit 57.7% against 78.9% at
+    64-deep steps, its DRAM bytes 26.8 GB against 9.1 GB (M-NG-117, GEMM-A28/A29/A30); the 64-deep tile's
+    panels pass a partition too and hold to 800 steps, so what the cliff is beyond the partition's bytes is
+    not established (M-NG-118)."""
+    if depth is None or target.l2_bytes is None or target.l2_partitions is None:
+        return False
+    return (block_m + block_n) * depth * itemsize > target.l2_bytes // target.l2_partitions
 
 
 def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidate: Callable,

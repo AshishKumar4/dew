@@ -284,8 +284,12 @@ class _Tiled:
                                mgpu_utils.dyn_dot(self.layout.warp_indices(), tiled))
 
     def copied(self, smem_ptr, gmem_ptr) -> None:
-        """One piece's cp.async, past L1 (`.cg`)."""
-        mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, mgpu_nvvm.LoadCacheModifierKind.CG)
+        """One piece's cp.async: past L1 (`.cg`) where it is 16 bytes, the only width `.cg` copies; through
+        it (`.ca`) where narrower (a 32-byte swizzle's 32 x 16 bf16 block, 8 bytes a thread), as Mosaic GPU's
+        own copy chooses (`LaunchContext.async_copy`)."""
+        modifier = (mgpu_nvvm.LoadCacheModifierKind.CG if self.width == 16
+                    else mgpu_nvvm.LoadCacheModifierKind.CA)
+        mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, modifier)
 
 
 def row_copies(source, rows, slot, *, swizzle: int) -> None:

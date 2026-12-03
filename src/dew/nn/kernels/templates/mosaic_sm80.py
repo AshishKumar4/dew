@@ -453,14 +453,14 @@ class _Walk:
             state = lax.fori_loop(0, self.trips, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
         elif isinstance(self.trips, int):
+            steady = max(0, steady)
             if self.rotates:
-                state = self.rotations(body, state, max(0, self.trips - (stages - 1 - lead)
-                                                        - (self.prefetch is not None)), wait=in_flight)
+                state = self.rotations(body, state, steady, wait=in_flight)
             else:
-                state = lax.fori_loop(0, max(0, steady), functools.partial(self.step, body, wait=in_flight,
-                                                                           next_wait=in_flight), state)
+                state = lax.fori_loop(0, steady, functools.partial(self.step, body, wait=in_flight,
+                                                                   next_wait=in_flight), state)
             # A wait's count an immediate: the drain unrolled, each step's fewer, rotated or not.
-            for index in range(max(0, steady), self.trips):
+            for index in range(steady, self.trips):
                 state = self.step(body, jnp.int32(index), state, wait=(self.trips - 1 - index) * copies,
                                   next_wait=max(0, self.trips - 2 - index) * copies)
         else:
