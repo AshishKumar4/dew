@@ -185,6 +185,14 @@ def _logistic_0(x1, x2, x3):
 
 
 def _logistic_1(x1, x2, x3):
+    v4 = lax.neg_p.bind(x1)
+    v5 = activations.logistic(v4)
+    v6 = lax.mul_p.bind(x3, v5, out_dtype=None)
+    v7 = lax.mul_p.bind(x2, v6, out_dtype=None)
+    return (v7,)
+
+
+def _logistic_2(x1, x2, x3):
     v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v5 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v6 = activations.logistic(v5)
@@ -195,7 +203,20 @@ def _logistic_1(x1, x2, x3):
     return (v10,)
 
 
-def _logistic_2(x1, x2, x3):
+def _logistic_3(x1, x2, x3):
+    v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v5 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v6 = activations.logistic(v5)
+    v7 = lax.neg_p.bind(v5)
+    v8 = activations.logistic(v7)
+    v9 = lax.mul_p.bind(v6, v8, out_dtype=None)
+    v10 = lax.mul_p.bind(v4, v9, out_dtype=None)
+    v11 = lax.convert_element_type_p.bind(
+        v10, new_dtype=jnp.dtype('bfloat16'), weak_type=False, sharding=None)
+    return (v11,)
+
+
+def _logistic_4(x1, x2, x3):
     v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v5 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v6 = activations.logistic(v5)
@@ -206,7 +227,7 @@ def _logistic_2(x1, x2, x3):
     return (v10,)
 
 
-def _logistic_3(x1, x2, x3):
+def _logistic_5(x1, x2, x3):
     v4 = lax.sub_p.bind(np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float64')), x3)
     v5 = lax.mul_p.bind(x3, v4, out_dtype=None)
     v6 = lax.mul_p.bind(x2, v5, out_dtype=None)
@@ -501,19 +522,19 @@ _logistic_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32',) * 3,)):
         _logistic_0,
     ('accurate', 'sm90', (*('float32',) * 3,)):
-        _logistic_0,
+        _logistic_1,
     ('default', 'sm90', (*('bfloat16',) * 3,)):
-        _logistic_1,
+        _logistic_2,
     ('accurate', 'sm90', (*('bfloat16',) * 3,)):
-        _logistic_1,
+        _logistic_3,
     ('default', 'sm90', (*('float16',) * 3,)):
-        _logistic_2,
+        _logistic_4,
     ('accurate', 'sm90', (*('float16',) * 3,)):
-        _logistic_2,
+        _logistic_4,
     ('default', 'sm90', (*('float64',) * 3,)):
-        _logistic_3,
+        _logistic_5,
     ('accurate', 'sm90', (*('float64',) * 3,)):
-        _logistic_3,
+        _logistic_5,
 }, shaped=False)
 
 
