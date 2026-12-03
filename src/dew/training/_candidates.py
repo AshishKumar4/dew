@@ -45,7 +45,7 @@ from dew.training._lowering import Routed, kernel_report, routed
 from dew.training.diloco import group_of, windowed
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
-from dew.training.model_flops import batch_consumed, batch_tokens
+from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import holds_copies, narrow_copies, narrowed, state_reads
 from dew.training.planning import Candidate, splits
 from dew.training.stages import StageLocal
@@ -72,14 +72,14 @@ class TracedOn(Protocol):
 @dataclasses.dataclass(frozen=True)
 class RunShape:
     """How a fit's batches are cut and counted, which every compile of its step reads: the rows its batches
-    hold, each phase's (`rows`, `Loader.batches`), the device steps its reader runs (`device`) and the
-    batches it prefetches (`prefetch`), the examples clock it runs on (`examples`, `clocked`), the stages of
-    its batch ramp and the steps each begins at (`ramp`, `stage_starts`), the microbatches a step's batch is
-    read in once decided (`split`: a pooling state's window or the first plan), and the updates its
-    optimizer was built for (`updates`). A fit holds one, each part replaced as the run decides it."""
+    hold, each phase's (`rows`, `Loader.batches`), the batches it prefetches (`prefetch`), the examples clock
+    it runs on (`examples`, `clocked`), the stages of its batch ramp and the steps each begins at (`ramp`,
+    `stage_starts`), the microbatches a step's batch is read in once decided (`split`: a pooling state's
+    window or the first plan), and the updates its optimizer was built for (`updates`). A fit holds one, each
+    part replaced as the run decides it; the device steps its batches run are their phases'
+    (`PhasePasses.devices`)."""
 
     rows: tuple[int, ...] | None = None
-    device: tuple[DeviceStep, ...] = ()
     prefetch: int = PREFETCH_DEPTH
     examples: int | None = None
     ramp: tuple[Stage, ...] = ()
@@ -146,9 +146,10 @@ class Stepping[LossT, EffectsT]:
     run's settings (`StepSettings`), the value its step traces from beside its arguments, read as each
     candidate is made at the rung the search stands at (`step_key`, `Trainer._step_key`), where it places
     a state (`shardings`), its loss's traced shapes (`loss_shape`), where its step keeps a pipelined run
-    (`staging`), its window's accumulation (`initialize_accumulation`), its model's batch
-    and its shapes (`model_batch`, `model_shapes`), its step's body (`step_body`) and the fields it fetches
-    (`fetched`), the mesh it traces on (`traced_on`), how its batches are cut and counted (`shape`), how
+    (`staging`), its window's accumulation (`initialize_accumulation`), the device steps its batch runs
+    before its model (`device`: its phase's, `PhasePasses.device`), its step's body (`step_body`) and the
+    fields it fetches (`fetched`), the mesh it traces on (`traced_on`), how its batches are cut and counted
+    (`shape`), how
     the layout validates a state it holds between steps (`validation`) and whether and how a step lays out
     its window (`builds_window`, `window_of`): read here, none off the trainer itself (row 4555)."""
 
@@ -158,8 +159,7 @@ class Stepping[LossT, EffectsT]:
     loss_shape: Callable[..., tuple]
     staging: StageLocal
     initialize_accumulation: Callable[..., TrainState]
-    model_batch: Callable[[Batch], Batch]
-    model_shapes: Callable[[Batch], Batch]
+    device: tuple[DeviceStep, ...]
     step_body: Callable[..., Callable]
     fetched: Callable[..., TrainState]
     traced_on: TracedOn
@@ -521,9 +521,9 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         early = [field for field in settings.layout.host if field not in late]
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
-        whole = stepping.model_batch(batch) if has_batch_stats else None
+        whole = model_inputs(stepping.device, batch) if has_batch_stats else None
         advanced, loss, aux, committed = body(stepping.fetched(current, shardings, early),
-                                              stepping.model_batch(micro), part, batch_tokens(micro),
+                                              model_inputs(stepping.device, micro), part, batch_tokens(micro),
                                               micro.get(CLOSES_WINDOW), whole)
         stepped, *rest = outcome(current, advanced, loss, aux, committed, batch, part == split - 1,
                                  batch_consumed(micro), split=split, part=micro,
