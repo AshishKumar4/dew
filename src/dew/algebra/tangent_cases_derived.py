@@ -31,7 +31,7 @@ import numpy as np
 from jax import lax
 
 from dew.algebra import _generated
-from dew.algebra.shared_derived import shared_component_18, shared_component_38
+from dew.algebra.shared_derived import shared_component_26, shared_component_55
 from dew.nn import activations
 
 
@@ -56,42 +56,42 @@ def _compensated_sum_3(x1, x2, x3):
 
 
 def _compensated_pair_sum_0(x1, x2, x3, x4, x5):
-    v7, = shared_component_38(x3, x4, (1,))
+    v7, = shared_component_55(x3, x4, (1,))
     return (v7,)
 
 
 def _compensated_pair_sum_1(x1, x2, x3, x4, x5):
-    v7, = shared_component_38(x3, x4, (1, 2))
+    v7, = shared_component_55(x3, x4, (1, 2))
     return (v7,)
 
 
 def _compensated_pair_sum_2(x1, x2, x3, x4, x5):
-    v7, = shared_component_38(x3, x4, (1, 2, 3))
+    v7, = shared_component_55(x3, x4, (1, 2, 3))
     return (v7,)
 
 
 def _compensated_pair_sum_3(x1, x2, x3, x4, x5):
-    v7, = shared_component_38(x3, x4, (1, 2, 3, 4))
+    v7, = shared_component_55(x3, x4, (1, 2, 3, 4))
     return (v7,)
 
 
 def _largest_peak_0(x1, x2, x3):
-    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1), jnp.dtype('float32'), (1,))
+    v14, = shared_component_26(x1, x2, x3, (x1.shape[0], 1), jnp.dtype('float32'), (1,))
     return (v14,)
 
 
 def _largest_peak_1(x1, x2, x3):
-    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1, 1), jnp.dtype('float32'), (1, 2))
+    v14, = shared_component_26(x1, x2, x3, (x1.shape[0], 1, 1), jnp.dtype('float32'), (1, 2))
     return (v14,)
 
 
 def _largest_peak_2(x1, x2, x3):
-    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1, 1, 1), jnp.dtype('float32'), (1, 2, 3))
+    v14, = shared_component_26(x1, x2, x3, (x1.shape[0], 1, 1, 1), jnp.dtype('float32'), (1, 2, 3))
     return (v14,)
 
 
 def _largest_peak_3(x1, x2, x3):
-    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1, 1, 1, 1), jnp.dtype('float32'), (1, 2, 3, 4))
+    v14, = shared_component_26(x1, x2, x3, (x1.shape[0], 1, 1, 1, 1), jnp.dtype('float32'), (1, 2, 3, 4))
     return (v14,)
 
 
