@@ -6,7 +6,6 @@ from collections.abc import Mapping
 import numpy as np
 
 from dew import _records
-from dew.batch import Variables
 from dew.data.processors import LogMel
 from dew.interop.decoder_parts import folder_name
 from dew.interop.layouts import Unwritten
@@ -185,22 +184,9 @@ def _read_mimo_audio(tensors: Mapping[str, Stored], path_of, param_dtype: str
     return variables, layouts
 
 
-_LAYOUT = TowerLayout("", Unwritten(lambda name, config: mimo_audio_path(name)), read=_read_mimo_audio,
-                      roots=("audio_encoder.", "speech_embeddings.", _TOKENIZER_ENCODER))
+MIMO_AUDIO = TowerLayout("", Unwritten(lambda name, config: mimo_audio_path(name)), read=_read_mimo_audio,
+                        roots=("audio_encoder.", "speech_embeddings.", _TOKENIZER_ENCODER))
 
-
-MIMO_AUDIO = _LAYOUT
-
-
-def translate_mimo_audio_weights(tokenizer: Mapping[str, np.ndarray], encoder: Mapping[str, np.ndarray], *,
-                                 param_dtype: str = "float32") -> Variables:
-    """The tower's variables from the tokenizer's tensors (`encoder.` prefix off) and the audio
-    encoder's (`audio_encoder.` off, `speech_embeddings.` kept), as a bundle's names read them
-    (`MIMO_AUDIO`)."""
-    named = {**{f"{_TOKENIZER_ENCODER}{name}": tensor for name, tensor in tokenizer.items()},
-             **{name if name.startswith("speech_embeddings.") else f"audio_encoder.{name}": tensor
-                for name, tensor in encoder.items()}}
-    return _LAYOUT.variables(named, param_dtype)[0]
 
 def tokenizer_mel(tokenizer: MiMoAudioTokenizer) -> LogMel:
     """The log mel frames `tokenizer`'s encoder reads, as the release computes them: torchaudio's

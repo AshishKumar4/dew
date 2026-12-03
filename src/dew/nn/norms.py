@@ -32,7 +32,7 @@ from .precision import (
     rms_weighted,
     rounded_to,
 )
-from .sharding import LogicalAxes, declared
+from .sharding import LogicalAxes, constrain, declared
 
 
 class NormSite(enum.StrEnum):
@@ -66,14 +66,17 @@ def normalized_in_fp32(normalize, static_argnums: tuple[int, ...] = ()):
                           static_argnums=static_argnums)
 
 
-@functools.partial(normalized_in_fp32, static_argnums=(2, 3, 4, 5, 6, 7, 8))
-def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
-                        fp32_statistics: bool, activation=None, weight_first: bool = False):
+def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
+              fp32_statistics: bool, activation=None, weight_first: bool = False,
+              rounding: Callable = rounded_to):
     """Normalize `x` by its root mean square, then apply `scale`.
 
     The families differ on which side of the cast the weight goes, which
     `scale_after_cast` picks, and on its association, which `weight_first`
     picks (`precision.rms_weighted`). `scale` of None is the weightless norm.
+    `rounding` rounds where the reference stores a narrower tensor
+    (`precision.rounded_to`; a kernel's prologue rounds by the cast there,
+    `RowNorm`, holding no barrier).
     `fp32_statistics` of False computes the square, the mean and the
     normalization in the input's dtype. `activation` (None for none) runs
     on the result before its last cast to `dtype`, as `GroupNorm`'s does.
@@ -88,10 +91,10 @@ def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, sca
     else:
         # The reference rounds every step to the input dtype. XLA fuses the
         # chain and carries fp32 between the ops, so each rounding is explicit.
-        inverse = rounded_to(jax.lax.rsqrt(rounded_to(
-            rounded_to(jnp.mean(rounded_to(jnp.square(x), x.dtype), axis=-1, keepdims=True), x.dtype)
+        inverse = rounding(jax.lax.rsqrt(rounding(
+            rounding(jnp.mean(rounding(jnp.square(x), x.dtype), axis=-1, keepdims=True), x.dtype)
             + epsilon, x.dtype)), x.dtype)
-        normalized = functools.partial(rounded_to, dtype=x.dtype)
+        normalized = functools.partial(rounding, dtype=x.dtype)
     after_cast = weight is not None and scale_after_cast
     # The reference casts the activations, then multiplies by its weight: a
     # bf16 product for a bf16 weight, an fp32 one for an fp32 master that the
@@ -99,9 +102,13 @@ def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, sca
     # where XLA drops a narrowing cast that a widening one follows, and keeps
     # the weight's product and gradient in fp32.
     rounded = normalized if not after_cast else (
-        lambda y: rounded_to(y if normalized is None else normalized(y), dtype))
+        lambda y: rounding(y if normalized is None else normalized(y), dtype))
     y = activated(rms_weighted(x, inverse, weight=weight, rounded=rounded, weight_first=weight_first))
-    return (rounded_to(y, dtype) if after_cast else y).astype(dtype)
+    return (rounding(y, dtype) if after_cast else y).astype(dtype)
+
+
+_xla_rms_normalized = normalized_in_fp32(_rms_body, static_argnums=(2, 3, 4, 5, 6, 7, 8))
+"""`_rms_body` as the module calls it: its residuals recomputed (`normalized_in_fp32`)."""
 
 
 def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
@@ -284,6 +291,40 @@ def _centered_spread(x: jax.Array) -> jax.Array:
     return jnp.sqrt(jnp.mean(jnp.square(wide - jnp.mean(wide, axis=-1, keepdims=True)), axis=-1))
 
 
+@dataclasses.dataclass(frozen=True)
+class RowNorm:
+    """An RMS norm's arithmetic on rows as plain jnp: its call's portable arithmetic itself
+    (`_rms_body` with fp32 statistics, one group, no activation, the weight after the rows), with
+    no module, kernel or custom derivative of its own: what runs inside a kernel that takes the norm where
+    it loads its operand (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s
+    `query_prologue`), which JAX differentiates as written (`RMSNorm.rows`); `whole` is its module's own call
+    (`rms_normalized` at its `implementation`), what a call taking the norm before it runs, as its model's
+    eager program does."""
+
+    epsilon: float
+    dtype: str
+    scale_offset: bool
+    scale_after_cast: bool
+    implementation: str = 'auto'
+    axes: LogicalAxes | None = None
+    """The rows' logical axes, which its module's call places its kernel by and constrains its output to."""
+
+    def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
+        return _rms_body(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
+                         fp32_statistics=True, rounding=_cast_through)
+
+    def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
+        normed = rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
+                                fp32_statistics=True, implementation=self.implementation, axes=self.axes)
+        return normed if self.axes is None else constrain(normed, self.axes)
+
+
+def _cast_through(x: jax.Array, dtype) -> jax.Array:
+    """`x` rounded to `dtype` by the cast there and back (`RowNorm`'s rounding): the one a kernel's prologue
+    lowers, which holds no optimization barrier nor reduced precision."""
+    return x.astype(dtype).astype(x.dtype)
+
+
 class RMSNorm(nn.Module):
     """Normalize the last axis by its root mean square, reducing in fp32 by default.
 
@@ -344,6 +385,35 @@ class RMSNorm(nn.Module):
         return NormBounds(_gain_of(self, offset=self.scale_offset), epsilon, width // self.groups)
 
     @nn.compact
+    def weight(self, width: int) -> jax.Array | None:
+        """Its stored weight over `width` features, `[width]` fp32 (the offset `w` of `1 + w` under
+        `scale_offset`), declared as its call declares it and read without normalizing anything: what a
+        kernel taking the norm where it loads its operand reads beside its arithmetic (`rows`); None for a
+        weightless norm."""
+        if not self.with_scale:
+            return None
+        return self.param(
+            'scale',
+            declared(nn.initializers.zeros if self.scale_offset else nn.initializers.ones, self.scale_axes),
+            (width,), jnp.float32)
+
+    @nn.nowrap
+    def rows(self, dtype, weight: jax.Array | None = None, axes: LogicalAxes | None = None) -> RowNorm | None:
+        """Its arithmetic on rows of `dtype` as plain jnp (`RowNorm`), its `weight` (`weight`'s) given apart,
+        where its call's portable arithmetic is that: statistics in fp32, one group, no activation, its
+        output in the rows' dtype (or its own `dtype`, the rows' too) rather than its weight's, and a weight a
+        kernel holds as stored (no wider than the fp32 it keeps a side at, `templates.attention.kept_dtype`:
+        a loaded float64 scale of 2^130 narrowed there is inf, row 15217), at the rows' logical `axes` its
+        call places them by (`RowNorm.whole`); None elsewhere, where only its call computes it."""
+        retyped = self.dtype is not None and jnp.dtype(self.dtype) != jnp.dtype(dtype)
+        wide = weight is not None and jnp.dtype(weight.dtype).itemsize > 4
+        if (not self.fp32_statistics or self.groups != 1 or self.activation is not None
+                or self.weight_dtype_reads or retyped or wide):
+            return None
+        epsilon = float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
+        return RowNorm(epsilon, jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast,
+                       self.implementation, axes)
+
     def seam(self, x, branch=None, *, axes=None):
         """A pre-norm block's residual seam: `(stream, normed)` for the stream
         `x + branch` (`x` for a None branch) and its norm, whose fused kernel
@@ -351,10 +421,7 @@ class RMSNorm(nn.Module):
         stream_dtype = x.dtype if branch is None else jnp.result_type(x, branch)
         epsilon = (float(jnp.finfo(at_least_fp32(stream_dtype)).eps) if self.epsilon is None
                    else self.epsilon)
-        scale = self.param(
-            'scale',
-            declared(nn.initializers.zeros if self.scale_offset else nn.initializers.ones, self.scale_axes),
-            (x.shape[-1],), jnp.float32) if self.with_scale else None
+        scale = self.weight(x.shape[-1])
         dtype = (self.dtype if self.dtype is not None
                  else scale.dtype if self.weight_dtype_reads and scale is not None else x.dtype)
         if self.groups == 1:
@@ -572,6 +639,12 @@ class OutputNorm:
     read_in: str | None = None
     gate_first: bool = False
     rounded: bool = False
+    heads: int = 1
+    """The value heads a norm group spans: one, each head's values normalized alone (Qwen3-Next's, Kimi's,
+    Mamba-2's where its groups are its heads), or several, the group's heads' values together
+    (`MambaRMSNormGated` over `n_groups` groups of `heads` heads each: Nemotron-H 4B's eight groups of twelve
+    80-value heads). An output launch running a program a head takes several's statistics apart from their
+    norm: it emits each head's (`norm_row_hook`) and the norm takes them up after it (`grouped_finished`)."""
 
     @property
     def form(self) -> str:
@@ -640,12 +713,17 @@ class _NormApplied(_NormStatistic):
 def norm_row_hook(norm: OutputNorm, width: int, dtype, gate, weight):
     """`norm` as a launch's row epilogue (`templates.hooks.RowHook`): its statistic and its application to the
     head's `width` values in `dtype`, its gate `[rows, heads, columns]` and weight `[columns]` (every head's)
-    its sides, the statistic reading the gate where it comes first alone."""
+    its sides, the statistic reading the gate where it comes first alone. A norm whose group spans several
+    heads (`OutputNorm.heads`) its statistic alone, emitted, its gate its one side where it comes first: the
+    launch writes each head's totals, which `grouped_finished` takes up."""
     from .kernels.templates.hooks import RowHook, Side
 
-    sides = (Side(gate, ('rows', 'heads', 'columns')), Side(weight, ('columns',)))
-    return RowHook(_NormStatistic(norm), _NormApplied(norm, width, jnp.dtype(dtype).name), sides,
-                   reads=(0,) if norm.gate_first else ())
+    gated = (Side(gate, ('rows', 'heads', 'columns')),)
+    reads = (0,) if norm.gate_first else ()
+    if norm.heads > 1:
+        return RowHook(_NormStatistic(norm), None, gated if norm.gate_first else (), reads=reads)
+    sides = (*gated, Side(weight, ('columns',)))
+    return RowHook(_NormStatistic(norm), _NormApplied(norm, width, jnp.dtype(dtype).name), sides, reads=reads)
 
 
 def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
@@ -663,6 +741,8 @@ def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
     if norm.read_in is not None:
         out = out.astype(norm.read_in)
         out = out if at_least_fp32(out.dtype) == jnp.dtype(work) else out.astype(work)
+    if norm.heads > 1:
+        return _grouped(norm, out, None, z, weight, dtype)
     if not (norm.gate_first or norm.rounded):
         return gated_rms_normalized(out, z, weight, norm.epsilon, dtype, norm.activation, axes=axes)
     # The other forms XLA's alone: the norm's selector refuses its kernel their form (`norm_swiglu.NORM`'s
@@ -675,3 +755,38 @@ def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
     rows = gated_rows(norm, out.astype(wide), z.astype(wide), activate=activate)
     return gated_norm_rows(norm, rows, rms_statistics(rows, norm.epsilon)[1], z.astype(wide), weight, dtype,
                            activate=activate)
+
+
+def grouped_finished(norm: OutputNorm, out, totals, z, weight, dtype, work):
+    """An output `[..., Hv, Dv]` through `norm`, a norm whose group spans several heads (`OutputNorm.heads`),
+    in `dtype`, from each head's squares' `totals` `[..., Hv]` its output launch emitted (`norm_row_hook`):
+    the group's totals summed and their inverse RMS over the group's values, then `gated_norm_rows` in XLA,
+    one pass over the output and its gate (`output_normed`'s arithmetic, the statistics the launch's). Its
+    weight `[Dv]` (every head's) or `[Hv, Dv]`."""
+    if norm.read_in is not None:
+        out = out.astype(norm.read_in)
+        out = out if at_least_fp32(out.dtype) == jnp.dtype(work) else out.astype(work)
+    return _grouped(norm, out, totals, z, weight, dtype)
+
+
+def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
+    """`norm` over each group of `norm.heads` heads of `out` `[..., Hv, Dv]` in XLA (`MambaRMSNormGated`'s
+    groups), its statistics the group's values' (`rms_statistics`) or, given each head's squares' `totals`
+    `[..., Hv]`, theirs summed (`precision.rms_of_total`), then `gated_norm_rows` in `dtype`."""
+    *lead, heads, width = out.shape
+    if heads % norm.heads:
+        raise ValueError(f"a norm over groups of {norm.heads} heads takes a multiple of them, not {heads}")
+    wide = at_least_fp32(out.dtype)
+    activate = GATE_ACTIVATIONS[norm.activation]
+    gate = z.astype(wide)
+    rows = gated_rows(norm, out.astype(wide), gate, activate=activate)
+    groups = heads // norm.heads
+    if totals is None:
+        inverse = rms_statistics(rows.reshape(*lead, groups, norm.heads * width), norm.epsilon)[1]
+    else:
+        total = jnp.sum(totals.astype(wide).reshape(*lead, groups, norm.heads), axis=-1)
+        inverse = rms_of_total(total, norm.heads * width, norm.epsilon)[1]
+    inverse = jnp.repeat(inverse.reshape(*lead, groups), norm.heads, axis=-1)[..., None]
+    weight = jnp.broadcast_to(weight, (heads, width))
+    return gated_norm_rows(norm, rows, inverse, gate, weight, dtype, activate=activate)
+

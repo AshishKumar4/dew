@@ -194,7 +194,7 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_gpt_oss.py": {
-   "comparisons": 3,
+   "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
   "tests/test_grpo.py": {
@@ -381,6 +381,10 @@
    "comparisons": 13,
    "lane": "Models, Serving & RL"
   },
+  "tests/test_precision_policy.py": {
+   "comparisons": 1,
+   "lane": "Models, Serving & RL"
+  },
   "tests/test_pretrained_sources.py": {
    "comparisons": 2,
    "lane": "Models, Serving & RL"
@@ -503,6 +507,10 @@
   },
   "tests/test_whole_validation.py": {
    "comparisons": 1,
+   "lane": "Models, Serving & RL"
+  },
+  "tests/test_wrappers.py": {
+   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tools/benchmark_depthwise.py": {

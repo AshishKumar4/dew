@@ -28,7 +28,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, runtime_checkable
 
@@ -39,7 +39,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cgroups as cgroups, _position
-from dew._records import JSON, boolean, integer, integers, json_value, listed, record, strings, text
+from dew._records import boolean, integer, json_value, listed, record, strings, text
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.mesh import LayoutRefused, batch_axes
@@ -48,7 +48,7 @@ from dew.registry import from_record, to_record
 _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from dew.data.mixing import CorpusCounts, Left
+    from dew.data.mixing import CorpusCounts, Left, _Frontier
     from dew.data.pipeline import DeviceStep
     from dew.data.plan import DataResume, Plan
 
@@ -771,11 +771,16 @@ class Ramp:
         return steps_through(self.stages(final, window), records, tail)
 
 
-def phase_stages(batches: Sequence[int], starts: Sequence[int]) -> tuple[Stage, ...]:
+def phase_stages(batches: Sequence[int], starts: Sequence[int], steps: Sequence[Hashable] = ()
+                 ) -> tuple[Stage, ...]:
     """The stages of a read of phases on the step clock (`Loader.stages`): the first phase's batch, and each
-    phase's whose batch the one before it does not read, from the record it `starts` at."""
+    phase's whose batch, or device steps (`steps`, each phase's by their objects, none where they are one
+    set), the one before it does not read, from the record it `starts` at: an update's window holds one
+    batch's microbatches through one program, so a window a rejection left part filled is dropped there, as
+    a ramp's stage drops it (`dew.training.Trainer._staged`)."""
+    steps = tuple(steps) or (None,) * len(batches)
     return tuple(Stage(batch, start) for index, (batch, start) in enumerate(zip(batches, starts, strict=True))
-                 if not index or batch != batches[index - 1])
+                 if not index or batch != batches[index - 1] or steps[index] != steps[index - 1])
 
 
 def steps_through(stages: Sequence[Stage], records: int, tail: Tail = "dropped") -> int:
@@ -791,6 +796,17 @@ def steps_through(stages: Sequence[Stage], records: int, tail: Tail = "dropped")
             return steps + whole(records - stage.records, stage.batch)
         steps += (next_stage.records - stage.records) // stage.batch
     return steps + whole(max(records - stages[-1].records, 0), stages[-1].batch)
+
+
+def records_through(stages: Sequence[Stage], steps: int) -> int:
+    """The records `steps` steps read through `stages`, each stage's steps reading its batch from the record
+    it starts at (`steps_through`'s inverse, the stages tiling the records)."""
+    for stage, next_stage in itertools.pairwise(stages):
+        held = (next_stage.records - stage.records) // stage.batch
+        if steps < held:
+            return stage.records + steps * stage.batch
+        steps -= held
+    return stages[-1].records + steps * stages[-1].batch
 
 
 LONG_RUN = 1024
@@ -862,6 +878,11 @@ class Loader:
     counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     validation_counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     plan: Plan | None = None
+    stated: Callable[[DataPartition], tuple[str, Ends]] | None = dataclasses.field(default=None, repr=False)
+    """What its training read of a share states before it opens (`dew.data.compile`): its identity, which a
+    pool agrees (`Identified.identity`), and where it ends (`Identified.ends`), refused as its reader would
+    be, no reader made for it, so a read of phases states a later phase's without opening it
+    (`StepPhases`); None where only the opened read states them (data handed as it is read, phases)."""
     resume: DataResume | None = None
     """How its readers treat a resumed position (`dew.data.plan.DataResume`), the one a run that reads it
     resumes by (`dew.training.Trainer.data_resume`); None for data handed as it is read."""
@@ -869,7 +890,8 @@ class Loader:
     batch_tokens: int | None = None
     device: tuple[DeviceStep, ...] = ()
     """The training batch's steps the compiled training step runs, on the
-    accelerator, after the reader delivers it (`DeviceStep`)."""
+    accelerator, after the reader delivers it (`DeviceStep`): the first
+    phase's, of a read of phases, each phase's its own loader's (`phases`)."""
     fields: Mapping[str, tuple[int | None, ...]] = dataclasses.field(default_factory=dict)
     """Each field's per-row shape its chain fixes (`Dataset.facts`' `fields`; None an axis it leaves free),
     which every training batch is held to on its host before its transfer
@@ -911,6 +933,11 @@ class Loader:
     batches: tuple[int, ...] = ()
     """Each phase's batch, of a read of phases (`dew.data.pipeline.Phases`), which every plan of the run's
     step cuts (`dew.training.planning.splits`); none for a read of one batch, `batch`'s."""
+    phases: tuple[Loader, ...] = ()
+    """Each phase's own loader, of a read of phases (`dew.data.phases`): the fields its chain fixes, which a
+    batch read in that phase is held to (`dew.training.distributed.Produced`), the device steps its step
+    runs (`each_device`), and the batches its own reader delivers, which a step planned for it before the
+    run reaches it is laid out over (`dew.training.ahead.phase_batch`); none for a read of one."""
     token_batches: tuple[int | None, ...] = ()
     """Each phase's token batch, of a read of phases (`batches`), which one update's tokens divide into one
     accumulation for every phase (`dew.training.UpdateBatch.of_tokens`); none for a read of one batch,
@@ -932,6 +959,16 @@ class Loader:
         return explained(self, partition)
 
     @property
+    def each_device(self) -> tuple[tuple[DeviceStep, ...], ...]:
+        """Each phase's device steps (`phases`), or the one read's (`device`)."""
+        return tuple(phase.device for phase in self.phases) if self.phases else (self.device,)
+
+    @property
+    def each_fields(self) -> tuple[Mapping[str, tuple[int | None, ...]], ...]:
+        """The fields each phase's chain fixes (`phases`, `fields`), or the one read's."""
+        return tuple(phase.fields for phase in self.phases) if self.phases else (self.fields,)
+
+    @property
     def each_token_batch(self) -> tuple[int | None, ...]:
         """Each phase's token batch (`token_batches`), or the one batch's (`batch_tokens`) of a read of one:
         what an update of tokens divides (`dew.training.UpdateBatch.of_tokens`)."""
@@ -942,12 +979,14 @@ class Loader:
         return None if self.records is None else self._steps(self.records)
 
     def _steps(self, records: int, window: int = 1) -> int:
-        """The steps that read `records` records, a last short batch counted where it is read."""
+        """The steps that read `records` records, a last short batch counted where it is read: a batch
+        ramp's where one ramps the read (phases of its one batch end at its steps, `PhasedStream.ramp`),
+        else its stages', else its batch's."""
+        if self.ramp is not None:
+            return self.ramp.steps_for(records, self.batch, window, self.tail)
         if self.stages:
             return steps_through(self.stages, records, self.tail)
-        if self.ramp is None:
-            return -(-records // self.batch) if self.tail == "read" else records // self.batch
-        return self.ramp.steps_for(records, self.batch, window, self.tail)
+        return -(-records // self.batch) if self.tail == "read" else records // self.batch
 
     def epoch_steps(self, epochs: int = 1, window: int = 1) -> int:
         """Return the number of steps that `epochs` passes over the records take, in updates of
@@ -1661,17 +1700,26 @@ class PhasedStream(Cursored):
     pools one batch's microbatches: on the step clock each phase whose batch
     differs from the one before it begins a stage of the run's batches
     (`stages`, `Loader.stages`, as a ramp's do), where an update begins.
+
+    Under a batch ramp (`ramp`) a phase on the step clock ends after its steps
+    (`steps`) as the ramp cuts them, at the records those steps read
+    (`records_through`), which need not end a batch of its order: its last read
+    is cut there, the rest of that batch none of the run's. The ramp reads on
+    across the phase change at its own progress (`RampedStream`).
     """
 
     ends: Ends = "never"
 
     def __init__(self, phases: Sequence[tuple[Callable[[tuple[int, ...]], GlobalReader], int | None]],
                  stop_seconds: float, *, batches: Sequence[int], stages: Sequence[Stage] = (),
-                 tokens: Sequence[int | None] | None = None):
+                 tokens: Sequence[int | None] | None = None, steps: Sequence[int | None] | None = None,
+                 order_records: Callable[[tuple[int, ...]], int | None] | None = None):
         ends = [end for _, end in phases]
         if len(batches) != len(phases):
             raise ValueError(f"phases need one batch each: {len(phases)} phases and {len(batches)} batches")
         self.batches, self.stages = tuple(batches), tuple(stages)
+        # The records a phase of other device steps begins at under a batch ramp (`ramp`), none before one.
+        self.staged_at: tuple[int, ...] = ()
         if tokens is None:
             phase_ends(ends, "record")
         elif any(end is not None for end in ends) or len(tokens) != len(ends):
@@ -1690,6 +1738,49 @@ class PhasedStream(Cursored):
         # it the run had read then (`_position.Global.origin`); none for orders opened where they start.
         self._origin: tuple[int, int] | None = None
         self.stop_seconds = stop_seconds
+        # On the step clock, the step each phase ends at (`dew.data.pipeline.Steps`), which a ramp cuts into
+        # its own records (`ramp`); whether one has, its phases' last reads cut where they end.
+        self._steps = None if steps is None else tuple(steps)
+        self._ramped = False
+        # The records the last phase's order holds, opened past the ends of the phases before it, where it
+        # ends (`order_end`): read once a ramp fixes those ends (`ramp`); None where it runs on.
+        self._order_records = order_records
+        self._last_records: int | None = None
+
+    def ramp(self, stages: Sequence[Stage]) -> None:
+        """End each phase after its steps as a batch ramp's `stages` cut them (`Ramp.stages`): at the records
+        those steps read (`records_through`), every phase opened again past the ends of those before it.
+        Refused on the committed-token clock, whose phases end at the step whose commit reaches their tokens
+        (as a token budget refuses a ramp), and for phases of a batch other than the ramp's last: a ramp grows
+        the run's one batch, and phases of other batches stage the run themselves."""
+        if self._steps is None:
+            raise TypeError("phases on the committed-token clock end at the step whose commit reaches their "
+                            "tokens, which a batch ramp's steps cut no other way; a token budget refuses a "
+                            "ramp alike")
+        final = stages[-1].batch
+        if any(batch != final for batch in self.batches):
+            raise TypeError(f"a batch ramp grows the run's batch to {final} rows, and these phases read "
+                            f"{list(self.batches)}; phases of other batches stage the run themselves, so "
+                            "ramp phases of the ramp's one batch")
+        # The first phase opens where the run starts, wherever the phases end; the others again at the
+        # ends the ramp's steps place, the last order's length read once there (`order_end`).
+        for index in range(1, len(self._open)):
+            if (stream := self._streams.pop(index, None)) is not None:
+                stream.close()
+        # Of one batch, a phase begins a stage of its own only where its device steps differ from the one
+        # before it (`phase_stages`): the phases beginning one, by where they began before the ramp cut them.
+        begun = [0, *self._ends]
+        staging = [begun.index(stage.records) for stage in self.stages[1:] if stage.records in begun[1:]]
+        self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
+        # Where each such phase begins as the ramp cuts the run, which the ramp's own stages state beside its
+        # rows' (`dew.data.ramp.RampedStream.stages`).
+        self.staged_at = tuple(end for index in staging if (end := self._ends[index - 1]) is not None)
+        self._ramped = True
+        for index in range(len(self._open)):
+            self._stream(index)
+        last = len(self._open) - 1
+        self._last_records = (None if self._order_records is None else
+                              self._order_records(tuple(end for end in self._ends[:last] if end is not None)))
 
     def __iter__(self) -> Iterator[Batch]:
         return self
@@ -1746,30 +1837,42 @@ class PhasedStream(Cursored):
         before = stream.records
         batch = next(stream)
         read = stream.records - before
-        self._records += read
         end = self._ends[phase] if phase < len(self._ends) else None
-        if end is not None and self._records > end:
-            raise ValueError(
-                f"a step of {read} records crossed the phase boundary at record "
-                f"{end}; phases end on step boundaries"
-            )
+        if end is not None and self._records + read > end:
+            if not self._ramped:
+                raise ValueError(
+                    f"a step of {read} records crossed the phase boundary at record "
+                    f"{end}; phases end on step boundaries"
+                )
+            # A ramp's step ends the phase inside this batch: its first records to the end, each share
+            # holding every count-th of them from its own place (`RampedStream`), the rest none of the run's.
+            kept, read = (end - self._records) // (read // rows_of(batch)), end - self._records
+            batch = take_batch(batch, slice(kept))
+        self._records += read
         return {**batch, PHASE: Phase(phase)}
 
 
     def cursor(self) -> _position.Global:
+        return self.at(self._records)
+
+    def at(self, records: int) -> _position.Global:
+        """This run's place where it has read `records` records: their phase, the phases before it with their
+        ends, and its plans and origin. A batch ramp's count (`RampedStream.cursor`) stands apart from the
+        records these phases have read, ahead of them where a resume skips the start of a batch and behind
+        them where the ramp buffers its rest, and the place is its count's."""
         # The phase of the last record read: at a boundary nothing of the next
         # phase is read yet, so the finished one is still current and a
         # resume may change what follows it or extend it. A phase the token
         # clock ended is completed where it ended, as no list of phases
         # says where that is.
         if self._tokens is not None:
-            phase = phase_at(self._ends, self._records)
+            phase = phase_at(self._ends, records)
         else:
-            phase = phase_at(self._ends, self._records - 1) if self._records else 0
+            phase = phase_at(self._ends, records - 1) if records else 0
         plans = [_place(self._stream(index)).plan for index in range(phase + 1)]
         completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
         return _position.Global(
-            records=self._records,
+            records=records,
             order=self._stream(phase).order,
             completed=completed,
             plan={"phases": plans} if any(plan is not None for plan in plans) else None,
@@ -1798,11 +1901,15 @@ class PhasedStream(Cursored):
             # The ends the saved run reached, and none past them, which this run reaches as it reads.
             for index in range(len(self._ends)):
                 self._resolve(index, saved.completed[index][1] if index < len(saved.completed) else None)
+        # A phase the run ended the one before at and read nothing of yet (a token schedule's, saved at the
+        # step whose commit opened it) opens as this run writes it: its order's saved start binds nothing a
+        # resume holds the run to, the phases before it everything.
+        unread = bool(saved.completed) and saved.records == saved.completed[-1][1] and not saved.origin
         if saved.plan is not None:
             plans = saved.plan.get("phases") if "phases" in saved.plan else [saved.plan]
             if not isinstance(plans, list) or len(plans) != len(saved.completed) + 1:
                 raise ValueError("saved phase plans do not cover the completed and current phases")
-            for index, plan in enumerate(plans):
+            for index, plan in enumerate(plans[:len(saved.completed)] if unread else plans):
                 if index >= len(self._open) or (plan is not None and not isinstance(plan, Mapping)):
                     raise _position.PlanChanged(("phases",), "a saved phase is not part of this run")
                 end = saved.completed[index][1] if index < len(saved.completed) else saved.records
@@ -1825,7 +1932,8 @@ class PhasedStream(Cursored):
                     f"run has read cannot change under it"
                 )
         phase = len(saved.completed)
-        if phase >= len(self._open) or (planless and not same_order(saved.order, self._stream(phase).order)):
+        if phase >= len(self._open) or (planless and not unread
+                                        and not same_order(saved.order, self._stream(phase).order)):
             raise _position.PlanChanged(
                 (f"phases.{phase}",),
                 f"the saved position is {saved.records} records into phase {phase}, "
@@ -1853,30 +1961,56 @@ class PhasedStream(Cursored):
         states, or none where nothing of `saved` is readable, its committed tokens then ending them
         from the start (`dew.training._fit.stage_reached`)."""
         if self._tokens is None:
-            records, phase = 0, 0
+            records = 0
             for phase, batch in enumerate(self.batches):
                 end = self._ends[phase] if phase < len(self._ends) else None
                 held = steps if end is None else min(steps, (end - self._start(phase)) // batch)
                 records, steps = records + held * batch, steps - held
                 if not steps:
                     break
-            completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
-            tokens: tuple[int, ...] = ()
-        else:
-            try:
-                place = None if saved is None else _position.read(saved)
-            except ValueError:
-                place = None
-            if place is None:
-                return self.get_state()
-            phase, records = min(len(place.completed), len(self._ends)), place.records
-            for index in range(len(self._ends)):
-                self._resolve(index, place.completed[index][1] if index < phase else None)
-            completed = tuple((self._stream(index).order, place.completed[index][1])
-                              for index in range(phase))
-            tokens = tuple(int(end) for end in self._tokens[:phase] if end is not None)
+            return self.placed(records)
+        try:
+            place = None if saved is None else _position.read(saved)
+        except ValueError:
+            place = None
+        if place is None:
+            return self.get_state()
+        phase, records = min(len(place.completed), len(self._ends)), place.records
+        for index in range(len(self._ends)):
+            self._resolve(index, place.completed[index][1] if index < phase else None)
+        completed = tuple((self._stream(index).order, place.completed[index][1]) for index in range(phase))
+        tokens = tuple(int(end) for end in self._tokens[:phase] if end is not None)
         return _position.encode(_position.Global(
             records=records, order=self._stream(phase).order, completed=completed, tokens=tokens,
+            origin=records - self._start(phase)))
+
+    def resumed(self, state: bytes) -> int:
+        """`set_state` at a batch ramp's count (`RampedStream.set_state`), which can stand inside a batch its
+        phase's order reads (`ramp`): the place checked as the count's, then its phase reopened at the start
+        of that batch; the records it reopens before the count, which the ramp skips."""
+        self.set_state(state)
+        place = _position.read(state)
+        phase = len(place.completed)
+        skip = (place.records - self._start(phase) - place.origin) % self.batches[phase]
+        self._records -= skip
+        return skip
+
+    def order_end(self) -> int | None:
+        """The run's count where its last phase's order ends under a ramp (`ramp`): past the ends of the
+        phases before it and the records a restart opened it past (`_shift`); None where it runs on."""
+        if self._last_records is None:
+            return None
+        last = len(self._open) - 1
+        return self._start(last) + self._shift(last) + self._last_records
+
+    def placed(self, records: int) -> bytes:
+        """This run's position on the step clock where its progress has read `records` records, the phase
+        that read the last of them opened at its own start, its order's reader shifted by the records the run
+        had read of it (`restarted`; a ramp's, `RampedStream.restarted`)."""
+        phase = phase_at(self._ends, records - 1) if records else 0
+        completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
+        return _position.encode(_position.Global(
+            records=records, order=self._stream(phase).order, completed=completed,
             origin=records - self._start(phase)))
 
     def ending(self, state: bytes) -> bytes:
@@ -1911,14 +2045,24 @@ class StepPhases(Forwarding):
     phase before it ends: a read per share among them, cut per share where its order is (a stream batched
     by its tokens after steps that drop rows), whose records no global count places. Phase `p` reads
     `ends[p] - ends[p - 1]` batches, one a step, its last running on (None); each batch says the phase it
-    was read in (`PHASE`). Each phase's reader is made where the run first asks of it (its identity,
-    where it ends) and read from its phase's first step (`opened`, which a run's statistics count it
-    from); its stop, its stop's budget and its close are the open phase's (`Forwarding`). Its position is
+    was read in (`PHASE`). Each phase's reader is made where the run enters it and read from its first step
+    (`opened`, which a run's statistics count it from), what it reads and where it ends stated before it
+    opens (`stated`, its loader's `Loader.stated`), so the pool agrees every phase's (`identity`) and the
+    run takes where the phases end (`ends`) with no later phase's reader made, nor a finished one's made
+    again; its stop, its stop's budget and its close are the open phase's (`Forwarding`). Its position is
     the phase it stands in, the steps the run has read, and that phase's reader's own position, which
     resumes it as its own; a phase the run completed is refused where this run's ends it elsewhere or
     reads it otherwise. What a phase's reader read ahead of its end is never trained on: the next phase
     reads its own from its first step. Its stages (`stages`, `phase_stages`) state each phase of another
-    batch than the one before it, from its first step, as `PhasedStream`'s do.
+    batch or device steps (`steps`) than the one before it, from its first step, as `PhasedStream`'s do.
+
+    A read on the committed-token clock (`tokens`, the committed tokens each phase ends at, the last's where
+    the data ends or None) knows no phase's end in steps ahead: the trainer ends the phase it stands in at
+    the step whose commit reaches its tokens (`ending`), from the position that step's batch left
+    (`dew.training._fit.phases_ended`), so what its reader read past that step is none of the run's, and
+    the position carries the steps it ended at and the tokens it ended by, which a restore holds this run's
+    to; a phase one commit passed ends where it starts, reading nothing, a corpus it shares carried through
+    it as it stands. It has no stages, its phases beginning where the run's commits reach them.
 
     A corpus phases share continues from where the earlier phase left it (`shared`, each phase's mix
     members later phases read on, by member key, and the corpus each is): every draw of it the run trained
@@ -1935,19 +2079,28 @@ class StepPhases(Forwarding):
     (`_Frontier`). A plan of 13 reads no such phases (`dew.data.compile`)."""
 
     def __init__(self, readers: Sequence[Callable[[], Iterator[Batch]]], ends: Sequence[int | None], *,
-                 batches: Sequence[int], opened: Callable[[int], None] = lambda phase: None,
-                 shared: Sequence[Mapping[str, str]] = ()):
-        if len(readers) != len(ends) or len(batches) != len(ends):
-            raise ValueError(f"phases need one end and one batch each: {len(readers)} phases, {len(ends)} "
-                             f"ends, {len(batches)} batches")
+                 batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
+                 opened: Callable[[int], None] = lambda phase: None,
+                 shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None,
+                 steps: Sequence[Hashable] = ()):
+        if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
+            raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
+                             f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
+        if tokens is not None and (len(tokens) != len(ends) or any(end is not None for end in ends)):
+            raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
+                             "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
+        # Each phase's statement, read once where first asked.
+        self._stated = [functools.cache(statement) for statement in stated]
+        self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         steps = (0, *(end for end in self._ends if end is not None))
         # A step's records as `stages` count them: a phase's steps of its own batch.
         starts = tuple(itertools.accumulate(
             ((after - before) * batch
              for before, after, batch in zip(steps, steps[1:], batches, strict=False)), initial=0))
-        self.stages = phase_stages(self.batches[:len(starts)], starts)
+        self.stages = () if tokens is not None else phase_stages(self.batches[:len(starts)], starts,
+                                                                  tuple(steps)[:len(starts)])
         self._readers: dict[int, Iterator[Batch]] = {}
         self._steps = 0
         self._current: int | None = None
@@ -1957,6 +2110,10 @@ class StepPhases(Forwarding):
         # past it the run trained; and the draws trained by mix read and member in the phase it stands in.
         self._carried: dict[str, list[Left]] = {}
         self._trained: dict[tuple[str, str], _Frontier] = {}
+        # The corpora whose carried draws a phase read per share left, which hold its share's alone.
+        self._apart: set[str] = set()
+        # Whether the phase it read last, and left, kept a position any process count reads (`_left`).
+        self._translates = False
 
     def __iter__(self) -> Iterator[Batch]:
         return self
@@ -1976,11 +2133,7 @@ class StepPhases(Forwarding):
         """Phase `phase`'s reader, read from here on, the one read before it closed: the corpora the phase
         before left that it reads on carried into it (`carry`; a restore's own position holds them)."""
         if phase != self._current:
-            if self._current is not None:
-                closing = self._readers.pop(self._current)
-                self._carry_from(self._current)
-                if isinstance(closing, Closeable):
-                    closing.close()
+            self._left()
             self._source, self._current = self._reader(phase), phase
             if carry:
                 self._carry_into(phase, self._source)
@@ -1988,6 +2141,28 @@ class StepPhases(Forwarding):
             self._opened(phase)
         assert self._source is not None
         return self._source
+
+    def _left(self, *, carry: bool = True) -> None:
+        """The phase it reads left, its reader closed: the corpora it shares carried on from the draws the run
+        trained (`_carry_from`) where it `carry`, and not where a restore's position holds them."""
+        if self._current is not None:
+            closing = self._readers.pop(self._current)
+            if carry:
+                # Whether the phase it read last kept a position any process count reads, which a boundary
+                # save that holds no reader's says for it (`get_state`, `dew._position.translates`); a reader
+                # a restore retires says nothing, the restored position saying it.
+                own = closing.get_state() if isinstance(closing, Checkpointable) else None
+                self._translates = own is not None and _position.translates(
+                    own if isinstance(own, bytes) else json.dumps(own).encode())
+                self._carry_from(self._current)
+            if isinstance(closing, Closeable):
+                closing.close()
+        self._current, self._source = None, None
+
+    def _unread(self, phase: int) -> bool:
+        """Whether phase `phase` is one the run ended the one before at and has read nothing of (a token
+        schedule's, at the step whose commit opened it), which no reader of it need be opened to save."""
+        return bool(phase) and phase != self._current and self._steps == self._ends[phase - 1]
 
     def __next__(self) -> Batch:
         phase = phase_at(self._ends, self._steps)
@@ -2009,13 +2184,14 @@ class StepPhases(Forwarding):
         return {**batch, PHASE: Phase(phase)}
 
     def _carry_from(self, phase: int) -> None:
-        """Each corpus phase `phase` shares with a later phase, as the run left it (`_Frontier.left`), by mix
-        read in the order the phase's position named them, carried to the phase that reads it next
-        (`carried`)."""
-        members = self._shared[phase]
-        for member, corpus in members.items():
+        """Each corpus phase `phase`, just left, shares with a later phase, as the run left it
+        (`_Frontier.left`), by mix read in the order the phase's position named them, carried to the phase
+        that reads it next (`carried`): held apart a share (`apart`) where the phase's reads are its
+        share's alone, its reader's position no other process count's (`_translates`, `_left`)."""
+        for member, corpus in self._shared[phase].items():
             self._carried[corpus] = [frontier.left() for (_, held), frontier in self._trained.items()
                                      if held == member]
+            (self._apart.discard if self._translates else self._apart.add)(corpus)
         self._trained.clear()
 
     def _started(self, phase: int, reader: Iterator[Batch]) -> None:
@@ -2031,6 +2207,8 @@ class StepPhases(Forwarding):
                             "continue from")
         own = reader.get_state()
         state = json_value(json.loads(own) if isinstance(own, bytes) else own, "a phase's position")
+        from dew.data.mixing import _Frontier
+
         self._trained = {(node, member): _Frontier.started(left)
                          for node, held in mix_reads(state, members).items() for member, left in held.items()}
 
@@ -2051,30 +2229,51 @@ class StepPhases(Forwarding):
         reader.set_state(json.dumps(state).encode() if isinstance(own, bytes)
                          else record(state, "a phase's position"))
 
+    def _phase(self) -> int:
+        """The phase its position stands in: that of the last step read, as at a boundary nothing of the
+        next phase is read yet; on the token clock the next, where the run's commits ended the phase it read
+        at that step (`ending`), as no list of phases says where."""
+        if self._tokens is not None:
+            return phase_at(self._ends, self._steps)
+        return phase_at(self._ends, self._steps - 1) if self._steps else 0
+
     def get_state(self) -> bytes:
-        # The phase of the last step read: at a boundary nothing of the next phase is read yet.
-        phase = phase_at(self._ends, self._steps - 1) if self._steps else 0
-        stream = self._stream(phase)
-        if not isinstance(stream, Checkpointable):
-            raise TypeError(f"phase {phase}'s stream keeps no position")
-        own = stream.get_state()
+        phase = self._phase()
+        # A phase the run has read nothing of yet holds no position of its own: the phases before it, left
+        # and their corpora carried, are the whole of it, and it opens as the reader that reads it is written.
+        unread = self._unread(phase)
+        if unread:
+            self._left()
+            own = None
+        else:
+            stream = self._stream(phase)
+            if not isinstance(stream, Checkpointable):
+                raise TypeError(f"phase {phase}'s stream keeps no position")
+            own = stream.get_state()
         from dew.data.mixing import Left
 
         carried = {corpus: [to_record(left, Left) for left in held] for corpus, held in self._carried.items()}
         trained = [[node, member, frontier.record()] for (node, member), frontier in self._trained.items()]
-        shared = ({"phases": self.CONTINUES, "carried": carried, "trained": trained}
+        # The corpora whose carried draws are its share's alone, which no other process count reads
+        # (`dew._position.translates`); none where every one is the pool's, as a position saved before.
+        apart = {"apart": sorted(self._apart)} if self._apart else {}
+        shared = ({"phases": self.CONTINUES, "carried": carried, "trained": trained, **apart}
                   if any(self._shared) else {})
+        # The committed tokens the phases it finished on the token clock ended by, beside the steps they did.
+        tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
         return json.dumps({_position.STEP_PHASES: {
-            "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared,
-            "identities": [self._identity(index) for index in range(phase + 1)],
-            "position": base64.b64encode(own if isinstance(own, bytes)
-                                         else json.dumps(own).encode()).decode(),
-            "encoded": isinstance(own, bytes)}}).encode()
+            "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
+            "identities": [self._identity(index) for index in range(phase + (not unread))],
+            "position": None if own is None else base64.b64encode(
+                own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
+            "encoded": isinstance(own, bytes),
+            **({"translates": self._translates} if unread else {})}}).encode()
 
     def restarted(self, steps: int) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's: the phase
         that step stands in, its own stream opened at its start, and the run's steps, so each later phase
-        ends at the step it was written to."""
+        ends at the step it was written to; on the token clock the first, which the run's commits then end
+        where they reached (`dew.training._fit.phases_ended`)."""
         self._steps = steps
         return self.get_state()
 
@@ -2086,16 +2285,29 @@ class StepPhases(Forwarding):
         from dew.data.plan import saved_identity, saved_version
 
         identities = [saved_identity(held) for held in strings(saved["identities"], "saved phase identities")]
-        own = base64.b64decode(text(saved["position"], "the saved phase's position"))
-        # The plan version its phase's own reader recorded, which its identities describe their steps by.
-        version = saved_version(_position.saved_plan(own))
-        if phase >= len(self._make) or ends != self._ends[:phase] or not self._read_alike(identities, phase,
-                                                                                            version):
+        # The phase's own reader's position, none for a phase the run had read nothing of (`get_state`).
+        own = (None if saved["position"] is None
+               else base64.b64decode(text(saved["position"], "the saved phase's position")))
+        # The plan version its phase's own reader recorded, which its identities describe their steps by; this
+        # Dew's where it recorded none, as no reader of an unread phase did.
+        version = None if own is None else saved_version(_position.saved_plan(own))
+        steps = integer(saved["steps"], "the saved steps")
+        tokens = list(listed(saved.get("tokens", []), "saved phase tokens", read=integer,
+                             what="a list of committed tokens"))
+        if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens)
+                                and steps == ends[-1]):
+            # No reader's position stands only for a phase on the committed-token clock the run had read
+            # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
+            raise _position.MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no "
+                                              "position of its reader: it was written by dew and is damaged")
+        held = self._held_ends(ends, steps, tokens)
+        if (phase >= len(self._make) or ends != held[:phase]
+                or not self._read_alike(identities, phase, version)):
             raise _position.PlanChanged(
                 ("phases",), f"the saved run finished phases ending at steps {ends}, and this run's phases "
-                f"end at {self._ends[:phase]}, or read them otherwise; a phase the run has read cannot "
+                f"end at {held[:phase]}, or read them otherwise; a phase the run has read cannot "
                 "change under it")
-        steps = integer(saved["steps"], "the saved steps")
+        self._ends = held
         end = self._ends[phase] if phase < len(self._ends) else None
         if end is not None and steps > end:
             raise _position.PlanChanged(
@@ -2115,7 +2327,10 @@ class StepPhases(Forwarding):
         self._carried = {corpus: [from_record(Left, entry) for entry in listed(
             entries, f"carried corpus {corpus}", read=json_value, what="a list of mix reads")]
             for corpus, entries in record(saved.get("carried", {}), "carried corpora").items()}
+        from dew.data.mixing import _Frontier
+
         self._trained = {}
+        self._apart = set(strings(saved.get("apart", []), "corpora carried apart"))
         trained = listed(saved.get("trained", []), "trained draws", read=json_value, what="a list of draws")
         for entry in trained:
             match entry:
@@ -2124,18 +2339,44 @@ class StepPhases(Forwarding):
                 case _:
                     raise ValueError(f"a phase's trained draws are a mix read, a member and its frontier, "
                                      f"got {entry!r}")
-        if self._current is not None and self._current != phase:
-            # The phase it read until now, left without carrying: the saved position holds what it carries.
-            closing = self._readers.pop(self._current)
-            if isinstance(closing, Closeable):
-                closing.close()
-            self._current, self._source = None, None
+        if own is None:
+            self._translates = boolean(saved.get("translates", False), "whether its position translates")
+        if own is None or (self._current is not None and self._current != phase):
+            # The phase it read until now, left without carrying: the saved position holds what it carries. A
+            # phase the run read nothing of opens as this run writes it, where it next reads (`__next__`), the
+            # corpora it carries carried into it: the phases before it are all a resume holds the run to.
+            self._left(carry=False)
+        self._steps = steps
+        if own is None:
+            return
         stream = self._stream(phase, carry=False)
         if not isinstance(stream, Checkpointable):
             raise TypeError(f"phase {phase}'s stream keeps no position")
         encoded = boolean(saved["encoded"], "the saved position's encoding")
         stream.set_state(own if encoded else json.loads(own))
-        self._steps = steps
+
+    def _held_ends(self, ends: list[int], steps: int, tokens: list[int]) -> list[int | None]:
+        """The ends a restore of a position that finished phases at `ends`, in steps, having read `steps`,
+        holds its phases to: on the step clock this run's, the saved run's commits having ended none
+        (`tokens`); on the token clock those the saved run's commits reached, each by the tokens this run
+        ends it at, rising within the steps it read, and none past them, which this run reaches as it
+        reads."""
+        if self._tokens is None:
+            if tokens:
+                raise _position.PlanChanged(("phases.tokens",), f"the saved run's commits ended its phases "
+                                            f"at {tokens} committed tokens, and this run's end at steps")
+            return self._ends
+        finished = list(self._tokens[:len(ends)])
+        if tokens != finished:
+            # Its steps end where the saved run's commits reached the phases' tokens, which a phase ending at
+            # other tokens would read on from as though the run had reached them.
+            raise _position.PlanChanged(("phases.tokens",), f"the saved run finished its phases at {tokens} "
+                                        f"committed tokens, and this run's end at {finished}; a phase the "
+                                        "run has read cannot change under it")
+        if any(later < earlier for earlier, later in itertools.pairwise((0, *ends, steps))):
+            raise ValueError(f"saved phase ends {ends} are not steps rising to the {steps} the run read: the "
+                             "position was written by dew and is damaged")
+        return [*ends, *[None] * (len(self._ends) - len(ends))]
 
     def _read_alike(self, saved: Sequence[str], phase: int, version: int | None) -> bool:
         """Whether the phases before `phase` read what the `saved` identities say, their steps described as
@@ -2147,19 +2388,36 @@ class StepPhases(Forwarding):
             return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
 
     def _identity(self, phase: int) -> str:
-        """What phase `phase`'s reader reads, as the pool agrees it (`stream_identity`): its plan as this
-        share reads it, its topology among it."""
-        return stream_identity(self._reader(phase))
+        """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
+        share reads it, its topology among it, as its loader states it before it opens (`Loader.stated`)."""
+        return self._stated[phase]()[0]
 
     def identity(self) -> str:
+        # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
+        ends = (f"steps {list(self._ends)}" if self._tokens is None
+                else f"committed tokens {list(self._tokens)}")
         return "; ".join([*(self._identity(index) for index in range(len(self._make))),
-                          f"phases ending at steps {list(self._ends)}"])
+                          f"phases ending at {ends}"])
+
+    def ending(self, state: bytes) -> bytes:
+        """`state`, a position of this run on the committed-token clock, with the phase it stands in ended at
+        the steps it read and the next opened there, each corpus the ended phase shares carried from the
+        draws trained to that step (`_Frontier`), none read past it: where the run's commits reached the
+        phase's tokens, which the trainer reads (`dew.training._fit.phases_ended`)."""
+        if self._tokens is None:
+            raise ValueError("phases on the step clock end at the steps they were written with")
+        self.set_state(state)
+        phase = self._phase()
+        if phase >= len(self._ends):
+            raise ValueError("the last phase runs on; it has no end to reach")
+        self._ends[phase] = self._steps
+        return self.get_state()
 
     @property
     def ends(self) -> Ends:
         # Any phase's reader may run out before its end, as the last may: the run ends where the first
         # one does, on every share together only where each phase's does.
-        stated = {stream_ends(self._reader(index)) for index in range(len(self._make))}
+        stated = {statement()[1] for statement in self._stated}
         return "apart" if "apart" in stated else "together" if "together" in stated else "never"
 
     def close(self) -> None:
@@ -2168,64 +2426,6 @@ class StepPhases(Forwarding):
                 reader.close()
         self._readers.clear()
         self._source, self._current = None, None
-
-
-@dataclasses.dataclass
-class _Frontier:
-    """Where the run stands on one member of one mix read in a phase (`StepPhases`): from `low`, the pull
-    after the last the run trained before one it did not, and the member's position there (`at`), the
-    pulls at or past it the run trained (`trained`: those an earlier phase did, or this one did out of
-    order behind a packer or a shuffle), and the member's position after each this phase trained
-    (`positions`), which moves `low` on as the run trains every pull before one."""
-
-    low: int
-    at: JSON
-    trained: set[int] = dataclasses.field(default_factory=set)
-    positions: dict[int, JSON] = dataclasses.field(default_factory=dict)
-
-    @classmethod
-    def started(cls, left: Left) -> _Frontier:
-        """The frontier of a member a phase starts at `left` (`dew.data.mixing.mix_reads`)."""
-        return cls(left.low, left.position, set(left.past))
-
-    def add(self, pull: int, position: JSON) -> None:
-        """A pull the run trained, the member's `position` after it."""
-        self.trained.add(pull)
-        self.positions[pull] = position
-        moved, at = self.low, self.low
-        while at in self.trained:
-            at += 1
-            if at - 1 in self.positions:
-                moved = at
-        if moved > self.low:
-            self.at = self.positions[moved - 1]
-            self.low = moved
-            self.trained = {held for held in self.trained if held >= moved}
-            self.positions = {held: where for held, where in self.positions.items() if held >= moved}
-
-    def left(self) -> Left:
-        """Where a phase continuing the member starts it (`dew.data.mixing.Left`)."""
-        from dew.data.mixing import Left
-
-        return Left(self.at, self.low, tuple(sorted(self.trained)))
-
-    def record(self) -> dict[str, JSON]:
-        trained: list[JSON] = [*sorted(self.trained)]
-        positions: list[JSON] = [[pull, where] for pull, where in sorted(self.positions.items())]
-        return {"low": self.low, "at": self.at, "trained": trained, "positions": positions}
-
-    @classmethod
-    def of(cls, saved: Mapping[str, JSON]) -> _Frontier:
-        positions = listed(saved["positions"], "trained positions", read=json_value, what="a list of pulls")
-        held: dict[int, JSON] = {}
-        for entry in positions:
-            match entry:
-                case [int(pull), where]:
-                    held[pull] = where
-                case _:
-                    raise ValueError(f"a trained pull's position is its pull and the position, got {entry!r}")
-        return cls(integer(saved["low"], "a frontier's low pull"), json_value(saved["at"], "its position"),
-                   set(integers(saved["trained"], "its trained pulls")), held)
 
 
 @runtime_checkable
@@ -2268,216 +2468,6 @@ def _joined(kept: Batch, new: Batch) -> Batch:
     return jax.tree.map(join, kept, new, is_leaf=lambda column: isinstance(column, list))
 
 
-class RampedStream(Forwarding, Cursored):
-    """Grows a training stream's step over the run's first records.
-
-    It wraps a stream whose position is a global record count (a
-    `GlobalStream` or a host transform over one) and decides only how many of its
-    records each step reads. Reads run one whole final-size batch ahead, and
-    each step is cut from a rolling buffer, as in MaxText's loader. A step
-    therefore reads the records the run would have read without the ramp, in
-    the same order, and a stage change neither skips a record nor reads one
-    twice.
-
-    Records left in the buffer have not been trained on and are not counted in
-    the position, which is the number of records handed out so far. A restore
-    gives the source that count, so it reopens its read there.
-
-    Over an elastic read (`elastic`), whose position is its order's, not a record
-    count (`dew.data.Pipeline.elastic`), the position is the read's own where the
-    ramp last read, and how many of that read's records its steps had handed over
-    (`dew._position.Ramped`): a restore reopens the read there and skips them. The
-    records left in the buffer are a suffix of that last read, as a step reads one
-    whole batch only where the buffer holds less than its own. Every reader of an
-    elastic read keeps every count-th record of each batch, so the records skipped
-    are each reader's first ones and any process count resumes it (row 1913). A read's
-    short last batch comes to every reader filled to its share's rows, its repeats
-    marked (`FilledBatch`), so the ramp cuts every reader's rows alike and its steps
-    carry the marks, a step past the read's last record all repeats; the records
-    the position counts there include the repeats, on every reader alike (row 4811).
-    """
-
-    # MaxText reference: common/data_loader.py:122-176.
-
-    def __init__(self, source: Resumable, stages: Sequence[Stage], partition: DataPartition, *,
-                 tail: Tail = "dropped", order_records: int | None = None, elastic: bool = False):
-        self._source, self._elastic = source, elastic
-        self._stages = tuple(stages)
-        # Where a global order ends, every share ends its last step at the same record: whole where
-        # its short last step is dropped, holding the order's last records, the rest filled, where
-        # it is read (`Loader.tail`).
-        self._tail, self._order_records = tail, order_records
-        # The stages that end, the final batch running on after them.
-        self._ramp = Ranges.ending(tuple(stage.records for stage in stages[1:]))
-        self._partition = partition
-        self._records = 0
-        # The records the run had handed over where its source was opened at its start, a restart's
-        # (`_position.Global.origin`): the ramp's count less the source's own position at its restore.
-        self._origin = 0
-        self._held: Batch | None = None
-        # Over an elastic read: its position before the ramp's last read of it, the records handed over
-        # before that read, and the records of the next read a restore skips.
-        self._mark: bytes | None = None
-        self._marked = 0
-        self._skip = 0
-
-    def __iter__(self) -> Iterator[Batch]:
-        return self
-
-    @property
-    def stages(self) -> tuple[Stage, ...]:
-        """The batch this stream reads at each stage, and where each stage begins.
-
-        The trainer reads them from the stream it opened. One compiled step per
-        stage covers every shape a ramped run uses, and the mesh has to divide
-        each of them.
-        """
-        return self._stages
-
-    def _stage(self) -> Stage:
-        """The stage the records read so far leave the run in."""
-        return self._stages[self._ramp.holding(self._records)]
-
-    def __next__(self) -> Batch:
-        stage = self._stage()
-        rows = self._partition.rows(stage.batch)
-        left = None if self._order_records is None else self._order_records - self._records
-        if left is not None and (left <= 0 or (left < stage.batch and self._tail == "dropped")):
-            raise StopIteration
-        while self._held is None or rows_of(self._held) < rows:
-            if self._elastic:
-                # The records handed over before this read's first: those handed so far, less the ones a
-                # restore skips of it, and the buffer's, which this step hands over first.
-                self._mark = self._elastic_state()
-                self._marked = self._records - self._skip + (0 if self._held is None else
-                                                             rows_of(self._held) * self._partition.count)
-            read = next(self._source, None)
-            if read is None:
-                break
-            if self._skip:
-                read = take_batch(read, slice(self._skip // self._partition.count, None))
-                self._skip = 0
-            self._held = read if self._held is None else _joined(self._held, read)
-        if self._held is None or not rows_of(self._held):
-            raise StopIteration
-        if left is not None and left < stage.batch:
-            # The order's last step: its records the first `left` of the step, which this share's
-            # rows hold every count-th of from its own place on, the rest repeats.
-            step = FilledBatch(rows).map(take_batch(self._held, slice(min(rows, rows_of(self._held)))))
-            real = np.arange(rows) * self._partition.count + self._partition.index < left
-            self._held, self._records = None, self._records + stage.batch
-            return {**step, VALID_ROWS: np.asarray(step.get(VALID_ROWS, real), bool) & real}
-        if rows_of(self._held) < rows:
-            # The source ended short of a whole step, in an order whose end no read counted ahead.
-            raise StopIteration
-        step = take_batch(self._held, slice(rows))
-        self._held = take_batch(self._held, slice(rows, None))
-        self._records += stage.batch
-        return step
-
-    def _elastic_state(self) -> bytes:
-        """The elastic read's own position, the bytes its envelope is (`ramped` takes no other)."""
-        state = self._source.get_state()
-        if not isinstance(state, bytes):
-            raise TypeError(f"an elastic read's position is bytes, not {type(state).__name__}")
-        return state
-
-    get_state = Cursored.get_state  # Its cursor's, not `Forwarding`'s source's.
-
-    def cursor(self) -> _position.Cursor:
-        if self._elastic:
-            if self._mark is None or not self._held or not rows_of(self._held):
-                # Every record read is handed over: the read resumes where it stands.
-                return _position.Ramped(self._elastic_state(), self._skip, self._records)
-            return _position.Ramped(self._mark, self._records - self._marked, self._records)
-        # The source's own count lags the ramp's where a restart opened it at its start (`origin`).
-        return dataclasses.replace(_place(self._source), records=self._records, origin=self._origin)
-
-    def set_state(self, state: bytes) -> None:
-        self._held, self._mark = None, None
-        if self._elastic:
-            place = _position.ramped(state)
-            if place is None:
-                raise ValueError("this batch ramp reads an elastic read, and the saved position is no ramp's "
-                                 "over one; resume it with the chain and ramp that saved it")
-            if place.skip % self._partition.count:
-                raise ValueError(f"the saved ramp's next read skips {place.skip} records, which "
-                                 f"{self._partition.count} readers cannot share evenly")
-            self._source.set_state(place.source)
-            self._records, self._skip = place.records, place.skip
-        else:
-            place = _position.read(state)
-            self._source.set_state(_position.encode(dataclasses.replace(
-                place, records=place.records - place.origin, origin=0)))
-            self._records, self._origin = place.records, place.origin
-        stage = self._stage()
-        if (self._records - stage.records) % stage.batch:
-            raise ValueError(
-                f"the saved data position is {self._records} records in, and this "
-                f"ramp reads {stage.batch} records a step from record "
-                f"{stage.records} on, so no step of it ends there: the checkpoint "
-                f"was written by a run that ramped differently"
-            )
-
-    def restarted(self, steps: int) -> bytes:
-        """This ramp's position where a resume starts its data again at step `steps`, the run's: the records
-        its own stages hand over in that many steps, which place its stage, its source opened at its start
-        (`_position.Global.origin`; an elastic read's own position beside the ramp's count)."""
-        records = 0
-        for _ in range(steps):
-            records += self._stages[self._ramp.holding(records)].batch
-        if self._elastic:
-            return _position.encode_ramped(_position.Ramped(self._elastic_state(), 0, records))
-        place = _position.read(_global_position(self._source.get_state()))
-        return _position.encode(dataclasses.replace(place, records=records, origin=records - place.records))
-
-    def close(self) -> None:
-        self._held = None
-        super().close()
-
-
-def ramped(dataset: Loader, ramp: Ramp) -> Loader:
-    """`dataset` with the training batch growing to `dataset.batch` over `ramp`.
-
-    A validation pass keeps the whole batch, since a score over a growing
-    number of records is a score of a different thing each time.
-
-    A stream whose position is a global record count ramps over that count:
-    the ramp cuts that order into other steps, and the count it saves is the
-    records it handed over. An elastic read ramps over its own position, the
-    ramp's beside it (`RampedStream`'s `elastic`, row 1913). A stream that
-    batches its own records reports a shard offset and is refused, by name.
-    """
-    # An impossible schedule fails here, not mid-run. Moving its stages to update boundaries
-    # (`Ramp.stages`' window) cannot make one impossible, so this checks the schedule as given.
-    ramp.stages(dataset.batch)
-
-    def train(partition: DataPartition) -> Iterator[Batch]:
-        stream = dataset.train(partition)
-        if isinstance(stream, PhasedStream):
-            stream.close()
-            raise TypeError(
-                "phases end at step boundaries of the full batch, and a batch ramp "
-                "cuts other steps; ramp a run of one order"
-            )
-        if isinstance(stream, Resumable):
-            state = stream.get_state()
-            # A global record count, or an elastic read's own position, which the ramp saves beside its own.
-            elastic = isinstance(state, bytes) and _position.replicated(state) is not None
-            if isinstance(state, bytes) and (_position.decode(state) is not None or elastic):
-                return RampedStream(stream, ramp.stages(dataset.batch, partition.window), partition,
-                                    tail=dataset.tail, order_records=dataset.order_records, elastic=elastic)
-        if isinstance(stream, Closeable):
-            stream.close()
-        raise TypeError(
-            f"a batch ramp cuts the step out of a global record order, and "
-            f"{type(stream).__name__} hands over batches it has cut itself; ramp "
-            f"a dataset compiled to a global record order"
-        )
-
-    return dataclasses.replace(dataset, train=train, ramp=ramp)
-
-
 __all__ = [
     "Budgeted",
     "Checkpointable",
@@ -2490,7 +2480,6 @@ __all__ = [
     "Loading",
     "PhasedStream",
     "Ramp",
-    "RampedStream",
     "Reader",
     "Records",
     "Resumable",
