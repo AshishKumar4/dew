@@ -733,13 +733,15 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
     """On two compile-only H100s with the template named, a bfloat16 Dense's product whose rows and kernel
     are whole: its bias whole on both devices joins the launch's epilogue (`projections.bias_hook`), and the
     same bias split along an axis takes none (`launched_whole`: a launch refuses a split side), so the
-    product runs its bare launch and adds the bias after it."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    product runs its bare launch and adds the bias after it. The mesh's axis is Explicit, so each operand's
+    type states its placement (over an Auto axis of two devices a traced operand's type cannot say it is
+    whole, and `launched_whole` refuses it either way)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import generation, projections
 
     gpus = generation.compile_only_gpus("sm90", 2, 80 * 2 ** 30)
-    mesh = Mesh(np.asarray(gpus), ("data",))
+    mesh = Mesh(np.asarray(gpus), ("data",), axis_types=(AxisType.Explicit,))
 
     def placed(shape, spec):
         return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
@@ -753,7 +755,7 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
         hooked.append(projections.bias_hook(rows, kernel, bias, jnp.bfloat16, None) is not None)
         return rows
 
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), jax.sharding.use_mesh(mesh):
         for bias in (whole, split):
             jax.jit(decided).trace(rows, kernel, bias)
     assert hooked == [True, False], hooked
