@@ -251,28 +251,35 @@ def _no_change(acc):
     return acc
 
 
-def epilogue_capable(rows: jax.Array, matrix: jax.Array, *, out_dtype,
-                     precision: PrecisionLike = None) -> bool:
+def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct, *,
+                     out_dtype, precision: PrecisionLike = None) -> bool:
     """Whether the launch `gemm(rows, matrix)` takes on the call's target accepts an epilogue (`matrix` one
     `[depth, width]`): False where XLA's program runs it or a kernel the call names (`generation.chosen`)
     refuses a hooked call (`selection.KernelRefused`: CUTLASS takes none), where a layer runs its product and
     its own epilogue apart. Read reporting nothing (`generation.routes`' `alone`) at an epilogue of Dew's own
     (`_no_change`), decided once a key of the operands' abstract values (shape, dtype, weak type,
-    placement), the output's dtype, the precision and the context a kernel is chosen in: no user's hook is
-    traced or held."""
+    placement; arrays or `ShapeDtypeStruct`s, unplaced as a whole launch reads them), the output's dtype,
+    the precision and the context a kernel is chosen in: no user's hook is traced or held."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
     def made() -> bool:
+        def hooked(rows, matrix):
+            return gemm(rows, matrix, epilogue=Hook(_no_change, ()), out_dtype=out_dtype, precision=precision)
+
         with generation.routes(alone=True) as found:
             try:
-                jax.eval_shape(lambda: gemm(rows, matrix, epilogue=Hook(_no_change, ()), out_dtype=out_dtype,
-                                            precision=precision))
+                jax.eval_shape(hooked, rows, matrix)
             except selection.KernelRefused:
                 return False
         return any(route.choice == generation.Choice.GROUPED_MATMUL and route.kernel != 'xla'
                    for route in found)
 
-    key = (jax.typeof(rows), jax.typeof(matrix), jnp.dtype(out_dtype), str(precision), choice_context())
+    def abstract(value):
+        if isinstance(value, jax.ShapeDtypeStruct):
+            return value.shape, value.dtype, value.weak_type, value.sharding
+        return jax.typeof(value)
+
+    key = (abstract(rows), abstract(matrix), jnp.dtype(out_dtype), str(precision), choice_context())
     return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
 
 
