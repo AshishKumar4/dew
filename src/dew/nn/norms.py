@@ -284,6 +284,35 @@ def _centered_spread(x: jax.Array) -> jax.Array:
     return jnp.sqrt(jnp.mean(jnp.square(wide - jnp.mean(wide, axis=-1, keepdims=True)), axis=-1))
 
 
+@dataclasses.dataclass(frozen=True)
+class RowNorm:
+    """An RMS norm's arithmetic on rows as plain jnp, its call's portable arithmetic (`_xla_rms_normalized`
+    with fp32 statistics, one group, no activation, the weight after the rows) with no module, kernel or
+    custom derivative of its own: what runs inside a kernel that takes the norm where it loads its operand
+    (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s `query_prologue`), which JAX
+    differentiates as written. Its statistics in at least fp32 at `epsilon`, its weight `1 + w` under
+    `scale_offset`, the normalized rows rounded to `dtype` before the weight under `scale_after_cast`, the
+    result in `dtype` (`RMSNorm.rows`). A rounding a widening follows may be held at the wider precision
+    where XLA's `xla_allow_excess_precision` drops it, as any JAX program's."""
+
+    epsilon: float
+    dtype: str
+    scale_offset: bool
+    scale_after_cast: bool
+
+    def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
+        wide = x.astype(at_least_fp32(x.dtype))
+        normalized = wide * rms_statistics(wide, self.epsilon)[1]
+        if weight is None:
+            return normalized.astype(self.dtype)
+        weight = weight.astype(wide.dtype)
+        if self.scale_offset:
+            weight = 1.0 + weight
+        if self.scale_after_cast:
+            normalized = normalized.astype(self.dtype).astype(wide.dtype)
+        return (normalized * weight).astype(self.dtype)
+
+
 class RMSNorm(nn.Module):
     """Normalize the last axis by its root mean square, reducing in fp32 by default.
 
@@ -344,6 +373,31 @@ class RMSNorm(nn.Module):
         return NormBounds(_gain_of(self, offset=self.scale_offset), epsilon, width // self.groups)
 
     @nn.compact
+    def weight(self, width: int) -> jax.Array | None:
+        """Its stored weight over `width` features, `[width]` fp32 (the offset `w` of `1 + w` under
+        `scale_offset`), declared as its call declares it and read without normalizing anything: what a
+        kernel taking the norm where it loads its operand reads beside its arithmetic (`rows`); None for a
+        weightless norm."""
+        if not self.with_scale:
+            return None
+        return self.param(
+            'scale',
+            declared(nn.initializers.zeros if self.scale_offset else nn.initializers.ones, self.scale_axes),
+            (width,), jnp.float32)
+
+    @nn.nowrap
+    def rows(self, dtype) -> RowNorm | None:
+        """Its arithmetic on rows of `dtype` as plain jnp (`RowNorm`), its weight given apart (`weight`),
+        where its call's portable arithmetic is that: statistics in fp32, one group, no activation, its
+        output in the rows' dtype (or its own `dtype`, the rows' too) rather than its weight's; None
+        elsewhere, where only its call computes it."""
+        retyped = self.dtype is not None and jnp.dtype(self.dtype) != jnp.dtype(dtype)
+        if (not self.fp32_statistics or self.groups != 1 or self.activation is not None
+                or self.weight_dtype_reads or retyped):
+            return None
+        epsilon = float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
+        return RowNorm(epsilon, jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast)
+
     def seam(self, x, branch=None, *, axes=None):
         """A pre-norm block's residual seam: `(stream, normed)` for the stream
         `x + branch` (`x` for a None branch) and its norm, whose fused kernel
@@ -351,10 +405,7 @@ class RMSNorm(nn.Module):
         stream_dtype = x.dtype if branch is None else jnp.result_type(x, branch)
         epsilon = (float(jnp.finfo(at_least_fp32(stream_dtype)).eps) if self.epsilon is None
                    else self.epsilon)
-        scale = self.param(
-            'scale',
-            declared(nn.initializers.zeros if self.scale_offset else nn.initializers.ones, self.scale_axes),
-            (x.shape[-1],), jnp.float32) if self.with_scale else None
+        scale = self.weight(x.shape[-1])
         dtype = (self.dtype if self.dtype is not None
                  else scale.dtype if self.weight_dtype_reads and scale is not None else x.dtype)
         if self.groups == 1:

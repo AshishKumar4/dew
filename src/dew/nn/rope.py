@@ -16,8 +16,9 @@ transformers' float32 `pow`.
 """
 
 import dataclasses
+import functools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
 import jax
@@ -388,6 +389,48 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
                              axis=-1).reshape(turned.shape)]
     out = jnp.concatenate([part for part in (lead, *rotated, tail) if part.shape[-1]], axis=-1)
     return (out if scale is None else out * scale).astype(x.dtype)
+
+
+def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, *, norm: Callable | None = None,
+                      weight: jax.Array | None = None, span: Literal['leading', 'trailing'] = 'leading',
+                      scale: float | None = None):
+    """An attention call's query or key prologue (`dew.nn.attention.scaled_dot_product_attention`'s
+    `query_prologue`, `key_prologue`: `templates.attention.Hooks.query`'s, `key`'s) of heads `width` wide:
+    each row normed by `norm` (`dew.nn.norms.RowNorm`, `weight` its stored weight `[width]` beside it, a
+    `Kind.WIDTH` side) where given, then rotated as `rotate` rotates it (its halves, its `span`, `scale`
+    inside the rotation), at the angles `cos` and `sin` (`[S, P]` or `[B, S, P]`, one a pair), its sides
+    `[B or 1, S, 1, width]` (`Kind.OUTPUT`, the angles in their first `P` entries and zeros past them, a row's
+    every head reading its own row's). Plain jnp, so a kernel taking it where it loads its operand runs it
+    as written and JAX differentiates it."""
+    from .kernels.templates.attention import Kind
+    from .kernels.templates.hooks import Hook, Side
+
+    count = cos.shape[-1]
+
+    def side(table: jax.Array) -> Side:
+        rows = table if table.ndim == 3 else table[None]
+        padded = jnp.pad(rows, ((0, 0), (0, 0), (0, width - count)))
+        return Side(padded[:, :, None, :], Kind.OUTPUT)
+
+    weights = () if norm is None or weight is None else (Side(weight[None, :], Kind.WIDTH),)
+    return Hook(_rotated_rows(norm, bool(weights), count, span, scale), (*weights, side(cos), side(sin)))
+
+
+@functools.cache
+def _rotated_rows(norm: Callable | None, weighted: bool, count: int, span: str, scale: float | None):
+    """`rotation_prologue`'s function, one a configuration, so a call's hooks compare equal where their
+    arithmetic is one: a row tile `[rows, D]` normed (its weight the first side where `weighted`), then
+    rotated at the `count` angles its last two sides lead with."""
+
+    def prologue(tile, positions, *sides):
+        del positions
+        *weight, cos, sin = sides
+        assert len(weight) == int(weighted), "a weighted norm reads its weight beside its angles"
+        if norm is not None:
+            tile = norm(tile, *weight)
+        return rotate(tile, cos[..., :count], sin[..., :count], span=span, scale=scale)
+
+    return prologue
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,
