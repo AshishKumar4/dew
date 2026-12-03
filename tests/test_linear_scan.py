@@ -255,8 +255,7 @@ def test_the_templates_doubling_is_the_systems_inverse(size):
     and every recurrence mainloop take), its program traced and evaluated over the reals
     (`algebra_laws.evaluate`): of a strictly lower `a` whose every entry is its own symbol, `(I - a)^-1`
     exactly, its every level's join among them (sizes 2, 4 and 8: levels of two-, four- and eight-wide
-    blocks). With `test_a_doublings_join_is_the_block_inverse_at_every_size`, the doubling is the inverse at
-    every chunk size: each level joins blocks by the one identity."""
+    blocks)."""
     import jax
     import jax.numpy as jnp
     from algebra_laws import evaluate

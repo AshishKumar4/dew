@@ -133,8 +133,7 @@ def test_a_ragged_batch_trains_on_compacted_options_as_on_the_grid():
     on each real option, its every real option's logit and the gradients of its parameters, of the
     states and of the vocabulary rows it reads are on par with the grid's from float64, the compaction
     only reordering the sums over the grid's option slots. The backbone's own gradient is its backward
-    of those states' gradient, one program on both (the loss's reading only the real options is
-    `test_a_ragged_batchs_loss_reads_its_real_options_alone`)."""
+    of those states' gradient, one program on both."""
     objective, slotted = ragged_batch()
     options = np.asarray(slotted["options"])
     bounds = objective.bounds
