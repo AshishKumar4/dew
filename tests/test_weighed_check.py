@@ -83,6 +83,7 @@ def failed(dew, label: str, against=reference) -> GateFailure:
     return raised.value
 
 
+
 def test_the_weighed_check_passes_the_reference_against_its_reformulation():
     """The null control, judged as a weighed site is (paired, as the corner sites run): the reference
     against its own math reformulated, the amplified element cancelled the other way and the products'
@@ -102,7 +103,8 @@ def test_the_weighed_check_passes_the_reference_against_its_reformulation():
 def judged_on_its_own(dew, label: str) -> None:
     """dew.parity's `judge` of `dew` against the reference weighed, as a caller of its own draws (the
     library's load-time check) runs it: each draw's two arms, its float64 truth and its inputs, the
-    reference's heavy elements over the declared seeds' first draws and its rounding scale at each."""
+    reference's heavy elements over the declared seeds' first draws, classed by its rounding scale at each
+    as the suite classes them (`parity.modelled_heavy_masks`)."""
     ours, theirs = jax.jit(dew), jax.jit(reference)
 
     def truth(inputs):
@@ -113,11 +115,17 @@ def judged_on_its_own(dew, label: str) -> None:
         inputs = draw(seed)
         return jax.device_get(ours(*inputs)), jax.device_get(theirs(*inputs)), truth(inputs), inputs
 
-    heavy = parity.heavy_masks((jax.device_get(theirs(*draw(seed))), truth(draw(seed)))
-                               for seed in range(CONDITIONED_SEEDS))
-    conditioning = parity.Conditioning(lambda inputs, seed: rounding_scale(reference, *inputs, seed=seed)[1],
-                                       heavy)
+    def scale(inputs, seed):
+        return rounding_scale(reference, *inputs, seed=seed)[1]
+
+    def modelled(seed):
+        held = truth(draw(seed))
+        return held, jax.tree.structure(held).flatten_up_to(scale(draw(seed), seed))
+
+    conditioning = parity.Conditioning(scale, parity.modelled_heavy_masks(map(modelled,
+                                                                              range(CONDITIONED_SEEDS))))
     parity.judge(drawn, CONDITIONED_SEEDS, label, conditioning=conditioning)
+
 
 
 def test_the_librarys_judge_weighs_its_arms_as_the_suite_does():
@@ -128,6 +136,7 @@ def test_the_librarys_judge_weighs_its_arms_as_the_suite_does():
         judged_on_its_own(biased, "a biased product, judged on its own")
     assert not isinstance(raised.value, Inconclusive)
     assert any("['light']" in finding.leaf for finding in raised.value.findings)
+
 
 
 def test_a_sharded_weighed_site_judges_its_weighed_check_from_its_own_map_tasks(monkeypatch, tmp_path):
@@ -167,3 +176,18 @@ def test_a_sharded_weighed_site_judges_its_weighed_check_from_its_own_map_tasks(
         monkeypatch.delenv(POOL)
 
 
+
+def test_a_reference_is_classed_alike_run_or_recorded():
+    """A weighed site's heavy elements are classed by the reference's modelled rounding (its scale squared,
+    as a recording keeps it, float32), whether the gate runs the reference (tests/reference_error.py) or a
+    recording classed them (tools/recorded_references.py): the same masks over the same draws, however the
+    reference's measured errors fall (row 15168: a recording classed by them, a run by its scale). Classed
+    by its measured errors, this site's leaf of four (`[3, 0, 0, 0]` then `[0, 2, 2, 2]` thrice) holds its
+    first element light; by a scale that reaches its first element most, heavy."""
+    truths = [np.zeros((1, 4))] * 4
+    scales = [[np.array([[4.0, 1.0, 1.0, 1.0]], np.float32)]] * 4
+    modelled = parity.modelled_heavy_masks(zip(truths, scales, strict=True))
+    np.testing.assert_array_equal(modelled, [[[True, False, False, False]]])
+    measured = parity.heavy_masks(([np.asarray(row, np.float64)], [np.zeros((1, 4))]) for row in
+                                  [[[3.0, 0.0, 0.0, 0.0]]] + [[[0.0, 2.0, 2.0, 2.0]]] * 3)
+    np.testing.assert_array_equal(measured, [[[False, True, True, True]]])

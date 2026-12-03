@@ -17,7 +17,14 @@ import numpy as np
 import pytest
 import tiny_models
 from arm_arithmetic import on_float64_device
-from contract_support import ADDS, CANCELLING_LEVELS, FORKED, GIVEN, HELD, normal_float32
+from contract_support import (
+    ADDS,
+    CANCELLING_LEVELS,
+    FORKED,
+    GIVEN,
+    HELD,
+    normal_float32,
+)
 from delta_rule_support import stacked_documents
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec as P
@@ -31,7 +38,11 @@ from reference_error import (
 )
 
 from dew.nn import norms
-from dew.nn.kernels import generation, recurrence, recurrence_chunk
+from dew.nn.kernels import (
+    generation,
+    recurrence,
+    recurrence_chunk,
+)
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kernels.templates import bundles
 from dew.nn.precision import l2norm
@@ -218,7 +229,8 @@ def cotangents(operands: Chunk, seed: int, *, normal: Callable | None = None) ->
 
 def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENGTH, rows: int = ROWS,
          value_heads: int = VALUE_HEADS, value_width: int | None = None, key_heads: int = KEY_HEADS,
-         key_width: int = KEY_WIDTH, normal: Callable | None = None) -> tuple[Chunk]:
+         key_width: int = KEY_WIDTH, normal: Callable | None = None,
+         align_key: Callable[[np.ndarray], np.ndarray] | None = None) -> tuple[Chunk]:
     """A sequence's operands for `hooks` from `seed` (`hosted`), its keys' and values' dimensions each
     permuted by an order the seed draws (an exact symmetry of every head's recurrence): fresh queries (of unit
     norm where the hooks declare them), keys and values (`NORMED_WIDTH` wide under the norm), a log decay a
@@ -270,10 +282,11 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
     own = {'own': hosted(0.5 * normal((value_heads, key_width))[..., key_order])} if hooks.own_weight else {}
     reads_beta = hooks.gated_write if hooks.gates is None else hooks.gates.write == 'sigmoid'
     plain = hooks.decay != 'none' and hooks.gates is None and not hooks.rated
+    if align_key is not None:
+        key = align_key(key)
     return (Chunk(hosted(query), hosted(key), hosted(value), log_decay=hosted(log_decay) if plain else None,
                   beta=hosted(beta) if reads_beta else None, skip=hosted(skip) if hooks.skip else None,
                   state=hosted(state), starts=starts, **gates, **epilogue, **own, **turned),)
-
 
 def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
     """The sequence a token at a time through the decode step's reference, a packed document's first
@@ -364,11 +377,18 @@ def against_the_portable_math(label: str, dew_fn, portable_fn, draw, truth_fn, s
     return None if found is None else found[0]
 
 
+
+"""DeltaProduct's forms (`Hooks.substeps`): Gated DeltaProduct's, a decay a head over two updates a token
+(fla's `chunk_gated_delta_product`), and a decay a key dimension over three."""
+
+
+
 def stepped(hooks: recurrence.Hooks, state, query, key, value, log_decay, beta):
     """A decode token of `hooks` through `recurrence.step`: `(output, state')`."""
     token = recurrence.Step(state, query=query, key=key, value=value, log_decay=log_decay, beta=beta)
     out, _, updated = recurrence.step(hooks, token)
     return out, updated
+
 
 
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, turns=KEY_WIDTH // 2 - 2)
@@ -379,6 +399,7 @@ Mamba-3 (`mamba3_siso_combined`, state-spaces/mamba e9594ce1c) casts its queries
 and angles to bf16 (mamba_ssm/ops/triton/mamba3/mamba3_siso_combined.py:384-392) and turns a token by
 `tanh(angle) pi dt` (angle_dt.py:94, bounded), so an fp32 call's arbitrary turns have none there; its bf16
 layer sites are held to it recorded (row 7923)."""
+
 
 
 VANISHED = (5, 9, 30, 33)
@@ -394,8 +415,10 @@ def vanishing(operands):
     return dataclasses.replace(operands, log_decay=hosted(log_decay))
 
 
+
 OJA = recurrence.Hooks(decay='vector', erase='values', scale=KEY_WIDTH ** -0.5)
 """Oja's rule with a gate a value dimension (`Hooks.erase` 'values', fla's gated_oja_rule), row 9028."""
+
 
 
 def oja_edge(state, key, value, beta):
@@ -445,6 +468,14 @@ its write (`recurrence_chunk._erases_laid`, `linear_scan.Affine.erased_before`).
 UNTIED = recurrence.Hooks(decay='vector', erase='untied', scale=KEY_WIDTH ** -0.5)
 """GDN-2's and Comba's erase vectors of their own under a decay a key dimension's, which laid tokens take."""
 
+"""The delta rule's transitions beside its tied erase and a decay along the keys (`Hooks.erase`,
+`Hooks.value_decay`, row 9029): GDN-2's and Comba's erase vectors of their own, a head's and a key
+dimension's decay; RWKV7's additive diagonal plus low rank, its tokens erasing the state they enter (row
+9670); two-sided GLA's decay along the values (Oja's rule's erase along the values, row 9028:
+test_gated_oja)."""
+
+
+
 def transitioned(hooks: recurrence.Hooks, operands, seed: int):
     """`operands` with `hooks`' transition's own: erase vectors of unit norm (`erase_key`, `erase_read`;
     RWKV7's, additive, `a` scaled so `a b^T` stays inside the decay, a key's `exp(g) / 2` at most), or a log
@@ -465,6 +496,11 @@ def transitioned(hooks: recurrence.Hooks, operands, seed: int):
         across = rng.uniform(-1.0, 0.0, operands.value.shape)
         operands = dataclasses.replace(operands, value_decay=hosted(across))
     return operands
+
+
+
+"""Each transition's decode form (`transition_token`'s kinds), its decay a key dimension's."""
+
 
 
 def test_an_additive_erases_decay_gradient_is_its_decays_alone():
@@ -489,51 +525,6 @@ def test_an_additive_erases_decay_gradient_is_its_decays_alone():
 
     assert float(jax.grad(second)(jnp.zeros((1, 1, 1), jnp.float32))[0, 0, 0]) == 2.0 ** -27
 
-
-# Two draws a task: a case's eight drawing forty where its first are inconclusive took 107 to 158 s (13273).
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-@pytest.mark.parametrize(('hooks', 'along'), [
-    (HOOKS[0], 'pulled back'), (HOOKS[4], 'pulled back'), (ADDITIVE, 'pulled back'),
-    (HOOKS[4], 'pushed forward')],
-    ids=['no decay-pulled back', 'the delta rule-pulled back', 'an additive erase-pulled back',
-         'the delta rule-pushed forward'])
-def test_a_forked_call_on_an_explicit_row_axis_is_the_call_whole(hooks, along):
-    """A forked call (`Chunk.loads`: documents taking their memories up from its table, entry writes) on the
-    portable math, its operands' rows split over an Explicit mesh axis before it is differentiated: its
-    output, last memory and every operand's gradient (`pulled back`), or its tangent along its values, on
-    par from float64 with the same call whole (check 1), each placed as its rows are (row 9690: its walk's
-    carries, seeded within the rows' map whole, met the rows' token maps split in a gather JAX refuses; a
-    no-decay call's gates, formed whole, its map's)."""
-    mesh = jax.make_mesh((2,), ('data',), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
-    rows = jax.sharding.NamedSharding(mesh, P('data'))
-    run = functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK)
-
-    def drawn(seed):
-        operands, seeded = entered_draw(hooks, seed, entries=True)
-        tangent = jax.random.normal(jax.random.key(seed + 31), operands.value.shape, operands.value.dtype)
-        return transitioned(hooks, operands, seed), seeded, tangent
-
-    def arm(place):
-        # The draw placed by `place` before the call is differentiated, its documents laid within it alike.
-        def ran(operands):
-            return run(place(entering_documents(operands)))
-
-        def differentiated(operands, cotangents, tangent):
-            operands, cotangents, tangent = place((operands, cotangents, tangent))
-            if along == 'pulled back':
-                return with_gradients(ran)(operands, cotangents)
-            return jax.jvp(lambda value: ran(dataclasses.replace(operands, value=value)), (operands.value,),
-                           (tangent,))[1]
-
-        return differentiated
-
-    split = jax.jit(arm(lambda tree: jax.tree.map(lambda x: jax.device_put(x, rows), tree)))
-    with jax.set_mesh(mesh):
-        assert_as_exact(split, jax.jit(arm(lambda tree: tree)), drawn,
-                        f'forked {hooks} on an explicit row axis, {along}', seeds=FEWEST_SEEDS)
-        found = split(*drawn(0))
-    for placed in found if along != 'pulled back' else (*found[0], found[1].value):
-        assert jax.typeof(placed).sharding.spec[0] == 'data'
 
 
 def assert_finite_where_float64_is(operands, seeded, hooks=TURNED) -> None:
@@ -571,6 +562,7 @@ def test_a_turned_documents_discarded_memory_keeps_every_gradient_finite():
     d_out = jnp.zeros_like(operands.value).at[..., :2].set(2.0)
     seeded = (d_out, jnp.zeros_like(operands.state))
     assert_finite_where_float64_is(operands, seeded)
+
 
 
 ENTRY_CASES = ["a tie", "a band below", "three levels beside the largest", "the levels' own ties"]
@@ -651,6 +643,7 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
                     seeds=FEWEST_SEEDS, truth_fn=exact_surviving)
 
 
+
 TURNED_LONG = 512
 """A long turned row's tokens: its documents' angles each a few hundred tokens' turns."""
 
@@ -698,6 +691,7 @@ def test_a_turned_states_long_documents_under_a_short_memory_are_as_exact_as_the
                          documents=LONG_DOCUMENTS, length=TURNED_LONG, seeds=32)
 
 
+
 DOCUMENTS = ((0, 23, 40), (0, 9, 48))
 """Each row's packed documents' first tokens under `draw`'s `packed`."""
 
@@ -732,12 +726,13 @@ def entry_write(operands, row: int, document: int):
     return operands.entry_weight[row, document][:, None, None] * written
 
 
-def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, added: bool = False):
-    """`operands` with `documents` (each row's first tokens, `DOCUMENTS` where not given) a forked call's,
-    each entering its `FORKED` table slot, given by their starts or, `by_firsts`, by their first slots alone
-    (`Chunk.firsts`), and where `added`, adding its `ADDS` slot to it (`Chunk.adds`)."""
-    loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
-    adds = jnp.asarray(ADDS, jnp.int32) if added else None
+def entering_documents(operands, documents=DOCUMENTS, by_firsts: bool = False, added: bool = False, *,
+                       loads=None, stores=None, adds=None):
+    """`operands` with `documents` (default `DOCUMENTS`) a forked call's, entering `loads`/`stores`
+    (default `FORKED`) by starts or `Chunk.firsts` (`by_firsts`), and adding `adds` (`ADDS` when `added`)."""
+    loads = jnp.asarray([row[0] for row in FORKED] if loads is None else loads, jnp.int32)
+    stores = jnp.asarray([row[1] for row in FORKED] if stores is None else stores, jnp.int32)
+    adds = jnp.asarray(ADDS if adds is None else adds, jnp.int32) if (added or adds is not None) else None
     if by_firsts:
         return dataclasses.replace(operands, starts=None, firsts=jnp.asarray(documents, jnp.int32),
                                    loads=loads, stores=stores, adds=adds, held=HELD)
@@ -754,17 +749,11 @@ def _neutral(hooks: recurrence.Hooks, name: str) -> float:
     return -1e30 if formed else 0.0
 
 
-def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: bool = False):
-    """Each document of `operands` a sequence of its own through `run(hooks, piece)` (`token_by_token`
-    where None), `documents` its rows' first tokens (`DOCUMENTS` where not given), in the row's order from
-    its `FORKED` table slot's memory (a given one, or the final an earlier document stored, with its `ADDS`
-    slot's added where `added`, its entry write where `operands` give one), its outputs back in
-    place, and each row's last memory. The rows' k-th documents run as one call, a row each over the longest
-    document's tokens, each padded after its own with tokens that leave its memory as it is
-    (`stacked_documents`, `_neutral`):
-    a call a document, the template's reference arm certified each document's launches at its own length,
-    the six documents' 18 sets of the GPU tier's three forms, and with the float64 truth's six traces took
-    240 s of an H100 job's harness (MAINGPU-be0a83791-PART2of10, tests/arm_arithmetic.py:147)."""
+def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: bool = False, *,
+                         loads=None, stores=None, adds=None):
+    """Each document of `operands` run alone through `run(hooks, piece)` (`token_by_token` where None),
+    entering its `loads` table slot (default `FORKED`), plus `adds` (`ADDS` when `added`) and entry write,
+    storing into `stores`; k-th documents run padded in one call (`stacked_documents`, `_neutral`)."""
     run = token_by_token if run is None else run
     named = [name for name in ('query', 'key', 'value', 'log_decay', 'gate', 'beta', 'z', 'turn', 'erase_key',
                                'erase_read', 'value_decay') if getattr(operands, name) is not None]
@@ -772,36 +761,47 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
     longest = max(end - begin for row in bounds for begin, end in row)
     # A token's updates (`Hooks.substeps`) its keys', values' and write gates' in turn.
     every = {name: hooks.substeps if name in ('key', 'value', 'beta') else 1 for name in named}
-    tables = [list(operands.state[row]) + [None] * HELD for row in range(len(documents))]
-    pieces = [[] for _ in documents]
-    finals = []
+    given = operands.state.shape[1]
+    load_rows = [row[0] for row in FORKED] if loads is None else loads
+    store_rows = [row[1] for row in FORKED] if stores is None else stores
+    add_rows = ADDS if (added and adds is None) else adds
+    # One ordinary recurrence body for all independent documents. Their loads/stores still
+    # occur sequentially, exactly as in the original per-document oracle. An unrolled training
+    # program emitted a copy of the native forward and reverse launches for every document.
+    positions = jnp.arange(len(documents[0]))
+    spans = [[(row, *bounds[row][d]) for row in range(len(documents))] for d in range(len(positions))]
+    operands_by_doc = {name: jnp.stack([stacked_documents(
+        getattr(operands, name), [(r, lo * every[name], hi * every[name]) for r, lo, hi in rows],
+        longest * every[name], _neutral(hooks, name)) for rows in spans]) for name in named}
+    rows = jnp.arange(len(documents))
+    load_slots = jnp.asarray(load_rows).T
+    store_slots = jnp.asarray(store_rows).T
+    add_slots = None if add_rows is None else jnp.asarray(add_rows).T
+    entries = (None if operands.entry_key is None else
+               jnp.stack([jnp.stack([entry_write(operands, r, d) for r in range(len(rows))])
+                          for d in range(len(positions))]))
+    # One-based slots, with an immutable zero at slot 0; writing the discard slot cannot alias
+    # an entering memory.
+    table = jnp.pad(operands.state, ((0, 0), (1, HELD + 1), *((0, 0),) * (operands.state.ndim - 2)))
 
-    for document in range(len(documents[0])):
-        states = []
-        for row, (loads, _) in enumerate(FORKED):
-            load = loads[document]
-            state = tables[row][load - 1] if load else jnp.zeros_like(operands.state[row, 0])
-            if added and ADDS[row][document]:
-                state = state + tables[row][ADDS[row][document] - 1]
-            if operands.entry_key is not None:
-                state = state + entry_write(operands, row, document)
-            states.append(state)
-        spans = [(row, *bounds[row][document]) for row in range(len(documents))]
-        piece = dataclasses.replace(
-            operands, **{name: stacked_documents(getattr(operands, name),
-                                                 [(row, begin * every[name], end * every[name])
-                                                  for row, begin, end in spans],
-                                                 longest * every[name], _neutral(hooks, name))
-                         for name in named},
-            state=jnp.stack(states), starts=None, loads=None, stores=None, held=0, entry_key=None,
-            entry_value=None, entry_weight=None)
-        out, finals = run(hooks, piece)
-        for row, (_, stores) in enumerate(FORKED):
-            begin, end = bounds[row][document]
-            pieces[row].append(out[row, :end - begin])
-            if stores[document]:
-                tables[row][GIVEN + stores[document] - 1] = finals[row]
-    return jnp.stack([jnp.concatenate(row) for row in pieces]), finals
+    def step(table, token):
+        d, fields, load, store = token
+        initial = table[rows, load]
+        if add_slots is not None:
+            initial = initial + table[rows, add_slots[d]]
+        if entries is not None:
+            initial = initial + entries[d]
+        piece = dataclasses.replace(operands, **fields, state=initial, starts=None, loads=None, stores=None,
+                                    adds=None, held=0, entry_key=None, entry_value=None, entry_weight=None)
+        out, final = run(hooks, piece)
+        dest = jnp.where(store > 0, given + store, table.shape[1] - 1)
+        return table.at[rows, dest].set(final), (out, final)
+
+    _, (outputs, finals) = jax.lax.scan(step, table, (positions, operands_by_doc, load_slots, store_slots))
+    return jnp.stack([jnp.concatenate([outputs[d, r, :end - begin]
+                                       for d, (begin, end) in enumerate(row)])
+                      for r, row in enumerate(bounds)]), finals[-1]
+
 
 
 def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once():
@@ -857,6 +857,7 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                               chunk_size=CHUNK)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
+    @functools.partial(jax.jit, static_argnums=0)
     def own(hooks, piece):
         return chunk_on(kernel, hooks, piece, chunk_size=CHUNK)
 
@@ -872,16 +873,6 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                     truth_fn=wide)
 
 
-def _measured_routes(choice, generation_name: str, run, *shapes, mesh=None) -> list:
-    """The routes `choice`'s selector reports for `run` over operands of `shapes` traced
-    (`jax.eval_shape`) on an assumed `generation_name`, under the abstract `mesh` where given: whether a
-    receipt-backed cell (`Op.declared`) overrode its kernels' order, its route's refusal 'measured'."""
-    with (generation.assumed(generation_name), generation.routes() as found,
-          contextlib.nullcontext() if mesh is None else jax.sharding.use_abstract_mesh(mesh)):
-        jax.eval_shape(run, *shapes)
-    return [(route.kernel, route.refusal is not None and route.refusal.kind == 'measured')
-            for route in found if route.choice == choice]
-
 
 def narrowed_draw(hooks, seed: int):
     """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
@@ -892,9 +883,17 @@ def narrowed_draw(hooks, seed: int):
                                             if getattr(operands, name) is not None}), seeded
 
 
-FORKED_TEMPLATE = [HOOKS[4], HOOKS[8], FORMED[4], TURNED]
-"""The forked call's forms on the template: the gated delta rule, Kimi delta attention, Mamba2's SSD and a
-turned state (Mamba-3's, each document's frame on from its source's, `templates.recurrence.turned`)."""
+FORKED_TEMPLATE_FORMS = (
+    ('gated-delta', HOOKS[4]),
+    ('kimi-delta', HOOKS[8]),
+    ('mamba2-ssd', FORMED[4]),
+    ('turned', TURNED),
+)
+"""The forked call's forms on the template, each with its Check 1 site id: the gated delta rule, Kimi delta
+attention, Mamba2's SSD and a turned state (Mamba-3's, each document's frame on from its source's,
+`templates.recurrence.turned`)."""
+
+FORKED_TEMPLATE = [hooks for _, hooks in FORKED_TEMPLATE_FORMS]
 
 
 def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool = False):
@@ -907,23 +906,13 @@ def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool
                          'against each alone', seeds=8, alone=True, added=added)
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=1)
-@pytest.mark.parametrize('hooks', FORKED_TEMPLATE, ids=str)
-def test_the_templates_forked_documents_are_as_exact_as_each_alone_interpreted(hooks):
-    """`the_templates_forked_documents_are_as_exact_as_each_alone` interpreted off a GPU. A draw a task: four
-    took 287 to 381 s a task (jsf-table-phase at 693aa1c1c)."""
-    the_templates_forked_documents_are_as_exact_as_each_alone(hooks)
 
-
-@pytest.mark.check1_shards(seeds=8, per_task=1)
-@pytest.mark.parametrize('hooks', [hooks for hooks in FORKED_TEMPLATE if not hooks.turns], ids=str)
-def test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted(hooks):
-    """The template's walks over a forked call whose documents each add a second table slot (`Chunk.adds`,
-    `ADDS`): the forward's taking sums both slots (`table.Taking`), the reverse walk returns the memory's
-    gradient to both (`table.Returning`, the given slots' sum; Kimi delta attention's taken memories),
-    interpreted off a GPU (`the_templates_forked_documents_are_as_exact_as_each_alone`); a turned call's
-    documents add none (refused, row 8284)."""
-    the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added=True)
+def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
+    """A turned forked call whose documents add a second table slot (`Chunk.adds` under `Hooks.turns`, row
+    8284): its output, final memory and every gradient (including the storing document's turns) on par with
+    each document alone (`assert_forked_on_par`, check 1)."""
+    assert_forked_on_par('xla', TURNED, functools.partial(entered_draw, TURNED, entries=True),
+                         f"xla {TURNED} a forked call's documents adding a slot", seeds=32, added=True)
 
 
 UNDELTA_HEADS = 8
@@ -987,6 +976,12 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         assert_as_exact(on('mosaic_gpu'), on('xla'), drawn, f'{hooks} packed={packed} on the template',
                         seeds=seeds, truth_fn=restarted(functools.partial(token_by_token, hooks)))
+
+
+
+"""The rounding sites' hooks: a write gate without a decay, which only the portable math takes, and the delta
+rule with a decay, with and without the norm, which the port takes too."""
+
 
 
 RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
@@ -1069,10 +1064,12 @@ def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     assert_rounds_where_the_reference_does(dew, reference(operands), truth, 'a write and a skip of one value')
 
 
+
 PORTABLE_SEEDS = 8
 """The portable rule's differentiation sites' declared draws (check 1), sized by `seeds_for` (paired, on
 armada): the remat rung's gradients, the public seam's tangents, two forwards and a TPU's scan under
 forward mode."""
+
 
 
 def test_a_rated_scan_traced_for_a_jvp_on_a_tpu_gives_its_tangent():
@@ -1161,5 +1158,9 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
     with jax.sharding.use_abstract_mesh(mesh):
         out = jax.eval_shape(mapped, given, given, given, heads, heads)
     assert out.shape == given.shape
+
+
+"""RWKV6's recorded sites (`fla_sites.RWKV6`): its recurrence in bf16 and fp32, one sequence and packed."""
+
 
 

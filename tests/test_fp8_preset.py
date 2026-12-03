@@ -111,6 +111,29 @@ def test_a_projection_takes_the_recipe_for_its_role_alone(role):
         np.testing.assert_array_equal(out, own)
 
 
+def test_a_biased_projection_whose_bias_joins_its_launch_reports_the_recipe_it_is_not():
+    """A biased 256-wide bfloat16 projection under the 'fp8' numerics in a role the recipe keeps out of
+    (`kept_role`), on the GEMM template (an assumed H100, its launches interpreted): its bias joins its
+    launch's epilogue (`projections.bias_hook`), past the recipe, which still reports the projection's route
+    'unquantized' and its reason, as an unbiased one's; its output the run's own product exactly."""
+    from dew.nn.dense import Dense
+    from dew.nn.precision import projection_role
+
+    kept = () if FP8.low_precision is None else FP8.low_precision.roles
+    refused = next(role for role in PROJECTION_ROLES if role not in kept)
+    layer = Dense(256, dtype=jnp.bfloat16)
+    x = jnp.asarray(np.random.default_rng(4).integers(-3, 4, size=(64, 256)), jnp.bfloat16)
+    params = layer.init(jax.random.key(0), x)
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
+          generation.run_precision(FP8), projection_role(refused), generation.routes() as found):
+        out = layer.apply(params, x)
+    with generation.run_precision(Numerics("bf16-mixed")):
+        own = layer.apply(params, x)
+    [route] = [route for route in found if route.choice == "blockwise_fp8"]
+    assert route.kernel == "unquantized" and route.refusal is not None and route.refusal.code == "kept_role"
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(own))
+
+
 def test_a_grouped_output_projection_takes_the_recipe_group_by_group():
     """A batched projection (DeepSeek V4's grouped `o_a_proj`, a `DenseGeneral` whose kernel holds a
     matrix a group) under the 'fp8' numerics takes the recipe as its groups' matrices, each group's rows
@@ -702,7 +725,10 @@ def fake_quantized(dtype):
         out = project(rows, jnp.asarray(kernel, compute)[None], jnp.asarray([rows.shape[0]], jnp.int32))
         return out.reshape(*x.shape[:-1], kernel.shape[-1]).astype(compute)
 
-    def experts(module, x, weights, indices):
+    def experts(module, x, weights, indices, sizes=None):
+        # The router's counts where it counted them (`ExpertMLP.__call__`'s `sizes`): the slots' own, counted
+        # again below over every slot of `indices`.
+        del sizes
         params = nn.unbox(module.variables["params"])
         compute = module.dtype or x.dtype
         gate, up, down = (jnp.asarray(params[name]["kernel"], compute)

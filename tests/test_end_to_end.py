@@ -90,6 +90,7 @@ BATCH = {"image": np.asarray(jax.random.randint(jax.random.PRNGKey(1), (8, 8, 8,
 STEP = Step(step=jnp.asarray(0), key=jax.random.PRNGKey(2), ema=None)
 
 
+
 def gradients(end_to_end: EndToEnd):
     task = objective(end_to_end)
     params = task.init(jax.random.PRNGKey(0))
@@ -132,6 +133,7 @@ def test_each_loss_trains_its_own_side():
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     assert total(adversarial_only[AUTOENCODER]) > 0
     assert set(params) >= {LATENT_STATS} and "autoencoder" not in params
+
 
 
 SIDE, LATENT, PATCH, WIDTH, FEATURES, PROJECTOR, DROPOUT, DISCRIMINATOR_WIDTH = 32, 4, 2, 12, 6, 10, 0.1, 8
@@ -215,6 +217,7 @@ def nested(entries) -> dict:
             node = node.setdefault(key, {})
         node[path[-1]] = value
     return tree
+
 
 
 @pytest.fixture(scope="module")
@@ -385,6 +388,7 @@ def repae_reference():
         return module
 
 
+
 def test_a_repae_step_moves_the_model_as_train_repae_does(tmp_path):
     """The model's and the projector's gradients are half the SiT update's,
     as Dew's L2 halves the denoising error and REPA's term with it, and the
@@ -411,6 +415,7 @@ def test_a_repae_step_moves_the_model_as_train_repae_does(tmp_path):
                     "one REPA-E step", seeds=seeds, truth_fn=truth)
 
 
+
 def test_a_repae_step_s_loss_and_terms_are_train_repae_s(repae_step, repae_step_f64):
     """The loss is half the SiT's plus the VAE's and the discriminator's,
     within 1e-6 of the reference's float64 run: the reference computes the
@@ -428,6 +433,7 @@ def test_a_repae_step_s_loss_and_terms_are_train_repae_s(repae_step, repae_step_
                  "discriminator"):
         assert_computes_the_oracle(np.asarray(repae_step_f64.aux.metrics[term]), STEPPED[f"loss/{term}_f64"],
                                    term, roundings=repae_step_f64.roundings)
+
 
 
 @attending("xla")
@@ -498,5 +504,9 @@ def test_a_run_config_tunes_its_autoencoder_and_from_run_decodes_with_the_tuned_
     stored = TextToImage.from_run(str(tmp_path / "started"), param_dtype="bfloat16").variables["autoencoder"]
     assert {leaf.dtype for leaf in jax.tree.leaves(stored[TUNED_WEIGHTS])} == {jnp.dtype(jnp.bfloat16)}
     assert {leaf.dtype for leaf in jax.tree.leaves(stored[LATENT_STATS])} == {jnp.dtype(jnp.float32)}
+
+
+"""Every built-in autoencoder, one per registration (the sources `pretrained.REGISTRATIONS` loads)."""
+
 
 
