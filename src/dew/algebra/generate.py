@@ -407,11 +407,14 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
 
 
 def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases, *,
-             truth: Callable) -> Callable[[Callable], bool]:
+             truth: Callable, primals: int | None = None) -> Callable[[Callable], bool]:
     """Whether a candidate is finite wherever `truth` (float64) is, over every draw of every family of
     `cases` at its seeds: a value not finite where the truth's is, a default kernel's P0
     (docs/design/testing.md), refuses a candidate, the form as written with it (`error.choose`'s
-    `in_range`)."""
+    `in_range`). A derived tangent's (`primals`, the count of its primals, its operands
+    `(*primals, *directions, *values)`) is held at its second order too, as JAX differentiates its rule:
+    along a second direction of its primals, its values moving as the candidate itself states
+    (`_second_order`), against its truth's own derivative."""
     from dew import algebra
     from dew.nn.kernels import options
 
@@ -426,10 +429,30 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                     mine = ours(*values)
                     with jax.enable_x64(new_val=True):
                         true = true_of(*map(_widened, values))
+                    if primals is not None:
+                        second = np.random.default_rng([seed, 2])
+                        along = tuple(np.asarray(second.standard_normal(np.shape(value)),
+                                                 np.asarray(value).dtype) for value in values[:primals])
+                        mine = (mine, _second_order(candidate, values, along, primals))
+                        with jax.enable_x64(new_val=True):
+                            true = (true, _second_order(truth, tuple(map(_widened, values)),
+                                                        tuple(map(_widened, along)), primals, reads=False))
                 if _escapes(mine, true):
                     return False
         return True
     return held
+
+
+def _second_order(tangent: Callable, values: tuple, along: tuple, primals: int, *, reads: bool = True):
+    """A derived tangent's derivative along `along`, its primals' second direction: its directions held,
+    and, where it `reads` its values (a candidate's, not a truth's), each value moving as the tangent itself
+    states along `along` (the forward's own derivative)."""
+    count = len(values)
+    moved = tangent(*values[:primals], *along, *values[2 * primals:]) if reads else ()
+    moved = (moved,) if reads and not isinstance(moved, tuple) else moved
+    zeros = tuple(jnp.zeros_like(value) for value in values[primals:2 * primals])
+    rest = tuple(moved) if reads else tuple(jnp.zeros_like(value) for value in values[2 * primals:count])
+    return jax.jvp(tangent, tuple(values), (*along, *zeros, *rest))[1]
 
 
 def _escapes(ours, truth) -> bool:
@@ -488,7 +511,7 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
                                     draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
                                     families={label: tangents.drawn(form.meaning, drawn, len(primals))
                                               for label, drawn in form.cases.families.items()})
-        held = in_range(function, operands, cases, truth=truth)
+        held = in_range(function, operands, cases, truth=truth, primals=len(primals))
         for target in form.cases.targets:
             for policy in form.cases.policies:
                 label = f"{qualified} ({policy}, {target}, {case})"
