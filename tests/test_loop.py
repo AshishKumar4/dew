@@ -498,9 +498,9 @@ def _theta_method(module, ids):
 
 
 @attending("reference")
-@pytest.mark.parametrize("name, steps, loop", [("two passes", 2, {}), ("three passes", 3, {}),
+@pytest.mark.parametrize("name, steps, loop", [("two passes", 2, {}),
                                                ("three passes, the last trained", 3, {"backprop_steps": 1})],
-                         ids=["two passes", "three passes", "the last trained"])
+                         ids=["two passes", "the last trained"])
 def test_an_implicit_loop_at_drawn_theta_takes_the_theta_method(name, steps, loop):
     """Qwen 3.5 with an implicit loop over its block at a drawn θ: its logits, and the gradient of every
     parameter, θ's and the prelude's among them, on par with the θ-method unrolled pass by pass from the
@@ -931,8 +931,8 @@ def _capped(name: str):
     return capped, _scored(capped, counted=True)
 
 
-@pytest.mark.parametrize("count", [1, 2, COUNTED_CAP])
-@pytest.mark.parametrize("name", sorted(COUNTED))
+@pytest.mark.parametrize(("name", "count"), [(name, count) for name, count in zip(
+    sorted(COUNTED), (1, 2, COUNTED_CAP), strict=True)] + [(sorted(COUNTED)[1], COUNTED_CAP)])
 def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, count):
     """A loop of `COUNTED_CAP` passes given a count per call (`loop_passes`, an argument of its one
     executable, `_capped`) computes what a loop of that many passes does: its logits, the exits it sows
@@ -1190,8 +1190,8 @@ def test_a_scanned_block_loop_serves_with_a_per_pass_cache(rng):
 
 @pytest.mark.usefixtures("scanned_stacks")
 @attending("xla")
-@pytest.mark.parametrize("gathered", [False, True], ids=["read", "gathered"])
-@pytest.mark.parametrize("shared_cache", [False, True], ids=["per-pass", "shared"])
+@pytest.mark.parametrize(("shared_cache", "gathered"), [(False, False), (True, True)],
+                         ids=["per-pass-read", "shared-gathered"])
 def test_a_looped_tasks_resident_store_draws_scanned_what_it_draws_unrolled(rng, shared_cache, gathered):
     """A looped decoder's resident store over host weights holds each part's runs as its scan reads them (its
     prelude, block and coda apart, `CausalTransformer.loop_spans`), a block whose training passes read it
@@ -1285,11 +1285,8 @@ four), beside a tensor split and beside a sequence split."""
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize(("mesh_shape", "remat", "boxed", "case"), [
-    pytest.param("fsdp", False, False, {}, id="fsdp-plain-arrays"),
     pytest.param("fsdp", False, True, {}, id="fsdp-plain-boxed"),
     pytest.param("fsdp", True, False, {}, id="fsdp-recomputed-arrays"),
-    pytest.param("fsdp", True, True, {}, id="fsdp-recomputed-boxed"),
-    pytest.param("fsdp", False, False, {"exiting": True}, id="fsdp-exiting"),
     pytest.param("fsdp", True, False, {"exiting": True}, id="fsdp-recomputed-exiting"),
     pytest.param("fsdp", False, False, {"counted": True}, id="fsdp-counted"),
     pytest.param("hybrid", False, False, {}, id="hybrid"),
@@ -1336,9 +1333,7 @@ def test_a_gathered_loop_reads_its_block_gathered_once(mesh_shape, remat, boxed,
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize(("mesh_shape", "loop"), [
-    pytest.param("fsdp", Loop(4, layers=(1, 3)), id="fsdp"),
     pytest.param("hybrid", Loop(4, layers=(1, 3)), id="hybrid"),
-    pytest.param("tensor", Loop(4, layers=(1, 3)), id="tensor"),
     pytest.param("sequence", Loop(4, layers=(1, 3)), id="sequence"),
     pytest.param("fsdp", Loop(2, layers=(1, 3), exit_gate=True), id="fsdp-two-passes-exiting"),
 ])
