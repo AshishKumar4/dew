@@ -2169,13 +2169,19 @@ def cutlass_built() -> dict[str, str | None]:
     """The generation of the installed dew_cutlass's kernels each CUDA GPU Dew names runs, as the wheel
     dispatches on its compute capability (`dew_cutlass.architecture`, the one statement of it), None for
     one it runs none on or where the wheel is not installed: what CUTLASS's eligibility reads
-    (`grouped_cutlass.cutlass_built_for`). A call's route reads the wheel's presence and its build, so a
+    (`cutlass_build`). A call's route reads the wheel's presence and its build, so a
     program lowered without it, or with another build, is another program, which no executable kept for the
     first is handed for (training.md §6)."""
     import importlib.util
 
     spec = importlib.util.find_spec('dew_cutlass')
     return _cutlass_built_by(None if spec is None else spec.origin)
+
+
+def cutlass_build(target: GpuTarget) -> str | None:
+    """The generation of the installed dew_cutlass's kernels `target` runs (`cutlass_built`'s), None where it
+    runs none or the wheel is not installed: what CUTLASS's eligibility and tile read."""
+    return cutlass_built().get(target.generation)
 
 
 @functools.cache

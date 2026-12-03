@@ -1414,3 +1414,23 @@ def test_each_norm_and_swiglu_launch_states_its_outputs_dimensions():
     for stated in returning:
         assert stated is not None, "a norm/swiglu launch returning arrays states no output_dims"
         assert all(dims is not None and bool(dims[0]) for dims in stated), stated
+
+
+def test_a_launch_body_is_staged_within_compile_time_evaluation():
+    """Row 15220: a launch's body (`launches.pallas_call`) reading its grid's place (`pl.program_id`, a
+    primitive of no inputs and no eager rule) traces within compile-time evaluation
+    (`jax.ensure_compile_time_eval`, as a host's evaluation encloses a model's load, `programs.on_host`),
+    where folded eagerly it raised (GLiDE-9B's load certifying its RMSNorm on a GH200)."""
+    from jax.experimental import pallas as pl
+
+    from dew.nn.kernels import launches
+
+    def body(x_ref, y_ref):
+        y_ref[...] = x_ref[...] + pl.program_id(0).astype(x_ref.dtype)
+
+    block = pl.BlockSpec((1, 8, 128), lambda i: (i, 0, 0))
+    call = launches.pallas_call(body, name="placed_rows", grid=(2,), in_specs=[block], out_specs=block,
+                                out_shape=jax.ShapeDtypeStruct((2, 8, 128), jnp.float32), interpret=True)
+    with jax.ensure_compile_time_eval():
+        placed = call(jnp.zeros((2, 8, 128), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(placed)[:, 0, 0], [0.0, 1.0])
