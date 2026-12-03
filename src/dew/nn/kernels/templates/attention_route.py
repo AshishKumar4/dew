@@ -37,6 +37,7 @@ from dew.nn.kernels.templates.attention import (
     Split,
     floating_params,
     on_gpu,
+    output_hooked,
     prescaled,
     prologued,
     prologues_taken,
@@ -44,7 +45,7 @@ from dew.nn.kernels.templates.attention import (
     takes_output_residuals,
     walked_initial,
 )
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import configured_precision, float32_einsum, two_product
 
 if TYPE_CHECKING:
@@ -81,8 +82,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     Each query reads the keys its `spans` leave it, under the score hooks and initial state of `hooks`. The
     arithmetic is the template's (`templates/attention.py`'s `reference`), and the result is differentiable in
     the query, key and value and in the hooks' parameters and state. `scale` is a Python float, `D ** -0.5` by
-    default. An output hook is refused: a differentiated call applies `output_mod` to the output past the
-    kernel, where its own derivative runs, so the caller applies it.
+    default. An output hook (`Hooks.output`, a gate's) is applied to the call's output past its kernels, its
+    derivative JAX's through it into the attention's cotangent and its sides'.
 
     `natural` and `accurate` name its form, each where None the one the run's numerics name
     (`generation.numerics().forms`, `FORMS`; 'accurate' takes both), else the default's.
@@ -96,8 +97,10 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
     if hooks.output.fn is not None:
-        raise ValueError("the attention route takes score hooks and the initial state; its backward takes "
-                         "the output before an output hook, so the caller applies `output_mod` to the result")
+        out = attend(query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK), scale=scale,
+                     natural=natural, accurate=accurate, operand_dtypes=operand_dtypes, in_key=in_key)
+        laid = out.transpose(0, 2, 1, 3)  # `output_hooked`'s `[B, H, Q, Dv]`
+        return output_hooked(laid, hooks.output.fn, hooks.output.sides).transpose(0, 2, 1, 3)
     narrowed = None
     if operand_dtypes is not None:
         key_dtype, value_dtype = operand_dtypes
