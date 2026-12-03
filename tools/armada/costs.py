@@ -4,9 +4,13 @@ paid once a task, and each unit it draws after, as its map tasks' own records sa
 a site's mark (`Mark`) and the map tasks its units are cut into by that cost (`cut_draws`). The standard
 library alone, loaded by ci.py by its path."""
 
+import collections
 import dataclasses
+import json
+import re
 import statistics
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import NotRequired, TypedDict
 
 SITE_COSTS = ("setup", "unit", "weighed_unit")
@@ -24,9 +28,10 @@ def costed(task: str, word: str) -> str:
 
 
 SITE_TARGETS = 2
-"""How many of the plan's targets (a row's seconds, .armada.json's) a site's map task of its declared cut may
-take before the plan cuts it finer (ci.py's `cut_draws`). Every map task pays its site's setup again, so cut
-down to one target, sites declared at 8 to 64 draws a task ran as 640 tasks of one or two draws: of the
+"""How many of the plan's targets (a row's seconds, .armada.json's) a site's map task may take by its measured
+cost, the seconds of the CPU class most of its tasks ran on, and one drawing past its mark's declared count on
+the slowest class serving them (ci.py's `cut_draws`, `slowest`). Every map task pays its site's setup again,
+so cut down to one target, sites declared at 8 to 64 draws a task ran as 640 tasks of one or two draws: of the
 suite's 167 check-1 task-hours 56 were their setups (2026-11-12, the run at ac69e5e9ede; by the 115 sites'
 recorded costs, 11,436 map tasks and 483 h cut to one target, 4,647 and 327 h to four). A site's chain is its
 longest map task and then its judge, which a train waits for: at four targets, 480 s of draws and a judge of
@@ -52,6 +57,10 @@ class Cost:
     spans: tuple[tuple[int, int, float], ...] = ()
     """Each measured span's own seconds a unit (`timed`'s `span_word`), its start and stop: a site's units
     need not cost alike (row 8611: a rung walk's first three places took 192 s, the rest 54 to 83 s)."""
+    told: bool = True
+    """Whether a task of two units or more measured its unit's seconds (`recorded`, `fitted`): a task of one
+    has no later draw, so what its first draw paid once (traces, lowerings, kernels' certification) reads
+    as its unit's, and a cut by it is its mark's declared cut, neither finer nor coarser (`cut`)."""
 
     def unit_at(self, index: int) -> float:
         """Unit `index`'s seconds: its measured span's, else every span's median (`unit`)."""
@@ -61,24 +70,38 @@ class Cost:
         """A task's seconds drawing units `start` to `stop`."""
         return self.setup + sum(self.unit_at(index) for index in range(start, stop))
 
-    def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1) -> list[tuple[int, int]]:
-        """Units `first` to `stop` in tasks of at most `declared` and at least `least` each (the last may be
-        less), each as many as fit within `most` seconds by each unit's own seconds (`unit_at`), so a heavy
-        span is a task alone and light ones merge; where its setup alone fills them, the declared cut, as
-        every finer task pays the setup again. A unit of a span measured past `most` is a task alone: its
-        span's rate is its units' mean, which a heavy unit beside light ones hides, so a cut that moved one
-        of them into a neighbour's task could swing back and forth past `most` run after run; alone, each is
-        measured by itself next."""
-        if self.setup >= most:
+    def cut(self, first: int, stop: int, declared: int, most: float, least: int = 1, pace: float = 1.0
+            ) -> list[tuple[int, int]]:
+        """Units `first` to `stop` in tasks of at least `least` each (the last may be less), each as many as
+        fit within `most` seconds by each unit's own seconds (`unit_at`), so a heavy span is a task alone and
+        light ones merge; past its mark's `declared` count, as many as fit `most` on the slowest CPU class
+        serving the tasks, which takes `pace` times the measured seconds (`slowest`), so a task drawn past
+        its declared count lengthens no site's chain wherever it lands (train 1598: 158 sites' tasks held a
+        fraction of what fit, recurrence_chunk's 4 seeds of 68, each paying its setup again; cut so, check
+        1's draws took 8.2 fewer task-hours of 34.9 by its records, and on its tasks' own placements no
+        site's chain grew, where filled by the common class's seconds alone chains of 843 to 1,033 s passed
+        its 671 s). Where its setup alone fills `most`, the declared cut, as a finer task pays the setup
+        again and a coarser one passes `most`; and where no task of two units or more measured a unit
+        (`told`), the declared cut too: a cut of one unit a task measures no later draw, its first draw's
+        once-paid seconds read as its unit's, and stays there (train 1598: test_attention_mosaic's hook
+        site, declared 8 seeds a task, ran 128 tasks of one, 8.8 of check 1's 38 task-hours; one seed a task
+        took 493 s, eight 515 s). A unit of a span measured past `most` is a task alone: its span's rate is
+        its units' mean, which a heavy unit beside light ones hides, so a cut that moved one of them into a
+        neighbour's task could swing back and forth past `most` run after run; alone, each is measured by
+        itself next. A span whose two units fit `most` beside the setup holds no unit that heavy: past it
+        only for its count, it is cut by its rate, never to units alone, which measure no later draw and
+        would be cut at the declared again, swinging between the two."""
+        if self.setup >= most or not self.told:
             return evenly(first, stop, declared)
-        alone = {index for start, stop_, rate in self.spans if self.setup + rate * (stop_ - start) > most
-                 for index in range(start, stop_)}
+        # A span past `most` whose two units do not fit beside the setup either (`min` of its count and two).
+        alone = {index for start, stop_, rate in self.spans
+                 if self.setup + rate * min(stop_ - start, 2) > most for index in range(start, stop_)}
         spans, start = [], first
         while start < stop:
             end = start + 1
-            while end < stop and end - start < declared and (
-                    end - start < least or (self.seconds(start, end + 1) <= most
-                                            and not {start, end} & alone)):
+            while end < stop and (end - start < least or (
+                    self.seconds(start, end + 1) <= (most if end - start < declared else most / pace)
+                    and not {start, end} & alone)):
                 end += 1
             spans.append((start, end))
             start = end
@@ -101,7 +124,8 @@ def recorded(task: str, costs: Mapping[str, float], *, weighed: bool) -> Cost | 
     prefix = costed(task, span_word(0, 0, weighed=weighed)).removesuffix("0-0")
     spans = tuple(sorted((int(start), int(stop), rate) for key, rate in costs.items()
                          if key.startswith(prefix) for start, _, stop in [key[len(prefix):].partition("-")]))
-    return None if setup is None or unit is None else Cost(setup, unit, spans)
+    told = not spans or any(stop - start >= 2 for start, stop, _ in spans)
+    return None if setup is None or unit is None else Cost(setup, unit, spans, told)
 
 
 def fitted(timed: Sequence[tuple[int, float]]) -> Cost | None:
@@ -113,7 +137,7 @@ def fitted(timed: Sequence[tuple[int, float]]) -> Cost | None:
         return None
     sizes, seconds = [count for count, _ in timed], [taken for _, taken in timed]
     if len(set(sizes)) < 2:
-        return Cost(0.0, sum(seconds) / sum(sizes))
+        return Cost(0.0, sum(seconds) / sum(sizes), told=sizes[0] >= 2)
     unit, setup = statistics.linear_regression(sizes, seconds)
     if unit < 0:
         return Cost(statistics.fmean(seconds), 0.0)
@@ -127,7 +151,8 @@ class Drawn(TypedDict):
     (`task_start` to `task_stop`), the seconds from its process's start to its draws (`before`) and its draws'
     (`draws`); and, where its record says them, what its draws paid once: its first draw's seconds (`first`),
     the backend compiles JAX reported within that draw (`compiled`), and its weighed check's weighing
-    (`weighing`). A record written before these were kept holds none, and is read as its draws alone."""
+    (`weighing`); and the CPU class its task ran on (`host`, tools/armada/host.py's `cpu_class`). A record
+    written before these were kept holds none, and is read as its draws alone."""
 
     task_start: int
     task_stop: int
@@ -136,6 +161,7 @@ class Drawn(TypedDict):
     first: NotRequired[float]
     compiled: NotRequired[float]
     weighing: NotRequired[float]
+    host: NotRequired[str]
 
 
 def _once(records: Sequence[Drawn], units: int) -> float:
@@ -166,15 +192,16 @@ def timed(task: str, records: Sequence[Drawn], units: int) -> dict[str, float]:
     end, its imports, collection and every compile, a layout's between two labels' draws among them; and
     what its draws paid once, `_once`: a jit compiles at its first call, inside a site's first draw, which
     read as a draw's made each finer task pay it again, row 5492) and the rest of its labels' draws over
-    its units; each the median of its tasks, those past `units` (its weighed check's) apart; and each span's
-    own seconds a unit (`span_word`), which the plan cuts by unit (`Cost.cut`). Nothing where no record is
-    given."""
+    its units; each the median of its tasks, those past `units` (its weighed check's) apart; each span's
+    own seconds a unit (`span_word`), which the plan cuts by unit (`Cost.cut`); and the seconds its tasks of
+    each count of units took on each CPU class their records name (`took_word`), which the plan reads each
+    class's pace by (`slowest`). Nothing where no record is given."""
     spans: dict[tuple[int, int], list[Drawn]] = {}
     for record in records:
         spans.setdefault((record["task_start"], record["task_stop"]), []).append(record)
     if not spans:
         return {}
-    setups, rates, own = [], {False: [], True: []}, {}
+    setups, rates, own, took = [], {False: [], True: []}, {}, {}
     for (start, stop), held in spans.items():
         end, draws = max(record["before"] + record["draws"] for record in held), sum(
             record["draws"] for record in held)
@@ -182,11 +209,85 @@ def timed(task: str, records: Sequence[Drawn], units: int) -> dict[str, float]:
         setups.append(end - draws + once)
         rates[start >= units].append((draws - once) / (stop - start))
         own[costed(task, span_word(start, stop, weighed=start >= units))] = (draws - once) / (stop - start)
-    found = {costed(task, "setup"): statistics.median(setups), **own}
+        # A task's labels ran in its one process, on its one host.
+        if (host := held[0].get("host")) is not None:
+            word = costed(task, took_word(stop - start, host, weighed=start >= units))
+            took.setdefault(word, []).append(end)
+    found = {costed(task, "setup"): statistics.median(setups), **own,
+             **{word: statistics.median(ends) for word, ends in took.items()}}
     for word, weighed in (("unit", False), ("weighed_unit", True)):
         if rates[weighed]:
             found[costed(task, word)] = statistics.median(rates[weighed])
     return found
+
+
+FILES = "/armada/files"
+"""Where a task finds the small files armada gives every container of a run (armada's `{files}`), the timings
+its plan read among them (`planned`)."""
+
+
+def planned(files: Path) -> Mapping[str, float]:
+    """The file timings the run's plan read (armada's `{timings}`, its medians of the last runs) in the run's
+    small files `files` (`FILES`); none where it holds none."""
+    found = files / "timings.json"
+    return json.loads(found.read_text()).get("files", {}) if found.is_file() else {}
+
+
+def kept_told(task: str, found: Mapping[str, float], before: Mapping[str, float]) -> dict[str, float]:
+    """`found`, site task `task`'s timings of its judge's records (`timed`), with the measured rate an earlier
+    run told kept where these records tell none: for its unweighted check's units and its weighed check's
+    apart, where every task of the kind drew one unit (a heavy site cut to units alone, `Cost.cut`), each
+    span of two units or more the timings `before` hold (the plan's, armada's medians of the last runs),
+    reported again, as armada keeps only the timings a run reports. Reported so, the site's cost stays told
+    and its units stay alone, where with no span of two its cost was untold and the next plan drew its
+    declared count again, swinging between that cut and units alone (row 15204: four declared units of 150 s
+    past a 10 s setup, a 610 s task and then four tasks of one, run after run). A site no earlier run told a
+    rate of keeps its declared cut."""
+    kept = dict(found)
+    for weighed in (False, True):
+        prefix = costed(task, span_word(0, 0, weighed=weighed)).removesuffix("0-0")
+
+        def wide(timings: Mapping[str, float], prefix: str = prefix) -> dict[str, float]:
+            return {key: rate for key, rate in timings.items() if key.startswith(prefix)
+                    for start, _, stop in [key[len(prefix):].partition("-")] if int(stop) - int(start) >= 2}
+
+        drawn = [key for key in found if key.startswith(prefix)]
+        if drawn and not wide(found):
+            kept.update(wide(before))
+    return kept
+
+
+def took_word(units: int, host: str, *, weighed: bool) -> str:
+    """The word the seconds a site's map tasks of `units` units took on CPU class `host` are timed under
+    (`costed`, `timed`), its weighed check's apart from the rest's, as their units cost their own."""
+    return f"{'weighed_took' if weighed else 'took'}-{units}-{host}"
+
+
+TOOK = re.compile(r"(?P<span>.+\.(?:weighed_)?took-\d+)-(?P<host>.+)")
+"""A timing of `took_word`'s: the site's tasks of one count of units (`span`), and the class they ran on."""
+
+
+def slowest(timings: Mapping[str, float]) -> float:
+    """How many times its measured seconds a site's map task takes on the slowest CPU class that served the
+    sites' map tasks, by their judges' timings (`took_word`, armada's file timings): each class's against the
+    class that ran the most sites' tasks of a count, read off the timings and never named, whose seconds a
+    site's medians are (`timed`), a site's tasks of one count of units against the same count's there, the
+    median of those ratios its pace; 1 where no class ran slower or none beside it. A task drawing past its
+    mark's declared count fits `SITE_TARGETS` on that class (`Cost.cut`): placed there it is no longer than a
+    declared one on the common class (train 1598: the EPYC 7713s, 239 of its 5,151 tasks, took a median 1.98
+    times the 9684Xs' seconds)."""
+    spans: dict[str, dict[str, float]] = {}
+    for key, seconds in timings.items():
+        if (found := TOOK.fullmatch(key)) is not None and seconds > 0:
+            spans.setdefault(found["span"], {})[found["host"]] = seconds
+    counts = collections.Counter(host for held in spans.values() for host in held)
+    if not counts:
+        return 1.0
+    common = min(counts, key=lambda host: (-counts[host], host))
+    paces = [statistics.median(ratios) for host in counts if host != common
+             if (ratios := [held[host] / held[common] for held in spans.values()
+                            if {host, common} <= held.keys()])]
+    return max([1.0, *paces])
 
 
 MAX_INPUTS = 1000
@@ -199,11 +300,12 @@ within it (`refused_sites`)."""
 @dataclasses.dataclass(frozen=True)
 class Mark:
     """A site's mark (`session.SHARDS`): the units its map tasks together take, 0 to `units`, the most of them
-    a map task takes, the line of its test's source that holds the mark, and the units a whole run of its test
-    takes at least, over which its recorded seconds weigh one (`site_entries`): a check-1 site's declared
-    seeds, of (1 + REDRAW) times as many its map tasks draw; a `shards` test's units, every one. A check-1
-    site's weighed check (`conditioning`) draws `weighed` units more, `units` to `units + weighed`, at most
-    `weighed_per_task` a map task: its draws cost their own, apart from the unweighted check's."""
+    a map task takes until a task of two or more measures a unit's seconds (`per_task`, `Cost.told`), the line
+    of its test's source that holds the mark, and the units a whole run of its test takes at least, over which
+    its recorded seconds weigh one (`site_entries`): a check-1 site's declared seeds, of (1 + REDRAW) times as
+    many its map tasks draw; a `shards` test's units, every one. A check-1 site's weighed check
+    (`conditioning`) draws `weighed` units more, `units` to `units + weighed`, at most `weighed_per_task` a
+    map task: its draws cost their own, apart from the unweighted check's."""
 
     units: int
     per_task: int
@@ -235,11 +337,13 @@ def draws_of(mark: Mark, per_task: int | None = None, weighed_per_task: int | No
     return spans + [(start, min(start + weighed, end)) for start in range(mark.units, end, weighed)]
 
 
-def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float) -> list[tuple[int, int]]:
-    """The spans of a site's map tasks (`draws_of`'s stages): its declared per_task each, a ceiling, or fewer
-    where its measured cost (`site_rate`, the unweighted check's and the weighed check's apart, `rates` by
-    whether weighed) puts a task past `SITE_TARGETS` of `target`: as many units as fit past its setup
-    by each unit's own measured seconds (`Cost.cut`), at least one, so no map task is the run's longest for
+def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace: float = 1.0
+              ) -> list[tuple[int, int]]:
+    """The spans of a site's map tasks (`draws_of`'s stages): its declared per_task each until its measured
+    cost (`site_rate`, the unweighted check's and the weighed check's apart, `rates` by whether weighed) is
+    told, then as many units as fit `SITE_TARGETS` of `target` past its setup by each unit's own measured
+    seconds (`Cost.cut`), at least one, more or fewer than declared, those past it fitting on the slowest
+    class serving the tasks, `pace` times slower (`slowest`), so no map task is the run's longest for
     its mark's cut (row 4376: a 64-seed shard ran 966 s where every other group took 256 s or less), a heavy
     span is a task alone and light ones merge (row 8611: a rung walk's first three places took 192 s and the
     rest 54 to 83 s, and a cut at their median rate was capped by hand), and none is cut down to one target,
@@ -255,7 +359,7 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float) -> l
         for first, stop, weighed in stages:
             declared = mark.weighed_per_task if weighed else mark.per_task
             cost = rates[weighed]
-            found += (cost.cut(first, stop, declared, most, min(least, declared)) if cost is not None
+            found += (cost.cut(first, stop, declared, most, min(least, declared), pace) if cost is not None
                       else evenly(first, stop, declared))
         return found
 
