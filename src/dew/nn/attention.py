@@ -1252,7 +1252,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
                                  key_valid=None, key_runs=None, places=None, query_slots=None,
                                  scale_logits=False, mask_fill: float | None = None, range_safe=False,
                                  route: Route | None = None, deciding: list[Route] | None = None,
-                                 query_prologue: Hook | None = None, key_prologue: Hook | None = None):
+                                 query_prologue: Hook | None = None, key_prologue: Hook | None = None,
+                                 output_hook: Hook | None = None):
     """Attend over [B, S, H, D] queries, keys and values: [B, S, H, Dv] out.
 
     `implementation` names the kernel (`AttentionImpl`, dispatched by `attention_kernel`, whose
@@ -1313,7 +1314,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     A `value` given as `KeyColumns(width)` is the keys' leading `width` columns: the template reads it from
     the key's slot, every other path the slice.
     `query_prologue` and `key_prologue` (`template.Hooks.query`'s and `key`'s, QK-norm and RoPE) are one
-    function on every route: in the template's kernels where it can, else before the call (`_prologues_of`).
+    function on every route: in the template's kernels where it can, else before the call (`_prologues_of`);
+    `output_hook` (`template.Hooks.output`'s, a gate) on its output after it (`_output_applied`).
     """
     value, in_key = _value_of(key, value)
     shards = sequence_shards()
@@ -1358,7 +1360,14 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
                      image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                      query_slots=query_slots, dropout_rate=dropout_rate if dropping else 0.0,
                      dropout_seed=words)
-    return checkpoint_name(out, Residual.ATTENTION_OUTPUT)
+    return checkpoint_name(_output_applied(out, output_hook), Residual.ATTENTION_OUTPUT)
+
+
+def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
+    """A call's output `[B, S, H, Dv]` under its output hook (`template.output_hooked`), itself where none."""
+    if hook is None:
+        return out
+    return template.output_hooked(out.transpose(0, 2, 1, 3), hook.fn, hook.sides).transpose(0, 2, 1, 3)
 
 
 def dispatched_route(query, key, value, **call) -> Route:
