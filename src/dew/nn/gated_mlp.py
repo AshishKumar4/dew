@@ -108,7 +108,7 @@ class GatedCase:
         return _paired_launched(
             self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
             dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
-            scatter=self.scatter, layer=self.layer)
+            scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu)
 
     def wide_launched(self) -> bool:
         """Whether the GEMM template launches the wide split-epilogue product (`wide.gated_product`) and
@@ -204,7 +204,11 @@ class _RetainedPair:
         return self.rounded(first, second)[-1:]
 
 
-def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool) -> tuple[Callable, tuple]:
+def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool,
+                     unclamped_swiglu: bool) -> tuple[Callable | None, tuple]:
+    if dense and unclamped_swiglu and RECOMPUTED.get() == () and not RETAINED.get():
+        # Ordinary SwiGLU owns its gate/up pull; keep its projection labels available to outer remat.
+        return None, (dtype, dtype)
     rounded = activations.rounded_gated(hook, dtype)
     # Even a decoder with no local remat installs an empty recompute list. Only an explicit save
     # distinguishes its hidden operand from a caller's checkpoint retaining just gate and up.
@@ -216,7 +220,8 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
                      dtype: jnp.dtype, precision: PrecisionLike,
                      hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
                      group_sizes: jax.ShapeDtypeStruct | None, gather: jax.ShapeDtypeStruct | None,
-                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None) -> bool:
+                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None,
+                     unclamped_swiglu: bool) -> bool:
     """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables.
     Dense down reads the pair's formed value. Grouped admission checks the side hook as well, so a
     grouped target without the needed prologue will not enter the fused chain."""
@@ -244,7 +249,7 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
         case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
         return selection.selected(grouped_matmul.GROUPED, case).name
 
-    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=dense)
+    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=dense, unclamped_swiglu=unclamped_swiglu)
 
     def pair_name(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None, after, dtypes: tuple) -> str:
         call, product = gemm._gemm_call(
@@ -634,23 +639,27 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
     checkpoint names. `interpret_on_cpu` is GEMM's interpreter switch."""
     dtype = rows.dtype
     hook = activations.gated_hook(activation, limit)
-    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=True)
+    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=True,
+                                              unclamped_swiglu=activation == "swiglu" and limit is None)
     retained = isinstance(epilogue, _RetainedPair)
     pair = gemm.gemm(rows, kernels[0], paired=kernels[1], epilogue=Hook(epilogue), out_dtype=dtype,
                      out_dtypes=output_dtypes, named=names[:2] if retained and names is not None else (),
                      precision=precision, interpret_on_cpu=interpret_on_cpu)
     if retained:
-        (hidden,) = pair
-        hidden = checkpoint_name(hidden, Residual.GATED_PRODUCT)
-        out = gemm.gemm(hidden, kernels[2], out_dtype=dtype, precision=precision,
-                        interpret_on_cpu=interpret_on_cpu)
+        out = gemm.gemm(checkpoint_name(pair[0], Residual.GATED_PRODUCT), kernels[2], out_dtype=dtype,
+                        precision=precision, interpret_on_cpu=interpret_on_cpu)
     else:
-        gate, up, hidden = pair
+        gate, up = pair[:2]
         if names is not None:
             gate, up = checkpoint_name(gate, names[0]), checkpoint_name(up, names[1])
-        out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
-                        applied=hidden, applied_name=kept_gated_product(), out_dtype=dtype,
-                        precision=precision, interpret_on_cpu=interpret_on_cpu)
+        if epilogue is None:
+            hidden = activations.gated_product(activation)(gate, up)
+            out = gemm.gemm(hidden, kernels[2], out_dtype=dtype, precision=precision,
+                            interpret_on_cpu=interpret_on_cpu)
+        else:
+            out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
+                            applied=pair[2], applied_name=kept_gated_product(), out_dtype=dtype,
+                            precision=precision, interpret_on_cpu=interpret_on_cpu)
     return out if names is None else checkpoint_name(out, names[2])
 
 

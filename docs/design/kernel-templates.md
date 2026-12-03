@@ -897,9 +897,10 @@ On the dense paired path, a rung explicitly retaining the gated product without 
 straight to down. At Ampere's ordinary unclamped SwiGLU rung, the wide candidate uses its packed
 SwiGLU VJP on interleaved column runs and plain dense projection derivatives. For the paired producer,
 down dW reads its hidden rows and plain down dX writes their cotangent. The paired producer's
-pullback reads its saved gate and up; inference stores neither. Without that explicit request, including a
-decoder with no local remat inside an outer checkpoint, keep the formed-operand path. No existing preset saves the
-extra hidden residual. Grouped epilogues keep their row-and-column-local VJP and zero unrouted tails. A scatter
+pullback reads its saved gate and up; inference stores neither. At the ordinary unclamped rung, the paired
+producer can expose gate and up to the usual SwiGLU and plain down, preserving their checkpoint names
+and leaving the activation's saved values and pullback to SwiGLU. Rungs recomputing individual values
+keep the formed-operand path. Grouped epilogues keep their row-and-column-local VJP and zero unrouted tails. A scatter
 changes the cotangent's row order, not the kept operand's; dW still pairs them in expert order. The apart
 and wide forms mark the same down input. A recipe keeping only quantized tiles in registers takes its
 separate projections when a policy explicitly requests a materialized gated residual. The Ampere `wide`

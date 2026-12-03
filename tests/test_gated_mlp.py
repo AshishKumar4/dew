@@ -48,7 +48,8 @@ def _apart(activation, limit, *, truth: bool = False):
     for g in generations("sm80", "sm90", "sm100")
 ])
 @pytest.mark.parametrize(("activation", "limit"), ACTIVATIONS, ids=lambda value: str(value))
-def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, activation, limit):
+@pytest.mark.parametrize("retained", [False, True], ids=["ordinary", "retained"])
+def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, activation, limit, retained):
     """Both fused gated MLP forms (`fused_products` paired and Formulation (C) `wide_products`) on the
     template's launches, interpreted as `generation_name`: output and all four gradients (rows, gate, up,
     down) hold check 1 against the three products apart from float64 truth, recording mosaic routes."""
@@ -61,10 +62,10 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
 
     label = f"{form} {activation} MLP, limit {limit}, on {generation_name}"
     apart, truth = (with_gradients(_apart(activation, limit, truth=truth)) for truth in (False, True))
-    # GEMM's CPU interpreter is explicit below. The independently checked native lowering selects
-    # the packed SwiGLU kernel, which has no CUDA lowering to execute in this CPU comparison.
+    # GEMM interprets its GPU launch on CPU; the native gate runs the packed SwiGLU kernel.
+    saved = (Residual.GATED_PRODUCT,) if retained else ()
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic", swiglu="xla"),
-          generation.routes() as routes, recomputing((), retained=(Residual.GATED_PRODUCT,))):
+          generation.routes() as routes, recomputing((), retained=saved)):
         full = with_gradients(run_form)
         assert_as_exact(full, jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
         if (form, generation_name, activation, limit) == ("wide", "sm80", "swiglu", None):
@@ -810,6 +811,22 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
                     dense = kernel_launches(lowered_for(ordinary, (params, x, x), target))
                 assert sum(n for c, n in dense if c.kind == "mosaic_gpu") == 1, dense
                 assert any(c.name and "swiglu_backward" in c.name for c, _ in dense), dense
+            # A clamped activation uses both wide and down Mosaic products. A checkpoint outside the
+            # layer's choice must not retrace either forward launch against the standalone XLA rule.
+            clamped = layer.clone(swiglu_limit=7.0)
+
+            def remat_train(params, rows, dy):
+                def block(p, x):
+                    with recomputing(()):
+                        return clamped.apply(p, x)
+
+                y, pull = jax.vjp(jax.checkpoint(block), params, rows)
+                return y, pull(dy)
+
+            remat_calls = kernel_launches(lowered_for(remat_train, (params, x, x), target))
+            for width, outputs in ((depth, 2 * hidden), (hidden, depth)):
+                assert any(c.kind == "mosaic_gpu" and (TOKENS, width) in c.operands
+                           and (1, width, outputs) in c.operands for c, _ in remat_calls), remat_calls
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
         eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))
@@ -897,13 +914,14 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
 
         with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
             launches = kernel_launches(lowered_for(pullback, (params, x, x), "sm90"))
-        if rung == "retained":
-            # The paired producer exposes just the hidden rows to down. Only differentiation needs
-            # the gate and up rows, saved by the same launch rather than recomputed for their VJP.
+        if rung != "minimal":
+            # Ordinary paired output exposes just gate and up to SwiGLU. Explicitly retaining hidden
+            # instead internalizes those projections in the differentiated producer.
             paired_weights = (1, depth, hidden)
             with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"):
                 eval_launches = kernel_launches(lowered_for(fn, (params, x), "sm90"))
-            for programs, arity in ((eval_launches, 1), (launches, 3)):
+            arities = (1, 3) if rung == "retained" else (2, 2)
+            for programs, arity in zip((eval_launches, launches), arities, strict=True):
                 pair = [(call, times) for call, times in programs if call.kind == "mosaic_gpu"
                         and call.operands.count(paired_weights) == 2 and (TOKENS, depth) in call.operands
                         and any(shape == (TOKENS, hidden) for shape, _ in call.signature[1])]
