@@ -181,7 +181,7 @@ def test_a_decode_step_under_accurate_numerics_streams_on_the_template():
     from dew.nn.attention import scaled_dot_product_attention
     from dew.nn.kernels import generation
     from dew.nn.kernels.selection import KernelRefused
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     def attend(**options):
         sinks = jnp.zeros((4,), jnp.float32)

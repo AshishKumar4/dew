@@ -478,11 +478,11 @@ trace within another's is that draw's (row 12092)."""
 
 NUMERICS = _context(None)
 """The run's numerics `dew.nn.kernels.generation.run_precision` holds in this thread
-(`dew.nn.precision.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
+(`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
 run's numerics, its outputs' dtype and its ops' forms, traces again under another's."""
 
 PROJECTION_ROLE = _context(None)
-"""The role of the projections a trace is in (`dew.nn.precision.projection_role`), None outside any, keyed on
+"""The role of the projections a trace is in (`dew.nn.numerics.projection_role`), None outside any, keyed on
 as `NUMERICS` is: the run's low-precision recipe reads it as a projection traces (`recipe_role`), so a
 projection jitted under one role (an MLP's, which the recipe takes) traces again under another's (a
 router's, which it keeps)."""

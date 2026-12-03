@@ -48,7 +48,7 @@ def test_each_choice_of_a_run_is_a_subcommand_of_plain_flags():
     ranked, and each op's kernel; and `--help` renders every one."""
     from dew.config.lm import LMRunConfig
     from dew.kernels import Kernels
-    from dew.nn.precision import numerics_of
+    from dew.nn.numerics import numerics_of
     from dew.optim import AdamW, Cosine, Muon
     from dew.training import Best, Keep
 

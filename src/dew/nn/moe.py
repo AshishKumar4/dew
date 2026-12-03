@@ -71,6 +71,7 @@ from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
+from .numerics import projection_role, recipe_role
 from .precision import (
     at_least_fp32,
     capped_logits,
@@ -79,8 +80,6 @@ from .precision import (
     exact_float32,
     float32_dot_general,
     float32_einsum,
-    projection_role,
-    recipe_role,
     rounded_operand,
     softplus,
 )

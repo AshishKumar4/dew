@@ -40,7 +40,8 @@ from dew.algebra import _component_sharing, _generated, error, printed, rules
 from dew.algebra._generated import case_of
 from dew.nn import programs
 from dew.nn.kernels import generation
-from dew.nn.precision import EXACT_FLOAT32, Numerics, configured_precision
+from dew.nn.numerics import Numerics
+from dew.nn.precision import EXACT_FLOAT32, configured_precision
 
 _log = logging.getLogger(__name__)
 

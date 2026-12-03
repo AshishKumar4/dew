@@ -2300,7 +2300,7 @@ arms' order). The template trains the rated scan's bf16
 calls under either forms, its intermediates in fp32's three parts under the accurate ones, and an fp32 call
 under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the accurate ones it does
 not, by its refusal, not a cell: at the default precision the port then trains it, its products one TF32 as
-mamba_ssm's, and at a precision above it (the accurate numerics', `dew.nn.precision.ACCURATE`) the port
+mamba_ssm's, and at a precision above it (the accurate numerics', `dew.nn.numerics.ACCURATE`) the port
 declines too (`_port_precision`) and the portable math trains it at that precision. An fp16 call's
 gradient the template refuses alike (no recording holds mamba_ssm's fp16 backward against it), so the port,
 the next kernel that takes it, trains it on a GPU: a refusal's route, not a cell (row 5739)."""

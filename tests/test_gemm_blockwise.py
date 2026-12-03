@@ -465,7 +465,7 @@ def test_a_biased_recipe_projection_rounds_once_after_its_bias():
     each group's bias to its rows' fp32 sums and rounds the whole once: bitwise its unbiased fp32 product plus
     the bias, rounded to bfloat16, where a bias cancelling all but 2^-10 of each sum leaves that remainder,
     which rounding the product to bfloat16 first lost."""
-    from dew.nn.precision import FP8, projection_role
+    from dew.nn.numerics import FP8, projection_role
 
     rng = np.random.default_rng(9)
     rows = jnp.asarray(rng.normal(size=(200, 256)), jnp.float32)
@@ -868,7 +868,7 @@ def test_an_ungated_mlps_recipe_chain_is_its_two_recipe_projections_apart(rows):
     count, laid in whole 128-row blocks and the padding dropped: its value and every gradient bitwise the two
     `recipe_projection` calls apart with the activation between them in XLA (row 8547); and outside the
     recipe, None, which the two apart take."""
-    from dew.nn.precision import FP8, projection_role
+    from dew.nn.numerics import FP8, projection_role
 
     rng = np.random.default_rng(8551)
     x = jnp.asarray(rng.normal(size=(rows, 256)), jnp.bfloat16)
@@ -967,7 +967,7 @@ def _assert_gated_chain_is_apart(activation, x, gate, up, down, cotangent) -> No
     """A gated recipe chain's value and every gradient (`projections.recipe_chain`'s `gate`) bitwise its
     three `recipe_projection` calls apart with `activation` between them in XLA, each finite, under a run's
     blockwise FP8 recipe (row 12689)."""
-    from dew.nn.precision import FP8, projection_role
+    from dew.nn.numerics import FP8, projection_role
 
     def chained(x, gate, up, down):
         return projections.recipe_chain(x, up, down, activation, out_dtype=jnp.bfloat16, gate=gate)
@@ -992,7 +992,7 @@ def test_a_padded_recipe_chain_keeps_its_padding_out_of_every_gradient(activatio
     token-block scale and round the real row away) or of a nonfinite derivative there (`sqrt`): its value and
     every gradient bitwise the two recipe projections apart, the padding held out of the backward
     (`_chain_backward`'s `live`, row 12689's review)."""
-    from dew.nn.precision import FP8, projection_role
+    from dew.nn.numerics import FP8, projection_role
 
     act = {"nonzero at zero": lambda value: jnp.where(value == 0, 256.0, value / 4096),
            "nonfinite derivative at zero": jnp.sqrt}[activation]

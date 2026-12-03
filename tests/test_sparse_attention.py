@@ -135,7 +135,7 @@ def test_the_template_reads_the_selection_as_the_masked_expanded_reference():
 def test_an_accurate_sparse_decode_reads_only_its_selected_keys():
     """A padding slot and a high-valued unselected latent must not enter the accurate softmax."""
     from dew.nn.kernels.selection import KernelRefused
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     dtype = jnp.bfloat16
     query = jnp.zeros((1, 2, 2, 32), dtype)

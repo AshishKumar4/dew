@@ -77,12 +77,12 @@ def blockwise_fp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array
 
 
 def recipe_refusal(depth: int, width: int) -> selection.Refusal | None:
-    """Why the run's low-precision recipe (`dew.nn.precision.recipe_role`) does not take a `depth` x `width`
+    """Why the run's low-precision recipe (`dew.nn.numerics.recipe_role`) does not take a `depth` x `width`
     projection traced in its role, None where it takes it: the run trains in none, its role keeps the run's
     dtypes (a router's, a head's), or the widths hold no whole blocks of the recipe's. The one decision
     `recipe_projection` and a join of projections (`recipe_takes`, `dew.nn.joined.Projections.recipe`)
     read."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     if (held := recipe_role()) is None:
         return selection.Refusal("no_recipe", "the run trains in no low-precision recipe", kind="handoff")
@@ -112,7 +112,7 @@ def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bo
     cotangent blocks of 32 and 16 the input's gradient quantizes along the width), NVFP4's weight tensor scale
     the whole matrix's (`kept_columns`). False where it takes one and not the other, or a span cuts its
     blocks."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     held = recipe_role()
     whole = recipe_takes(depth, width)
@@ -130,7 +130,7 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
     NVFP4 recipe's weight tensor scale, the whole matrix's largest magnitude's (`bits.nvfp4_tensor_scale`,
     `NvFp4Block.quantized`'s), a constant of the step; none for a recipe whose scales are its blocks' alone,
     nor without `columns`."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     if columns is None:
         return matrix, {}
@@ -146,7 +146,7 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
                       out_dtype, bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
                       weight_scale: jax.Array | None = None) -> jax.Array | None:
-    """`rows @ matrix` in the run's low-precision recipe (`dew.nn.precision.recipe_role`), where the
+    """`rows @ matrix` in the run's low-precision recipe (`dew.nn.numerics.recipe_role`), where the
     projection's role takes it: a dense projection's (`matrix` `[in, out]`, every row its one group's) or
     experts' (`[groups, in, out]`, `group_sizes` counting each group's leading rows, any past their sum
     outside every group), each group's rows padded with zero rows to whole 128-row blocks, multiplied by the
@@ -158,7 +158,7 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
     (`LowPrecision.tensor_scaling`, `delayed_tensor_scale` of the run's amax history), which it requires and
     no other recipe takes (row 12721). `weight_scale`, the matrix's NVFP4 tensor scale in place of its own,
     where it is columns of a matrix the recipe scales whole (`kept_columns`); no other recipe takes one."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     held, refusal = recipe_role(), recipe_refusal(*matrix.shape[-2:])
     if held is None or refusal is not None:
@@ -231,7 +231,7 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     apart. Each product's route is its selector's (`BLOCKWISE_FP8`, `NVFP4_BLOCK_OP`). `names`, the
     checkpoint names of the gate's and the up projection's rounded products (`_chain_forward`), which a remat
     policy reads, as `GatedMLP` names them apart (row 12758)."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     held = recipe_role()
     if (held is None or rows.shape[0] == 0 or up.ndim != 2 or down.ndim != 2
@@ -639,7 +639,7 @@ class Recipe(NamedTuple):
 RECIPES = {"blockwise_fp8": Recipe(blockwise_fp8_projection, SCALE_DEPTH, generation.Choice.BLOCKWISE_FP8),
            "mxfp8": Recipe(mxfp8_projection, MX_BLOCKS.depth, generation.Choice.MXFP8),
            "nvfp4": Recipe(nvfp4_projection, NVFP4_BLOCKS.depth, generation.Choice.NVFP4_BLOCK)}
-"""The low-precision recipes a run's projections train in (`dew.nn.precision.LowPrecision.recipe`), by name:
+"""The low-precision recipes a run's projections train in (`dew.nn.numerics.LowPrecision.recipe`), by name:
 the one declaration of them, each product's sums fp32 and its gradients the recipe's own products of
 requantized operands. DeepSeek-V3's blockwise FP8, its operands E4M3 by 1 x 128 activation tiles and 128 x
 128 weight blocks under power-of-two scales; MXFP8 (OCP MX), E4M3 under a power-of-two scale every 32 of
@@ -1109,7 +1109,7 @@ def declined_recipe(depth: int, width: int) -> None:
     """The run's low-precision recipe's route for a `depth` x `width` projection it leaves (`recipe_refusal`),
     reported with its reason as `recipe_projection` reports it: what a product whose bias joins its launch's
     epilogue (`bias_hook`, past the recipe) publishes of the recipe it is not."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     held, refusal = recipe_role(), recipe_refusal(depth, width)
     if held is not None and refusal is not None:
@@ -1129,7 +1129,7 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     rows lie. `tensor_scale`, the rows' tensor scale under the run's delayed scaling, an operand of the
     product as `recipe_projection` takes it (a traced value: a scale held in no trace's key would serve a
     later scale's call the first one's program). `weight_scale`, `recipe_projection`'s (`kept_columns`)."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     # An empty product is its layer's plain dot, whatever the recipe: no quantizer takes zero work, and no
     # empty operand lays out as matrices (row 13328).

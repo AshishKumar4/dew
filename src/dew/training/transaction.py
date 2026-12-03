@@ -50,7 +50,8 @@ from dew.nn.inspection import (
 )
 from dew.nn.kernels.options import abstract_signature, owned_program, trace_context
 from dew.nn.moe import fixed_routers
-from dew.nn.precision import Numerics, at_least_fp32
+from dew.nn.numerics import Numerics
+from dew.nn.precision import at_least_fp32
 from dew.nn.programs import called, computed
 from dew.nn.protocols import UPDATE_SCOPE
 from dew.nn.sharding import constrained, rows_spec
