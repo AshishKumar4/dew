@@ -131,6 +131,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     reducing,
     refused,
     scaled_drop,
+    scopes_products,
     score_places,
     split_queries,
     streams_operands,
@@ -633,7 +634,23 @@ class MosaicForward(_Mainloop[Tiles]):
         in_place = rewalks_in_place(family, args["query"], args["value"], masked=self.masked,
                                     has_output_mod=self.output_mod is not None,
                                     in_key=self.reads_key_slot(family), target=target)
+        config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
+
+    def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: generation.GpuTarget) -> Tiles:
+        """`config` with its register family's main walk deferring its weighted values a step
+        (`attention_mosaic_deferred`, FlashAttention 3's PV under the next softmax) where its pin names
+        neither and the step's weights carried across it fit the consumers' registers: an H100's derived 64 x
+        128 at width 128 defers, faster than taking turns alone (M-NA-91: 1.26 and 1.20 FA3's time against
+        1.35 and 1.33, causal and full); its 64 x 256 at width 64 holds two weights tiles and its logits
+        beside its sums, past 240 (ptxas spilled 192 bytes), and does not."""
+        if config.ahead is not None or config.natural_form or scopes_products(family):
+            return config
+        deferring = dataclasses.replace(config, ahead=True)
+        ahead = self._ahead(ba, deferring, target)
+        registers = self.registers(ba, deferring, target=target) if ahead else None
+        fits = registers is not None and registers <= self.register_budget(config, target)
+        return deferring if fits else config
 
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> bool:
         """Its launch's (`_launch_legal`), and a fold's natural rewalk at the tiles the config names (the
