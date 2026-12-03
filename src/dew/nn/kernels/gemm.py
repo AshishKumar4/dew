@@ -33,11 +33,12 @@ accumulator only where the epilogue's VJP reads it.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -47,6 +48,8 @@ from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
+from dew import _cache
+from dew._facts import Held
 from dew.algebra import bits
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
@@ -238,6 +241,39 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                    kind=KernelGlue(), nested=not any(named), primal=primal))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside)
+
+
+_EPILOGUE_CAPABLE: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
+
+
+def _no_change(acc):
+    """The epilogue `epilogue_capable` asks a launch to take: its accumulator as it is."""
+    return acc
+
+
+def epilogue_capable(rows: jax.Array, matrix: jax.Array, *, out_dtype,
+                     precision: PrecisionLike = None) -> bool:
+    """Whether the launch `gemm(rows, matrix)` takes on the call's target accepts an epilogue (`matrix` one
+    `[depth, width]`): False where XLA's program runs it or a kernel the call names (`generation.chosen`)
+    refuses a hooked call (`selection.KernelRefused`: CUTLASS takes none), where a layer runs its product and
+    its own epilogue apart. Read reporting nothing (`generation.routes`' `alone`) at an epilogue of Dew's own
+    (`_no_change`), decided once a key of the operands' abstract values (shape, dtype, weak type,
+    placement), the output's dtype, the precision and the context a kernel is chosen in: no user's hook is
+    traced or held."""
+    from dew.algebra.fusion import DECISIONS_HELD, choice_context
+
+    def made() -> bool:
+        with generation.routes(alone=True) as found:
+            try:
+                jax.eval_shape(lambda: gemm(rows, matrix, epilogue=Hook(_no_change, ()), out_dtype=out_dtype,
+                                            precision=precision))
+            except selection.KernelRefused:
+                return False
+        return any(route.choice == generation.Choice.GROUPED_MATMUL and route.kernel != 'xla'
+                   for route in found)
+
+    key = (jax.typeof(rows), jax.typeof(matrix), jnp.dtype(out_dtype), str(precision), choice_context())
+    return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
 
 
 def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | None:
