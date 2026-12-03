@@ -382,8 +382,6 @@ class MosaicForward(_Mainloop[Tiles]):
     query_kinds: tuple[Kind, ...] = ()
     query_dtypes: tuple[str, ...] = ()
     query_widths: tuple[int, ...] = ()
-    """Each query prologue parameter's columns as a launch loads it (`padded_side`): a rotation's angles at
-    their own, a width's at the query's."""
     query_width: int = TRACED_TILE
     query_dtype: str = "float32"
     out_dtype: str | None = None
@@ -1615,10 +1613,19 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
 
     def holds(op: MosaicForward) -> bool:
         plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=(), query_widths=())
-        bound = op.bind(*args, residuals=residuals, interpret=False)
+        bound, alone = (op.bind(*args, residuals=residuals, interpret=False),
+                        plain.bind(*args[:-1], (), residuals=residuals, interpret=False))
         held = op.fits(bound, target)
-        alone = plain.fits(plain.bind(*args[:-1], (), residuals=residuals, interpret=False), target)
-        return bool(held) and held == alone and op.taken(bound) is not None
+        if not held or held != plain.fits(alone, target):
+            return False
+        try:
+            # The configs the launches take as certified, a pin's or a tuned pick's among them: one, or the
+            # prologue cost the launch the config it runs without it.
+            return op.taken(bound) == plain.taken(alone)
+        except tuning.Unpinnable:
+            # A pin the common walk takes that this walk's registers refuse (a rare walk's, which its launch
+            # leaves for its own derivation, `_fwd`): its prologue taken before the launch.
+            return False
 
     # Its scaled op's too where the call may launch it (`MosaicForward._fwd`): the prologue is the call's,
     # either branch's.

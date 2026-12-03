@@ -781,6 +781,14 @@ def _off_tile(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
     return False
 
 
+def _prologue_tile(param: Side, rows: int, width: int) -> tuple[int, ...]:
+    """A query prologue parameter's shape as a consumer's prologue reads it (`attention_mosaic_forward.
+    _prologued`): a head's scalar, a row's entries at their own columns (`Kind.OUTPUT`), else the tile's."""
+    if param.axes == Kind.HEAD:
+        return ()
+    return (rows, param.value.shape[-1]) if param.axes == Kind.OUTPUT else (rows, width)
+
+
 def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
                  differentiated: bool = False, query: tuple | None = None,
                  output: jax_core.Jaxpr | None = None) -> list[jax_core.Jaxpr]:
@@ -793,7 +801,7 @@ def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
         rows, width, dtype = query
         traced.append(jax.make_jaxpr(hooks.query.fn)(
             jax.ShapeDtypeStruct((rows, width), dtype), jax.ShapeDtypeStruct((rows, 1), jnp.int32),
-            *(jax.ShapeDtypeStruct(() if param.axes == Kind.HEAD else (rows, width), param.value.dtype)
+            *(jax.ShapeDtypeStruct(_prologue_tile(param, rows, width), param.value.dtype)
               for param in hooks.query.sides)).jaxpr)
     # A keyed launch's hook is its fingerprint (`tuning.program`), whose lowering its live call established.
     if callable(hooks.score.fn):
