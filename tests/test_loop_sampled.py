@@ -18,6 +18,7 @@ from scipy import integrate, optimize, special, stats
 from test_pass_weights import PASS_SEEDS, drawn, looped, phased_trainer
 
 from dew.batch import LOOP_PASSES
+from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.protocols import EXITS
@@ -25,7 +26,7 @@ from dew.objectives.base import Ratio, Step
 from dew.objectives.lm.objective import LMObjective
 from dew.optim import MuonClip
 from dew.training import TrainerAdvanced
-from dew.training.compiler import DrawingStep
+from dew.training.compiler import DrawingStep, StepCompiler
 from dew.training.interval import DISPATCHED_MICROBATCHES, Interval
 from dew.training.phase_passes import PhasePasses, SampledPasses
 
@@ -1117,3 +1118,22 @@ def test_a_rollout_beside_a_pass_count_drawn_per_microbatch_is_refused():
     phased_trainer(model, 0, (CAP,), advanced=TrainerAdvanced(rollout=_Drawing()))
 
 
+class _Kept(DeviceStep):
+    """A device step that hands its batch on as it is, another program's than none."""
+
+    def __call__(self, batch):
+        return batch
+
+
+def test_a_later_phase_of_a_sampled_run_planned_off_the_loop_lays_out_the_batch_its_boundary_steps():
+    """A run drawing its pass count per microbatch whose phases end in other device steps plans its later
+    phase's step off the loop over that phase's selection apart (`PhasePasses.apart`): the batch that compile
+    lays its step out over holds the microbatches' drawn counts (`LOOP_PASSES`), as the batch the boundary
+    steps does, so the program it warms is the boundary's, not the cap's static one."""
+    sampled = phased_trainer(looped(steps=CAP), 0, None, advanced=TrainerAdvanced(sampled_passes=TRAINED))
+    sampled.phase_passes.read([(), (_Kept(),)])
+    apart = sampled.phase_passes.apart(1)
+    off_loop = StepCompiler(apart.base, sampled._compiler.links(sampled.device_mesh), None, apart,
+                            sampled.fit_policy.remat)
+    batch = token_batch()
+    assert set(off_loop.counted(batch)) == set(sampled._compiler.counted(batch))

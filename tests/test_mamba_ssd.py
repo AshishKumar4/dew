@@ -400,24 +400,55 @@ def test_the_templates_ssd_training_at_the_4bs_widths_is_as_exact_as_the_ports(r
                         truth_fn=jax.jit(truth))
 
 
-def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_the_fused_score():
-    """A readout apart from its token's own write (`apart`, Mamba-3's) on the fused Lightning score gradient's
-    tiles, which keep the scores' diagonal: a write at token 0 and token 64, each a unit key and value, read
-    at 64 by a unit query, reads the first alone, so the query's gradient there is 1 and the token's own
-    key's 0, as the readout reads it, where a kept diagonal makes them 2 and 1 (row 15195)."""
+def test_the_grouped_ssd_read_is_the_default_of_its_timed_form_alone():
+    """GH200 30B's grouped dB/dC read (`template._rate_schedule`) is the default of the form its timing
+    qualified alone: 128-token chunks, a skip and a bf16 output on a GH200 (row 15308); each neighbour, a
+    64-token chunk, no skip, an fp32 output or an A100, keeps entered alone."""
+    import types
+
+    from dew.nn.kernels.templates.recurrence import template
+
+    shape = jax.ShapeDtypeStruct
+    q = shape((1, 4096, 8, 128), jnp.bfloat16)
+    v = shape((1, 4096, 64, 64), jnp.bfloat16)
+    g = shape((1, 4096, 64), jnp.float32)
+    gh200, a100 = (types.SimpleNamespace(device_kind=kind)
+                   for kind in ('NVIDIA GH200 480GB', 'NVIDIA A100-SXM4-40GB'))
+
+    def schedule(target, chunk=128, skip=True, wide=False):
+        bound = template.MOSAIC.bind(q, q, v, g, g, None, None, delta=False, rounded=True, scale=1.0,
+                                     skip=shape((64,), jnp.float32) if skip else None, wide=wide)
+        return template._rate_schedule(bound, target, training=True, chunk=chunk)
+
+    assert schedule(gh200) == ('entered', True)
+    for neighbour in (schedule(gh200, chunk=64), schedule(gh200, skip=False), schedule(gh200, wide=True),
+                      schedule(a100)):
+        assert neighbour == ('entered', False), neighbour
+
+
+@pytest.mark.parametrize('form', ['grouped-dB-dC', 'fused-score'])
+def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_a_measured_read(form):
+    """A readout apart from its token's own write (`apart`, Mamba-3's) on the reads its measured cells take,
+    the grouped SSD dB/dC and the fused Lightning score gradient, both of which keep the scores' diagonal: a
+    write at token 0 and token 64, each a unit key and value, read at 64 by a unit query, reads the first
+    alone, so the query's gradient there is 1 and the token's own key's 0, as the readout reads it, where a
+    kept diagonal makes them 2 and 1 (row 15195)."""
     from dew.nn.kernels.templates.recurrence import mainloop, template
 
+    grouped = form == 'grouped-dB-dC'
+    heads = 2 if grouped else 1
     x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
     k = x.at[0, (0, 64), 0, 0].set(1.)
-    v = x.at[0, (0, 64), 0, 0].set(1.)
+    v = jnp.repeat(x.at[0, (0, 64), 0, 0].set(1.), heads, axis=2)
     q = x.at[0, 64, 0, 0].set(1.)
     beta = jnp.ones(v.shape[:-1], jnp.float32)
     g = jnp.zeros_like(beta)
-    tiles = mainloop.Tiles(16, 1, chunk=64, local_scores=True)
+    tiles = (mainloop.Tiles(16, 1, chunk=64, rate_boundary='entered', grouped_read=True) if grouped
+             else mainloop.Tiles(16, 1, chunk=64, local_scores=True))
 
     def read(q, k):
         out = template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1., apart=1,
-                                   tiles=tiles, decayed=False, unit_write=True)[0]
+                                   tiles=tiles, decayed=grouped, unit_write=not grouped)[0]
         return out[0, 64, 0, 0].astype(jnp.float32)
 
     with on_route('sm80'):
@@ -427,7 +458,8 @@ def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_the_fuse
     np.testing.assert_array_equal(dk[0, (0, 64), 0, 0], [1., 0.])
 
 
-def test_entered_only_ssd_keeps_the_low_state_limb_for_dA():
+@pytest.mark.parametrize('grouped', [False, True], ids=['local', 'grouped-dB-dC'])
+def test_entered_only_ssd_keeps_the_low_state_limb_for_dA(grouped):
     """A BF16-midpoint checkpoint has a distinguishable rate derivative in its next chunk."""
     from test_recurrence_chunk import on_route
 
@@ -435,11 +467,12 @@ def test_entered_only_ssd_keeps_the_low_state_limb_for_dA():
 
     x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
     k = x.at[0, 0, 0, 0].set(1.).at[0, 1, 0, 0].set(2. ** -8)
-    v = x.at[0, :2, 0, 0].set(1.)
+    v = jnp.repeat(x.at[0, :2, 0, 0].set(1.), 2, axis=2)
     q = x.at[0, 64, 0, 0].set(1.)
-    beta = jnp.ones(x.shape[:-1], jnp.float32)
+    beta = jnp.ones(v.shape[:-1], jnp.float32)
     def read(mode, g):
-        tiles = mainloop.Tiles(16, 1, chunk=64, rate_boundary=mode)
+        tiles = mainloop.Tiles(16, 1, chunk=64, rate_boundary=mode,
+                               grouped_read=grouped and mode == 'entered')
         return template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1.,
                                     tiles=tiles)[0][0, 64, 0, 0].astype(jnp.float32)
 

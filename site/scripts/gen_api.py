@@ -62,7 +62,7 @@ DEW_GROUPS: list[tuple[str, list[str]]] = [
                     "dew.objectives.rl.scheduler", "dew.rl.sandbox", "dew.interop.gateway",
                     "dew.interop.harness", "dew.interop.harbor", "dew.interop.openenv"]),
     ("Data", ["dew.data", "dew.data.presets", "dew.data.pipeline", "dew.data.holdout", "dew.data.compile",
-              "dew.data.dataset", "dew.data.plan", "dew.data.mixing", "dew.data.cache",
+              "dew.data.dataset", "dew.data.ramp", "dew.data.plan", "dew.data.mixing", "dew.data.cache",
               "dew.data.storage", "dew.data.sinks",
               "dew.data.sources", "dew.data.sources.base", "dew.data.sources.files", "dew.data.sources.memory",
               "dew.data.sources.hub", "dew.data.sources.tfds", "dew.data.sources.pytorch", "dew.data.sources.hf",
