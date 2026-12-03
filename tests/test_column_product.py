@@ -83,7 +83,9 @@ def _recipe_call(recipe: str, scaling: str = "current"):
     with run_precision(numerics), projection_role("mixer"):
         variables = layer.init(jax.random.key(0), rows)
     kernel = np.random.default_rng(15049).integers(-3, 4, size=(128, 384)).astype(np.float32)
-    variables = {**variables, "params": {"kernel": jnp.asarray(kernel)}}
+    # Its parameters and its histories, no record its init sowed.
+    variables = {**{name: held for name, held in variables.items() if name != NVFP4_AMAX},
+                 "params": {"kernel": jnp.asarray(kernel)}}
     return numerics, layer, variables, rows
 
 
