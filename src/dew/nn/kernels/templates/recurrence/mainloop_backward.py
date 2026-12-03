@@ -506,7 +506,8 @@ def _reverse_sums(call: Call) -> int:
         return 0
     return (call.width // call.block) * (len(product.terms(keyed.parts, held.parts))
                                          + len(product.terms(keyed.parts, read.parts))
-                                         + _coarse_reads(call))
+                                         # The coarse read's: a query part's each (`_coarse_read_issue`).
+                                         + len(product.terms(keyed.parts, 1)) * _coarse_reads(call))
 
 
 def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
