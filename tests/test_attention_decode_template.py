@@ -620,14 +620,14 @@ def test_a_resumed_decode_state_is_no_walks_initial_state():
     held read four keys of value two as one quarter of their output."""
     import functools
 
-    from dew.nn.kernels.templates import attention_mosaic, attention_route, attention_triton
+    from dew.nn.kernels.templates import attention_mosaic_certified, attention_route, attention_triton
 
     query = jnp.zeros((1, 4, 2, 64), jnp.float32)
     key = value = jnp.zeros((1, 4, 2, 64), jnp.float32)
     spans = template.spans(4, 4, 1)
     state = template.Initial(jnp.zeros((1, 2, 4)), jnp.full((1, 2, 4), 4.0), jnp.full((1, 2, 4, 64), 2.0),
                              normalized=True)
-    walks = (attention_route.attend, template.reference, attention_mosaic.certified,
+    walks = (attention_route.attend, template.reference, attention_mosaic_certified.certified,
              functools.partial(attention_triton.unfitted, certified=True))
     with generation.assumed("sm90"):
         for walk in walks:

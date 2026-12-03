@@ -282,8 +282,7 @@ def test_a_hybrid_stack_decodes_as_it_scores_in_parallel(rng):
     tokens and eight single-token steps, every layer's state riding the
     flax cache collection (the delta net's recurrent memory and conv tail,
     the attention's KV cache), every argmax equal to the same twelve tokens
-    scored at once, and on par with them over drawn weights and tokens
-    (check 1, `test_a_hybrid_stack_decodes_on_par_with_its_parallel_scores`).
+    scored at once.
     Each call is one compiled program, the decode's prefill and step the ones
     its check reads (`decode_steps`), where run op by op they took a minute
     of the test (ledger 3774)."""
