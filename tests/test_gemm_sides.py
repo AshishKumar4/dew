@@ -324,19 +324,6 @@ def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
     np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(want, np.float64))
 
 
-@pytest.mark.parametrize(("kernel", "taken"), [("cutlass", False), ("xla", False), ("mosaic", True)])
-def test_a_hooked_forward_is_taken_only_where_a_launch_takes_its_epilogue(kernel, taken):
-    """`gemm.takes_epilogue` answers, without raising or reporting, whether a launch takes a bias epilogue's
-    forward: CUTLASS named on an A100 refuses the epilogue and XLA's program takes no launch (False), the
-    template's launch named takes it (True)."""
-    rows = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
-    matrix = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
-    epilogue = Hook(_bias_added, (Side(jnp.zeros((1, 512), jnp.bfloat16), (None, 'columns')),))
-    with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
-        assert gemm.takes_epilogue(rows, matrix, epilogue, out_dtype=jnp.bfloat16) is taken
-    assert not found
-
-
 def test_a_side_the_epilogue_reduces_keeps_its_own_gradient():
     """A `[1, width]` side the epilogue sums over its singleton rows (`acc + b.sum(axis=0)`), not a bias it
     only broadcasts: its gradient its own program's, each column the sum of its rows' cotangents once (2
@@ -399,3 +386,48 @@ def test_a_hook_with_a_custom_derivative_differentiates_in_reverse_mode():
 
     (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
     np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 4.0, np.float32))
+
+
+@jax.custom_jvp
+def _tripled(acc):
+    return 3 * acc
+
+
+@_tripled.defjvp
+def _tripled_jvp(primals, tangents):
+    (acc,), (d_acc,) = primals, tangents
+    return 3 * acc, 3 * d_acc
+
+
+def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_both_paths():
+    """An epilogue applying a function of its own derivative (`jax.custom_jvp`) to its accumulator and adding
+    a side apart: every gradient, the rows', the matrix's (through the accumulator's path) and the side's
+    (through its own), JAX's of the plain program exactly over small integers (row 15227)."""
+    draw = np.random.default_rng(43)
+    x = jnp.asarray(draw.integers(-3, 4, (64, 32)), jnp.float32)
+    w = jnp.asarray(draw.integers(-3, 4, (32, 16)), jnp.float32)
+    bias = jnp.asarray(draw.integers(-3, 4, (1, 16)), jnp.float32)
+    dy = jnp.asarray(draw.integers(-3, 4, (64, 16)), jnp.float32)
+
+    def hooked(x, w, bias):
+        epilogue = Hook(lambda acc, b: _tripled(acc) + b, (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    def plain(x, w, bias):
+        return 3 * (x @ w) + bias
+
+    got = jax.vjp(hooked, x, w, bias)[1](dy)
+    want = jax.vjp(plain, x, w, bias)[1](dy)
+    for each, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(expected))
+
+
+@pytest.mark.parametrize(("kernel", "capable"), [("cutlass", False), ("xla", False), ("mosaic", True)])
+def test_epilogue_capable_answers_whether_the_selected_launch_takes_an_epilogue(kernel, capable):
+    """`gemm.epilogue_capable` answers, reporting nothing, whether the launch a bare product takes accepts
+    an epilogue: CUTLASS named on an A100 takes none, XLA's program is no launch, the template named does."""
+    rows = jnp.zeros((ROWS, DEPTH), jnp.bfloat16)
+    matrix = jnp.zeros((DEPTH, WIDTH), jnp.bfloat16)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
+        assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16) is capable
+    assert not found

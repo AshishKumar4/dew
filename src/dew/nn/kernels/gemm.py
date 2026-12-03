@@ -243,53 +243,37 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                           scatter, _held_applied(applied, retained), beside)
 
 
-_EPILOGUE_DECISIONS: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
+_EPILOGUE_CAPABLE: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
 
 
-def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct,
-                   epilogue: Hook, *, out_dtype, precision: PrecisionLike = None) -> bool:
-    """Whether a launch takes `gemm(rows, matrix, epilogue=epilogue)`'s forward on the call's target, as
-    `gemm` selects it (`matrix` one `[depth, width]`): False where XLA's program runs it or a kernel the
-    call names (`generation.chosen`) refuses the hooked call (`selection.KernelRefused`: CUTLASS takes no
-    epilogue), where the caller runs the bare product and its epilogue apart. Read reporting nothing
-    (`generation.routes`' `alone`), decided once a key (`_cache.holding`, as `projections.launched`): the
-    operands' shapes and dtypes, the epilogue's function and its sides' shapes, dtypes and axes, and the
-    context a kernel is chosen in, so a layer's projections ask once for every layer of a model when their
-    epilogue's function is one."""
+def _no_change(acc):
+    """The epilogue `epilogue_capable` asks a launch to take: its accumulator as it is."""
+    return acc
+
+
+def epilogue_capable(rows: jax.Array, matrix: jax.Array, *, out_dtype,
+                     precision: PrecisionLike = None) -> bool:
+    """Whether the launch `gemm(rows, matrix)` takes on the call's target accepts an epilogue (`matrix` one
+    `[depth, width]`): False where XLA's program runs it or a kernel the call names (`generation.chosen`)
+    refuses a hooked call (`selection.KernelRefused`: CUTLASS takes none), where a layer runs its product and
+    its own epilogue apart. Read reporting nothing (`generation.routes`' `alone`) at an epilogue of Dew's own
+    (`_no_change`), decided once a key of the operands' abstract values (shape, dtype, weak type,
+    placement), the output's dtype, the precision and the context a kernel is chosen in: no user's hook is
+    traced or held."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
-    if epilogue.fn is None:
-        raise ValueError("takes_epilogue asks of an epilogue; NO_HOOK given")
-    function = epilogue.fn
-
-    def typed(value):
-        return jax.ShapeDtypeStruct(value.shape, value.dtype)
-
-    sides = tuple(typed(side.value) for side in epilogue.sides)
-
     def made() -> bool:
-        def traced(rows, matrix, *values):
-            stated = Hook(function, tuple(dataclasses.replace(side, value=value) for side, value
-                                             in zip(epilogue.sides, values, strict=True)))
-            return gemm(rows, matrix, epilogue=stated, out_dtype=out_dtype, precision=precision)
-
         with generation.routes(alone=True) as found:
             try:
-                jax.eval_shape(traced, typed(rows), typed(matrix), *sides)
+                jax.eval_shape(lambda: gemm(rows, matrix, epilogue=Hook(_no_change, ()), out_dtype=out_dtype,
+                                            precision=precision))
             except selection.KernelRefused:
                 return False
         return any(route.choice == generation.Choice.GROUPED_MATMUL and route.kernel != 'xla'
                    for route in found)
 
-    from dew.nn.kernels import tuning
-
-    # The epilogue by what it computes at its accumulator and sides (`tuning.program`), not its function
-    # object: each layer's own closure of one function asks once.
-    acc = jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), jnp.float32)
-    key = (typed(rows), typed(matrix), jnp.dtype(out_dtype), str(precision),
-           tuning.program(function, acc, *sides), tuple(side.axes for side in epilogue.sides),
-           choice_context())
-    return _cache.holding(_EPILOGUE_DECISIONS, key, made, DECISIONS_HELD)
+    key = (jax.typeof(rows), jax.typeof(matrix), jnp.dtype(out_dtype), str(precision), choice_context())
+    return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
 
 
 def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | None:
@@ -818,17 +802,15 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1))))
         return accumulated(product, rows, columns, group_sizes, preferred_element_type=wide).astype(out_dtype)
 
-    def portable(lhs, rhs, group_sizes, prologue_arrays, tables):
-        return _portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=False)
+    portable = functools.partial(_portable, direct_bf16=False)
     from .templates.gemm import batched
 
-    scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm_t(
-        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, pa, px, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, px,
-                                                    out_dtype=out_dtype, precision=precision,
-                                                    interpret_on_cpu=interpret_on_cpu),
-        portable, dense=dense, prologue_axes=prologue_axes, interpret_on_cpu=interpret_on_cpu)
+        lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
+        lambda lf, rf, s, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, prologue_arrays,
+                                            prologue_axes, out_dtype=out_dtype, precision=precision,
+                                            interpret_on_cpu=interpret_on_cpu),
+        portable, dense=dense, interpret_on_cpu=interpret_on_cpu, hooked=prologue is not None)
     return _differentiable_gemm_t(call, portable, lhs, rhs, group_sizes, prologue_arrays, tables)
 
 
@@ -1609,12 +1591,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
         lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, ri, s, pa, px, ea, ex, *, dense: _gemm(
-            lf, ri, s, prologue, pa, px, epilogue, ea, ex, dtypes, several=several,
-            transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-            dense=dense, summed_as=summed_as, selected=selected),
-        portable, dense=dense, prologue_axes=prologue_axes, epilogue_axes=epilogue_axes,
-        interpret_on_cpu=interpret_on_cpu)
+        lambda lf, ri, s, *, dense: _gemm(
+            lf, ri, s, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays, epilogue_axes,
+            dtypes, several=several, transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
+            precision=precision, dense=dense, summed_as=summed_as, selected=selected),
+        portable, dense=dense, interpret_on_cpu=interpret_on_cpu,
+        hooked=prologue is not None or epilogue is not None, named=selected is not None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 joined, beside, chained)
 
