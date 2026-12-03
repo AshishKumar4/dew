@@ -775,6 +775,33 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 
 
+def test_a_wide_mlps_training_multiplies_its_16_bit_operands_in_16_bits():
+    """Row 1958: the wide form's training step on an sm80 (its packed pull, `_wide_packed_rule`) multiplies
+    no 16-bit operand in a wider dtype: every product of its reverse mode takes 16-bit operands, as a 16-bit
+    layer's does (`dense._widened_tangent`), where its dense pull's fp32 sum transposed into fp32 GEMMs
+    behind upcasts (an A100's 1.579 training ratio)."""
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.programs import equations
+    from dew.nn.residuals import recomputing
+
+    layer = GatedMLP(hidden_features=256, out_features=128, activation="swiglu", dtype=jnp.bfloat16)
+    rows = jnp.ones((64, 128), jnp.bfloat16)
+    params = jax.eval_shape(layer.init, jax.random.key(0), rows)
+
+    def train(params, rows):
+        y, pull = jax.vjp(layer.apply, params, rows)
+        return pull(y)
+
+    with (generation.assumed(generation.gpu_target("sm80")), generation.chosen(gated_mlp="wide"),
+          recomputing(())):
+        program = jax.make_jaxpr(train)(params, rows)
+    products = [equation for equation in equations(program.jaxpr)
+                if equation.primitive is jax.lax.dot_general_p]
+    assert products
+    for equation in products:
+        assert all(atom.aval.dtype == jnp.bfloat16 for atom in equation.invars), equation
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm90", "sm80"])
 def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
