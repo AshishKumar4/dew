@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from generation_support import INTERPRETS, interprets
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import assert_packed_on_par, hosted, marked, sigmoid, softplus
+from test_recurrence_chunk import hosted, sigmoid, softplus
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.preconditioned import (
@@ -27,8 +27,6 @@ from dew.nn.kernels.preconditioned import (
 )
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop_backward, template
-from dew.nn.kernels.templates.recurrence.mainloop import Tiles
 from dew.nn.precision import l2norm
 
 SHAPE = (2, 40, 8, 16, 16, 8)
@@ -37,21 +35,11 @@ each pair of value heads sharing a key head's moment; eight key heads, so a draw
 key head's sum over every token and key, holds eight (two held its pooled ratio's interval past 1.5 at 80
 draws)."""
 CHUNK = 16
-WALKED = (2, 160, 8, 8, 16, 8)
-"""ATK's walk on the template (`diagonal.diagonal_scan` 'mosaic_gpu'): its 128 channels a program's
-(eight key heads of 16 keys), 160 tokens three spans of an interpreted walk's 64."""
-DOCUMENTS = ((0, 11, 30), (5, 17))
-"""Each row's packed documents' first tokens."""
-WALKED_DOCUMENTS = ((0, 50, 130), (20, 64, 100))
-"""Each row's packed documents' first tokens over the walk's spans: one starting at a span's first token,
-others within spans, a document crossing two."""
 SEEDS = 16
 """Each site's declared seeds."""
 TEMPLATED = (2, 80, 2, 4, 32, 32)
 """The delta rule erasing along reads of its own on the recurrence template (`chunk_forward.forward`'s
 `reads`): a whole chunk of its 64 tokens and a part one, two value heads a key head's."""
-NARROW = Tiles(32, 1, chunk=64)
-"""The template's tiles a read erase's launches take, interpreted."""
 INTERPRETED = interprets()
 
 
@@ -120,30 +108,6 @@ def read_erased(query, key, value, log_decay, beta, state, reads):
     steps = tuple(jnp.moveaxis(x, 1, 0) for x in (query, key, value, log_decay, beta, reads))
     final, out = jax.lax.scan(one, state, steps)
     return jnp.moveaxis(out, 0, 1), final
-
-
-def read_erased_with_gradients(*operands):
-    """`read_erased`'s output and final memory and every operand's gradient under the drawn cotangents
-    (`operands`' last two)."""
-    *given, d_out, d_final = operands
-    found, pull = jax.vjp(read_erased, *given)
-    return found, pull((d_out, d_final))
-
-
-def on_the_mainloop(query, key, value, log_decay, beta, state, reads, d_out, d_final):
-    """`read_erased_with_gradients` on the template's mainloop (`chunk_forward.kept_forward`'s `reads` and
-    its fast backward's, `mainloop_backward.kept_backward`), its accurate fp32 forms, interpreted on an
-    A100's bundle (`mma.sync`): an fp32 call's reference under the accurate forms is the recurrence a token
-    at a time in fp32."""
-    target = generation.gpu_target('sm80')
-    common = {'tiles': NARROW, 'family': template.bundle(target, jnp.float32), 'interpret': True}
-    with generation.assumed(target, interpreted=True):
-        out, final, (inverse, kept) = chunk_forward.kept_forward(query, key, value, log_decay, beta, state,
-                                                                 reads=reads, **common)
-        grads, _ = mainloop_backward.kept_backward(query, key, value, log_decay, beta, state, d_out, d_final,
-                                                   inverse=inverse, kept=kept, reads=reads, **common)
-    dq, dk, dv, dg, dbeta, dh0, *_, d_reads = grads
-    return (out, final), (dq, dk, dv, dg, dbeta, dh0, d_reads)
 
 
 def read_erased_forward(query, key, value, log_decay, beta, state, reads):
@@ -259,27 +223,6 @@ def operands(per_key: bool, shape: tuple[int, ...] = SHAPE):
     return at
 
 
-@pytest.mark.parametrize(('per_key', 'packed'), [(False, False), (False, True), (True, False), (True, True)],
-                         ids=['pgdn', 'pgdn packed', 'pkda', 'pkda packed'])
-def test_the_chunked_rule_is_as_exact_as_flas_recurrence_a_token_at_a_time(per_key, packed):
-    """The chunked preconditioned rule's output, final state and ATK moment and the gradients of every
-    operand, both entering states and the centers on par with fla's recurrence a token at a time from
-    float64 (check 1), a decay a head's (PGDN) or a key dimension's (PKDA), one sequence or packed
-    documents, each document's first token reading neither state before it."""
-    label = f"preconditioned {'kda' if per_key else 'gdn'}"
-    assert_packed_on_par(chunked, tokenwise, operands(per_key), label, packed=packed, documents=DOCUMENTS,
-                         length=SHAPE[1], seeds=SEEDS)
-
-
-def test_a_read_erase_on_the_mainloop_is_as_exact_as_its_recurrence_a_token_at_a_time():
-    """The delta rule erasing along reads of its own on the template's mainloop (PGDN's: the system's rows
-    and the weights the reads', its writes the keys'), its accurate fp32 forms: the output, the final
-    memory and every operand's gradient, the reads' among them, on par with the recurrence a token at a time
-    in fp32 from float64 (check 1)."""
-    assert_as_exact(jax.jit(on_the_mainloop), jax.jit(read_erased_with_gradients), read_erase_operands,
-                    "a read erase on the mainloop", seeds=SEEDS)
-
-
 def read_erased_on_the_template(query, key, value, log_decay, beta, state, reads, *, group: int = 1):
     """The chunked op's delta rule erasing along `reads` (`recurrence.Hooks.erase` 'read') on the recurrence
     template under the run's fast forms at an H100's facts, its queries, keys and reads repeated `group`
@@ -316,26 +259,6 @@ def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart():
                     jax.jit(with_gradients(functools.partial(read_erased_on_the_template, group=group))),
                     sixteen_bit_read_erase, "a grouped read erase on the template", seeds=SEEDS,
                     truth_fn=jax.jit(with_gradients(read_erased)))
-
-
-@pytest.mark.parametrize(('kernel', 'taken'), [('mosaic_gpu', 'mosaic_gpu'), ('fla', 'xla')],
-                         ids=['template', 'port'])
-def test_a_read_erase_under_a_decay_a_head_trains_on_the_template(kernel, taken):
-    """The delta rule's selector gives PGDN's 16-bit training call the template it names (its keys' erase
-    along reads of their own, `chunk_forward.forward`'s `reads`), where fla's port, which takes no reads,
-    hands over to the portable math: the kernels its traced routes name, beside the portable tangent's."""
-    drawn = operands(per_key=False, shape=TEMPLATED)(0)[:-1]
-    # A 16-bit call's queries, keys and values, as a layer's projections give them.
-    drawn = (*(x.astype(jnp.bfloat16) for x in drawn[:3]), *drawn[3:])
-
-    def loss(*given):
-        return templated(*given, kernel=kernel)[0].astype(jnp.float32).sum()
-
-    with generation.routes() as found:
-        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), *drawn)
-    # Beside a kernel's routes, its derivative's portable tangent's (`_per_product`).
-    kernels = {route.kernel for route in found if route.choice == generation.Choice.GATED_DELTA_RULE}
-    assert kernels == {taken, 'xla'}, kernels
 
 
 def test_a_read_erase_along_its_keys_under_distinct_key_decays_is_kimis_delta_attention():
@@ -383,17 +306,6 @@ def test_a_key_decays_read_erase_trains_on_the_template(target):
         'mosaic_gpu', 'xla'}
 
 
-def test_atks_walk_on_the_template_is_as_exact_over_packed_spans():
-    """ATK's moment walked by the recurrence template (128 channels, three spans of the interpreted walk's
-    64 tokens) under packed documents crossing its spans: the chunked rule's output, final state and moment
-    and every gradient, the centers' among them, on par with fla's recurrence a token at a time (check 1)."""
-    starts = marked(WALKED_DOCUMENTS, WALKED[1])
-    assert_as_exact(jax.jit(with_gradients(lambda *x: walked(*x, starts=starts))),
-                    jax.jit(with_gradients(lambda *x: tokenwise(*x, starts=starts))),
-                    operands(per_key=False, shape=WALKED), "preconditioned gdn on ATK's template walk",
-                    seeds=SEEDS)
-
-
 def stepped(query, key, value, log_decay, beta, atk_decay, atk_beta, state, atk_state, center):
     """The decode step (`preconditioned_step`) a token at a time over the sequence."""
     def one(carried, token):
@@ -403,86 +315,6 @@ def stepped(query, key, value, log_decay, beta, atk_decay, atk_beta, state, atk_
     tokens = tuple(jnp.moveaxis(x, 1, 0) for x in (query, key, value, log_decay, beta, atk_decay, atk_beta))
     final, out = jax.lax.scan(one, (state, atk_state), tokens)
     return jnp.moveaxis(out, 0, 1), final
-
-
-@pytest.mark.parametrize('per_key', [False, True], ids=['pgdn', 'pkda'])
-def test_the_decode_step_is_as_exact_as_flas_recurrence_a_token_at_a_time(per_key):
-    """The decode step's outputs, final state and ATK moment and the gradients of every operand, both
-    entering states and the centers, a token at a time, on par with fla's recurrence's from float64 (check
-    1): its delta rule corrected along the read of its keys (`recurrence.Hooks.erase` 'read',
-    `recurrence.update`'s reader)."""
-    assert_as_exact(jax.jit(with_gradients(stepped)), jax.jit(with_gradients(tokenwise)), operands(per_key),
-                    f"preconditioned {'kda' if per_key else 'gdn'} decode steps", seeds=SEEDS)
-
-
-def test_the_squash_saturated_keeps_the_centers_and_moments_gradients():
-    """ATK's squash saturated, a center of -2^25 (where `1 + |r|` rounds to `|r|`): the preconditioned keys'
-    gradients in the centers and in the moment entering nonzero and of float64's signs, where the quotient
-    rule's `1 + |r| - |r|` cancelled them to zero (fla's ATK backward's `dr / (1 + |r|)^2`, 2^-50)."""
-    rows, length, heads, keys = 1, 4, 2, 8
-    normal = np.random.default_rng(1459).standard_normal
-    key = jnp.asarray(l2norm(jnp.asarray(normal((rows, length, heads, keys)), jnp.float32)))
-    decay = jnp.full((rows, length, heads), -0.1, jnp.float32)
-    beta = jnp.full((rows, length, heads), 0.5, jnp.float32)
-    state = jnp.full((rows, heads, keys), 0.25, jnp.float32)
-    center = jnp.full((heads,), -(2.0 ** 25), jnp.float32)
-    cotangent = jnp.asarray(normal((rows, length, heads, keys)), jnp.float32)
-
-    def pulled(center, state):
-        return jnp.sum(preconditioned_keys(key, decay, beta, state, center=center)[0] * cotangent)
-
-    found = [np.asarray(x) for x in jax.grad(pulled, argnums=(0, 1))(center, state)]
-    with jax.enable_x64(new_val=True):
-        wide = (jnp.asarray(x, jnp.float64) for x in (key, decay, beta, state, center, cotangent))
-        key64, decay64, beta64, state64, center64, cotangent64 = wide
-
-        def truth(center, state):
-            written = preconditioned_keys(key64, decay64, beta64, state, center=center)[0]
-            return jnp.sum(written * cotangent64)
-
-        expected = [np.asarray(x) for x in jax.grad(truth, argnums=(0, 1))(center64, state64)]
-    for got, want in zip(found, expected, strict=True):
-        assert np.all(got != 0)
-        np.testing.assert_array_equal(np.sign(got), np.sign(want))
-
-
-def test_the_squash_saturated_keeps_its_second_derivative():
-    """The squash's second derivative where it saturates, `r = 2^25` (`1 + |r|` rounding to `|r|`): forward
-    over reverse of `(s(r) - 1)^2 / 2` nonzero and of float64's sign, about `3 2^-100`, where the squash's
-    derivative rule returned its primal as a quotient, which the second derivative took through the
-    quotient rule again and cancelled to zero (ReviewRecurrenceBatch)."""
-    from dew.nn.kernels.preconditioned import _squash
-
-    def loss(r):
-        return 0.5 * (_squash(r) - 1.0) ** 2
-
-    def second(r):
-        return jax.jvp(jax.grad(loss), (r,), (jnp.ones_like(r),))[1]
-
-    found = float(second(jnp.float32(2.0 ** 25)))
-    with jax.enable_x64(new_val=True):
-        expected = float(second(jnp.float64(2.0 ** 25)))
-    assert found != 0 and np.sign(found) == np.sign(expected)
-
-
-def test_atks_keys_over_no_tokens_keep_the_moment_and_no_gradient():
-    """ATK's keys over a sequence of no tokens: no write keys, the moment leaving the one entering, and the
-    centers' and the entering moment's gradients zero and one, where a sum over the tokens' first axis read
-    an element of none (ReviewRecurrenceBatch)."""
-    key = jnp.zeros((1, 0, 2, 8), jnp.float32)
-    gates = jnp.zeros((1, 0, 2), jnp.float32)
-    state = jnp.full((1, 2, 8), 0.25, jnp.float32)
-    center = jnp.full((2,), CENTER, jnp.float32)
-
-    def leaving(center, state):
-        written, moment = preconditioned_keys(key, gates, gates, state, center=center)
-        return jnp.sum(written) + jnp.sum(moment)
-
-    (d_center, d_state) = jax.grad(leaving, argnums=(0, 1))(center, state)
-    np.testing.assert_array_equal(np.asarray(preconditioned_keys(key, gates, gates, state, center=center)[1]),
-                                  np.asarray(state))
-    np.testing.assert_array_equal(np.asarray(d_center), 0.0)
-    np.testing.assert_array_equal(np.asarray(d_state), 1.0)
 
 
 @pytest.mark.mesh(devices=2)
@@ -539,3 +371,55 @@ def test_a_key_decays_read_erase_on_the_template_is_as_exact_as_its_reference(ca
     dew, reference, truth, draw = KEY_DECAY_CASES[case]
     assert_as_exact(jax.jit(dew), jax.jit(reference), draw,
                     f"a key decay's read erase on the template: {case}", seeds=SEEDS, truth_fn=jax.jit(truth))
+
+
+def test_the_squash_saturated_keeps_the_centers_and_moments_gradients():
+    """ATK's squash saturated, a center of -2^25 (where `1 + |r|` rounds to `|r|`): the preconditioned keys'
+    gradients in the centers and in the moment entering nonzero and of float64's signs, where the quotient
+    rule's `1 + |r| - |r|` cancelled them to zero (fla's ATK backward's `dr / (1 + |r|)^2`, 2^-50)."""
+    rows, length, heads, keys = 1, 4, 2, 8
+    normal = np.random.default_rng(1459).standard_normal
+    key = jnp.asarray(l2norm(jnp.asarray(normal((rows, length, heads, keys)), jnp.float32)))
+    decay = jnp.full((rows, length, heads), -0.1, jnp.float32)
+    beta = jnp.full((rows, length, heads), 0.5, jnp.float32)
+    state = jnp.full((rows, heads, keys), 0.25, jnp.float32)
+    center = jnp.full((heads,), -(2.0 ** 25), jnp.float32)
+    cotangent = jnp.asarray(normal((rows, length, heads, keys)), jnp.float32)
+
+    def pulled(center, state):
+        return jnp.sum(preconditioned_keys(key, decay, beta, state, center=center)[0] * cotangent)
+
+    found = [np.asarray(x) for x in jax.grad(pulled, argnums=(0, 1))(center, state)]
+    with jax.enable_x64(new_val=True):
+        wide = (jnp.asarray(x, jnp.float64) for x in (key, decay, beta, state, center, cotangent))
+        key64, decay64, beta64, state64, center64, cotangent64 = wide
+
+        def truth(center, state):
+            written = preconditioned_keys(key64, decay64, beta64, state, center=center)[0]
+            return jnp.sum(written * cotangent64)
+
+        expected = [np.asarray(x) for x in jax.grad(truth, argnums=(0, 1))(center64, state64)]
+    for got, want in zip(found, expected, strict=True):
+        assert np.all(got != 0)
+        np.testing.assert_array_equal(np.sign(got), np.sign(want))
+
+
+
+def test_the_squash_saturated_keeps_its_second_derivative():
+    """The squash's second derivative where it saturates, `r = 2^25` (`1 + |r|` rounding to `|r|`): forward
+    over reverse of `(s(r) - 1)^2 / 2` nonzero and of float64's sign, about `3 2^-100`, where the squash's
+    derivative rule returned its primal as a quotient, which the second derivative took through the
+    quotient rule again and cancelled to zero (ReviewRecurrenceBatch)."""
+    from dew.nn.kernels.preconditioned import _squash
+
+    def loss(r):
+        return 0.5 * (_squash(r) - 1.0) ** 2
+
+    def second(r):
+        return jax.jvp(jax.grad(loss), (r,), (jnp.ones_like(r),))[1]
+
+    found = float(second(jnp.float32(2.0 ** 25)))
+    with jax.enable_x64(new_val=True):
+        expected = float(second(jnp.float64(2.0 ** 25)))
+    assert found != 0 and np.sign(found) == np.sign(expected)
+

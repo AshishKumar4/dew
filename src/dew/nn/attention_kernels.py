@@ -543,6 +543,12 @@ documents aligned to their last keys (splash's causality aligns to the first), a
 sequence axis. A call the measured ones turn down still runs when 'tpu' is named, on the pallas flash
 kernel with the call's mask, interpreted off a TPU."""
 
+VALUE_BLOCK = 64
+"""The keys a CPU's fp32 probability-value product sums apart before it joins them
+(`attention.weighted_values`), which jax.nn's xla attention takes in one dot: on a CPU it hands an fp32 call
+over more keys to the reference path (`XLA_SUPPORTS`' 'cpu_long_sums')."""
+
+
 _FITS = _Need('fits', lambda case: _dense_fits(case),
               lambda case: f"jax.nn's xla attention holds the call's scores whole, {_dense_peak(case)} bytes "
                            f"at once in a training step with its operands, past the "
@@ -573,7 +579,15 @@ XLA_SUPPORTS = (
           "a CPU under Dew's wide arithmetic (`WIDE_CPU_ARITHMETIC`) sums fp32 products in float64 "
           "(`precision.accumulated`), where jax.nn's attention sums them in fp32: its reference path keeps "
           "them, so a run under it records the products it computed (a process without the setting runs "
-          "jax.nn's kernel on a CPU as on any platform)",
+          "jax.nn's kernel on a CPU as on any platform, but over a long fp32 sum: 'cpu_long_sums')",
+          row=INHERENT, kind='handoff'),
+    _Need('cpu_long_sums', lambda case: not (generation.backend() == 'cpu' and case.dtype == np.float32
+                                             and case.keys > VALUE_BLOCK),
+          lambda case: f"a CPU's fp32 call over {case.keys} keys, more than {VALUE_BLOCK} (`VALUE_BLOCK`): "
+                       "jax.nn's attention takes its probability-value product in one fp32 dot, which "
+                       "rounded a T5 encoder's 256 keys 1.56 to 1.60 times as far from float64 as torch's "
+                       "CPU attention, which sums keys in blocks, as the reference path's product does "
+                       "(`attention.weighted_values`, row 13655)",
           row=INHERENT, kind='handoff'),
     _Need('float64', lambda case: case.dtype != np.float64,
           "jax.nn's attention takes its softmax in float32 whatever its operands' dtype "
@@ -658,10 +672,10 @@ def _dense_peak(case: AttentionCase) -> int | None:
         # The context's mesh, over whose devices a program in it compiles, each holding the call whole.
         placed = None
     elif found is None or found.interpreted:
-        placed = jax.sharding.SingleDeviceSharding(generation.placed_devices()[0])
+        placed = jax.sharding.make_single_device_sharding(generation.placed_devices()[0])
     else:
         multiprocessors = generation.gpu_target().multiprocessors
-        placed = jax.sharding.SingleDeviceSharding(
+        placed = jax.sharding.make_single_device_sharding(
             generation.compile_only_gpus(found.generation, 1, multiprocessors=multiprocessors)[0])
     return _dense_peak_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads, case.head_dim,
                           jnp.dtype(case.dtype).name, case.causal, placed, mesh, found)

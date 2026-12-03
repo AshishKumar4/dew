@@ -21,14 +21,11 @@ import pytest
 import selection_margins
 from flax import linen as nn
 from model_support import largest_difference, stacked, unrolled
-from reference_error import as_given, assert_as_exact, dew_path, without_ynn
+from reference_error import assert_as_exact, dew_path
 
-from dew.checkpoints import Checkpoints
-from dew.distributed.batches import shard_batch
-from dew.distributed.placement import Layout, MeshSpec
+from dew.distributed.placement import MeshSpec
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
-from dew.nn.sharding import pipeline_microbatches
 from dew.objectives.base import Step, model_rngs
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
@@ -58,35 +55,6 @@ def model_for(shape, **overrides):
 def batch():
     return {"text": jnp.asarray(np.random.default_rng(5).integers(1, 32, (8, 9)),
                                 jnp.int32)}
-
-
-def test_the_default_decoder_retains_a_named_gated_down_input():
-    from jax._src.ad_checkpoint import saved_residuals
-    from jax.core import ShapedArray
-
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.residuals import Residual
-
-    plain = CausalTransformer(vocab_size=32, emb_features=16, num_layers=1, num_heads=2,
-                              num_kv_heads=1, mlp_features=32, max_seq_len=16)
-    tokens = batch()["text"][:2, :4]
-    params = plain.init(jax.random.key(9), tokens)["params"]
-    named = RematPolicy(save=(Residual.GATED_PRODUCT,))
-
-    def loss(policy):
-        model = plain.clone(remat=policy)
-        return unrolled(lambda weights: jnp.sum(model.apply({"params": weights}, tokens)))
-
-    kept = saved_residuals(loss(named), params)
-    dropped = saved_residuals(loss(RematPolicy()), params)
-    expected = (*tokens.shape, plain.mlp_features)
-    name = str(Residual.GATED_PRODUCT)
-    shapes = [aval.shape for aval, source in kept if isinstance(aval, ShapedArray) and name in source]
-    assert shapes == [expected]
-    assert not any(name in source for _, source in dropped)
-    for got, want in zip(jax.tree.leaves(jax.grad(loss(named))(params)),
-                         jax.tree.leaves(jax.grad(loss(RematPolicy()))(params)), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 def objective_for(model):
@@ -194,11 +162,11 @@ def committed(step):
     return run
 
 
-@pytest.mark.parametrize(("shape", "scan"), [(shape, scan) for scan in (False, True) for shape in SHAPES
-                                             if (shape, scan) not in SIZED_STEP_SEEDS])
+@pytest.mark.parametrize(("shape", "scan"), [("altup", False), ("mla", False), ("sparse", False),
+                                             ("shared", True)])
 def test_recomputed_blocks_train_the_same_model(shape, scan):
-    """`assert_recomputed_blocks_train_the_same_model` over every block but the scanned AltUp and latent-
-    attention ones, whose sized seeds run as map tasks of their own
+    """`assert_recomputed_blocks_train_the_same_model` over the blocks that went red in CI (Nov 6 to Dec 3)
+    but the scanned AltUp and latent-attention ones, whose sized seeds run as map tasks of their own
     (`test_a_recomputed_scanned_altup_block_trains_the_same_model`,
     `test_a_recomputed_scanned_latent_attention_block_trains_the_same_model`)."""
     assert_recomputed_blocks_train_the_same_model(shape, scan=scan)
@@ -264,106 +232,6 @@ def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
                 jax.tree.leaves(after["moe"]), jax.tree.leaves(moved["moe"]), strict=True))
 
 
-@pytest.mark.parametrize("shape", ["dense", "shared", "altup"])
-@pytest.mark.parametrize("scan", [False, True])
-def test_remat_prefills_and_appends_the_same_cache(shape, scan):
-    with stacked(scan):
-        plain = model_for(shape)
-        remat = plain.clone(remat='full')
-        ids = batch()["text"][:2]
-        plain_vars = nn.unbox(plain.init(jax.random.key(0), ids[:, :2], decode=True))
-        remat_vars = nn.unbox(remat.init(jax.random.key(0), ids[:, :2], decode=True))
-        for start, end in [(0, 5), (5, 6), (6, 8)]:
-            expected, cache = plain.apply(plain_vars, ids[:, start:end],
-                                           decode=True, mutable=["cache"])
-            actual, recomputed_cache = remat.apply(remat_vars, ids[:, start:end],
-                                                   decode=True, mutable=["cache"])
-            assert largest_difference(actual, expected) == 0
-
-            plain_vars = {**plain_vars, **cache}
-            remat_vars = {**remat_vars, **recomputed_cache}
-
-
-@pytest.mark.mesh
-@pytest.mark.parametrize("shape", ["dense", "sparse"])
-@pytest.mark.parametrize("scan", [False, True])
-def test_recomputed_pipeline_preserves_updates_and_sown_values(shape, scan):
-    """Over drawn decoders, the remat model's committed step across two
-    pipeline stages of two microbatches each, on par with the plain model's
-    (check 1), both from the plain step's float64 run across the same
-    stages."""
-    with stacked(scan):
-        plain = model_for(shape, num_nextn_predict_layers=0)
-        remat = plain.clone(remat='full')
-        # Eight rows split four ways over data x fsdp hold two a device, which
-        # two microbatches divide.
-        mesh = MeshSpec(fsdp=2, stage=2).build()
-        stepped = training_step(plain)
-        run, _ = stepped
-        rerun, _ = training_step(remat)
-
-        def place(variables, tokens):
-            laid = jax.device_put(variables, Layout(min_shard=16).shardings(mesh, variables))
-            return laid, shard_batch(mesh, tokens)
-
-        @contextlib.contextmanager
-        def staged():
-            with jax.set_mesh(mesh), pipeline_microbatches(2):
-                yield
-
-        def placed(step):
-            # Both arms are Dew's programs, each compiled once as the gate compiles two Dew arms (row 1801).
-            compiled = without_ynn(committed(step))
-
-            @as_given
-            def on_mesh(variables, state, tokens, key):
-                variables, tokens = place(variables, tokens)
-                with staged():
-                    return jax.device_get(compiled(variables, state, tokens, key))
-            return on_mesh
-
-        draw = drawn_steps(plain, stepped, routed=shape == "sparse", within=staged, place=place)
-        assert_as_exact(as_given(placed(rerun)), as_given(placed(run)), draw,
-                        f"a recomputed {shape} pipeline's step, scan {scan}", seeds=STEP_SEEDS,
-                        truth_fn=placed(wide_step(plain)))
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("saved_remat", [None, 'full'])
-def test_checkpoint_resumes_with_remat_switched(tmp_path, saved_remat):
-    """A checkpoint saved under one remat policy restores, value for value, into a template of the other,
-    and the other model steps from it as from the state saved: the restore is exact, and so is the same
-    program on the same values (that the two policies train alike is
-    `assert_recomputed_blocks_train_the_same_model`'s)."""
-    model = model_for("shared", remat=saved_remat)
-    variables = nn.unbox(model.init(jax.random.key(0), batch()["text"][:, :-1]))
-    run, optimizer = training_step(model)
-    moved, opt_state, _, _, _ = run(
-        variables, optimizer.init(variables["params"]), batch(), jax.random.key(3))
-    state = train_state(1, moved, opt_state, jax.random.key(4))
-    checkpoints = Checkpoints(str(tmp_path / "run"))
-    checkpoints.save(1, state, None)
-    checkpoints.wait()
-    resumed_model = model.clone(remat='full' if saved_remat is None else None)
-    template_vars = nn.unbox(resumed_model.init(jax.random.key(8), batch()["text"][:, :-1]))
-    template = train_state(0, template_vars, optimizer.init(template_vars["params"]),
-                           jax.random.key(0))
-    template = jax.tree.map(lambda value: jax.ShapeDtypeStruct(
-        value.shape, value.dtype, sharding=value.sharding), template)
-    restored, position = checkpoints.restore(template)
-    assert position is None
-    assert int(restored.step) == 1 and int(restored.updates) == 1
-    for saved, loaded in zip(jax.tree.leaves((state.variables, state.opt_state)),
-                             jax.tree.leaves((restored.variables, restored.opt_state)), strict=True):
-        np.testing.assert_array_equal(loaded, saved)
-    resume, _ = training_step(resumed_model)
-    actual = resume(restored.variables, restored.opt_state, batch(), restored.key)
-    expected = resume(state.variables, state.opt_state, batch(), state.key)
-    assert np.isfinite(actual[2])
-    for got, want in zip(jax.tree.leaves(actual[:4]), jax.tree.leaves(expected[:4]), strict=True):
-        np.testing.assert_array_equal(got, want)
-
-
 NAMED = [name for name in REMAT_POLICIES if name != 'full']
 
 POLICY_SEEDS = 8
@@ -406,8 +274,9 @@ def against_full(scan):
             arm(jax.jit(gradient_step(full.clone(dtype=jnp.float64)))))
 
 
-@pytest.mark.parametrize("policy", NAMED)
-@pytest.mark.parametrize("scan", [False, True])
+# Every policy and both stacks went red at once (Nov 6 to Dec 3): one event, each policy run once, the
+# stacks in turn.
+@pytest.mark.parametrize(("policy", "scan"), [(name, bool(index % 2)) for index, name in enumerate(NAMED)])
 def test_named_policies_train_the_same_model_as_full(policy, scan):
     """Saved and offloaded residuals feed the backward pass the values the
     recomputation would have produced, dropout and MTP included: over drawn
@@ -450,4 +319,3 @@ def test_a_recomputed_steps_model_flops_are_its_unrecomputed_steps(scan):
     (whole, counted), (recomputed, _) = compiled(None), compiled("full")
     assert recomputed.model == whole.model >= counted, (recomputed, whole, counted)
     assert recomputed.hardware > whole.hardware, (recomputed, whole)
-

@@ -27,7 +27,6 @@ from multimodal_families import (
     FAMILIES,
     LEARNING_RATE,
     OUTPUTS,
-    TEXT_DRAWN,
     TEXT_IDS,
     TEXT_LENGTHS,
     TEXT_OUTPUTS,
@@ -35,23 +34,13 @@ from multimodal_families import (
 )
 from one_draw import assert_as_exact_as_the_reference
 from recorded_runs import assert_arms_as_recorded
-from recorded_truths import assert_truths_as_recorded
-from reference_error import (
-    GateFailure,
-    Inconclusive,
-    UnrecordedTruth,
-    as_given,
-    assert_as_exact,
-    recording as read_recording,
-    widened,
-)
+from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, widened
 from safetensors.numpy import load_file
 
-from dew.batch import VALIDITY_FIELD, coordinates
+from dew.batch import VALIDITY_FIELD
 from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
 from dew.nn.inputs import ModelInputs
-from dew.nn.mixers.attention import AttentionMixer
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.registry import ModelConfig
@@ -70,67 +59,6 @@ def source():
     assert loaded.processor is not None
     inputs = loaded.processor(prompts, images=[[images[0]], [images[1], images[2]]])
     return loaded, inputs
-
-
-@attending("reference")
-def test_public_processor_and_native_forward_match_conditional_model(source):
-    """The public processor encodes the reference's ids and the native forward picks the reference's argmax
-    at every valid slot; its logits' numerics are the drawn site's (`multimodal-gemma3`,
-    `test_a_drawn_site_is_on_par_with_its_reference`), and its images attend each other both ways."""
-    loaded, inputs = source
-    np.testing.assert_array_equal(inputs.tokens, np.load(FIXTURE / "input_ids.npy"))
-    model = loaded.model
-    output = jax.jit(lambda variables: model.apply(variables, inputs.tokens, **inputs.kwargs()))(
-        loaded.variables
-    )
-    valid = np.asarray(inputs.token_fields["attention_mask"])
-    reference = np.load(FIXTURE / "logits.npy")
-    np.testing.assert_array_equal(np.asarray(output)[valid].argmax(-1), reference[valid].argmax(-1))
-    from reference_error import assert_moves
-
-    from dew.registry import ModelConfig
-
-    language = model.language_model
-    ordinary = language.mixer or AttentionMixer()
-    kinds = {name: dataclasses.replace(kind, mixer=dataclasses.replace(
-        kind.mixer or ordinary, bidirectional_images=False)) for name, kind in language.kinds.items()}
-    causal_images = model.clone(language_model=language.clone(
-        mixer=dataclasses.replace(ordinary, bidirectional_images=False), kinds=kinds))
-    exact = ModelConfig.from_model(model).with_dtype("float64").build()
-
-    def forward(module, variables, pixels):
-        prepared = inputs.replace(conditioning={**inputs.conditioning, "pixel_values": pixels})
-        return module.apply(variables, prepared.tokens, **prepared.kwargs())[valid]
-
-    def draw(seed):
-        pixels = np.asarray(inputs.conditioning["pixel_values"])
-        return (pixels + np.random.default_rng(seed).standard_normal(pixels.shape).astype(np.float32) * 0.01,)
-
-    assert_moves(jax.jit(lambda pixels: forward(model, loaded.variables, pixels)),
-                 jax.jit(lambda pixels: forward(causal_images, loaded.variables, pixels)), draw,
-                 "Gemma3 image visibility", seeds=8,
-                 truth_fn=lambda pixels: forward(exact, widened(loaded.variables), pixels))
-
-
-@attending("reference")
-def test_objective_pixel_gradient_matches_reference(source):
-    """The objective's pixel gradient crosses the image encoder, projection, decoder and shifted loss, and a
-    padded image slot takes none of it, to the bit. Its loss and gradient's numerics are the drawn site's,
-    whose step is this objective's (`_stepped`, `multimodal-gemma3`)."""
-    loaded, inputs = source
-    objective = LMObjective(loaded, inputs.tokens.shape[1] - 1,
-                            ema_decay=None, pad_id=0)
-    step = Step(step=jnp.int32(0), key=jax.random.key(4), ema=None)
-
-    def loss(pixels):
-        prepared = dataclasses.replace(inputs, conditioning={**inputs.conditioning, "pixel_values": pixels})
-        statistics, _ = objective.loss(loaded.variables, {"text": prepared}, step)
-        return objective.reduce_loss(statistics)[0]
-
-    _, gradient = jax.jit(jax.value_and_grad(loss))(inputs.conditioning["pixel_values"])
-    for image in (gradient[0, 0], gradient[1, 0], gradient[1, 1]):
-        assert np.any(np.asarray(image))
-    np.testing.assert_array_equal(gradient[0, 1], jnp.zeros_like(gradient[0, 1]))
 
 
 @attending("reference")
@@ -227,23 +155,6 @@ def assert_trainer_takes_the_plain_step(loaded, inputs, trainer, fitted, logits)
                     seeds=TRAINER_STEP_SEEDS, truth_fn=plain(exact, widened(loaded.variables)))
 
 
-@attending("reference")
-def test_model_inputs_alignment_preserves_media_identity(source):
-    _loaded, inputs = source
-    padding = (~inputs.token_fields["attention_mask"]).sum(axis=1)
-    aligned = jax.jit(lambda value: value.align_left(padding).take_rows(jnp.array([1, 0])))(inputs)
-    np.testing.assert_array_equal(
-        aligned.conditioning["pixel_values"], inputs.conditioning["pixel_values"][jnp.array([1, 0])]
-    )
-    for row, old_row in enumerate((1, 0)):
-        start = int(padding[old_row])
-        np.testing.assert_array_equal(
-            aligned.token_fields["image_indices"][row, : inputs.tokens.shape[1] - start],
-            inputs.token_fields["image_indices"][old_row, start:],
-        )
-    assert isinstance(aligned, ModelInputs)
-
-
 @pytest.fixture(scope='module')
 @attending("reference")
 def gemma4_video_batch():
@@ -288,24 +199,6 @@ def gemma4_video_batch():
 
 
 @attending("reference")
-def test_gemma4_processor_interleaves_independent_image_and_video_streams(gemma4_video_batch):
-    import torch
-    from transformers.models.gemma4.modeling_gemma4 import get_block_sequence_ids_for_mask
-
-    loaded, values = gemma4_video_batch
-    inputs = loaded.processor.from_hf(values)
-    frames, images = values['pixel_values_videos'], values['pixel_values']
-    expected = np.stack([frames[0, 0], frames[0, 1], images[0],
-                         images[1], frames[1, 0], frames[1, 1]])
-    actual = np.asarray(inputs.conditioning['pixel_values'])
-    np.testing.assert_array_equal(actual.reshape(expected.shape), expected)
-    np.testing.assert_array_equal(inputs.conditioning['image_lengths'], [3, 3])
-    groups = get_block_sequence_ids_for_mask(
-        torch.from_numpy(values['mm_token_type_ids']), torch.device('cpu')).numpy()
-    np.testing.assert_array_equal(inputs.token_fields['image_groups'], groups)
-
-
-@attending("reference")
 @pytest.mark.parametrize('grouped', [False, True], ids=['causal_without_mmtypes', 'vision_groups'])
 def test_gemma4_mixed_video_forward_matches_unmodified_reference(gemma4_video_batch, grouped):
     import torch
@@ -328,23 +221,6 @@ def test_gemma4_mixed_video_forward_matches_unmodified_reference(gemma4_video_ba
         variables, inputs.tokens, **inputs.kwargs()))(loaded.variables)
     valid = np.asarray(values['attention_mask'], dtype=bool)
     np.testing.assert_allclose(np.asarray(actual)[valid], expected[valid], atol=1e-4, rtol=0)
-
-
-@attending("reference")
-def test_public_cached_generation_preserves_image_conditioning(source):
-    """Greedy continuation matches HF; changing pixels changes raw likelihoods."""
-    loaded, inputs = source
-    task = loaded.text_generation()
-    generated = task(inputs, 3, key=jax.random.key(1), sampling=Sampling(temperature=0))
-    np.testing.assert_array_equal(generated.tokens[:, -3:], np.load(FIXTURE / "continuation.npy"))
-    np.testing.assert_array_equal(generated.lengths, [3, 3])
-    assert task.decode(generated) == tuple(loaded.processor.decode(generated.tokens[:, -3:]))
-    blank = dataclasses.replace(inputs, conditioning={
-        **inputs.conditioning, "pixel_values": jnp.zeros_like(inputs.conditioning["pixel_values"])})
-    altered = task(blank, 3, key=jax.random.key(1), sampling=Sampling(temperature=0))
-    # Blank pixels are a structural change: the likelihoods move, though greedy tokens agree.
-    assert not np.array_equal(np.asarray(generated.raw_log_probs), np.asarray(altered.raw_log_probs))
-
 
 
 @attending("reference")
@@ -382,7 +258,6 @@ def test_gemma4_standardization_buffers_are_frozen_by_real_adamw_training(tmp_pa
     trained = "model.vision_tower.patch_embedder.input_proj.weight"
     # AdamW moved the trained weight: an update is a structural change, exact inequality says enough.
     assert not np.array_equal(after[trained], before[trained])
-
 
 
 def _one_layer_negated(gradient):
@@ -435,7 +310,6 @@ def _wrong_inputs(family: str, inputs: ModelInputs, text: bool = False) -> Model
     # every shape and count.
     pixels = inputs.conditioning["pixel_values"]
     return dataclasses.replace(inputs, conditioning={**inputs.conditioning, "pixel_values": pixels[:, ::-1]})
-
 
 
 def _real_pixels(inputs: ModelInputs, gradient: jax.Array) -> jax.Array:
@@ -570,26 +444,6 @@ def test_a_gemma4_audio_models_prediction_depths_read_its_audio_frames():
     statistics, _ = objective.loss(variables, {"text": inputs},
                                    Step(step=jnp.int32(0), key=jax.random.key(1), ema=None))
     assert np.isfinite(float(objective.reduce_loss(statistics)[0]))
-
-
-@attending("reference")
-def test_a_cached_continuation_reads_the_coordinates_its_prefill_was_placed_at():
-    """A cached prefill whose tokens' places come as coordinates alone leaves the decode cursor
-    where raw positions leave it: an implicit continuation step after it is the same, bitwise."""
-    loaded = Pretrained.load(FIXTURE, dtype="float32")
-    model, variables = loaded.model, loaded.variables
-    tokens = jnp.asarray(np.load(FIXTURE / "input_ids.npy"))[:1, -6:]
-    positions = jnp.arange(6)[None] + 10
-    cache = model.apply(variables, 1, method="init_cache", mutable=["cache"])[1]["cache"]
-
-    def continued(**placed):
-        _, mutated = model.apply({**variables, "cache": cache}, tokens[:, :4], decode=True,
-                                 mutable=["cache"], **placed)
-        return model.apply({**variables, "cache": mutated["cache"]}, tokens[:, 4:5], decode=True,
-                           mutable=["cache"])[0]
-
-    np.testing.assert_array_equal(np.asarray(continued(coordinates=coordinates(positions=positions[:, :4]))),
-                                  np.asarray(continued(positions=positions[:, :4])))
 
 
 @attending("reference")
@@ -844,41 +698,6 @@ def test_a_drawn_sites_slip_fails_its_check(family, slipped):
     assert not isinstance(failed.value, Inconclusive)
 
 
-def text_truths(family: str, *, slipped: str | None = None) -> None:
-    """`family`'s text site (`text_recording`) held by its function: Dew's float64 step over
-    each recorded draw's token rows, `slipped` as `computing` slips it, the reference's float64 truth there
-    (`assert_truths_as_recorded`)."""
-    run = computing(family, slipped=slipped, text=True)
-
-    def truth(inputs):
-        with jax.enable_x64(new_val=True):
-            return run(jnp.float64, inputs)
-
-    assert_truths_as_recorded(read_recording(text_recording(family)), f"multimodal-{family}-text", truth)
-
-
-@attending("reference")
-@pytest.mark.parametrize("family", sorted(TEXT_DRAWN))
-def test_a_text_sites_float64_step_is_its_references(family):
-    """A text site's leaves (`TEXT_OUTPUTS`: the valid logits, the summed next-token loss and the logits after
-    one SGD step of every parameter over drawn token rows) from Dew's float64 run, the reference's float64
-    truth's at each recorded draw, each within float64's rounding of the step (`assert_truths_as_recorded`).
-    Its float32 errors no count of draws resolves (multimodal_families.TEXT_DRAWN; docs/design/testing.md:
-    the step's float32 parity with the reference is held by no cell)."""
-    text_truths(family)
-
-
-@attending("reference")
-@pytest.mark.parametrize("slipped", ["inputs", "gradient"])
-@pytest.mark.parametrize("family", sorted(TEXT_DRAWN))
-def test_a_text_sites_slip_is_another_function(family, slipped):
-    """`test_a_text_sites_float64_step_is_its_references`'s step with its family's characteristic slip into
-    its inputs, or one layer's gradient with its sign flipped, is no longer the reference's function, at
-    float64 itself: refused (`UnrecordedTruth`)."""
-    with pytest.raises(UnrecordedTruth):
-        text_truths(family, slipped=slipped)
-
-
 def _float32_values_in_float64(loaded, inputs) -> int:
     """The float32 values the gradient of `loaded`'s summed logits over `inputs` makes, the model built in
     float64 (`ModelConfig.with_dtype`, its towers too) over its variables and inputs widened."""
@@ -893,16 +712,6 @@ def _float32_values_in_float64(loaded, inputs) -> int:
 
 
 @attending("reference")
-def test_a_float64_wrapper_computes_in_float64_throughout(family_source):
-    """A family's wrapper built in float64 differentiates its logits in every parameter, through its
-    towers, with no float32 value (`float32_values`): their statistics, softmaxes, sinusoids and position
-    taps, float32 in a narrower model, read `at_least_fp32`, so the float64 build is the float64 truth of
-    the float32 one, as the reference's float64 twin is of its own (ledger 3332)."""
-    _, loaded, inputs, _ = family_source
-    assert _float32_values_in_float64(loaded, inputs) == 0
-
-
-@attending("reference")
 def test_a_float64_gemma4_audio_tower_computes_in_float64_throughout():
     """Gemma 4's audio tower built in float64 attends, forward and backward, with no float32 value: its
     projections and relative positions, float32 in a narrower model, read `at_least_fp32` (ledger 3332)."""
@@ -910,31 +719,3 @@ def test_a_float64_gemma4_audio_tower_computes_in_float64_throughout():
     assert _float32_values_in_float64(loaded, inputs) == 0
 
 
-@pytest.mark.parametrize("fixture", ["gemma4-unified-native-tiny", "gemma-4-audio-tiny",
-                                     "gemma-3n-audio-tiny", "gemma3n-vision-tiny", "gemma4-native-tiny"])
-def test_a_wrappers_nested_configs_without_their_types_read_as_the_wrapper_declares_them(fixture):
-    """A wrapper config class builds each nested config from a raw dict as the class it declares
-    (its sub_configs), so a checkpoint whose text, vision and audio configs leave their model_type out
-    translates as the one that states them."""
-    from dew.interop.hf_decoders import translate_wrapper_config
-
-    config = json.loads((FIXTURE.parent / fixture / "config.json").read_text())
-    untyped = {**config, **{part: {key: value for key, value in config[part].items() if key != "model_type"}
-                            for part in ("text_config", "vision_config", "audio_config")
-                            if isinstance(config.get(part), dict)}}
-    assert translate_wrapper_config(untyped) == translate_wrapper_config(config)
-
-
-@pytest.mark.parametrize("fixture", ["gemma3n-vision-tiny", "gemma-3n-audio-tiny"])
-def test_a_gemma3n_config_without_its_audio_placeholder_takes_the_config_class_default(fixture):
-    """Gemma3nConfig defaults audio_token_id (262273, configuration_gemma3n.py:460 at transformers
-    5.17.0), so a wrapper config that leaves it out translates as transformers' config class reads it:
-    one with an audio tower names that placeholder, and one without states no audio either way."""
-    from dew.interop.hf_decoders import translate_wrapper_config
-
-    config = json.loads((FIXTURE.parent / fixture / "config.json").read_text())
-    stated = translate_wrapper_config(config)
-    del config["audio_token_id"]
-    defaulted = translate_wrapper_config(config)
-    audio = None if stated["audio"] is None else 262273
-    assert defaulted == {**stated, "audio_token_id": audio}

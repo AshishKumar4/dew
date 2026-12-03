@@ -116,7 +116,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
                                    multiprocessors=multiprocessors, grouped=padded, walked=walked_rows)
         price_of = functools.partial(_tile_cost, family=family, target=target, dtype=dtype, rows=rows,
                                      width=width, padded=padded, operands=operands)
-        held_tile = functools.partial(_held_tile, role=role, steps=steps, shaped=shaped,
+        held_tile = functools.partial(_held_tile, role=role, steps=steps, shaped=shaped, depth=depth,
+                                      itemsize=jnp.dtype(dtype).itemsize,
                                       candidate=candidate, launch_of=launch_of, layouts=layouts,
                                       target=target, programs=programs, price_of=price_of,
                                       outputs=outputs, hooked=hooked)
@@ -204,18 +205,23 @@ def _tile_cost(tile: Tiles, *, family: mosaic.Family, target, dtype, rows: int, 
 
 def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], shaped: Callable,
                candidate: Callable, launch_of: Callable, layouts: tuple, target, programs: int,
-               price_of: Callable, outputs: tuple = (), hooked: bool = False) -> tuple["Tiles | None", bool]:
+               price_of: Callable, outputs: tuple = (), hooked: bool = False, depth: int | None = None,
+               itemsize: int = 2) -> tuple["Tiles | None", bool]:
     """`derived`'s tile at a width: the rows its registers or VMEM hold there (`held_rows`), shortened where
     its stages do not fit, at the first step that plans busy, taking the least-priced busy tile under the
     shared cost model (`_tile_cost`), and whether it stages deep enough to stay busy (those its family loads
     ahead, beside the one consumed and those it keeps in flight); a column-local epilogue's ring short of
     that depth, or one its consumers feed at it on a synchronous issuer, deepened where a smaller staging of
-    its outputs leaves room (`_ring_staged`)."""
+    its outputs leaves room (`_ring_staged`). A deep walk, whose operand panels (`_beyond_l2`) outgrow what L2
+    keeps for the walks beside it, takes the deepest step whose ring holds the depth the shallowest step's
+    busy ring holds: an A100's 8192 x 51200 -> 5120 input gradient at 128 x 128 ran 1.82x cuBLAS at 32-deep
+    steps, five stages, and 1.12x at 64-deep, two (M-NG-117)."""
     family = layouts[0]
     busy = 1 + family.loads_ahead + family.in_flight
     fallback = None
     best: tuple[tuple[float, float], Tiles] | None = None
     for block_m in range(held_rows, 0, -role):
+        deep = _beyond_l2(block_m, block_n, depth, itemsize, target)
         for step in steps:
             def launches_of(layout, block_m=block_m, step=step):
                 shape = shaped(layout, block_m, block_n, step)
@@ -242,7 +248,7 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
                 least = mosaic.HOOK_COLUMNS if tile.stages < busy else mosaic.ACCUMULATOR_COLUMNS
                 tile = _ring_staged(tile, layout, outputs, candidate=candidate, launch_of=launch_of,
                                     target=target, programs=programs, least=least)
-            if tile.stages >= busy:
+            if tile.stages >= busy or (deep and tile.stages * step >= busy * steps[-1]):
                 price = price_of(tile)
                 if price is None:
                     return tile, True
@@ -253,6 +259,19 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
     if best is not None:
         return best[1], True
     return fallback, False
+
+
+def _beyond_l2(block_m: int, block_n: int, depth: int | None, itemsize: int, target) -> bool:
+    """Whether a tile's operand panels, its rows' and its columns' blocks over the call's whole `depth`,
+    outgrow one L2 partition of `target` (its L2 over `GpuTarget.l2_partitions`): False where either is
+    unknown. On an A100 a 128 x 128 tile's bf16 panels at 20 MiB (8192 x 40960 -> 5120 input gradient) ran
+    1.105x cuBLAS at 32-deep steps, at 22.5 MiB (46080 deep) 1.682x, its L2 hit 57.7% against 78.9% at
+    64-deep steps, its DRAM bytes 26.8 GB against 9.1 GB (M-NG-117, GEMM-A28/A29/A30); the 64-deep tile's
+    panels pass a partition too and hold to 800 steps, so what the cliff is beyond the partition's bytes is
+    not established (M-NG-118)."""
+    if depth is None or target.l2_bytes is None or target.l2_partitions is None:
+        return False
+    return (block_m + block_n) * depth * itemsize > target.l2_bytes // target.l2_partitions
 
 
 def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidate: Callable,

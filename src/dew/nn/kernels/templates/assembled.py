@@ -139,6 +139,10 @@ class Binary:
     """XLA uniquification suffix (`__1`) where a second cubin shares `(kernel, launch)`; None otherwise."""
     spilled: int | None = None
     """The bytes ptxas spilled for it (its record's `spilled_bytes`); None where its record states none."""
+    blocked: int | None = None
+    """The shared bytes its launch asked past a block, where XLA refused the launch compiled alone for them
+    (`report.certified`: a Pallas-Triton kernel's, Triton's own figure, which XLA's refusal names); None where
+    it compiled."""
     modelled: int | None = None
     """The registers a consumer thread holds as the model of the launch that traced it stated them
     (`report.RegisterModel.registers`), read as its launch was certified, so a refusal read back from a stored
@@ -156,8 +160,8 @@ class Binary:
 
     @property
     def refused(self) -> bool:
-        """Whether its config is refused for it (`refuses`)."""
-        return refuses(self.spills, [note.code for note in self.notes])
+        """Whether its config is refused for it: its block past the GPU's (`blocked`), or `refuses`."""
+        return self.blocked is not None or refuses(self.spills, [note.code for note in self.notes])
 
     def with_model(self, traced: "Callable[[str], Launch | None]") -> "Binary":
         """This binary with the registers its launch's model stated for its kernel (`modelled`), where
@@ -274,7 +278,6 @@ def _thunk_protos(serialized: bytes) -> list[tuple[str, bytes]]:
     from jax._src.thunky import thunky
 
     found: list[tuple[str, bytes]] = []
-    thunky._check_thunky_available()
     context = thunky.make_ir_context()
     with context:
         module = thunky._thunky.jax_executable_to_mlir(serialized, context)

@@ -166,7 +166,10 @@ def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
             lowering_platforms=("cuda",))
     launches = [found for found in custom_calls(lowered) if found.target == "mosaic_gpu_v2"]
     assert launches, "no Mosaic launch"
-    assert any((1, width) in launch.operands for launch in launches) == held[0], (held, launches)
+    # An H100's inference forward at width 128 holds Qwen3's prologue (its angles at their own columns,
+    # each parameter loaded at its first read): the launch reads the norm's weight beside its query.
+    assert held == [True], held
+    assert any((1, width) in launch.operands for launch in launches), launches
 
 
 def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():

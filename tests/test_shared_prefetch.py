@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from generation_support import INTERPRETS
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.sharding import Mesh
 
@@ -113,3 +114,64 @@ def test_a_prefetching_common_walk_lowers_for_an_a100():
     walked = functools.partial(_prefetched_walk, segments=((0, 0), (0, 1), (1, STEPS)), interpret=False)
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(walked).trace(x).lower(lowering_platforms=("cuda",))
+
+
+def _walk_of_two(rows: int, columns: int, depth: int, steps: int, interpret: bool):
+    """An A100 walk of two consumers over a ring of three slots and `steps` known trips (a rotation of its
+    ring a trip, `_Walk.rotates`, its last steps' fewer waits unrolled after it), each step adding its slots'
+    `[rows, depth] @ [depth, columns]` product into a carried sum, which consumer 0 stores."""
+    family = bundles.of("sm80", jnp.bfloat16)
+
+    def body(x_gmem, w_gmem, out_gmem):
+        tiles = {"x": ((rows, depth), jnp.bfloat16), "w": ((depth, columns), jnp.bfloat16)}
+        allocated = family.streams(tiles, 3, 2)
+
+        def scope(*, streams):
+            views = {"x": (x_gmem, lambda j: (0, j)), "w": (w_gmem, lambda j: (j, 0))}
+            rings = family.opened(streams, views)
+
+            def step(index, slots, carry, accumulators):
+                del index
+                return carry, (family.products(accumulators[0], slots["x"], slots["w"]),)
+
+            def walked(wg):
+                _, (summed,) = family.walk(rings, ((step, 0, steps),), None, ((rows, columns),),
+                                           interpret=interpret)
+
+                @pl.when(wg == 0)
+                def _():
+                    out_gmem[...] = summed
+
+            family.scheduled(2, walked, lambda: family.stream(rings, views, 0, steps))
+
+        family.scoped(scope, streams=allocated)
+
+    return family.kernel(body, out_type=jax.ShapeDtypeStruct((rows, columns), jnp.float32), grid=(1,),
+                         grid_names=("programs",), consumers=2, interpret=interpret, name="walk_of_two")
+
+
+def test_an_amperes_walk_of_two_consumers_over_three_slots_takes_every_step():
+    """An A100 walk of two consumers over three slots and ten known trips, interpreted: exactly the product
+    over small integers, every step summed (1eaa345f04 dropped the drain's last steps: an A100's
+    two-consumer GEMMs off check 1 by 0.035 to 0.158, GEMM-A4-time)."""
+    rows, columns, depth, steps = 64, 64, 16, 10
+    draw = np.random.default_rng(2152)
+    x = jnp.asarray(draw.integers(-3, 4, (rows, depth * steps)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (depth * steps, columns)), jnp.bfloat16)
+    with generation.assumed("sm80"):
+        summed = jax.jit(_walk_of_two(rows, columns, depth, steps, interpret=True))(x, w)
+    np.testing.assert_array_equal(np.asarray(summed), np.asarray(x, np.float32) @ np.asarray(w, np.float32))
+
+
+def test_an_amperes_walk_of_two_consumers_lowers_its_narrow_copies():
+    """The same walk lowered for an A100 on any host, its 16-deep rows' blocks staged at a 32-byte swizzle,
+    so each consumer's 32-row share of a slot is 8 bytes a thread: copied through L1 (`.ca`), the only form
+    cp.async takes for fewer than 16 bytes (`gathered._Tiled.copied`; an 8-byte `.cg` copy is not a valid
+    cp.async)."""
+    rows, columns, depth, steps = 64, 64, 16, 10
+    x = jax.ShapeDtypeStruct((rows, depth * steps), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((depth * steps, columns), jnp.bfloat16)
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
+    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(_walk_of_two(rows, columns, depth, steps, interpret=False)).trace(x, w).lower(
+            lowering_platforms=("cuda",))

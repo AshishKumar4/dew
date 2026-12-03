@@ -724,8 +724,7 @@ def _synchronize() -> None:
     """Every device of this process done with the work dispatched to it: each array still held, and one more
     computation on each device, which a GPU runs after the work queued before it on its one compute stream, so
     work whose output was dropped is waited for as well."""
-    jax.block_until_ready([array for array in jax.live_arrays()
-                           if not any(shard.data.is_deleted() for shard in array.addressable_shards)])
+    jax.block_until_ready(jax.live_arrays())
     jax.block_until_ready([jax.device_put(0.0, device) + 0.0 for device in jax.local_devices()])
 
 

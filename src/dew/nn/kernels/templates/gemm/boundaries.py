@@ -86,9 +86,10 @@ def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, s
     row wide, so one holds a thread's few registers whatever the tile's width; each with whether it is held,
     None where always) on the rows a neighbouring group holds, by selection; whether `step` is either.
     `bounds` are its first step's first row (`step_origin`'s multiple) and the group's first and
-    past-last rows. With `aligned_skip` (a one-consumer tile), a step the group starts or ends at its edge
-    holds no neighbour's rows and is left as loaded: GPT-OSS-120B's 256-row groups at 64-row steps zeroed
-    two of their four (3.18 ms against 2.52, DBG2295-BAND1). Two consumers zero as before: their zeroing is
+    past-last rows; stated ones whose rows fill the steps whole zero nothing (False). With `aligned_skip` (a
+    one-consumer tile), a step the group starts or ends at its edge holds no neighbour's rows and is left as
+    loaded: GPT-OSS-120B's 256-row groups at 64-row steps zeroed two of their four (3.18 ms against 2.52,
+    DBG2295-BAND1). Two consumers zero as before: their zeroing is
     where they meet, and skipping it at aligned edges ran slower on DeepSeek-V3's and Kimi Linear's kernel
     gradients (DBG2295-FACTOR1), for a reason not established. With `slab` (the rows of a ref's dtype its
     layout's tile holds, `row_tiles.row_unit`: a core holding its values in scratch memory, Mosaic TPU's
@@ -99,6 +100,8 @@ def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, s
     first, last = step == 0, step == steps - 1
     # The group's first row in its first step, and its last row in its last.
     lead, tail = start - first_row, end - 1 - first_row - (steps - 1) * block_k
+    if isinstance(lead, int) and isinstance(tail, int) and lead == 0 and tail == block_k - 1:
+        return False  # stated bounds filling the steps whole (a dense call's): no neighbour's rows
     if aligned_skip:
         first = first & (lead != 0)
         last = last & (tail != block_k - 1)
