@@ -5,6 +5,7 @@ template's (`template.planned`, `template.backward_holds`)."""
 
 import dataclasses
 import functools
+import math
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
@@ -526,15 +527,18 @@ def _coarse_reads(call: Call) -> bool:
     return not call.per_key and call.given.dtype == jnp.bfloat16 and call.held.parts > 2
 
 
-def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
+def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs, *, scale: float) -> jax.Array:
     """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]`, a 16-bit
     tile in shared memory, against the decayed output gradient `[C, V]`) as two: a coarse leading term on one
     fixed-point grid a value column, aligned to its largest finite term over the chunk, whose products with
     the queries sum exactly in fp32 where `query_bits + fraction_bits + 1 + carries + query_spread <= 24`
     (its terms within `fraction_bits` binades of the column's largest, the depth's `carries`), and the
     remainder in its parts. A column whose largest read times the tile's largest query, summed over the
-    depth, could pass fp32's range takes no coarse term, nor does a nonfinite read: its reads are the walk's
-    unsplit product's, so no partial sum overflows where the walk's leading part's does not."""
+    depth and taken by the read's `scale` (`algebra.reverse_carried`'s, after the product), could reach
+    2^127 takes no coarse term, nor does a nonfinite read: its reads are the walk's unsplit product's, so no
+    partial sum overflows, nor does the scaled read, where the walk's do not (the split rounds the read
+    where the walk's leading part sums it exactly: `2 - 2^-23` taken by `2^127`, fp32's largest, read as 2,
+    gave inf, row 15206)."""
     if name != "reads" or not isinstance(lhs, Parts) or len(lhs.refs) != 1:
         return issue(name, lhs, rhs)
     limits = jnp.finfo(jnp.float32)
@@ -547,9 +551,11 @@ def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
     # The queries' largest exponent, read from the tile as staged (its transpose the product's view).
     _, _, query_biased, _ = float_bits.raw_fields(lhs.T.value())
     queries = jnp.max(query_biased.astype(jnp.int32))
-    # |sum| < 2^(carries + e_q + e_r + 2) of the largest query's and read's unbiased exponents, kept below
-    # 2^128; a nonfinite query's top exponent fails it for every column.
-    ranged = largest + queries + carries + 2 <= 3 * (limits.maxexp - 1)
+    # |sum| < 2^(carries + e_q + e_r + 2) of the largest query's and read's unbiased exponents, it and its
+    # product with the scale (|scale| < 2^e_s) kept below 2^127; a nonfinite query's top exponent fails it
+    # for every column.
+    scaled = max(math.frexp(scale)[1], 0)
+    ranged = largest + queries + carries + 2 + scaled <= 3 * (limits.maxexp - 1) - 1
     distance = largest - biased.astype(jnp.int32)
     # Each word's bits below its column's grid cleared: a term past `fraction_bits` binades under the
     # column's largest falls wholly to the remainder.
@@ -560,7 +566,7 @@ def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
     return issue(name, lhs, remainder) + issue("coarse_reads", lhs, coarse.astype(jnp.bfloat16))
 
 
-def _reverse_issuer(call: Call, sliced, chunked, second) -> algebra.Issue:
+def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> algebra.Issue:
     """`_reverse`'s step's products' issuer over its staging tiles: a key slice's (`sliced`), a chunk's
     (`chunked`) and the spare chunk tile (`second`). The decayed output gradient fp32 as two parts against the
     queries (fla's split product, 16 of its significand's bits): one part put the initial memory's gradient 5
@@ -574,7 +580,7 @@ def _reverse_issuer(call: Call, sliced, chunked, second) -> algebra.Issue:
     if not _coarse_reads(call):
         return issuer
     issuer.buffers["coarse_reads"] = (second,)
-    return functools.partial(_coarse_read_issue, issuer)
+    return functools.partial(_coarse_read_issue, issuer, scale=scale)
 
 
 def _reverse_products(call: Call, bv: int) -> list:
@@ -756,7 +762,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, v, beta, call: C
         def step(role):
             (*staged, (second,)), lands = roled(role)
             sliced, chunked = staged[0], staged[-1]  # a key slice's operand, a chunk's where wider
-            issue = _reverse_issuer(call, sliced, chunked, second)
+            issue = _reverse_issuer(call, sliced, chunked, second, scale=scale)
             return functools.partial(_reverse_step, lands, issue, walked + role * bv, pl.ds(role * bv, bv))
 
         def _reverse_step(lands, issue, column, columns, f, slots, grad, accumulators):
