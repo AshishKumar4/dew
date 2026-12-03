@@ -117,6 +117,13 @@ def gelu_exact(x):
     return jax.nn.gelu(_wide(x), approximate=False).astype(x.dtype)
 
 
+# Each declaration generated over those before it (`generate._bootstrap`): the sums first, which other
+# sites' values read.
+declare(__name__, "compensated_sum", _rows(compensated_sum, FLOATS, _normal(1.0), {
+    "wide ranges": _normal(2.0 ** 60)}))
+declare(__name__, "compensated_pair_sum", TangentForm(compensated_pair_sum, Cases(
+    tuple((jax.ShapeDtypeStruct((ROWS, WIDTH), dtype),) * 2 for dtype in FLOATS), _normal(1.0), seeds=16,
+    families={"wide ranges": _normal(2.0 ** 60)}), layout="rows"))
 declare(__name__, "exp", _elementwise(exp, (jnp.float32, jnp.float64), (-20.0, 20.0), {
     "wide ranges": (-103.0, 88.0)}))
 declare(__name__, "exp2", _elementwise(exp2, (jnp.float32, jnp.float64), (-30.0, 30.0), {
@@ -131,8 +138,3 @@ declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
     "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))
 declare(__name__, "largest_peak", _rows(largest_peak, FLOATS, _normal(1.0), {
     "tied maxima": _tied, "wide ranges": _normal(2.0 ** 60)}))
-declare(__name__, "compensated_sum", _rows(compensated_sum, FLOATS, _normal(1.0), {
-    "wide ranges": _normal(2.0 ** 60)}))
-declare(__name__, "compensated_pair_sum", TangentForm(compensated_pair_sum, Cases(
-    tuple((jax.ShapeDtypeStruct((ROWS, WIDTH), dtype),) * 2 for dtype in FLOATS), _normal(1.0), seeds=16,
-    families={"wide ranges": _normal(2.0 ** 60)}), layout="rows"))
