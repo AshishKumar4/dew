@@ -807,10 +807,10 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     call = batched.batched_gemm_t(
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, prologue_arrays,
-                                            prologue_axes, out_dtype=out_dtype, precision=precision,
-                                            interpret_on_cpu=interpret_on_cpu),
-        portable, dense=dense, interpret_on_cpu=interpret_on_cpu, hooked=prologue is not None)
+        lambda lf, rf, s, pro, pa, *, dense: _gemm_t(lf, rf, None if dense else s, pro, pa, prologue_axes,
+                                                     out_dtype=out_dtype, precision=precision,
+                                                     interpret_on_cpu=interpret_on_cpu),
+        portable, dense=dense, interpret_on_cpu=interpret_on_cpu, prologue=(prologue, prologue_axes))
     return _differentiable_gemm_t(call, portable, lhs, rhs, group_sizes, prologue_arrays, tables)
 
 
@@ -1591,12 +1591,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
         lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, ri, s, *, dense: _gemm(
-            lf, ri, s, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays, epilogue_axes,
-            dtypes, several=several, transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
-            precision=precision, dense=dense, summed_as=summed_as, selected=selected),
+        lambda lf, ri, s, pro, pa, epi, ea, *, dense: _gemm(
+            lf, ri, s, pro, pa, prologue_axes, epi, ea, epilogue_axes, dtypes, several=several,
+            transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
+            dense=dense, summed_as=summed_as, selected=selected),
         portable, dense=dense, interpret_on_cpu=interpret_on_cpu,
-        hooked=prologue is not None or epilogue is not None, named=selected is not None)
+        hooks=(prologue, prologue_axes, epilogue, epilogue_axes), named=selected is not None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 joined, beside, chained)
 

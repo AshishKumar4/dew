@@ -299,3 +299,34 @@ def test_a_vmap_over_rows_and_one_over_a_bias_call_the_hook_at_its_own_rows():
         nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(0, None))(x, bias)
         each = jnp.stack([jnp.stack([hooked(x[i], bias[j]) for j in range(3)]) for i in range(2)])
     np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))
+
+
+def _scaled_rows(acc, s):
+    """An epilogue branching on its accumulator's rows, reading a side of its rows: `acc * s` at 64 rows,
+    `acc * 2 s` at any other."""
+    return acc * s if acc.shape[0] == 64 else acc * 2 * s
+
+
+@pytest.mark.parametrize("site", ["epilogue", "prologue"])
+def test_a_folded_vmap_calls_its_hook_at_each_calls_own_rows(site):
+    """A product vmapped over its rows and a side of its rows, its matrix shared, its hook branching on its
+    rows' count: folded into one launch, the hook mapped over the calls at each call's own 64 rows, so each
+    value and gradient is its unmapped call's exactly over small integers (row 15226)."""
+    draw = np.random.default_rng(47)
+    x = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
+    w = jnp.asarray(draw.integers(-3, 4, (64, 64)), jnp.float32)
+    side = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
+    axes = ("rows", "columns") if site == "epilogue" else ("rows", "depth")
+
+    def hooked(x, side):
+        return gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True,
+                         **{site: Hook(_scaled_rows, (Side(side, axes),))})
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        mapped, pull = jax.vjp(jax.vmap(hooked), x, side)
+        grads = pull(jnp.ones_like(mapped))
+        each = jnp.stack([hooked(x[i], side[i]) for i in range(3)])
+        each_grads = [jax.vjp(hooked, x[i], side[i])[1](jnp.ones((64, 64), jnp.float32)) for i in range(3)]
+    np.testing.assert_array_equal(np.asarray(mapped), np.asarray(each))
+    for got, want in zip(grads, zip(*each_grads, strict=True), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.stack([np.asarray(g) for g in want]))
