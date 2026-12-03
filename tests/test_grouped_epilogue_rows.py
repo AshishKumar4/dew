@@ -149,6 +149,51 @@ def test_a_nonlocal_output_does_not_hide_a_rejected_grouped_launch_pin():
 
 
 
+def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
+    """An exact pin taken for a bare grouped call's Triton launch, illegal on a Hopper (16-row tiles), never
+    reaches the same call with an epilogue no fragment computes (`a + a[:1]`), which hands its whole output
+    to XLA (row 15324: bound with no epilogue, it read the bare call's key and raised `Unpinnable`)."""
+    import dataclasses
+
+    from dew.nn.kernels import tuning
+
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    w = jnp.ones((2, 128, 64), x.dtype)
+    sizes = jnp.array([64, 64])
+
+    def run(x, w, epilogue=None):
+        return gemm.gemm(x, w, sizes, epilogue=epilogue, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='triton'):
+        with tuning.seen() as emitted:
+            jax.jit(run)(x, w)
+        pins = {tuning._launch_key(obs.keyed): dataclasses.replace(obs.config, block_m=16) for obs in emitted}
+        assert pins
+        with tuning.pinned(pins):
+            got = jax.jit(lambda x, w: run(x, w, Hook(lambda a: a + a[:1])))(x, w)
+    np.testing.assert_array_equal(np.asarray(got), np.full((128, 64), 256.0, np.float32))
+
+
+def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():
+    """A grouped blockwise FP8 product named to the template, its epilogue one no fragment computes
+    (`a + a[:1]`): the epilogue takes its whole sums (row 15323: the template's scaled launch hands no
+    epilogue off, and ran the bare product, 512 an entry)."""
+    rows, depth, width, groups = 256, 512, 256, 4
+    codes = jnp.ones((rows, depth), jnp.float8_e4m3fn)
+    bank = jnp.ones((groups, width, depth), jnp.float8_e4m3fn)
+    row_scales = jnp.ones((depth // 128, rows), jnp.float32)
+    column_scales = jnp.ones((groups, depth // 128, width // 128), jnp.float32)
+
+    def run(x, w):
+        return gemm.blockwise_fp8_finished(x, w, jnp.full((groups,), rows // groups, jnp.int32), row_scales,
+                                           column_scales, epilogue=Hook(lambda a: a + a[:1]),
+                                           out_dtypes=(jnp.float32,), interpret_on_cpu=True)
+
+    with generation.assumed('sm90'), generation.chosen(blockwise_fp8='mosaic'):
+        (got,) = jax.jit(run)(codes, bank)
+    np.testing.assert_array_equal(np.asarray(got), np.full((rows, width), 2.0 * depth, np.float32))
+
+
 @pytest.mark.parametrize('legal', [False, True], ids=['invalid exact pin', 'valid exact pin'])
 def test_a_local_epilogue_reads_the_exact_pin_of_its_restricted_launch(legal):
     """A grouped call's local epilogue reads the exact pin keyed by the launch it emits (its restricted
