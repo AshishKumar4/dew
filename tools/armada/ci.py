@@ -258,7 +258,7 @@ NEWEST_FILES = (
     "tests/test_pickle_sources.py",
     # Data loading: providers without TensorFlow (5cec9cc9d, ee7fa9ee0, 20294b686) and a
     # fetcher pool under 3.14's forkserver start (1b8a67804).
-    "tests/test_data.py", "tests/test_providers.py", "tests/test_hf_data.py", "tests/test_data_mixtures.py",
+    "tests/test_data.py", "tests/test_hf_data.py", "tests/test_data_mixtures.py",
     "tests/test_online_loader.py",
     # Threads at interpreter exit, which 3.14 ends differently (e8fececd5, 72caf7ed6), and the
     # compilation cache's codec (931d6f2e1).

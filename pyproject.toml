@@ -211,8 +211,8 @@ test = [
     "dewml[streaming]",
     # The MLflow, TensorBoard and Optuna adapters are proven against the real
     # libraries: tests/test_reporting.py reads an MLflow run back with
-    # MlflowClient and an event file back with the official accumulator, and
-    # tests/test_sweep.py asks Optuna for a point. Type checking reads them too.
+    # MlflowClient and an event file back with the official accumulator. Type
+    # checking reads them too.
     "dewml[mlflow,tensorboard,hpo]",
     # tests/test_inference_clients.py exercises the official SDK clients over a
     # mocked transport; the same pins as the inference-clients extra.

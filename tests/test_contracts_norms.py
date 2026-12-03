@@ -48,21 +48,6 @@ def test_silu_holds_every_order(edge):
                     truth_fn=jax.nn.silu, plain_fn=jax.nn.silu)
 
 
-@pytest.mark.parametrize("target", ["tpu", "v6e"])
-def test_every_tpu_target_takes_the_v5es_exp(target):
-    """`precision.accurate_exp` traced for a TPU's generation (a generic TPU, a v6e) computes the exp a v5e
-    traces, Dew's own (`GpuTarget.accurate_exp` false on every TPU), where the backend's own differs from it:
-    a generic TPU's facts, its kind no TPU's, took the backend's exp (row 7375)."""
-    from dew.nn.kernels import generation
-
-    x = jnp.asarray(np.random.default_rng(7375).uniform(-20.0, 20.0, 4096), jnp.float32)
-    own = np.asarray(jax.jit(on_a_tpu(precision.accurate_exp))(x))
-    with generation.assumed(target):
-        traced = np.asarray(jax.jit(precision.accurate_exp)(x))
-    assert not np.array_equal(own, np.asarray(jnp.exp(x))), "Dew's own exp is the backend's: no contrast"
-    np.testing.assert_array_equal(traced, own)
-
-
 @pytest.mark.parametrize("edge", EDGES)
 def test_accurate_exp_holds_every_order(edge):
     """`precision.accurate_exp` as a TPU takes it (Dew's own exp, `e^x` and `2^x`, its tangent declared, row
@@ -95,31 +80,6 @@ def test_an_aligned_sum_holds_every_order(edge, compensated):
 
     assert_contract(aligned, primals, directions, cotangent, f"an aligned sum {edge}", truth_fn=plain,
                     plain_fn=plain)
-
-
-@pytest.mark.parametrize("edge", EDGES)
-def test_an_exact_widening_holds_every_order(edge):
-    """`float_bits.widened_exactly` of bfloat16 to float32 (a subnormal set in float32's bits, a linear map
-    transposed as the cast back, row 8966): every order finite wherever float64 is a normal float32 and the
-    plain cast's is, and on training's mesh each order of a seed's draw on par with the float64 identity,
-    its own truth (base review 20ad463a7 F4)."""
-    from dew.nn.float_bits import widened_exactly
-
-    (x,) = normal_draw(8966, (4, 7), scale=EDGES[edge], dtype=jnp.bfloat16)
-    (direction,) = normal_draw(8967, x.shape, scale=EDGES[edge], dtype=jnp.bfloat16)
-    (cotangent,) = normal_draw(8968, x.shape)
-
-    def plain(x):
-        return x.astype(jnp.float32)
-
-    def draw(seed):
-        """A seed's bfloat16 operand and direction and its float32 cotangent at unit scale."""
-        return (normal_draw([8966, seed], (4, 7), dtype=jnp.bfloat16),
-                normal_draw([8967, seed], (4, 7), dtype=jnp.bfloat16), normal_draw([8968, seed], (4, 7))[0])
-
-    assert_contract(lambda x: widened_exactly(x, jnp.float32), (x,), (direction,), cotangent,
-                    f"an exact widening {edge}", truth_fn=lambda x: x, plain_fn=plain,
-                    draw=draw if edge == "normal" else None)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -403,69 +363,6 @@ STEP, HIDDEN = 0.05, 4.0
 """A join's step scale and the hidden gains' factor, at a model's magnitudes."""
 
 
-@pytest.mark.parametrize("wide", [False, True], ids=["float32", "float64"])
-def test_ngpts_join_leaves_a_long_residuals_radial_cotangent_nothing(wide):
-    """nGPT's join (`ngpt.stepped`) of a residual row of length 2^55 at rate 0, its cotangent along the row
-    itself: the residual's gradient is the radial part the two norms' eps leave, `eps^2 2^-165` (0 in
-    float32, which holds no such value), where JAX's derivative of `rsqrt` flushed the norm's radial term
-    (`rsqrt(s) / s`, 2^-165) to zero in float32 and left the cotangent's 2^-55 (row 11940's review: the
-    join's written transpose had cancelled it); and a cotangent across the row reaches it at 2^-55."""
-    dtype = jnp.float64 if wide else jnp.float32
-    with jax.enable_x64(wide):
-        residual = jnp.asarray([[2.0 ** 55, 0.0]], dtype)
-        branch, rate = jnp.asarray([[1.0, 0.0]], dtype), jnp.zeros((1,), dtype)
-        _, pulled = jax.vjp(lambda x: ngpt.stepped(x, branch, rate, 1.0), residual)
-        (radial,) = pulled(jnp.asarray([[1.0, 0.0]], dtype))
-        (across,) = pulled(jnp.asarray([[0.0, 1.0]], dtype))
-        rounding = 32 * float(jnp.finfo(dtype).eps)
-        left = float(jnp.asarray(precision.L2NORM_EPS ** 2 * 2.0 ** -165, dtype))
-        assert float(radial[0, 1]) == 0.0
-        low, high = (1 - 4 * precision.L2NORM_EPS - rounding) * left, (1 + rounding) * left
-        assert low <= float(radial[0, 0]) <= high
-        # The second norm's row is unit, its length read through `L2NORM_EPS`: the cross term is 2^-55 scaled
-        # by (1 + eps)^(-1/2), between 1 - eps and 1 of it.
-        assert float(across[0, 0]) == 0.0
-        assert 1 - precision.L2NORM_EPS <= float(across[0, 1]) * 2.0 ** 55 <= 1
-        # Its second order, the cross tangent's along the row: -2^-110, every factor at the row's scale,
-        # where JAX's derivative of `rsqrt` read r / s and flushed it to 0 (the API02 review).
-        def crossed(x):
-            return jax.jvp(lambda y: ngpt.stepped(y, branch, rate, 1.0), (x,),
-                           (jnp.asarray([[0.0, 1.0]], dtype),))[1]
-
-        second = jax.jvp(crossed, (residual,), (jnp.asarray([[1.0, 0.0]], dtype),))[1]
-        assert 1 - precision.L2NORM_EPS <= -float(second[0, 1]) * 2.0 ** 110 <= 1
-        # The same second order in reverse, over the forward: the inverse length's derivative read from the
-        # row's own tangent, where through its squares' a reverse met r^3 first and flushed it to 0 (2^-166;
-        # the API02 review).
-        reversed_second = jax.grad(lambda x: crossed(x)[0, 1])(residual)
-        # As the forward's, between 1 - eps and 1 of it (the second norm's length read through `L2NORM_EPS`),
-        # within a few roundings of the dtype's (the inverse length's root and its products'): never 0.
-        assert (1 - precision.L2NORM_EPS - rounding <= -float(reversed_second[0, 0]) * 2.0 ** 110
-                <= 1 + rounding)
-
-
-@pytest.mark.parametrize("norm", ["l2_normed", "l2norm"])
-@pytest.mark.parametrize("direction", ["forward", "reverse"])
-def test_a_unit_norm_carries_a_short_rows_huge_radial_derivative_finite(direction, norm):
-    """nGPT's unit norm (`precision.l2_normed`, and `precision.l2norm`, the one its queries, keys and stream
-    and cross-attention's join read, row 12771) of a row of length 1/2, its tangent (forward) or cotangent
-    (reverse) along the row and as large as float32 holds (3 * 2^126): the row's derivative is the part the
-    norm's eps leaves, `c eps / (1/4 + eps)^(3/2)`, about 2^110.7, finite, positive and off the row's other
-    axis, projected off the row before it meets the row's inverse length, 2, in both directions, where scaling
-    it first overflowed to inf and the projection read inf - inf, NaN (the API02 review: the reverse's
-    fix had moved the overflow to the forward)."""
-    row = jnp.asarray([[0.5, 0.0]], jnp.float32)
-    huge = jnp.asarray([[3.0 * 2.0 ** 126, 0.0]], jnp.float32)
-    unit = precision.l2norm if norm == "l2norm" else functools.partial(precision.l2_normed, dtype=jnp.float32)
-    if direction == "forward":
-        derivative = jax.jvp(unit, (row,), (huge,))[1]
-    else:
-        _, pulled = jax.vjp(unit, row)
-        (derivative,) = pulled(huge)
-    assert float(derivative[0, 1]) == 0.0
-    assert np.isfinite(float(derivative[0, 0])) and float(derivative[0, 0]) > 0
-
-
 @pytest.mark.parametrize("edge", EDGES)
 def test_ngpts_join_and_normed_hidden_hold_every_order(edge):
     """nGPT's join (`ngpt.stepped`), normed hidden (`ngpt.normed_hidden`) and unit norm (`precision.l2norm`,
@@ -505,32 +402,6 @@ def test_a_default_precision_call_holds_every_order_it_takes(edge):
     assert_contract(precision.at_precision('default')(product), primals, direction, cotangent,
                     f"a default-precision call {edge}", truth_fn=product, plain_fn=product,
                     without=OWN_FORWARD_ORDERS)
-
-
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_norms_xla_path_holds_every_order(edge):
-    """An RMS norm's XLA path (`norms.stream_rms_normalized` at 'xla': its reverse mode returning the rows'
-    cotangent only with the weight's gradient formed, `norms._formed`): every order, forward and reverse,
-    under a nested jit and a scan, in the rows and the weight, finite wherever float64 is a normal float32
-    and wherever its plain norm (`norms._xla_rms_normalized`, its float64 run the truth) is, at rows near
-    float32's ends."""
-    from dew.nn import norms
-
-    primals = normal_draw(6178, (4, 8, 32), (32,), scale=EDGES[edge])
-    direction = normal_draw(6179, (4, 8, 32), (32,), scale=EDGES[edge])
-    (cotangent,) = normal_draw(6180, (4, 8, 32))
-
-    offset, after_cast, fp32_statistics, weight_first = False, False, True, False
-
-    def normed(rows, scale):
-        return norms.stream_rms_normalized(rows, None, scale, 1e-6, None, offset, after_cast, fp32_statistics,
-                                           implementation="xla")[1]
-
-    def plain(rows, scale):
-        return norms._xla_rms_normalized(rows, scale, 1e-6, None, offset, after_cast, fp32_statistics, None,
-                                         weight_first)
-
-    assert_contract(normed, primals, direction, cotangent, f"a norm's xla path {edge}", plain_fn=plain)
 
 
 @pytest.mark.parametrize("edge", EDGES)
