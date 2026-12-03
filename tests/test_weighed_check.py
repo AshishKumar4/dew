@@ -152,7 +152,8 @@ def test_the_weighed_check_passes_the_reference_against_its_reformulation():
 def judged_on_its_own(dew, label: str) -> None:
     """dew.parity's `judge` of `dew` against the reference weighed, as a caller of its own draws (the
     library's load-time check) runs it: each draw's two arms, its float64 truth and its inputs, the
-    reference's heavy elements over the declared seeds' first draws and its rounding scale at each."""
+    reference's heavy elements over the declared seeds' first draws, classed by its rounding scale at each
+    as the suite classes them (`parity.modelled_heavy_masks`)."""
     ours, theirs = jax.jit(dew), jax.jit(reference)
 
     def truth(inputs):
@@ -163,10 +164,15 @@ def judged_on_its_own(dew, label: str) -> None:
         inputs = draw(seed)
         return jax.device_get(ours(*inputs)), jax.device_get(theirs(*inputs)), truth(inputs), inputs
 
-    heavy = parity.heavy_masks((jax.device_get(theirs(*draw(seed))), truth(draw(seed)))
-                               for seed in range(CONDITIONED_SEEDS))
-    conditioning = parity.Conditioning(lambda inputs, seed: rounding_scale(reference, *inputs, seed=seed)[1],
-                                       heavy)
+    def scale(inputs, seed):
+        return rounding_scale(reference, *inputs, seed=seed)[1]
+
+    def modelled(seed):
+        held = truth(draw(seed))
+        return held, jax.tree.structure(held).flatten_up_to(scale(draw(seed), seed))
+
+    conditioning = parity.Conditioning(scale, parity.modelled_heavy_masks(map(modelled,
+                                                                              range(CONDITIONED_SEEDS))))
     parity.judge(drawn, CONDITIONED_SEEDS, label, conditioning=conditioning)
 
 
@@ -488,3 +494,19 @@ def test_the_rounding_scale_knows_an_operation_by_its_object():
     _, rounded_once = rounding_scale(lambda x: divided(x * x, x + 1), x)
     _, quotient = rounding_scale(lambda x: (x * x) / (x + 1), x)
     np.testing.assert_array_equal(rounded_once, quotient)
+
+
+def test_a_reference_is_classed_alike_run_or_recorded():
+    """A weighed site's heavy elements are classed by the reference's modelled rounding (its scale squared,
+    as a recording keeps it, float32), whether the gate runs the reference (tests/reference_error.py) or a
+    recording classed them (tools/recorded_references.py): the same masks over the same draws, however the
+    reference's measured errors fall (row 15168: a recording classed by them, a run by its scale). Classed
+    by its measured errors, this site's leaf of four (`[3, 0, 0, 0]` then `[0, 2, 2, 2]` thrice) holds its
+    first element light; by a scale that reaches its first element most, heavy."""
+    truths = [np.zeros((1, 4))] * 4
+    scales = [[np.array([[4.0, 1.0, 1.0, 1.0]], np.float32)]] * 4
+    modelled = parity.modelled_heavy_masks(zip(truths, scales, strict=True))
+    np.testing.assert_array_equal(modelled, [[[True, False, False, False]]])
+    measured = parity.heavy_masks(([np.asarray(row, np.float64)], [np.zeros((1, 4))]) for row in
+                                  [[[3.0, 0.0, 0.0, 0.0]]] + [[[0.0, 2.0, 2.0, 2.0]]] * 3)
+    np.testing.assert_array_equal(measured, [[[False, True, True, True]]])

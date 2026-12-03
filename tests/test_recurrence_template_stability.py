@@ -33,9 +33,8 @@ import numpy as np
 import pytest
 from fla_sites import FAINT_CROSS, FLOOR_GATES, LEAVES, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU
-from map_judge import sharded
 from reference_error import FEWEST_SEEDS, assert_as_exact, widened, with_gradients
-from test_recurrence_chunk import against_the_portable_math, chunk_on, oracle, token_by_token
+from test_recurrence_chunk import against_the_portable_math, chunk_on, draw, oracle, token_by_token
 from test_recurrence_mosaic import NARROW, REFUSED, refuses_its_gradient, taken, template_call
 from test_recurrence_stability import (
     GRADIENT_SEEDS,
@@ -85,13 +84,18 @@ FINITE_SEEDS = 2
 """The first draws a site holds finite wherever the float64 truth is (`assert_finite`), before its check 1."""
 
 
+@functools.cache
+def _jitted(fn):
+    return jax.jit(fn)
+
+
 def assert_finite(fn, truth, operands, regime: str) -> None:
-    """`fn`'s leaves finite wherever the float64 truth's are, on `operands`, each jitted: one compile every
-    draw shares where its caller passes the same function (a fresh closure a draw compiled again, a seed's
-    interpreted template gradient about half of Kimi's floor cell's 143 s, train 1211's CI, row 12151)."""
-    mine = jax.tree.leaves(jax.jit(fn)(*operands))
+    """`fn`'s leaves finite wherever the float64 truth's are, on `operands`, each jitted once by function
+    (`_jitted`, so draws passing the same function share one compile instead of recompiling every draw, row
+    12151)."""
+    mine = jax.tree.leaves((fn if hasattr(fn, 'lower') else _jitted(fn))(*operands))
     with jax.enable_x64(new_val=True):
-        exact = jax.tree.leaves(jax.jit(truth)(*widened(operands)))
+        exact = jax.tree.leaves((truth if hasattr(truth, 'lower') else _jitted(truth))(*widened(operands)))
     for ours, theirs in zip(mine, exact, strict=True):
         finite = np.isfinite(np.asarray(theirs))
         assert np.all(np.isfinite(np.asarray(ours, np.float64))[finite]), (
@@ -184,9 +188,9 @@ def _arms(name: str, regime: str, product: str, forms: str) -> tuple:
 
 def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, product, forms):
     """Each form's 16-bit forward through the template, or its forward and gradient, under `forms`
-    (`forms_of`), finite wherever the float64 recurrence's are on the regime's first draws, and on par with
-    its reference arm's from float64 over the site's declared seeds (check 1); a form or gradient it refuses
-    is checked refused and skipped."""
+    (`forms_of`), finite and on par with its reference arm's from float64 over every declared seed (check 1,
+    which refuses any non-finite leaf on every draw using the prepared executables); a form or gradient it
+    refuses is checked refused and skipped."""
     hooks = SITES[name]
     if product == 'forward':
         seeds = SEEDS[name, regime]
@@ -218,20 +222,11 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
         # 12254).
         label = f'the template, {name} under {regime}, its {product}'
         label = label if forms is None else f'{label} ({forms} forms)'
-        # The finite draws and the distance against the portable math run the case's programs outside its
-        # sites: a GPU tier's prepare, whose device runs none, reaches its sites past them, its run checking
-        # them.
+        # Check 1 (`assert_as_exact` and `the_template_is_as_exact_as_fla`) refuses any non-finite leaf on
+        # every draw using the prepared executables; a duplicate `assert_finite` pre-pass outside check 1
+        # compiled unprepared on held GPUs (480 s on A100, 562 s on H100). The distance against the portable
+        # math runs outside its sites, skipped during a GPU tier's prepare.
         preparing = tier_wire.preparing()
-
-        def finite(start: int, stop: int) -> None:
-            for seed in range(start, stop):
-                assert_finite(dew, truth, draws(seed), regime)
-
-        # Its first draws held finite once a site: by the map task that draws them, the judge pooling its
-        # word (`sharded`), where every map task and the judge held them again, each a compile and two runs
-        # of every case's arms, Kimi delta attention's about 8 s a run interpreted (row 5906).
-        if not preparing:
-            sharded(f'{label}, finite', finite, FINITE_SEEDS, upto=FINITE_SEEDS)
         if fla_recorded(hooks):
             the_template_is_as_exact_as_fla(mosaic, f"stability/{name}/{regime}/{product}",
                                             ('out', 'final') if product == 'forward' else LEAVES, label)
@@ -561,3 +556,30 @@ def test_a_key_decays_own_pairs_gradient_near_fp32s_range_is_finite_where_the_re
         grads = pull(d_out)
     assert all(np.isfinite(np.asarray(grad, np.float32)).all() for grad in grads)
     assert float(grads[1][0, 0, 0, 0]) == 33 / 16 * 2.0 ** 67
+
+
+def test_the_templates_scaled_read_reaches_float32s_largest_without_overflowing():
+    """The template's initial memory's gradient where the queries' reads of the output's gradient sum to
+    `2 - 2^-23` and the read's scale is `2^127`: fp32's largest, exactly, as the walk's unsplit read sums it.
+    A coarse read term (`mainloop_backward._coarse_read_issue`) rounded that sum to 2 before the scale and
+    gave inf (row 15206); the portable math scales its queries first and is not finite here."""
+    hooks = recurrence.Hooks(decay='scalar', delta=False, scale=2.0 ** 127)
+    (given,) = draw(hooks, packed=False, seed=0, length=64, rows=1)
+    query = np.zeros(given.query.shape, np.float32)
+    out_grad = np.zeros(given.value.shape, np.float32)
+    # Token 8 anchors the reads' column at 32; the others' products are 8, 2, -8 and -2^-23.
+    for token, read, grad in ((0, 8., 1.), (16, 2., 1.), (32, -16., .5), (48, -1., 2. ** -23), (8, 0., 32.)):
+        query[0, token, 0, 0] = read
+        out_grad[0, token, :, 0] = grad
+    given = dataclasses.replace(given, query=jnp.asarray(query, jnp.bfloat16), starts=None,
+                                key=jnp.zeros(given.key.shape, jnp.bfloat16),
+                                value=jnp.zeros(given.value.shape, jnp.bfloat16),
+                                log_decay=jnp.zeros_like(given.log_decay), state=jnp.zeros_like(given.state))
+
+    def read(state):
+        out, _ = chunk_on('mosaic_gpu', hooks, dataclasses.replace(given, state=state), chunk_size=64)
+        return jnp.sum(out.astype(jnp.float32) * out_grad)
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+        memory = jax.jit(jax.grad(read))(given.state)
+    np.testing.assert_array_equal(memory[0, :, 0, 0], np.finfo(np.float32).max)

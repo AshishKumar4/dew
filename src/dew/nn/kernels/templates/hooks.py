@@ -71,15 +71,17 @@ class RowHook:
     a block at a time (a recurrence's output launch's value blocks, `templates.recurrence.output`): its
     `statistic(block_tile, *read_tiles) -> [rows]`, fp32 partials the launch sums across its walk's steps
     (summation the only combiner: another combiner is another seam), and its `fn(block_tile, total,
-    *side_tiles) -> out_tile`, applied to each block past the walk with every block's total. Both static, as
-    `Hook.fn`, its `sides` (`Side`s on `SIDE_AXES`, a side's tile its block on the tile's rows and columns)
-    loaded at each block, the launch resolving each axis a side names (its head's where it names 'heads', the
-    block's columns its head's own) and none it does not. The launch owns the carry, the staging and the read
-    past the walk; a row hook holds no launch's facts. A launch keys its build by the two functions (each a
-    frozen dataclass of its form, so two forms key apart)."""
+    *side_tiles) -> out_tile`, applied to each block past the walk with every block's total; a hook of no `fn`
+    emits its totals, the launch storing its blocks as computed and its rows' totals beside them, for a
+    statistic its program holds a part of (a norm over several heads' values, `norms.OutputNorm.heads`). Both
+    static, as `Hook.fn`, its `sides` (`Side`s on `SIDE_AXES`, a side's tile its block on the tile's rows and
+    columns) loaded at each block, the launch resolving each axis a side names (its head's where it names
+    'heads', the block's columns its head's own) and none it does not. The launch owns the carry, the staging
+    and the read past the walk; a row hook holds no launch's facts. A launch keys its build by the two
+    functions (each a frozen dataclass of its form, so two forms key apart)."""
 
     statistic: Callable = dataclasses.field(metadata={"static": True})
-    fn: Callable = dataclasses.field(metadata={"static": True})
+    fn: Callable | None = dataclasses.field(metadata={"static": True})
     sides: tuple[Side, ...] = ()
     reads: tuple[int, ...] = dataclasses.field(default=(), metadata={"static": True})
     """The sides its statistic reads, by their places in `sides` (its `fn` reads every one): a launch loads

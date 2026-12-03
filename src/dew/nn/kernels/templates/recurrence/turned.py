@@ -18,10 +18,11 @@ import numpy as np
 
 from dew.algebra import scan
 from dew.nn.derivatives import KernelGlue, contracted
-from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write
+from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
 from dew.nn.kernels.recurrence_algebra import suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add, compensated_difference
 from dew.nn.scatter import gather_positions
+from dew.nn.sharding import rows_like
 
 TWO_PI = (np.float32(2 * np.pi), np.float32(2 * np.pi - float(np.float32(2 * np.pi))))
 """2 pi as fp32's nearest and what it drops, a turn's whole in double float."""
@@ -73,14 +74,14 @@ def call(launch: Callable, query, key, value, g, beta, state, skip, turn, starts
     last's (`frames`, `_in_last_frame`), in at least fp32 and rounded once to their dtype, and the memory it
     enters turned in by minus its own turns, so a document's arithmetic reads no other's turns and the final
     memory each leaves is in its own last frame, the recurrence's. A forked call (`documents`, its `(firsts,
-    loads, stores)` `[B, D]` and `held` stored slots, `chunked_launch.Forked`'s; `state` its table's given
-    memories `[B, S', H, K, V]`; `entry` its documents' entry writes `(key [B, D, R, H, K], value [B, D, R, H,
-    V], weight [B, D, H])` or None) has its walk turn each memory a document takes up as it loads it
-    (`launch`'s `turning`, `chunked_launch.Forked.turning`) and its entry keys with it. Its gradient takes the
-    launch's through the frames, its cotangents halved into the launch and its gradients doubled out (exact),
-    so a gradient's components in a frame, up to its norm, stay finite where the true frame's are; its turns'
-    in the crossing form (`turn_gradient`) from frames each root's first token composes (`_forked_frames`),
-    its final memory's cotangent turned into them."""
+    loads, stores)` or `(firsts, loads, stores, adds)` `[B, D]` and `held` stored slots,
+    `chunked_launch.Forked`'s; `state` its table's given memories `[B, S', H, K, V]`; `entry` its documents'
+    entry writes `(key [B, D, R, H, K], value [B, D, R, H, V], weight [B, D, H])` or None) has its walk turn
+    each memory a document takes up as it loads it (`launch`'s `turning`, `chunked_launch.Forked.turning`)
+    and its entry keys with it. Its gradient takes the launch's through the frames, its cotangents halved
+    into the launch and its gradients doubled out (exact), so a gradient's components in a frame, up to its
+    norm, stay finite where the true frame's are; its turns' in the crossing form (`turn_gradient`,
+    `_laid_documents`), carrying each document's loaded and added slots across the table."""
     starts = _documents_starts(starts, documents, value.shape[1])
     rule = _turned(launch, scale, group, held)
     return rule(query, key, value, g, beta, state, skip, entry, turn, starts, documents, context)
@@ -106,8 +107,8 @@ def _first_tokens(firsts, length: int) -> jax.Array:
     """Each document's first token `[B, T]` of its first slots `firsts` `[B, D]` (one past a row's last,
     none)."""
     firsts = jnp.asarray(firsts, jnp.int32)
-    rows = jnp.arange(firsts.shape[0])[:, None]
-    return jnp.zeros((firsts.shape[0], length), bool).at[rows, firsts].set(True, mode='drop')
+    return scatter_rows(rows_like(jnp.zeros((firsts.shape[0], length), bool), firsts), firsts,
+                        jnp.ones_like(firsts, bool))
 
 
 def _turned_primal(launch, scale, group, held, query, key, value, g, beta, state, skip, entry, turn, starts,
@@ -263,6 +264,42 @@ def _split(x, trailing: int, *, blocks: int, half: int):
     return jnp.reshape(x, (*lead, blocks, 2, half, *x.shape[x.ndim - trailing:]))
 
 
+
+def _crossing_tiles(d_out, value, ids, teams, log, beta, *, group, scale):
+    """The strict lower triangle of group pairs: one batched score product of G(G-1)/2
+    rectangles, never the full C*C. Prefix/decay and group/document masks follow the same
+    packed ordering. Every later/earlier group pairing is computed exactly once.
+    """
+    count = value.shape[-2] // group
+    dst, src = np.tril_indices(count, -1)
+
+    def grouped(x, trailing):
+        return x.reshape(*x.shape[:x.ndim - 1 - trailing], count, group, *x.shape[x.ndim - trailing:])
+
+    def side(x, ix, trailing):
+        return jnp.take(grouped(x, trailing), ix, axis=-2 - trailing)
+
+    left, right = side(d_out, dst, 1), side(value, src, 1)
+    scores = jnp.einsum('...piv,...pjv->...pij', left, right)
+    kept = ((side(teams, dst, 0)[..., :, None] > side(teams, src, 0)[..., None, :])
+            & (side(ids, dst, 0)[..., :, None] == side(ids, src, 0)[..., None, :]))
+    lag = compensated_difference(tuple(side(g, dst, 0)[..., :, None] for g in log),
+                                 tuple(side(g, src, 0)[..., None, :] for g in log))
+    weight = jnp.where(kept, scale * side(beta, src, 0)[..., None, :], 0.)
+    return jnp.where(kept, scores, 0.) * jnp.exp(jnp.where(kept, lag, -jnp.inf)) * weight
+
+
+def _midpoint_pairs(tiles, blocks, half, group):
+    """View the packed lower triangle in each block's later-half × earlier-half order."""
+    groups = half // group
+    start = 2 * groups * np.arange(blocks)[:, None]
+    left = start + np.arange(groups)
+    right = left + groups
+    indices = (right * (right - 1) // 2)[:, :, None] + left[:, None, :]
+    rows = jnp.take(tiles, indices, axis=-3).swapaxes(-3, -2)
+    return rows.reshape(*tiles.shape[:-3], blocks, half, half)
+
+
 def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: float, group: int) -> jax.Array:
     """The crossing sums of a chunk's own pairs `[..., C, A]`: each token `t`'s `sum_{u < t <= s} dA_su (J
     q_s) . k_u`, `dA_su = scale beta_u exp(G_s - G_u) (do_s . v_u)` over pairs of one document (`ids`) and of
@@ -271,47 +308,38 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
     the block midpoint's frame (`phi` less the earlier half's last angle, so readers and writers sum disjoint
     turns and share no prefix under second-order differentiation, row 8656), as a suffix over the later half
     of `(J q_s) . sum_u dA_su k_u` and a prefix over the earlier half of `(J sum_s dA_su q_s) . k_u`; each
-    half's own pairs are the next level's. Every term summed crosses its token: no term cancels another. A
-    chunk is a power of two of whole groups (`turn_gradient`'s), and a level whose blocks are one group each
-    holds no pair a readout apart keeps: the levels stop there (a rank-four call's two smallest, each three
-    small products a chunk). `query` and `key` `[..., C, 2 A]` unrotated, `phi` the chunk's within-chunk
+    half's own pairs are the next level's. Every term summed crosses its token: no term cancels another.
+    The pair-score pass (`do @ v^T`, double-float log-decay lag, `exp`, and gate weights) runs once per chunk
+    (row 7672), and each bisection level slices its own disjoint diagonal blocks so off-block tangents never
+    enter a block's contraction. `query` and `key` `[..., C, 2 A]` unrotated, `phi` the chunk's within-chunk
     double-float turn prefix `(high, low)` `[..., C, A]`, `value` and `d_out` `[..., C, V]`, `log` the log
     decays' prefix `G` as a double float (`precision.compensated_difference` its pairs') and `beta` `[...,
     C]`, `ids` and `teams` `[..., C]` broadcast against them."""
     length = query.shape[-2]
     total = jnp.zeros((*query.shape[:-1], query.shape[-1] // 2), query.dtype)
+    if length <= group:
+        return total
+    doc, team = (jnp.broadcast_to(t, beta.shape) for t in (ids, teams))
+    da = _crossing_tiles(d_out, value, doc, team, log, beta, group=group, scale=scale)
+    limit = np.float32(2.0 ** 125)
     size = length
     while size > group:
         half = size // 2
-        split = functools.partial(_split, blocks=length // size, half=half)
-        q, k, v, do = (split(x, 1) for x in (query, key, value, d_out))
+        blocks = length // size
+        split = functools.partial(_split, blocks=blocks, half=half)
+        q, k = (split(x, 1) for x in (query, key))
         p = tuple(split(part, 1) for part in phi)
-        G = tuple(split(part, 0) for part in log)
-        b, doc, team = (split(x, 0) for x in (beta, *(jnp.broadcast_to(t, beta.shape) for t in (ids, teams))))
-        kept = ((team[..., 1, :, None] > team[..., 0, None, :])
-                & (doc[..., 1, :, None] == doc[..., 0, None, :]))
-        # A pair's log decay of the two double-float prefixes, rounded once (a prefix rounded to fp32 put
-        # it `eps |G|` off, the crossing form's turn gradient 2.5 to 5.3 times the recurrence's error).
-        lag = compensated_difference(tuple(part[..., 1, :, None] for part in G),
-                                     tuple(part[..., 0, None, :] for part in G))
-        # A pair of another document or group selected out before any product meets it, its score, decay
-        # and gate weight each zero there: weighed by exp(-inf) after them, two documents' cotangent of
-        # 2^127 and value of two were inf times zero, and a gate weight past the largest likewise (row 8566).
-        scores = jnp.where(kept, jnp.einsum('...iv,...jv->...ij', do[..., 1, :, :], v[..., 0, :, :]), 0.0)
-        weights = jnp.where(kept, scale * b[..., 0, None, :], 0.0)
-        pairs = scores * jnp.exp(jnp.where(kept, lag, -jnp.inf)) * weights
-        # Each half rotated into the block midpoint's frame: readers sum (mid, s], writers sum -(u, mid].
-        # Scale operands above 2^125 by 0.5 (exact power of two) before rotating so a rotation's <=sqrt(2)
-        # growth cannot overflow before the pair weight enters (base review b9f004f74 F1).
+        # Slice only each block's own (right-half, left-half) submatrix so the block axis stays outside
+        # every contraction and an overflowing tangent in one block never leaks into another.
+        pairs = _midpoint_pairs(da, blocks, half, group)
         neg_mid = tuple(-part[..., 0, -1:, :] for part in p)
         p_later = compensated_add(tuple(part[..., 1, :, :] for part in p), neg_mid)
         p_earlier = compensated_add(tuple(part[..., 0, :, :] for part in p), neg_mid)
         q_raw, k_raw = q[..., 1, :, :], k[..., 0, :, :]
         sq, inv_q = _rotated_scale(q_raw)
         sk, inv_k = _rotated_scale(k_raw)
-        q_later = scan.rotated(q_raw * sq, *scan.rotation(*p_later)).astype(q_raw.dtype)
-        k_earlier = scan.rotated(k_raw * sk, *scan.rotation(*p_earlier)).astype(k_raw.dtype)
-        limit = np.float32(2.0 ** 125)
+        q_later = scan.rotated(q_raw * sq, *scan.rotation(*p_later)).astype(query.dtype)
+        k_earlier = scan.rotated(k_raw * sk, *scan.rotation(*p_earlier)).astype(key.dtype)
         small_p = jax.lax.stop_gradient(jnp.abs(pairs) <= limit)
         p_big = jnp.where(small_p, 0.0, pairs)
         p_small_k = jnp.where(small_p, pairs * jnp.swapaxes(inv_k, -1, -2), 0.0)
@@ -538,15 +566,18 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
                     scale: float, turned: int, held: int, group: int, chunk: int):
     """`turn_gradient`'s chunks of a forked call: each document laid from a chunk's edge (padded to whole
     chunks, as the template and the portable math lay it), the memories entering each chunk (in its opening
-    frame) walked through the call's table (a document's first chunk enters its `loads` slot's memory and its
-    entry write, its last leaves its final in its `stores` slot; slot zero none, the next `S'` the given
-    memories `given`, then the stored ones), and their cotangents (in each chunk's closing frame) walked back
-    (a stored slot's the sum of each document entering it, the row's last document's the final memory's)."""
+    frame) walked through the call's table (a document's first chunk enters its `loads` slot's memory, its
+    `adds` slot's where given, and its entry write, its last leaves its final in its `stores` slot; slot zero
+    none, the next `S'` the given memories `given`, then the stored ones), and their cotangents (in each
+    chunk's closing frame) walked back (a stored slot's the sum of each document entering it via `loads` or
+    `adds`, the row's last document's the final memory's)."""
     work = at_least_fp32(jnp.result_type(query, key, value, d_out))
-    firsts, loads, stores = (jnp.asarray(t, jnp.int32) for t in documents)
+    firsts, loads, stores, *extra = documents
+    firsts, loads, stores = (jnp.asarray(t, jnp.int32) for t in (firsts, loads, stores))
+    adds = None if not extra or extra[0] is None else jnp.asarray(extra[0], jnp.int32)
     batch, length, heads, _ = query.shape
     count = firsts.shape[1]
-    aligned = AlignedDocuments.of(Forked(firsts, loads, stores, None, held), length, chunk)
+    aligned = AlignedDocuments.of(Forked(firsts, loads, stores, None, held, adds), length, chunk)
     chunks = aligned.length // chunk
     real = aligned.laid(jnp.ones((batch, length), jnp.bool_))[0]
 
@@ -580,22 +611,33 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
         opened = entry_write(jnp.moveaxis(key[..., :turned], 2, 3), jnp.moveaxis(value, 2, 3),
                              weight[..., None, None])
     entries = jnp.moveaxis(gather_positions(opened, head), 1, 2)
-    slots = 1 + given.shape[1] + held
+    given_slots = given.shape[1]
+    slots = 1 + given_slots + held
     table = jnp.concatenate([jnp.zeros((batch, 1, *shape[1:]), work),
                              jnp.asarray(given, work)[..., :turned, :],
                              jnp.zeros((batch, held, *shape[1:]), work)], axis=1)
     into = jnp.maximum(aligned.loads, 0)
-    out = jnp.where(aligned.stores > 0, given.shape[1] + aligned.stores, 0)
-    flags = tuple(x[:, None] for x in (first, last, final, into, out))
+    lines = jnp.arange(batch)[:, None]
+    out = jnp.where(aligned.stores > 0, given_slots + aligned.stores, 0)
+    added = None if adds is None else jnp.where(first, adds[lines, head], 0)
+    entering_flags = [first, last, final, into, *(() if added is None else (added,)), out]
     empty = jnp.zeros(shape, work)
     unit = jnp.ones((batch, heads, 1, 1), work)
     table_unit = jnp.ones((batch, slots, heads, 1, 1), work)
-    memories = _walk(functools.partial(_entering, slots=slots), (empty, unit, table, table_unit), *flags,
-                     passes, written, entries, *chunk_rot)
+    memories = _walk(functools.partial(_entering, has_adds=adds is not None),
+                     (empty, unit, table, table_unit),
+                     *(x[:, None] for x in entering_flags), passes, written, entries, *chunk_rot)
     d_held = jnp.asarray(d_final, work)[:, :, :turned]
-    leaving = _walk(functools.partial(_leaving, slots=slots, d_final=d_held),
-                    (empty, unit, jnp.zeros_like(table), table_unit), *flags, passes, read, *chunk_rot,
-                    reverse=True)
+    into_stored = jnp.where(into > given_slots, into - given_slots, 0)
+    leaving_flags = [first, last, final, into_stored]
+    if added is not None:
+        leaving_flags.append(jnp.where(added > given_slots, added - given_slots, 0))
+    leaving_flags.append(aligned.stores)
+    d_table = jnp.zeros((batch, held, *shape[1:]), work)
+    dt_unit = jnp.ones((batch, held, heads, 1, 1), work)
+    leaving = _walk(functools.partial(_leaving, held=held, has_adds=adds is not None, d_final=d_held),
+                    (empty, unit, d_table, dt_unit), *(x[:, None] for x in leaving_flags), passes, read,
+                    *chunk_rot, reverse=True)
 
     def unlaid(total):
         return aligned.unlaid(jnp.reshape(jnp.moveaxis(total, 1, 3),
@@ -609,49 +651,98 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     return (q, k, phi, v, do, log, b, ids, teams, sides, memories, leaving, passes, chunk_rot), unlaid
 
 
-def _slot(at, slots: int, dtype):
-    """A one-hot `[B, slots]` in `dtype` of each row's table slot `at` `[B, 1]`."""
-    return jax.nn.one_hot(at[:, 0], slots, dtype=dtype)
+def _slot_pair(table, scales, slots):
+    """Each row's memory and power of two from its own slot, with the row a batch dimension."""
+    return gather_positions(table, slots)[:, 0], gather_positions(scales, slots)[:, 0]
 
 
-def _entering(carry, chunk, *, slots: int):
+def _store_slot(table, slots, value):
+    """Write one slot per batch row; the row index is never a scattered coordinate."""
+    return jax.vmap(lambda row, slot, x: jax.lax.dynamic_update_index_in_dim(row, x, slot, axis=0))(
+        table, slots[:, 0], value)
+
+
+def _entering(carry, chunk, *, has_adds: bool):
     """A forked walk's chunk forward (`_laid_documents`): the scaled memory entering it (its document's first
-    chunk's from its slot and its entry write), the memory leaving it (rotated into the chunk's closing
-    frame), stored where its document's last chunk stores."""
+    chunk's from its loaded slot, its added slot where `has_adds`, and its entry write), the memory leaving it
+    (rotated into the chunk's closing frame), stored where its document's last chunk stores."""
     memory, m_scale, table, t_scale = carry
-    begins, ends, _, into, out, kept, wrote, entry, cos_c, sin_c = chunk
-    taken_mask = (_slot(into, slots, table.dtype) > 0)[..., None, None, None]
-    taken_scale = jnp.sum(jnp.where(taken_mask, t_scale, 0.0), axis=1)
-    taken = jnp.sum(jnp.where(taken_mask, table, 0.0), axis=1) + entry * (1.0 / taken_scale)
+    if has_adds:
+        begins, ends, _, into, added, out, kept, wrote, entry, cos_c, sin_c = chunk
+    else:
+        begins, ends, _, into, out, kept, wrote, entry, cos_c, sin_c = chunk
+        added = None
+    loaded, load_scale = _slot_pair(table, t_scale, into)
+    one = jnp.asarray(1.0, table.dtype)
+    extra, add_scale = (None, load_scale) if added is None else _slot_pair(table, t_scale, added)
+    taken_scale = jnp.maximum(load_scale, add_scale)
+    first = loaded * (load_scale / taken_scale)
+    second = None if extra is None else extra * (add_scale / taken_scale)
+    written = entry * (one / taken_scale)
+    peak = jnp.maximum(jnp.max(jnp.abs(first), axis=(-2, -1), keepdims=True),
+                       jnp.max(jnp.abs(written), axis=(-2, -1), keepdims=True))
+    if second is not None:
+        peak = jnp.maximum(peak, jnp.max(jnp.abs(second), axis=(-2, -1), keepdims=True))
+    grow = jax.lax.stop_gradient(peak) > np.float32(2. ** 125)
+    factor = jnp.where(grow, jnp.asarray(4., table.dtype), one)
+    first, written = first / factor, written / factor
+    taken = first + written if second is None else first + second / factor + written
+    taken_scale = taken_scale * factor
     memory = jnp.where(begins[..., None, None], taken, memory)
     m_scale = jnp.where(begins[..., None, None], taken_scale, m_scale)
     leaving, next_scale = _transfer((memory, m_scale), kept, wrote, cos_c, -sin_c)
-    into_slot = _slot(out, slots, table.dtype) > 0
-    stores = (ends & (out > 0))[..., None, None, None] & into_slot[..., None, None, None]
-    return (leaving, next_scale, jnp.where(stores, leaving[:, None], table),
-            jnp.where(stores, next_scale[:, None], t_scale)), (memory, m_scale)
+    old, old_scale = _slot_pair(table, t_scale, out)
+    stores = (ends & (out > 0))[..., None, None]
+    table = _store_slot(table, out, jnp.where(stores, leaving, old))
+    t_scale = _store_slot(t_scale, out, jnp.where(stores, next_scale, old_scale))
+    return (leaving, next_scale, table, t_scale), (memory, m_scale)
 
 
-def _leaving(carry, chunk, *, slots: int, d_final):
+def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale):
+    """Accumulate `entering` (scaled by `next_scale`) into stored slot `at` (1-based) where
+    `begins & (at > 0)`, doubling that slot's power-of-two scale whenever either term exceeds 2^125."""
+    active = (begins & (at > 0))[..., None, None]
+    slot = jnp.maximum(at - 1, 0)
+    cur, cur_scale = _slot_pair(d_table, dt_scale, slot)
+    merged = jnp.where(active, jnp.maximum(cur_scale, next_scale), cur_scale)
+    lhs = cur * (cur_scale / merged)
+    rhs = jnp.where(active, entering * (next_scale / merged), 0.0)
+    limit = np.float32(2.0 ** 125)
+    one = jnp.asarray(1.0, d_table.dtype)
+    peak = jax.lax.stop_gradient(jnp.maximum(
+        jnp.max(jnp.abs(lhs), axis=(-2, -1), keepdims=True),
+        jnp.max(jnp.abs(rhs), axis=(-2, -1), keepdims=True)))
+    factor = jnp.where(active & (peak > limit), jnp.asarray(2.0, d_table.dtype), one)
+    inv_factor = one / factor
+    return (_store_slot(d_table, slot, lhs * inv_factor + rhs * inv_factor),
+            _store_slot(dt_scale, slot, merged * factor))
+
+
+def _leaving(carry, chunk, *, held: int, has_adds: bool, d_final):
     """A forked walk's chunk backward (`_laid_documents`): the scaled cotangent of the memory leaving it (its
     document's last chunk's its stored slot's and, the row's last, the final memory's), the memory entering
-    it's (rotated into the chunk's opening frame) summed into its slot where its document's first chunk
-    enters it."""
+    it's (rotated into the chunk's opening frame) summed into the referenced stored slots only."""
     cotangent, c_scale, d_table, dt_scale = carry
-    begins, ends, final, into, out, kept, reader, cos_c, sin_c = chunk
-    slot_mask = ((out > 0)[..., None, None, None]
-                 & (_slot(out, slots, d_table.dtype) > 0)[..., None, None, None])
+    if has_adds:
+        begins, ends, final, into, added, out, kept, reader, cos_c, sin_c = chunk
+    else:
+        begins, ends, final, into, out, kept, reader, cos_c, sin_c = chunk
+        added = None
     one = jnp.asarray(1.0, d_table.dtype)
-    from_scale = jnp.where((out > 0)[..., None, None],
-                           jnp.sum(jnp.where(slot_mask, dt_scale, 0.0), axis=1), one)
-    from_slot = jnp.sum(jnp.where(slot_mask, d_table, 0.0), axis=1)
+    if held:
+        from_slot, from_scale = _slot_pair(d_table, dt_scale, jnp.maximum(out - 1, 0))
+        stores = (out > 0)[..., None, None]
+        from_scale = jnp.where(stores, from_scale, one)
+        from_slot = jnp.where(stores, from_slot, 0.0)
+    else:
+        from_scale = jnp.ones_like(c_scale)
+        from_slot = jnp.zeros_like(cotangent)
     ending = from_slot + jnp.where(final[..., None, None], d_final * (one / from_scale), 0.0)
     cotangent = jnp.where(ends[..., None, None], ending, cotangent)
     c_scale = jnp.where(ends[..., None, None], from_scale, c_scale)
     entering, next_scale = _transfer((cotangent, c_scale), kept, reader, cos_c, sin_c)
-    enter_mask = ((begins & (into > 0))[..., None, None, None]
-                  & (_slot(into, slots, d_table.dtype) > 0)[..., None, None, None])
-    merged_scale = jnp.where(enter_mask, jnp.maximum(dt_scale, next_scale[:, None]), dt_scale)
-    d_table = (d_table * (dt_scale / merged_scale)
-               + jnp.where(enter_mask, entering[:, None] * (next_scale[:, None] / merged_scale), 0.0))
-    return (entering, next_scale, d_table, merged_scale), (cotangent, c_scale)
+    if held:
+        d_table, dt_scale = _gather_slot(d_table, dt_scale, into, begins, entering, next_scale)
+        if added is not None:
+            d_table, dt_scale = _gather_slot(d_table, dt_scale, added, begins, entering, next_scale)
+    return (entering, next_scale, d_table, dt_scale), (cotangent, c_scale)

@@ -25,7 +25,7 @@ import unicodedata
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
 import grain.python as grain
 import numpy as np
@@ -38,7 +38,8 @@ from dew.data.tokens import chunk_table
 if TYPE_CHECKING:
     from datatrove.pipeline.filters.base_filter import BaseFilter
     from jax.typing import ArrayLike
-    from tokenizers import Tokenizer as Backend
+    from tokenizers import AddedToken, Tokenizer as Backend
+    from tokenizers.normalizers import Normalizer
     from transformers import PreTrainedConfig, PreTrainedTokenizerBase
 
     from dew.batch import Batch
@@ -296,22 +297,32 @@ def least_tokens(encoder: Tokenizer) -> Callable[[str], Callable[[int, int], int
     """Where it is proved, for a text, the fewest tokens any encoding by `encoder` of a text holding
     `text[start:end]` spends wholly inside it, whatever stands beside it (`least_tokens(encoder)(text)(start,
     end)`; `dew.decision.layout.SegmentLayout._cut` stops its walk where they overflow): no token holds a
-    pair of bytes its vocabulary holds in no token side by side, so every encoding splits there and each
+    pair of units its vocabulary holds in no token side by side, so every encoding splits there and each
     stretch between two such splits inside the slice holds a token of its own; the slice's two ends, whose
     tokens may run on into what stands beside it, are not counted. Proved where every token written is one
-    of the vocabulary's spellings over the text's bytes as its normalizer leaves them (`_pairs_held`):
-    under no normalizer each pair of the text's own bytes; under NFC (Qwen's) only a pair of ASCII
-    characters whose next character is ASCII too, inside the slice, which NFC leaves as they stand
-    (`_ascii_stays`), counted as written; its `encode` and `offsets` not overridden. None for any other
-    vocabulary, whose walk asks every longer cut."""
+    of the vocabulary's spellings over the text as its normalizer leaves it (`_pairs_held`): a byte-level
+    vocabulary's over its bytes, under no normalizer each pair of the text's own bytes, under NFC (Qwen's)
+    only a pair of ASCII characters whose next character is ASCII too, inside the slice, which NFC leaves as
+    they stand (`_ascii_stays`), counted as written; a vocabulary of characters falling back to bytes
+    (Gemma's) over its characters as its normalizer rewrites each, one for one; its `encode` and `offsets`
+    not overridden. None for any other vocabulary, whose walk asks every longer cut."""
     if not (isinstance(encoder, HFTokenizer) and type(encoder).encode is HFTokenizer.encode
             and type(encoder).offsets is HFTokenizer.offsets):
         return None
     proved = _pairs_held(encoder.tokenizer)
     if proved is None:
         return None
-    held, ascii_held = proved
-    if ascii_held is not None:
+    pairs = proved.pairs
+    if (written := proved.written) is not None:
+        def characters(text: str) -> Callable[[int, int], int]:
+            # Each character as the normalizer writes it, and how many splits stand at or before each.
+            rewritten = text.translate(written)
+            splits = [0, *itertools.accumulate(rewritten[before - 1:before + 1] not in pairs
+                                               for before in range(1, len(rewritten)))]
+            return lambda start, end: _fewest(splits, start, end - 1)
+
+        return characters
+    if (ascii_held := proved.ascii_held) is not None:
         def under_nfc(text: str) -> Callable[[int, int], int]:
             # A split between two ASCII characters before a third, how many stand at or before each.
             splits = [0, *itertools.accumulate(
@@ -328,7 +339,7 @@ def least_tokens(encoder: Tokenizer) -> Callable[[str], Callable[[int, int], int
         mapped = "".join(piece for piece, _ in as_bytes.pre_tokenize_str(text))
         # Each character boundary's byte, and how many splits stand at or before each byte.
         at = [0, *itertools.accumulate(len(character.encode()) for character in text)]
-        splits = [0, *itertools.accumulate(mapped[byte - 1:byte + 1] not in held
+        splits = [0, *itertools.accumulate(mapped[byte - 1:byte + 1] not in pairs
                                            for byte in range(1, len(mapped)))]
         return lambda start, end: _fewest(splits, at[start], at[end] - 1)
 
@@ -362,30 +373,48 @@ def _ascii_stays() -> bool:
     return True
 
 
-_Proved = tuple[frozenset[str], frozenset[str] | None]
+class _Proved(NamedTuple):
+    """What `_pairs_held` proves of the units a vocabulary's tokens spell (`least_tokens`): each pair of
+    units some spelling or added token holds side by side (`pairs`), its units a byte-level pipeline's bytes
+    as ByteLevel writes them, or a character pipeline's characters as its normalizer writes them; a
+    character pipeline's normalizer as each character it rewrites and the one it writes in its place
+    (`written`, None for a byte-level pipeline); and under NFC, which only a byte-level pipeline takes, the
+    pairs of ASCII characters, as written, whose bytes some spelling holds (`ascii_held`)."""
+
+    pairs: frozenset[str]
+    ascii_held: frozenset[str] | None = None
+    written: Mapping[int, str] | None = None
+
+
 _HELD: weakref.WeakKeyDictionary[PreTrainedTokenizerBase, tuple[object, _Proved | None]] = (
     weakref.WeakKeyDictionary())
 _HELD_LOCK = threading.Lock()
 
 
 def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> _Proved | None:
-    """Each pair of byte-level characters some spelling of `tokenizer`'s vocabulary or an added token holds
-    side by side, and whether it normalizes to NFC, where every token it writes is proved one of those
-    spellings over the text's bytes as its normalizer leaves them; None where it is not. Proved for
-    transformers' own encoding path, as 5.17 states it: `PreTrainedTokenizerFast`, GPT-2's class and Qwen's
-    two (`Qwen2Tokenizer`, `Qwen3_5Tokenizer`), each building its backend and no encoding of its own, which
-    pass the raw text to their backend untruncated; a class of its own may rewrite it. A backend of no
-    normalizer or NFC, a ByteLevel pre-tokenizer adding no space alone or after splits that keep every
-    character, a BPE without dropout, affixes or byte fallback holding every byte under one id each (ids
-    two spellings share merge as either), added tokens that strip or widen nothing, and a ByteLevel
-    post-processor or none. Kept by tokenizer beside what it was read of, its settings, its vocabulary's
-    spellings and its added tokens, and read again where any of them changed in place (a model or a
-    component replaced, tokens added); merges, which choose among the spellings, it does not read."""
+    """Each pair of units some spelling of `tokenizer`'s vocabulary or an added token holds side by side,
+    where every token it writes is proved one of those spellings over the text as its normalizer leaves it
+    (`_Proved`); None where it is not. Proved for transformers' own encoding path, as 5.17 states it:
+    `PreTrainedTokenizerFast`, GPT-2's class, Gemma's (`GemmaTokenizer`) and Qwen's two (`Qwen2Tokenizer`,
+    `Qwen3_5Tokenizer`), each building its backend and no encoding of its own, which pass the raw text to
+    their backend untruncated; a class of its own may rewrite it. A BPE without dropout or affixes holding
+    each spelling under an id of its own (ids two spellings share merge as either), added tokens that strip
+    or widen nothing, and a byte-level pipeline (`_byte_pairs`) or, its BPE falling back to bytes, a
+    character pipeline (`_character_pairs`). Kept by tokenizer beside what it was read of, its settings, its
+    vocabulary's spellings and its added tokens, and read again where any of them changed in place (a
+    model or a component replaced, tokens added); merges, which choose among the spellings, it does not
+    read."""
     from tokenizers import models
-    from transformers import GPT2Tokenizer, PreTrainedTokenizerFast, Qwen2Tokenizer, Qwen3_5Tokenizer
+    from transformers import (
+        GemmaTokenizer,
+        GPT2Tokenizer,
+        PreTrainedTokenizerFast,
+        Qwen2Tokenizer,
+        Qwen3_5Tokenizer,
+    )
 
     if not isinstance(tokenizer, PreTrainedTokenizerFast) or type(tokenizer) not in (
-            PreTrainedTokenizerFast, GPT2Tokenizer, Qwen2Tokenizer, Qwen3_5Tokenizer):
+            PreTrainedTokenizerFast, GPT2Tokenizer, GemmaTokenizer, Qwen2Tokenizer, Qwen3_5Tokenizer):
         return None
     backend = tokenizer.backend_tokenizer
     model = backend.model
@@ -410,44 +439,107 @@ def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> _Proved | None:
 
 
 def _pairs_of(backend: Backend, vocabulary: Mapping[str, int]) -> _Proved | None:
-    """`_pairs_held`'s pairs, and whether it normalizes to NFC, of the backend `tokenizers.Tokenizer` and its
-    vocabulary's spellings alone."""
-    from tokenizers import models, pre_tokenizers
+    """`_pairs_held`'s proof of the backend `tokenizers.Tokenizer` and its vocabulary's spellings alone: a
+    BPE's without dropout or affixes, each spelling its own id, its added tokens stripping and widening
+    nothing; a byte-level pipeline's (`_byte_pairs`), or one falling back to bytes (`_character_pairs`)."""
+    from tokenizers import models
 
-    normalizer, pre, post, model = (backend.normalizer, backend.pre_tokenizer, backend.post_processor,
-                                    backend.model)
-    if pre is None:
-        return None
-    normalized = normalizer is not None and json.loads(normalizer.__getstate__()) == {"type": "NFC"}
-    stated = json.loads(pre.__getstate__())
-    steps = stated.get("pretokenizers", []) if stated.get("type") == "Sequence" else [stated]
-    # Splits that keep every character, then the bytes, no space added before them.
-    split = all(step.get("type") == "Split" and step.get("behavior") != "Removed" for step in steps[:-1])
-    last = steps[-1] if steps else {}
-    if (not (normalizer is None or (normalized and _ascii_stays())) or not split
-            or last.get("type") != "ByteLevel" or last.get("add_prefix_space") is not False
-            or not isinstance(model, models.BPE) or model.dropout is not None
-            or model.byte_fallback or model.continuing_subword_prefix or model.end_of_word_suffix
-            or not (post is None or json.loads(post.__getstate__()).get("type") == "ByteLevel")):
-        return None
+    model = backend.model
     added = list(backend.get_added_tokens_decoder().values())
+    if (not isinstance(model, models.BPE) or model.dropout is not None or model.continuing_subword_prefix
+            or model.end_of_word_suffix or len(set(vocabulary.values())) != len(vocabulary)
+            or any(token.lstrip or token.rstrip or token.single_word for token in added)):
+        return None
+    pre = None if backend.pre_tokenizer is None else json.loads(backend.pre_tokenizer.__getstate__())
+    steps = [] if pre is None else pre.get("pretokenizers", []) if pre.get("type") == "Sequence" else [pre]
+    post = None if backend.post_processor is None else json.loads(backend.post_processor.__getstate__())
+    proving = _character_pairs if model.byte_fallback else _byte_pairs
+    return proving(backend.normalizer, steps, post, vocabulary, added)
+
+
+def _splitting(steps: Sequence[Mapping[str, object]]) -> bool:
+    """Whether pre-tokenizer `steps` only split, keeping every character: a split only adds the splits
+    every encoding makes."""
+    return all(step.get("type") == "Split" and step.get("behavior") != "Removed" for step in steps)
+
+
+def _spelled_pairs(texts: Sequence[str]) -> frozenset[str]:
+    """Each pair of units side by side in some text of `texts`."""
+    return frozenset(text[at:at + 2] for text in texts for at in range(len(text) - 1))
+
+
+def _byte_pairs(normalizer: Normalizer | None, steps: Sequence[Mapping[str, object]], post: Mapping | None,
+                vocabulary: Mapping[str, int], added: Sequence[AddedToken]) -> _Proved | None:
+    """A byte-level pipeline's proof (`_pairs_of`): no normalizer or NFC, splits that keep every character
+    and then the bytes (ByteLevel adding no space), a BPE holding every byte, and a ByteLevel post-processor
+    or none; under NFC no added token read as it normalizes."""
+    from tokenizers import pre_tokenizers
+
+    normalized = normalizer is not None and json.loads(normalizer.__getstate__()) == {"type": "NFC"}
+    last = steps[-1] if steps else {}
     # An added token NFC matches as it normalizes, not as it is spelled: none is read under it.
-    if (not set(pre_tokenizers.ByteLevel.alphabet()) <= vocabulary.keys()
-            or len(set(vocabulary.values())) != len(vocabulary)
-            or any(token.lstrip or token.rstrip or token.single_word or (normalized and token.normalized)
-                   for token in added)):
+    if (not (normalizer is None or (normalized and _ascii_stays())) or not _splitting(steps[:-1])
+            or last.get("type") != "ByteLevel" or last.get("add_prefix_space") is not False
+            or not (post is None or post.get("type") == "ByteLevel")
+            or not set(pre_tokenizers.ByteLevel.alphabet()) <= vocabulary.keys()
+            or any(normalized and token.normalized for token in added)):
         return None
     as_bytes = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
 
     def mapped(text: str) -> str:
         return "".join(piece for piece, _ in as_bytes.pre_tokenize_str(text))
 
-    texts = [*vocabulary, *(mapped(token.content) for token in added)]
-    pairs = frozenset(text[at:at + 2] for text in texts for at in range(len(text) - 1))
+    pairs = _spelled_pairs([*vocabulary, *(mapped(token.content) for token in added)])
     # Under NFC, the pairs of ASCII characters as they are written, read once.
     written = (chr(first) + chr(second) for first, second in itertools.product(range(128), repeat=2))
     ascii_held = frozenset(pair for pair in written if mapped(pair) in pairs) if normalized else None
-    return pairs, ascii_held
+    return _Proved(pairs, ascii_held)
+
+
+_BYTE_SPELLINGS = frozenset(f"<0x{byte:02X}>" for byte in range(256))
+"""How a BPE falling back to bytes spells each byte of a character its vocabulary lacks (tokenizers' own,
+`<{:#04X}>`)."""
+
+
+def _character_pairs(normalizer: Normalizer | None, steps: Sequence[Mapping[str, object]],
+                     post: Mapping | None, vocabulary: Mapping[str, int], added: Sequence[AddedToken]
+                     ) -> _Proved | None:
+    """A character pipeline's proof (`_pairs_of`), its BPE falling back to bytes (Gemma's): a normalizer
+    replacing one character by one or none (`_rewritten`), splits that keep every character or none, a
+    template's post-processor or none, which only adds tokens beside the text's, and every byte spelled in
+    the vocabulary, so a character it lacks is its bytes' tokens and never the unknown token. No spelling but
+    a byte's starts or ends as one does, so no merge joins a byte's token to another's: every token is a
+    spelling over the characters, a byte of one, or an added token."""
+    written = _rewritten(normalizer)
+    if (written is None or not _splitting(steps)
+            or not (post is None or post.get("type") == "TemplateProcessing")
+            or not vocabulary.keys() >= _BYTE_SPELLINGS
+            or any(spelling not in _BYTE_SPELLINGS
+                   and (spelling[:6] in _BYTE_SPELLINGS or spelling[-6:] in _BYTE_SPELLINGS)
+                   for spelling in vocabulary)):
+        return None
+    # An added token read as written or as it normalizes spans the same characters, rewritten one for one.
+    return _Proved(_spelled_pairs([*vocabulary, *(token.content.translate(written) for token in added)]),
+                   written=written)
+
+
+def _rewritten(normalizer: Normalizer | None) -> dict[int, str] | None:
+    """Each character `normalizer` rewrites and the one it writes in its place, where it only ever replaces
+    a character by one (a `Replace` of a string of one, alone or in a sequence, each step rewriting what the
+    last wrote); none for no normalizer; None for any other, which may join, split or drop characters."""
+    if normalizer is None:
+        return {}
+    stated = json.loads(normalizer.__getstate__())
+    table: dict[int, str] = {}
+    for step in stated.get("normalizers", []) if stated.get("type") == "Sequence" else [stated]:
+        pattern, content = step.get("pattern"), step.get("content")
+        found = pattern.get("String") if isinstance(pattern, dict) else None
+        if (step.get("type") != "Replace" or not isinstance(found, str) or len(found) != 1
+                or not isinstance(content, str) or len(content) != 1):
+            return None
+        table = {code: content if value == found else value for code, value in table.items()}
+        table.setdefault(ord(found), content)
+    return table
 
 
 class ByteTokenizer:
@@ -787,18 +879,6 @@ class Normalized(grain.MapTransform):
         text = element[self.field]
         text = text.decode("utf-8") if isinstance(text, bytes) else str(text)
         return {**element, self.field: unicodedata.normalize(self.form, text)}
-
-
-@dataclasses.dataclass(frozen=True)
-class MinChars:
-    """Whether the text in `field` holds at least `count` characters."""
-
-    count: int
-    field: str = "text"
-    reason = "too_short"
-
-    def __call__(self, element: Batch) -> bool:
-        return len(str(element[self.field])) >= self.count
 
 
 class Curated(abc.ABC):
