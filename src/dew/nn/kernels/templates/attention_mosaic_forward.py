@@ -1736,10 +1736,11 @@ def _consumer_walk(program: _Program, family: mosaic.Family, streams, walking, r
     def segment(step, lo, hi):
         return program.segmented(step, run, lo, hi)
 
+    lo, hi = reach
     if walking is not None:
-        return _persisted_walk(family, walking, *reach, products=program.products, ahead=ahead,
+        return _persisted_walk(family, walking, lo, hi, products=program.products, ahead=ahead,
                                segment=segment)
-    return _walk_of(family, streams, *reach, counted, interpret=interpret, products=program.products,
+    return _walk_of(family, streams, lo, hi, counted, interpret=interpret, products=program.products,
                     ahead=ahead, segment=segment)
 
 

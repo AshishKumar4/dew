@@ -479,10 +479,12 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                               queries=queries, walk_rows=walk_rows)
     # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
     # (the consumer's `walked`: `_Program.segmented` of a causal call's `forward_whole_run`; a peak walk's,
-    # a decided one's and a certified one's walk theirs whole), stated so.
+    # a decided one's and a certified one's walk theirs whole), stated so; a persistent launch's tiles one
+    # loop of its count (`persistent.tiled`'s marker).
     cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
                                 training=training, counted=counted, shared_by=shared_by, splits=splits,
-                                segmented=(segmented and not (training or peaks or decides or certified)
+                                segmented=(segmented and not (training or peaks or decides or certified
+                                                              or persistent)
                                            and not program.ahead and spec.form == "causal"), parts=parts)
     grid, grid_names = (heads, batch, queries // pair * splits), ("heads", "batch", "q_tiles")
     if persistent and multiprocessors is not None:
