@@ -41,6 +41,9 @@ def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> jcore
     outvars = [swapped.get(atom, atom) if isinstance(atom, jcore.Var) else atom for atom in tangents]
     body = jaxpr.replace(invars=[*jaxpr.invars, *values], outvars=outvars, eqns=equations,
                          debug_info=jaxpr.debug_info.with_unknown_names())
+    # Every call opened (a library function's own custom derivative's primal, a jit's body): the derivative
+    # is one program of the language, which extraction reads and a generated module prints.
+    body = programs.flattened(body)[0]
     live = programs.live(body.eqns, body.outvars)
     return closed.replace(jaxpr=programs.with_equations(body, live))
 
