@@ -17,7 +17,8 @@ import ml_dtypes
 import numpy as np
 from flax import linen as nn
 
-from dew.nn.derivatives import Protected, contracted, declared_tangent, straight_through
+from dew.algebra import tangents
+from dew.nn.derivatives import contracted, straight_through
 from dew.nn.float_bits import exact_power2, largest_magnitude, raw_fields
 from dew.nn.precision import at_least_fp32, correctly_rounded_divide, divided
 
@@ -112,19 +113,13 @@ def _peak(axis, x):
     return largest_magnitude(x, axis)
 
 
-def _peak_tangent(axis, primals, tangents):
-    (x,), (moved,) = primals, tangents
-    # The float maximum's derivative, its tie pullback jnp.max's own (the cotangent shared among tied maxima).
-    _, tangent = jax.jvp(lambda x: jnp.max(jnp.abs(x), axis=axis), (x,), (moved,))
-    return largest_peak(axis, x), tangent
-
-
 largest_peak = contracted("test_a_largest_peak_holds_the_float_maximums_derivative_at_every_order")(
-    declared_tangent(Protected(), _peak, _peak_tangent, nondiff_argnums=(0,)))
+    tangents.derived(_peak, "largest_peak", layout="rows", axes=lambda axis: axis, nondiff_argnums=(0,)))
 """`x`'s largest magnitude along `axis` (an int, a tuple of them, or None for every axis): its words'
 (`float_bits.largest_magnitude`), exact at every width on every platform, a NaN above every magnitude
-where XLA:CPU's YNNPACK float maximum drops one (row 14083), with the float maximum's derivative, declared
-(row 14202): its tangent the moved maximum's, shared among tied maxima as `jnp.max`'s. A block scale read
+where XLA:CPU's YNNPACK float maximum drops one (row 14083), with the float maximum's derivative, the
+engine's (`dew.algebra.tangent_cases`' `largest_peak`, row 14202): its tangent the moved maximum's, shared
+among tied maxima as `jnp.max`'s. A block scale read
 from it (`fp8_block_cast`'s, `algebra.bits.nvfp4_coded`'s tensor scale) keeps that scale's derivative,
 where a word maximum's alone is zero."""
 

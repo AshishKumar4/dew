@@ -490,11 +490,13 @@ _TEXTS = {
     "composing": ("cafe\u0301 nai\u0308ve A\u030angstro\u0308m \u1100\u1161\u11a8 ga\u0300 plain text "
                   "e\u0301e ") * 8,
     "added": ("a note <|endoftext|>the next  one<|im_start|>end<|im_end|> " * 12),
+    "fallback": ("plain \ue000 words\U000f0001\U000f0002 and \ue001\ue002 more " * 8),
 }
 _BESIDE = ["", " ", "   ", "x", "a   ", "\n\n", "<|endoftext|>", "<|im_start|>", "é", "\u0301", "\u0308",
-           "\u1161", "\u11a8", "🙂", "==="]
+           "\u1161", "\u11a8", "🙂", "===", "\ue000", "\U000f0001"]
 """What stands before or after a slice: spaces, a letter, an added token, a combining mark or a jamo that
-composes with the slice's last character, a character of several bytes, a symbol run."""
+composes with the slice's last character, a character of several bytes, a symbol run, a private-use character
+a vocabulary of characters spells by its bytes."""
 _FIXTURES = Path(__file__).parent / "fixtures"
 _QWEN = {"qwen2-tiny": _FIXTURES / "hf" / "qwen38-dense-tiny",
          "qwen3_5-tiny": _FIXTURES / "slot_readout" / "tiny"}
@@ -502,20 +504,29 @@ _QWEN = {"qwen2-tiny": _FIXTURES / "hf" / "qwen38-dense-tiny",
 _QWEN35 = _FIXTURES / "tokenizers" / "qwen3.5-0.8b"
 """The pinned Qwen3.5-0.8B's tokenizer files, at revision 2fc06364715b of its release (fetched, each pinned by
 its sha256)."""
-_VOCABULARIES = ["gpt2", *_QWEN, "qwen3.5"]
-"""The vocabularies `least_tokens` proves apart: GPT-2's, Qwen's two classes' tiny pipelines and the
-released Qwen3.5's."""
+_GEMMA4 = _FIXTURES / "tokenizers" / "gemma-4-e2b"
+"""The pinned Gemma 4 E2B's tokenizer.json, at revision 433813a66963 of its release (fetched, pinned by its
+sha256): characters under one-for-one replacement, falling back to bytes."""
+_VOCABULARIES = ["gpt2", *_QWEN, "qwen3.5", "gemma4"]
+"""The vocabularies `least_tokens` proves apart: GPT-2's, Qwen's two classes' tiny pipelines, the released
+Qwen3.5's and the released Gemma 4's."""
 
 
 def _vocabulary(name: str, directory: Path) -> str:
     """`name`'s tokenizer files (`_VOCABULARIES`): GPT-2's; the released Qwen3.5's, fetched into `directory`;
-    a Qwen fixture's written to `directory` with that release's post-processor (ByteLevel, as its
-    tokenizer.json states it), where the fixture's adds its template's tokens."""
+    the released Gemma 4's tokenizer.json, fetched into `directory` beside the class its release names
+    (`GemmaTokenizer`); a Qwen fixture's written to `directory` with that release's post-processor
+    (ByteLevel, as its tokenizer.json states it), where the fixture's adds its template's tokens."""
     if name == "gpt2":
         return str(tokenizer_files("gpt2"))
     if name == "qwen3.5":
         for file in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
             shutil.copy(load("fetched_fixtures").local(_QWEN35 / file), directory / file)
+        return str(directory)
+    if name == "gemma4":
+        shutil.copy(load("fetched_fixtures").local(_GEMMA4 / "tokenizer.json"), directory / "tokenizer.json")
+        (directory / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "GemmaTokenizer",
+                                                                     "add_bos_token": True}))
         return str(directory)
     for file in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
         (directory / file).write_bytes((_QWEN[name] / file).read_bytes())
@@ -610,6 +621,44 @@ def test_a_state_cut_under_an_added_token_nfc_matches_as_it_normalizes_walks_eve
     [laid] = _rows(proved, segments, "K" * 600 + "q" * 40, room)
     assert [laid] == _rows(walked, segments, "K" * 600 + "q" * 40, room)
     assert laid.state_characters_cut == 40, laid
+
+
+_BLOCK = "\u2580"
+"""A character the merging vocabulary below spells by its bytes alone, E2 96 80."""
+
+
+def _byte_merges(directory: Path) -> str:
+    """Gemma's pipeline (`GemmaTokenizer`: characters, spaces replaced, falling back to bytes) over a
+    vocabulary whose merges join byte tokens, up to two `_BLOCK`s' six bytes in one token across the
+    characters' seam: two `_BLOCK`s are then one token, though no spelling holds them side by side."""
+    from tokenizers import Tokenizer, models
+
+    bytes_ = [f"<0x{byte:02X}>" for byte in range(256)]
+    block = ["<0xE2>", "<0x96>", "<0x80>"]
+    joined = ["".join(block[:2]), "".join(block), "".join(block) * 2]
+    spellings = ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>", *bytes_, "\u2581",
+                 *(chr(code) for code in range(33, 127)), *joined]
+    merges = [(block[0], block[1]), (joined[0], block[2]), (joined[1], joined[1])]
+    backend = Tokenizer(models.BPE({spelling: at for at, spelling in enumerate(spellings)}, merges,
+                                   byte_fallback=True, fuse_unk=True, unk_token="<unk>"))
+    backend.save(str(directory / "tokenizer.json"))
+    (directory / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "GemmaTokenizer"}))
+    return str(directory)
+
+
+def test_a_vocabulary_whose_merges_join_byte_tokens_counts_no_more_tokens_than_it_spends(tmp_path):
+    """A vocabulary falling back to bytes whose merges join byte tokens across characters (`_byte_merges`: two
+    `_BLOCK`s one token) proves no count of the tokens inside a slice past what its encoding spends there:
+    600 `_BLOCK`s are 300 tokens, where a count read off its spellings, no spelling holding two `_BLOCK`s side
+    by side, finds a token at each of their 599 seams (row 11839: a cut whose count overflows stops its walk
+    short of a longer cut that fits)."""
+    encoder = HFTokenizer(_byte_merges(tmp_path), local_files_only=True)
+    text = _BLOCK * 600
+    spent = len(encoder.encode(text, add_special_tokens=False))
+    assert spent == 300
+    of = least_tokens(encoder)
+    assert of is None or of(text)(0, len(text)) <= spent
+
 
 def _rows(encoder, segments, state: str, max_len: int):
     """A question row over `segments` and `release`'s question, its state `state`, in `max_len` tokens."""

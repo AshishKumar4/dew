@@ -38,7 +38,6 @@ from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_mosaic,
-    attention_mosaic_forward,
     axes,
     cost,
     emission,
@@ -72,20 +71,13 @@ def packable(hooks: Hooks | None) -> bool:
     return merged.output_hook_refusal(hooks.output) is None
 
 
-def _packed_output_params(params: tuple[Side, ...], *, heads: int, kv_heads: int) -> tuple[Side, ...]:
+def _packed_output_params(params: tuple[Side, ...], *, kv_heads: int) -> tuple[Side, ...]:
     """Pack `output_params` (`Kind.OUTPUT`, or ungrouped `Kind.HEAD`) onto grouped decode rows
     `[B, T·G, KV, ...]` for in-kernel single-slice forward fusion (`Kind.QUERY` and grouped `Kind.HEAD` defer
-    to `merged_finished` to preserve `[Q_tile, 1]` and scalar `()` shapes, row 5385)."""
-    group = heads // kv_heads
-    packed_list: list[Side] = []
-    for param in params:
-        if param.axes == Kind.HEAD:
-            assert group == 1, "grouped single-slice calls defer Kind.HEAD hooks to preserve scalar shape"
-            packed_list.append(param)
-        else:
-            assert param.axes == Kind.OUTPUT, "single-slice forward packs Kind.OUTPUT and ungrouped Kind.HEAD"
-            packed_list.append(Side(grouped_rows(param.value, kv_heads), Kind.OUTPUT))
-    return tuple(packed_list)
+    to `merged_finished` to preserve `[Q_tile, 1]` and scalar `()` shapes, row 5385: `planned`'s
+    `defer_merge`)."""
+    return tuple(param if param.axes == Kind.HEAD else Side(grouped_rows(param.value, kv_heads), Kind.OUTPUT)
+                 for param in params)
 
 
 def serves(query: jax.Array, key: jax.Array, hooks: Hooks | None, *, natural: bool,
@@ -381,7 +373,8 @@ def launch_programs(rows: jax.Array, config: attention_mosaic.Tiles) -> int:
     within its programs' rows (`MosaicForward.parts`, `_extents`' batch its rows less their parts), no
     program of their own (counted as one each, an fp32 step of 8 rows of 8 key heads, 64 programs, filled
     an H100's 132 on paper and walked its keys whole, 2026-11-26 audit)."""
-    return rows.shape[0] * rows.shape[2] * math.ceil(rows.shape[1] / (config.consumers * config.block_q))
+    padded = axes.whole(max(rows.shape[1], 1), config.query_multiple)
+    return rows.shape[0] * rows.shape[2] * (padded // (config.consumers * config.block_q))
 
 
 def _merge_seconds(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
@@ -449,7 +442,7 @@ def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config:
         # As the launch pads its call (`padded_call`: its queries at its consumers' tiles) and its columns
         # (`attention_mosaic._width`: `head_width`'s, then its family's column unit at the dtype it stages,
         # `_columns`; an fp32 step's bf16 parts pad 32 columns to 64, train 1407's K-F3 review).
-        rows = axes.whole(max(queries, 1), attention_mosaic_forward.inference_query_block(config))
+        rows = axes.whole(max(queries, 1), config.query_multiple)
         family = attention_mosaic.bundle_of(config, staged, target=target)
         width = attention_mosaic._width(value.shape[-1], family, staged)
     padded = jax.ShapeDtypeStruct((batch, slices, rows, heads, width), jnp.float32)
@@ -545,7 +538,7 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     if defer_merge:
         whole = dataclasses.replace(hooks, initial=initial, output=NO_HOOK)
     else:
-        packed_out = _packed_output_params(hooks.output.sides, heads=query.shape[2], kv_heads=kv_heads)
+        packed_out = _packed_output_params(hooks.output.sides, kv_heads=kv_heads)
         whole = dataclasses.replace(hooks, initial=initial,
                                     output=dataclasses.replace(hooks.output, sides=packed_out))
     if hooks.score.fn is not None and group > 1:
