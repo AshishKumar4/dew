@@ -544,6 +544,12 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
             return attention_quantized.attend(query, key, value, spans, hooks)
         from .kernels.templates import attention_route
 
+        if hooks.query.fn is not None and not attention_route.holds_prologue(query, key, value, spans, hooks,
+                                                                             in_key=in_key):
+            # No launch takes the query's prologue: both taken here, as the call's eager program takes them
+            # (its values no longer the transformed keys' columns, `_key_applied`).
+            in_key = in_key and hooks.key.fn is None
+            query, key, hooks = template.prologues_taken(query, key, hooks)
         return attention_route.attend(query, key, value, spans, hooks, in_key=in_key)
     # The GPU arms are Pallas launches, which have no partitioning rule, so each shard runs them on its own
     # rows and heads. A dropping call's draw takes each shard's global rows and heads from the query's own

@@ -319,13 +319,11 @@ def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, h
                                             functools.cache(mosaic), triton)).kernel
 
 
-@tuning.one_call
-def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: bool):
-    """The forward on its mainloop (`_mainloop`), its output in `config.out_dtype` where it names one (an
-    output hook's input, `attend`): a training forward keeping its output for the backward's D
-    where the call takes that (`takes_output_residuals`), the Mosaic and the Pallas-Triton one alike,
-    whichever mainloop runs the backward (the residuals are every mainloop's, `output_split`)."""
+    """`_forward`'s choices, `(kept, binding, decodes, mainloop)`: the residuals it keeps, its Mosaic op and
+    bound arguments and whether a decode step serves it (each traced once, where asked), and its mainloop
+    (`_mainloop`)."""
     form = {"scale": config.scale, "natural": config.natural}
     if hooks.rounds is not None:
         # A quantized call's weights round at each row's maximum, which the anchored training walk alone
@@ -366,7 +364,35 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         return attention_triton.unfitted(query, key, value, spans, hooks, residuals=kept,
                                          out_dtype=config.out_dtype, **form, **check)
 
-    mainloop = _mainloop(mosaic, spans, hooks, unfitted)
+    return kept, binding, decodes, _mainloop(mosaic, spans, hooks, unfitted)
+
+
+def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
+                   in_key: bool = False) -> bool:
+    """Whether a call's forward launches take `hooks`' query prologue where their consumers load the query,
+    its primal and its training forward alike (the Mosaic mainloop's, `attention_mosaic._holds_prologue`). A
+    caller takes the prologues before a call whose launches hold none, as its eager program takes them:
+    taken within the route, a Qwen3-8B layer's compiled peak passed its eager one's by its query and keys
+    (M-NA-99)."""
+    if hooks.query.fn is None:
+        return False
+    config = _Config(None, *run_forms(), None, in_key, jax.config.jax_default_matmul_precision)
+    for residuals in (False, True):
+        _, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
+        if mainloop != 'mosaic' or decodes() or binding()[0].query_mod is None:
+            return False
+    return True
+
+
+@tuning.one_call
+def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+             config: _Config, *, residuals: bool):
+    """The forward on its mainloop (`_mainloop`), its output in `config.out_dtype` where it names one (an
+    output hook's input, `attend`): a training forward keeping its output for the backward's D
+    where the call takes that (`takes_output_residuals`), the Mosaic and the Pallas-Triton one alike,
+    whichever mainloop runs the backward (the residuals are every mainloop's, `output_split`)."""
+    form = {"scale": config.scale, "natural": config.natural}
+    kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
     if mainloop == 'mosaic':
         if decodes():
             from dew.nn.kernels.templates import attention_decode
