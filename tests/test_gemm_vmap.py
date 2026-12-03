@@ -107,8 +107,7 @@ def test_vmap_folds_batch_dimensions_into_single_gemm_launch():
 def test_vmap_folds_singleton_group_sides_and_preserves_named_dispatch():
     """Vmapped dense `gemm` and `gemm_t` fold both unmapped `(1, N)` and mapped `(B, 1, N)` singleton
     `('groups', ...)` sides cleanly without crashing, and unfoldable vmapped calls preserve named dispatch
-    (`cutlass`/`xla`) while raising `selection.KernelRefused` for forced Pallas kernels
-    (row 6104)."""
+    (`cutlass`/`xla`), a forced Pallas kernel run once a batch element as its unmapped calls (row 6104)."""
     from dew.nn.kernels import selection
 
     rng = np.random.default_rng(61042)
@@ -167,12 +166,18 @@ def test_vmap_folds_singleton_group_sides_and_preserves_named_dispatch():
     np.testing.assert_array_equal(np.asarray(dw_shared), np.asarray(ref_dw_shared))
     np.testing.assert_array_equal(np.asarray(dw_mapped), np.asarray(ref_dw_mapped))
 
-    # Unfoldable grouped vmap: forced mosaic raises KernelRefused; xla/cutlass route via selection.
+    # Unfoldable grouped vmap: forced mosaic runs once a batch element, as its unmapped calls; xla/cutlass
+    # route via selection.
     gs = jnp.asarray([32, 32], jnp.int32)
     gw = jnp.asarray(rng.standard_normal((b, 2, k, n)) / np.sqrt(k), jnp.bfloat16)
     with generation.assumed("sm90"):
-        with generation.chosen(grouped_matmul="mosaic"), pytest.raises(selection.KernelRefused):
-            jax.vmap(lambda x, w: gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16, interpret_on_cpu=True))(xs, gw)
+        with generation.chosen(grouped_matmul="mosaic"):
+            def grouped(x, w):
+                return gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
+
+            mapped = jax.vmap(grouped)(xs, gw)
+            each = jnp.stack([grouped(xs[i], gw[i]) for i in range(b)])
+        np.testing.assert_array_equal(np.asarray(mapped), np.asarray(each))
         with generation.chosen(grouped_matmul="xla"), generation.routes() as seen:
             jax.jit(jax.vmap(lambda x, w: gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16,
                                                     interpret_on_cpu=True)))(xs, gw)
@@ -186,11 +191,10 @@ def test_vmap_folds_singleton_group_sides_and_preserves_named_dispatch():
 @lowers("sm90")
 def test_vmap_unfolded_named_triton_lowers_for_cuda():
     """An unfoldable 2-batch grouped `gemm` / `gemm_t` lowers natively through forced `triton`
-    (`interpret_on_cpu=False`) on CUDA while refusing non-batchable forced `mosaic` or CPU-interpreted
-    `triton` with `selection.KernelRefused` (row 6104)."""
+    (`interpret_on_cpu=False`) on CUDA, and through a non-batchable forced `mosaic` or CPU-interpreted
+    `triton` once a batch element (row 6104)."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels import selection
 
     b, m, k, n = 2, 64, 64, 64
     xs = jax.ShapeDtypeStruct((b, m, k), jnp.bfloat16)
@@ -206,14 +210,15 @@ def test_vmap_unfolded_named_triton_lowers_for_cuda():
     with generation.chosen(grouped_matmul="triton"), generation.routes() as seen_dw:
         lowered_for(dw, (xs, dys, gs), "sm90")
     assert any(r.kernel == "triton" for r in seen_dw), seen_dw
-    with generation.chosen(grouped_matmul="mosaic"), pytest.raises(selection.KernelRefused):
+    with generation.chosen(grouped_matmul="mosaic"), generation.routes() as seen_mosaic:
         lowered_for(fwd, (xs, gw, gs), "sm90")
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="triton"),
-          pytest.raises(selection.KernelRefused)):
-        jax.eval_shape(
+    assert any(r.kernel == "mosaic" for r in seen_mosaic), seen_mosaic
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="triton"):
+        shaped = jax.eval_shape(
             jax.vmap(lambda x, w, s: gemm.gemm(x, w, s, out_dtype=jnp.bfloat16, interpret_on_cpu=True),
                      in_axes=(0, 0, None)),
             xs, gw, gs)
+    assert shaped.shape == (b, m, n)
 
 
 def test_a_vmapped_dense_products_bias_epilogue_reads_its_rows_rank_equal():
@@ -246,3 +251,22 @@ def test_a_vmapped_dense_products_bias_epilogue_reads_its_rows_rank_equal():
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     for g_, w_ in zip(grads, pull_want(dy), strict=True):
         np.testing.assert_array_equal(np.asarray(g_, np.float32), np.asarray(w_, np.float32))
+
+
+def test_a_nested_vmap_over_a_bias_alone_runs_as_its_unmapped_calls():
+    """A bias epilogue's product vmapped twice over its bias alone (the inner map folds it into a grouped
+    launch's side, the outer maps that grouped call's side), the template named, interpreted as a Hopper's:
+    each result its unmapped call's, where the outer map refused the named kernel (`KernelRefused`)."""
+    draw = np.random.default_rng(37)
+    x = jnp.asarray(draw.integers(-3, 4, (64, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (128, 64)), jnp.bfloat16)
+    bias = jnp.asarray(draw.integers(-3, 4, (2, 3, 1, 64)), jnp.float32)
+
+    def hooked(x, bias):
+        return gemm.gemm(x, w, epilogue=Hook(lambda acc, b: acc + b, (Side(bias, (None, "columns")),)),
+                         out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(None, 0))(x, bias)
+        each = jnp.stack([jnp.stack([hooked(x, bias[i, j]) for j in range(3)]) for i in range(2)])
+    np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))
