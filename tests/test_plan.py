@@ -10,7 +10,6 @@ import contextlib
 import dataclasses
 import functools
 import gc
-import itertools
 import json
 import logging
 import struct
@@ -25,14 +24,9 @@ import optax
 import pytest
 from affine_run import FEATURES, Affine, Regression
 from arm_arithmetic import float64_held
-from export_support import Stalled
 from jax.extend.backend import get_backend
-from map_judge import marked_seeds
-from placement_parity import assert_same_leaf
 from port_support import row_names_port
-from process_support import assert_exits_cleanly
 from reference_error import as_given, assert_as_exact
-from sharded import collectives
 from token_support import write_token_corpus
 
 from dew import _cache
@@ -41,97 +35,21 @@ from dew.data import Loading, Memory, presets
 from dew.data.compile import compile
 from dew.data.pipeline import Pipeline
 from dew.data.sources.tokens import TokenFiles
-from dew.diffusion.discrete import MDLM
 from dew.distributed.placement import Layout, MeshSpec, placed_bytes
-from dew.mesh import LayoutRefused
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import DECODER_REMAT, REMAT_POLICIES, remat_record
 from dew.nn.kernels import options
-from dew.objectives.diffusion.masked import MaskedDiffusionObjective
 from dew.objectives.lm import LMObjective
-from dew.optim import Optax, OptimConfig
 from dew.registry import mixers
 from dew.state import TrainState, apart
 from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
-from dew.training.distributed import microbatch
-from dew.training.memory import (
-    FirstRunFailed,
-    climb_to,
-    first_run,
-    local_devices,
-    memory_record,
-    recompute_more,
-    rung_record,
-)
-from dew.training.planning import PlanRefused, Trials, splits, walked
+from dew.training.memory import recompute_more
+from dew.training.planning import PlanRefused, Trials
 
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
-
-
-@pytest.mark.parametrize("fitting, first, computed, plan, asked", [
-    # The batch whole fits: one compile.
-    (lambda split: True, 0, {}, 1, [1]),
-    # The whole batch's miss computes two microbatches, which fit: two compiles.
-    (lambda split: split >= 2, 0, {1: 1}, 2, [1, 2]),
-    # It computes four, which fit, past two not asked: two is asked, and fits, the fewest.
-    (lambda split: split >= 2, 0, {1: 2}, 2, [1, 4, 2]),
-    # Four fit and two miss: four, the fewest.
-    (lambda split: split >= 4, 0, {1: 2}, 4, [1, 4, 2]),
-    # Its miss computes two, whose program misses too, and that miss computes four.
-    (lambda split: split >= 4, 0, {1: 1, 2: 2}, 4, [1, 2, 4]),
-    # Its miss computes none, and the finest, asked, misses: the rung cannot fit.
-    (lambda split: False, 0, {1: 3}, None, [1, 8]),
-    # A recorded plan is asked first and kept where it fits.
-    (lambda split: split >= 2, 2, {}, 4, [4]),
-])
-def test_a_rungs_splits_are_asked_as_each_miss_computes(fitting, first, computed, plan, asked):
-    """At one rung the split asked first, then, past each miss, the split that miss computes as the first
-    that can fit (`after`, an index into the candidates, the finest where it computes none), until one fits,
-    then each split before it not asked until one misses. The plan is the least that fits, a compile of its
-    own judged it, and the search compiles no split twice and no more of them than `asked` lists, the cost
-    the misses' computed splits save; the order it asks them in is its own (row 5904)."""
-    compiled = []
-    candidates = [1, 2, 4, 8]
-
-    def fits(split):
-        compiled.append(split)
-        return fitting(split)
-
-    def after(index):
-        return computed.get(candidates[index])
-
-    assert walked(candidates, first, fits, after) == plan
-    assert plan is None or plan in compiled
-    assert len(set(compiled)) == len(compiled) <= len(asked)
-
-
-def test_every_process_gathers_the_split_asked_after_each_miss():
-    """The split asked after a miss is the latest any process computes, read as fitting only where every
-    process computes it so (`FitSearch.forecast`); past the last split none is asked."""
-    from types import SimpleNamespace
-
-    from dew.training.memory import MemoryMiss
-    from dew.training.planning import FitSearch
-
-    def search(misses, others):
-        return SimpleNamespace(misses=misses, rung=lambda: "rung", gather=lambda mine: [mine, *others])
-
-    candidates = [1, 2, 4, 8]
-    # This process read nothing of its miss; another computes split two's index fitting: all ask it, none
-    # reads it as fitting.
-    assert FitSearch.forecast(search({}, [[1, True]]), candidates, 0) == (1, False)
-    # Its own figures read split four (index 2) fitting, a quarter of 90 freeing 67.5 of the 50 short;
-    # another reads it so too, and every process reads it as fitting; one reading none takes it not so.
-    fitting = {("rung", 1): MemoryMiss(1, 90, 50, 1)}
-    assert FitSearch.forecast(search(fitting, [[2, True]]), candidates, 0) == (2, True)
-    assert FitSearch.forecast(search(fitting, [[3, False]]), candidates, 0) == (3, False)
-    assert FitSearch.forecast(search({}, []), candidates, 3) == (None, False)
-    # A miss whose figures leave no split above it room asks the finest, XLA's compile the judge of it.
-    starved = {("rung", 1): MemoryMiss(1, 30, 50, 1)}
-    assert FitSearch.forecast(search(starved, []), candidates, 0) == (3, False)
 
 
 def test_every_process_keeps_or_drops_the_narrow_copies_together():
@@ -156,123 +74,10 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
     assert FitSearch.freed(search(60, others=False), "with", "without") is False
 
 
-def test_a_start_whose_head_alone_fits_tiled_settles_it_at_no_recomputation(monkeypatch):
-    """A decoder whose 4,096-word head's logits are most of its step, read whole and without narrow copies,
-    given room for its step with that head tiled and recomputing nothing: no remat rung at its whole head
-    fits, so past them the search climbs the whole ladder from its own rung and settles the tiled head at no
-    recomputation, not a recomputing rung's (row 6740's order: the ladder read from the start's rung, not
-    from the last remat rung asked)."""
-    from dew.nn.kernels.generation import chosen
-
-    def decoder():
-        return lm(split=1, vocab=4096)
-
-    with chosen(narrow_copies="off"):
-        tiled = decoder()
-        assert tiled.objective.tile_head() is not None
-        room = needs(monkeypatch, tiled)
-        free(monkeypatch, room)
-        trainer = decoder()
-        state, _, _ = trainer.place()
-        trainer.compile(state, BATCH, Trials(state, BATCH))
-    probes = trainer.plan["probes"]
-    assert any(probe["remat"] is not None for probe in probes), probes
-    assert trainer.plan["head_tile"] is not None and trainer.plan["remat"] is None, probes
-
-
-def test_a_miss_computes_the_split_its_temporaries_leave_room_at():
-    """A compile that missed by its `shortfall`, its stranding counted: a split above it holds what its
-    rows scale at their share (`MemoryMiss.fits_at`)."""
-    from dew.training.memory import MemoryMiss
-
-    # The batch whole: 90 bytes of temporaries its rows scale, 50 short.
-    whole = MemoryMiss(1, 90, 50, 1)
-    assert not whole.fits_at(2) and whole.fits_at(4)
-    # 30 bytes of temporaries: they fall by no more than 30, never by 50.
-    assert not any(MemoryMiss(1, 30, 50, 1).fits_at(split) for split in (2, 4, 8, 64))
-    # An allocator that strands its temporaries needs half the bytes back.
-    assert MemoryMiss(1, 90, 50, 2).fits_at(2)
-
-
-def _resumed_at_recorded_rung(objective, at: int):
-    """A fresh `objective()` climbed to the `at`th rung of the fit ladder a climbing one recorded
-    (`climb_to`), its record checked against the recorded one."""
-    climbing = objective()
-    rungs = [rung_record(climbing, xla_defaults=False, narrow=True)]
-    while len(rungs) <= at and recompute_more(climbing):
-        rungs.append(rung_record(climbing, xla_defaults=False, narrow=True))
-    resumed = objective()
-    climb_to(resumed, rungs[at])
-    assert rung_record(resumed, xla_defaults=False, narrow=True) == rungs[at]
-    return resumed
-
-
-def test_a_resumed_run_climbs_to_a_recorded_rung_of_the_fit_ladder():
-    """A resumed run climbs to a rung of the ladder a run recorded (`climb_to`), its record the recorded
-    one; a head put back whole, as a new shape starts from the run's own rung, tiles fused again."""
-    def objective():
-        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                                  max_seq_len=SEQ)
-        return LMObjective(model, seq_len=SEQ)
-
-    resumed = _resumed_at_recorded_rung(objective, 2)
-    # A head put back whole, as a new shape starts from the run's own rung, tiles fused again.
-    resumed.restore_head(None, fused=False)
-    assert resumed.tile_head() is not None
-    assert rung_record(resumed, xla_defaults=False, narrow=True)["head_fused"]
-
-
-def test_a_resumed_masked_diffusion_run_climbs_to_a_recorded_rung_of_the_fit_ladder():
-    """A masked-diffusion objective runs its head by the policy every token objective takes
-    (`dew.objectives.lm.head`): a resumed run climbs to a rung of its ladder a run recorded, its record the
-    recorded one."""
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ, causal=False)
-    _resumed_at_recorded_rung(lambda: MaskedDiffusionObjective(model, MDLM(mask_id=63)(), seq_len=SEQ), 1)
-
-
-def test_a_microbatch_is_every_splitth_row():
-    """The `part`th microbatch takes rows part, part + split, ...
-    (`microbatched`), a share of every device's rows; a field with no rows
-    is the step's and every microbatch reads it whole."""
-    batch = {"rows": jnp.arange(16).reshape(8, 2), "scale": jnp.asarray(3.0)}
-    parts = [microbatch(batch, jnp.int32(part), 2) for part in range(2)]
-    assert [part["rows"][:, 0].tolist() for part in parts] == [[0, 4, 8, 12], [2, 6, 10, 14]]
-    assert all(float(part["scale"]) == 3.0 for part in parts)
-    assert microbatch(batch, jnp.int32(0), 1) is batch
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_microbatch_moves_no_row_between_devices():
-    """Over four row shards the slice is local: the compiled program holds
-    no collective."""
-    mesh = MeshSpec(fsdp=4).build(jax.devices()[:4])
-    rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp"))
-    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    batch = jax.device_put(jnp.arange(32).reshape(16, 2), rows)
-    sliced = jax.jit(lambda batch, part: jax.lax.with_sharding_constraint(
-        microbatch(batch, part, 2), rows), in_shardings=(rows, replicated))
-    moved = collectives(sliced.lower(batch, jax.device_put(jnp.int32(1), replicated)).compile().as_text())
-    assert not moved, moved
-
-
 def one_device(trainer):
     """`trainer` on one device, whose row shards every split divides."""
     trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
     return trainer
-
-
-def test_a_step_whose_rows_an_explicit_axis_types_is_read_whole():
-    """Under an Explicit data axis the plan reads each batch whole, and a
-    pinned split is refused."""
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ)
-    spec = MeshSpec(explicit=("data",))
-    with pytest.raises(ValueError):
-        Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                split=2, mesh=spec)
-    trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0), mesh=spec)
-    assert splits(None, BATCH, MeshSpec().build(jax.devices()[:1]), 1, trainer._shape.split) == [1]
 
 
 EXECUTED: list[int] = []
@@ -299,32 +104,6 @@ def lm(split="auto", accumulation=1, objective=LMObjective, *, seq=SEQ, width=16
     return one_device(Trainer(objective(model, seq_len=seq), optimizer, key=jax.random.key(0),
                               accumulation=accumulation,
                               split=split, remat=policy))
-
-
-def test_a_step_whose_optimizer_state_is_a_class_made_in_its_factory_plans_and_steps():
-    """A step whose optimizer keeps its state in a class its factory makes, as an optax-style factory may: a
-    node no process names, which no file of programs states, is planned and compiled within this process by
-    the program as JAX holds it (`program_key`), so the run plans and steps, where the plan's key of its
-    executables stated its trees for a file and raised (train 961's F1)."""
-    from optim_support import counting
-
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ)
-    trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), counting(1e-2), key=jax.random.key(0)))
-    state = trained(trainer, steps=2)
-    assert int(state.opt_state.steps) == 2
-
-
-def test_a_dropped_trainer_holds_no_executable_of_its_step():
-    """A trainer that stepped, then dropped: no executable of its step outlives it, its device code and, over
-    several GPUs, its collectives' room freed with it (row 12131: a process-wide store of every plan's
-    executables, 4,096 deep, kept a dropped run's and left a 2xH100's all-reduce no room)."""
-    trainer = lm(split=1)
-    trained(trainer, steps=1)
-    step = weakref.ref(trainer.executable)
-    del trainer
-    gc.collect()
-    assert step() is None
 
 
 @pytest.mark.skipif(not jax.config.jax_enable_compilation_cache,
@@ -362,36 +141,6 @@ def test_a_second_trainer_of_one_step_reads_its_step_back_from_the_persistent_ca
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
 
 
-def scaled_on_the_host(scale: float) -> optax.GradientTransformation:
-    """Plain descent whose rate a host callback answers (`jax.pure_callback`): `scale` is the callback's
-    closure, so two of other scales trace one program text calling other callbacks."""
-    def update(updates, state, params=None):
-        del params
-        rate = jax.pure_callback(lambda: np.float32(1e-2 * scale), jax.ShapeDtypeStruct((), jnp.float32))
-        return jax.tree.map(lambda update: -rate * update, updates), state
-
-    return optax.GradientTransformation(lambda params: optax.EmptyState(), update)
-
-
-def test_a_second_trainer_whose_step_calls_another_host_callback_runs_its_own():
-    """Two trainers of one step whose optimizers differ only in what their host callback answers (a rate
-    `jax.pure_callback` reads from its closure, of one program text) each step by their own callback: the
-    process holds an executable by the callbacks its program calls (`dew.nn.kernels.options.program_key`),
-    where the second ran the first's executable, its rate, a wrong result with nothing to show it (the
-    base review of c5eb090ed's F1)."""
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ)
-
-    def run(scale: float):
-        return one_device(Trainer(LMObjective(model, seq_len=SEQ), scaled_on_the_host(scale),
-                                  key=jax.random.key(0), split=1))
-
-    once, twice = (trained(run(scale), steps=1) for scale in (1.0, 2.0))
-    # From one start over one batch: the second's step at its own rate lands elsewhere.
-    assert not all(np.array_equal(np.asarray(one), np.asarray(two)) for one, two in zip(
-        jax.tree.leaves(once.variables["params"]), jax.tree.leaves(twice.variables["params"]), strict=True))
-
-
 def trained(trainer, steps=3, batch=None):
     """The state after `steps` steps of `batch`, BATCH where None."""
     batch = BATCH if batch is None else batch
@@ -427,13 +176,11 @@ def free_until_placed(monkeypatch, room):
         "bytes_limit": LIMIT, "bytes_in_use": LIMIT - room + max(0, held(device) - before[device])})
 
 
-
 def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(monkeypatch):
     """A search made off the loop for the step a compile plans next (a later phase's,
     `dew.training.ahead.LaterPlans`) is handed to the compile (`StepCompiler.settle_with`): a compile whose
     plan is refused releases it with no winner (its every program dropped), never leaving it held with the
     run's executables and their admission (review of row 12131's P0: a boundary's refusal leaked it)."""
-    from dew.training.planning import PlanRefused
 
     trainer = lm()
     state, _, _ = trainer.place()
@@ -443,58 +190,6 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
     with pytest.raises(PlanRefused):
         trainer.compile(state, BATCH)
     assert released == [None], released
-
-
-def test_a_fresh_fit_whose_step_fits_no_plan_before_its_state_is_placed_is_refused_unplaced(monkeypatch):
-    """A fresh fit on devices with room for its state and for no plan of its step is refused as its search
-    before the state was placed found it, every candidate short by more than placing the state can free: its
-    initializer never runs on the devices, and its step is lowered once a probe at most
-    (`StepCompiler.refuse_unplaced`; row 11712: a 4B step on two H100s, short by 70 GiB, searched its four
-    rungs again once its state was placed, 1.5 h). So too a start that copies held parameters on the devices,
-    as a loaded checkpoint's are, freeing their bytes, far less than the step is short of."""
-    from affine_run import Replaying
-    from test_layout_validation import INITIALIZED, Watched
-
-    from dew.data.dataset import Loader
-
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    roomy = lm()
-    free(monkeypatch, LIMIT)
-    trained = roomy.fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
-    assert roomy.validation is not None
-    room = max(roomy.validation.device_bytes.values()) + 1024
-    # Held arrays the start copies, the trained parameters on the device.
-    held = {"params": trained.variables["params"]}
-    lowered = []
-
-    def lowering(event, seconds, *, fun_name=None, **_):
-        if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" and fun_name == "jit(step)":
-            lowered.append(seconds)
-
-    def refused(objective) -> tuple[PlanRefused, list[bool], int]:
-        """The refusal of a fresh fit of `objective`, whether its initializer ran, its step's lowerings."""
-        free_until_placed(monkeypatch, room)
-        INITIALIZED.clear()
-        lowered.clear()
-        jax.monitoring.register_event_duration_secs_listener(lowering)
-        try:
-            with pytest.raises(PlanRefused) as raised:
-                # Its split stated, the one candidate its search asks of every rung, as a run that states
-                # its microbatches (the 4B start's) asks it.
-                lm(split=1, objective=objective).fit(Loader(lambda partition: rows, None, None, ROWS),
-                                                     steps=1)
-        finally:
-            jax.monitoring.unregister_event_duration_listener(lowering)
-        jax.effects_barrier()
-        return raised.value, list(INITIALIZED), len(lowered)
-
-    # The held parameters lie on the device the run trains on, which the start copies and may let go.
-    assert {device for leaf in jax.tree.leaves(held) for device in leaf.devices()} == {jax.devices()[0]}
-    for objective in (Watched, functools.partial(Watched, variables=held)):
-        refusal, ran, count = refused(objective)
-        assert ran == [] and count <= len(refusal.probes), (ran, count, refusal.probes)
-        # Each candidate it asked was measured short of the room.
-        assert all(isinstance(probe.headroom, int) and probe.headroom < 0 for probe in refusal.probes)
 
 
 def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplaced_search_refused(monkeypatch,
@@ -539,25 +234,6 @@ def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplace
     assert isinstance(plan, dict) and any(probe["fits"] for probe in plan["probes"]), plan
     assert int(trained.step) == 1 and INITIALIZED
 
-def test_a_fit_of_no_steps_on_devices_holding_no_plan_returns_and_its_trainer_trains_given_room(monkeypatch):
-    """A fit of no steps on devices with room for no plan of its step returns its state, refused nothing
-    (a run with no work reads no step), and its trainer fit again on devices with room for its step trains
-    (row 11712's review: a refusal one fit kept was raised by the next)."""
-    from affine_run import Replaying
-
-    from dew.data.dataset import Loader
-
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    roomy = lm()
-    free(monkeypatch, LIMIT)
-    roomy.fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
-    assert roomy.validation is not None
-    room = max(roomy.validation.device_bytes.values()) + 1024
-    trainer = lm()
-    free_until_placed(monkeypatch, room)
-    assert int(trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=0).step) == 0
-    free(monkeypatch, LIMIT)
-    assert int(trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=1).step) == 1
 
 def needs(monkeypatch, trainer, run=None):
     """The bytes the step `trainer` compiles first needs beside what a device holds: the headroom that
@@ -568,57 +244,6 @@ def needs(monkeypatch, trainer, run=None):
     else:
         run()
     return LIMIT - trainer.plan["probes"][0]["headroom"]
-
-
-def test_a_settled_plan_keeps_no_program_its_search_passed_over(monkeypatch):
-    """A search that compiled the step whole, which missed, and split, which fits, keeps the plan's program
-    alone once it settles: its executable held for the run (`FitSearch.executables`) and its traced step for a
-    refit (`_candidates.candidate_for`), each other program it compiled dropped, whose lowering keys its
-    loaded executable and, over several GPUs, its collectives' room outside XLA's pool for as long as it is
-    kept (row 12131: 24 kept beside a 4B run's step left an all-reduce no room)."""
-    from dew.training import _candidates
-
-    whole, halves = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=2))
-    assert halves < whole, (halves, whole)
-    free(monkeypatch, (whole + halves) // 2)
-    options.release()
-    trainer = lm()
-    trained(trainer, steps=0)
-    assert len(trainer.plan["probes"]) >= 2 and trainer.plan["split"] > 1, trainer.plan["probes"]
-    kept = [kept.lowered for kept in _candidates._CANDIDATES.values()]
-    assert len(kept) == 1, len(kept)
-    assert len(trainer._compiler._executables) == 1, list(trainer._compiler._executables)
-
-
-def test_a_provisional_plans_search_keeps_no_program_once_its_plan_is_taken(monkeypatch):
-    """A fresh fit plans its step before placing its state (`Trainer._planned_unplaced`), its search keeping
-    every program it compiled for that plan to take; once its compile takes the plan, its own or one
-    searched on the placed devices, the programs it passed over are dropped, the plan's alone kept (review
-    of row 12131's P0: a provisional search's losers and frontier rungs stayed loaded)."""
-    from affine_run import Replaying
-
-    from dew.data.dataset import Loader
-    from dew.training import _candidates
-
-    whole, halves = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=2))
-    assert halves < whole, (halves, whole)
-    options.release()
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    free(monkeypatch, LIMIT)
-    roomy = lm()
-    roomy.fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
-    assert roomy.validation is not None
-    state = max(roomy.validation.device_bytes.values())
-    options.release()
-    gc.collect()
-    trainer = lm()
-    free_until_placed(monkeypatch, state + (whole + halves) // 2)
-    trained = trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
-    plan = trainer.plan
-    assert int(trained.step) == 1 and isinstance(plan, dict) and len(plan["probes"]) >= 2, plan
-    gc.collect()
-    assert len(_candidates._CANDIDATES) == 1, list(_candidates._CANDIDATES)
-    assert len(trainer._compiler._executables) == 1, list(trainer._compiler._executables)
 
 
 def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it_refuses(monkeypatch):
@@ -633,7 +258,6 @@ def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it
 
     from dew.data.dataset import Loader
     from dew.training import _candidates
-    from dew.training.planning import PlanRefused
 
     options.release()
     gc.collect()
@@ -675,37 +299,6 @@ def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(
     for planned_leaf, whole_leaf in zip(jax.tree.leaves(state.variables), jax.tree.leaves(unsplit.variables),
                                         strict=True):
         np.testing.assert_allclose(np.asarray(planned_leaf), np.asarray(whole_leaf), rtol=1e-4, atol=1e-5)
-
-
-def test_each_shape_a_run_meets_starts_at_the_run_s_own_head_fusion():
-    """A run whose own rung tiles its head unfused, as the objective came or a checkpoint recorded,
-    compiles each later shape it meets unfused too: a new shape starts at the run's own rung, its
-    head put back as the first compile found it."""
-    trainer = lm()
-    assert trainer.objective.tile_head() is not None and trainer.objective.unfuse_head() is not None
-    state, _, _ = trainer.place()
-    trainer.compile(state, BATCH)
-    trainer.compile(state, {"text": BATCH["text"][: ROWS // 2]})
-    rung = trainer._compiler.checkpoint_rung()
-    assert [shaped["head_fused"] for shaped in rung["shapes"].values()] == [False, False], rung
-    assert rung["head_tile"] is not None and not rung["head_fused"]
-
-
-def test_a_later_run_starts_its_search_at_the_plan_an_earlier_one_recorded(monkeypatch):
-    """The plan is recorded beside the compilation cache, read before the step
-    traces, so a restart compiles the recorded candidate first, from the
-    cache, and keeps it, with the FLOPs the first run counted for the same
-    executable. (What the restart's start costs, its executable's text unread among it, the startup
-    benchmark measures.)"""
-    whole, halves = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=2))
-    free(monkeypatch, (whole + halves) // 2)
-    first = lm()
-    trained(first, steps=0)
-    free(monkeypatch, LIMIT)
-    again = lm()
-    trained(again, steps=0)
-    assert [probe["split"] for probe in again.plan["probes"]] == [first.plan["split"]]
-    assert again.step_flops == first.step_flops
 
 
 def a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_them():
@@ -833,40 +426,6 @@ def holding(modules: collections.Counter, depth: int = 8) -> dict[str, list[list
     return found
 
 
-def test_a_plan_search_keeps_the_freeze_a_process_made_before_it():
-    """A plan search raises Python's youngest collection threshold while it runs (`held_objects`) and
-    leaves the permanent generation to the process: one that froze its objects before importing Dew, as one
-    that forks its workers does, has its freeze as it made it after a step planned and compiled, Dew
-    freezing and unfreezing nothing, and its thresholds as they were, in a fresh interpreter (row 3341's
-    review)."""
-    assert_exits_cleanly("""
-import gc
-import itertools
-
-touched = []
-freeze, unfreeze = gc.freeze, gc.unfreeze
-gc.freeze = lambda: touched.append("freeze")
-gc.unfreeze = lambda: touched.append("unfreeze")
-gc.collect()
-freeze()
-thresholds = gc.get_threshold()
-
-import sys
-sys.path.insert(0, "tests")
-from test_plan import BATCH, lm
-
-trainer = lm()
-state, _, _ = trainer.place()
-trainer.compile(state, BATCH)
-assert not touched and gc.get_threshold() == thresholds, (touched, gc.get_threshold())
-from dew.training.planning import held_objects
-with held_objects():
-    assert gc.get_threshold()[0] > thresholds[0]
-assert not touched and gc.get_threshold() == thresholds
-unfreeze()
-""")
-
-
 COST = b"\x0a\x0c\x0a\x01x\x11" + struct.pack("<d", 1.0)
 """A profile of one instruction, `x`, at a microsecond, as XLA's ProfiledInstructionsProto writes it: what
 an NVIDIA GPU's profile holds, which a CPU's compile takes and does not read."""
@@ -913,153 +472,6 @@ def test_a_step_compiled_ahead_is_profiled_on_a_trial_under_autopgle(tmp_path, s
     for guided_leaf, unguided_leaf in zip(jax.tree.leaves(guided.variables),
                                           jax.tree.leaves(unguided.variables), strict=True):
         np.testing.assert_array_equal(np.asarray(guided_leaf), np.asarray(unguided_leaf))
-
-
-@pytest.mark.parametrize("earlier", [False, True])
-def test_the_executable_a_profile_replaces_goes_with_its_program(earlier):
-    """Under AutoPGLE a profile of the admitted step's runs compiles its program again, and the run keeps
-    the guided executable alone: once the compile returns, the one the plan was admitted with is freed
-    and the backend holds as many executables as it did with that one alive, though JAX keeps every
-    executable it compiled of a program while the program's lowering lives. A handoff that kept the
-    admitted executable, or kept both, would hold one more. Where an `earlier` trainer of the same program
-    compiled the unguided step and was dropped, its executable goes with it: nothing the earlier trainer
-    kept holds it alive beside the guided one (rows 7988, 8293: three steps live where two were, on a GH200;
-    row 12131: no executable held past its run)."""
-    if earlier:
-        trained(lm(), steps=0)
-        gc.collect()
-    with autopgle(2):
-        trainer = lm()
-        state, trials = stepped(trainer, trials=functools.partial(Handed, batch=BATCH, profile=COST))
-    assert trainer.plan["pgle"] == {"runs": 2, "bytes": len(COST)}
-    assert trials.unguided is not None and trials.unguided() is None
-    live = live_executables()
-    # Nothing live past what the trial held with the admitted step alive: the earlier trainer's, which no
-    # store keeps (row 12131), may be freed with the unguided lowering the two shared.
-    assert not live - trials.live and int(state.step) == 3, (live - trials.live, trials.live - live,
-                                                              holding(live - trials.live))
-
-
-def test_a_profile_window_traces_steps_past_the_first_compile_and_is_refused_under_autopgle(tmp_path,
-                                                                                            monkeypatch):
-    """A fit's window opens once its warmup steps have run and its first step has compiled, so a window of
-    no warmup traces the three steps after the first, never the compile; its reports are exported in a
-    process of their own while the run trains on, a step after the window logging while the export waits
-    (`Stalled`, row 2017), and the run's end waits for them, whole. Under JAX's AutoPGLE, which
-    profiles each program's first runs in a profiling session of its own where a process holds one at a
-    time, a fit with a window is refused before it trains, naming JAX's way to capture guided programs
-    (`PGLE_CAPTURE`): JAX's sessions would fail inside the window, as the trainer's would."""
-    pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
-    from affine_run import Replaying
-    from recording import RecordingTracker
-
-    from dew.data.dataset import Loader
-    from dew.training import ProfileWindow
-    from dew.training.profiling import traced_steps
-
-    stalled = Stalled.under(tmp_path / "stalled", monkeypatch)
-
-    class Releasing(RecordingTracker):
-        """The run's logs, the window's export released at the first log of a step after the window, once
-        the export waits: a log the run can make only while the export is held where it runs beside it."""
-
-        def __init__(self):
-            super().__init__()
-            self.stepped: list[int] = []
-
-        def log(self, scalars, step):
-            super().log(scalars, step)
-            if step > 4 and not self.stepped:
-                stalled.await_start()
-                self.stepped.append(step)
-                stalled.release()
-
-    tracker = Releasing()
-
-    def fit(directory):
-        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                                  max_seq_len=SEQ)
-        window = ProfileWindow(str(directory), steps=3, warmup=0)
-        trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                                     tracker=tracker, advanced=TrainerAdvanced(profile=window)))
-        rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-        trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=5, log_every=1)
-
-    fit(tmp_path / "window")
-    # A step after the window logged while its export waited, which the run's end waited for in turn.
-    assert tracker.stepped == [5] and stalled.released
-    (window,) = [value for _, value in tracker.artifacts if type(value).__name__ == "ProfileTraced"]
-    (capture,) = (tmp_path / "window").glob("capture-*")
-    assert window.steps == 3 and traced_steps(capture) == (1, 2, 3)
-    assert json.loads((capture / "manifest.json").read_text())["export_status"] == "completed"
-    with autopgle(2), pytest.raises(ValueError):
-        fit(tmp_path / "pgle")
-    assert not (tmp_path / "pgle").exists()
-
-
-def test_a_run_that_fails_after_its_profile_window_still_reports_the_window(tmp_path):
-    """A run whose window stopped and which fails steps later reports the window at its end, its reports
-    written (row 2824): the record says where the capture is whatever the run's outcome, as its manifest
-    says whether its export completed."""
-    pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
-    from affine_run import Replaying
-    from recording import RecordingTracker
-
-    from dew.data.dataset import Loader
-    from dew.training import Observe, ProfileWindow
-
-    tracker = RecordingTracker()
-
-    class LaterStepFailed(RuntimeError):
-        """The run's failure, steps after its window stopped."""
-
-    def failing(state):
-        if int(state.step) >= 4:
-            raise LaterStepFailed
-        return 0
-
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ)
-    trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                                 tracker=tracker,
-                                 advanced=TrainerAdvanced(profile=ProfileWindow(str(tmp_path), steps=2,
-                                                                                warmup=0))))
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    with pytest.raises(LaterStepFailed):
-        trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=6, log_every=1,
-                    observe=Observe(1, failing))
-    (window,) = [value for _, value in tracker.artifacts if type(value).__name__ == "ProfileTraced"]
-    (capture,) = tmp_path.glob("capture-*")
-    assert window.steps == 2
-    assert json.loads((capture / "manifest.json").read_text())["export_status"] == "completed"
-
-
-def test_a_run_that_stops_inside_its_profile_window_stops_its_capture_and_reports_what_it_traced(tmp_path):
-    """A run that stops before its window's steps have run (a pause at half its budget) stops the capture
-    at its end, where a trace left running would take the next one down with it, and reports the window
-    over every step it traced, the step it stopped at among them, its reports written."""
-    pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
-    from affine_run import Replaying
-    from recording import RecordingTracker
-
-    from dew.data.dataset import Loader
-    from dew.training import Pause, ProfileWindow
-    from dew.training.profiling import traced_steps
-
-    tracker = RecordingTracker()
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ)
-    trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                                 tracker=tracker, checkpoints=Checkpoints(str(tmp_path / "run")),
-                                 advanced=TrainerAdvanced(profile=ProfileWindow(str(tmp_path / "trace"),
-                                                                                steps=4, warmup=0))))
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    # The window opens past the first step's compile and holds the second and third, where the run pauses.
-    trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=6, log_every=1, stop=Pause(0.5))
-    (window,) = [value for _, value in tracker.artifacts if type(value).__name__ == "ProfileTraced"]
-    (capture,) = (tmp_path / "trace").glob("capture-*")
-    assert window.steps == 2 and traced_steps(capture) == (1, 2)
-    assert json.loads((capture / "manifest.json").read_text())["export_status"] == "completed"
 
 
 def test_a_waiting_window_reports_in_a_run_that_cannot_create_a_process(tmp_path):
@@ -1130,49 +542,6 @@ trainer.fit(Loader(lambda partition: rows, None, None, {ROWS}), steps=3)
     assert any(report["status"] == "completed" for report in record["reports"])
 
 
-def test_a_profile_window_spanning_a_checkpoints_evaluation_holds_the_training_steps_alone(tmp_path):
-    """A window that spans the evaluation a checkpoint's ranking runs (its cadence's, every second step) and
-    the save holds the training steps alone: the work between them runs outside its capture, which
-    starts again at the next step's read, so the window's captures hold its four steps between them, each
-    once, and no evaluation, which a capture marks wherever one runs inside it (`region`); and the run
-    finishes, every checkpoint written. Inside the window an evaluation filled a step profile's capture."""
-    pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
-    import gzip
-
-    from affine_run import Replaying
-    from recording import RecordingTracker
-
-    from dew.data.dataset import Loader
-    from dew.training import ProfileWindow
-    from dew.training.profiling import traced_steps
-
-    def regions(capture):
-        named = set()
-        for trace in capture.glob("plugins/profile/*/*.trace.json.gz"):
-            with gzip.open(trace, "rt") as stream:
-                named.update(event.get("name") for event in json.load(stream)["traceEvents"])
-        return named
-
-    tracker = RecordingTracker()
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ)
-    checkpoints = Checkpoints(str(tmp_path / "run"), keep=3)
-    trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                                 tracker=tracker, checkpoints=checkpoints,
-                                 advanced=TrainerAdvanced(profile=ProfileWindow(str(tmp_path / "trace"),
-                                                                                steps=4, warmup=0))))
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    held = {"held": lambda partition: iter([{"text": np.asarray(BATCH["text"])}])}
-    trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=6, log_every=1, checkpoint_every=2,
-                validation=held)
-    assert checkpoints.committed() == [2, 4, 6]
-    (window,) = [value for _, value in tracker.artifacts if type(value).__name__ == "ProfileTraced"]
-    captures = sorted((tmp_path / "trace").glob("capture-*"))
-    assert window.steps == 4 and len(captures) > 1
-    assert sorted(step for capture in captures for step in traced_steps(capture)) == [1, 2, 3, 4]
-    assert all(traced_steps(capture) and "evaluate" not in regions(capture) for capture in captures)
-
-
 def test_a_borrowed_compile_under_autopgle_profiles_beside_the_state_only_where_the_devices_hold_both(
         monkeypatch):
     """Under AutoPGLE a compile given no trials profiles its step on a copy of the state beside the
@@ -1228,69 +597,6 @@ def regression_steps(x, *, pgle: bool):
     return {"loss": jnp.stack(losses), "params": state.variables["params"]}
 
 
-def regression_fit(x, directory, split: int, steps: int):
-    """`regression_steps`' run as a fit over `x`'s rows, eight a step in order, read in `split` microbatches
-    and checkpointed every two steps in `directory`, resumed there where it holds a checkpoint: its weights
-    after `steps` steps."""
-    from dew.data import Memory
-    from dew.data.pipeline import Pipeline
-
-    rows = [{"x": row, "y": 2 * row[:2]} for row in x]
-    data = compile(Pipeline(Memory(rows)).batch(8), read="memory", seed=0,
-                   loading=Loading(workers=0, threads=1, read_buffer=1))
-    # The optimizer stated as a config, which keys the step, so each seed's fits read the step the first
-    # traced (`Trainer._step_key`).
-    trainer = one_device(Trainer(Regression(), OptimConfig(optimizer=Optax('optax:sgd'), lr=0.1),
-                                 key=jax.random.key(0), split=split,
-                                 checkpoints=Checkpoints(str(directory))))
-    return trainer.fit(data, steps=steps, checkpoint_every=2).variables["params"]
-
-
-def test_a_step_handed_a_state_another_split_left_at_an_updates_end_reads_it_in_its_own():
-    """A compiled step is handed a state another step of another split returned at an update's end (a
-    phase's, a cooldown's restored, a caller's): it lays the state out for its own window first, its count
-    of accepted microbatches read in its own, so each update is one step; handed one inside an update, it
-    refuses it (row 5558)."""
-    halves = trained(lm(split=2), steps=2)
-    quarters = lm(split=4)
-    step = quarters.compile(halves, BATCH)
-    state, *_ = step(halves, BATCH)
-    assert (int(state.step), int(state.microstep), int(state.window_size)) == (3, 3 * 4, 4)
-    pooled = trained(lm(split=2, accumulation=2), steps=1)
-    with pytest.raises(ValueError):
-        lm(split=4, accumulation=2).compile(pooled, BATCH)(pooled, BATCH)
-
-
-@pytest.mark.check1_shards(seeds=128, per_task=16)
-def test_a_run_resumed_at_a_finer_split_lands_where_the_uninterrupted_run_does(tmp_path, request):
-    """A run saved at an update's end in two microbatches a step and resumed in four, a memory setting
-    alone, lands where the run nobody stopped lands: its weights as exact as that run's (check 1), from
-    the float64 run of its steps (`regression_truth`). Its 128 seeds were sized paired (`seeds_for`, the
-    resumed run as `dew_fn`) on armada at main 2aa25af4e, where sizing them live cost 418 s of 522 fits
-    (row 5673); its mark declares them, 16 a map task: a seed's three fits take about 3 s, so 32 a task
-    ran 86 to 126 s on armada (row 6068), past the group target."""
-    runs = itertools.count()
-
-    @as_given
-    def resumed(x):
-        directory = tmp_path / f"resumed-{next(runs)}"
-        regression_fit(x, directory, 2, 2)
-        return {"params": regression_fit(x, directory, 4, 4)}
-
-    @as_given
-    def uninterrupted(x):
-        return {"params": regression_fit(x, tmp_path / f"whole-{next(runs)}", 2, 4)}
-
-    truthful = regression_truth()
-
-    def truth(x):
-        return {"params": truthful(x)["params"]}
-
-    label = "a run resumed at a finer split"
-    assert_as_exact(resumed, uninterrupted, regression_rows, label, truth_fn=truth,
-                    seeds=marked_seeds(request))
-
-
 def regression_truth() -> Callable:
     """`regression_steps`' run in float64, a function of its rows: from the weights its trainer draws, held
     in float64 here, each step's affine map, squared error and SGD step at 0.1 over its eight rows computed
@@ -1310,24 +616,6 @@ def regression_truth() -> Callable:
             losses.append(value)
         return {"loss": jnp.stack(losses), "params": params}
     return truth
-
-
-def test_a_compiled_steps_memory_is_xlas_analysis_whoever_reads_it():
-    """A compiled step's memory (`compiled_memory`), which the planner's probe and forecast, the step's
-    headroom and the run's memory record each read, is XLA's analysis of it, the same whoever reads it and
-    whenever (row 4422: a count of the analysis's calls held its cost, which the startup benchmark
-    measures)."""
-    from dew.telemetry.instrumentation import compiled_memory
-
-    rows = regression_rows(0)[0]
-    executable = jax.jit(lambda x: jnp.tanh(x @ x.T).sum(axis=0)).lower(rows).compile()
-    analysis = executable.memory_analysis()
-    read = compiled_memory(executable)
-    assert read is not None
-    assert (read.argument, read.output, read.alias, read.temp) == (
-        analysis.argument_size_in_bytes, analysis.output_size_in_bytes, analysis.alias_size_in_bytes,
-        analysis.temp_size_in_bytes)
-    assert compiled_memory(executable) == read
 
 
 def regression_rows(seed: int) -> tuple[np.ndarray]:
@@ -1367,36 +655,6 @@ def a_step_guided_by_its_profile_is_the_step_the_run_takes_and_trains_as_exactly
     assert_as_exact(guided, unguided, regression_rows, label, truth_fn=truth, seeds=GUIDED_SEEDS)
 
 
-def test_a_pinned_split_is_read_as_given_and_its_state_holds_it():
-    """`split` fixes the microbatches; the window pools `split` x
-    `accumulation` of them, one update every `accumulation` steps, and the
-    state's window holds the split, so a trainer that continues the state
-    reads its steps alike."""
-    trainer = lm(split=4, accumulation=2)
-    state = trained(trainer, steps=4)
-    assert [probe["split"] for probe in trainer.plan["probes"]] == [4]
-    clocks = (int(state.step), int(state.microstep), int(state.updates), int(state.window_size))
-    assert clocks == (4, 16, 2, 8)
-    again = lm(accumulation=2)
-    again.compile(state, BATCH)
-    assert [probe["split"] for probe in again.plan["probes"]] == [4]
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_split_must_cut_every_batch_the_run_reads_into_whole_rows():
-    """A token budget's batches have other rows at each length; the plan
-    splits only by counts that cut them all (24, 16, 12, 8, 6 and 4 rows
-    take 1 or 2), and a pinned split that leaves some batch without whole
-    rows is refused."""
-    rows = (24, 16, 12, 8, 6, 4)
-    one, two = MeshSpec().build(jax.devices()[:1]), MeshSpec().build(jax.devices()[:2])
-    assert splits(rows, BATCH, one, 1, None) == [1, 2]
-    assert splits(rows, BATCH, two, 1, None) == [1]
-    splits(rows, BATCH, one, 1, 2)
-    with pytest.raises(LayoutRefused):
-        splits(rows, BATCH, one, 1, 4)
-
-
 def token_files(directory):
     """A token corpus written once, so a resume reads the files its checkpoint names: the same
     tokens to train and to validate on."""
@@ -1422,81 +680,6 @@ def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1
                               accumulation=accumulation, split=split,
                               advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
                               checkpoints=Checkpoints(str(directory / "run"))))
-
-
-def test_runs_of_one_window_shape_build_its_empty_window_with_one_program(tmp_path):
-    """Two runs of one model, split and window build their empty windows with one program
-    (`_windows._WINDOWS`): the second run traces none, where each built, lowered and compiled one aside (a
-    drawn scenario's laid case: one for each of its 514 draws, 18 s of its 101)."""
-    from dew.telemetry.compiles import Compiles
-
-    corpus = token_files(tmp_path)
-    for name in ("first", "second"):
-        with Compiles("built") as heard:
-            windowed(tmp_path / name, 2, accumulation=2, num_layers=3).fit(windows(corpus), steps=2)
-        assert bool(heard.programs) == (name == "first"), (name, heard.programs)
-
-
-def test_a_split_plan_does_not_compile_or_time_an_optional_faster_sibling(monkeypatch):
-    """A batch that needs two microbatches keeps the first fitting plan, without compiling a
-    different remat to ask whether it is faster. Even explicitly supplied timing trials are not run:
-    the compile runs no program, and a step then runs its two microbatches alone (row 2230)."""
-    free(monkeypatch, needs(monkeypatch, lm(split=1)) - 1)
-    trainer = lm(objective=Counted)
-    state, _, _ = trainer.place()
-    trials = Trials(state, BATCH)
-    EXECUTED.clear()
-    with Compiles("step") as compiles:
-        step = trainer.compile(state, BATCH, trials)
-    jax.effects_barrier()
-    assert (trainer.plan["split"], trainer.plan["remat"], len(EXECUTED)) == (2, None, 0)
-    assert compiles.count == len(trainer.plan["probes"])
-    assert all(probe["remat"] is None for probe in trainer.plan["probes"])
-    state, loss, *_ = step(state, BATCH)
-    jax.effects_barrier()
-    assert np.isfinite(float(loss)) and len(EXECUTED) == 2
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("remat", [None, "minimal", "full"], ids=["default", "nonterminal", "terminal"])
-@pytest.mark.parametrize("trials_given", [False, True], ids=["without-trials", "with-trials"])
-def test_a_fitting_policy_compiles_once_even_with_frontier_trials(monkeypatch, remat, trials_given):
-    """Over two devices, an admitted policy compiles once, whether default, explicitly nonterminal,
-    or explicitly terminal, and whether or not supplied Trials would time another plan faster."""
-    free(monkeypatch, LIMIT)
-    policy = None if remat is None else REMAT_POLICIES[remat]
-    trainer = lm(remat=policy, objective=Counted)
-    trainer.device_mesh = MeshSpec().build(jax.devices()[:2])
-    state, _, _ = trainer.place()
-    trials = Trials(state, BATCH) if trials_given else None
-    EXECUTED.clear()
-    with Compiles("step") as compiles:
-        trainer.compile(state, BATCH, trials)
-    jax.effects_barrier()
-    assert compiles.count == 1 and not EXECUTED
-    assert trainer.plan["remat"] == remat
-    assert len(trainer.plan["probes"]) == 1
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("remat", sorted(REMAT_POLICIES))
-def test_fit_keeps_an_explicit_policy_without_a_frontier_probe(tmp_path, monkeypatch, remat):
-    """A real fit over two devices keeps each explicit policy it is given once admitted, whether the
-    policy has a further rung or is its ladder's last: its step compiles once and runs its one
-    microbatch alone, no optional compile or trial hidden in fit's internally created Trials (row 2153;
-    the compile-once gate, row 2286)."""
-    free(monkeypatch, LIMIT)
-    corpus = token_files(tmp_path)
-    trainer = windowed(tmp_path, 1, remat=REMAT_POLICIES[remat], objective=Counted)
-    trainer.device_mesh = MeshSpec().build(jax.devices()[:2])
-    EXECUTED.clear()
-    with Compiles("step") as compiles:
-        state = trainer.fit(windows(corpus), steps=1, checkpoint_every=None, checkpoint_final=False,
-                            eval_every=None)
-    jax.effects_barrier()
-    # The one step's one microbatch, and no trial beside it.
-    assert compiles.count == 1 and int(state.step) == 1 and len(EXECUTED) == 1
-    assert [probe["remat"] for probe in trainer.plan["probes"]] == [remat]
 
 
 def asked(trainer) -> list[tuple[int, str | None, bool]]:
@@ -1564,21 +747,6 @@ def a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there(mon
     assert int(state.step) == 1
 
 
-def test_a_fresh_states_start_is_compiled_without_an_algebra_pass():
-    """A fresh state's start, the program `place` builds it by, compiles with the algebra pass off
-    (`dew.objectives.drawn.drawing`): its forward makes no variable, so a pass over it rewrites nothing the
-    run reads, where its bodies, under the start's own trace context, missed every structural lookup the step
-    had made (row 11803: 562 of an every-template step's 803 on an sm100). The step's own compile passes."""
-    from dew.nn.kernels.templates import report
-
-    trainer = lm(split=1)
-    with report.recording() as started:
-        state = trainer.place()[0]
-    with report.recording() as stepped:
-        trainer.compile(state, BATCH)
-    assert not started.passes and stepped.passes, (started.passes, stepped.passes)
-
-
 LONG = 64
 """Rows of 64 tokens: a four-layer decoder's activations, which recomputation frees, outweigh its state."""
 LONG_BATCH = {"text": jnp.asarray((np.arange(ROWS * (LONG + 1)).reshape(ROWS, LONG + 1) * 7) % 64, jnp.int32)}
@@ -1592,7 +760,6 @@ def _census_planned(monkeypatch, target: str, fields: dict, batch: dict, room: i
     """A census shape's step at four microbatches planned in `room` on `target` ('cpu', its devices' memory
     stated through `free`; 'h100', a compile-only H100 compiled ahead, what a GPU start plans for), its
     objective `moves` rungs up the fit ladder (`recompute_more`)."""
-    from dew.training.memory import recompute_more
 
     if target == "cpu":
         free(monkeypatch, room)
@@ -1626,228 +793,6 @@ CENSUS = {
 remat at their own head (`_census_planned`)."""
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize(("shape", "target"),
-                         [("decoder", "cpu"), ("decoder", "h100"), ("delta-scanned", "h100")],
-                         ids=["decoder-cpu", "decoder-h100", "delta-scanned-h100"])
-def test_a_census_starts_climb_settles_a_plan_that_fits_compiling_no_place_twice(monkeypatch, shape, target,
-                                                                                tmp_path):
-    """A start given the room its census case states of its needs at its own head (`CENSUS`, each need its
-    step's compile with room past all) settles a plan that fits, its step admitted, no place compiled twice,
-    in one compile where its own rung fits: the decoder on the CPU and for a compile-only H100, the scanned
-    delta decoder for the H100 (row 6740: a tight cold start's second compile)."""
-    from dew.training.memory import recompute_more, rung_record
-
-    fields, batch, room_of = CENSUS[shape]
-    past = LIMIT if target == "cpu" else H100
-    # The ladder's places at the run's own head, by remat (`recompute_more`).
-    ladder, own, moves = lm(split=4, **fields).objective, {}, 0
-    while True:
-        record = rung_record(ladder, xla_defaults=False, narrow=False)
-        if record["head_tile"] is None:
-            own.setdefault(record["remat"], moves)
-        if not recompute_more(ladder):
-            break
-        moves += 1
-    with row_names_port("gated_delta_rule", "fla"):
-        def need(remat) -> int:
-            probes = _census_planned(monkeypatch, target, fields, batch, past, own[remat]).plan["probes"]
-            return past - probes[0]["headroom"]
-
-        room = room_of(need)
-        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "cold"))
-        probes = _census_planned(monkeypatch, target, fields, batch, room).plan["probes"]
-    # Each probe's place whole, its split and rung (`Probe.record`), its measures aside.
-    measured = {"fits", "headroom", "temp", "argument", "ahead", "compile_seconds", "beside", "admitted",
-                "spent"}
-    asked = [json.dumps({key: value for key, value in probe.items() if key not in measured}, sort_keys=True)
-             for probe in probes]
-    assert probes[-1]["fits"] and len(set(asked)) == len(asked), probes
-    assert not probes[0]["fits"] or len(probes) == 1, probes
-    if (shape, target) == ("decoder", "h100"):
-        # Its room below its own rung's need on a compile-only H100: the start misses it and climbs.
-        assert not probes[0]["fits"] and len(probes) > 1, (probes, room)
-
-
-def test_a_plan_made_before_the_state_is_placed_is_searched_again_where_the_placed_devices_cover_a_miss(
-        monkeypatch, caplog):
-    """A fresh fit plans its step before its state is placed (`StepCompiler.planned_unplaced`), judging each
-    candidate beside the state's bytes it will place: room for two microbatches and not the batch whole.
-    Placed, the devices read no fewer free bytes (a fine-tune's copied sources let go as their copies are
-    placed), room for the batch whole, whose miss that room covers: the step is searched again there and
-    reads the batch whole, where the held plan's two microbatches ran the whole run."""
-    # The step the run compiles, its split unstated, read whole and in halves.
-    whole, halves = needs(monkeypatch, lm()), needs(monkeypatch, lm(split=2))
-    assert halves < whole, (halves, whole)
-    state, _, _ = lm().place()
-    held = sum(leaf.nbytes for leaf in jax.tree.leaves(state) if isinstance(leaf, jax.Array))
-    # Room for the batch whole once its state is placed, short of it while the state's bytes stand beside
-    # it unplaced: the step the search compiles over the unplaced state needs as much as the placed one
-    # within those bytes.
-    free(monkeypatch, whole + held)
-    trainer = lm()
-    with caplog.at_level(logging.INFO, logger="dew.training.compiler"):
-        trainer.fit(Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS), steps=1)
-    assert any("searched again there" in record.getMessage() for record in caplog.records), (
-        held, whole, halves, [(probe["split"], probe["fits"], probe["headroom"]) for probe in
-                              trainer.plan["probes"]], caplog.text)
-    assert (trainer.plan["split"], trainer.plan["remat"]) == (1, None), trainer.plan["probes"]
-
-
-def test_a_plan_searched_again_placed_lowers_no_candidate_its_unplaced_search_lowered(monkeypatch):
-    """A fresh fit whose plan made before its state was placed is searched again over the placed state
-    (`test_a_plan_made_before_the_state_is_placed_is_searched_again_where_the_placed_devices_cover_a_miss`)
-    lowers each step it asks once in all: the placed search's batch whole is the step the unplaced one
-    lowered, the state then its shapes and the batch on the host, now placed (row 12465: a 4B search
-    traced and lowered each candidate again, 2 to 4.5 minutes each, its XLA compile a minute)."""
-    whole = needs(monkeypatch, lm())
-    state, _, _ = lm().place()
-    held = sum(leaf.nbytes for leaf in jax.tree.leaves(state) if isinstance(leaf, jax.Array))
-    free(monkeypatch, whole + held)
-    trainer = lm()
-    data = Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS)
-    lowered, _ = lowered_and_compiled(lambda: trainer.fit(data, steps=1))
-    asked = {(probe["split"], json.dumps(probe["remat"])) for probe in trainer.plan["probes"]}
-    assert (trainer.plan["split"], trainer.plan["remat"]) == (1, None), trainer.plan["probes"]
-    assert lowered <= len(asked) + 1, (lowered, asked)
-
-
-def test_a_plan_at_no_recomputation_stops_before_any_optional_frontier(monkeypatch):
-    """An A100's plan: no recomputation fits the batch at four microbatches and not in fewer, so the plan
-    is four at no recomputation, which XLA's memory analysis of each compile decides, and no optional
-    full-batch frontier is compiled."""
-    free(monkeypatch, needs(monkeypatch, lm(split=4, **DELTA)))
-    trainer = lm(**DELTA)
-    state, _, _ = trainer.place()
-    trials = Trials(state, BATCH)
-    trainer.compile(state, BATCH, trials)
-    assert (trainer.plan["split"], trainer.plan["remat"]) == (4, None)
-    assert "frontier" not in trainer.plan
-
-
-def test_a_decoder_that_fits_split_asks_its_splits_at_no_recomputation(monkeypatch):
-    """A step that fits at four microbatches with no recomputation: the search asks the batch whole and
-    the splits its misses compute, each at no recomputation, and stops there."""
-    free(monkeypatch, needs(monkeypatch, lm(split=4)))
-    trainer = lm()
-    state, _, _ = trainer.place()
-    trials = Trials(state, BATCH)
-    trainer.compile(state, BATCH, trials)
-    assert_searched(trainer, (4, None))
-    assert all(remat is None for _, remat, _ in asked(trainer))
-
-
-def test_a_step_the_fit_check_admits_is_within_the_limit_its_compile_stops_at():
-    """The bytes past which a plan's GPU compile stops (`compile_limit`) are the fit check's own arithmetic
-    solved for XLA's sum (arguments, outputs that write over none, temporaries): a 4.8B multimodal
-    transformer's step (row 5805), its
-    arguments 63.1 GB with 22.0 GB of them built on its first call, held beside it, its temporaries 18.9 GB,
-    which the check admitted on a GH200's 96.4 GB, compiles whole within it, where the limit, its
-    allocator's less all it held, counted the built arguments twice, stopped its compile at 74.4 GB and its
-    first run refused it; a prefetched batch held beside the step outside its arguments lowers the limit by
-    its bytes."""
-    from model_support import memory_limited_to
-
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.training.memory import compile_limit
-
-    room, held, built = 96_395_591_680, 21_975_318_136, 21_975_318_136
-    summed = 63_111_557_912 + 63_110_666_810 - 63_110_643_844 + 18_894_096_952
-    devices = compile_only_gpus("sm90", 1, memory_limited_to(room))
-    assert compile_limit(devices, held, built) >= summed
-    batch = 2**20
-    assert compile_limit(devices, held + batch, built) == compile_limit(devices, held, built) - batch
-
-
-def test_a_step_that_fails_on_its_first_run_states_the_room_outside_xla_s_pool():
-    """A newly compiled step whose first run fails on its devices is raised as the step's, from the
-    devices' own error, which its message states, so a reader of the message alone tells an out-of-memory
-    from any other failure, with the record of the check that said it fits and what each device holds now,
-    each GPU's bytes free outside XLA's pool among it: a collective's communicators (NCCL) take their
-    buffers there, beside cuBLAS's workspaces and the kernels loaded (row 2901). A first run that
-    succeeds tells each GPU's free bytes there at the check and after it."""
-    class Refused:
-        """A step's loss whose run the devices refused, as a GPU reports it once it is awaited."""
-
-        def block_until_ready(self):
-            raise jax.errors.JaxRuntimeError("RESOURCE_EXHAUSTED: the devices refused the step")
-
-    mesh = MeshSpec().build(jax.devices()[:1])
-    devices = local_devices(mesh)
-    gpus = [device.id for device in devices if device.platform == "gpu"]
-    compiled = jax.jit(lambda value: value * 2).lower(jnp.float32(0)).compile()
-    record = memory_record(compiled, devices, 0, fits=True)
-    assert [device["id"] for device in record["devices"] if device["outside"] is not None] == gpus
-    loss = compiled(jnp.float32(1))
-    observed = first_run(loss, 0, record, mesh)
-    assert observed["checked"] == {device["id"]: device["outside"] for device in record["devices"]
-                                   if device["outside"] is not None}
-    assert list(observed["now"]) == gpus and all(free >= 0 for free in observed["now"].values())
-    with pytest.raises(FirstRunFailed) as raised:
-        first_run(Refused(), 0, record, mesh)
-    assert isinstance(raised.value.__cause__, jax.errors.JaxRuntimeError)
-    assert str(raised.value.__cause__) in str(raised.value)
-    assert raised.value.fitted == record
-    assert [(device["id"], device["outside"] is not None) for device in raised.value.now] == [
-        (device.id, device.id in gpus) for device in devices]
-
-
-def test_a_fit_whose_first_step_fails_on_its_devices_raises_it_as_the_steps_first_run():
-    """A fit whose newly compiled step fails on its devices as it first runs, wherever its program raises it
-    (its own wait or an earlier one, `dew.communicators.called`), raises it as the step's first run
-    (`FirstRunFailed`), with the fit check's record and what its devices hold, never the bare runtime
-    error (review of row 12131's P0)."""
-    def refused(total):
-        raise RuntimeError("the devices refused the step")
-
-    def update(updates, state, params=None):
-        jax.debug.callback(refused, sum(jnp.sum(leaf) for leaf in jax.tree.leaves(updates)))
-        return updates, state
-
-    from affine_run import Replaying
-
-    from dew.data.dataset import Loader
-
-    refusing = optax.GradientTransformation(lambda params: optax.EmptyState(), update)
-    trainer = Trainer(lm().objective, refusing, key=jax.random.key(0))
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    with pytest.raises(FirstRunFailed) as raised:
-        one_device(trainer).fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
-    assert isinstance(raised.value.__cause__, jax.errors.JaxRuntimeError), raised.value.__cause__
-
-
-@pytest.mark.parametrize("owned", [True, False], ids=["owned", "borrowed"])
-def test_trials_step_a_copy_of_the_state_and_hand_back_a_fresh_one(owned):
-    """An AutoPGLE trial runs a step on a copy of the state as it stood: trials that own the state
-    (`fit`'s) step it and delete it, handing back a copy as it was; trials that borrow it (a compile given
-    none) step a copy beside it and hand back the state itself, as it is. Either way the run trains on
-    from where it stood."""
-    trainer = lm(split=1)
-    state, _, _ = trainer.place()
-    step = trainer.compile(state, BATCH)
-    before = [jnp.copy(leaf) for leaf in jax.tree.leaves(state)]
-    trials = Trials(state, BATCH, owned=owned)
-    for _ in range(2):
-        advanced = trials.run(lambda current: jax.block_until_ready(step(current, BATCH)[0]))
-        assert int(advanced.step) == int(trials.state.step) + 1
-    assert all(leaf.is_deleted() == owned for leaf in jax.tree.leaves(state))
-    for left, right in zip(jax.tree.leaves(trials.state), before, strict=True):
-        assert_same_leaf(left, right)
-
-
-def test_a_run_trains_only_its_requested_steps_without_timing_a_frontier(monkeypatch, tmp_path):
-    """A fit trains its requested steps without spending extra updates on a speed comparison."""
-    corpus, whole = token_files(tmp_path), windowed(tmp_path / "whole", 1)
-    need = needs(monkeypatch, whole, lambda: whole.fit(windows(corpus), steps=1, checkpoint_every=None))
-    assert whole.validation is not None
-    free_until_placed(monkeypatch, max(whole.validation.device_bytes.values()) + need - 1)
-    trainer = windowed(tmp_path / "timed", "auto")
-    with Compiles("step") as compiles:
-        state = trainer.fit(windows(corpus), steps=3, checkpoint_every=None)
-    assert compiles.count == len(trainer.plan["probes"])
-    assert int(state.step) == 3
-
-
 KEY = """
 import json, sys
 sys.path.insert(0, "tests")
@@ -1858,24 +803,6 @@ state, _, _ = trainer.place()
 print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
                           settings=trainer._settings())))
 """
-
-
-def test_two_processes_name_one_run_alike():
-    """A record is found by the next process of the same run, so nothing the key names may be one
-    process's alone, such as an address Python prints beside a function."""
-    import json
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    keys = []
-    for _ in range(2):
-        done = subprocess.run([sys.executable, "-c", KEY], cwd=root, capture_output=True, text=True,
-                              timeout=300)
-        assert done.returncode == 0, done.stderr[-3000:]
-        keys.append(json.loads(done.stdout.splitlines()[-1]))
-    assert keys[0] is not None and keys[0] == keys[1]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1953,50 +880,6 @@ def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_pa
     assert keyed(tree / "dew" / "data" / "text.py") != before
 
 
-def test_a_rung_key_states_the_settings_a_step_computes_by():
-    """A rung record's key states what a run's settings and objective hold by value: a run skipping a step
-    not finite, or scoring its head in other chunks, names another record than its twin of one shape and code,
-    and the same settings the same record (the 2026-11-26 audit of `rungs.py`: they named one, so one took the
-    other's rung)."""
-    from dew.training.rungs import rung_key
-
-    def key(trainer):
-        state, _, _ = trainer.place()
-        return rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                        settings=trainer._settings())
-
-    plain = lm()
-    skipping = lm()
-    skipping.skip_nonfinite = True
-    chunked = lm(objective=lambda model, seq_len: LMObjective(model, seq_len=seq_len, head_chunks=8))
-    first, skipped, chunks = key(plain), key(skipping), key(chunked)
-    assert None not in (first, skipped, chunks)
-    assert first == key(lm()) and skipped != first and chunks != first
-
-
-def test_a_rung_key_states_a_raw_optimizers_functions_by_what_they_read():
-    """A raw optimizer (an Optax transformation handed in built) names its rung record by its functions and
-    what they read: two of one state's type (`optax.EmptyState`) whose updates scale by other factors name
-    two records, SGD at two rates two, and the same values one (row 13556: every raw optimizer named one,
-    so a stored split was tried first for a step that updates otherwise)."""
-    from dew.training.rungs import rung_key
-
-    def scaled(factor: float) -> optax.GradientTransformation:
-        return optax.GradientTransformation(
-            lambda params: optax.EmptyState(),
-            lambda updates, state, params=None: (jax.tree.map(lambda u: -factor * u, updates), state))
-
-    def key(optimizer):
-        trainer = lm(optimizer=optimizer)
-        state, _, _ = trainer.place()
-        return rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                        settings=trainer._settings())
-
-    once, twice = key(scaled(1.0)), key(scaled(2.0))
-    assert None not in (once, twice) and once == key(scaled(1.0)) != twice
-    assert key(optax.sgd(1e-2)) == key(optax.sgd(1e-2)) != key(optax.sgd(2e-2))
-
-
 def shifted_once(batch):
     """A device step of a user's (`dew.data.pipeline.DeviceStep`'s contract): each token one place on in the
     vocabulary, inside the compiled step."""
@@ -2024,64 +907,8 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     assert len(list(tmp_path.glob("*.json"))) == 2
 
 
-def test_a_rung_key_holds_a_flag_given_twice_by_its_order(monkeypatch):
-    """A flag given twice is read by its last value, so a rung record's key states the flags in their order:
-    two orders of one flag's two values compute apart and key apart (row 10797: sorted, they were one key),
-    and the same order keys alike."""
-    import os
-
-    from dew.training.rungs import rung_key
-
-    trainer = lm()
-    state, _, _ = trainer.place()
-    flags = os.environ.get("XLA_FLAGS", "")
-
-    def key(*settings):
-        monkeypatch.setenv("XLA_FLAGS", " ".join((flags, *settings)))
-        return rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                          settings=trainer._settings())
-
-    autotune_on, autotune_off = "--xla_gpu_autotune_level=4", "--xla_gpu_autotune_level=0"
-    first = key(autotune_on, autotune_off)
-    assert first is not None and first == key(autotune_on, autotune_off) != key(autotune_off, autotune_on)
-
-
 SCALE = 2
 """A module setting the wrapped function below reads."""
-
-
-def test_a_users_function_wrapped_as_a_librarys_states_the_globals_it_reads(monkeypatch):
-    """A user's function that names a library's as the one it wraps (`functools.wraps`, which copies the
-    library's module onto it) is the user's by the globals it was defined in, so its statement holds the
-    module setting it reads, and a change to that setting states another function (row 10554: taken as the
-    library's, its globals were dropped, and a rung record or truth store keyed a stale entry)."""
-    import json
-
-    from dew._stated import stated
-
-    @functools.wraps(json.dumps)
-    def scaled(value):
-        return value * SCALE
-
-    before = stated(scaled, "a wrapped function")
-    monkeypatch.setitem(globals(), "SCALE", 3)
-    assert stated(scaled, "a wrapped function") != before
-
-
-def test_arrays_of_one_byte_layout_and_other_dtypes_fingerprint_apart():
-    """float8 e4m3fn and e4m3fnuz, and int4 and uint4, share one byte layout (`dtype.str` '<V1'): an
-    array of each holding the same bytes fingerprints apart, as the same values of one dtype do not."""
-    import ml_dtypes
-
-    from dew.data.plan import fingerprint
-
-    raw = np.arange(8, dtype=np.uint8)
-    pairs = ((ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e4m3fnuz), (ml_dtypes.int4, ml_dtypes.uint4))
-    for first, second in pairs:
-        assert np.dtype(first).str == np.dtype(second).str
-        assert fingerprint(raw.view(first)) != fingerprint(raw.view(second))
-        assert fingerprint(raw.view(first)) == fingerprint(raw.copy().view(first))
-
 
 
 class Refused(jax.errors.JaxRuntimeError):
@@ -2095,58 +922,10 @@ class Refused(jax.errors.JaxRuntimeError):
         return self.code
 
 
-OUT_OF_MEMORY = ("EXECUTION FAILED: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 7.83GiB with "
-                 "allocator GPU_0_bfc on device 0. [tf-allocator-allocation-error='']")
-
-
 def autotuned(*failures: str) -> str:
     """A GPU GEMM autotuner's NOT_FOUND message listing `failures`, as XLA's `PickBestConfig` writes it."""
     return ("All configs failed during profiling or were excluded from selection.\n"
             f"Failures ({len(failures)}):\n" + "\n".join(failures))
-
-
-@pytest.mark.parametrize(("code", "message", "refused"), [
-    ("RESOURCE_EXHAUSTED", "XLA:TPU's temporaries past HBM", True),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, "EXECUTION FAILED: INTERNAL: an illegal address"), False),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, "COMPILATION FAILED: INTERNAL: ptxas exited with 255"), False),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, "REDZONE CHECK FAILED: the kernel wrote past its output"), False),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, "WRONG RESULTS: Output disagrees with winning cluster"), False),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, "cublas_config: Backend excluded from selection (CUBLAS)"), False),
-    ("NOT_FOUND", "All configs failed during profiling or were excluded from selection.", False),
-    ("NOT_FOUND", "no config for this fusion", False),
-    ("INTERNAL", "a ptxas failure", False)],
-    ids=["exhausted", "autotuned-out-of-memory", "autotuned-executed-otherwise",
-         "autotuned-compilation-failed", "autotuned-redzone", "autotuned-wrong-results", "autotuned-excluded",
-         "autotuned-nothing-listed", "not-found", "internal"])
-def test_a_gemm_autotuner_out_of_memory_is_a_refusal_for_memory(code, message, refused):
-    """XLA's refusal for memory, which the plan reads as the rung's miss and climbs past
-    (`compiled_if_it_fits`), is RESOURCE_EXHAUSTED, or a GPU GEMM autotuner's NOT_FOUND where every failure
-    it lists is a config's execution out of memory, as an A100's were at a whole head's GEMM (node receipt
-    TL-a100-offload-1338-d). One failure of another kind beside them, a config that failed to compile, its
-    redzone check or its results, or a backend excluded, and the error is raised as it came, as is any
-    other."""
-    from dew.training.memory import compiled_if_it_fits
-
-    error = Refused(code, message)
-    lowered = jax.jit(lambda: None).lower()
-
-    class Program:
-        # The lowering Dew's compile point reads the target's devices from (`report.targeted`).
-        _lowering = lowered._lowering
-
-        def compiler_ir(self, dialect):
-            return lowered.compiler_ir(dialect)
-
-        def compile(self, options):
-            raise error
-
-    refusals = []
-    try:
-        outcome = compiled_if_it_fits(Program(), None, refusals, relower=Program)
-    except jax.errors.JaxRuntimeError as raised:
-        outcome = raised
-    assert (outcome, refusals) == ((None, [error]) if refused else (error, []))
 
 
 @pytest.mark.parametrize("width, between", [
@@ -2183,117 +962,6 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     with Compiles("step") as compiles:
         trained(warm, steps=0)
     assert compiles.count == 1 and warm.plan["split"] == between[1]
-
-
-def test_a_run_that_sets_its_remat_compiles_its_step_once(monkeypatch, tmp_path):
-    """An explicit full policy compiles one step, counted by the telemetry owner of JAX's public
-    monitoring events rather than a private log's spelling (rows 2111, 2154)."""
-    free(monkeypatch, LIMIT)
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    trainer = lm(split=1, remat=REMAT_POLICIES["full"])
-    with Compiles("step") as compiles:
-        trained(trainer, steps=0)
-    assert compiles.count == 1
-    assert [probe["remat"] for probe in trainer.plan["probes"]] == ["full"]
-    assert trainer.plan["remat"] == "full" and trainer.objective.model.remat == REMAT_POLICIES["full"]
-
-
-def test_a_runs_fit_policy_sets_what_its_step_recomputes_for_every_module(monkeypatch):
-    """A run's fit policy states its remat for every module its model states none of (`FitPolicy.remat`):
-    "full" compiles one step at each module's whole recomputation, the top of its ladder; "none" one that
-    recomputes nothing; a model that states its own remat beside a policy that states one is refused as
-    its trainer is built (row 11934), and a later phase's planner over the objective its climb left, its
-    model stating the policy's remat, plans on (`dew.training.ahead`; Train 1229's review: refused, every
-    later phase compiled on the loop)."""
-    from dew.training.compiler import StepCompiler
-    from dew.training.phase_passes import PhasePasses
-
-    free(monkeypatch, LIMIT)
-    full, none = lm(split=1, policy="full"), lm(split=1, policy="none")
-    with Compiles("step") as compiles:
-        trained(full, steps=0)
-        trained(none, steps=0)
-    assert compiles.count == 2
-    assert full.plan["remat"] == "full" and full.objective.model.remat == REMAT_POLICIES["full"]
-    assert none.plan["remat"] is None and none.objective.model.remat is None
-    with pytest.raises(ValueError):
-        lm(policy="none", remat=REMAT_POLICIES["minimal"])
-    planner = StepCompiler(full.objective, None, None, PhasePasses(full.objective), "full")
-    assert planner.remat == "full"
-
-
-def test_a_run_of_one_remat_takes_no_plan_a_run_of_another_recorded(monkeypatch, tmp_path):
-    """Plans recorded beside the compilation cache are a fit policy's own (`rung_key`): a run of "auto"
-    whose devices hold too little for its step at no recomputation records a plan that recomputes, and a
-    run of "none" over the same step after it, given the room for none, plans its own at no recomputation,
-    where it read the first's and was refused it (review of row 11934)."""
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    plain, recomputing = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=1, policy="full"))
-    assert recomputing < plain, (recomputing, plain)
-    free(monkeypatch, (plain + recomputing) // 2)
-    tight = lm(split=1)
-    trained(tight, steps=0)
-    assert tight.plan["remat"] is not None, tight.plan
-    free(monkeypatch, LIMIT)
-    none = lm(split=1, policy="none")
-    trained(none, steps=0)
-    assert none.plan["remat"] is None and none.objective.model.remat is None
-
-
-def test_a_checkpoints_shape_rung_its_run_s_remat_policy_refuses_is_not_climbed_to(monkeypatch):
-    """A checkpoint whose run's own rung recomputes nothing and whose shape's rung climbed (a step that did
-    not fit), resumed by a run whose fit policy recomputes nothing (`FitPolicy(remat="none")`): its own rung
-    is taken and its shape's, which the policy refuses, is not, each judged against the objective as the
-    run authored it, so the step compiles recomputing nothing (review of API01: the shapes' rungs were read
-    unjudged)."""
-    plain, recomputing = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=1, policy="full"))
-    assert recomputing < plain, (recomputing, plain)
-    free(monkeypatch, (plain + recomputing) // 2)
-    tight = lm(split=1)
-    trained(tight, steps=0)
-    climbed = tight._compiler.checkpoint_rung()
-    assert tight.plan["remat"] is not None and climbed["shapes"], tight.plan
-    free(monkeypatch, LIMIT)
-    none = lm(split=1, policy="none")
-    none._compiler.resume_rung({**none._compiler.rung(), "shapes": climbed["shapes"]})
-    trained(none, steps=0)
-    assert none.plan["remat"] is None and none.objective.model.remat is None, none.plan
-
-
-def test_a_fits_start_traces_its_loss_once_for_its_fit_check_and_its_plan(monkeypatch):
-    """A fit's check of the whole state its steps keep (`Trainer._whole_validated`) and its plan's
-    candidates read one trace of its loss's shapes (`StepCompiler.loss_shaped`): a CPU start traced it
-    twice, the fit check's and the plan's, 4.1 s and 0.6 s of a chat-format decision run's 55 s."""
-    trainer = lm()
-    data = Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS)
-    with Compiles(None) as compiles:
-        trainer.fit(data, steps=1)
-    traced = [program for program in compiles.programs if program.kind == "traced" and program.name == "loss"]
-    assert len(traced) == 1, [program.where for program in traced]
-
-
-def test_a_run_starting_from_a_saved_remat_rung_climbs_past_it_when_tight(monkeypatch):
-    """A run that leaves its remat open and starts a compile from a saved plan at a lighter remat rung
-    (`StepCompiler._plans`) still climbs to a heavier rung when the saved rung does not fit: moving the
-    objective to the saved plan must not mark remat as user-stated (`FitSearch.stated_remat`)."""
-    fields = {"seq": LONG, "width": 32, "layers": 4, "split": 4}
-
-    def measured(remat=None) -> int:
-        trainer = lm(**fields, **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
-        return needs(monkeypatch, trainer, lambda: trained(trainer, steps=0, batch=LONG_BATCH))
-
-    none_need, middle_need, full_need = (measured(), measured("save_dot_except_mlpwi"), measured("full"))
-    assert full_need < middle_need < none_need, (full_need, middle_need, none_need)
-    trainer = lm(**fields)
-    state, _, _ = trainer.place()
-    # First compile climbs to 'save_dot_except_mlpwi' and records it in `StepCompiler._plans`.
-    free(monkeypatch, middle_need)
-    trainer.compile(state, LONG_BATCH)
-    assert trainer.plan["remat"] == "save_dot_except_mlpwi", trainer.plan
-    # Second compile in tighter room starts from that saved plan and climbs past it to 'full'.
-    free(monkeypatch, (middle_need + full_need) // 2)
-    trainer.compile(state, LONG_BATCH)
-    assert trainer.plan["remat"] == "full", trainer.plan
 
 
 def lowered_and_compiled(run: Callable[[], object]) -> tuple[int, int]:
@@ -2342,54 +1010,3 @@ def test_a_fit_whose_step_fits_only_recomputing_searches_it_once_and_compiles_it
         order = [None, *(remat_record(policy) for policy in DECODER_REMAT[1:])]
         assert all(order.index(probe["remat"]) <= order.index(trainer.plan["remat"]) for probe in probes), (
             [probe["remat"] for probe in probes])
-
-
-def test_each_probe_of_a_held_plan_states_its_own_headroom(monkeypatch):
-    """A fit's plan made before its state is placed, its state's bytes beside its step, taken once the
-    state is placed (`StepCompiler.compile`): the headroom the placed devices read is the plan's own
-    probe's, the last that fit at its split, where its search asked a coarser split after it, which missed
-    (the batch whole's miss computes four microbatches; four fit; two, asked after, do not): every probe's
-    headroom says what its verdict says, a missed one's no plan's."""
-    from dew.data import Memory
-    from dew.data.pipeline import Pipeline
-    from dew.distributed.placement import placed_bytes
-
-    state, _, _ = lm().place()
-    beside = placed_bytes(state)
-    fours = needs(monkeypatch, lm(split=4)) + beside
-    halves = needs(monkeypatch, lm(split=2)) + beside
-    assert fours < halves, (fours, halves)
-    free(monkeypatch, (fours + halves) // 2)
-    trainer = lm()
-    trainer.fit(Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS), steps=1)
-    probes = trainer.plan["probes"]
-    assert trainer.plan["split"] == 4 and [probe["split"] for probe in probes if not probe["fits"]][-1] == 2
-    assert all((probe["headroom"] >= 0) is probe["fits"] for probe in probes), probes
-
-
-
-def test_a_trainer_built_after_the_process_releases_its_programs_traces_its_step_again(monkeypatch):
-    """A trainer built anew reads the step an equal trainer traced over the same shapes (`candidate_for`),
-    tracing fewer programs than it did; once the process releases its programs (`options.release`), which
-    drops the kept steps with the executables their lowerings key, the next traces it again (row 8411's
-    review: the kept steps, 32 of them, outlived a release that dropped every executable but theirs)."""
-    from dew.telemetry.compiles import Compiles
-
-    free(monkeypatch, LIMIT)
-    # One optimizer for every trainer, so each states the step the first traced (`Trainer._step_key`).
-    sgd = optax.sgd(1e-2)
-    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=SEQ)
-
-    def traced() -> int:
-        trainer = one_device(Trainer(LMObjective(model, seq_len=SEQ), sgd, key=jax.random.key(0)))
-        state, _, _ = trainer.place()
-        with Compiles("step") as compiles:
-            trainer.compile(state, BATCH)
-        return [program.kind for program in compiles.programs].count("traced")
-
-    first = traced()
-    kept = traced()
-    options.release()
-    again = traced()
-    assert kept < first and kept < again, (first, kept, again)

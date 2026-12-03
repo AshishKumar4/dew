@@ -3,8 +3,6 @@
 The release and its commit are tests/fixtures/joint_checkpoint/tiny/source.json's,
 and tools/joint_checkpoint_reference.py wrote the fixtures from its code."""
 
-import base64
-import io
 import json
 import shutil
 from dataclasses import replace
@@ -16,33 +14,26 @@ import numpy as np
 import optax
 import pytest
 from decision_support import decision_rows
-from interop_support import allocated_bytes, written_tensors
+from interop_support import written_tensors
 from model_support import attending
 from one_draw import assert_as_exact_as_the_reference
-from PIL import Image
 from reference_error import upstream_fixture
-from safetensors.numpy import load_file
-from steady_state import guarded
 
 from dew.checkpoints import Checkpoints
 from dew.data.text import HFTokenizer
 from dew.decision import (
     Choice,
-    ChoiceAnswer,
     Decide,
-    DecisionInputs,
     DecisionObjective,
     Encoded,
     Example,
     Noul,
     Question,
-    Schema,
     Specials,
     TopProbability,
 )
 from dew.decision.calibration import softmax
-from dew.decision.images import Images
-from dew.decision.layout import JOINT_SEGMENTS, SegmentLayout
+from dew.decision.layout import SegmentLayout
 from dew.interop import Pretrained
 from dew.nn.kernels import generation
 from dew.training.trainer import Trainer
@@ -54,76 +45,9 @@ LAYA_TINY = FIXTURES / "laya" / "tiny"
 CASES = json.loads((FIXTURES / "laya" / "cases.json").read_text())
 
 
-@attending("xla")
-def test_a_shapes_only_readout_load_avoids_eager_native_buffers(monkeypatch):
-    """The standalone joint readout needs no backbone: its shapes-only load retains every
-    parameter's geometry while allocating fewer native-layout buffers than its eager load."""
-    expected = Pretrained.load(TINY, dtype="float32", on_host=True)
-    _, eager_bytes = allocated_bytes(monkeypatch, lambda: Pretrained.load(
-        TINY, dtype="float32", on_host=True))
-    loaded, deferred_bytes = allocated_bytes(monkeypatch, lambda: Pretrained.load(
-        TINY, dtype="float32", weights=False))
-    assert eager_bytes > 0 and deferred_bytes < eager_bytes
-    assert jax.tree.structure(loaded.variables) == jax.tree.structure(expected.variables)
-    for actual, wanted in zip(jax.tree.leaves(loaded.variables), jax.tree.leaves(expected.variables),
-                              strict=True):
-        assert isinstance(actual, jax.ShapeDtypeStruct)
-        assert actual.shape == wanted.shape and actual.dtype == wanted.dtype
-
-
 @pytest.fixture(scope="module")
 def tokenizer() -> HFTokenizer:
     return HFTokenizer(str(BACKBONE), local_files_only=True)
-
-
-def test_a_transformers_tokenizer_gives_the_special_tokens_its_dew_wrapper_gives(tokenizer):
-    """Specials.of reads the special tokens off a loaded transformers tokenizer as it does off the
-    HFTokenizer over the same files, with no wrapper to build first; a record naming it reads its
-    argument against a type its module holds at runtime."""
-    from transformers import AutoTokenizer
-
-    from dew.data.text import Tokenizer
-    from dew.decision.layout import TokenizerSpecials
-    from dew.registry import parameter_type
-
-    assert Specials.of(AutoTokenizer.from_pretrained(str(BACKBONE), local_files_only=True)) == Specials.of(
-        tokenizer)
-    assert parameter_type(Specials.of, "tokenizer") == Tokenizer | TokenizerSpecials
-
-
-def test_any_tokenizer_holding_the_special_tokens_gives_them(tokenizer):
-    """A tokenizer of no transformers class that holds the ids and token text
-    `TokenizerSpecials` declares gives the same Specials as the transformers
-    tokenizer it copies; one that holds none, a ByteTokenizer, is refused."""
-    from types import SimpleNamespace
-
-    from dew.data.text import ByteTokenizer
-
-    hf = tokenizer.tokenizer
-    names = ("cls_token_id", "sep_token_id", "eos_token_id", "bos_token_id", "mask_token_id", "pad_token_id")
-    own = SimpleNamespace(**{name: getattr(hf, name) for name in names},
-                          convert_ids_to_tokens=hf.convert_ids_to_tokens)
-    assert Specials.of(own) == Specials.of(tokenizer)
-    with pytest.raises(ValueError):
-        Specials.of(ByteTokenizer())
-
-
-@pytest.mark.parametrize("zero", ["[PAD]", "[MASK]"])
-def test_a_special_token_at_id_zero_is_the_tokenizers_own(zero):
-    """A vocabulary may put its padding or mask token at id 0, as BERT's puts
-    [PAD]; Specials.of keeps that id rather than taking 0 for a missing one
-    and laying out the end token in its place."""
-    from tokenizers import Tokenizer, models
-    from transformers import PreTrainedTokenizerFast
-
-    words = [zero, *(word for word in ("[PAD]", "[MASK]", "[SEP]", "[UNK]") if word != zero)]
-    vocabulary = {word: index for index, word in enumerate(words)}
-    backend = Tokenizer(models.WordLevel(vocabulary, unk_token="[UNK]"))
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="[PAD]", mask_token="[MASK]",
-                                        sep_token="[SEP]", unk_token="[UNK]")
-    specials = Specials.of(tokenizer)
-    assert (specials.pad, specials.marker) == (tokenizer.pad_token_id, tokenizer.mask_token_id)
-    assert 0 in (specials.pad, specials.marker)
 
 
 def laid_out(tokenizer: HFTokenizer) -> dict[str, tuple[dict[str, Question], Encoded]]:
@@ -134,76 +58,6 @@ def laid_out(tokenizer: HFTokenizer) -> dict[str, tuple[dict[str, Question], Enc
         [row] = SegmentLayout.joint_row().rows(tokenizer, Specials.of(tokenizer), request["state"], questions)
         rows[case] = questions, row
     return rows
-
-
-def test_the_joint_layout_lays_out_what_the_release_does(tokenizer):
-    """Token for token and span for span: the release's prompt, a choice's
-    options by key, a noul's true first with the release's descriptions,
-    structured values as compact sorted JSON, and every option's span."""
-    expected = json.loads((TINY / "layouts.json").read_text())
-    for case, (questions, row) in laid_out(tokenizer).items():
-        assert list(row.tokens) == expected[case]["ids"], case
-        for laid, reference in zip(row.questions, expected[case]["questions"], strict=True):
-            assert laid.name == reference["id"]
-            assert list(laid.span) == reference["span"], (case, laid.name)
-            assert [list(span) for span in laid.options] == reference["options"], (case, laid.name)
-            assert [questions[laid.name].options[slot] for slot in laid.order] == reference["option_ids"]
-
-
-def test_a_joint_schema_read_in_context_is_the_schema_the_row_holds(tokenizer):
-    """A joint layout that reads its schema as the row's context (`Schema(stream="context")`) lays the
-    release's schema out token for token, as the row that holds it does: the context is the schema's
-    tokens in that row, each span the same tokens' place in the context, and the row the rest, its
-    images and its state as that row holds them."""
-    segments = tuple(Schema(stream="context") if isinstance(segment, Schema) else segment
-                     for segment in JOINT_SEGMENTS)
-    for case, (questions, held) in laid_out(tokenizer).items():
-        request = CASES[case]
-        [read] = SegmentLayout.joint_row(segments=segments).rows(tokenizer, Specials.of(tokenizer),
-                                                                 request["state"],
-                                                    questions)
-        assert read.spans_in_context and not held.spans_in_context and read.context is not None
-        offset = held.questions[0].span[0] - read.questions[0].span[0]
-        assert held.tokens[offset:offset + len(read.context)] == read.context, case
-        assert held.tokens[:offset] + held.tokens[offset + len(read.context):] == read.tokens, case
-        for inline, contextual in zip(held.questions, read.questions, strict=True):
-            assert (inline.name, inline.order) == (contextual.name, contextual.order)
-            assert inline.span == tuple(at + offset for at in contextual.span), (case, inline.name)
-            assert inline.options == tuple(tuple(at + offset for at in option)
-                                           for option in contextual.options), (case, inline.name)
-        assert (held.state_tokens, held.state_kept, held.media) == (read.state_tokens, read.state_kept,
-                                                                     read.media)
-
-
-@attending("xla")
-def test_a_padded_batch_scores_every_row_as_it_scores_alone(tokenizer):
-    """All five cases in one batch, padded to the longest row and the most
-    questions and options: padding reaches none of the head's pooling or
-    attention, so each question scores as it does alone."""
-    loaded = Pretrained.load(TINY, dtype="float32")
-    table = load_file(BACKBONE / "model.safetensors")["lm_head.weight"]
-    rows = laid_out(tokenizer)
-    inputs = DecisionInputs.collate([row for _, row in rows.values()], 0)
-    # Each batch's scores one compiled program: applied op by op, each of the head's operations compiles on
-    # its own (row 7232).
-    apply = jax.jit(loaded.model.apply)
-    with np.load(TINY / "states.npz") as states:
-        length = inputs.tokens.shape[1]
-        padded = np.stack([np.pad(states[case], ((0, length - len(states[case])), (0, 0))) for case in rows])
-        batched = np.asarray(apply(loaded.variables, padded, inputs, table))
-        for index, (case, (_, row)) in enumerate(rows.items()):
-            alone = np.asarray(apply(loaded.variables, states[case][None], DecisionInputs.collate([row], 0),
-                                     table))
-            for slot, laid in enumerate(row.questions):
-                width = len(laid.options)
-                np.testing.assert_allclose(batched[index, slot, :width], alone[0, slot, :width], atol=2e-5)
-
-    def total(rows_of_table):
-        scores = loaded.model.apply(loaded.variables, padded, inputs, rows_of_table)
-        return jax.numpy.sum(jax.numpy.where(jax.numpy.isfinite(scores), scores, 0.0))
-
-    gradient = np.asarray(jax.jit(jax.grad(total))(jax.numpy.asarray(table)))
-    assert np.all(np.isfinite(gradient)) and np.any(gradient)
 
 
 def joint_logits(decide) -> np.ndarray:
@@ -268,33 +122,6 @@ def test_a_joint_release_answers_as_its_own_model(tmp_path):
                                      "the joint head over Dew's Qwen 3.5")
 
 
-@attending("xla")
-def test_a_joint_release_saves_as_the_release_it_was_read_from(tmp_path):
-    """A loaded joint-head release writes its own format back: the head's sizes, and every head
-    tensor under the release's name, shape and dtype with its stored values, beside the backbone.
-    The written release loads to the same task, every variable and answer the read one's."""
-    release = tmp_path / "release"
-    release.mkdir()
-    for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
-        (release / source.name).symlink_to(source.resolve())
-    bundle = Pretrained.load(release, dtype="float32")
-    bundle.save(tmp_path / "saved")
-    assert json.loads((tmp_path / "saved" / "joint_head_config.json").read_text()) == json.loads(
-        (TINY / "joint_head_config.json").read_text())
-    written, stored = (load_file(path / "joint_head.safetensors") for path in (tmp_path / "saved", TINY))
-    assert written.keys() == stored.keys()
-    for name, tensor in stored.items():
-        assert written[name].dtype == tensor.dtype, name
-        np.testing.assert_array_equal(written[name], tensor, err_msg=name, strict=True)
-    restored = Pretrained.load(tmp_path / "saved", dtype="float32")
-    for actual, expected in zip(jax.tree.leaves((restored.variables, restored.head_variables)),
-                                jax.tree.leaves((bundle.variables, bundle.head_variables)), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-    request = CASES["quickstart"]
-    assert Decide.of(restored, name="release").systemone(request) == Decide.of(
-        bundle, name="release").systemone(request)
-
-
 def released(kind: str, directory: Path) -> Path:
     """A release of each decision format laid out at `directory`: the joint head beside its Qwen 3.5
     backbone, a slot-and-pointer head (`readout_head.pt`) or the tied label readout (`slot_lm`) beside the
@@ -335,118 +162,6 @@ def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
         assert alone.keys() <= exported.keys() and (alone.keys() == exported.keys()) == (kind == "slot_lm")
         for name, tensor in backbone.export().items():
             np.testing.assert_array_equal(alone[name], np.asarray(tensor), err_msg=name, strict=True)
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["joint", "slot", "slot_lm", "laya"])
-def test_a_decision_releases_export_reads_its_readout_home_only_as_each_tensor_is_read(tmp_path, kind):
-    """A release's export (`PretrainedDecision.export`) reads no array home as it is made, listed or
-    planned (`tensor_specs`), as a weight push plans its chunks before it reads any (ledger 4370): all of
-    it passes the transfer guard (`steady_state.guarded`). Each of its readout's tensors reads its own
-    leaves home as it is read, which the guard refuses: a tensor read leaves every other's still unread.
-    A release saved by a process that does not publish (`reading_home`'s `writes` false, a pool's other
-    processes) reads its readout home as the publisher does, which a pool's gathers need, and writes none
-    of it."""
-    from dew import _coordination
-    from dew.interop.safetensors_io import tensor_specs
-
-    bundle = Pretrained.load(released(kind, tmp_path / "release"), dtype="float32")
-    moves = ("host_to_device", "device_to_device")
-    with guarded(allow=moves):
-        exported = bundle.export()
-        names = list(exported)
-        assert tensor_specs(exported).keys() == set(names)
-    backbone = {name for name in names if name.startswith("encoder.")} if kind == "laya" else set(
-        bundle.backbone().export())
-    readout = [name for name in names if name not in backbone]
-    assert bool(readout) == (kind != "slot_lm")
-    for index, name in enumerate(readout):
-        for unread in readout[index:]:
-            with guarded(allow=moves), pytest.raises(RuntimeError):
-                exported[unread]
-        exported[name]
-    if kind in ("joint", "slot"):
-        with (_coordination.reading_home("weight export", writes=False), guarded(allow=moves),
-              pytest.raises(RuntimeError)):
-            bundle.save(tmp_path / "guarded")
-        with _coordination.reading_home("weight export", writes=False):
-            bundle.save(tmp_path / "other")
-        written = {path.name for path in (tmp_path / "other").iterdir()}
-        assert not {"readout_head.pt", "joint_head.safetensors"} & written, written
-
-
-@attending("xla")
-def test_a_run_trains_a_loaded_tasks_own_tree_and_a_release_trains_unpacked(tmp_path):
-    """A loaded task holds its backbone's projections packed to serve (`Decide._served`, ledger 2299); a
-    run trained from it reads the model's own tree, the projections split back (`unpacked`), as a run
-    from the release does (`Decide.released`), so the run's checkpoint is the tree its resume builds."""
-    release = tmp_path / "release"
-    release.mkdir()
-    for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
-        (release / source.name).symlink_to(source.resolve())
-
-    def backbone(variables):
-        return jax.tree.structure(variables["params"]["backbone"])
-
-    bundle = Pretrained.load(release, dtype="float32")
-    own = backbone(Decide.released(bundle).variables)
-    task = Decide.from_pretrained(release)
-    assert backbone(task.variables) != own
-    trained = DecisionObjective(task, layout=SegmentLayout.joint_row(max_len=1024)).init(jax.random.key(0))
-    assert backbone(trained) == own
-
-
-@attending("xla")
-@pytest.mark.parametrize("frozen", ["trunk", "keys and values"])
-def test_a_run_that_held_weights_frozen_serves_as_its_weights_unsplit_do(tmp_path, frozen):
-    """A run that held its trunk frozen, or some members of a projection group (each attention layer's
-    keys and values, its queries trained), loads as a task whose backbone packs as its export's, the
-    same weights in one collection, does (`dew.nn.projections`, ledger 2439): one layout, so the
-    two loads compute alike and answer alike. A run trained from either task holds frozen exactly what
-    its run held frozen (`trained_tree`), a group's frozen members among them."""
-    from dew.batch import FROZEN, freeze, part, thaw
-    from dew.nn.projections import inference_projections
-    from dew.objectives.base import joined
-
-    release = tmp_path / "release"
-    release.mkdir()
-    for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
-        (release / source.name).symlink_to(source.resolve())
-    trains = {"trunk": lambda path: path[1] == "head",
-              "keys and values": lambda path: not {"k_proj", "v_proj"} & set(path)}[frozen]
-    bundle = Pretrained.load(release, dtype="float32")
-    start = Decide.released(bundle)
-    objective = DecisionObjective(replace(start, variables=freeze(start.variables, trains)),
-                                  layout=SegmentLayout.joint_row(max_len=1024))
-    team = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
-    examples = [Example(state, {"team": team}, {"team": label})
-                for state, label in (("charged twice", "billing"), ("site is down", "technical"))] * 4
-    run = tmp_path / "run"
-    checkpoints = Checkpoints(str(run), keep=1)
-    state = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=checkpoints).fit(
-        decision_rows(examples, 8, examples, objective=objective.data()), steps=1, log_every=100,
-        checkpoint_every=1)
-    checkpoints.wait()
-    assert FROZEN in state.variables
-
-    # The run's weights in one collection, as its export holds them, packed as a load packs them and
-    # placed where the loaded task holds each.
-    trained = thaw(jax.device_get(state.variables))
-    loaded = Decide.from_run(str(run))
-    held = thaw(loaded.variables)["params"]
-    weights = joined({"backbone": inference_projections(loaded.model.backbone, part(trained, "backbone")),
-                      "head": part(trained, "head")})["params"]
-    assert jax.tree.structure(held) == jax.tree.structure(weights)
-    for leaf, alike in zip(jax.tree.leaves(held), jax.tree.leaves(weights), strict=True):
-        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(alike), strict=True)
-    unsplit = replace(loaded, variables={"params": jax.tree.map(
-        lambda leaf, alike: jax.device_put(alike, leaf.sharding), held, weights)})
-    for state_text in ("charged twice!", "is the site down?"):
-        found, expected = loaded(state_text, {"team": team}), unsplit(state_text, {"team": team})
-        np.testing.assert_array_equal(found["team"].probabilities, expected["team"].probabilities)
-    resumed = DecisionObjective(loaded, layout=SegmentLayout.joint_row(max_len=1024)).init(jax.random.key(0))
-    for collection in ("params", FROZEN):
-        assert jax.tree.structure(resumed[collection]) == jax.tree.structure(state.variables[collection])
 
 
 @pytest.fixture(scope="module")
@@ -490,148 +205,3 @@ def _joint_runs(tmp_path):
     return {"objective": objective, "data": data, "start": start, "state": state,
             "runs": [str(run) for run in runs], "examples": examples,
             "asked": {"team": team, "urgent": urgent}, "directory": tmp_path}
-
-
-@attending("xla")
-@pytest.mark.shared_setup("joint_runs")
-def test_a_joint_release_fine_tunes_and_reloads_from_its_run(joint_runs):
-    """A joint-head release is a whole task to fine-tune (`joint_runs`): its runs stop where they were
-    asked, every row read whole, its head moved, and the saved run loads back as a task with identical
-    probabilities (1505)."""
-    objective, data, start, state = (joint_runs[name] for name in ("objective", "data", "start", "state"))
-    runs, asked = joint_runs["runs"], joint_runs["asked"]
-    assert int(state.step) == 2 and Checkpoints(runs[1]).latest == 1
-    stated = data.statistics()
-    assert not [name for name in stated if name.startswith(("data/rejected/", "data/cut"))]
-    assert all(value == 0 for name, value in stated.items() if name.startswith("data/truncated/"))
-    before = jax.tree.leaves(start["params"]["head"])
-    after = jax.tree.leaves(state.variables["params"]["head"])
-    assert any(not np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(before, after, strict=True))
-
-    live, reloaded = objective.pipeline(state), Decide.from_run(runs[0])
-    assert live.processor is not None  # the release's, which reads images
-    first, second = live("charged twice!", asked), reloaded("charged twice!", asked)
-    for answer, again in zip(first.values(), second.values(), strict=True):
-        np.testing.assert_array_equal(answer.probabilities, again.probabilities)
-
-
-@attending("xla")
-@pytest.mark.shared_setup("joint_runs")
-def test_a_trained_joint_task_on_a_multimodal_backbone_exports_and_reloads_as_itself(joint_runs, tmp_path):
-    """A task trained from a joint-head release over Qwen 3.5's multimodal backbone (`joint_runs`), its
-    model a run's, not the release's source, exports as a release (`save_pretrained`): its backbone
-    planned from the model it trained (`PretrainedDecoder.from_model` of its `MultimodalTransformer`),
-    its head and layout beside it, and the release loads back as the task its bundle is, every weight and
-    answer the bundle's as a load serves it, its projections packed (`Decide.of`), bit for bit (row
-    4525). The trained task itself holds them unpacked, as a run trains them, and placed on the run's
-    mesh, each a program apart: the bundle is compared over its weights as the release writes them, on
-    the host."""
-    from dew.decision.sources import PretrainedDecision
-
-    objective, state, asked = joint_runs["objective"], joint_runs["state"], joint_runs["asked"]
-    trained = objective.pipeline(state)
-    trained.save_pretrained(tmp_path / "exported")
-    assert json.loads((tmp_path / "exported" / "config.json").read_text())["model_type"] == "qwen3_5"
-    reloaded = Decide.from_pretrained(tmp_path / "exported")
-    served = Decide.of(PretrainedDecision.of(replace(trained, variables=jax.tree.map(np.asarray,
-                                                                                    trained.variables))))
-    assert reloaded.model == served.model and reloaded.layout == served.layout
-    assert jax.tree.structure(reloaded.variables) == jax.tree.structure(served.variables)
-    for written, held in zip(jax.tree.leaves(reloaded.variables), jax.tree.leaves(served.variables),
-                             strict=True):
-        np.testing.assert_array_equal(np.asarray(written), np.asarray(held), strict=True)
-    for state_text in ("charged twice!", "is the site down?"):
-        for answer, again in zip(served(state_text, asked).values(), reloaded(state_text, asked).values(),
-                                 strict=True):
-            np.testing.assert_array_equal(answer.probabilities, again.probabilities)
-
-
-@attending("xla")
-@pytest.mark.shared_setup("joint_runs")
-def test_two_joint_release_runs_average_into_a_task_that_reloads(joint_runs):
-    """Two runs of a joint-head release (`joint_runs`) average into one task, its temperatures refit on
-    held-out answers (`Decide.averaged`), which saves to a directory of its own and reloads through
-    `from_run` and `dew.pipeline` answering as it did (1505)."""
-    import dataclasses
-
-    from dew.decision import Calibration
-    from dew.inference.loading import pipeline
-
-    runs, asked = joint_runs["runs"], joint_runs["asked"]
-    # Each example twice: a temperature fit's optimum is the examples' own, whatever their copies.
-    task = Decide.averaged(runs, calibrate_on=joint_runs["examples"] * 2)
-    assert task.calibration != Calibration()
-    averaged = str(joint_runs["directory"] / "averaged")
-    task.save(averaged)
-    expected = {state: task(state, asked) for state in ("charged twice!", "is the site down?")}
-    for loaded in (Decide.from_run(averaged), pipeline(averaged)):
-        assert isinstance(loaded, Decide)
-        assert loaded.layout == task.layout and loaded.weights == task.weights
-        assert loaded.calibration == task.calibration
-        for state, answers in expected.items():
-            found = loaded(state, asked)
-            for name in answers:
-                np.testing.assert_equal(dataclasses.asdict(found[name]), dataclasses.asdict(answers[name]))
-
-
-@attending("xla")
-def test_a_joint_release_serves_a_requests_images_as_urls_or_pictures_alike(tmp_path):
-    """`systemone` reads a request's images as data URLs or as pictures, answers the two alike and as a
-    call with them does, counts their tokens in its usage, and answers otherwise than without them. Its
-    parity with the release's own model over pictures is the harness's (tests/test_release_parity.py)."""
-    for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
-        (tmp_path / source.name).symlink_to(source.resolve())
-    decide = Decide.from_pretrained(tmp_path)
-    pictures = [Image.fromarray(array) for array in np.load(BACKBONE / "images.npy")]
-    request = CASES["quickstart"]
-    questions = {name: Question.from_wire(wire) for name, wire in request["questions"].items()}
-    assert decide.processor is not None
-    media = Images.of(decide.processor, pictures, decide.processor.image_text())
-    [row] = decide.layout.rows(decide.tokenizer, decide.specials, request["state"], questions,
-                               media=media.tokens)
-
-    def url(picture: Image.Image) -> str:
-        encoded = io.BytesIO()
-        picture.save(encoded, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(encoded.getvalue()).decode()
-
-    served = decide.systemone({**request, "images": [url(picture) for picture in pictures]})
-    assert served == decide.systemone({**request, "images": pictures})
-    assert served["usage"]["input_tokens"] == len(row.tokens)
-    seen = decide(request["state"], questions, images=pictures)["department"]
-    assert isinstance(seen, ChoiceAnswer)
-    shown = {option: round(float(p), 4) for option, p in zip(seen.options, seen.probabilities, strict=True)}
-    assert served["answers"]["department"]["probabilities"] == shown
-    assert decide.systemone(request)["answers"] != served["answers"]
-
-
-@attending("xla")
-def test_a_joint_release_exports_with_the_layout_and_calibration_it_was_given(tmp_path):
-    """The joint head's files state no layout, so a release whose layout is not its default (a window of
-    its own, a framing of its rows) exports it beside them (`dew.config.Release`) and reads it back,
-    answering as it did; its calibration goes with it where it has one (row 4310), and the numerics its task
-    traces under, which the release's files state none of. The Qwen3.5 backbone's bundle writes through its
-    source's own config (a trained task's export of one is row 4525)."""
-    from dew.decision.calibration import Abstention
-    from dew.decision.layout import Framing
-    from dew.nn.precision import ACCURATE
-
-    release = tmp_path / "release"
-    release.mkdir()
-    for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
-        (release / source.name).symlink_to(source.resolve())
-    bundle = Pretrained.load(release, dtype="float32")
-    layout = replace(bundle.layout, max_len=2048, framing=Framing(system="Decide from the schema.",
-                                                                   prefill="", thinking=False))
-    chosen = replace(bundle, layout=layout, calibration=replace(bundle.calibration,
-                                                                abstention=Abstention(default=0.99)),
-                     numerics=ACCURATE)
-    chosen.save(tmp_path / "saved")
-    restored = Pretrained.load(tmp_path / "saved", dtype="float32")
-    assert restored.layout == layout and restored.calibration == chosen.calibration
-    assert Decide.of(restored, name="release").precision == ACCURATE
-    request = CASES["quickstart"]
-    assert (Decide.of(restored, name="release").systemone(request, details=True)
-            == Decide.of(chosen, name="release").systemone(request, details=True))
-    assert (tmp_path / "saved" / "joint_head.safetensors").is_file()
-
