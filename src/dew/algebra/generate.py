@@ -541,7 +541,9 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
                     with _provisional(name, policy, operands, candidate):
                         return held(candidate)
 
-                with _generating(policy, target):
+                # Anywhere else the site is differentiated while its form is chosen, the meaning's own
+                # derivative, the form as written, stands in for it.
+                with _generating(policy, target), _provisional(name, policy, operands, function):
                     choice = error.choose(function, operands, accurate=policy == "accurate",
                                           saturation=algebra.SATURATION, admits=gate, in_range=own)
                     candidate = choice.chosen
