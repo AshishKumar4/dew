@@ -100,9 +100,9 @@ def first_fit(sizes: np.ndarray, window: int, bins: int,
     the packing run ahead of the shard, so a window holds the same chunks at
     any process count.
 
-    It is grain's placement, not grain's packer run over the lengths: over 200,000 chunks on armada's CPUs this plans in 0.15 to
-    0.22 s (windows of 2048 and 4096 tokens, 1 to 16 bins) and grain's packer, fed zero-strided
-    stand-ins of each length, in 88 s, the same plan (rows 1873, 1064).
+    It is grain's placement, not grain's packer run over the lengths: over 200,000 chunks on armada's
+    CPUs this plans in 0.15 to 0.22 s (windows of 2048 and 4096 tokens, 1 to 16 bins) and grain's
+    packer, fed zero-strided stand-ins of each length, in 88 s, the same plan (rows 1873, 1064).
 
     Returns the chunk indices grouped by window, in the order the packer
     added them, and where each window starts in that grouping. A window the

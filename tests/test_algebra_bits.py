@@ -23,6 +23,11 @@ from dew.algebra import bits
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
+def _bfloat16(halves: np.ndarray) -> np.ndarray:
+    """16-bit words read as bfloat16s, widened to float32."""
+    return (halves.astype(np.uint32) << 16).view(np.float32)
+
+
 def _nibbles(units=frozenset(bits.Unit)) -> bits.BitTransform:
     """A fixed 16-bit layout's transform, each byte's high nibble moved to its low one, its form issued on
     `units`."""

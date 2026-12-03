@@ -11,7 +11,7 @@ import optax
 from affine_run import BATCH, FEATURES, Counting, dataset
 from flax import linen as nn
 
-from dew.objectives.base import Aux, Objective, Ratio, Weighted
+from dew.objectives.base import Aux, EMASpec, Objective, Ratio, Weighted
 from dew.training import Checkpoints, DiLoCo, Layout, MeshSpec, Trainer, TrainerAdvanced
 
 RATE, OUTER_RATE, MOMENTUM = 0.05, 0.7, 0.9
@@ -131,5 +131,22 @@ def test_a_single_replica_diloco_run_between_syncs_trains_as_a_plain_run():
         for mine, theirs in zip(jax.tree.leaves(getattr(diloco.inner, field)),
                                 jax.tree.leaves(getattr(plain, field)), strict=True):
             np.testing.assert_array_equal(np.asarray(mine)[0], np.asarray(theirs), err_msg=field)
+
+
+class Tabled(Objective):
+    """A regression whose `count` collection moves every step, beside a `constants` table no step moves,
+    with an EMA of its weights."""
+
+    def __init__(self):
+        self.ema = EMASpec(decay=optax.constant_schedule(0.5))
+
+    def fresh_variables(self, key, held):
+        return {"params": {"w": jnp.zeros((FEATURES,))}, "count": {"n": jnp.zeros(())},
+                "constants": {"table": jnp.arange(1000.0)}}
+
+    def loss(self, variables, batch, step):
+        error = jnp.square(batch["x"] @ variables["params"]["w"] - batch["y"][:, 0])
+        return (Ratio(jnp.sum(error), jnp.asarray(error.size, jnp.float32)),
+                Aux(metrics={}, variables={"count": {"n": variables["count"]["n"] + 1}}))
 
 

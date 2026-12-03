@@ -72,6 +72,14 @@ def walked(forms):
     return derived
 
 
+def uncoupled(pair, q, k, v, g, beta, p, mu):
+    """A pair whose memory steps along the momentum entering the token, not the one it leaves: no coupled
+    form's."""
+    del q
+    h, m = pair
+    return jnp.exp(g) * h - beta * m, jnp.exp(mu) * m + k[:, None] * (p @ h - v)[None, :]
+
+
 def per_key(pair, q, k, v, g, beta, p, mu):
     """The declared update with each key's own memory decay."""
     del q

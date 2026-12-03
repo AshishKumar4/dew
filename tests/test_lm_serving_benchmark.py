@@ -49,6 +49,39 @@ def served(model: Path, out: Path, *options: str) -> dict:
     return json.loads(out.read_text())
 
 
+VLLM = {
+    "__init__.py": '''import json, os
+
+class SamplingParams:
+    def __init__(self, **policy):
+        json.dump(policy, open(os.environ["POLICY"], "w"))
+        self.max_tokens = policy["max_tokens"]
+''',
+    "inputs.py": "class TokensPrompt(dict):\n    pass\n",
+    "engine/__init__.py": "",
+    "engine/arg_utils.py": ("class AsyncEngineArgs:\n    def __init__(self, **settings):\n"
+                            "        self.settings = settings\n"),
+    "v1/__init__.py": "", "v1/engine/__init__.py": "",
+    "v1/engine/async_llm.py": '''import asyncio, types
+
+class AsyncLLM:
+    @classmethod
+    def from_engine_args(cls, args):
+        import json, os
+        json.dump(args.settings, open(os.environ["ENGINE"], "w"))
+        return cls()
+
+    async def generate(self, prompt, policy, request_id):
+        for count in range(1, policy.max_tokens + 1):
+            await asyncio.sleep(0)
+            yield types.SimpleNamespace(outputs=[types.SimpleNamespace(token_ids=[0] * count)])
+
+    def shutdown(self):
+        pass
+''',
+}
+
+
 @pytest.mark.parametrize("kv", ["dense", "paged"])
 @pytest.mark.parametrize("fixture", ["qwen35-tiny-mm", "gemma3-tiny-mm"])
 def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):

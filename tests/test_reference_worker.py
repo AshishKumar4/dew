@@ -210,3 +210,16 @@ def test_a_worker_ends_with_its_recorder_however_the_recorder_dies(number):
         recorder.wait()
 
 
+def _recording(path: Path, keys: dict[str, float], revision: str = "1", **placed) -> Path:
+    """A unit or a fixture at `path` holding `keys` filled with their value, its provenance a reference's at
+    `revision` recorded on `placed`'s device (`device=`), or on several (`devices=`, each device's sites)."""
+    import json
+
+    if "devices" in placed:
+        placed = {"device": " and ".join(placed["devices"]), **placed}
+    recorded = {"reference": "fla", "revision": revision, "command": "c", **placed}
+    arrays = {key: np.full(1, value) for key, value in keys.items()}
+    np.savez(path, provenance=np.asarray(json.dumps(recorded)), **arrays)
+    return path
+
+
