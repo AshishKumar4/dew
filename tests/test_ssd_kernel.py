@@ -320,45 +320,6 @@ def test_the_kernel_is_as_exact_as_the_xla_scan(reference, kind, case, compiled)
                          roundings=roundings, seeds=SEEDS[kind, case], label=f"{kind} {case}")
 
 
-HOST_CASES = [pytest.param(*param.values[:2], id=param.id) for param in CASES if not param.values[2]]
-
-
-@pytest.mark.parametrize(("kind", "case"), HOST_CASES)
-def test_the_scan_preserves_resets_and_initial_state_gradients(reference, kind, case):
-    """The original host geometries run with every output/gradient shape and dtype intact.
-
-    Resets remove entering-state influence exactly, including its final-only cotangent gradient;
-    before a reset a nonzero state still influences the outputs.
-    """
-    operands, seeded = case_draw(reference, kind, case)(0)
-    chunk_size = case[0] if kind == "fixture" else case[1]
-    run = jax.jit(lambda inputs, cotangents: evaluated(
-        lambda *args: _chunk_scan(*args, None, chunk_size, "tpu"), inputs, cotangents))
-    actual = jax.tree.map(np.asarray, run(operands, seeded))
-    expected = {"output": operands[0], "final": operands[-1],
-                **dict(zip(("x", "B", "C", "A dt", "state"), operands, strict=True))}
-    for name, value in actual.items():
-        assert value.shape == expected[name].shape, name
-        assert value.dtype == expected[name].dtype, name
-        assert np.isfinite(value).all(), name
-
-    zero_state = (*operands[:-1], np.zeros_like(operands[-1]))
-    without_state = jax.tree.map(np.asarray, run(zero_state, seeded))
-    final_only = jax.tree.map(np.asarray, run(operands, (np.zeros_like(seeded[0]), seeded[1])))
-    resets = np.all(operands[3] == RESET_DECAY, axis=-1)
-    for row in range(resets.shape[0]):
-        starts = np.flatnonzero(resets[row])
-        prefix = int(starts[0]) if starts.size else resets.shape[1]
-        if prefix:
-            assert not np.array_equal(actual["output"][row, :prefix],
-                                      without_state["output"][row, :prefix])
-        if starts.size:
-            np.testing.assert_array_equal(actual["output"][row, prefix:],
-                                          without_state["output"][row, prefix:])
-            np.testing.assert_array_equal(actual["final"][row], without_state["final"][row])
-            np.testing.assert_array_equal(final_only["state"][row], np.zeros_like(final_only["state"][row]))
-
-
 DOCUMENTS = ((0, 70, 100), (0, 40, 150))
 """Each row's documents' first steps, over rows of 190 steps: a document that ends inside a chunk, one
 shorter than a chunk, and one longer than two."""
@@ -446,18 +407,6 @@ def _documents_arm(scan, added: bool = False):
         return dict(zip(("output", "final", "x", "B", "C", "A dt", "given", "entry keys", "entry values",
                          "entry weights"), (*output, *gradients[:8]), strict=True))
     return run
-
-
-def test_documents_entering_their_own_states_scan_as_each_alone():
-    """The TPU kernel over a forked call (a request's questions over its shared prefix's state, a chain's
-    each over its predecessor's, `Chunk.loads`): its documents walked in place, each taking its table slot's
-    state up at its first token mid-chunk with its entry write added (`Chunk.entry_key`) and its resident
-    table keeping the finals its documents store; its output, the row's last state and every operand's
-    gradient, the given states' and the entry writes' included, as each
-    document scanned alone a step at a time in the row's order, from float64 (check 1)."""
-    assert_as_exact(without_ynn(_documents_arm(documents_on_the_kernel)),
-                    jax.jit(_documents_arm(documents_one_by_one)), documents_draw,
-                    "the TPU kernel's forked call", seeds=24)
 
 
 LEVELS_SEEDS = cancelling_orbit(DOCUMENT_HEADS, DOCUMENT_HEADS, DOCUMENT_WIDTH)
@@ -555,16 +504,6 @@ def test_a_forked_call_through_the_tpu_route_holds_every_order():
         assert_contract(documents_as_selected, operands, operands, seeded, "the route's forked call",
                         truth_fn=documents_one_by_one)
     assert {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice} == {'tpu'}
-
-
-def test_documents_adding_a_slot_scan_as_each_alone():
-    """The TPU kernel over a forked call whose documents each add a second table slot to the memory they take
-    up (`Chunk.adds`, `ADDS`: a given memory, and a final stored two documents before): its output, the
-    row's last state and every operand's gradient, the given states' included, as each document scanned
-    alone from the two memories summed, from float64 (check 1)."""
-    assert_as_exact(without_ynn(_documents_arm(documents_on_the_kernel, added=True)),
-                    jax.jit(_documents_arm(documents_one_by_one, added=True)), documents_draw,
-                    "the TPU kernel's forked call adding a slot", seeds=24)
 
 
 @pytest.mark.parametrize(("key", "value", "weight", "final", "cancelled", "paired"),

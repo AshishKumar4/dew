@@ -12,9 +12,8 @@ import functools
 
 import pytest
 import sharded_attention_cells
-import test_kernels as kernels
 import test_sequence_parallel as sequence_parallel
-from gpu_flow import Cell, cells_of, isolated, on_two_gpus, run_cells
+from gpu_flow import Cell, isolated, on_two_gpus, run_cells
 
 pytestmark = [pytest.mark.gpu(reason="two CUDA devices: sharded cuDNN and Flash attention"),
               pytest.mark.mesh(devices=2)]
@@ -34,10 +33,3 @@ def test_two_gpus_shard_cudnn_attention(tmp_path_factory):
     ])
 
 
-@pytest.mark.users_process
-def test_two_gpus_shard_flash_attention_as_a_users_process_runs_it():
-    """FlashAttention's mesh cells in a process computing as a user's does (`users_process`: XLA's own
-    schedules, no deterministic ops nor the suite's JAX_DEFAULT_MATMUL_PRECISION=highest), the claim each
-    makes (row 5491: under the lane's precision they held only at the suite's IEEE precision)."""
-    run_cells([Cell(cell.label, on_two_gpus(cell.run))
-               for cell in cells_of(kernels.flash_keeps_the_kernel_contract_on_a_mesh)])

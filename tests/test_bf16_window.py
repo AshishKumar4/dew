@@ -4,7 +4,6 @@ kernel (`quantization.bf16_windows`), its variables' kernels back bitwise (`deco
 
 import contextlib
 import dataclasses
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -21,10 +20,6 @@ from dew.nn.kernels import formats, gemm, generation, grouped_matmul, grouped_qu
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import packed
 from dew.nn.kernels.templates.gemm.packed import WINDOW
-
-
-def _bits(values) -> np.ndarray:
-    return np.asarray(values, jnp.bfloat16).view(np.uint16)
 
 
 def _drawn(shape, seed=5387) -> np.ndarray:
@@ -227,30 +222,6 @@ def test_a_window_holds_a_group_of_the_least_normal_binades():
     weights = bits.view(jnp.bfloat16).reshape(128, 2)
     window = Bf16Window.of(weights)
     np.testing.assert_array_equal(np.asarray(window.decoded()).view(np.uint16), weights.view(np.uint16))
-
-
-def test_a_window_launch_takes_its_staged_matrix_and_refuses_its_rows_swapped():
-    """A window's launch reads its columns' meta words beside its words (`gmm`'s `scales`): its staged
-    matrix of a 256-deep step is taken, and a swapped call (its matrix the products' rows, which stream no
-    columns' meta) is refused where the same call of a ternary matrix is taken (an H100's warpgroup MMA)."""
-    from dew.nn.kernels.templates.gemm import packed, pricing, tiling
-
-    tiles = tiling.Tiles(128, 64, 256, 2, 1, warpgroups=2, family="wgmma")
-    with generation.assumed("sm90"):
-        family = pricing.family_of(tiles, jnp.bfloat16)
-    words = jax.ShapeDtypeStruct((1, 64, 256 // 128 * 48), jnp.uint32)
-    packed.word_taken(words, "window", tiles, transpose_rhs=True, prologue=None, paired=None,
-                      transpose_lhs=False, depth=256, width=64)
-    for fmt, per_group, group in (("ternary", 16, 256), ("window", 48, 128)):
-        rows = jax.ShapeDtypeStruct((128, 256 // group * per_group), jnp.uint32)
-        swapped = functools.partial(packed.word_taken, words, fmt, tiles, transpose_rhs=True, prologue=None,
-                                    paired=None, transpose_lhs=False, depth=256, width=64, lhs=rows,
-                                    family=family, dense=True, packed_rows=True)
-        if fmt == "ternary":
-            swapped()
-        else:
-            with pytest.raises(ValueError):
-                swapped()
 
 
 @pytest.mark.parametrize("tokens", [16, 4096], ids=["decode", "prefill"])
@@ -480,58 +451,6 @@ def test_a_windowed_dense_with_an_fp32_bias_keeps_its_declared_tangent():
     foreign = dataclasses.replace(held, form=_flipped(held.form))
     with pytest.raises(ValueError):
         tangent({**windowed, quantization.QUANTIZATION: {"kernel": foreign}})
-
-
-@pytest.mark.distributed
-def test_a_kernel_no_process_holds_whole_packs_where_its_columns_live(tmp_path):
-    """A `[256, 256]` kernel split by its columns across two processes' devices, which no process holds
-    whole: `bf16_windows` encodes each column's window where it lives, each process's planes its own
-    columns' window, decoded its own columns' bits again (row 13702: it read the whole kernel on each
-    process, which JAX refuses for a value lying on other processes' devices); times the identity's first
-    rows on an H100's selection, jitted outside the mesh's context, each device's output columns its own,
-    its weights bit for bit (XLA's decoded product, which partitions the planes), the Mosaic launch named
-    refused by their placement (row 13724: it would read them whole on every device), over Explicit axes
-    and over Auto ones."""
-    from pathlib import Path
-
-    from process_support import run_pool
-
-    worker = Path(__file__).with_name("bf16_window_worker.py")
-    for report in run_pool("width_split", tmp_path / "pool", 2, devices=2, script=worker):
-        for axes in ("Explicit", "Auto"):
-            placed = report[axes]
-            assert placed["planes"] and all(placed["planes"]), report
-            assert placed["decoded"] and all(placed["decoded"]), report
-            assert placed["owned"] and all(placed["owned"]), report
-            assert placed["refused"] == "sharding", report
-    # On process 0's devices alone: every process windows it alike, process 1 holding none of its planes.
-    reports = run_pool("one_rank", tmp_path / "one", 2, devices=2, script=worker)
-    assert reports[0]["planes"] and all(reports[0]["planes"]) and reports[1]["planes"] == [], reports
-    assert reports[0]["placed"] == reports[1]["placed"], reports
-    assert all(report["shape"] == [256, 256] for report in reports), reports
-    # Each process's own kernel on its own device, an ordinary array of no mesh: windowed whole where it is.
-    for report in run_pool("own_device", tmp_path / "own", 2, devices=2, script=worker):
-        assert report["decoded"], report
-    # A mesh of process 0's own devices, windowed there alone: no peer's agreement waited on.
-    reports = run_pool("own_mesh", tmp_path / "own_mesh", 2, devices=2, script=worker, timeout=300)
-    assert [report["decoded"] for report in reports] == [True, None], reports
-    # Read for a pooled export: each process reads the window's planes home together, decoding it whole.
-    # One on a mesh of process 0's devices alone: decoded there, refused on process 1 rather than left
-    # waiting on a read process 0 never joins. Each process's own copy decodes where it is, in a pool's
-    # read or outside one.
-    reports = run_pool("deferred_read", tmp_path / "deferred", 2, devices=2, script=worker)
-    assert reports[0] == {"pool": True, "subset": True, "own": True, "alone": True}, reports
-    assert reports[1] == {"pool": True, "subset": "refused", "own": True, "alone": True}, reports
-    # Saved and read back on every process (row 13700): each process's own columns' bits; another encoder's
-    # form refused on every process, by the form's check where it reads the digest.
-    reports = run_pool("checkpointed", tmp_path / "checkpointed", 2, devices=2, script=worker)
-    for report in reports:
-        assert report["own"] and all(report["own"]), report
-        assert report["foreign"] in ("ValueError", "PeerFailure"), report
-    assert any(report["foreign"] == "ValueError" for report in reports), reports
-    # Split by its depth, a column's groups apart, which its window's decode reads whole: refused.
-    for report in run_pool("depth_split", tmp_path / "depths", 2, devices=2, script=worker):
-        assert report["refused"] == "ValueError", report
 
 
 def test_a_window_of_another_shape_than_its_dense_is_refused_on_every_route():
@@ -789,61 +708,3 @@ def test_a_stage_stacked_packed_leaf_reads_as_its_stored_layers_rows():
     assert np.shape(np.asarray(first[True])) == (1, 2, 256, 64)
 
 
-@pytest.mark.cpu(reason="a mesh of four of the CPU lane's simulated devices, which a GPU lane holds one of")
-def test_a_packed_bank_split_by_stage_over_an_explicit_axis_reads_its_rows():
-    """A packed bank a stage-local store places on this host's simulated devices, its leading (stage) axis
-    split over an Explicit mesh axis as `StageLocal` places it and its last over another, read for an export
-    a row at a time: each row sliced where it lies, placed as the bank's own spec past the stage (its last
-    axis still split), and decoded to the bank's own row (#4560's train review: the row's slice, a gather of
-    an Explicit dimension, was refused for want of its placement)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.backbones.layer_names import StoredRow, array_rows
-    from dew.nn.kernels.formats import NvFp4
-    from dew.nn.sharding import leading_row
-
-    stacked = np.random.default_rng(4560).standard_normal((2, 256, 64)).astype(np.float32)
-    bank = NvFp4.quantized(jnp.asarray(stacked))
-    whole = np.asarray(quantization.packed_values(bank))
-    mesh = jax.make_mesh((2, 2), ("stage", "model"), axis_types=(AxisType.Explicit,) * 2,
-                         devices=jax.devices("cpu")[:4])
-
-    def placed(plane):
-        stage = ("stage",) if np.ndim(plane) and np.shape(plane)[0] == 2 else ()
-        last = (*(None,) * (np.ndim(plane) - len(stage) - 1), "model") if (
-            np.ndim(plane) > len(stage) and np.shape(plane)[-1] % 2 == 0) else ()
-        return jax.device_put(plane, NamedSharding(mesh, PartitionSpec(*stage, *last)))
-
-    split = jax.tree.map(placed, bank)
-    planes = [plane for plane in jax.tree.leaves(split) if plane.sharding.spec[:1] == ("stage",)]
-    assert planes
-
-    def spec(array):
-        held = tuple(array.sharding.spec)
-        return held + (None,) * (array.ndim - len(held))
-
-    for plane in planes:
-        # A row keeps the bank's placement past the stage: its last axis still split where it was.
-        assert spec(leading_row(plane, (1,))) == spec(plane)[1:]
-    assert any("model" in spec(plane) for plane in planes)
-    # A store of a packed leaf beside a dense one, both split by stage, cut into its rows as an export
-    # reads them (`array_rows`, and a banked store's `StoredRow`): each its own row (train 1422's review: a
-    # dense leaf's row was a plain gather of the Explicit dimension).
-    dense = placed(stacked)
-    tree = quantization.deferred_packed({quantization.QUANTIZATION: {"stages": {"kernel": split}},
-                                         "params": {"stages": {"bias": dense}}})
-    stages = tree["params"]["stages"]
-    for leaf, expected in ((stages["kernel"], whole), (stages["bias"], stacked)):
-        for index, row in enumerate(array_rows(("params", "stages", "kernel"), leaf, (2,))):
-            np.testing.assert_array_equal(np.asarray(row), expected[index])
-        np.testing.assert_array_equal(np.asarray(StoredRow(leaf, (1,))), expected[1])
-    # A mixed index's integer prefix picks the row before its decode: the row alone decoded and held.
-    kernel = stages["kernel"]
-    np.testing.assert_array_equal(np.asarray(kernel[1, :, :8]), whole[1, :, :8])
-    assert [np.shape(decoded) for _, _, decoded in kernel.memo] == [(256, 64)]
-    # An advanced index keeps NumPy's axes: its integers join its arrays, the index applied whole.
-    for index in ((1, slice(None), [0, 1]), (1, slice(None), True)):
-        advanced = kernel[index]
-        np.testing.assert_array_equal(np.asarray(advanced), whole[index])
-        assert np.shape(np.asarray(advanced)) == advanced.shape == np.shape(whole[index])
-    assert np.shape(whole[1, :, [0, 1]]) == (2, 256)

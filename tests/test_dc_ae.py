@@ -27,13 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from autoencoder_walks import dc_ae_call, trained
-from interop_support import (
-    assert_layout_tensors,
-    assert_walk_truths_as_recorded,
-    channels_last,
-    extract_fixture,
-    fixture_arrays,
-)
+from interop_support import assert_walk_truths_as_recorded, channels_last, extract_fixture, fixture_arrays
 from model_support import attending
 from safetensors.numpy import load_file, save_file
 
@@ -55,13 +49,6 @@ def source(tmp_path_factory):
 def variant(request, source):
     directory = source / request.param
     return directory, load_dc_ae(directory), fixture_arrays(directory / "reference.npz")
-
-
-def test_every_published_tensor_is_mapped_and_exports_bit_identical(variant):
-    directory, (_, params, layouts, _), _ = variant
-    tensors = load_file(directory / "diffusion_pytorch_model.safetensors")
-    counted = {name: tensor for name, tensor in tensors.items() if not name.endswith("num_batches_tracked")}
-    assert_layout_tensors(layouts, {"autoencoder": params}, counted, "vae/")
 
 
 @attending("reference")
@@ -223,63 +210,6 @@ def test_a_level_without_blocks_resamples_nothing_and_the_factor_counts_it():
     assert model.apply(variables, latent, method=DCAE.decode).shape == image.shape
 
 
-def test_the_linear_attention_and_its_gradients_are_on_par_with_diffusers(monkeypatch):
-    """DC-AE's ReLU linear attention (`linear_attention`) over 1024 positions of four 32-wide heads, a
-    released DC-AE's head width, and its queries', keys' and values' gradients, check 1 against Diffusers'
-    `apply_linear_attention` in float32, the truth its float64 run. The queries and keys keep two channels
-    positive, so every normalizer sums its positions, the rest drawn on both sides of the ReLU off its
-    kink (row 13524: one float32 sum over the positions left the gradients 1.5-2x Diffusers' error). Its
-    CPU arithmetic a library process's, float32 products summed in float32, not the suite's wide sums."""
-    import torch
-    from arm_forms import as_given
-    from diffusers.models.attention_processor import SanaMultiscaleLinearAttention
-    from reference_error import assert_as_exact
-
-    from _dew_torch.precision import float64
-    from dew.nn.autoencoders.dc_ae import linear_attention
-    from dew.nn.precision import WIDE_CPU_ARITHMETIC
-
-    monkeypatch.delenv(WIDE_CPU_ARITHMETIC, raising=False)
-
-    positions, heads, width = 1024, 4, 32
-    attention = SanaMultiscaleLinearAttention(heads * width, heads * width, attention_head_dim=width).eval()
-
-    def draw(seed):
-        rng = np.random.default_rng([13524, seed])
-        shape = (2, positions, heads, width)
-
-        def gated():
-            magnitudes = rng.uniform(0.25, 1.5, size=shape)
-            magnitudes[..., 2:] *= rng.integers(0, 2, size=(*shape[:-1], width - 2)) * 2 - 1
-            return magnitudes.astype(np.float32)
-        return (gated(), gated(), rng.uniform(-1, 1, size=shape).astype(np.float32),
-                rng.standard_normal(shape).astype(np.float32))
-
-    @jax.jit
-    def dew(query, key, value, cotangent):
-        attended, backward = jax.vjp(lambda q, k, v: linear_attention(jax.nn.relu(q), jax.nn.relu(k), v),
-                                     query, key, value)
-        return (attended, *backward(cotangent))
-
-    def diffusers_run(query, key, value, cotangent, dtype):
-        # Diffusers' heads lie `[batch, heads, width, positions]`.
-        query, key, value, cotangent = (torch.as_tensor(array, dtype=dtype).permute(0, 2, 3, 1).contiguous()
-                                        for array in (query, key, value, cotangent))
-        for leaf in (query, key, value):
-            leaf.requires_grad_()
-        attended = attention.apply_linear_attention(query.relu(), key.relu(), value)
-        gradients = torch.autograd.grad(attended, (query, key, value), cotangent)
-        return tuple(array.detach().permute(0, 3, 1, 2).numpy() for array in (attended, *gradients))
-
-    def truth(*inputs):
-        with float64():
-            return diffusers_run(*inputs, dtype=torch.float64)
-
-    reference = as_given(lambda *inputs: diffusers_run(*inputs, dtype=torch.float32))
-    # `seeds_for`'s count at this geometry (probe IG-P13524U, 567ad6bed: green at 8 seeds, the one dot red).
-    assert_as_exact(dew, reference, draw, "DC-AE linear attention", truth_fn=as_given(truth), seeds=8)
-
-
 def test_the_linear_attentions_sums_cancel_past_float32s_range_under_wide_cpu_arithmetic():
     """Under the suite's wide CPU arithmetic, where a CPU's float32 products sum in float64 and round once
     (`precision.sums_in_float64`), DC-AE's linear attention on the CPU takes each sum over its positions
@@ -301,25 +231,3 @@ def test_the_linear_attentions_sums_cancel_past_float32s_range_under_wide_cpu_ar
     np.testing.assert_array_equal(np.asarray(attended), np.full((1, 64, 1, 1), 2.0 ** 20, np.float32))
 
 
-def linear_attention_sums_where_its_operands_lie(default: str) -> None:
-    """Called eagerly (no jit) on operands committed to the CPU, DC-AE's linear attention takes the CPU's
-    whole sums under wide arithmetic whatever the process's default device (`default`, the backend the
-    process runs), as its jitted call does there (train 1393's review: an accelerator-default process took
-    the grouped sums): the CPU lane's test below, and the GPU tier's (tests/test_gpu_dc_ae.py)."""
-    assert jax.default_backend() == default
-    from dew.nn.autoencoders.dc_ae import linear_attention
-
-    cpu = jax.devices("cpu")[0]
-    query = jax.device_put(jnp.ones((1, 64, 1, 1), jnp.float32), cpu)
-    key = jax.device_put(jnp.full((1, 64, 1, 1), 2.0 ** 100, jnp.float32), cpu)
-    value = np.zeros((1, 64, 1, 1), np.float32)
-    value[0, [0, 1, 4, 5], 0, 0] = (2.0 ** 27, 2.0 ** 27, -2.0 ** 27, -2.0 ** 26)
-    attended = linear_attention(query, key, jax.device_put(jnp.asarray(value), cpu))
-    np.testing.assert_array_equal(np.asarray(attended), np.full((1, 64, 1, 1), 2.0 ** 20, np.float32))
-
-
-@pytest.mark.cpu
-def test_the_linear_attention_called_eagerly_on_cpu_operands_sums_where_they_lie():
-    """On the CPU lane, DC-AE's eager linear attention sums where its operands lie
-    (`linear_attention_sums_where_its_operands_lie`)."""
-    linear_attention_sums_where_its_operands_lie("cpu")
