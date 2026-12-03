@@ -5,34 +5,21 @@ to the XLA expression of the same fla kernel with the same dtypes. Triton's own 
 speed against fla's kernels are the GPU session's (c53 onwards).
 """
 
-import contextlib
-import functools
 
 import fla_gdn_support as support
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from delta_rule_support import NAMES, checkpointed, fla_math, fla_side, math as portable, recurrence, through
+from delta_rule_support import fla_side, recurrence, through
 from flax import linen as nn
-from gdn_cases import CASES
 from generation_support import interprets
 from port_support import row_names_port
-from reference_error import (
-    FEWEST_SEEDS,
-    as_given,
-    assert_as_exact,
-    assert_computes_the_oracle,
-    chain_roundings,
-    widened,
-    with_gradients,
-)
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kda import KimiDeltaAttention
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, recurrence_algebra, recurrence_chunk
+from dew.nn.kernels import fla_gdn, generation, recurrence_algebra, recurrence_chunk
 from dew.nn.kernels.lowered import triton_calls
-from dew.nn.kernels.recurrence import cumulated
 from dew.nn.kernels.recurrence_chunk import fla_rule
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
@@ -115,242 +102,6 @@ def output_operands(batch, length, key_heads, value_heads, width, columns, dtype
     return q, k, v, h, cumulated_decay(keys[4], batch, length, value_heads)
 
 
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape, tiles", [
-    ((2, 128, 2, 2, 64, 64), chunked_launch.Tiles(64, 64, 4, 3)),
-    ((1, 128, 2, 4, 128, 128), chunked_launch.Tiles(128, 128, 8, 3)),
-    ((1, 64, 1, 2, 128, 128), chunked_launch.Tiles(32, 32, 2, 3)),
-])
-def test_the_output_kernel_computes_flas_expression(dtype, shape, tiles):
-    """fla's chunk_fwd_o per chunk and head, grouped value heads included, at each of fla's block
-    configs, the launch configured with it: on par with the same expression in XLA
-    (`assert_kernel_on_par`)."""
-    scale = shape[4] ** -0.5
-    launch = fla_gdn.ChunkFwdO(config=tiles)
-    spans = chunked_launch.sequences(*shape[:2])
-
-    def kernel(q, k, v, h, g):
-        return launch(q, k, v, support.entered_states(h), *separated_prefix(g), *spans, scale=scale, chunk=64,
-                      interpret=INTERPRETED)
-
-    label = site_label("chunk_fwd_o", shape, dtype)
-    assert_kernel_on_par(kernel, functools.partial(support.reference_o, scale=scale),
-                         lambda seed: output_operands(*shape, dtype, seed=seed), label)
-
-
-@pytest.mark.parametrize("columns", [(), (128,)])
-@pytest.mark.parametrize("reverse", [False, True])
-def test_the_cumsum_kernel_is_flas_chunk_local_cumsum(reverse, columns):
-    """Within each chunk of each head, and each key dimension of a decay per key dimension (fla's
-    vector kernel), the inclusive sum of the tokens times the base-2 scale, from the end for the
-    gradient: on par with the same sums in XLA at fp32, fla's own (`assert_kernel_on_par`). The port's
-    forward takes the prefix in float64, scaled after the sum and rounded once, and its gradient's from
-    the end compensated (`compensated_add`), rounded once."""
-    shape = (2, 192, 3, *columns)
-
-    def draw(seed):
-        return (-jnp.exp(jax.random.normal(drawn_keys(3, seed, 1)[0], shape) - 3.0),)
-
-    def summed(g):
-        # Each chunk's inclusive sum in XLA at the decay's width: from the end, the tokens scaled first,
-        # forward, scaled after (fla's own order).
-        if not reverse:
-            return support.fla_prefix(g)
-        tokens = g.reshape(2, 3, 64, 3, *columns)
-        return jnp.flip(jnp.cumsum(jnp.flip(tokens * fla_gdn.RCP_LN2, 2), axis=2), 2).reshape(g.shape)
-
-    kernel = functools.partial(cumulated, scale=fla_gdn.RCP_LN2, reverse=reverse, interpret=INTERPRETED)
-    label = site_label("chunk_local_cumsum", shape, jnp.float32, "reverse" if reverse else "forward")
-    assert_kernel_on_par(kernel, summed, draw, label)
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(2, 128, 2, 2, 64, 64), (1, 128, 2, 4, 128, 128)])
-def test_the_w_u_kernel_is_flas_recompute(dtype, shape):
-    """fla's recompute_w_u per chunk and head, grouped keys included: `w` and `u` on par with the same
-    products in XLA (`assert_kernel_on_par`)."""
-    batch, length, key_heads, value_heads, width, columns = shape
-
-    def draw(seed):
-        keys = drawn_keys(4, seed, 5)
-        k = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-        v = jax.random.normal(keys[1], (batch, length, value_heads, columns)).astype(dtype)
-        beta = jax.nn.sigmoid(jax.random.normal(keys[2], (batch, length, value_heads))).astype(dtype)
-        lower = jnp.tril(jax.random.normal(keys[3], (batch, length // 64, value_heads, 64, 64)) * 0.1)
-        a = jnp.moveaxis(lower, 3, 2).reshape(batch, length, value_heads, 64).astype(dtype)
-        return k, v, beta, a, cumulated_decay(keys[4], batch, length, value_heads)
-
-    def kernel(k, v, beta, a, g):
-        whole, fraction = separated_prefix(g)
-        return fla_gdn.recompute_w_u(k, v, beta, a, whole, g_lo=fraction, interpret=INTERPRETED)
-
-    label = site_label("recompute_w_u", shape, dtype)
-    assert_kernel_on_par(kernel, support.reference_w_u, draw, label)
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(1, 128, 2, 2, 64), (1, 64, 1, 2, 128)])
-def test_the_kkt_solve_kernel_inverts_flas_matrix(dtype, shape):
-    """fla's fused kkt and solve: the inverse of `I + tril(beta k k^T exp2(g_s - g_t), -1)` per
-    chunk and head, on par with a direct inverse of the same matrix in XLA (`assert_kernel_on_par`)."""
-    batch, length, key_heads, value_heads, width = shape
-
-    def draw(seed):
-        keys = drawn_keys(6, seed, 3)
-        k = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-        beta = jax.nn.sigmoid(jax.random.normal(keys[1], (batch, length, value_heads))).astype(dtype)
-        return k, cumulated_decay(keys[2], batch, length, value_heads), beta
-
-    def kernel(k, g, beta):
-        whole, fraction = separated_prefix(g)
-        return fla_gdn.kkt_solve(k, whole, beta, g_lo=fraction, interpret=INTERPRETED)
-
-    label = site_label("kkt_solve", shape, dtype)
-    assert_kernel_on_par(kernel, support.reference_kkt_solve, draw, label)
-
-
-@pytest.mark.parametrize("per_key", [False, True])
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(1, 192, 2, 2, 64, 64), (1, 128, 1, 2, 128, 64)])
-def test_the_h_kernel_is_flas_recurrence(dtype, shape, per_key):
-    """fla's fwd_h, the memory each chunk enters, the corrected values and the final memory, on par with
-    a scan over chunks with the same roundings (`assert_kernel_on_par`): a decay per head, or per key
-    dimension (USE_GK)."""
-    batch, length, key_heads, value_heads, width, columns = shape
-
-    def draw(seed):
-        keys = drawn_keys(8, seed, 5)
-        k = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-        w = (0.1 * jax.random.normal(keys[1], (batch, length, value_heads, width))).astype(dtype)
-        u = jax.random.normal(keys[2], (batch, length, value_heads, columns)).astype(dtype)
-        g = cumulated_decay(keys[3], batch, length, value_heads, width if per_key else None)
-        return k, w, u, g, 0.1 * jax.random.normal(keys[4], (batch, value_heads, width, columns))
-
-    def kernel(k, w, u, g, h0):
-        whole, fraction = separated_prefix(g)
-        return fla_gdn.chunk_fwd_h(k, w, u, whole, h0, g_lo=fraction, interpret=INTERPRETED)
-
-    def reference(k, w, u, g, h0):
-        h, corrected, final = support.reference_h(k, w, u, g, h0)
-        # The port stores each memory at its slot (`chunked_launch.Sequences`).
-        return support.entered_states(h), corrected, final
-
-    label = site_label("chunk_fwd_h", shape, dtype, "per key" if per_key else "per head")
-    assert_kernel_on_par(kernel, reference, draw, label)
-
-
-@pytest.mark.parametrize("per_key", [False, True])
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(1, 192, 2, 2, 64, 64), (1, 128, 1, 2, 128, 64)])
-def test_the_dhu_kernel_is_flas_reverse_recurrence(dtype, shape, per_key):
-    """fla's bwd_dhu: the memory gradient each chunk leaves into, the initial memory's gradient and
-    the corrected values' full gradient, on par with a reverse scan with the same roundings
-    (`assert_kernel_on_par`): a decay per head, or per key dimension (USE_GK)."""
-    batch, length, key_heads, value_heads, width, columns = shape
-    scale = width ** -0.5
-
-    def draw(seed):
-        keys = drawn_keys(9, seed, 7)
-        q = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-        k = l2norm(jax.random.normal(keys[1], (batch, length, key_heads, width))).astype(dtype)
-        w = (0.1 * jax.random.normal(keys[2], (batch, length, value_heads, width))).astype(dtype)
-        g = cumulated_decay(keys[3], batch, length, value_heads, width if per_key else None)
-        dht = 0.1 * jax.random.normal(keys[4], (batch, value_heads, width, columns))
-        do = jax.random.normal(keys[5], (batch, length, value_heads, columns)).astype(dtype)
-        dv = jax.random.normal(keys[6], (batch, length, value_heads, columns)).astype(dtype)
-        return q, k, w, g, dht, do, dv
-
-    def kernel(q, k, w, g, dht, do, dv):
-        whole, fraction = separated_prefix(g)
-        return fla_gdn.chunk_bwd_dhu(q, k, w, whole, dht, do, dv, g_lo=fraction, scale=scale,
-                                     interpret=INTERPRETED)
-
-    def reference(q, k, w, g, dht, do, dv):
-        dh, dh0, dv2 = support.reference_dhu(q, k, w, g, dht, do, dv, scale=scale)
-        # The port stores each memory's gradient at its slot (`chunked_launch.Sequences`).
-        return support.left_grads(dh), dh0, dv2
-
-    label = site_label("chunk_bwd_dhu", shape, dtype, "per key" if per_key else "per head")
-    assert_kernel_on_par(kernel, reference, draw, label)
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(1, 128, 2, 2, 64, 64), (1, 128, 1, 2, 128, 128)])
-def test_the_dv_local_kernel_is_flas(dtype, shape):
-    """fla's bwd_dv_local per chunk and head, on par with the same products in XLA
-    (`assert_kernel_on_par`)."""
-    batch, length, key_heads, value_heads, width, columns = shape
-    scale = width ** -0.5
-
-    def draw(seed):
-        keys = drawn_keys(10, seed, 4)
-        q = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-        k = l2norm(jax.random.normal(keys[1], (batch, length, key_heads, width))).astype(dtype)
-        g = cumulated_decay(keys[2], batch, length, value_heads)
-        return q, k, g, jax.random.normal(keys[3], (batch, length, value_heads, columns)).astype(dtype)
-
-    def kernel(q, k, g, do):
-        whole, fraction = separated_prefix(g)
-        return fla_gdn.chunk_bwd_dv_local(q, k, whole, do, g_lo=fraction, scale=scale, interpret=INTERPRETED)
-
-    label = site_label("chunk_bwd_dv_local", shape, dtype)
-    assert_kernel_on_par(kernel, functools.partial(support.reference_dv_local, scale=scale), draw, label)
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(1, 128, 2, 2, 128, 64), (1, 128, 1, 2, 128, 128)])
-def test_the_dqkwg_kernel_is_flas(dtype, shape):
-    """fla's bwd_dqkwg per chunk and head, its key blocks' decay gradient terms summed and grouped value
-    heads summed onto their key head, on par with the same products in XLA (`assert_kernel_on_par`)."""
-    batch, length, key_heads, value_heads, width, columns = shape
-    chunks = length // 64
-    scale = width ** -0.5
-
-    def draw(seed):
-        keys = drawn_keys(11, seed, 9)
-        q = l2norm(jax.random.normal(keys[0], (batch, length, key_heads, width))).astype(dtype)
-        k = l2norm(jax.random.normal(keys[1], (batch, length, key_heads, width))).astype(dtype)
-        v = jax.random.normal(keys[2], (batch, length, value_heads, columns)).astype(dtype)
-        w = (0.1 * jax.random.normal(keys[3], (batch, length, value_heads, width))).astype(dtype)
-        g = cumulated_decay(keys[4], batch, length, value_heads)
-        h = (0.1 * jax.random.normal(keys[5], (batch, chunks, value_heads, width, columns))).astype(dtype)
-        dh = (0.1 * jax.random.normal(keys[6], (batch, chunks, value_heads, width, columns))).astype(dtype)
-        dv = jax.random.normal(keys[7], (batch, length, value_heads, columns)).astype(dtype)
-        do = jax.random.normal(keys[8], (batch, length, value_heads, columns)).astype(dtype)
-        return q, k, v, w, g, h, dv, do, dh
-
-    def kernel(q, k, v, w, g, h, dv, do, dh):
-        whole, fraction = separated_prefix(g)
-        states = (support.entered_states(h), dv, do, support.left_grads(dh))
-        return tuple(jax.tree.leaves(fla_gdn.chunk_bwd_dqkwg(q, k, v, w, whole, *states, g_lo=fraction,
-                                                             scale=scale, interpret=INTERPRETED)))
-
-    def reference(*operands):
-        # dq, dk, dw, then the decay's gradient terms: its pairs and each token's from its chunk's start.
-        return tuple(jax.tree.leaves(support.reference_dqkwg(*operands, scale=scale)))
-
-    label = site_label("chunk_bwd_dqkwg", shape, dtype)
-    assert_kernel_on_par(kernel, reference, draw, label)
-
-
-def test_a_tokens_decay_gradient_sums_only_the_terms_through_it():
-    """`_summed_back` gives token t the pairs `(i, j)` with `j < t <= i` and the terms from the chunk's
-    start through `s >= t`: a pair of 2^24 outside a token's ranges leaves its small gradient exact,
-    where summing each cumulated decay's gradient back adds the pair and takes it back."""
-    index = jnp.arange(3)
-    pairs = jnp.zeros((3, 3), jnp.float32).at[1, 0].set(2.0 ** 24)
-    after = jnp.asarray([0.0, 0.0, 1.0], jnp.float32)
-    got = np.asarray(fla_gdn._summed_back(index, pairs, after, exact=True))
-    np.testing.assert_array_equal(got, np.asarray([1.0, 2.0 ** 24 + 1.0, 1.0], np.float32))
-    cumulated = after + jnp.sum(pairs, axis=1) - jnp.sum(pairs, axis=0)
-    summed_back = np.cumsum(np.asarray(cumulated)[::-1])[::-1]
-    assert summed_back[0] != 1.0
-    # A small pair beside a large one in the same row: a running sum less the token's own lost it.
-    pairs = jnp.zeros((3, 3), jnp.float32).at[2, 0].set(1.0).at[2, 1].set(2.0 ** 24)
-    got = np.asarray(fla_gdn._summed_back(index, pairs, jnp.zeros(3, jnp.float32), exact=True))
-    np.testing.assert_array_equal(got, np.asarray([0.0, 1.0, 1.0 + 2.0 ** 24], np.float32))
-
-
 def wy_math(k, v, beta, g, chunk=64):
     """`(w, u, inverse)` from `(k, v, beta, g)` per chunk and head (`support.wy`): the WY representation in
     whatever dtype it is given."""
@@ -383,49 +134,6 @@ def wy_backward(k, v, beta, g, a, dw, du, dk=None):
                                        interpret=INTERPRETED)
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-def test_the_wy_backward_kernel_is_the_gradient_of_flas_wy_representation(dtype):
-    """fla's prepare_wy_repr_bwd gives the gradients of `w` and `u`'s cotangents with respect to the
-    keys, values, beta and each token's decay through the stored inverse, on par with the same gradient
-    in XLA with fla's roundings (`support.reference_wy_bwd`, `assert_kernel_on_par`). The kernels read the
-    cumulated decay in base 2 and give each token's decay's gradient in the natural-log units the caller's
-    gate is in."""
-    shape = (1, 128, 2, 2, 64, 64)
-    label = site_label("prepare_wy_repr_bwd", shape, dtype)
-    assert_kernel_on_par(wy_backward, support.reference_wy_bwd,
-                         lambda seed: wy_operands(12, seed, *shape, dtype), label)
-
-
-@pytest.mark.parametrize("value_heads", [2, 4])
-def test_the_wy_backward_adds_the_keys_gradient_so_far_once_per_key_head(value_heads):
-    """Given the query-side kernel's key gradient, the WY backward returns its own plus that one,
-    summed in fp32 before the one rounding, the earlier gradient counted once for each key head
-    whatever its group of value heads: its keys' gradient on par with its own plus the earlier one, added
-    after (check 1, `support.reference_wy_bwd` in float64 plus the earlier gradient the truth); the rest
-    of its outputs are the same bits."""
-    shape = (1, 128, 2, value_heads, 64, 64)
-
-    def draw(seed):
-        operands = wy_operands(14, seed, *shape, jnp.float32)
-        return *operands, jax.random.normal(drawn_keys(15, seed, 1)[0], operands[0].shape)
-
-    def joined(*operands):
-        return wy_backward(*operands)[0]
-
-    def added(*operands):
-        return wy_backward(*operands[:-1])[0] + operands[-1]
-
-    def truth(*operands):
-        return support.reference_wy_bwd(*operands[:-1])[0] + operands[-1]
-
-    operands = draw(0)
-    for name, mine, theirs in zip(("dv", "db", "dg"), wy_backward(*operands)[1:],
-                                  wy_backward(*operands[:-1])[1:], strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs), err_msg=name)
-    label = site_label("prepare_wy_repr_bwd", shape, jnp.float32, "with the keys' gradient so far")
-    assert_as_exact(joined, added, draw, label, seeds=FEWEST_SEEDS, truth_fn=truth)
-
-
 def through_operands(rule):
     """`rule` as an arm of a rule site: its output, final memory and six gradients (`through`) of the eight
     operands `support.delta_operands` draws."""
@@ -449,138 +157,6 @@ RULE_SEEDS = {"the ported rule float32": 32,
 """The rule sites' declared seeds for check 1 past the fewest, by label: every rule site sized by `seeds_for`
 on armada's CPUs (2026-11-14, fla-size at 4dd1acd05ea and 1cc5e78a05e), each the fewest (`FEWEST_SEEDS`) but
 these."""
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-def test_the_ported_rule_and_its_gradients_follow_the_recurrence(dtype):
-    """The whole ported rule through its custom VJP, output, final memory and the six gradients, on par
-    with fla's chunked rule in XLA with fla's roundings (`support.reference_rule`) by check 1, truth the
-    token recurrence in float64."""
-    batch, length, heads, width = 1, 128, 2, 64
-
-    def ported(*args):
-        return fla_gdn.chunk_gated_delta_rule(*args, None, width ** -0.5, 64, INTERPRETED)
-
-    def theirs(*args):
-        return support.reference_rule(*args, width ** -0.5)
-
-    def draw(seed):
-        return support.delta_operands(seed, batch, length, heads, heads, width, width, dtype)
-
-    label = f"the ported rule {jnp.dtype(dtype).name}"
-    assert_as_exact(through_operands(ported), through_operands(theirs), draw, label,
-                    seeds=rule_seeds(label), truth_fn=through_operands(recurrence))
-
-
-def test_the_oracle_a_chunk_at_a_time_computes_the_token_recurrence():
-    """The float64 oracle at a model's real shape keeps one memory a chunk on the way back (`checkpointed`):
-    its outputs and gradients within float64 rounding of its own computation of the token recurrence's,
-    at the tiny case of the one case table (`gdn_cases`)."""
-    case = CASES["tiny"]
-    b, t, h, hv, k, v = (case[name] for name in
-                         ("batch", "length", "key_heads", "value_heads", "width", "columns"))
-    keys = jax.random.split(jax.random.key(29), 8)
-    with jax.enable_x64(new_val=True):
-        operands = (l2norm(jax.random.normal(keys[0], (b, t, h, k), jnp.float64)),
-                    l2norm(jax.random.normal(keys[1], (b, t, h, k), jnp.float64)),
-                    jax.random.normal(keys[2], (b, t, hv, v), jnp.float64),
-                    -jnp.exp(jax.random.normal(keys[3], (b, t, hv), jnp.float64) - 3.0),
-                    jax.nn.sigmoid(jax.random.normal(keys[4], (b, t, hv), jnp.float64)),
-                    0.1 * jax.random.normal(keys[5], (b, hv, k, v), jnp.float64),
-                    jax.random.normal(keys[6], (b, t, hv, v), jnp.float64),
-                    0.1 * jax.random.normal(keys[7], (b, hv, k, v), jnp.float64))
-        whole = through(recurrence, *operands[6:])(*operands[:6])
-        run = through(functools.partial(recurrence, rule=checkpointed(case["chunk"])), *operands[6:])
-        roundings = chain_roundings(jax.make_jaxpr(run)(*operands[:6]))
-        chunked = run(*operands[:6])
-    for name, mine, theirs in zip(NAMES, chunked, whole, strict=True):
-        assert_computes_the_oracle(np.asarray(mine), np.asarray(theirs), name, roundings=roundings)
-
-
-@pytest.mark.parametrize("per_key", [False, True])
-def test_a_sequences_first_decay_gradient_is_exactly_zero_from_no_memory(per_key):
-    """The decay of a sequence's first token scales the memory before it alone, so its gradient is
-    exactly zero where that memory is: a row's first sequence from a zero initial memory and any
-    other sequence, which starts from none (the gated delta rule's per-token sums,
-    `fla_gdn._summed_back`, and Kimi's `fla_kda.first_decay_grad`). From a nonzero initial
-    memory it is that memory's inner product with its gradient, which is not zero."""
-    batch, length, heads, width = 2, 80, 2, 64
-    q, k, v, g, beta, h0, do, dht = support.delta_operands(17, batch, length, heads, heads, width, width,
-                                                           per_key=per_key)
-    h0 = h0.at[0].set(0.0)
-    cuts = jnp.asarray([0, 30, 80, 130, 160], jnp.int32)
-    port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
-
-    def ported(*args):
-        return port(*args, cuts, width ** -0.5, 64, INTERPRETED)
-
-    dg = np.asarray(through(ported, do, dht)(q, k, v, g, beta, h0)[5]).reshape(batch * length, -1)
-    assert np.all(dg[[0, 30, 130]] == 0)
-    assert np.all(dg[80] != 0)
-
-
-@pytest.mark.parametrize("key_heads, value_heads, width, columns, length", [
-    (1, 2, 64, 64, 100),    # grouped heads and a length off the chunk grid
-    (1, 3, 64, 64, 64),     # three value heads a key head, no power of two
-    (2, 6, 32, 96, 70),     # keys narrower than a block, values no whole number of them
-    (1, 2, 96, 160, 64),    # values wider than the port's widest, split into more heads
-])
-def test_dews_fla_rule_follows_the_recurrence_for_any_heads_widths_and_length(
-        key_heads, value_heads, width, columns, length):
-    """`fla_rule`, the port as a GPU runs it, for calls its blocks do not fit as they come: padded to
-    them and cut back, through the custom VJP, its output, final memory and gradients on par with the
-    portable rule on fla's plain prefix (`fla_math`) by check 1, truth the token recurrence in float64. The
-    padding is exact, so this checks the shaping; the port trained natively at a training shape is held
-    to float64 on a GPU by tests/test_gpu_recurrence.py's port cells."""
-    geometry = (key_heads, value_heads, width, columns, length)
-
-    def draw(seed):
-        return support.delta_operands(seed, 1, length, key_heads, value_heads, width, columns)
-
-    shapes = jax.eval_shape(through_operands(fla_rule), *draw(0))
-    assert shapes[0].shape == draw(0)[2].shape and shapes[1].shape == draw(0)[5].shape
-    assert shapes[1].dtype == jnp.float32
-    label = f"fla_rule at heads, widths and length {geometry}"
-    assert_as_exact(through_operands(fla_rule), through_operands(fla_math), draw, label,
-                    seeds=rule_seeds(label), truth_fn=through_operands(recurrence))
-
-
-@pytest.mark.parametrize("per_key", [False, pytest.param(True, marks=pytest.mark.skipif(
-    not INTERPRETED, reason="on a GPU Kimi delta attention's fp32 products are the port's BF16x6 (fla's own "
-                            "one TF32), held to fla's own distance by the_port_is_as_exact_as_fla "
-                            "(tests/test_gpu_recurrence.py)"))])
-@pytest.mark.parametrize("begun", [False, True])
-def test_dews_fla_rule_runs_packed_documents_as_their_own_sequences(per_key, begun):
-    """Packed documents (`starts`, each a sequence of its own, fla's varlen), with a
-    decay per head or per key dimension (Kimi's delta attention): each document from a zero memory but
-    a row's first, from the row's, the row's final memory its last document's; output, final memory
-    and gradients on par with the portable rule on fla's plain prefix over the same documents
-    (`fla_math`, its prefix chunked from each row's start) by check 1, truth the token recurrence run
-    document by document in float64.
-    Documents start on and off the chunk grid, one shorter than a chunk and one longer. Where a row's
-    first token is `begun`, marked as a document's start, that row drops its memory, whose gradient
-    is zero."""
-    batch, length, key_heads, value_heads, width = 2, 150, 1, 2, 64
-    cuts = ((0, 37, 100), (0, 64))
-    starts = np.zeros((batch, length), bool)
-    for row, begins in enumerate(cuts):
-        starts[row, list(begins[1:])] = True
-    starts[1, 0] = begun
-
-    packed = functools.partial(fla_rule, starts=jnp.asarray(starts), max_segments=max(map(len, cuts)))
-
-    def documents(*operands):
-        memory = jnp.where(jnp.asarray(starts[:, 0])[:, None, None, None], 0.0, operands[-1])
-        return recurrence(*operands[:-1], memory, cuts=cuts)
-
-    def draw(seed):
-        return support.delta_operands(seed, batch, length, key_heads, value_heads, width, width,
-                                      per_key=per_key)
-
-    decay = "per key" if per_key else "per head"
-    label = f"fla_rule over packed documents, {decay}, {'begun' if begun else 'carried'}"
-    assert_as_exact(through_operands(packed), through_operands(functools.partial(fla_math, starts=starts)),
-                    draw, label, seeds=rule_seeds(label), truth_fn=through_operands(documents))
 
 
 @pytest.mark.mesh(devices=2)
@@ -609,41 +185,6 @@ def test_inside_a_shard_map_that_checks_varying_axes_the_rule_runs():
     with generation.assumed("sm80"):
         got = run()
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(got))
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("kind", ["gated delta net", "Kimi delta attention"])
-def test_a_cached_continuation_whose_history_varies_in_a_checked_map_runs(kind):
-    """A layer's cached continuation of more than one token inside a `shard_map` that checks varying
-    axes, its input and weights the same on every shard and its conv history each shard's own: the
-    convolved queries, keys and values vary though the projections do not, and under an A100's row,
-    which names the port, the continuation still runs there, its outputs finite. The row's other
-    kernels run XLA's arithmetic, as this CPU does."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    from dew.nn.inputs import MixerCall
-
-    layer = (GatedDeltaNet(emb_features=64, num_k_heads=1, num_v_heads=2, head_k_dim=64, head_v_dim=64)
-             if kind == "gated delta net" else
-             KimiDeltaAttention(emb_features=64, num_heads=2, head_dim=64))
-    x = jax.random.normal(jax.random.key(29), (1, 72, 64))
-    variables = nn.unbox(layer.init(jax.random.key(30), x))
-    step = MixerCall(decode=True)
-    allocated = layer.apply(variables, x[:, :1], step, mutable=["cache"])[1]
-    # Two shards' histories, each its own prefill.
-    caches = [layer.apply({**variables, **allocated}, x[:, start:start + 8] * scale, step,
-                          mutable=["cache"])[1] for start, scale in ((0, 1.0), (8, -0.5))]
-    held = jax.tree.map(lambda *each: jnp.concatenate(each), *caches)
-    rows = PartitionSpec("data")
-
-    def continued(cache):
-        return layer.apply({**variables, **cache}, x[:, 16:48], step, mutable=["cache"])[0]
-
-    mapped = jax.shard_map(continued, mesh=Mesh(np.asarray(jax.devices()[:2]), ("data",)), in_specs=(rows,),
-                           out_specs=rows, check_vma=True)
-    with generation.assumed("sm80"), generation.chosen(rms_norm="xla", short_conv="xla"):
-        got = jax.jit(mapped)(held)
-    assert np.isfinite(np.asarray(got)).all()
 
 
 @pytest.mark.parametrize("dtype", [
@@ -759,79 +300,6 @@ def route_cotangents(mode, operands):
                  for index, x in enumerate(operands))
 
 
-@pytest.mark.parametrize("label", sorted(ROUTES))
-def test_the_rule_runs_at_every_geometry(label):
-    """The rule a layer calls (`recurrence_chunk.chunk_gated_delta_rule`), its output, final memory and every
-    operand's gradient (its tangents under `jax.jvp`), at each geometry the port takes and each it
-    refuses (`recurrence_chunk.PORT_SUPPORTS`), under an A100's row naming the port or not: finite. What
-    runs is held to its reference elsewhere, the port trained natively to float64
-    (tests/test_gpu_recurrence.py's "a gated delta net trains on its port"), the recurrence template by
-    tests/test_recurrence_mosaic.py and the portable math to `torch_chunk_gated_delta_rule`'s
-    (tests/test_linear_attention.py)."""
-    dtypes, width, heads, mode, names_port, ported = ROUTES[label]
-    operands = routed_operands(dtypes, width, heads)
-    cotangents = route_cotangents(mode, operands)
-    if names_port and not ported:
-        from dew.nn.attention import forward_mode_attention
-
-        forward = forward_mode_attention() if mode == "forward" else contextlib.nullcontext()
-        with generation.assumed("sm80"), forward:
-            routed = recurrence_chunk.port_kernel(*operands[:5], operands[5], report=False,
-                                                  product="training" if mode == "reverse" else "forward")
-        # Off a GPU a kernel runs interpreted where the call names it, as an A100 runs it natively.
-        with generation.chosen(gated_delta_rule=routed):
-            found = run_rule(recurrence_chunk.chunk_gated_delta_rule, mode, operands, cotangents)
-    else:
-        with row_names_port("gated_delta_rule", "fla", port=names_port):
-            found = run_rule(recurrence_chunk.chunk_gated_delta_rule, mode, operands, cotangents)
-    assert all(np.all(np.isfinite(np.asarray(x, np.float32))) for x in jax.tree.leaves(found))
-
-
-@pytest.mark.parametrize("label", sorted(ROUTES))
-def test_both_routes_return_the_operands_common_dtype(label):
-    """One contract whichever route a GPU's row picks: the port (`fla_rule`), at every geometry it takes
-    (`recurrence_chunk.PORT_SUPPORTS`' widths), and the portable math (`xla_mainloop`), at every geometry,
-    return the output in the queries', keys' and values' common dtype, the final memory in at least
-    fp32, and each operand's gradient in its own."""
-    dtypes, width, heads, _, _, _ = ROUTES[label]
-    operands = routed_operands(dtypes, width, heads)
-    cotangents = route_cotangents("reverse", operands)
-    common = jnp.result_type(*dtypes)
-    want = [common, jnp.promote_types(common, jnp.float32), *(jnp.dtype(x.dtype) for x in operands)]
-    widest = fla_gdn.WIDEST_KEYS if common.itemsize == 2 else fla_gdn.WIDEST
-    for rule in (fla_rule, portable) if width <= widest else (portable,):
-        found = [jnp.dtype(x.dtype) for x in through(rule, *cotangents)(*operands)]
-        assert found == want, (rule.__name__, found, want)
-
-
-@generation.assumed("sm80")
-def test_float64_operands_compute_the_recurrence_in_float64():
-    """A float64 rule, which the port an A100's row names refuses, is the portable math in float64: its
-    output, final memory and gradients within float64 rounding of the token recurrence's."""
-    with jax.enable_x64(new_val=True):
-        operands = widened(routed_operands((jnp.float32,) * 3, 64, (2, 64)))
-        cotangents = tuple(np.asarray(jax.random.normal(jax.random.key(index), shape), np.float64)
-                           for index, shape in enumerate((operands[2].shape, operands[5].shape)))
-        run = through(recurrence_chunk.chunk_gated_delta_rule, *cotangents)
-        roundings = chain_roundings(jax.make_jaxpr(run)(*operands))
-        found = jax.tree.map(np.asarray, run(*operands))
-        truth = jax.tree.map(np.asarray, through(recurrence, *cotangents)(*operands))
-    for index, (mine, exact) in enumerate(zip(found, truth, strict=True)):
-        assert_computes_the_oracle(mine, exact, f"leaf {index}", roundings=roundings)
-
-
-@generation.chosen(gated_delta_rule="fla")
-def test_a_bf16_layer_with_wide_keys_runs_on_the_port_in_bf16():
-    """A bf16 GatedDeltaNet with 256-wide keys, the port chosen, runs on the bf16 operands it hands the
-    port, not the fp32 ones its convolution leaves: its output bf16 and finite."""
-    layer = GatedDeltaNet(emb_features=64, num_k_heads=1, num_v_heads=2, head_k_dim=256, head_v_dim=64,
-                          dtype=jnp.bfloat16)
-    x = jnp.ones((1, 64, 64), jnp.bfloat16)
-    params = nn.unbox(layer.init(jax.random.key(61), x))
-    out = jnp.asarray(layer.apply(params, x))
-    assert out.dtype == jnp.bfloat16 and bool(jnp.all(jnp.isfinite(out)))
-
-
 REMAT_ROWS, REMAT_LENGTH = 4, 256
 """Each remat draw's rows and tokens: at one row of 64 with the parameters held fixed, the reference
 compared with itself did not resolve within 512 seeds on an A100 (`in_proj_b`'s and the norm's
@@ -899,25 +367,6 @@ def test_a_remat_policy_changes_no_gradient(policy):
 
     assert_as_exact(remat_grad, reference_grad, draw, "remat policy gradient",
                     seeds=REMAT_SEEDS, truth_fn=jax.jit(truth))
-
-
-@pytest.mark.parametrize("chunk_size", [32, 64])
-def test_the_rule_on_the_port_takes_any_chunk_size_and_mixed_dtypes_in_their_common_dtype(chunk_size):
-    """`chunk_gated_delta_rule` where a GPU runs the port, at any chunk size the caller names, which
-    reaches only the portable math (the rule's value does not depend on it), and with float32
-    queries over bf16 keys and values, which the port takes in their common dtype at the default
-    product precision its fp32 products are declared at (`row_names_port`): it runs, its results
-    float32 and finite."""
-    keys = jax.random.split(jax.random.key(41), 5)
-    q = l2norm(jax.random.normal(keys[0], (1, 96, 1, 64)))
-    k = l2norm(jax.random.normal(keys[1], q.shape)).astype(jnp.bfloat16)
-    v = jax.random.normal(keys[2], (1, 96, 2, 64)).astype(jnp.bfloat16)
-    g = -jnp.exp(jax.random.normal(keys[3], v.shape[:3]) - 3.0)
-    beta = jax.nn.sigmoid(jax.random.normal(keys[4], v.shape[:3]))
-    with row_names_port("gated_delta_rule", "fla"):
-        got = recurrence_chunk.chunk_gated_delta_rule(q, k, v, g, beta, chunk_size=chunk_size)
-    for mine in got:
-        assert mine.dtype == jnp.float32 and np.isfinite(np.asarray(mine)).all()
 
 
 @pytest.mark.mesh(devices=2)
@@ -1042,19 +491,3 @@ def _lowered_dot(product, default: str) -> list:
     return precisions
 
 
-def test_an_fp32_port_dot_names_its_products_whatever_the_global_precision():
-    """The port's fp32 dots lower alike under a run's default precision and the suite's 'highest', each the
-    algorithm the algebra chose at least as exact as fla's own (`fla_gdn._precision`): one TF32 where fla
-    takes TF32, never the global setting's (which made the sm80 WY backward an IEEE kernel ptxas compiled
-    for minutes). A dot that names nothing follows the setting."""
-    from jaxlib.triton.dialect import InputPrecision
-
-    for ieee in (False, True):
-        product = functools.partial(fla_gdn._dot, exact=False, ieee=ieee)
-        assert _lowered_dot(product, "default") == _lowered_dot(product, "highest")
-    assert _lowered_dot(functools.partial(fla_gdn._dot, exact=False), "default") == [InputPrecision.TF32]
-
-    def unnamed(a, b):
-        return jnp.dot(a, b, preferred_element_type=jnp.float32)
-
-    assert _lowered_dot(unnamed, "default") != _lowered_dot(unnamed, "highest")

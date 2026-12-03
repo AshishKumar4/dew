@@ -31,6 +31,7 @@ from test_recurrence_mosaic import (
     interpreted,
     on_the_mainloop,
     recorded_site,
+    refused_ladder,
     refuses_its_gradient,
     resource_operands,
     template_call,
@@ -659,9 +660,7 @@ def test_one_products_spent_ladder_leaves_the_others_launches(kernel):
         base = template._base(first)
         identity = report._identity(template.MOSAIC, bound, generation.gpu_target())
         # The base refused first, whose ladder its rungs then are (`rungs` walks a refused config's).
-        report.refuse([(identity, base, {kernel})])
-        rungs = list(template.MOSAIC.rungs(bound, base))
-        report.refuse([(identity, rung, {kernel}) for rung in rungs])
+        rungs = refused_ladder(identity, bound, base, {kernel})
         stepped = template.MOSAIC.derived(bound, target)
 
         def launches(tiles, training: bool):

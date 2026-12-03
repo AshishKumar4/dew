@@ -86,6 +86,39 @@ def test_flags_written_by_hand_after_jaxlib_loaded_are_unproven():
     assert json.loads(done.stdout.strip().splitlines()[-1]) == [False, True, "refused"]
 
 
+APPLIED_BY_IMPORT = """
+import json, os
+import dew
+from dew._devices import APPLIED, run_flag
+
+print(json.dumps([os.environ.get(APPLIED, ""), run_flag("xla_cpu_experimental_ynn_fusion_type")]))
+"""
+"""A fresh process importing Dew under the XLA_FLAGS it is given, then telling which policy flags its import
+appended and what the run itself named for YNNPACK's routes."""
+
+
+YNN_DEFAULT = "--xla_cpu_experimental_ynn_fusion_type=-individual_dot"
+"""Dew's own setting of XLA:CPU's YNNPACK routes (`dew._devices._POLICY`'s)."""
+
+
+@pytest.mark.parametrize(("given", "applied", "named"), [
+    ("", "xla_allow_excess_precision xla_cpu_experimental_ynn_fusion_type", None),
+    (YNN_DEFAULT, "xla_allow_excess_precision", "-individual_dot")])
+def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, applied, named):
+    """`import dew` names in the environment the policy flags it appended to XLA_FLAGS itself
+    (`dew._devices.APPLIED`), which a program's compiler options may take over (`run_flag`); a run that named
+    one before importing Dew, Dew's own value though it is, keeps it its own (the pin's confirm review: an
+    identical flag a caller exported read as Dew's, and a program's options turned every YNNPACK fusion
+    off)."""
+    env = {**os.environ, "XLA_FLAGS": given,
+           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
+    env.pop("DEW_XLA_POLICY_APPLIED", None)
+    done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True, env=env,
+                          cwd=ROOT, check=False)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == [applied, named]
+
+
 LAUNCHED = {"JAX_COORDINATOR_ADDRESS": "host-0:8476", "DEW_PROCESS_COUNT": "8", "DEW_PROCESS_ID": "3"}
 """A process `dew launch --processes-per-host 8` started (`dew.clusters.Launched`), but its accelerators."""
 

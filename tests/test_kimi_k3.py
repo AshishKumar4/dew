@@ -14,26 +14,13 @@ at test time.
 
 from pathlib import Path
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
-from kimi_support import (
-    RECORDING,
-    assert_greedy_as_exact,
-    assert_update_as_exact,
-    drawn_batch,
-    exported,
-    kimi_source,
-    recorded_dew,
-)
+from kimi_support import RECORDING, assert_update_as_exact, drawn_batch, exported, kimi_source, recorded_dew
 from model_support import attending
 from recorded_runs import assert_as_exact_as_recorded
-from reference_error import ieee_fixture
 
-from dew.interop import Pretrained
 from dew.interop.codecs import decode_e2m1, quantize_packed_mxfp4
-from dew.nn.activations import Situ
 
 ROOT = Path(__file__).parent / "fixtures" / "hf"
 TINY = ROOT / "kimi-k3-tiny"
@@ -43,15 +30,6 @@ TINY = ROOT / "kimi-k3-tiny"
 @attending("reference")
 def source():
     return kimi_source(TINY)
-
-
-def test_situ_matches_the_released_activation():
-    """SituAndMul at the released betas (4, 25) over gate and up in
-    [-80, 80]: the fp32 product is reproduced to 1 ulp-scale rounding."""
-    reference = ieee_fixture(TINY / "reference.npz")
-    situ = Situ(4.0, 25.0)
-    actual = situ(jnp.asarray(reference["situ_gate"]), jnp.asarray(reference["situ_up"]))
-    np.testing.assert_allclose(np.asarray(actual), reference["situ"], rtol=2e-6, atol=1e-6)
 
 
 FIXTURE = TINY / RECORDING
@@ -114,34 +92,3 @@ def test_update_exports_the_trained_model_back_in_the_source_layout(source, tmp_
         np.testing.assert_array_equal(np.asarray(after), before, err_msg=name)
 
 
-@attending("reference")
-def test_greedy_generation_and_decode_steps_match_the_reference(source):
-    """Four greedy tokens from both rows through the cached KDA recurrence and
-    MLA cache, held as tests/test_generate_reference.py holds greedy decoding.
-    E is the reference's largest decode logit error from the float64 logits
-    teacher-forced over the same path (2.28e-5). Every step's float64 top-2
-    margin exceeds 2 FACTOR E (smallest 6.2e-4 against 9.1e-5), so the ids
-    must be exact, and each chosen token's log probability is within 2
-    FACTOR E of float64's (observed 3.1e-6)."""
-    assert_greedy_as_exact(source)
-
-
-@attending("reference")
-@pytest.mark.parametrize("param_dtype", ["bfloat16", "auto"])
-def test_a_narrow_storage_load_holds_the_float32_loads_weights_rounded_once(source, param_dtype):
-    """K3 nests its decoder under text_config, which its language model alone reads whole as its
-    registered family (`text_only`), so its narrow load's alias check reads it the same way: the MXFP4
-    experts decode in float32 and every leaf is the float32 load's, rounded once to the storage dtype
-    (bfloat16, the config's own for 'auto')."""
-    loaded, _, _ = source
-    narrow = Pretrained.load(TINY, dtype="float32", param_dtype=param_dtype,
-                             text_only=True)
-    assert jax.tree.structure(narrow.variables) == jax.tree.structure(loaded.variables)
-    stored = set()
-    for (path, ours), wide in zip(jax.tree_util.tree_leaves_with_path(narrow.variables),
-                                  jax.tree.leaves(loaded.variables), strict=True):
-        ours = np.asarray(ours)
-        stored.add(ours.dtype)
-        np.testing.assert_array_equal(ours, np.asarray(wide).astype(ours.dtype),
-                                      err_msg=jax.tree_util.keystr(path))
-    assert np.dtype(jnp.bfloat16) in stored

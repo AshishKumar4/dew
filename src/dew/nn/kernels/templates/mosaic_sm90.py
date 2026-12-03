@@ -14,7 +14,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import launches
-from dew.nn.kernels.templates import fed, mosaic, resources, ring_family, swizzling
+from dew.nn.kernels.templates import fed, mosaic, product, resources, ring_family, rings, swizzling
 
 WAIT_MOST = 7
 """The most product groups a warpgroup's wait leaves in flight: `wgmma.wait_group`'s immediate, 0 to 7 (PTX
@@ -50,7 +50,8 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     """wgmma's issuer and home: a warpgroup's 64 rows, products from shared memory or registers into a
     warpgroup accumulator in the WGMMA layout, asynchronous until waited for, one step's in flight
     (CUTLASS's sm90 `K_PIPE_MMAS`). Mosaic GPU's interpreter (jax 0.11.2) takes no register operand to a
-    warpgroup MMA: interpreted, such a product is the dot it would compute."""
+    warpgroup MMA: interpreted, such a product is the sum its instructions would compute
+    (`product.stepped_sum`)."""
 
     name = "wgmma"
     takes_tf32 = True
@@ -187,7 +188,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     def registers_product(self, lhs: jax.Array, rhs) -> jax.Array:
         interpret = launches.interpreting()  # the launch's (`launches.interpreting`)
         if interpret:
-            return jnp.dot(lhs, rhs[...], preferred_element_type=jnp.float32)
+            return product.stepped_sum(lhs, rhs[...])
         return self.product(lhs, rhs, (lhs.shape[0], rhs.shape[1]))
 
     def products(self, acc, lhs, rhs, *, accumulate: bool = True, support=None):
@@ -195,8 +196,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         interpret = launches.interpreting()  # the launch's (`launches.interpreting`)
         mosaic.committed()
         if interpret and isinstance(acc, jax.Array):
-            fresh = jnp.dot(lhs[...], rhs[...], preferred_element_type=jnp.float32)
-            return acc + fresh if accumulate else fresh
+            return product.stepped_sum(lhs[...], rhs[...], acc if accumulate else None)
         # A scoped accumulator, interpreted too: the interpreter's own MMA, as a fresh product's (`product`).
         if not accumulate:
             # A fresh product into a walk's accumulator: zeroed in its registers, then issued, no wait.
@@ -247,12 +247,11 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         for formed in parts:
             part = mosaic.unscaled_part(formed)
             mosaic.committed()
-            product = jnp.dot(part, rhs[...], preferred_element_type=jnp.float32)
             if isinstance(acc, jax.Array):
-                acc = acc + product
+                acc = product.stepped_sum(part, rhs[...], acc)
             else:
                 # A scoped accumulator interpreted: its value read and written back (`summed_together`'s).
-                acc[...] = acc[...] + product
+                acc[...] = product.stepped_sum(part, rhs[...], acc[...])
         return acc
 
     def summed(self, shape: tuple[int, int], issue) -> jax.Array:
@@ -300,7 +299,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             for acc, value in zip(accumulators, initial, strict=True):
                 if value is not None:
                     acc[...] = value
-            carry = mosaic.looped(segments, start, accumulators)
+            carry = rings.looped(segments, start, accumulators)
             plgpu.wgmma_wait(0)
             return carry, tuple(acc[...] for acc in accumulators)
 

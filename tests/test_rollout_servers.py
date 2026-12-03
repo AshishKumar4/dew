@@ -322,7 +322,7 @@ def test_a_push_reads_its_export_a_chunk_ahead_of_what_it_sends():
     (`_published`)."""
     from collections.abc import Mapping
 
-    from jax.sharding import SingleDeviceSharding
+    from jax.sharding import make_single_device_sharding
 
     from dew._coordination import byte_groups
     from dew.inference.nccl import _read_along
@@ -377,7 +377,7 @@ def test_a_push_reads_its_export_a_chunk_ahead_of_what_it_sends():
 
     push = NCCLPush(source, ("http://replica",), lambda ordinal: Recording(), chunk=chunk)
     push._groups["http://replica"] = 0
-    target = SingleDeviceSharding(jax.devices()[0])
+    target = make_single_device_sharding(jax.devices()[0])
     first = [jax.device_put([Reading()[name] for name in chunks[0]], target)]
     held, released = [weakref.ref(array) for array in first[0]], []
     push._broadcast(Recording(), target, Reading(), chunks, first, [])

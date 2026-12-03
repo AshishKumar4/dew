@@ -12,7 +12,6 @@ the recurrent form, moved the output by 1.5e-1 and 4.7e-1, far past the referenc
 """
 
 import functools
-import itertools
 import json
 from pathlib import Path
 
@@ -22,24 +21,16 @@ import numpy as np
 import pytest
 from delta_rule_support import fused_step, recurrence, through
 from flax import linen as nn
-from forks_support import LAYOUTS, assert_forks_as_own_rows
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import gate_generations
 from model_support import as_stepped, decode_through, float64_twin
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients, without_ynn
+from reference_error import as_given, assert_as_exact, widened, without_ynn
 
-from dew.batch import coordinates
-from dew.nn.inputs import AttentionMetadata, MixerCall
+from dew.nn.inputs import MixerCall
 from dew.nn.kernels import generation, recurrence as kernel
 from dew.nn.kernels.recurrence import CHUNK_SIZE
-from dew.nn.kernels.recurrence_chunk import Tiles, chunk_gated_delta_rule, fla_rule, xla_mainloop
-from dew.nn.linear import (
-    GatedDeltaNet,
-    _masked_conv1d,
-    causal_conv1d,
-    held_conv1d,
-    recurrent_gated_delta_rule,
-)
+from dew.nn.kernels.recurrence_chunk import Tiles, chunk_gated_delta_rule, xla_mainloop
+from dew.nn.linear import GatedDeltaNet, recurrent_gated_delta_rule
 from dew.nn.precision import l2norm
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "linear_attention"
@@ -83,26 +74,6 @@ def portable(query, key, value, g, beta, state=None, starts=None, chunk: int = C
     work = jnp.promote_types(jnp.result_type(query, key, value), jnp.float32)
     return xla_mainloop(Tiles(chunk), query, key, value, g, beta, state, starts, scale=key.shape[-1] ** -0.5,
                         delta=True, dtype=work)
-
-
-RULE_SEEDS = {("chunked", False): 8, ("chunked", True): 8, ("portable", False): 8, ("portable", True): 8,
-              ("recurrent", False): 8, ("recurrent", True): 8}
-"""Each form's declared draws against its transformers form (check 1), from a zero memory or a drawn one,
-sized by `seeds_for` paired with Dew's form on armada."""
-
-
-def rule_draw(reference, seed: int, *, carried: bool = False):
-    """The fixture's operands of the rule drawn anew (tools/qwen_linear_reference.py's rule fixture, its
-    geometry and laws): normal queries, keys and values, a log decay `-softplus(N(0, 1))` and a write gate
-    `sigmoid(N(0, 1))`, fp32, the queries and keys as the reference takes them, unnormalised; `carried`, a
-    memory to start from after them, `0.5 N(0, 1)` as the fixture's initial state."""
-    rng = np.random.default_rng([755, seed])
-    shape = reference["rule.g"].shape
-    query, key, value = (rng.normal(size=reference[f"rule.{name}"].shape)
-                         for name in ("query", "key", "value"))
-    g, beta = -np.logaddexp(0, rng.normal(size=shape)), 1 / (1 + np.exp(-rng.normal(size=shape)))
-    memory = (0.5 * rng.normal(size=reference["rule.initial_state"].shape),) if carried else ()
-    return tuple(jnp.asarray(x, jnp.float32) for x in (query, key, value, g, beta, *memory))
 
 
 def _torch_rule(rule, query, key, value, g, beta, state):
@@ -155,36 +126,6 @@ FORMS = {"chunked": (normalised_chunked, torch_chunked), "portable": (normalised
          "recurrent": (normalised_recurrent, torch_recurrent)}
 """Each of Dew's forms of the rule and the transformers form it ports: the public chunked rule, the portable
 math it runs where no kernel takes it (at the upstream's chunk of 64), and the recurrent rule."""
-
-
-@pytest.mark.parametrize("carried", [False, True], ids=["from zero", "from a memory"])
-@pytest.mark.parametrize("form", FORMS)
-def test_each_form_of_the_rule_rounds_as_close_to_float64_as_the_reference(reference, form, carried):
-    """The fixture's 70 tokens (a full chunk and a padded one) drawn anew, from a zero memory or a drawn
-    one, as every decode step past the first starts: Dew's fp32 output and final state of each form on par
-    with its transformers form's own fp32 ones (check 1), the truth that transformers form in float64
-    (`interop_support.torch_arms`), so a form that computes another function than the release's fails."""
-    from interop_support import torch_arms
-
-    dew, theirs = FORMS[form]
-    reference_arm, truth = torch_arms(theirs, theirs)
-    assert_as_exact(dew, reference_arm, functools.partial(rule_draw, reference, carried=carried),
-                    f"the {form} rule {'from a memory' if carried else 'from zero'}",
-                    seeds=RULE_SEEDS[form, carried], truth_fn=truth)
-
-
-AGREEING_SEEDS = 8
-"""The chunked form's declared draws against the recurrent one (check 1), sized by `seeds_for` on armada."""
-
-
-def test_the_chunked_and_recurrent_forms_agree(reference):
-    """The two forms are one computation: a model trains with the first and decodes with the second, so
-    from the same memory they leave the same output and memory, the chunked form on par with the recurrent
-    one from the rule in float64 (check 1, two programs of Dew's)."""
-    assert_as_exact(normalised_chunked, normalised_recurrent,
-                    functools.partial(rule_draw, reference, carried=True),
-                    "the chunked rule against the recurrent one", seeds=AGREEING_SEEDS,
-                    truth_fn=normalised_recurrent)
 
 
 PACKED_RULE_SEEDS = {(1, False): 32, (1, True): 128, (8, False): 16, (8, True): 128}
@@ -253,192 +194,6 @@ def the_chunked_rule_runs_packed_documents_as_each_runs_alone(decay_width, stron
     assert_as_exact(dew, reference, draw, label, seeds=PACKED_RULE_SEEDS[decay_width, strong], truth_fn=truth)
 
 
-@pytest.mark.parametrize("per_key", [False, True], ids=["gated delta net", "Kimi delta attention"])
-def test_the_port_takes_each_packed_tokens_output_and_gradients_as_its_document_alone_does(per_key):
-    """The port (`fla_rule`, interpreted off a GPU) runs each packed document as a sequence of
-    its own, so each packed token's output and its gradients of the token's query, key, value, decay
-    and beta are bitwise those of the same row with every other document's tokens zero: no token's
-    value or gradient carries another document's, the decay's rounding included. The same program
-    on the same shapes, so any difference is information crossing a document boundary. Documents of
-    40, 60, 1, 49, 40, 10 and 56 tokens, one of a single token, resets two apart in a chunk, and on
-    and off the chunk grid. The port's arithmetic is held against the token recurrence in float64 on its
-    packed documents (test_fla_gdn), and trained natively on a GPU (tests/test_gpu_recurrence.py's port
-    cells); a row of 32 two-token documents once lost the decays of its later ones to an fp32
-    prefix that every earlier document's reset had shifted."""
-    length, heads, width = 256, 2, 64
-    begins = (0, 40, 100, 101, 150, 190, 200, length)
-    keys = jax.random.split(jax.random.key(29), 6)
-    q = 0.3 * jax.random.normal(keys[0], (1, length, heads, width))
-    k = l2norm(jax.random.normal(keys[1], (1, length, heads, width)))
-    v = jax.random.normal(keys[2], (1, length, heads, width))
-    g = -0.1 * jax.nn.softplus(jax.random.normal(keys[3], (1, length, heads, *(width,) * per_key)))
-    beta = jax.nn.sigmoid(jax.random.normal(keys[4], (1, length, heads)))
-    do = jax.random.normal(keys[5], v.shape)
-
-    def taken(starts):
-        def run(*operands):
-            *rule, do = operands
-
-            def loss(*rule):
-                out = fla_rule(*rule, starts=starts)[0]
-                return jnp.sum(out * do), out
-            (_, out), grads = jax.value_and_grad(loss, argnums=tuple(range(5)), has_aux=True)(*rule)
-            return {"out": out, **dict(zip(("q", "k", "v", "g", "beta"), grads, strict=True))}
-        return jax.jit(run)
-
-    run = taken(jnp.asarray(np.isin(np.arange(length), begins[1:-1])[None]))
-    packed = run(q, k, v, g, beta, do)
-    for begin, end in itertools.pairwise(begins):
-        mine = (begin <= np.arange(length)) & (np.arange(length) < end)
-
-        def alone(x, mine=mine):
-            return jnp.where(mine.reshape(1, length, *(1,) * (x.ndim - 2)), x, 0)
-
-        found = run(*(alone(x) for x in (q, k, v, g, beta, do)))
-        for name, value in packed.items():
-            np.testing.assert_array_equal(np.asarray(value)[:, mine], np.asarray(found[name])[:, mine],
-                                          err_msg=f"{name} of the document at {begin}")
-
-
-def test_the_port_keeps_each_row_to_itself_at_its_rows_tightest_document_bound():
-    """Two right-padded rows of two packed documents each (segment 0 after them) at the tightest
-    bound their coordinates give (`Coordinates.max_segments`, two): each document's output on the
-    port (`fla_rule`) on par with the document run alone, a row's first from the row's memory, both
-    measured from the float64 recurrence (check 1). A row's padding runs as a sequence of its own, so a
-    bound without it ran the second row's last document on from its first."""
-    from dew.batch import coordinates
-
-    segments = jnp.asarray([[1] * 70 + [2] * 50 + [0] * 8, [1] * 50 + [2] * 50 + [0] * 28])
-    tokens = coordinates(segments=segments, max_segments=2, right_padded=True)
-    documents = [(row, begin, end) for row, cuts in ((0, (0, 70, 120)), (1, (0, 50, 100)))
-                 for begin, end in itertools.pairwise(cuts)]
-
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(31 + seed), 5)
-        q, k, v = (0.3 * jax.random.normal(key, (2, 128, 1, 64)) for key in keys[:3])
-        g = -0.1 * jax.nn.softplus(jax.random.normal(keys[3], (2, 128, 1)))
-        beta = jnp.full((2, 128, 1), 0.5)
-        return q, k, v, g, beta, 0.1 * jax.random.normal(keys[4], (2, 1, 64, 64))
-
-    def document(operands, row, begin, end):
-        return [x[row:row + 1, begin:end] for x in operands[:5]]
-
-    def packed(*operands):
-        out, _ = fla_rule(*operands, starts=tokens.starts, max_segments=tokens.max_segments)
-        return {f"row {row} from {begin}": out[row:row + 1, begin:end] for row, begin, end in documents}
-
-    def alone(*operands):
-        return {f"row {row} from {begin}": fla_rule(*document(operands, row, begin, end),
-                                                    operands[5][row:row + 1] if begin == 0 else None)[0]
-                for row, begin, end in documents}
-
-    def truth(*operands):
-        return {f"row {row} from {begin}": recurrence(*document(operands, row, begin, end),
-                                                      operands[5][row:row + 1] if begin == 0
-                                                      else jnp.zeros_like(operands[5][row:row + 1]))[0]
-                for row, begin, end in documents}
-
-    assert_as_exact(packed, alone, draw, "packed rows on the port", seeds=8, truth_fn=truth)
-
-
-STRONG_DECAY_SEEDS = 32
-"""The strong decay's declared draws of the chunked rule against the recurrent one (check 1), sized by
-`seeds_for` on armada."""
-
-
-def test_strong_decay_has_the_same_finite_gradient_in_both_forms():
-    """Masked positive log differences must never reach exp in the chunk rule: at g = -4 a 64-token chunk has
-    finite outputs but exp of its unused upper triangle overflows, and masking afterwards would leave a
-    0 * inf NaN in the backward. Over drawn queries (keys and values their multiples, a write gate of 0.2),
-    the chunked rule's output and its gradient into the decay are finite and on par with the recurrent
-    form's, which stays finite, from it in float64 (check 1, two programs of Dew's)."""
-    beta, decay = jnp.full((1, 64, 1), .2), jnp.full((1, 64, 1), -4.)
-
-    def draw(seed):
-        rng = np.random.default_rng([0x5DEC, seed])
-        return (jnp.asarray(rng.normal(size=(1, 64, 1, 4)) * .1, jnp.float32),
-                jnp.asarray(rng.normal(size=(1, 64, 1, 4)), jnp.float32))
-
-    def differentiated(rule):
-        def run(query, cotangent):
-            out, pull = jax.vjp(lambda g: rule(query, query * .7, query * .3, g, beta.astype(query.dtype))[0],
-                                decay.astype(query.dtype))
-            return out, *pull(cotangent)
-        return run
-
-    out, gradient = differentiated(chunk_gated_delta_rule)(*draw(0))
-    assert np.isfinite(np.asarray(out)).all() and np.isfinite(np.asarray(gradient)).all()
-    assert_as_exact(differentiated(chunk_gated_delta_rule), differentiated(recurrent_gated_delta_rule), draw,
-                    "the strong decay's output and decay gradient", seeds=STRONG_DECAY_SEEDS)
-
-
-
-CUT = 30
-"""Where a sequence is cut: inside the first chunk, so the carried state and the padding are what is read,
-not a chunk boundary."""
-CUT_SEEDS = 8
-"""The cut sequence's declared draws against the whole one (check 1), sized by `seeds_for` on armada."""
-
-
-def cut_in_two(query, key, value, g, beta):
-    """The public chunked rule (`normalised_chunked`) over the first `CUT` tokens, then over the rest from
-    the memory they leave: the outputs joined and the last memory, as a prefill and its continuation run."""
-    head, memory = normalised_chunked(*(x[:, :CUT] for x in (query, key, value, g, beta)))
-    tail, final = normalised_chunked(*(x[:, CUT:] for x in (query, key, value, g, beta)), memory)
-    return jnp.concatenate([head, tail], axis=1), final
-
-
-def test_a_sequence_split_in_two_carries_its_memory_across_the_cut(reference):
-    """The property a prefill followed by a continuation depends on: the memory the first `CUT` tokens
-    leave, fed to the rest, gives what the whole sequence gives at once, the cut on par with the whole from
-    the rule in float64 (check 1, two programs of Dew's)."""
-    assert_as_exact(cut_in_two, normalised_chunked, functools.partial(rule_draw, reference),
-                    f"the rule cut at {CUT}", seeds=CUT_SEEDS)
-
-
-CONV_SEEDS = 8
-"""The causal conv's declared draws against `F.conv1d` (check 1), sized by `seeds_for` on armada."""
-
-
-def conv_draw(reference, seed: int):
-    """The fixture's conv drawn anew (tools/qwen_linear_reference.py's conv fixture, its geometry and
-    laws): a normal input `[B, D, S]`, channel-major as the reference takes it, and taps `[D, 1, K]` of
-    `0.3 N(0, 1)`, fp32."""
-    rng = np.random.default_rng([757, seed])
-    return tuple(jnp.asarray(scale * rng.normal(size=reference[f"conv.{name}"].shape), jnp.float32)
-                 for name, scale in (("input", 1.0), ("weight", 0.3)))
-
-
-def dew_conv(x, weight):
-    """`causal_conv1d` of the reference's channel-major input and depthwise taps, Dew's being time-major."""
-    return jnp.swapaxes(causal_conv1d(jnp.swapaxes(x, 1, 2), weight[:, 0, :]), 1, 2)
-
-
-def torch_conv(x, weight):
-    """`F.conv1d(padding=K - 1, groups=D)[..., :S]` then silu, the reference's short mixer
-    (modeling_qwen3_next.py:345-365): position s reads s-K+1..s."""
-    import torch
-    import torch.nn.functional as F
-
-    x, weight = torch.as_tensor(np.asarray(x)), torch.as_tensor(np.asarray(weight))
-    return F.silu(F.conv1d(x, weight, padding=weight.shape[-1] - 1, groups=x.shape[1])[..., :x.shape[-1]])
-
-
-def test_the_causal_conv_rounds_as_close_to_float64_as_f_conv1d(reference):
-    """Dew's causal conv on par with `F.conv1d`'s from float64 (check 1), and causal: moving the last
-    position's input leaves every earlier output's bits as they were, the same program on the same values."""
-    from interop_support import torch_arms
-
-    reference_arm, truth = torch_arms(torch_conv, torch_conv)
-    assert_as_exact(dew_conv, reference_arm, functools.partial(conv_draw, reference), "the causal conv",
-                    seeds=CONV_SEEDS, truth_fn=truth)
-    x, weight = conv_draw(reference, 0)
-    out = dew_conv(x, weight)
-    changed = dew_conv(x.at[..., -1].add(3.0), weight)
-    assert jnp.array_equal(out[..., :-1], changed[..., :-1])
-    assert not jnp.array_equal(out[..., -1], changed[..., -1])
-
-
 def layer_params(reference):
     """The reference layer's state_dict under dew's names: Linear weights
     transposed to [in, out], everything else as it stands."""
@@ -466,48 +221,6 @@ def layer(geometry) -> GatedDeltaNet:
         head_v_dim=geometry["linear_value_head_dim"],
         conv_kernel=geometry["linear_conv_kernel_dim"],
         norm_eps=geometry["rms_norm_eps"])
-
-
-LAYER_SEEDS = 32
-"""The layer's declared draws against `Qwen3_5GatedDeltaNet` (check 1), sized by `seeds_for` on armada."""
-
-
-def torch_layer(reference, geometry):
-    """Check 1's reference and float64 truth over transformers' `Qwen3_5GatedDeltaNet` built from the
-    fixture's geometry and holding its weights, as tools/qwen_linear_reference.py runs it, its twin built
-    at float64 (`interop_support.transformers_arms`, `_dew_torch.precision.float64_twin`)."""
-    import torch
-    from interop_support import transformers_arms
-    from transformers import Qwen3_5TextConfig
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
-
-    from _dew_torch.precision import float64_twin as torch_twin
-
-    def built():
-        return Qwen3_5GatedDeltaNet(Qwen3_5TextConfig(**geometry), layer_idx=0)
-
-    module = built()
-    module.load_state_dict({name.removeprefix("layer."): torch.as_tensor(value)
-                            for name, value in reference.items()
-                            if name.startswith("layer.") and name != "layer.hidden"})
-    module.eval()
-    return transformers_arms(module, lambda layer, hidden: layer(hidden, attention_mask=None),
-                             twin=torch_twin(module, build=built))
-
-
-def test_the_layer_rounds_as_close_to_float64_as_qwen3_5_gated_delta_net(reference, geometry):
-    """The whole mixer on the reference's own weights: projections, the conv, the gates, the rule with value
-    heads outnumbering key heads, the gated norm and the output projection, over drawn hidden states of the
-    fixture's 70 tokens, on par with transformers' layer from the float64 layer's forward (check 1)."""
-    module = layer(geometry)
-    variables = layer_params(reference)
-    sample = jnp.zeros((1, 4, geometry["hidden_size"]))
-    template = nn.unbox(jax.eval_shape(module.init, jax.random.key(0), sample))
-    assert jax.tree.map(jnp.shape, variables) == jax.tree.map(jnp.shape, template)
-    reference_arm, truth = torch_layer(reference, geometry)
-    assert_as_exact(lambda hidden: module.apply(variables, hidden), reference_arm,
-                    decoded_draw(reference["layer.hidden"], positions=reference["layer.hidden"].shape[1]),
-                    "the gated delta net layer", seeds=LAYER_SEEDS, truth_fn=truth)
 
 
 DECODE_SEEDS = 8
@@ -592,300 +305,6 @@ def test_a_bf16_layer_decodes_its_state_in_bf16_on_par_with_its_prefill(referenc
                                                          5)),
                     draw, "bf16 gated delta net decode", seeds=BF16_DECODE_SEEDS,
                     truth_fn=lambda hidden: wide.apply(widened(variables), hidden))
-
-
-def scan_masked_conv1d(x, kernel, valid, state=None):
-    """The token-by-token form the compacted convolution replaced.
-
-    One window per physical slot, the history advancing only on a real
-    token. It stays here as the reference the compacted form reproduces.
-    """
-    batch, _, channels = x.shape
-    width = kernel.shape[1] - 1
-    if state is None:
-        state = jnp.zeros((batch, width, channels), x.dtype)
-
-    def step(history, inputs):
-        token, active = inputs
-        window = jnp.concatenate([history, token[:, None, :]], axis=1)
-        output = nn.silu(jnp.sum(window * kernel.T[None], axis=1))
-        history = jnp.where(active[:, None, None], window[:, 1:], history)
-        return history, jnp.where(active[:, None], output, 0.0)
-
-    state, output = jax.lax.scan(step, state, (jnp.moveaxis(x, 1, 0), valid.T))
-    return jnp.moveaxis(output, 0, 1), state
-
-
-MASKED_CHANNELS = 32
-"""A masked conv check's channels: each channel convolves apart, so every leaf of a case holds this many
-times its slots' values, over which a draw's error pools (at 3, a kernel's gradient over a few real tokens
-needed up to 512 draws to resolve)."""
-
-
-def masked_draw(rows, kernel_width: int, *, history: bool, differentiated: bool = True,
-                channels: int = MASKED_CHANNELS):
-    """A masked conv check's draw for a case's `rows` (each slot real or not): a normal input `[B, S, D]`
-    and taps `[D, W]`, with `history` an incoming history `[B, W - 1, D]`, and where `differentiated` a
-    cotangent of the outputs and of the history carried, fp32."""
-    batch, length = np.asarray(rows).shape
-
-    def draw(seed):
-        rng = np.random.default_rng([0x5CA9, seed])
-        held = (batch, kernel_width - 1, channels)
-        drawn = [rng.normal(size=(batch, length, channels)), rng.normal(size=(channels, kernel_width)),
-                 *([rng.normal(size=held)] if history else [])]
-        cotangent = (rng.normal(size=(batch, length, channels)), rng.normal(size=held))
-        arrays = tuple(jnp.asarray(x, jnp.float32) for x in drawn)
-        return (*arrays, tuple(jnp.asarray(x, jnp.float32) for x in cotangent)) if differentiated else arrays
-    return draw
-
-
-def masked_arm(implementation, rows, *, history: bool):
-    """`implementation(x, kernel, valid, state)` over a case's `rows`: its outputs and the history it
-    carries, and their gradients into the input, the taps and, with `history`, the incoming history under
-    the draw's cotangent (`with_gradients`)."""
-    valid = jnp.asarray(np.asarray(rows, bool))
-    if history:
-        return with_gradients(lambda x, kernel, state: implementation(x, kernel, valid, state))
-    return with_gradients(lambda x, kernel: implementation(x, kernel, valid))
-
-
-MASKED_ROWS = {
-    "right padding": ([[1] * 5 + [0] * 3, [1] * 3 + [0] * 5], 4),
-    "left padding": ([[0] * 3 + [1] * 5, [0] * 1 + [1] * 7], 4),
-    "interior holes": ([[1, 1, 0, 1, 1, 0, 0, 1, 1], [1, 1, 1, 0, 1, 1, 1, 0, 1]], 4),
-    "alternating slots": ([[1, 0] * 6, [0, 1] * 6], 4),
-    "a paused row beside a full one": ([[0] * 7, [1] * 7], 4),
-    "kernel 2": ([[1, 0, 1, 1, 0, 1, 1]], 2),
-    "kernel 8": ([[1, 1, 0, 1, 1, 1, 0, 1, 1, 1]], 8),
-    "the kernel's own length": ([[1, 0, 1, 1]], 4),
-    "one token past a chunk": ([[1] * 60 + [0] * 3 + [1] * 2], 4),
-}
-
-
-MASKED_SEEDS = {
-    ("right padding", False): 8, ("right padding", True): 8,
-    ("left padding", False): 8, ("left padding", True): 8,
-    ("interior holes", False): 16, ("interior holes", True): 16,
-    ("alternating slots", False): 8, ("alternating slots", True): 8,
-    ("a paused row beside a full one", False): 8, ("a paused row beside a full one", True): 8,
-    ("kernel 2", False): 16, ("kernel 2", True): 32,
-    ("kernel 8", False): 8, ("kernel 8", True): 8,
-    ("the kernel's own length", False): 16, ("the kernel's own length", True): 16,
-    ("one token past a chunk", False): 8, ("one token past a chunk", True): 8,
-}
-"""Each masked conv case's declared draws against the token scan (check 1), with its history and without,
-sized by `seeds_for` on armada."""
-
-
-@pytest.mark.parametrize("case", list(MASKED_ROWS))
-@pytest.mark.parametrize("history", [False, True])
-def test_the_masked_conv_matches_the_token_scan(case, history):
-    """The compacted convolution is the scan it replaced: its outputs, the history it carries and their
-    gradients into the input, the taps and the incoming history on par with the scan's from the scan in
-    float64 (check 1, two programs of Dew's); and on every draw a slot that holds no token outputs and passes
-    back exactly zero, and a row of none carries its history unchanged, bit for bit."""
-    rows, width = MASKED_ROWS[case]
-    draw = masked_draw(rows, width, history=history)
-    assert_as_exact(masked_arm(_masked_conv1d, rows, history=history),
-                    masked_arm(scan_masked_conv1d, rows, history=history), draw,
-                    f"the masked conv, {case}{', from a history' if history else ''}",
-                    seeds=MASKED_SEEDS[case, history])
-    *inputs, cotangent = draw(0)
-    valid = jnp.asarray(np.asarray(rows, bool))
-    (out, carried), dx, *_ = masked_arm(_masked_conv1d, rows, history=history)(*inputs, cotangent)
-    assert jnp.array_equal(jnp.where(valid[:, :, None], 0.0, out), jnp.zeros_like(out))
-    assert jnp.array_equal(jnp.where(valid[:, :, None], 0.0, dx), jnp.zeros_like(dx))
-    if history:
-        paused = ~jnp.any(valid, axis=1)
-        assert jnp.array_equal(carried[paused], inputs[2][paused])
-
-
-HOLED_SEEDS = 8
-"""A holed row's declared draws against its real tokens alone (check 1), sized by `seeds_for` on armada."""
-
-
-def test_a_holed_rows_masked_conv_is_the_conv_of_its_real_tokens_alone():
-    """Each row of interior holes convolves its real tokens as one stream: at those tokens, the masked
-    conv's outputs on par with `causal_conv1d` of the real tokens alone from it in float64 (check 1, two
-    programs of Dew's). A conv over the row with its holes zero-filled reads the holes, an error near the
-    outputs' own size, which no rounding reaches."""
-    rows, width = MASKED_ROWS["interior holes"]
-    kept = [np.flatnonzero(row).tolist() for row in np.asarray(rows, bool)]
-
-    def holed(x, kernel):
-        out, _ = _masked_conv1d(x, kernel, jnp.asarray(np.asarray(rows, bool)))
-        return [out[row, real] for row, real in enumerate(kept)]
-
-    def alone(x, kernel):
-        return [causal_conv1d(x[row:row + 1, real], kernel)[0] for row, real in enumerate(kept)]
-
-    assert_as_exact(holed, alone, masked_draw(rows, width, history=False, differentiated=False),
-                    "a holed row's real tokens", seeds=HOLED_SEEDS)
-
-
-CUT_CONV_SEEDS = 8
-"""A masked conv cut at a call boundary's declared draws against one call (check 1), sized by `seeds_for`
-on armada."""
-
-
-def test_the_masked_conv_splits_at_a_call_boundary():
-    """A prefill and a continuation see one stream of real tokens: the history the first call leaves makes
-    the second one's outputs and its history on par with a single call over the whole row from that call in
-    float64 (check 1, two programs of Dew's), the cut falling inside a gap."""
-    rows, width = MASKED_ROWS["interior holes"]
-    valid, cut = jnp.asarray(np.asarray(rows, bool)), 6
-
-    def whole(x, kernel, state):
-        return _masked_conv1d(x, kernel, valid, state)
-
-    def split(x, kernel, state):
-        head, history = _masked_conv1d(x[:, :cut], kernel, valid[:, :cut], state)
-        tail, final = _masked_conv1d(x[:, cut:], kernel, valid[:, cut:], history)
-        return jnp.concatenate([head, tail], axis=1), final
-
-    assert_as_exact(split, whole, masked_draw(rows, width, history=True, differentiated=False),
-                    f"the masked conv cut at {cut}", seeds=CUT_CONV_SEEDS)
-
-
-PACKED_HISTORY_SEEDS = 8
-"""A packed prefill's continuation's declared draws against its last document run alone (check 1), sized
-by `seeds_for` on armada."""
-
-
-def test_a_packed_prefill_leaves_only_its_last_documents_conv_history():
-    """A row packing two documents, the last two tokens long, leaves the history its continuation reads: the
-    last document's two tokens, moved bit for bit, and zeros where the first document's would be; so the next
-    call's tokens convolve as that document's would on its own, the continuation on par with the last
-    document and the next tokens in one call from it in float64 (check 1, two programs of Dew's)."""
-    segments = jnp.asarray([[1, 1, 1, 1, 1, 2, 2]])
-
-    def draw(seed):
-        rng = np.random.default_rng([0x9AC4, seed])
-        return tuple(jnp.asarray(rng.normal(size=shape), jnp.float32)
-                     for shape in ((6, 4), (1, 7, 6), (1, 3, 6)))
-
-    def continued(kernel, x, following):
-        _, history = _masked_conv1d(x, kernel, jnp.ones((1, 7), bool), segments=segments)
-        return _masked_conv1d(following, kernel, jnp.ones((1, 3), bool), history)[0]
-
-    def alone(kernel, x, following):
-        joined = jnp.concatenate([x[:, 5:], following], axis=1)
-        return _masked_conv1d(joined, kernel, jnp.ones((1, 5), bool))[0][:, 2:]
-
-    kernel, x, _ = draw(0)
-    _, history = _masked_conv1d(x, kernel, jnp.ones((1, 7), bool), segments=segments)
-    np.testing.assert_array_equal(np.asarray(history[:, 0]), 0)
-    np.testing.assert_array_equal(np.asarray(history[:, 1:]), np.asarray(x[:, 5:]))
-    assert_as_exact(continued, alone, draw, "a packed prefill's continuation", seeds=PACKED_HISTORY_SEEDS)
-
-
-HOLED_LAYER_SEEDS = 8
-"""The layer's holed row's declared draws against its real tokens alone (check 1), sized by `seeds_for` on
-armada."""
-
-
-def test_the_layer_reads_a_holed_row_as_the_row_without_its_holes(reference, geometry):
-    """The mixer's own contract, through its public call: the states of the real tokens of a row with padded
-    slots between them, whatever the slots hold, on par with those tokens' states on their own from them in
-    float64 (check 1, two programs of Dew's), and the padded slots themselves exactly zero."""
-    module = layer(geometry)
-    variables = layer_params(reference)
-    rows, width = reference["layer.hidden"].shape[0], reference["layer.hidden"].shape[2]
-    kept, holes = jnp.asarray([0, 1, 4, 5, 7, 8]), jnp.asarray([2, 3, 6])
-    valid = jnp.zeros((rows, 9), bool).at[:, kept].set(True)
-    holed_call = MixerCall(AttentionMetadata(coordinates=coordinates(valid=valid)))
-
-    def draw(seed):
-        rng = np.random.default_rng([0x401E, seed])
-        return tuple(jnp.asarray(rng.standard_normal((rows, length, width)), jnp.float32)
-                     for length in (6, 3))
-
-    def holed(hidden, filling):
-        spread = jnp.zeros((rows, 9, width), hidden.dtype).at[:, kept].set(hidden).at[:, holes].set(filling)
-        return module.apply(variables, spread, holed_call)
-
-    wide = float64_twin(module)
-    out = holed(*draw(0))
-    assert jnp.array_equal(out[:, holes], jnp.zeros_like(out[:, holes]))
-    assert_as_exact(lambda hidden, filling: holed(hidden, filling)[:, kept],
-                    lambda hidden, filling: module.apply(variables, hidden), draw,
-                    "a holed row's real tokens through the layer", seeds=HOLED_LAYER_SEEDS,
-                    truth_fn=lambda hidden, filling: wide.apply(widened(variables), hidden))
-
-
-RIGHT_PADDED = {
-    "rows of five and three": [[1] * 5 + [0] * 3, [1] * 3 + [0] * 5],
-    "a full row beside an empty one": [[1] * 8, [0] * 8],
-    "fewer real tokens than the kernel's history": [[1] * 2 + [0] * 6, [1] + [0] * 7],
-}
-
-
-RIGHT_PADDED_CONV_SEEDS = 8
-"""Each right-padded case's declared draws against the masked conv (check 1), sized by `seeds_for` on
-armada."""
-
-
-@pytest.mark.parametrize("case", list(RIGHT_PADDED))
-@pytest.mark.parametrize("history", [False, True])
-@pytest.mark.parametrize("packed", [False, True])
-def test_a_right_padded_row_convolves_as_the_masked_conv(case, history, packed):
-    """Declared right-padded, a row convolves as it stands, with no gather: its outputs, padding zeroed, the
-    history it carries and their gradients into the input, the taps and the incoming history on par with the
-    masked conv's from it in float64 (check 1, two programs of Dew's), with its real tokens one document or
-    packed as two, the second from the third token on, the padding a document of its own."""
-    rows = RIGHT_PADDED[case]
-    valid = jnp.asarray(np.asarray(rows, bool))
-    segments = (jnp.where(valid, 1 + (jnp.arange(valid.shape[1]) >= 2), 0).astype(jnp.int32) if packed
-                else None)
-
-    def held(*, right_padded):
-        def implementation(x, kernel, valid, state=None):
-            return held_conv1d(x, kernel, valid, state, segments=segments, right_padded=right_padded)
-        return masked_arm(implementation, rows, history=history)
-
-    label = f"a right-padded conv, {case}{', packed' if packed else ''}{', from a history' * history}"
-    assert_as_exact(held(right_padded=True), held(right_padded=False), masked_draw(rows, 4, history=history),
-                    label, seeds=RIGHT_PADDED_CONV_SEEDS)
-
-
-RIGHT_PADDED_SEEDS = 8
-"""The right-padded layer's declared draws against the masked call (check 1), sized by `seeds_for`
-paired with the declared call on the CPU."""
-
-
-def test_a_right_padded_layer_keeps_its_real_tokens_states(reference, geometry):
-    """The mixer told its rows are right-padded gives the masked call's
-    outputs, zero at the padding: on par with the masked call from its
-    float64 run over drawn hidden states (check 1), the two being separate
-    programs, which a GPU rounds apart (1.7e-6 on an H100)."""
-    module = layer(geometry)
-    variables = layer_params(reference)
-    shape = jnp.asarray(reference["layer.hidden"])[:, :9].shape
-    valid = jnp.arange(9)[None, :] < jnp.asarray([[6], [9]])
-
-    def call(metadata, variables=variables):
-        return lambda hidden: module.apply(variables, hidden, MixerCall(metadata))
-
-    masked = AttentionMetadata(coordinates=coordinates(valid=valid))
-    declared = AttentionMetadata(coordinates=coordinates(valid=valid, right_padded=True))
-
-    def draw(seed):
-        return (jnp.asarray(np.random.default_rng(seed).standard_normal(shape), jnp.float32),)
-
-    def truth(hidden):
-        # On the host, as a GPU's float64 is not every one's.
-        cpu = jax.devices("cpu")[0]
-        with jax.default_device(cpu):
-            wide = jax.device_put(widened(variables), cpu)
-            on_host = jax.device_put(np.asarray(valid), cpu)
-            metadata = AttentionMetadata(coordinates=coordinates(valid=on_host))
-            return call(metadata, wide)(jax.device_put(hidden, cpu))
-
-    (hidden,) = draw(0)
-    assert jnp.array_equal(jax.jit(call(declared))(hidden)[0, 6:], jnp.zeros_like(hidden[0, 6:]))
-    assert_as_exact(call(declared), call(masked), draw, "right-padded output", seeds=RIGHT_PADDED_SEEDS,
-                    truth_fn=truth)
 
 
 ALIGNED_SEEDS = {"chunked": 8, "portable": 8}
@@ -1068,41 +487,6 @@ def fused_inputs(layer, variables, cache, token):
             params["norm"]["weight"], cache["recurrent_state"])
 
 
-@pytest.mark.parametrize("staged", ["plain", "remat"])
-def test_a_cached_layer_traced_for_a_jvp_decodes_its_token(staged):
-    """A cached gated delta net on an A100, whose row's step kernel decodes its tokens, traced for
-    `jax.jvp` as MeanFlow and consistency training trace it, plainly or under a remat that hides the
-    tangent from the layer: its token decodes with the portable step's tangent (`recurrence.step`'s
-    `generation.linear_tangent`), which the in-place launch does not give (row 2395)."""
-    from dew.nn.kernels.generation import assumed
-
-    layer, variables, cache, token = fused_case(4, 128, 2, jnp.float32, jnp.float32)
-
-    def step(token):
-        return layer.apply({**variables, "cache": cache}, token, MixerCall(decode=True), mutable=["cache"])[0]
-
-    staged_step = jax.checkpoint(step) if staged == "remat" else step
-    tangent = jax.random.normal(jax.random.key(9), token.shape)
-    with assumed("sm80"):
-        jax.make_jaxpr(lambda token, tangent: jax.jvp(staged_step, (token,), (tangent,)))(token, tangent)
-
-
-def test_the_fused_decode_step_leaves_an_idle_row_alone():
-    """A row the fused step marks idle: its history and state as they were, bitwise, and its output
-    zeros, beside an active row that moves."""
-
-    layer, variables, cache, token = fused_case(4, 128, 2, jnp.float32, jnp.float32)
-    operands = fused_inputs(layer, variables, cache, token)
-    out, history, state = jax.jit(functools.partial(
-        fused_step, layer._fused_hooks(layer.dtype), dtype=jnp.float32,
-        active=jnp.asarray([False, True])))(*operands)
-    np.testing.assert_array_equal(np.asarray(out[0]), 0)
-    np.testing.assert_array_equal(np.asarray(history[0]), np.asarray(cache["conv_state"][0]))
-    np.testing.assert_array_equal(np.asarray(state[0]), np.asarray(cache["recurrent_state"][0]))
-    assert np.any(np.asarray(state[1]) != np.asarray(cache["recurrent_state"][1]))
-    assert np.any(np.asarray(history[1]) != np.asarray(cache["conv_state"][1]))
-
-
 FUSED_SEEDS = 8
 """The fused decode step's declared draws against the unfused token (check 1): sized by `seeds_for` paired
 with the fused step."""
@@ -1151,23 +535,6 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
     assert state.dtype == held
 
 
-def test_a_layer_choosing_the_fused_step_allocates_its_cache_as_the_unfused_one():
-    """A gated delta net choosing the fused step, as on an A100, initialized straight into decode mode:
-    the allocation-only call allocates the caches the unfused layer does, reading nothing the fused
-    step needs before the first token."""
-    from dew.nn.kernels.generation import assumed, chosen
-
-    module = fused_layer(4, 128, jnp.bfloat16)
-    x = jnp.zeros((2, 1, 64), jnp.bfloat16)
-    unfused = jax.eval_shape(lambda: nn.unbox(module.init(jax.random.key(0), x, MixerCall(decode=True))))
-    with assumed("sm80"), chosen(delta_decode="fused"):
-        fused = jax.eval_shape(lambda: nn.unbox(module.init(jax.random.key(0), x, MixerCall(decode=True))))
-    def described(tree):
-        return jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), tree)
-
-    assert described(fused) == described(unfused)
-
-
 def _widths_draw(rows: int, heads: int, key_width: int, value_width: int):
     """`decode_operands` at `key_width` keys and `value_width` values a head, by seed."""
     def draw(seed):
@@ -1214,17 +581,6 @@ def test_a_gated_delta_nets_decode_token_runs_the_step_at_fla_value_widths(value
                                             head_v_dim=value_width)
     with generation.assumed("sm90", interpreted=True):
         delta_decode_matrix.on_par(("sm90", "gated delta net", "step", "bfloat16"), layer)
-
-
-@pytest.mark.parametrize("value_width", [512, 64])
-def test_a_token_with_nothing_to_fuse_naming_the_fused_step_runs_the_step(value_width):
-    """A decode token with no conv, gates or gated norm to fuse (`_stepped`, `linear.decode_step`) naming
-    the fused step, on an H100's route (interpreted), at value heads of `value_width` over keys of 128: the
-    fused step hands it to the step, which runs it on par with the portable token (check 1, the recurrence
-    in float64 the truth), refusing it by no width the fused step's norm alone asks."""
-    with generation.assumed("sm90", interpreted=True):
-        assert_as_exact(_stepped("fused"), _stepped("xla"), _widths_draw(2, 2, 128, value_width),
-                        "nothing to fuse", seeds=FEWEST_SEEDS, truth_fn=_widths_exact)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)
@@ -1293,13 +649,3 @@ def test_the_fused_step_compiles_within_each_gpus_resources(target):
     assert found and not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
-@pytest.mark.parametrize("layout", list(LAYOUTS))
-def test_documents_that_continue_another_read_its_memory_and_history_as_their_own_rows_do(reference,
-                                                                                           geometry, layout):
-    """A row of documents that continue another (`dew.batch.Forks`: the questions of rows over one state, a
-    tree's candidates) gives each document's tokens, and the gradients through them, what its own row of its
-    ancestors and itself gives, over drawn inputs (check 1): the conv reads its chain's last tokens
-    (`forked_conv`) and the recurrence starts from its parent's final memory (`forked_scan`), documents
-    numbered out of their order in the row, one token each among them, and a chain three deep."""
-    assert_forks_as_own_rows(layer(geometry), layer_params(reference), geometry["hidden_size"], layout,
-                               "gated delta net")

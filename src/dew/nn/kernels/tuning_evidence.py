@@ -14,7 +14,7 @@ import numpy as np
 from jax.extend import core as jax_core
 
 from dew import _cache, _facts
-from dew.algebra.terms import opaque, parameter_key
+from dew.algebra.terms import equation_configs, opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report
@@ -55,11 +55,16 @@ def fingerprint(closed) -> str:
         update("inputs", *((bound(var), str(var.aval)) for var in (*jaxpr.constvars, *jaxpr.invars)))
         for equation in jaxpr.eqns:
             context = equation.ctx
+            # The configuration an equation evaluates and lowers under (a key's bits' construction): its
+            # XLA metadata and the eqn-context configs' values, read by name (`equation_configs`); the fields
+            # JAX 0.12.0 named (the compute type, threefry, the layout mode, size-one mesh axes), no others.
+            named = equation_configs(context)
             update(equation.primitive.name, tuple(atom(value) for value in equation.invars),
                    tuple((bound(var), str(var.aval)) for var in equation.outvars),
-                   # The configuration an equation evaluates and lowers under (a key's bits' construction).
-                   read((context.compute_type, context.threefry_partitionable, context.xla_metadata)),
-                   read((str(context.cur_layout_mode), context.remove_size_one_mesh_axis)))
+                   read((named["compute_on_context_manager"], named["jax_threefry_partitionable"],
+                         context.xla_metadata)),
+                   read((str(named["layout_tracing_mode"]),
+                         named["jax_remove_size_one_mesh_axis_from_type"])))
             for name, parameter in sorted(equation.params.items()):
                 for inner in parameter if isinstance(parameter, (tuple, list)) else (parameter,):
                     # A Jaxpr carries its own constants on JAX 0.12 (ClosedJaxpr is its alias).
