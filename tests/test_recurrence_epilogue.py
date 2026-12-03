@@ -249,6 +249,10 @@ def epilogue_run(block: int, fused: bool, form: dict | None = None,
         if fused:
             out, _ = template.mosaic_rule(q, k, v, g, beta, tiles=tiles, scale=0.125, normed=norm, gate=z,
                                           weight=weight)
+            if norm.heads > 1:
+                # Each head's totals the launch emitted, the group's norm finished after it.
+                out, totals = out
+                return norms.grouped_finished(norm, out, totals, z, weight, jnp.bfloat16, jnp.float32)
             return out
         out, _ = template.mosaic_rule(q, k, v, g, beta, tiles=tiles, scale=0.125)
         return norms.output_normed(norm, out, z, weight, jnp.bfloat16, jnp.float32)
@@ -256,13 +260,21 @@ def epilogue_run(block: int, fused: bool, form: dict | None = None,
     return output
 
 
-@pytest.mark.parametrize('form', NORM_FORMS.values(), ids=NORM_FORMS)
+LAUNCH_FORMS = {**NORM_FORMS,
+                'gate before norm over both heads, weight rounded': {'gate_first': True, 'rounded': True,
+                                                                     'heads': 2}}
+"""The output launch's norm forms: `NORM_FORMS`, and Mamba-2's over a group of both heads
+(`norms.OutputNorm.heads`, Nemotron-H's `MambaRMSNormGated` groups), whose statistics the launch emits."""
+
+
+@pytest.mark.parametrize('form', LAUNCH_FORMS.values(), ids=LAUNCH_FORMS)
 @pytest.mark.parametrize('block', EPILOGUE_BLOCKS.values(), ids=EPILOGUE_BLOCKS)
 def test_the_output_launchs_norm_is_on_par_with_the_norm_after_it(block, form):
     """The template's rule with the norm in its output launch (`epilogue_run`'s fused), at one value block
     and at two: on par from float64 with the same launches' norm after them (check 1, the float64
     composition the truth), the launch taking the epilogue itself, no route deciding it (train 1461's
-    review), each norm form (`NORM_FORMS`) the launch's row hook (train 1473's)."""
+    review), each norm form (`LAUNCH_FORMS`) the launch's row hook (train 1473's); a group over both heads
+    the launch's emitted totals, the norm finished after it (`norms.grouped_finished`)."""
     fused, apart = (jax.jit(epilogue_run(block, kept, form)) for kept in (True, False))
     assert_as_exact(fused, apart, epilogue_draw, f'the output launch norm at {block} {form}', seeds=8,
                     truth_fn=epilogue_truth(form))
@@ -342,6 +354,24 @@ def test_the_output_launchs_norm_lowers_on_a_hopper(block):
     operands = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in epilogue_draw(0))
     case = KernelCase(f'the epilogue at {block}', lambda: (run, operands))
     found = compile_mosaic_kernels([case], 'sm90')
+    assert not failures(found), failures(found)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param('sm80', marks=lowers('sm80')),
+                                    pytest.param('sm90', marks=lowers('sm90'))])
+def test_an_output_launch_emitting_its_rows_totals_lowers_on_each_gpu(target):
+    """`epilogue_run`'s fused rule with Mamba-2's norm over both heads (`LAUNCH_FORMS`), its output launch
+    emitting each head's totals (`output.Normed.emits`), at two value blocks compiled ahead for an A100 and an
+    H100 (`kernel_compile.compile_mosaic_kernels`, compile-only): every launch lowers within its shared
+    memory and registers, the totals' row landing among its stores."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures
+
+    form = LAUNCH_FORMS['gate before norm over both heads, weight rounded']
+    run = epilogue_run(EPILOGUE_BLOCKS['two value blocks'], fused=True, form=form)
+    operands = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in epilogue_draw(0))
+    found = compile_mosaic_kernels([KernelCase('the emitting epilogue', lambda: (run, operands))], target)
     assert not failures(found), failures(found)
 
 
@@ -452,21 +482,23 @@ MAMBA_FORMS = {'gate after wide': (False, False), 'gate after rounded': (False, 
 """`OutputNorm`'s `(gate_first, rounded)` forms, `MambaRMSNormGated`'s four."""
 
 
+@pytest.mark.parametrize('heads', [1, 2], ids=['a group a head', 'a group over two heads'])
 @pytest.mark.parametrize('form', MAMBA_FORMS.values(), ids=MAMBA_FORMS)
-def test_an_output_norms_form_is_mamba2s_gated_norm_over_a_head(form):
-    """`norms.output_normed` over bf16 rows of two heads of 64 values, each `OutputNorm` form (the gate
-    first or after, the weight wide or the normalized rows rounded first): bit for bit `MambaRMSNormGated`
-    with a group a head (`groups` 2) in the matching form (`gate_after`, `scale_wide`), one arithmetic
-    (`norms.gated_norm_rows`) for the layers' gated norms and the launch's (train 1473's review)."""
+def test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups(form, heads):
+    """`norms.output_normed` over bf16 rows of four heads of 64 values, each `OutputNorm` form (the gate
+    first or after, the weight wide or the normalized rows rounded first), its group a head or two
+    (`OutputNorm.heads`): bit for bit `MambaRMSNormGated` with as many groups (`groups` 4 or 2) in the
+    matching form (`gate_after`, `scale_wide`), one arithmetic (`norms.gated_norm_rows`) for the layers' gated
+    norms and the launch's (train 1473's review)."""
     gate_first, rounded = form
     rng = np.random.default_rng(1473)
-    out, z = (jnp.asarray(rng.standard_normal((2, 3, 2, 64)), jnp.bfloat16) for _ in range(2))
-    weight = jnp.asarray(1 + rng.standard_normal(128) / 8, jnp.float32)
-    norm = norms.OutputNorm(1e-5, 'silu', gate_first=gate_first, rounded=rounded)
-    found = norms.output_normed(norm, out, z, weight.reshape(2, 64), jnp.bfloat16, jnp.float32)
-    layer = MambaRMSNormGated(1e-5, groups=2, gate_after=not gate_first, scale_wide=not rounded)
-    expected = layer.apply({'params': {'weight': weight}}, out.reshape(2, 3, 128), z.reshape(2, 3, 128))
-    np.testing.assert_array_equal(np.asarray(found.reshape(2, 3, 128), np.float32),
+    out, z = (jnp.asarray(rng.standard_normal((2, 3, 4, 64)), jnp.bfloat16) for _ in range(2))
+    weight = jnp.asarray(1 + rng.standard_normal(256) / 8, jnp.float32)
+    norm = norms.OutputNorm(1e-5, 'silu', gate_first=gate_first, rounded=rounded, heads=heads)
+    found = norms.output_normed(norm, out, z, weight.reshape(4, 64), jnp.bfloat16, jnp.float32)
+    layer = MambaRMSNormGated(1e-5, groups=4 // heads, gate_after=not gate_first, scale_wide=not rounded)
+    expected = layer.apply({'params': {'weight': weight}}, out.reshape(2, 3, 256), z.reshape(2, 3, 256))
+    np.testing.assert_array_equal(np.asarray(found.reshape(2, 3, 256), np.float32),
                                   np.asarray(expected, np.float32))
 
 
