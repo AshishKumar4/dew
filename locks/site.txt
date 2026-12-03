@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post7/79b59ed7151e9302/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post8/5b58afd2fcc0d975/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -1402,8 +1402,8 @@ jaraco-functools==4.6.0 \
     # via
     #   -c locks/cpu.txt
     #   cheroot
-jax==0.12.2.post7 \
-    --hash=sha256:8c5de8f6f9bd7a23297ad47597d143b93b9024f1d626b82e63a817d3307df3b8
+jax==0.12.2.post8 \
+    --hash=sha256:a7a6c5eab4780302ad83e26a5c6be7328355a9a32f860b75b26ce334924afc98
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt
