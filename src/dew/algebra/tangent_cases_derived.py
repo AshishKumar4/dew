@@ -32,7 +32,7 @@ from jax import lax
 
 from dew.algebra import _generated
 from dew.algebra.shared_derived import shared_component_21, shared_component_47
-from dew.nn import activations, precision
+from dew.nn import activations
 
 
 def _compensated_sum_0(x1, x2, x3):
@@ -46,11 +46,6 @@ def _compensated_sum_1(x1, x2, x3):
 
 
 def _compensated_sum_2(x1, x2, x3):
-    v4 = precision.compensated_sum(x2, (1, 2))
-    return (v4,)
-
-
-def _compensated_sum_3(x1, x2, x3):
     v4 = lax.reduce_sum_p.bind(x2, axes=(1, 2, 3), out_sharding=None)
     return (v4,)
 
@@ -66,13 +61,6 @@ def _compensated_pair_sum_1(x1, x2, x3, x4, x5):
 
 
 def _compensated_pair_sum_2(x1, x2, x3, x4, x5):
-    p7 = _generated.added_words(x3, x4)
-    v6 = p7[0]
-    v8 = precision.compensated_sum(v6, (1, 2), residual=p7[1])
-    return (v8,)
-
-
-def _compensated_pair_sum_3(x1, x2, x3, x4, x5):
     v7, = shared_component_47(x3, x4, (1, 2, 3))
     return (v7,)
 
@@ -195,11 +183,11 @@ _compensated_pair_sum_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32[3]',) * 4, 'float32[1]')):
         _compensated_pair_sum_1,
     ('accurate', 'sm90', (*('float32[3]',) * 4, 'float32[1]')):
-        _compensated_pair_sum_2,
+        _compensated_pair_sum_1,
     ('default', 'sm90', (*('float32[4]',) * 4, 'float32[1]')):
-        _compensated_pair_sum_3,
+        _compensated_pair_sum_2,
     ('accurate', 'sm90', (*('float32[4]',) * 4, 'float32[1]')):
-        _compensated_pair_sum_3,
+        _compensated_pair_sum_2,
 }, shaped=False)
 
 
@@ -216,11 +204,11 @@ _compensated_sum_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32[3]',) * 2, 'float32[1]')):
         _compensated_sum_1,
     ('accurate', 'sm90', (*('float32[3]',) * 2, 'float32[1]')):
-        _compensated_sum_2,
+        _compensated_sum_1,
     ('default', 'sm90', (*('float32[4]',) * 2, 'float32[1]')):
-        _compensated_sum_3,
+        _compensated_sum_2,
     ('accurate', 'sm90', (*('float32[4]',) * 2, 'float32[1]')):
-        _compensated_sum_3,
+        _compensated_sum_2,
 }, shaped=False)
 
 
