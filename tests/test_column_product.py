@@ -186,3 +186,40 @@ def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weig
     want = _columns(np.asarray(jax.jit(served.apply)(stored, rows), np.float32), SERVED_SPANS)
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
     assert spec.apply(_Reads(SERVED_SPANS)).apply(variables, rows) is None
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_delayed_nvfp4_layers_columns_read_apart_on_a_row_split_mesh_are_its_calls_columns():
+    """Under delayed-scaling NVFP4 on two devices splitting the rows (fsdp, the layer's kernel placed by Dew's
+    layout, so its product maps per shard, `projections.mapped_shards`), a Dense's columns read apart on the
+    recipe's blocks run on each device's rows at its amax history's scale, which the map hands on (row
+    15194: it raised for the missing scale), and are its whole call's columns, bit for bit."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import boxed, placing
+
+    axes = ("embed", "mlp")
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                        low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
+    layer = Dense(384, dtype=jnp.bfloat16, use_bias=False, kernel_axes=axes)
+    rows = jnp.asarray(np.eye(128, dtype=np.float32), jnp.bfloat16)
+    with run_precision(numerics), projection_role("mixer"):
+        variables = layer.init(jax.random.key(0), rows)
+    kernel = np.random.default_rng(15194).integers(-3, 4, size=(128, 384)).astype(np.float32)
+    variables = {NVFP4_HISTORY: jax.tree.map(lambda held: held.at[0].set(24.0), variables[NVFP4_HISTORY]),
+                 "params": {"kernel": jnp.asarray(kernel)}}
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
+    placed = jax.device_put(rows, NamedSharding(mesh, PartitionSpec("fsdp")))
+
+    def apart(variables, rows):
+        def read(module, rows):
+            return column_product(module, rows, ON_BLOCKS)
+        return layer.apply(variables, rows, method=read)
+
+    with (jax.sharding.use_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          boxed({("params", "kernel"): axes}), run_precision(numerics), projection_role("mixer")):
+        got = np.asarray(jax.jit(apart)(variables, placed), np.float32)
+        whole = np.asarray(jax.jit(layer.apply)(variables, placed), np.float32)
+    np.testing.assert_array_equal(got.view(np.uint32), _columns(whole, ON_BLOCKS).view(np.uint32))
