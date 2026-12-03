@@ -112,8 +112,9 @@ def test_a_trim_past_its_ceiling_removes_the_least_used_payloads_to_its_mark_and
         os.utime(version, (now - hours * 3600, now - hours * 3600))
     assert store.get(f"{payload}a/read") == b"x" * 8192  # read now: stamped, its last use now
     size = sum(entry.stat().st_blocks * 512 for entry in os.scandir(store.versions(f"{payload}a/old")))
-    held = file_store.trimmed(tmp_path, records.PAYLOADS, above=10 * size, to=10 * size, used=11 * size)
-    assert held == {"used": 11 * size, "removed": 0, "freed": 0, "left": 11 * size}
+    # At its ceiling, not past it: nothing trimmed.
+    held = file_store.trimmed(tmp_path, records.PAYLOADS, above=10 * size, to=8 * size, used=10 * size)
+    assert held == {"used": 10 * size, "removed": 0, "freed": 0, "left": 10 * size}
     trim = file_store.trimmed(tmp_path, records.PAYLOADS, above=size, to=8 * size, held=3 * 3600,
                               used=10 * size)
     assert trim["removed"] == 2 and trim["left"] == 10 * size - trim["freed"] <= 8 * size, trim
