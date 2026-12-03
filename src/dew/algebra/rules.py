@@ -919,9 +919,12 @@ def _identities() -> tuple[RuleFamily, ...]:
         y.binary("add", x, params)),), (lambda x, y, a: x + y, lambda x, y, a: y + x, _ROWS)),
             RuleFamily("multiplication's commutativity", (birewrite(x.binary("mul", y, params)).to(
                 y.binary("mul", x, params)),), (lambda x, y, a: x * y, lambda x, y, a: y * x, _ROWS)),
-            RuleFamily("a product by one", (rule(
-                eq(y).to(x.binary("mul", one, params)), unit(one), plain(params),
-                eq(shape(y)).to(shape(x))).then(union(y).with_(x)),),
+            RuleFamily("a product by one", (
+                rule(eq(y).to(x.binary("mul", one, params)), unit(one), plain(params),
+                     eq(shape(y)).to(shape(x))).then(union(y).with_(x)),
+                # One broadcast (a unit direction's, `tangents.derivative`'s coefficients).
+                rule(eq(y).to(x.binary("mul", one.shaped("broadcast_in_dim", wide), params)), unit(one),
+                     plain(params), eq(shape(y)).to(shape(x))).then(union(y).with_(x))),
                 (lambda x, y, a: x * 1.0, lambda x, y, a: x, _ROWS)),
             RuleFamily("two float32 negations", (rule(
                 eq(y).to(x.unary("neg", params).unary("neg", params)),
