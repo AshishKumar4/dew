@@ -46,6 +46,7 @@ from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew import _facts
+from dew.algebra import tangents
 from dew.nn.derivatives import (
     Protected,
     bound_span,
@@ -591,15 +592,9 @@ def scalar_power2(x: jax.Array, k: jax.Array) -> jax.Array:
     return x * jnp.exp2(half) * jnp.exp2(k - half)
 
 
-def _exp_jvp(base2: bool, primals, tangents) -> tuple[jax.Array, jax.Array]:
-    """`_exp`'s value and tangent, the value times the direction (times ln 2 where `base2`)."""
-    (x,), (tangent,) = primals, tangents
-    value = _exp(base2, x)
-    return value, value * (math.log(2.0) if base2 else 1.0) * tangent
-
-
 _exp = contracted("test_accurate_exp_holds_every_order")(
-    declared_tangent(Protected(), _exp_value, _exp_jvp, nondiff_argnums=(0,)))
+    tangents.derived(_exp_value, lambda base2: "exp2" if base2 else "exp", nondiff_argnums=(0,)))
+"""`_exp_value`, its derivative the engine's (`dew.algebra.tangent_cases`' `exp` and `exp2`)."""
 
 
 def accurate_exp(x, *, base2: bool = False) -> jax.Array:
@@ -669,19 +664,9 @@ def _series_terms(dtype) -> int:
     return last
 
 
-def _softplus_jvp(primals, tangents) -> tuple[jax.Array, jax.Array]:
-    """`softplus`'s value and tangent: its derivative Dew's one logistic (`activations.logistic`), in at
-    least float32 and rounded once to its input's dtype."""
-    from dew.nn.activations import logistic
-
-    (x,), (tangent,) = primals, tangents
-    work = jnp.asarray(x).astype(at_least_fp32(jnp.asarray(x).dtype))
-    return softplus(x), (logistic(work) * tangent.astype(work.dtype)).astype(tangent.dtype)
-
-
-softplus = contracted("test_softplus_holds_every_order")(
-    declared_tangent(Protected(), softplus_series, _softplus_jvp))
-"""Dew's one softplus (`softplus_series`, its derivative the logistic), which every softplus of `src/dew`
+softplus = contracted("test_softplus_holds_every_order")(tangents.derived(softplus_series, "softplus"))
+"""Dew's one softplus (`softplus_series`, its derivative the engine's, `dew.algebra.tangent_cases`'
+`softplus`), which every softplus of `src/dew`
 calls (tools/lint_slop.py's SLOP030); a kernel's body, which differentiates nothing, calls
 `softplus_series`."""
 

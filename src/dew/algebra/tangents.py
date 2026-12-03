@@ -1,0 +1,155 @@
+"""Derivatives the engine derives (docs/design/algebra.md §1.3): a function's tangent taken from its meaning
+as written (`spec`), never from the implementation that computes its value. JAX differentiates the meaning
+(`jax.jvp`), the forward's own value read wherever that derivative reads the meaning's output
+(`derivative`), and error-aware extraction (§1.5, `dew.algebra.error.choose`) chooses the form the derivative
+runs in, so an accurate value's implementation (an error-free transform, a series, a range-safe split) never
+has its own arithmetic differentiated."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+
+import jax
+import jax.numpy as jnp
+from jax.extend import core as jcore
+
+
+def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> jcore.ClosedJaxpr:
+    """`spec`'s tangent at `primals`' types as one program over `(*primals, *directions, *values)`: JAX's
+    derivative of the meaning (`jax.jvp`), each of its outputs' values an operand of its own (`values`, the
+    forward's), read wherever the derivative reads that output, so a tangent stated through its output (an
+    exponential's, a logistic's, a softmax's) reads the value the forward computed, as accurately as it
+    computed it. Its outputs are the tangents alone."""
+    primals = tuple(primals)
+
+    def jvp(*operands):
+        count = len(primals)
+        return jax.jvp(spec, operands[:count], operands[count:])
+
+    closed = jax.make_jaxpr(jvp)(*primals, *primals)
+    jaxpr = closed.jaxpr
+    count = len(jaxpr.outvars) // 2
+    produced, tangents = jaxpr.outvars[:count], jaxpr.outvars[count:]
+    values = [jcore.Var(atom.aval) for atom in produced]
+    swapped = {atom: value for atom, value in zip(produced, values, strict=True)
+               if isinstance(atom, jcore.Var) and atom not in jaxpr.invars}
+    equations = [equation.replace(invars=[swapped.get(atom, atom) if isinstance(atom, jcore.Var) else atom
+                                          for atom in equation.invars])
+                 for equation in jaxpr.eqns]
+    from dew.nn import programs
+
+    outvars = [swapped.get(atom, atom) if isinstance(atom, jcore.Var) else atom for atom in tangents]
+    body = jaxpr.replace(invars=[*jaxpr.invars, *values], outvars=outvars, eqns=equations,
+                         debug_info=jaxpr.debug_info.with_unknown_names())
+    live = programs.live(body.eqns, body.outvars)
+    return closed.replace(jaxpr=programs.with_equations(body, live))
+
+
+def derived_function(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> Callable:
+    """`derivative`'s program as a function of `(*primals, *directions, *values)`, its tangents its result
+    (one array where `spec` returns one, else their tuple)."""
+    closed = derivative(spec, primals)
+    single = len(closed.jaxpr.outvars) == 1
+
+    def tangent(*operands):
+        found = jax.core.eval_jaxpr(closed.jaxpr, closed.consts, *operands)
+        return found[0] if single else tuple(found)
+
+    return tangent
+
+
+def true_tangent(meaning: Callable, count: int) -> Callable:
+    """A derived tangent's float64 truth over `(*primals, *directions, *values)`: the meaning's own JAX
+    derivative at the primals and directions as given (widened), its values unread."""
+    def truth(*operands):
+        leaves = jax.tree.leaves(jax.jvp(meaning, operands[:count], operands[count:2 * count])[1])
+        return leaves[0] if len(leaves) == 1 else tuple(leaves)
+
+    return truth
+
+
+def drawn(meaning: Callable, draw: Callable, count: int) -> Callable:
+    """A derived tangent's draw over `(*primals, *directions, *values)` from its primals' (`draw`): each
+    direction standard normal at its primal's shape and dtype, each value the meaning's in float64 rounded
+    once to its dtype, as an accurate forward computes it."""
+    import numpy as np
+
+    def drawing(seed: int, operands):
+        primals = tuple(draw(seed, operands[:count]))
+        rng = np.random.default_rng([seed, 1])
+        directions = tuple(np.asarray(rng.standard_normal(np.shape(primal)), np.asarray(primal).dtype)
+                           for primal in primals)
+        with jax.enable_x64(new_val=True):
+            wide = (jnp.asarray(primal).astype(jnp.float64) for primal in primals)
+            values = jax.tree.leaves(meaning(*wide))
+        values = tuple(np.asarray(value).astype(operand.dtype)
+                       for value, operand in zip(values, operands[2 * count:], strict=True))
+        return (*primals, *directions, *values)
+
+    return drawing
+
+
+GENERATED = "dew.algebra.tangent_cases_derived"
+"""The generated module of every derived tangent's forms (`dew.algebra.tangent_cases`'s declarations)."""
+
+TARGET = "sm90"
+"""The target a derived tangent's forms are priced for: a form is chosen first by its error, from the float64
+truth on its draws, which no target changes; the price orders only forms of equal error."""
+
+
+def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "elementwise",
+            nondiff_argnums: Sequence[int] = (), kind=None) -> Callable:
+    """`primal` with the tangent the engine derived for it (`derived_rule`), declared
+    (`dew.nn.derivatives.declared_tangent`) with its rule an `Algebra` span, which the program pass rewrites
+    as any math, and its primal's span `kind` (`Protected` by default: an accurate primal's error-free
+    transforms are kept as written)."""
+    from dew.nn.derivatives import Algebra, Protected, declared_tangent
+
+    return declared_tangent(Protected() if kind is None else kind, primal,
+                            derived_rule(primal, name, layout=layout), nondiff_argnums=nondiff_argnums,
+                            rule_kind=Algebra())
+
+
+def derived_rule(primal: Callable, name: str | Callable[..., str], *,
+                 layout: str = "elementwise") -> Callable:
+    """The tangent rule (`jax.custom_jvp.defjvp`'s, `(*fixed, primals, directions)`) the engine derived
+    for `primal`: `dew.algebra.tangent_cases`' declaration `name` (or `name(*fixed)`, of the values of the
+    primal's static arguments), its value `primal`'s and its tangent the generated form (`GENERATED`) for the
+    run's numerics (`policy`) over its operands broadcast together and laid out in `layout`
+    (`generate.LAYOUTS`: elementwise, flattened; rows, `[rows, last]`), the value its derivative reads the
+    primal's own."""
+    def rule(*arguments):
+        *fixed, primals, directions = arguments
+        value = primal(*fixed, *primals)
+        named = name(*fixed) if callable(name) else name
+        return value, tangent(named, layout, primals, directions, value)
+
+    return rule
+
+
+def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, value):
+    """The derived tangent `name`'s generated form at these primals, directions and forward value, each
+    operand broadcast to their common shape and laid out in `layout`, its result in `value`'s structure and
+    shape."""
+    import importlib
+
+    from dew.algebra import _generated
+
+    values, structure = jax.tree.flatten(value)
+    shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in (*primals, *values)))
+    flat = (-1,) if layout == "elementwise" else (-1, shape[-1] if shape else 1)
+    operands = tuple(jnp.reshape(jnp.broadcast_to(operand, shape), flat)
+                     for operand in (*primals, *directions, *values))
+    forms = _generated.table(importlib.import_module(GENERATED), name)
+    found = _generated.call(forms, operands, policy(), TARGET)
+    leaves = (found,) if forms.single else found
+    return jax.tree.unflatten(structure, [jnp.reshape(leaf, jnp.shape(of))
+                                          for leaf, of in zip(leaves, values, strict=True)])
+
+
+def policy() -> str:
+    """The generated policy the run's numerics name (`generate.POLICIES`): the accurate forms' "accurate",
+    the fast ones' "default"."""
+    from dew.nn.kernels import generation
+
+    return "accurate" if generation.numerics().forms == "accurate" else "default"
