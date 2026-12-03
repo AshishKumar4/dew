@@ -289,15 +289,6 @@ def peft_twin(model):
     return float64_twin(model, build)
 
 
-def next_token_losses(model, ids):
-    """The torch causal LM `model`'s cross entropy at each next token of `ids` in its logits' precision,
-    the per-token losses `LMObjective.token_scores` returns (a `run` of `transformers_arms`)."""
-    import torch
-
-    logits = model(ids, use_cache=False).logits
-    return torch.nn.functional.cross_entropy(logits[:, :-1].transpose(1, 2), ids[:, 1:], reduction="none")
-
-
 def dew_next_token_loss(model, variables, params, ids):
     """A Dew `model`'s mean cross entropy at each next token of `ids` under `params` in place of `variables`'
     own, with its logits: the loss whose gradient a decoder's parity holds against transformers'."""
@@ -367,12 +358,6 @@ def without_config_field(source: Path, directory: Path, *path: str) -> Path:
         del section[path[-1]]
         return config
     return respelled(source, directory, dropped)
-
-
-def fixture_with_meta(path: Path) -> tuple[dict[str, np.ndarray], dict]:
-    """A recorded fixture's arrays and its JSON `meta` record, which it stores as bytes."""
-    arrays = fixture_arrays(path)
-    return arrays, json.loads(arrays.pop("meta").tobytes())
 
 
 def fixture_arrays(path: Path) -> dict[str, np.ndarray]:
@@ -517,15 +502,6 @@ def posterior_of(moments) -> tuple[jax.Array, jax.Array]:
 
     mean, log_variance = posterior_moments(moments)
     return mean, jnp.exp(0.5 * log_variance)
-
-
-def recorded_gradients(part, precision: str, inputs, names) -> np.ndarray:
-    """A source's recorded gradients at `precision` (`fp32`, `fp64`), raveled in one order: its
-    `inputs`' (`{precision}.grad_<input>`) then its parameters' (`{precision}.grad_param.<name>`),
-    each read through `part`."""
-    leaves = [part(f"{precision}.grad_{name}") for name in inputs]
-    leaves += [part(f"{precision}.grad_param.{name}") for name in names]
-    return np.concatenate([np.ravel(leaf) for leaf in leaves])
 
 
 def scaled_gap(actual, expected) -> float:

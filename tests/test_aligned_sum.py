@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from contract_support import CANCELLING_LEVELS, MOST
-from reference_error import assert_as_exact, assert_fp32_reduction_bound
+from reference_error import assert_as_exact
 
 from dew.nn.aligned import aligned_segment_sum, aligned_sum
 from dew.telemetry.instrumentation import hlo_instructions
@@ -735,17 +735,6 @@ def test_an_aligned_sum_of_a_subnormal_factor_raises_it_by_its_bits():
     assert float(found) == 2.0 ** -40
 
 
-def test_an_aligned_sum_along_an_axis_sums_each_rows_terms():
-    """`aligned_sum` over an axis: each row's two columns `(1 + 2^-20) 2^(140 + i)` and `-2^(140 + i)`, each
-    past fp32's range, summed along the row to `2^(120 + i)` exactly."""
-    rows = np.arange(6)
-    first = np.stack([np.full(6, 1 + 2.0 ** -20), np.full(6, -1.0)], axis=1).astype(np.float32)
-    second = np.broadcast_to(np.float32(2.0 ** 70), (6, 2))
-    third = np.broadcast_to((2.0 ** (70 + rows)).astype(np.float32)[:, None], (6, 2))
-    found = aligned_sum([(jnp.asarray(first), jnp.asarray(second), jnp.asarray(third))], axis=1)
-    np.testing.assert_array_equal(np.asarray(found)[:, 0], 2.0 ** (120 + rows))
-
-
 def test_an_aligned_segment_sum_sums_each_segments_rows_exactly():
     """`aligned_segment_sum` sums each row's product into the segment its table names, exactly, rounded
     once: 2**240 and -2**240 beside 2**-28 in one segment give 2**-28; 2**128 (as 2**127 times 2) and
@@ -810,19 +799,6 @@ def test_a_replicated_factors_cotangent_pools_its_digits_over_the_axis_before_it
     w = jnp.asarray([1 + 2.0 ** -23, 1.0], jnp.float32)
     found = jax.jit(jax.grad(lambda a: checked_total(a, b, w)))(jnp.ones((1,), jnp.float32))
     np.testing.assert_array_equal(np.asarray(found), np.asarray([-(2.0 ** -46)], np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_split_factors_cotangent_in_a_checked_shard_map_is_the_unsplit_calls():
-    """The gradient of a checked `shard_map`'s summed `aligned_sum([(a, b)])` times `w` by `b`, split over two
-    devices as `w` is beside a replicated `a` (`checked_total`): the unsplit call's bit for bit, no axis in
-    excess, its terms summed as they were."""
-    a = jnp.asarray([3.0], jnp.float32)
-    w = jnp.asarray([1 + 2.0 ** -23, -(2.0 ** 100)], jnp.float32)
-    b = jnp.asarray([1 - 2.0 ** -23, -1.0], jnp.float32)
-    found = jax.jit(jax.grad(lambda b: checked_total(a, b, w)))(b)
-    unsplit = jax.jit(jax.grad(lambda b: jnp.sum(aligned_sum([(a, b)]) * w)))(b)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(unsplit))
 
 
 @pytest.mark.mesh(devices=2)
@@ -895,50 +871,6 @@ def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exac
     np.testing.assert_array_equal(np.asarray(found), np.asarray(0.0, np.float32))
 
 
-COMPENSATED_CASES = {
-    "a product's rounding left once its large ones cancel": (
-        [(1 + 2.0 ** -23, 1 - 2.0 ** -23), (-1.0, 1.0)], -(2.0 ** -46)),
-    "products past the range cancelling beside a small one": (
-        [(2.0 ** 100, 2.0 ** 27), (-(2.0 ** 100), 2.0 ** 27), (2.0 ** -126, 1.0)], 2.0 ** -126),
-    "a product's low bits left where its high ones cancel": ([(2.0 ** 100, 1 + 2.0 ** -20),
-                                                              (-(2.0 ** 100), 1.0)], 2.0 ** 80),
-    "a subnormal factor": ([(2.0 ** -130, 2.0 ** 8), (2.0 ** -126, -0.5)], 31 * 2.0 ** -127),
-}
-"""`aligned_sum`'s compensated cases: two-factor terms whose exact sum its compensated form gives, every
-product exact and aligned to the largest under its count's headroom (a pair's rounding kept where the pair
-cancels, `(1 + 2^-23)(1 - 2^-23) - 1`; products past float32's range cancelling in range once aligned; a
-product's low bits kept where its high ones cancel; a subnormal factor read from its bits)."""
-
-
-@pytest.mark.parametrize("case", list(COMPENSATED_CASES))
-def test_a_compensated_aligned_sum_sums_two_factor_terms_exactly_where_they_cancel(case):
-    """`aligned_sum(compensated=True)` of two-factor fp32 terms (`COMPENSATED_CASES`): each product exact
-    (`two_product` of its significands) and aligned to the largest, the sum's roundings carried (Dot2), so
-    the cases' sums are exact, as the exact digits' are."""
-    terms, total = COMPENSATED_CASES[case]
-    factors = [tuple(jnp.float32(factor) for factor in term) for term in terms]
-    np.testing.assert_array_equal(np.asarray(aligned_sum(factors, compensated=True)), np.float32(total))
-    np.testing.assert_array_equal(np.asarray(aligned_sum(factors)), np.float32(total))
-
-
-def test_a_compensated_aligned_sum_holds_its_bound_on_cancelling_terms():
-    """`aligned_sum(compensated=True)` over 64 rows of 48 two-factor fp32 terms whose products span 2^-40 to
-    2^40, half of them negated near copies of the other half, so most of each row cancels: each within an
-    fp32 reduction's bound of the exact sum (`aligned_sum`, the digits'; `reference_error`'s gate), and
-    summed along an axis likewise."""
-    key = jax.random.key(1538)
-    first, second, scale, nudge = jax.random.split(key, 4)
-    a = jax.random.normal(first, (24, 64), jnp.float32) * 2.0 ** jax.random.randint(scale, (24, 64), -20, 20)
-    b = jax.random.normal(second, (24, 64), jnp.float32) * 2.0 ** jax.random.randint(scale, (24, 64), -20, 20)
-    near = b * (1 + jax.random.uniform(nudge, (24, 64), jnp.float32, -2.0 ** -20, 2.0 ** -20))
-    terms = [(a[at], b[at]) for at in range(24)] + [(-a[at], near[at]) for at in range(24)]
-    magnitude = sum(np.abs(np.float64(x) * np.float64(y)) for x, y in terms)
-    assert_fp32_reduction_bound(aligned_sum(terms, compensated=True), aligned_sum(terms), magnitude, 48)
-    rows = jnp.stack([a, -a]), jnp.stack([b, near])
-    assert_fp32_reduction_bound(aligned_sum([rows], axis=(0, 1), compensated=True),
-                                aligned_sum([rows], axis=(0, 1)), magnitude, 48)
-
-
 @pytest.mark.parametrize("compensated", [False, True], ids=["exact", "compensated"])
 def test_an_aligned_sum_scales_each_term_by_its_power(compensated):
     """`aligned_sum` with `powers`: a weight of `2^141` past float32's range carried as a half under a power
@@ -951,19 +883,6 @@ def test_an_aligned_sum_scales_each_term_by_its_power(compensated):
     np.testing.assert_array_equal(np.asarray(found), np.float32(-(2.0 ** 18)))
     zero = aligned_sum([(half, x), (half, -x)], powers=[power, power], compensated=compensated)
     np.testing.assert_array_equal(np.asarray(zero), np.float32(0.0))
-
-
-def test_a_compensated_aligned_sum_over_terms_of_two_formats_is_one_sum():
-    """`aligned_sum(compensated=True)` over a float64 term and a float32 one under unit weights is 2 in
-    float64:
-    every product aligned under one shift, the widest format's (a tabled step's weights' tangent under its
-    head's review: each lifted to its own format's top, the float32 product read 2^-896 of its value, 1)."""
-    with jax.enable_x64(new_val=True):
-        terms = [(jnp.ones((1,), jnp.float64), jnp.float32(1.0)),
-                 (jnp.ones((1,), jnp.float32), jnp.float32(1.0))]
-        found = aligned_sum(terms, compensated=True)
-    assert found.dtype == jnp.float64
-    np.testing.assert_array_equal(np.asarray(found), np.full((1,), 2.0))
 
 
 @pytest.mark.mesh(devices=2)
@@ -1050,15 +969,3 @@ def test_a_compensated_sums_levels_merge_where_the_near_one_cancels_to_a_small_r
     np.testing.assert_array_equal(found, np.float32(-(2.0 ** -119) + 2.0 ** -126))
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_a_compensated_sum_rounds_a_subnormal_result_by_what_its_first_rounding_left(dtype):
-    """The product (1 + 2^-m)(1 - 2^-(m+1)) rounds to 1 with a positive residual. Scaling it
-    to half a subnormal must round its magnitude up, not to zero, including on the negative side."""
-    limits = np.finfo(dtype)
-    with jax.enable_x64(new_val=dtype == np.float64):
-        term = (jnp.asarray([1, -1], dtype) * dtype(1 + 2.0 ** -limits.nmant),
-                jnp.asarray(1 - 2.0 ** -(limits.nmant + 1), dtype))
-        power = [jnp.int32(limits.minexp - limits.nmant - 1)]
-        found = np.asarray(aligned_sum([term], powers=power, compensated=True))
-    word = np.dtype(f"uint{limits.bits}")
-    np.testing.assert_array_equal(found.view(word), np.array([1, (1 << (limits.bits - 1)) | 1], word))

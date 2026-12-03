@@ -45,12 +45,6 @@ def test_a_forked_walk_is_the_same_whatever_its_documents_bound(hooks):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected), strict=True)
 
 
-ENTERING_READOUTS = [FORMED[9], FORMED[10], FORMED[11]]
-"""The readouts a document's entering memory reaches at its first token: RWKV6's, a decay a key dimension
-read before its update with its own write weighed (`Hooks.reads` 'before', `Hooks.own_weight`), the delta
-rule's read before its update, and a write gate's own write weighed in a readout after it."""
-
-
 @pytest.mark.check1_shards(seeds=8, per_task=1)
 @pytest.mark.parametrize('hooks', [FORMED[10]], ids=str)
 def test_a_forked_read_before_through_the_template_is_as_exact_as_each_document_alone(hooks):

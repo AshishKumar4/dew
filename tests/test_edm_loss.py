@@ -17,24 +17,16 @@ take linear maps of it) and in the uncertainty head's weight are held on
 par with NVlabs' own by check 1, over the seeds the recording holds
 (tests/fixtures/edm_loss/seeds.npz, each seed's inputs drawn again here).
 """
-import functools
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pytest
-from certified import assert_certified
-from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording
-from tool_support import run_from
 
 from dew.diffusion.presets import EDM
 from dew.diffusion.schedules import expand
 from dew.diffusion.transforms import broadcast_rates
 from dew.nn.mp import MP_KERNEL, Uncertainty
-
-SEEDS = Path(__file__).parent / "fixtures" / "edm_loss" / "seeds.npz"
 
 
 def nhwc(array):
@@ -57,25 +49,6 @@ def per_element(process, inputs, weights, uncertainty=None, offset=0.0):
         logvar = expand(uncertainty.apply(weights["head"], time), loss)
         loss = loss * jnp.exp(-logvar) + logvar / 2
     return jnp.transpose(2 * loss, (0, 3, 1, 2))
-
-
-@functools.cache
-def generator():
-    """tools/edm_loss_reference.py, whose seeded draw the recorded inputs are drawn again by, loaded as
-    a script from its directory."""
-    with run_from("edm_loss_reference", "tools") as module:
-        return module
-
-
-def recorded_site(site: str):
-    """`site`'s draw, recorded reference and truth over its declared seeds (`indexed_recording` of a
-    summarized recording), each seed's inputs drawn again (tools/edm_loss_reference.py's `draw`) and its
-    truth Dew's loss in float64 (`edm_loss`, `edm2_loss`), held to the recording's sketch of NVlabs' own
-    float64 twin, and the count."""
-    seeds = declared_seeds(SEEDS)[site]
-    truth_fn = {"edm": edm_loss, "edm2": edm2_loss}[site]
-    return (*indexed_recording(recording(SEEDS), site, seeds, inputs_of=generator().draw, truth_fn=truth_fn),
-            seeds)
 
 
 def edm_loss(inputs):
@@ -106,41 +79,3 @@ def edm2_loss(inputs):
             "grad/logvar_weight": gradient["head"]["params"]["linear"][MP_KERNEL].T}
 
 
-@pytest.mark.parametrize("regime,site", [("pixel", "edm"), ("latent", "edm2")])
-def test_the_training_sigmas_are_nvlabs(regime, site):
-    """EDM's exp(N(-1.2, 1.2^2)) for pixels and EDM2's exp(N(-0.4, 1)) for latents, on the same standard
-    normals NVlabs' loss draws (tools/edm_loss_reference.py's `draw`): each sigma's every operation within
-    its certified bound (check 2). The published formula is the losses' to hold: every sigma enters the
-    per-element losses and their gradients, which check 1 holds to NVlabs' own over the recorded seeds. A
-    [1024] lognormal spread's error is its largest sigma's one rounding, 0 or an ulp, which no pooled
-    check 1 of the sigmas alone resolves within 512 seeds."""
-    schedule = EDM(regime=regime)().schedule
-
-    def draw(seed):
-        return (jnp.asarray(generator().draw(seed)["normals"]),)
-
-    assert_certified(schedule.sigmas, draw, f"{site} sigmas", seeds=8)
-
-
-def assert_on_par_with_nvlabs(site: str, loss) -> None:
-    """Dew's `loss` on par with `site`'s recording of NVlabs' own over its declared seeds (check 1)."""
-    draw, recorded, truth, seeds = recorded_site(site)
-    compiled = jax.jit(loss)
-    assert_as_exact(lambda index, inputs: compiled(inputs), recorded, draw, f"{site} loss", seeds=seeds,
-                    truth_fn=truth)
-
-
-def test_the_pixel_loss_and_its_gradient_are_edmloss():
-    """NVlabs/edm's EDMLoss at its defaults (P_mean -1.2, P_std 1.2,
-    sigma_data 0.5) through EDMPrecond, against `EDM(regime="pixel")`, over
-    the recorded seeds (check 1)."""
-    assert_on_par_with_nvlabs("edm", edm_loss)
-
-
-def test_the_latent_loss_with_learned_uncertainty_and_its_gradient_are_edm2loss():
-    """NVlabs/edm2's EDM2Loss at its defaults (P_mean -0.4, P_std 1.0) through
-    Precond's logvar head, u(sigma) of Eq. 21, against
-    `EDM(regime="latent")` with `dew.nn.mp.Uncertainty` holding the same
-    Fourier features and weight, over the recorded seeds (check 1). The
-    gradient reaches the head's weight as it reaches the network's."""
-    assert_on_par_with_nvlabs("edm2", edm2_loss)

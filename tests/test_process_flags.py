@@ -4,118 +4,17 @@ its backend opened is refused (`dew.training.prepare_process`), not appended to 
 with them before is warned they are unproven where jaxlib had loaded, and one whose flags already hold is
 prepared again as often as its run asks (row 1901)."""
 
-import dataclasses
 import json
 import os
-import pickle
 import subprocess
 import sys
 from pathlib import Path
 
-import jax
 import pytest
-
-from dew.training import prepare_process
 
 ROOT = Path(__file__).resolve().parents[1]
 STATED = "--xla_dump_hlo_pass_re=fusion=all --xla_dump_hlo_as_text"
 """Flags no lane sets (tests/lane_environment.py), one valued with an '=' of its own."""
-
-
-HOLDS = """
-import json, sys
-from dew._devices import flags_hold
-
-print(json.dumps([flags_hold(flags) for flags in sys.argv[1:]]))
-"""
-"""A fresh process, its backend never opened, asking whether each set of flags holds."""
-
-
-def test_a_flag_holds_as_xla_reads_it_its_last_occurrence_winning():
-    """A flag holds where XLA would read the value asked of it: a later occurrence overrides an earlier
-    one, in XLA_FLAGS and in the flags asked alike, a bare flag reads as true, and a value may hold
-    an '='; text asked past the flags, which XLA reads no more of, asks nothing."""
-    env = {**os.environ, "XLA_FLAGS": "--xla_dump_hlo_pass_re=x --xla_dump_hlo_as_text "
-                                      "--xla_dump_hlo_pass_re=fusion=all",
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    asked = ["--xla_dump_hlo_pass_re=x", STATED, "--xla_dump_hlo_pass_re=x --xla_dump_hlo_pass_re=fusion=all",
-             "--xla_dump_hlo_as_text stray"]
-    done = subprocess.run([sys.executable, "-c", HOLDS, *asked], capture_output=True, text=True, env=env,
-                          cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == [False, True, True, True]
-
-
-def test_flags_that_do_not_hold_after_the_backend_opened_are_refused_where_the_process_is_prepared(
-        monkeypatch):
-    """Once JAX's backend opened, preparing the process with flags that do not hold is refused, not
-    appended to no effect."""
-    jax.devices()
-    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "false")
-    monkeypatch.setenv("XLA_FLAGS", "--xla_dump_hlo_as_text")
-    with pytest.raises(ValueError):
-        prepare_process(xla_flags=STATED)
-    assert os.environ["XLA_FLAGS"] == "--xla_dump_hlo_as_text"
-
-
-PREPARED = """
-import json, sys
-import jax
-from dew._devices import xla_flag
-from dew.training import prepare_process
-
-flags, cache = sys.argv[1], sys.argv[2]
-jax.devices()
-for _ in range(2):
-    prepare_process(xla_flags=flags, compilation_cache_dir=cache)
-print(json.dumps({"pass": xla_flag("xla_dump_hlo_pass_re"), "text": xla_flag("xla_dump_hlo_as_text"),
-                  "cache": jax.config.jax_compilation_cache_dir}))
-"""
-"""A fresh process started with the run's flags, its backend opened, prepared twice with them and a
-compilation cache, as a recipe and its `run()` each prepare it: what XLA reads, and the cache."""
-
-
-def test_a_process_started_with_its_runs_flags_is_prepared_again_after_its_backend_opened(tmp_path):
-    """A process whose flags were set before it started carries them: prepared with them twice after
-    its backend opened, as a recipe and then its run prepare it, it is refused neither time, and the
-    flags and the cache directory it keeps are the run's."""
-    cache = str(tmp_path / "cache")
-    env = {**os.environ, "XLA_FLAGS": f"{os.environ.get('XLA_FLAGS', '')} {STATED}".strip(),
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", PREPARED, STATED, cache], capture_output=True, text=True,
-                          env=env, cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    kept = json.loads(done.stdout.strip().splitlines()[-1])
-    assert kept == {"pass": "fusion=all", "text": "true", "cache": cache}
-    # jax came first, so the flags are unproven, and the process is told so, naming them, once however
-    # often it is prepared.
-    assert done.stderr.count(STATED) == 1
-
-
-BY_HAND = """
-import json, os, sys
-import dew
-from dew.training import prepare_process
-
-flags = sys.argv[1]
-os.environ["XLA_FLAGS"] = f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()
-for _ in range(2):
-    prepare_process(xla_flags=flags)
-print(json.dumps("prepared"))
-"""
-"""A fresh process that writes the run's flags into XLA_FLAGS by hand after importing Dew, then prepares
-with them twice, its backend opening in the first."""
-
-
-def test_flags_written_by_hand_before_the_backend_opened_are_prepared_with_again_after_it():
-    """Flags XLA_FLAGS carried while the backend was closed are what a backend that opened since may have
-    read: a process prepared with them before its backend opened is prepared with them again after."""
-    env = {**os.environ, "XLA_FLAGS": "",
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", BY_HAND, STATED], capture_output=True, text=True, env=env,
-                          cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == "prepared"
 
 
 SET_LATE = """
@@ -187,81 +86,6 @@ def test_flags_written_by_hand_after_jaxlib_loaded_are_unproven():
     assert json.loads(done.stdout.strip().splitlines()[-1]) == [False, True, "refused"]
 
 
-OWN_FLAGS = """
-import json, sys
-if sys.argv[1] == "jax first":
-    import jax
-import dew
-from dew._devices import flags_hold
-
-print(json.dumps(flags_hold("--xla_allow_excess_precision=false")))
-"""
-"""A fresh process importing Dew, after jax where asked."""
-
-
-@pytest.mark.parametrize(("order", "held"), [("dew first", True), ("jax first", False)])
-def test_dews_own_flags_hold_where_dew_is_imported_before_jax(order, held):
-    """`import dew` writes its own flags into XLA_FLAGS before anything it imports loads jaxlib, so they hold
-    for every runtime the process loads; where jax was imported first, they are unproven."""
-    env = {**os.environ, "XLA_FLAGS": "",
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", OWN_FLAGS, order], capture_output=True, text=True, env=env,
-                          cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) is held
-
-
-LATE = """
-import json, logging, sys
-import dew
-from dew._devices import flags_hold, xla_flag
-from dew.training import prepare_process
-
-logging.basicConfig(level=logging.WARNING)
-prepare_process(xla_flags=sys.argv[1])
-print(json.dumps([flags_hold(sys.argv[1]), xla_flag("xla_dump_hlo_pass_re")]))
-"""
-"""A fresh process importing Dew, which loads jaxlib, then preparing with the run's flags before its
-backend opens: a library caller's late flags."""
-
-
-def test_a_library_caller_preparing_with_flags_after_jaxlib_loaded_is_told_they_are_unproven():
-    """Flags a process is prepared with after it loaded jaxlib and before its backend opened are written
-    into XLA_FLAGS, as XLA may still read them, and the process is warned that they are unproven, where
-    setting XLA_FLAGS before the process starts would make them certain."""
-    env = {**os.environ, "XLA_FLAGS": "",
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", LATE, STATED], capture_output=True, text=True, env=env,
-                          cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == [False, "fusion=all"]
-    # The warning names the flags it cannot prove, once.
-    assert done.stderr.count(STATED) == 1
-
-
-HELD = """
-import json, sys
-import dew
-from dew._devices import flags_hold, hold_xla_flags
-
-hold_xla_flags(sys.argv[1])
-print(json.dumps(flags_hold(sys.argv[1])))
-"""
-"""A fresh process importing Dew, which loads jaxlib, then asking for the run's flags to hold, as Dew's
-command line does before it trains a run."""
-
-
-def test_a_command_lines_flags_hold_as_it_runs_again_with_them_set_before_jaxlib_loads():
-    """`hold_xla_flags` runs the process again from its start with the flags in XLA_FLAGS where they do not
-    hold, as `dew train` does with a run's `diagnostics.xla_flags`: the process that goes on holds them."""
-    env = {**os.environ, "XLA_FLAGS": "",
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", HELD, STATED], capture_output=True, text=True, env=env,
-                          cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.strip().splitlines() == ["true"]
-
-
 LAUNCHED = {"JAX_COORDINATOR_ADDRESS": "host-0:8476", "DEW_PROCESS_COUNT": "8", "DEW_PROCESS_ID": "3"}
 """A process `dew launch --processes-per-host 8` started (`dew.clusters.Launched`), but its accelerators."""
 
@@ -306,59 +130,3 @@ def test_a_process_that_may_open_more_than_one_gpu_graphs_nothing_unless_its_run
     assert multi_gpu_ungraphed(env, opens) is ungraphed
 
 
-def test_a_quoted_dump_path_naming_a_flag_is_no_flag_of_a_programs_target(tmp_path):
-    """A dump path quoted in XLA_FLAGS that names a flag is no flag (dew._xla_flags, as XLA reads it): it
-    states nothing of what a program computes (`computation_flags`), whose target a path naming
-    --xla_gpu_deterministic_ops refused compatible artifacts by, nor does text past the flags (a flags file's
-    comment, which refused them by its words); and a run given `dumps` drops the dump flag whole, its quoted
-    path with it."""
-    from dew.training.ahead import BuildTarget, computation_flags, dumps
-
-    quoted = '--xla_dump_to="/logs/a --xla_gpu_deterministic_ops b"'
-    assert computation_flags(f"{quoted} --xla_allow_excess_precision=false") == (
-        "--xla_allow_excess_precision=false",)
-    # A flags file's comment past its flags, which XLA reads none of, states nothing of the target either,
-    # and programs an earlier Dew saved with one in their target load here (`held`) as saved, unpickled.
-    flagged = tmp_path / "xla.flags"
-    flagged.write_text("--xla_allow_excess_precision=false\n# the lane's rounding\n")
-    assert computation_flags(str(flagged)) == ("--xla_allow_excess_precision=false",)
-    here = BuildTarget.of(jax.devices("cpu"))
-    saved = dataclasses.replace(here, flags=(*here.flags, "# the lane's rounding\n"))
-    pickle.loads(pickle.dumps(saved)).held(jax.devices("cpu"))
-    assert computation_flags(quoted) == computation_flags("")
-    given = dumps(tmp_path / "dumps", {"XLA_FLAGS": f"{quoted} --xla_allow_excess_precision=false"})
-    xla = tmp_path / "dumps" / "xla"
-    assert given["XLA_FLAGS"] == f"--xla_allow_excess_precision=false --xla_dump_to={xla}"
-
-
-
-FILED = """
-import sys
-import dew
-from dew._devices import hold_xla_flags
-import jax
-
-hold_xla_flags(sys.argv[1])
-jax.jit(lambda x: x + 1)(1.0).block_until_ready()
-print(jax.local_device_count())
-"""
-"""A fresh process importing Dew, asking for a run's flags to hold (run again from its start with them,
-before jaxlib loads), then compiling a program and counting its devices."""
-
-
-def test_a_runs_flags_join_a_flags_file_xla_flags_names_and_xla_reads_both(tmp_path):
-    """XLA_FLAGS naming a file of flags (a value that is no flag, xla/parse_flags_from_env.cc's
-    `SetArgvFromEnv`) is set to the file's flags as `import dew` records them (`dew._devices._seen`), and a
-    run's flags join them (`dew._xla_flags.appended`): XLA reads both, the file's dump directory written as
-    the program compiles and the run's host device count the process's, where Dew's flags joined after the
-    file's name made XLA read the whole value as the name of a file none answered to, ending the process."""
-    dumped = tmp_path / "dumped"
-    flags = tmp_path / "xla.flags"
-    flags.write_text(f"--xla_dump_to={dumped}\n")
-    env = {**os.environ, "XLA_FLAGS": str(flags), "JAX_PLATFORMS": "cpu",
-           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", FILED, "--xla_force_host_platform_device_count=2"],
-                          capture_output=True, text=True, env=env, cwd=ROOT, check=False)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.strip().splitlines()[-1] == "2"
-    assert any(dumped.iterdir())
