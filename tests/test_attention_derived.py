@@ -139,7 +139,7 @@ def test_an_undifferentiated_fold_takes_its_tiles_maxima_once_a_row_to_the_same_
     tile = (ROWS, TILE)
     made = {out: equation for equation in program.eqns for out in equation.outvars}
     maxima = [equation for equation in program.eqns if equation.primitive is jax.lax.reduce_max_p
-              and tuple(equation.invars[0].aval.shape) == tile]
+              and getattr(equation.invars[0].aval, "shape", None) == tile]
     assert maxima
     for equation in maxima:
         producer = made.get(equation.invars[0])
