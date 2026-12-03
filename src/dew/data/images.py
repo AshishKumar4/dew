@@ -164,31 +164,6 @@ class MinSide:
         return min(np.shape(element[self.field])[-3:-1]) >= self.size
 
 
-@dataclasses.dataclass(frozen=True)
-class MaxAspect:
-    """Whether the pixels in `field` are at most `ratio` times as long as wide."""
-
-    ratio: float
-    field: str = "image"
-    reason = "too_elongated"
-
-    def __call__(self, element: Batch) -> bool:
-        shorter, longer = sorted(np.shape(element[self.field])[-3:-1])
-        return longer <= self.ratio * shorter
-
-
-@dataclasses.dataclass(frozen=True)
-class NotFlat:
-    """Whether the pixels in `field` hold more than one value."""
-
-    field: str = "image"
-    reason = "flat"
-
-    def __call__(self, element: Batch) -> bool:
-        pixels = np.asarray(element[self.field])
-        return bool(pixels.min() != pixels.max())
-
-
 _INTERPOLATIONS = {"area": "INTER_AREA", "bilinear": "INTER_LINEAR", "bicubic": "INTER_CUBIC",
                    "nearest": "INTER_NEAREST", "lanczos": "INTER_LANCZOS4"}
 type Interpolation = Literal["area", "bilinear", "bicubic", "nearest", "lanczos"]

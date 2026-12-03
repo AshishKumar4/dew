@@ -33,11 +33,13 @@ accumulator only where the epilogue's VJP reads it.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Sequence
+import types
+from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -47,14 +49,10 @@ from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
+from dew import _cache
+from dew._facts import Held
 from dew.algebra import bits
-from dew.nn.derivatives import (
-    KernelGlue,
-    contracted,
-    declared_derivative,
-    declared_tangent,
-    with_gradients_formed,
-)
+from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
@@ -100,13 +98,12 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
-from dew.nn.precision import accumulated, at_least_fp32, exact_products, stated_algorithm, twice_scaled
+from dew.nn.precision import accumulated, at_least_fp32, stated_algorithm, twice_scaled
 from dew.nn.programs import read_by
-from dew.nn.sharding import explicit_spec, varying_like
+from dew.nn.sharding import varying_like
 
 if TYPE_CHECKING:
     from . import grouped_quantized
-    from .templates import base
     from .templates.gemm import tiling
 
 
@@ -245,6 +242,64 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                    kind=KernelGlue(), nested=not any(named), primal=primal))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside)
+
+
+_EPILOGUE_CAPABLE: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
+
+
+def _no_change(acc):
+    """The epilogue `epilogue_capable` asks a launch to take: its accumulator as it is."""
+    return acc
+
+
+def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct, *,
+                     out_dtype, precision: PrecisionLike = None, epilogue: Hook | None = None) -> bool:
+    """Whether the launch `gemm(rows, matrix)` takes on the call's target accepts `epilogue` (`matrix` one
+    `[depth, width]`; by default an epilogue of Dew's own, `_no_change`): False where XLA's program runs it
+    or a kernel the call names (`generation.chosen`) refuses the product or its hooked call
+    (`selection.KernelRefused`: CUTLASS takes no epilogue; a named kernel refusing the product's types), where
+    a layer runs its product and its own epilogue apart. Read reporting nothing (`generation.routes`'
+    `alone`): the rows, the matrix and the epilogue's side values eval_shape's arguments (arrays or
+    `ShapeDtypeStruct`s, unplaced as a whole launch reads them), so the hook is called at its call's own
+    signature alone. Credited by the GROUPED_MATMUL route the call records, the one product an epilogue of no
+    GEMM of its own makes (a bias's). Decided once a key of the operands' and sides' abstract values (shape,
+    dtype, weak type, placement), the sides' axes, the output's dtype, the precision and the context a kernel
+    is chosen in, where the hook's function is a module's own, closure-free (`_held_hook`); probed afresh
+    otherwise, so no captured value or user's equality is held."""
+    from dew.algebra.fusion import DECISIONS_HELD, choice_context
+
+    hook = Hook(_no_change, ()) if epilogue is None else epilogue
+
+    def made() -> bool:
+        def hooked(rows, matrix, hook):
+            return gemm(rows, matrix, epilogue=hook, out_dtype=out_dtype, precision=precision)
+
+        with generation.routes(alone=True) as found:
+            try:
+                jax.eval_shape(hooked, rows, matrix, hook)
+            except selection.KernelRefused:
+                return False
+        return any(route.choice == generation.Choice.GROUPED_MATMUL and route.kernel != 'xla'
+                   for route in found)
+
+    def abstract(value):
+        if isinstance(value, jax.ShapeDtypeStruct):
+            return value.shape, value.dtype, value.weak_type, value.sharding
+        return jax.typeof(value)
+
+    if not _held_hook(hook.fn):
+        return made()
+    # The hook's structure holds its function and its sides' axes (static), its leaves the side values.
+    sides, structure = jax.tree.flatten(hook)
+    key = (abstract(rows), abstract(matrix), structure, tuple(map(abstract, sides)), jnp.dtype(out_dtype),
+           str(precision), choice_context())
+    return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
+
+
+def _held_hook(fn) -> bool:
+    """Whether `epilogue_capable` may hold its decision on `fn` by its identity: a function of a module's
+    own, closing over nothing (no captured tracer or value outlives the call, no user's `__eq__` is read)."""
+    return isinstance(fn, types.FunctionType) and not fn.__closure__
 
 
 def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | None:
@@ -511,286 +566,6 @@ def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int], *,
     return out.reshape(*batches, rows, out.shape[-1])
 
 
-SYRK_ROW = 'ledger 11941'
-
-
-@dataclasses.dataclass(frozen=True)
-class SyrkCase:
-    """A symmetric Gram or polynomial product as `SYRK` reads it: operand/output dtypes, bound `Template`
-    call, and trace flags (`no_x64`, `no_auto`, `precision_ok`)."""
-
-    dtype: jnp.dtype
-    out_dtype: jnp.dtype
-    call: base.Call
-    no_x64: bool = True
-    no_auto: bool = True
-    precision_ok: bool = True
-    measured: bool = False
-
-SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
-    selection.Kernel('mosaic', (
-        selection.Requirement(
-            'dtype', lambda case: case.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)),
-            lambda case: f"a symmetric product of {case.dtype} operands, where Mosaic SYRK takes 16-bit "
-            "real operands (complex or wider keeps XLA's dot)", SYRK_ROW),
-        selection.Requirement(
-            'out_dtype',
-            lambda case: jnp.issubdtype(case.out_dtype, jnp.floating) and case.out_dtype.itemsize in (2, 4),
-            lambda case: f"a symmetric product storing {case.out_dtype}, where Mosaic SYRK stores 16-bit or "
-            "32-bit floats alone", SYRK_ROW),
-        selection.Requirement(
-            'precision', lambda case: case.no_x64 and case.precision_ok,
-            "float64 mode or an explicit non-matching dot algorithm keeps XLA's dot", SYRK_ROW),
-        selection.Requirement(
-            'sharding', lambda case: case.no_auto,
-            "automatic mesh axes keep XLA's dot outside per-shard launch", SYRK_ROW),
-        selection.Requirement(
-            'measured', lambda case: case.measured, "no receipt has Mosaic SYRK beat XLA's batched dot at "
-            "this product's generation, dtype and shape class (`syrk.measured`: M-NG-45 and M-NG-5 admit "
-            "whole-tile bf16 Grams and polynomials on sm80 and sm90)", SYRK_ROW, kind='measured'),
-        selection.Requirement(
-            'launch', lambda case: case.call.eligible('mosaic'),
-            "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
-    selection.Kernel('xla', (), generic=True)))
-"""Symmetric Gram/polynomial selector (`symmetric_gram`, `symmetric_polynomial`), its own choice (`syrk`, row
-12485): Mosaic SYRK once measured or when chosen by name (`generation.chosen(syrk='mosaic')`), else XLA;
-naming the grouped products' kernel (`grouped_matmul`) leaves Muon's products alone."""
-
-
-def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: bool, conjugate: bool,
-                   precision: PrecisionLike, out_dtype) -> jax.Array:
-    """Portable XLA Gram (`x @ x^H` / `x^H @ x` / `x @ x^T` / `x^T @ x`) or symmetric polynomial
-    `c0 * I + c1 * a + c2 * (a @ a)`. Polynomials accumulate in `at_least_fp32` and round once to
-    `out_dtype`, matching native SYRK (row 12025; bit-equal for fp32/complex64). Narrow batched outputs
-    chunk the fp32 square over the batch axis so widening keeps peak temporary memory within the narrow
-    batch (Muon's grouped Newton-Schulz, `test_plan.py`)."""
-    out_dtype = jnp.dtype(out_dtype)
-    last = operand.ndim - 1
-    batch = tuple(range(operand.ndim - 2))
-    wide = at_least_fp32(operand.dtype)
-    if poly is None:
-        axis = last - 1 if transpose else last
-        gram_dims = (((axis,), (axis,)), (batch, batch))
-        held = operand.conj() if (conjugate and jnp.iscomplexobj(operand)) else operand
-        left, right = (held, operand) if transpose else (operand, held)
-        if out_dtype == operand.dtype:
-            return jax.lax.dot_general(left, right, gram_dims, precision=precision)
-        return jax.lax.dot_general(left, right, gram_dims, precision=precision,
-                                   preferred_element_type=wide).astype(out_dtype)
-    c = poly if poly.dtype == wide else poly.astype(wide)
-    side = operand.shape[-1]
-
-    def _poly_whole(block: jax.Array) -> jax.Array:
-        b_last = block.ndim - 1
-        b_batch = tuple(range(block.ndim - 2))
-        sq_dims = (((b_last,), (b_last - 1,)), (b_batch, b_batch))
-        sq = (jax.lax.dot_general(block, block, sq_dims, precision=precision)
-              if block.dtype == wide
-              else jax.lax.dot_general(block, block, sq_dims, precision=precision,
-                                       preferred_element_type=wide))
-        eye = jnp.eye(side, dtype=wide)
-        op_wide = block if block.dtype == wide else block.astype(wide)
-        summed = c[0] * eye + c[1] * op_wide + c[2] * sq
-        return summed if out_dtype == wide else summed.astype(out_dtype)
-
-    def _poly_rows(block: jax.Array) -> jax.Array:
-        b_last = block.ndim - 1
-        b_row = b_last - 1
-        b_batch = tuple(range(block.ndim - 2))
-        sq_dims = (((b_last,), (b_row,)), (b_batch, b_batch))
-        rows = max(1, side * out_dtype.itemsize // (2 * wide.itemsize))
-        b_placed = explicit_spec(block)
-        row_sharded = b_placed is not None and b_row < len(b_placed.spec) and b_placed.spec[b_row] is not None
-        if out_dtype.itemsize >= wide.itemsize or rows >= side or row_sharded:
-            return _poly_whole(block)
-        parts = []
-        for start in range(0, side, rows):
-            stop = min(start + rows, side)
-            strip = jax.lax.slice_in_dim(block, start, stop, axis=b_row)
-            sq = jax.lax.dot_general(strip, block, sq_dims, precision=precision, preferred_element_type=wide)
-            eye = (jnp.arange(start, stop)[:, None] == jnp.arange(side)[None, :]).astype(wide)
-            summed = c[0] * eye + c[1] * strip.astype(wide) + c[2] * sq
-            parts.append(summed.astype(out_dtype))
-        return jnp.concatenate(parts, axis=b_row)
-
-    count = int(np.prod(operand.shape[:-2], dtype=np.int64)) if batch else 1
-    placed = explicit_spec(operand)
-    batch_sharded = placed is not None and any(entry is not None for entry in placed.spec[:len(batch)])
-    if out_dtype.itemsize < wide.itemsize and count > 1 and not batch_sharded:
-        batch_size = max(1, count * out_dtype.itemsize // (2 * wide.itemsize))
-        step_fn = _poly_rows if batch_size == 1 else _poly_whole
-        return jax.lax.map(
-            step_fn, operand.reshape(count, side, side),
-            batch_size=None if batch_size == 1 else batch_size,
-        ).reshape(operand.shape)
-    return _poly_rows(operand)
-
-
-def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpose: bool,
-                 precision: PrecisionLike, out_dtype, interpret_on_cpu: bool, symmetric: bool = True) -> bool:
-    """Run `SYRK` kernel selection once without emitting jaxpr equations, resolving committed operand
-    placement first so CUDA-committed inputs under `default_device(cpu)` see their device (row 12026); a
-    polynomial's (its `coeffs`) admitted unnamed only where its caller states its operand `symmetric`, a
-    Gram always; whole where its launch reads the operand and the coefficients whole (`launched_whole`,
-    train 1407's review)."""
-    has_poly = coeffs is not None
-    from .templates import base
-    from .templates.gemm import syrk as syrk_mod
-
-    out_dtype = jnp.dtype(out_dtype)
-    *batches, d0, d1 = operand.shape
-    count = int(np.prod(batches, dtype=np.int64))
-    op_dtype = jnp.dtype(operand.dtype)
-    flat = jax.ShapeDtypeStruct((count, d0, d1), op_dtype)
-    poly_spec = jax.ShapeDtypeStruct((3,), at_least_fp32(op_dtype)) if has_poly else None
-    launched = (operand,) if coeffs is None else (operand, coeffs)
-    with xla_products.committed_context(launched), xla_products.interpreted_context(interpret_on_cpu):
-        interpreting = xla_products.interpreted(interpret_on_cpu)
-        call = base.call((syrk_mod.MOSAIC_SYRK,), flat, poly_spec, transpose=transpose,
-                         out_dtype=out_dtype.name, interpret=interpreting)
-        admitted = (not interpreting and symmetric
-                    and syrk_mod.measured(generation.gpu_target(), flat.shape, op_dtype, transpose=transpose,
-                                          out_dtype=out_dtype, polynomial=has_poly))
-        case = SyrkCase(op_dtype, out_dtype, call, no_x64=not jax.config.jax_enable_x64,
-                        no_auto=launched_whole(*launched),
-                        precision_ok=exact_products(precision, op_dtype),
-                        measured=admitted)
-        return selection.select(SYRK, case).kernel == 'mosaic'
-
-
-def _syrk_run(x: jax.Array, coeffs: jax.Array | None, *, transpose: bool, conjugate: bool,
-              precision: PrecisionLike, out_dtype, interpret_on_cpu: bool) -> jax.Array:
-    """Execute certified `MosaicSyrk` on GPU/TPU or interpreted on CPU, with XLA fallback elsewhere."""
-    out_dtype = jnp.dtype(out_dtype)
-
-    def portable(operand, poly):
-        return _syrk_portable(operand, poly, transpose=transpose, conjugate=conjugate,
-                              precision=precision, out_dtype=out_dtype)
-
-    def kernel(operand, poly, *, interpret: bool):
-        from .templates.gemm import syrk as syrk_mod
-
-        *batches, d0, d1 = operand.shape
-        m = d1 if transpose else d0
-        count = int(np.prod(batches, dtype=np.int64))
-        flat = operand.reshape(count, d0, d1)
-        with xla_products.interpreted_context(interpret):
-            out = syrk_mod.MOSAIC_SYRK(flat, poly, transpose=transpose, out_dtype=out_dtype.name,
-                                       interpret=interpret)
-            return out.reshape(*batches, m, m)
-
-    with xla_products.interpreted_context(interpret_on_cpu):
-        if coeffs is None:
-            return xla_products.dispatched(lambda a, *, interpret: kernel(a, None, interpret=interpret),
-                                           lambda a: portable(a, None), interpret_on_cpu, x)
-        return xla_products.dispatched(kernel, portable, interpret_on_cpu, x, coeffs)
-
-
-def _symmetric_gram_value(x: jax.Array, transpose: bool, conjugate: bool, precision: PrecisionLike,
-                          out_dtype, interpret_on_cpu: bool) -> jax.Array:
-    return _syrk_run(x, None, transpose=transpose, conjugate=conjugate, precision=precision,
-                     out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
-
-
-def _symmetric_gram_fwd(x: jax.Array, transpose: bool, conjugate: bool, precision: PrecisionLike,
-                        out_dtype, interpret_on_cpu: bool):
-    out = _symmetric_gram_value(jax.lax.stop_gradient(x), transpose, conjugate, precision, out_dtype,
-                                interpret_on_cpu)
-    return out, (x,)
-
-def _symmetric_gram_bwd(transpose: bool, conjugate: bool, precision: PrecisionLike, out_dtype,
-                        interpret_on_cpu: bool, saved, dy):
-    del out_dtype, interpret_on_cpu
-    (x,) = saved
-    last, batch = x.ndim - 1, tuple(range(x.ndim - 2))
-    wide = at_least_fp32(x.dtype)
-    dyw, xw = dy.astype(wide), x.astype(wide)
-    hermitian = conjugate and jnp.iscomplexobj(xw)
-    held = xw.conj() if hermitian else xw
-    dyt = jnp.swapaxes(dyw, -1, -2)
-    if hermitian:
-        dyt = dyt.conj()
-    dims = (((last,), (last - 1,)), (batch, batch))
-    dx = (jax.lax.dot_general(held, dyw, dims, precision=precision)
-          + jax.lax.dot_general(held, dyt, dims, precision=precision) if transpose
-          else jax.lax.dot_general(dyw, held, dims, precision=precision)
-          + jax.lax.dot_general(dyt, held, dims, precision=precision))
-    return (dx.astype(x.dtype),)
-
-
-_symmetric_gram_vjp = contracted("test_a_symmetric_gram_and_polynomial_hold_every_reverse_order")(
-    declared_derivative(KernelGlue(), _symmetric_gram_value, _symmetric_gram_fwd, _symmetric_gram_bwd,
-                        nondiff_argnums=(1, 2, 3, 4, 5)))
-
-
-def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = True,
-                   precision: PrecisionLike = None, out_dtype=None,
-                   interpret_on_cpu: bool = False) -> jax.Array:
-    """Symmetric/Hermitian Gram product `x @ x^H` (`transpose=False`, `[..., m, k] -> [..., m, m]`) or
-    `x^H @ x` (`transpose=True`, `[..., k, m] -> [..., m, m]`): upper-triangle Mosaic SYRK + mirror when
-    selected on real 16-bit inputs, else XLA at `precision` (rows 11941, 11981)."""
-    if x.ndim < 2:
-        raise ValueError(f"symmetric_gram expects at least 2D input, got {x.shape}")
-    out = x.dtype if out_dtype is None else jnp.dtype(out_dtype)
-    if not _syrk_select(x, transpose=transpose, precision=precision, out_dtype=out,
-                        interpret_on_cpu=interpret_on_cpu):
-        return _syrk_portable(x, None, transpose=transpose, conjugate=conjugate, precision=precision,
-                              out_dtype=out)
-    return _symmetric_gram_vjp(x, transpose, conjugate, precision, out, interpret_on_cpu)
-
-
-def _symmetric_poly_value(a: jax.Array, coeffs: jax.Array, precision: PrecisionLike, out_dtype,
-                          interpret_on_cpu: bool) -> jax.Array:
-    return _syrk_run(a, coeffs, transpose=False, conjugate=False, precision=precision,
-                     out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
-
-
-def _symmetric_poly_fwd(a: jax.Array, coeffs: jax.Array, precision: PrecisionLike, out_dtype,
-                        interpret_on_cpu: bool):
-    out = _symmetric_poly_value(jax.lax.stop_gradient(a), jax.lax.stop_gradient(coeffs), precision,
-                                out_dtype, interpret_on_cpu)
-    return out, (a, coeffs)
-
-def _symmetric_poly_bwd(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool, saved, dy):
-    del out_dtype, interpret_on_cpu
-    a, coeffs = saved
-    last, batch = a.ndim - 1, tuple(range(a.ndim - 2))
-    wide = at_least_fp32(a.dtype)
-    aw, dpw, cw = a.astype(wide), dy.astype(wide), coeffs.astype(wide)
-    dims = (((last,), (last - 1,)), (batch, batch))
-    sq = jax.lax.dot_general(aw, aw, dims, precision=precision)
-    dc0 = jnp.sum(jnp.diagonal(dpw, axis1=-2, axis2=-1))
-    dc1 = jnp.sum(dpw * aw)
-    dc2 = jnp.sum(dpw * sq)
-    at = jnp.swapaxes(aw, -1, -2)
-    da = cw[1] * dpw + cw[2] * (jax.lax.dot_general(dpw, at, dims, precision=precision)
-                                + jax.lax.dot_general(at, dpw, dims, precision=precision))
-    return da.astype(a.dtype), jnp.stack([dc0, dc1, dc2]).astype(coeffs.dtype)
-
-
-_symmetric_poly_vjp = contracted("test_a_symmetric_gram_and_polynomial_hold_every_reverse_order")(
-    declared_derivative(KernelGlue(), _symmetric_poly_value, _symmetric_poly_fwd, _symmetric_poly_bwd,
-                        nondiff_argnums=(2, 3, 4)))
-
-
-def symmetric_polynomial(a: jax.Array, coeffs, *, precision: PrecisionLike = None, out_dtype=None,
-                         interpret_on_cpu: bool = False, symmetric: bool = False) -> jax.Array:
-    """Symmetric matrix polynomial `c0 * I + c1 * a + c2 * (a @ a)` for square `[..., m, m]` and 3-element
-    `coeffs` `(c0, c1, c2)`. Both the portable XLA path and the reverse-mode pullback differentiate
-    `c0 * I + c1 * a + c2 * (a @ a)` at `precision`; the native Mosaic SYRK launch assumes symmetric real
-    16-bit `a == a^T` so `a @ a^T == a @ a` and upper-triangle mirror stores match `a` (rows 11941,
-    11981). `symmetric`: the caller states `a == a^T` (a Gram's, Newton-Schulz's), which the launch's
-    unnamed admission needs (`syrk.measured`); unstated, only a call naming the kernel takes it."""
-    if a.ndim < 2 or a.shape[-2] != a.shape[-1]:
-        raise ValueError(f"symmetric_polynomial expects square [..., m, m], got {a.shape}")
-    out = a.dtype if out_dtype is None else jnp.dtype(out_dtype)
-    c = jnp.asarray(coeffs).reshape(3)
-    if not _syrk_select(a, c, transpose=False, precision=precision, out_dtype=out,
-                        interpret_on_cpu=interpret_on_cpu, symmetric=symmetric):
-        return _syrk_portable(a, c, transpose=False, conjugate=False, precision=precision, out_dtype=out)
-    return _symmetric_poly_vjp(a, c.astype(at_least_fp32(a.dtype)), precision, out, interpret_on_cpu)
-
-
 @dataclasses.dataclass(eq=False)
 class WordPackedCase:
     """Facts deciding whether a word-packed matrix's product (`ternary_weight_product`) runs the
@@ -949,7 +724,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None) -> jax.Array:
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows')."""
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
     dense = group_sizes is None
@@ -1002,7 +777,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         direct = not interpret and not generation.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():
             return launch()
-        if callable(launch):
+        if launch is not None:  # a launch weighed unbuilt, or the whole call's (`XLA`), its tables kept
             return _portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)
         if tabled:
             # No launch reads the rows where they lie (an fp32 call's, which only Mosaic GPU's gathering
@@ -1053,16 +828,15 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1))))
         return accumulated(product, rows, columns, group_sizes, preferred_element_type=wide).astype(out_dtype)
 
-    def portable(lhs, rhs, group_sizes, prologue_arrays, tables):
-        return _portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=False)
+    portable = functools.partial(_portable, direct_bf16=False)
     from .templates.gemm import batched
 
     call = batched.batched_gemm_t(
-        lambda *a: xla_products.dispatched(kernel, portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, pa, px, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, px,
-                                                    out_dtype=out_dtype, precision=precision,
-                                                    interpret_on_cpu=interpret_on_cpu),
-        portable, dense=dense, prologue_axes=prologue_axes, interpret_on_cpu=interpret_on_cpu)
+        lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
+        lambda lf, rf, s, pa, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
+                                                     out_dtype=out_dtype, precision=precision,
+                                                     interpret_on_cpu=interpret_on_cpu),
+        portable, dense=dense, interpret_on_cpu=interpret_on_cpu, prologue=(prologue, prologue_axes))
     return _differentiable_gemm_t(call, portable, lhs, rhs, group_sizes, prologue_arrays, tables)
 
 
@@ -1341,13 +1115,18 @@ class ScaledCase:
 
     tile: tiling.Tiles | None
     product: Blockwise | None = None
+    hook_handoff: bool = False
 
     @property
     def cell(self) -> tuple[str, Blockwise | None]:
         return generation.device_generation(), self.product
 
 
-STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (selection.Requirement(
+_WHOLE_HOOK = selection.Requirement[ScaledCase]('hook domain', lambda case: not case.hook_handoff,
+                                    "the dense epilogue needs rows or columns outside this fragment",
+                                    'ledger 15063', kind='handoff')
+
+STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Requirement(
     'planned', lambda case: case.tile is not None, "the template plans no step-scaled tile here: an FP8 "
     "product on warpgroup MMA, its matrix K-major, a step 128 deep, its column scales each a column's or a "
     "multiple of its tile's columns", BLOCKWISE_ROW),))
@@ -1420,11 +1199,11 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     if dense and group_sizes.shape != (1,):
         raise ValueError(f"a dense blockwise product is one group's, not {group_sizes.shape[0]}")
     # A column scale covers each column, or whole weight blocks of them, which a column tile falls within.
-    tile = (_planned(launch, launch.bind(*_abstract(lhs, kernel), sizes_spec, out_dtype=stored,
-                                         trans_rhs=True, interpret=interpret, exact_sums=True,
-                                         scales=_abstract(row_scales, column_scales), hooks=hooks,
-                                         dense=dense, epilogue_operands=_abstract(*sides)))
-            if per == 1 or per % SCALE_DEPTH == 0 else None)
+    bound = (launch.bind(*_abstract(lhs, kernel), sizes_spec, out_dtype=stored, trans_rhs=True,
+                         interpret=interpret, exact_sums=True, scales=_abstract(row_scales, column_scales),
+                         hooks=hooks, dense=dense, epilogue_operands=_abstract(*sides))
+             if per == 1 or per % SCALE_DEPTH == 0 else None)
+    tile = _planned(launch, bound) if bound is not None else None
 
     def portable(lhs, kernel, sizes, row_scales, column_scales):
         # Each product of two FP8 values is exact in bfloat16's range and in fp32.
@@ -1446,7 +1225,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     # scales read whole, no epilogue's several outputs nor one matrix.
     product = None if several or dense else Blockwise.of(lhs, kernel, group_sizes, row_scales, column_scales,
                                                          per)
-    if selection.select(BLOCKWISE_FP8, ScaledCase(tile, product)).kernel == 'mosaic':
+    if selection.select(BLOCKWISE_FP8, _scaled_case(launch, tile, product, bound)).kernel == 'mosaic':
         assert tile is not None, "the selector names the template where it plans a tile"
         return xla_products.dispatched(mosaic, portable_finished, interpret, lhs, kernel, group_sizes,
                                        row_scales, column_scales, *sides)
@@ -1511,6 +1290,11 @@ def _abstract(*arrays) -> tuple:
     return tuple(jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays)
 
 
+def _scaled_case(launch, tile, product, bound):
+    handoff = tile is None and bound is not None and launch.lacks_hook_span(bound, generation.gpu_target())
+    return ScaledCase(tile, product, handoff)
+
+
 def _planned(launch, bound) -> tiling.Tiles | None:
     """The tile `launch` plans for the call it is `bound` to on the target (its derived tile, its allocations
     its kernel's), None where it takes none."""
@@ -1551,7 +1335,7 @@ def _block_scaled_op(choice: generation.Choice, product: str) -> selection.Op[Sc
     requirement no receipt has met yet; else the decoded operands' product in XLA. `product` names the
     format in its refusal."""
     return selection.Op(choice, (
-        selection.Kernel('mosaic', (
+        selection.Kernel('mosaic', (_WHOLE_HOOK,
             selection.Requirement(
                 'planned', lambda case: case.tile is not None,
                 f"the template plans no block-scaled tile here: {product} on a family whose products take "
@@ -1619,10 +1403,11 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows_dim, cols_dim)), spec.dtype)
 
     scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
-    tile = None if scales_spec is None else _planned(launch, launch.bind(
+    bound = None if scales_spec is None else launch.bind(
         *_abstract(lhs.codes, matrices.codes), sizes_spec, (), _abstract(*sides), None, None,
         *_abstract(*tables), out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
-        hooks=hooks, dense=dense))
+        hooks=hooks, dense=dense)
+    tile = _planned(launch, bound) if bound is not None else None
 
     def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
@@ -1656,7 +1441,7 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    if selection.select(op, ScaledCase(tile)).kernel != 'mosaic':
+    if selection.select(op, _scaled_case(launch, tile, None, bound)).kernel != 'mosaic':
         return portable(*operands)
     assert tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
@@ -1704,8 +1489,11 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
                                           for vector in sides[len(tiles):]]
         return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
 
+    from .templates.gemm.quantized import QuantizedRows
+    emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles))
+            if isinstance(finish, QuantizedRows) else scaled)
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
-    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=scaled,
+    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
                          sides=(*tiles, *vectors), side_axes=side_axes,
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
                          dense=dense)
@@ -1763,8 +1551,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                scatter, joined, beside, chained)
         if (counts is not None and prologue is None and paired is None and scatter is None and not several
                 and not chained and _parts_launched(*_gemm_call(
-                    lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (), epilogue,
-                    epilogue_arrays, epilogue_axes, dtypes, several=False, transpose_rhs=transpose_rhs,
+                    # A user's epilogue runs on the last part alone, handed its whole output there where
+                    # no fragment computes it (`grouped_matmul._output_launch`): the parts launch as the
+                    # product's own.
+                    lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (),
+                    *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)),
+                    dtypes, several=False, transpose_rhs=transpose_rhs,
                     interpret=interpret, precision=precision, dense=dense, paired=None, first=first,
                     gather=gather, scatter=None, summed_as=summed_as), whole=whole)):
             def part(left, right, finite, epilogue, epilogue_arrays, epilogue_axes, dtypes):
@@ -1825,12 +1617,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
         lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, ri, s, pa, px, ea, ex, *, dense: _gemm(
-            lf, ri, s, prologue, pa, px, epilogue, ea, ex, dtypes, several=several,
+        lambda lf, ri, s, pa, ea, *, dense: _gemm(
+            lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
             dense=dense, summed_as=summed_as, selected=selected),
-        portable, dense=dense, prologue_axes=prologue_axes, epilogue_axes=epilogue_axes,
-        interpret_on_cpu=interpret_on_cpu)
+        portable, dense=dense, interpret_on_cpu=interpret_on_cpu,
+        hooks=(prologue, prologue_axes, epilogue, epilogue_axes), named=selected is not None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 joined, beside, chained)
 
@@ -1940,9 +1732,9 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # in the product's order, no scatter table among its operands, though its cotangent is the scattered
     # one's, read back through it.
     accs = tuple(varying_like(each, *operands) for each in accs)
-
     def epilogued(*args):
-        # Each row's side values, whose transpose sums a groups axis's cotangents over each group's rows.
+        # Each row's side values, whose transpose sums a groups axis's cotangents over each group's rows; the
+        # hook differentiated by JAX at its own signature (a bias's wide sum its own rule's, inside it).
         return kept(*args[:count], *rows(args[count:]))
 
     outs, pull = jax.vjp(epilogued, *accs, *epilogue_arrays)
@@ -2132,8 +1924,16 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     return None if _one_launch(reached, None, rows.dtype, None, options, whole=whole) is None else forward
 
 
-def _kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arrays, prologue_axes, compute,
-                     work, plain: dict):
+def _kernel_gradient(*args, **kwargs):
+    """`_made_kernel_gradient` within one kernel call's making (`tuning.one_call`): its preview of the
+    launch its prologue keeps and the launch it emits read one binding of the hook (row 15067)."""
+    from dew.nn.kernels import tuning
+
+    return tuning.one_call(_made_kernel_gradient)(*args, **kwargs)
+
+
+def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arrays, prologue_axes,
+                          compute, work, plain: dict):
     """A matrix's kernel gradient from its accumulator's cotangent `d_product`: the rows multiplied as the
     forward multiplied them (through the prologue, fused, where the cotangent is in `compute`'s dtype and the
     launch the plain kernel gradient runs on takes the prologue, `_prologue_keeps_launch`; the forward's
@@ -2278,17 +2078,19 @@ def _prologued(prologue, prologue_jvp):
 
 def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None):
     """The cotangents of `lhs` and the prologue's side operands from the multiplied operand's: through
-    the VJP of `prologue(...)` rounded to `compute` (default `lhs.dtype`). A row past the routed ones
-    multiplied nothing, so its cotangent is zero, and its inputs are taken at the first row's, a routed
-    one's where any is, so that a derivative its own inputs leave undefined (`rsqrt` of an empty row's zero
-    mean square) reaches no gradient the routed rows share."""
+    the VJP of `prologue(...)` rounded to `compute`. Only product rows past the routed rows have zero
+    cotangent. A whole prologue can read *inputs* past that boundary from routed outputs. Only a
+    row-independent VJP may substitute the first active row for an unused row whose derivative is
+    undefined (for example a normalization at zero)."""
+    from .templates.gemm.locality import independent_pullback
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
     routed = _routed(group_sizes, lhs.shape[0])
     nonempty = jnp.sum(group_sizes) > 0
+    independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
     def kept(array, axis):
         # An axis of no rows (a call of none, row 7610) holds no row to keep and none to take in its place.
-        if array.shape[axis] == 0:
+        if not independent or array.shape[axis] <= 1:
             return array
         shape = [1] * array.ndim
         shape[axis] = array.shape[axis]
@@ -2306,8 +2108,9 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
         return prologue(x.astype(dtype), *sides).astype(dtype)
 
     _, pull = jax.vjp(multiplied, *inputs)
-    d_lhs, *d_sides = pull(d_operand.astype(dtype))
-    d_lhs = jnp.where(routed[:, None] & nonempty, d_lhs, 0)
+    d_lhs, *d_sides = pull(jnp.where(routed[:, None], d_operand.astype(dtype), 0))
+    mask = routed[:, None] & nonempty if independent else nonempty
+    d_lhs = jnp.where(mask, d_lhs, 0)
     d_sides = [d if d.dtype == jax.dtypes.float0 else jnp.where(nonempty, d, 0) for d in d_sides]
     return d_lhs, tuple(d_sides)
 

@@ -1645,7 +1645,8 @@ def test_a_short_last_batch_fills_its_rows_and_keeps_a_step_wide_field():
 def test_a_ramps_smaller_first_step_keeps_a_step_wide_field():
     """A ramp cuts its first steps smaller than the batches it reads (`RampedStream`): each step's rows are
     the stream's next, and a field the batch function gives the whole step stays as it is."""
-    from dew.data.dataset import Ramp, ramped
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
 
     chain = Pipeline(Memory(_Indexed(16))).batch(8, batch_fn=stepwide)
     steps = list(itertools.islice(ramped(compile(chain, loading=Loading(workers=0)),

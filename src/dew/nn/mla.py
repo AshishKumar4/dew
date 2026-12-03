@@ -78,6 +78,7 @@ from dew.nn.rope import (
     deinterleaved,
     rotary_freqs,
     rotate,
+    rotation_prologue,
     yarn_query_scale,
 )
 from dew.nn.sharding import RESIDUAL, constrain, declared, down_projection
@@ -810,7 +811,7 @@ class MultiHeadLatentAttention(LinearProducts):
         # since the widths add up exactly.
         q_pass, q_rot = jnp.split(
             queries, [self.qk_nope_head_dim], axis=-1)
-        query_basis, own = None, False
+        query_basis, own, prologues = None, False, None
         if decode:
             q_rot, key, value, mask, query_basis, own = self._decode_step(
                 x, q_rot, rot, latent, q_resid, logical_positions if rotary is None else rotary, valid, call,
@@ -825,7 +826,7 @@ class MultiHeadLatentAttention(LinearProducts):
             reach = (document_reach(segment_ids, valid, positions)
                      if isinstance(self.rope_scaling, LongRopeScaling) and segment_ids is not None else None)
             turned = positions if rotary is None else rotary
-            q_rot, rot, freqs_cos, freqs_sin = self._rotated(q_rot, rot, turned, reach)
+            q_rot, rot, freqs_cos, freqs_sin, prologues = self._placed(q_rot, rot, turned, reach)
             # Windows, chunks and groups count each document's real tokens from its first place
             # (`counted_places`); rotation reads the places as given.
             counted = (jnp.broadcast_to(positions, (batch, length)) if logical_positions is None
@@ -879,7 +880,8 @@ class MultiHeadLatentAttention(LinearProducts):
             mask = queries_valid if mask is None else mask & queries_valid
             if not decode:
                 mask = mask & jnp.asarray(valid, bool)[:, None, None, :]
-        query = self._scaled_query(q_pass, q_rot)
+        # A deferred rotation's query takes its YaRN scale in its prologue, after it (`_prologues`).
+        query = self._scaled_query(q_pass, q_rot, scaled=prologues is None)
         if query_basis is not None:
             query = query_basis(query)
         if mask is not None and not decode:
@@ -901,7 +903,40 @@ class MultiHeadLatentAttention(LinearProducts):
         documents = None if unselected is None or segment_ids is None else (segment_ids, row_valid)
         return self._attend(query, key, value, gating, mask, implementation, causal=causal, bias=bias,
                             unselected=unselected, documents=documents,
-                            force_fp32_for_softmax=self.force_fp32_for_softmax)
+                            force_fp32_for_softmax=self.force_fp32_for_softmax, prologues=prologues)
+
+    def _placed(self, q_rot, rot, positions, reach=None):
+        """An uncached call's rope heads at `positions`, their angles and its prologues: the heads as given
+        and the rotation left to the attention call's prologues where it defers it (`_defers`,
+        `_prologues`), else rotated here (`_rotated`) and no prologues."""
+        if not self._defers():
+            return *self._rotated(q_rot, rot, positions, reach), None
+        freqs_cos, freqs_sin = self._angles(positions, q_rot.dtype, reach)
+        return q_rot, rot, freqs_cos, freqs_sin, self._prologues(freqs_cos, freqs_sin, q_rot.shape[1])
+
+    def _defers(self) -> bool:
+        """Whether an uncached call leaves its query's and keys' rope heads to the attention call's
+        prologues (`_prologues`): a rotary layer whose rope heads rotate by halves (no interleave, whose
+        deinterleave reshapes them), no indexer or selection reading them rotated, and no logits probe
+        (`_qk_open`) reading the call's heads."""
+        return (self.rotary and not self.rope_interleave and not (self.indexed or self.index_shared)
+                and not self._qk_open())
+
+    def _angles(self, positions, dtype, reach=None):
+        """The rope heads' rotary cos and sin at `positions` (`_rotated`'s), in at least fp32 of `dtype`."""
+        return rotary_freqs(positions, self.qk_rope_head_dim, self.rope_theta, rope_scaling=self.rope_scaling,
+                            dtype=at_least_fp32(dtype), reach=reach)
+
+    def _prologues(self, freqs_cos, freqs_sin, tokens: int):
+        """The query's and keys' prologues (`rope.rotation_prologue`): each head's trailing rope channels
+        rotated at its row's angles, its no-position channels passed through, as `_rotated` turns the
+        query's rope heads and the latent's shared one before `_expand` broadcasts it; the query then times
+        its YaRN scale in its dtype, as `_scaled_query` scales it after the rotation."""
+        width = self.qk_nope_head_dim + self.qk_rope_head_dim
+        scale = self.query_scale
+        return (rotation_prologue(freqs_cos, freqs_sin, width, tokens, span='trailing',
+                                  after=scale if scale != 1.0 else None),
+                rotation_prologue(freqs_cos, freqs_sin, width, tokens, span='trailing'))
 
     def _dense_visibility(self, metadata, positions, places, segment_ids, valid, causal: bool, batch: int,
                           length: int) -> tuple[jax.Array | None, bool]:
@@ -1075,14 +1110,16 @@ class MultiHeadLatentAttention(LinearProducts):
                                  self.attention_chunk)
 
     def _attend(self, query, key, value, gating, mask, implementation, *, causal: bool = False, bias=None,
-                unselected=None, documents=None, force_fp32_for_softmax: bool = True):
+                unselected=None, documents=None, force_fp32_for_softmax: bool = True, prologues=None):
         """The attention over `key` and `value` and its output projection, sowing the per-head
         maxima QK-Clip reads where a caller opened the collection. A query `unselected` marks reads
         every key alike, the mean of the values, as a selection that chose nothing does in the
         reference: in a row of packed `documents` (its segment ids and validity), its own document's
         keys (`dew.nn.documents.document_means`), as the document alone reads its row's. And
         `force_fp32_for_softmax` is a k-pool attention's own policy; a latent attention's kind refuses
-        any but the default (`latent_refusals`)."""
+        any but the default (`latent_refusals`). `prologues`, the query's and keys' (`_prologues`), reach the
+        attention call, which takes them on its every route."""
+        query_prologue, key_prologue = (None, None) if prologues is None else prologues
         # The per-head maxima the QK-Clip reads, with the nope width the
         # clip needs to split the latent projections: computed only when a
         # caller opened the collection. Under a sparse selection the mask
@@ -1096,7 +1133,8 @@ class MultiHeadLatentAttention(LinearProducts):
         attention = scaled_dot_product_attention(
             query, key, value, dtype=self.dtype, precision=self.precision,
             force_fp32_for_softmax=force_fp32_for_softmax,
-            implementation=implementation, causal=causal, mask=mask, bias=bias)
+            implementation=implementation, causal=causal, mask=mask, bias=bias, query_prologue=query_prologue,
+            key_prologue=key_prologue)
         if unselected is not None:
             uniform = (jnp.mean(value.astype(at_least_fp32(value.dtype)), axis=1, keepdims=True)
                        if documents is None else document_means(value, *documents)).astype(attention.dtype)
@@ -1116,11 +1154,12 @@ class MultiHeadLatentAttention(LinearProducts):
         return (selection.shape[-1] < total and not self._qk_open()
                 and not self.nonlinear_input("kv_b_proj"))
 
-    def _scaled_query(self, q_pass, q_rot):
-        """The whole query with YaRN's mscale on it, as every kernel reads it."""
+    def _scaled_query(self, q_pass, q_rot, scaled: bool = True):
+        """The whole query with YaRN's mscale on it, as every kernel reads it; without `scaled`, the scale
+        left to the query's prologue, which takes it after the rotation (`_prologues`)."""
         query = jnp.concatenate([q_pass, q_rot], axis=-1)
         scale = self.query_scale
-        return query * scale if scale != 1.0 else query
+        return query * scale if scale != 1.0 and scaled else query
 
     def _sow_indexer_kl(self, index_scores, index_keep, query, key):
         """The indexer's objective, per query, over the keys the attention
