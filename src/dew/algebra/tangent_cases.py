@@ -70,12 +70,14 @@ def _tied(seed: int, operands) -> tuple:
 
 
 def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *, seeds: int = 16,
-                 truth=None) -> TangentForm:
+                 truth=None, ranges: dict | None = None) -> TangentForm:
     """An elementwise meaning's declaration: one rank-one case a dtype of `dtypes`, drawn uniform on
-    `domain`, and each family's range drawn alike."""
+    `domain`, and each family's range drawn alike; each of `ranges` held in range alone
+    (`TangentForm.ranges`)."""
     cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
     return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families={
-        label: _uniform(*bounds) for label, bounds in families.items()}), truth=truth)
+        label: _uniform(*bounds) for label, bounds in families.items()}), truth=truth,
+        ranges={label: _uniform(*bounds) for label, bounds in (ranges or {}).items()})
 
 
 def _rows(meaning, operands_of, draw, families: dict, *, seeds: int = 16) -> TangentForm:
@@ -102,9 +104,9 @@ declare(__name__, "compensated_pair_sum", _rows(compensated_pair_sum, _pair, _no
 declare(__name__, "largest_peak", _rows(largest_peak, _one, _normal(1.0), {
     "tied maxima": _tied, "wide ranges": _normal(2.0 ** 60)}))
 declare(__name__, "exp", _elementwise(exp, FLOATS, (-20.0, 20.0), {
-    "wide ranges": (-103.0, 87.0)}))
+    "wide ranges": (-103.0, 87.0)}, ranges={"the top binade": (87.0, 88.72)}))
 declare(__name__, "exp2", _elementwise(exp2, FLOATS, (-30.0, 30.0), {
-    "wide ranges": (-149.0, 126.0)}))
+    "wide ranges": (-149.0, 126.0)}, ranges={"the top binade": (127.0, 127.99)}))
 declare(__name__, "softplus", _elementwise(softplus, FLOATS, (-8.0, 8.0), {
     "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4)}))
 declare(__name__, "logistic", _elementwise(logistic, FLOATS, (-8.0, 8.0), {

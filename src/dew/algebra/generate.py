@@ -127,6 +127,10 @@ class TangentForm:
     """The tangent's float64 truth over `(*primals, *directions)`, where the meaning's own JAX derivative
     rounds it away even in float64 (a logistic's `s (1 - s)` past `s` rounding to one); None reads that
     derivative (`tangents.true_tangent`)."""
+    ranges: Mapping[str, Draw] = dataclasses.field(default_factory=dict)
+    """Families its candidates are held in range on alone (`in_range`), each a draw of its primals: where its
+    tangent passes the dtype's largest at some directions, which check 1's error does not judge, and an order
+    of its products overflows where the truth is finite at others (an exponential's top binade, row 15212)."""
 
     def __post_init__(self):
         if self.layout not in LAYOUTS:
@@ -435,9 +439,18 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
     def held(candidate: Callable) -> bool:
         ours = options.owned_program(candidate)
-        for _, drawn in cases.judged():
+        for label, drawn in cases.judged():
             for seed in range(cases.seeds):
                 values = drawn(seed, operands)
+                if label == LEAST_NORMAL:
+                    # As an FTZ target computes it: no normal truth flushed to zero.
+                    with algebra.passes(on=False):
+                        mine = _flushing(candidate)(*values)
+                        with jax.enable_x64(new_val=True):
+                            true = true_of(*map(_widened, values))
+                    if _flushed_away(mine, true):
+                        return False
+                    continue
                 with algebra.passes(on=False):
                     mine = ours(*values)
                     base = None if plain_of is None else plain_of(*values)
@@ -457,6 +470,52 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                     return False
         return True
     return held
+
+
+LEAST_NORMAL = "directions near the least normal"
+"""A derived tangent's range family (`in_range`) of directions a few times its dtype's least normal, each
+candidate computed as an FTZ target computes it (`_flushing`): a normal tangent its form flushes to zero
+(exact GELU's halved direction, row 15213) refuses it."""
+
+
+def _flushing(function: Callable) -> Callable:
+    """`function` as an FTZ target computes it: its program's every floating value (an input, each
+    equation's output) with a subnormal flushed to zero, its calls opened (`programs.flattened`)."""
+    def flushed(value):
+        value = jnp.asarray(value)
+        if not jnp.issubdtype(value.dtype, jnp.floating):
+            return value
+        return jnp.where(jnp.abs(value) < jnp.finfo(value.dtype).tiny, jnp.zeros_like(value), value)
+
+    def run(*values):
+        closed = jax.make_jaxpr(function)(*values)
+        body = programs.flattened(closed.jaxpr)[0]
+        held: dict = dict(zip(body.constvars, closed.consts, strict=True))
+        held.update(zip(body.invars, map(flushed, values), strict=True))
+
+        def read(atom):
+            return atom.val if isinstance(atom, jcore.Literal) else held[atom]
+
+        for equation in body.eqns:
+            found = equation.primitive.bind(*map(read, equation.invars), **equation.params)
+            found = found if equation.primitive.multiple_results else (found,)
+            held.update(zip(equation.outvars, map(flushed, found), strict=True))
+        leaves = [read(atom) for atom in body.outvars]
+        return leaves[0] if len(leaves) == 1 else tuple(leaves)
+
+    return run
+
+
+def _flushed_away(ours, truth) -> bool:
+    """Whether a leaf of `ours` is zero or subnormal where `truth`'s, rounded to that leaf's dtype, is a
+    normal number."""
+    for mine, true in zip(jax.tree.leaves(ours), jax.tree.leaves(truth), strict=True):
+        mine = np.asarray(mine)
+        tiny = float(jnp.finfo(mine.dtype).tiny)
+        rounded = np.abs(np.asarray(jnp.asarray(true).astype(mine.dtype)).astype(np.float64))
+        if np.any((rounded >= tiny) & np.isfinite(rounded) & (np.abs(mine.astype(np.float64)) < tiny)):
+            return True
+    return False
 
 
 def _second_order(tangent: Callable, values: tuple, along: tuple, primals: int, *, reads: bool = True):
@@ -554,9 +613,12 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
                                 draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
                                 families={label: tangents.drawn(form.meaning, drawn, len(primals))
                                           for label, drawn in form.cases.families.items()})
-    edged = dataclasses.replace(cases, families={**cases.families, "directions near the largest":
-                                                 tangents.drawn(form.meaning, form.cases.draw, len(primals),
-                                                                largest=True)})
+    edged = dataclasses.replace(cases, families={
+        **cases.families, **{label: tangents.drawn(form.meaning, drawn, len(primals))
+                             for label, drawn in form.ranges.items()},
+        "directions near the largest": tangents.drawn(form.meaning, form.cases.draw, len(primals),
+                                                      largest=True),
+        LEAST_NORMAL: tangents.drawn(form.meaning, form.cases.draw, len(primals), least=True)})
     # Held finite wherever the truth is; where no candidate is, excused where the meaning's own derivative
     # is not finite either (`TangentForm.excused`).
     strict = in_range(function, operands, edged, truth=truth, primals=len(primals))

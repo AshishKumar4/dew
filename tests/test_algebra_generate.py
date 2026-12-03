@@ -219,6 +219,7 @@ def test_new_template_components_certify_every_primitive_on_the_cpu(name, arm, o
         f"{module.__name__}.{name}" for module in (attention_cases, format_cases, recurrence_cases)
         if f"{module.__name__}.{name}" in generate.DECLARATIONS)
     declaration = generate.DECLARATIONS[qualified]
+    assert isinstance(declaration, generate.StableForm | generate.ComponentForm)
     for policy in declaration.cases.policies:
         function = (declaration.function if arm == "written" else
                     functools.partial(_derived(qualified), policy=policy))

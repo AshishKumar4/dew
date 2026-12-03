@@ -457,6 +457,9 @@ normal range where the folded exponent does not (at `x - m = -95` and `t = exp(-
 and the quotient a flushed zero), which a declaration of such totals measures at dev time (§1.5) and
 refuses."""
 _ROW_SCALED = Drawn(((64, 1024), (64,), (64, 1024)))
+_REGROUPED = Drawn(((64, 1024), (64, 1024), ()), scale=lambda rng, shape, drawn: (
+    rng.standard_normal(shape) * 10.0 ** rng.uniform(-3, 3, shape) if shape
+    else np.exp(rng.standard_normal(shape))))
 
 
 _LOGISTIC = Drawn(((64, 1024),), scale=lambda rng, shape, drawn: rng.standard_normal(shape) * 30.0)
@@ -522,7 +525,31 @@ def _stable() -> tuple[RuleFamily, ...]:
             rewrite(x.unary("exp", exped).binary("sub", one, subbed)).to(
                 x.unary("expm1", minus_one), unit(one), plain(subbed), eq(minus_one).to(stock("expm1"))),),
             (lambda x: jnp.exp(x) - 1, jnp.expm1, _SMALL)),
-        *_log_space(), *_cancelled(), *_ranged(), *_moved_scales(), *_widened())
+        *_log_space(), *_cancelled(), *_ranged(), *_moved_scales(), *_widened(), *_scalar_regrouped())
+
+
+def _scalar_regrouped() -> tuple[RuleFamily, ...]:
+    """A scalar factor regrouped within a product of three (`(x y) c` as `x (y c)` and `(x c) y`, either side
+    of each product): each order rounds its own intermediate, and one may overflow or flush where another
+    does not (an exponential's tangent `d e^x ln 2` at x near 127.75, d 1.4 in float32: `d e^x` passes
+    float32's largest, `e^x ln 2` does not, row 15212; exact GELU's `(d/2) erfc(-x/sqrt 2)` at d of float32's
+    least normal flushes the halved direction to zero on an FTZ target, `d (erfc(-x/sqrt 2)/2)` does not, row
+    15213); dev time measures which a form takes, in range first (`error.choose`'s `in_range`)."""
+    x, y, c, t = vars_("x y c t", Term)
+    inner, outer = vars_("inner outer", i64)
+    scalar = Vec[i64].empty()
+    regrouped = []
+    # Each written grouping of x, y and the scalar c (its products' operands in the written order; the
+    # identities' commutativity reaches the others) united with the other two.
+    groupings = (x.binary("mul", y, inner).binary("mul", c, outer),
+                 x.binary("mul", c, inner).binary("mul", y, outer),
+                 x.binary("mul", y.binary("mul", c, inner), outer))
+    for at, written in enumerate(groupings):
+        others = [grouping for other, grouping in enumerate(groupings) if other != at]
+        regrouped.append(rule(eq(t).to(written), eq(shape(c)).to(scalar), plain(inner), plain(outer)).then(
+            *(union(t).with_(other) for other in others)))
+    return (RuleFamily("a scalar factor regrouped within a product", tuple(regrouped), (
+        lambda x, y, c: (x * y) * c, lambda x, y, c: x * (y * c), _REGROUPED)),)
 
 
 def _log_space() -> tuple[RuleFamily, ...]:
