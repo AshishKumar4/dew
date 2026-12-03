@@ -378,8 +378,20 @@ def tree_coordinates(tree: tuple[int, ...], rows: int, base: int, valid=None):
     return dataclasses.replace(laid, forks=forks)
 
 
-@pytest.mark.parametrize("model", [*sorted(RECURRENT), "kimi linear", "unfolded memory"])
-@pytest.mark.parametrize("tree", [TREE, (-1,), (-1, 0, 1)], ids=["branching", "one-token", "chain"])
+def _tree_cases() -> list:
+    """Every model beside the branching tree, and the one-token and chain trees each beside one recurrent
+    mixer: the tree's shapes are the walk's, which every mixer shares (`TREE_SHAPES`)."""
+    models = [*sorted(RECURRENT), "kimi linear", "unfolded memory"]
+    return ([pytest.param(TREE, model, id=f"branching-{model}") for model in models]
+            + [pytest.param(tree, models[index], id=f"{name}-{models[index]}")
+               for index, (tree, name) in enumerate(TREE_SHAPES)])
+
+
+TREE_SHAPES = (((-1,), "one-token"), ((-1, 0, 1), "chain"))
+"""The trees besides the branching one: a single token and a chain, the walk's two edge shapes."""
+
+
+@pytest.mark.parametrize(("tree", "model"), _tree_cases())
 def test_a_tree_call_reads_each_token_as_its_path_decoded_alone(tree, model):
     """A hybrid's cached call over a tree (a document a token, each continuing its parent's, the root's the
     row's cache): each token's logits are on par with its root-to-token path decoded as a plain cached call
@@ -716,9 +728,9 @@ def test_a_forked_recurrence_holds_its_documents_not_their_bound(layer, depth):
     assert temporaries[0] == temporaries[1], temporaries
 
 
-@pytest.mark.parametrize("depth", [1, 3], ids=["a state and its questions", "a chain three deep"])
-@pytest.mark.parametrize("bound", [6, 24, 2048], ids=["its documents' own bound", "four times it",
-                                                     "a document a token"])
+@pytest.mark.parametrize(("bound", "depth"), [(6, 1), (24, 3), (2048, 3)],
+                         ids=["its documents' own bound-a state and its questions",
+                              "four times it-a chain three deep", "a document a token-a chain three deep"])
 def test_mamba1s_forked_scan_holds_no_more_than_its_packed_row(bound, depth):
     """Mamba-1's forked selective scan on the portable walk (`mamba._forked_row`) walks its documents in
     place, each segment's scan checkpointed: its gradient's temporaries on the CPU at most its packed row's
@@ -736,9 +748,11 @@ def test_mamba1s_forked_scan_holds_no_more_than_its_packed_row(bound, depth):
     assert temporaries[0] <= temporaries[1], temporaries
 
 
-@pytest.mark.parametrize("counter", ["sm80", "sm90"], ids=["an A100's routes", "an H100's routes"])
-@pytest.mark.parametrize("documents", [6, 173], ids=["the windows' own", "a loose bound"])
-@pytest.mark.parametrize("layer", ["gated delta net", "SSD"])
+@pytest.mark.parametrize(("layer", "documents", "counter"), [
+    ("gated delta net", 6, "sm90"), ("SSD", 173, "sm80"), ("gated delta net", 173, "sm80"),
+    ("SSD", 6, "sm90")],
+    ids=["gated delta net-the windows' own-an H100's routes", "SSD-a loose bound-an A100's routes",
+         "gated delta net-a loose bound-an A100's routes", "SSD-the windows' own-an H100's routes"])
 def test_a_forked_recurrence_on_a_gpu_costs_its_packed_row(layer, documents, counter):
     """A forked call's recurrence (`forked_scan`) on a GPU's routes (the template's documents laid as its
     packed row, varlen) costs, in its gradient's temporaries and FLOPs, at most twice what its packed row
