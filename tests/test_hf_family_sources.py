@@ -290,9 +290,16 @@ def _untrained(gradient) -> list[int]:
     return np.flatnonzero(~np.asarray(gradient).any(axis=-1)).tolist()
 
 
+def _pad_cases() -> list[tuple[str, str]]:
+    """Every family with its config's pad id left out, which its config class defaults family by family; a
+    stated and a null pad id, read alike whatever the family, on one family the source pads and one it does
+    not."""
+    return ([(name, "omitted") for name in sorted(PADDED | UNPADDED)]
+            + [(name, case) for name in (min(PADDED), min(UNPADDED)) for case in ("stated", "null")])
+
+
 @attending("reference")
-@pytest.mark.parametrize("case", ("stated", "omitted", "null"))
-@pytest.mark.parametrize("name", sorted(PADDED | UNPADDED))
+@pytest.mark.parametrize(("name", "case"), _pad_cases())
 def test_the_pad_row_takes_the_gradient_its_source_gives_it(name, case, tmp_path):
     """The family's token lookup is its source's (`assert_pads_as`), with the config's pad id stated, left
     out (the source's config class's default) and null: the decoder its reader builds leaves untrained
