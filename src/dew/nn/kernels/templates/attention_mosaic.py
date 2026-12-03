@@ -1609,6 +1609,10 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
     at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits), each config as the
     launch takes it (`taken`: where a device certifies launches, the assembler's; a prologue computing its
     angles' sines in the kernel priced within the budget and spilled every config)."""
+    if residuals is Kept.SPLIT:
+        # A split-sum training forward walks its peaks, its anchored step and their natural rewalks, each
+        # at tiles of its own, which no derivation here prices under the prologue: XLA takes it before.
+        return False
     target = generation.gpu_target()
 
     def holds(op: MosaicForward) -> bool:
