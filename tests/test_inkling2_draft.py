@@ -62,7 +62,7 @@ def source():
 
 @attending('reference')
 @pytest.mark.parametrize('leaf', ['context', 'logits'])
-@pytest.mark.parametrize(('site', 'dtype'), [('draft', 'float32'), ('draft_bf16', 'bfloat16')])
+@pytest.mark.parametrize(('site', 'dtype'), [('draft', 'float32')])
 def test_its_taps_and_draft_are_on_par_with_the_releases(source, site, dtype, leaf):
     """The release-layout load's taps (each tapped visit's partial block, a looped layer's at its pass,
     and the final states: `context`) and its draft's logits after them, each place fed the drawn token

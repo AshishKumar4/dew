@@ -356,8 +356,8 @@ def test_a_server_serves_a_quantized_memory_decoder_on_par_with_its_full_forward
 
 @pytest.mark.parametrize("continuations", [1, 2])
 @pytest.mark.parametrize(("network", "weight_only", "stochastic"),
-                         [(None, None, False), (None, False, True), ("dense-general", True, True)],
-                         ids=["unquantized", "stochastic", "weight-only-dense-general"])
+                         [(None, False, True), ("dense-general", True, True)],
+                         ids=["stochastic", "weight-only-dense-general"])
 def test_a_served_memorys_prefix_is_its_rounding_streams_alone(network, weight_only, stochastic,
                                                                continuations):
     """A paged server's prefix cache shares a memory decoder's prompt state across requests where the

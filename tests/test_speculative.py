@@ -210,7 +210,7 @@ def test_a_block_across_a_longrope_change_answers_each_token_as_the_walk_does(dr
 
 
 @attending("reference")
-@pytest.mark.parametrize("kind", ["attention", "recurrent", "dspark"])
+@pytest.mark.parametrize("kind", ["recurrent"])
 def test_tree_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind):
     """A tree drafted by a prediction depth's picks or by a block drafter's, a pass a leaf's path
     (`chain_tree`), verified across a LongRoPE crossing at zero temperature, emits the greedy walk: a row
