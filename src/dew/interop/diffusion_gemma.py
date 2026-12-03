@@ -41,7 +41,7 @@ from dew.interop.towers.gemma4 import (
     translate_gemma4_vision_config,
 )
 from dew.interop.unread import Stored
-from dew.interop.weights import Tree, nested, translate_parameters
+from dew.interop.weights import Tree, nested, placed
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import layer_scalar_mode
 from dew.nn.diffusion_gemma import DiffusionGemma
@@ -135,7 +135,7 @@ def translate_self_conditioning(
         seen.add(path[0])
         return path
 
-    params = translate_parameters(hf_tensors, path_of, param_dtype)
+    params = placed(hf_tensors, path_of, param_dtype)[0]
     missing = modules - seen
     if missing:
         raise ValueError(f"missing self-conditioning tensors for {sorted(missing)}")

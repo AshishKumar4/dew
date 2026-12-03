@@ -128,6 +128,60 @@ def runs(root: Path) -> list[int]:
 
 
 @KINDS
+def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_every_row_once(ci, tmp_path,
+                                                                                            site):
+    """`plan --from PLAN --without KEYS` gives a plan made already again without the entries the train CI's
+    fleet takes, by key, looking nothing up: those entries and the narrowed plan hold every entry of the whole
+    once, every check-1 site whole on one side; taking a site's map or judge is refused, as is an unknown
+    key."""
+    site_checkout(tmp_path, site)
+    whole = ci.plan(30.0, {})
+    plain = [entry for entry in whole if not entry.get("after")
+             and entry["name"] not in {name for each in whole for name in each.get("after") or []}]
+    taken = frozenset(entry["key"] for entry in plain[::2])
+    narrowed = ci.narrowing.narrowed(whole, taken)
+    fleet = [entry for entry in whole if entry["key"] in taken]
+    assert sorted(entry["key"] for entry in fleet + narrowed) == sorted(entry["key"] for entry in whole)
+    assert all(entry in narrowed for entry in whole if entry.get("after"))
+    judge = next(entry for entry in whole if entry.get("after"))
+    with pytest.raises(SystemExit):
+        ci.narrowing.narrowed(whole, frozenset({judge["key"]}))
+    with pytest.raises(SystemExit):
+        ci.narrowing.narrowed(whole, frozenset({"nokey"}))
+
+
+@KINDS
+def test_a_sites_kept_rows_are_packed_apart_marked_as_the_sites_and_never_taken(ci, tmp_path, site,
+                                                                              monkeypatch):
+    """A check-1 site's kept rows are packed in tasks apart from other kept rows, each such task marked
+    `site`, so no executor but the site's runs them (on a lookup's miss they run its judge); narrowing refuses
+    to take one."""
+    site_checkout(tmp_path, site)
+    monkeypatch.setenv("DEW_TEST_CACHE", "on")
+    monkeypatch.setattr(ci, "reusable",
+                        lambda python, rows, *rest: dict.fromkeys(rows, "AuthenticAMD-25-17:abc"))
+    whole = ci.plan(30.0, {})
+    site_row = "3.12:tests/test_site.py#test_site"
+    holding = [entry for entry in whole if site_row in (entry.get("rows") or [])]
+    assert holding and all(entry.get("site") for entry in holding)
+    assert all(row == site_row or "#" in row for entry in holding for row in entry["rows"])
+    assert any(not entry.get("site") for entry in whole if entry["python"] == "3.12")
+    with pytest.raises(SystemExit):
+        ci.narrowing.narrowed(whole, frozenset({holding[0]["key"]}))
+
+
+def test_a_sites_kept_row_a_task_did_not_find_is_stale_never_run_without_its_maps(ci):
+    """A check-1 site's kept row whose record a task did not find is said stale, however much time is left,
+    and never run there, where its judge would read no maps' draws; a cut file's or whole file's kept row
+    that fits still runs."""
+    kept = {"tests/test_site.py": ("AuthenticAMD-25-17", "abc")}
+    runs, stale = ci.afforded("3.12", ["tests/test_site.py"], "test_site", kept, 1e9)
+    assert runs == [] and [row["name"] for row in stale] == ["3.12:tests/test_site.py#test_site"]
+    assert ci.sited("test_site") and ci.sited("test_site[fp8]")
+    assert not any(ci.sited(group) for group in ("", "2/4", "2/4@prepare-sm90", "test_site.draws-0-64"))
+
+
+@KINDS
 def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them(
         ci, tmp_path, monkeypatch, site):
     """A test marked check1_shards(seeds=4, per_task=8) plans map tasks of at most 8 of the 20 seeds check
