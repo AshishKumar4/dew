@@ -150428,21 +150428,6 @@ null,
 null,
 1955971072
 ],
-"tests/test_kernel_configs.py::test_a_b200s_gathered_launch_certifies_its_tcgen05_tile_at_its_first_compile[input gradient, its rows gathered]": [
-14.459,
-8.935,
-1955971072
-],
-"tests/test_kernel_configs.py::test_a_b200s_gathered_launch_certifies_its_tcgen05_tile_at_its_first_compile[kernel gradient, its cotangent gathered]": [
-3.902,
-1.595,
-1955971072
-],
-"tests/test_kernel_configs.py::test_a_b200s_gathered_launch_certifies_its_tcgen05_tile_at_its_first_compile[kernel gradient, its tokens gathered]": [
-3.238,
-1.658,
-1955971072
-],
 "tests/test_kernel_configs.py::test_a_b200s_gathered_launch_fits_its_derived_resources[input gradient, its rows gathered]": [
 21.456,
 13.699,
@@ -150466,11 +150451,6 @@ null,
 "tests/test_kernel_configs.py::test_a_b200s_gathered_projections_reverse_pass_reads_its_rows_on_the_template": [
 18.576,
 null,
-1299644416
-],
-"tests/test_kernel_configs.py::test_a_balanced_tail_of_two_by_two_warps_lowers_its_partials_for_an_a100": [
-18.06,
-14.883,
 1299644416
 ],
 "tests/test_kernel_configs.py::test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones[pair's columns]": [
@@ -150503,11 +150483,6 @@ null,
 null,
 2572341248
 ],
-"tests/test_kernel_configs.py::test_a_capabilitys_cells_read_their_own_records_from_a_process_of_their_own": [
-0.006,
-null,
-2572341248
-],
 "tests/test_kernel_configs.py::test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kernels": [
 13.966,
 11.055,
@@ -150531,11 +150506,6 @@ null,
 "tests/test_kernel_configs.py::test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem[v6e]": [
 7.477,
 null,
-2572341248
-],
-"tests/test_kernel_configs.py::test_a_dense_gemm_mainloop_keeps_each_steps_products_running_past_it": [
-7.172,
-5.549,
 2572341248
 ],
 "tests/test_kernel_configs.py::test_a_derivation_for_a_target_reads_that_targets_refusals": [
@@ -150623,35 +150593,10 @@ null,
 null,
 4606271488
 ],
-"tests/test_kernel_configs.py::test_a_launch_certification_refuses_every_config_of_holds_no_call_and_its_route_moves_on": [
-40.12,
-36.252,
-4606271488
-],
 "tests/test_kernel_configs.py::test_a_launch_clips_its_blocks_to_the_operands": [
 0.01,
 null,
 4606271488
-],
-"tests/test_kernel_configs.py::test_a_pingpong_tile_compiles_within_its_resources_as_its_register_model_prices_it[128-128-1]": [
-15.699,
-null,
-732155904
-],
-"tests/test_kernel_configs.py::test_a_pingpong_tile_compiles_within_its_resources_as_its_register_model_prices_it[128-128-2]": [
-13.688,
-null,
-732155904
-],
-"tests/test_kernel_configs.py::test_a_pingpong_tile_compiles_within_its_resources_as_its_register_model_prices_it[64-128-1]": [
-10.685,
-null,
-732155904
-],
-"tests/test_kernel_configs.py::test_a_pingpong_tile_compiles_within_its_resources_as_its_register_model_prices_it[64-256-2]": [
-16.195,
-null,
-732155904
 ],
 "tests/test_kernel_configs.py::test_a_program_that_launches_no_triton_kernel_gives_no_evidence[sm80]": [
 0.106,
@@ -150661,41 +150606,6 @@ null,
 "tests/test_kernel_configs.py::test_a_programs_lowering_over_a_hosts_own_gpus_derives_for_its_kind_and_admits_its_own_kernels": [
 0.588,
 null,
-2646466560
-],
-"tests/test_kernel_configs.py::test_a_recording_holds_while_the_refusals_its_trace_read_answer_alike": [
-0.028,
-null,
-2646466560
-],
-"tests/test_kernel_configs.py::test_a_refusal_applies_only_to_the_target_capacities_that_generated_its_kernel": [
-0.032,
-null,
-2646466560
-],
-"tests/test_kernel_configs.py::test_a_refused_gathering_producer_offers_its_whole_ladder_and_its_refused_tile_is_no_pick": [
-0.202,
-null,
-2646466560
-],
-"tests/test_kernel_configs.py::test_a_route_whose_launch_runs_no_trip_does_not_take_it": [
-16.025,
-12.479,
-2646466560
-],
-"tests/test_kernel_configs.py::test_a_routes_launches_run_per_shard_with_only_their_planned_collectives[partitioned]": [
-0.13,
-null,
-2646466560
-],
-"tests/test_kernel_configs.py::test_a_routes_launches_run_per_shard_with_only_their_planned_collectives[per-shard]": [
-24.746,
-null,
-2646466560
-],
-"tests/test_kernel_configs.py::test_a_spilling_launch_is_refused_and_its_derivation_steps_down_until_one_fits": [
-10.937,
-8.986,
 2646466560
 ],
 "tests/test_kernel_configs.py::test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states[v5e down forward]": [
@@ -150788,11 +150698,6 @@ null,
 null,
 2646466560
 ],
-"tests/test_kernel_configs.py::test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype": [
-0.375,
-null,
-2646466560
-],
 "tests/test_kernel_configs.py::test_an_amperes_dense_product_compiles_its_tile_within_its_registers": [
 14.696,
 15.892,
@@ -150861,26 +150766,6 @@ null,
 "tests/test_kernel_configs.py::test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_banks_once[shape3-bfloat16]": [
 0.382,
 null,
-1005559808
-],
-"tests/test_kernel_configs.py::test_an_mma_sync_stage_takes_its_copies_and_ldmatrix_reads_in_one_pass_a_phase[32x64]": [
-0.003,
-null,
-1005559808
-],
-"tests/test_kernel_configs.py::test_an_mma_sync_stage_takes_its_copies_and_ldmatrix_reads_in_one_pass_a_phase[64x128]": [
-0.005,
-null,
-1005559808
-],
-"tests/test_kernel_configs.py::test_an_mma_sync_stage_takes_its_copies_and_ldmatrix_reads_in_one_pass_a_phase[64x64]": [
-0.003,
-null,
-1005559808
-],
-"tests/test_kernel_configs.py::test_an_mx_products_tile_holds_its_block_scale_rings_in_tensor_memory_too": [
-3.083,
-2.971,
 1005559808
 ],
 "tests/test_kernel_configs.py::test_each_family_emits_every_launch_form_at_each_consumer_count[sm100]": [
@@ -152618,60 +152503,15 @@ null,
 43.123,
 1269047296
 ],
-"tests/test_kernel_configs.py::test_programs_compiled_at_once_are_the_ones_compiled_in_turn": [
-0.439,
-0.713,
-1269047296
-],
-"tests/test_kernel_configs.py::test_programs_compiled_at_once_sharing_a_spilling_launch_keep_what_compiles_in_turn_keep": [
-11.588,
-9.492,
-1269047296
-],
 "tests/test_kernel_configs.py::test_records_a_failed_process_of_their_own_wrote_are_refused": [
 8.745,
 9.752,
-1372131328
-],
-"tests/test_kernel_configs.py::test_refusals_cross_processes_only_through_an_explicit_handoff": [
-10.846,
-null,
 1372131328
 ],
 "tests/test_kernel_configs.py::test_splash_compiles_for_a_v5e_with_libtpu": [
 8.862,
 6.4,
 1372131328
-],
-"tests/test_kernel_configs.py::test_the_channel_walks_kernels_compile_within_each_gpus_resources[sm100]": [
-40.727,
-null,
-768090112
-],
-"tests/test_kernel_configs.py::test_the_channel_walks_kernels_compile_within_each_gpus_resources[sm120]": [
-47.187,
-null,
-838479872
-],
-"tests/test_kernel_configs.py::test_the_channel_walks_kernels_compile_within_each_gpus_resources[sm80]": [
-64.353,
-null,
-1247334400
-],
-"tests/test_kernel_configs.py::test_the_channel_walks_kernels_compile_within_each_gpus_resources[sm86]": [
-57.595,
-null,
-797933568
-],
-"tests/test_kernel_configs.py::test_the_channel_walks_kernels_compile_within_each_gpus_resources[sm89]": [
-43.64,
-null,
-797671424
-],
-"tests/test_kernel_configs.py::test_the_channel_walks_kernels_compile_within_each_gpus_resources[sm90]": [
-62.917,
-null,
-1268576256
 ],
 "tests/test_kernel_configs.py::test_the_compile_gate_keeps_a_walk_of_fewer_steps_than_stages_apart": [
 0.004,
@@ -152680,16 +152520,6 @@ null,
 ],
 "tests/test_kernel_configs.py::test_the_cooperative_grouped_matmul_compiles_for_hopper_within_its_resources": [
 8.862,
-null,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_kernel_cases_lower_each_kernel_on_abstract_operands[sm120]": [
-0.363,
-null,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_kernel_cases_lower_each_kernel_on_abstract_operands[sm80]": [
-0.668,
 null,
 1268576256
 ],
@@ -152702,71 +152532,6 @@ null,
 0.544,
 null,
 1268576256
-],
-"tests/test_kernel_configs.py::test_the_shared_dot_preserves_narrow_products_with_fp32_accumulation": [
-0.073,
-0.701,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_shared_dot_rejects_mismatches_before_interpret_widening[bfloat16-float32-False]": [
-0.02,
-0.071,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_shared_dot_rejects_mismatches_before_interpret_widening[bfloat16-float32-True]": [
-0.004,
-null,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_shared_dot_rejects_mismatches_before_interpret_widening[float16-bfloat16-False]": [
-0.01,
-0.035,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_shared_dot_rejects_mismatches_before_interpret_widening[float16-bfloat16-True]": [
-0.003,
-null,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_shared_dot_rejects_mismatches_before_interpret_widening[float32-bfloat16-False]": [
-0.004,
-null,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_shared_dot_rejects_mismatches_before_interpret_widening[float32-bfloat16-True]": [
-0.004,
-null,
-1268576256
-],
-"tests/test_kernel_configs.py::test_the_short_convs_kernels_compile_within_each_gpus_resources[sm100]": [
-38.086,
-null,
-567578624
-],
-"tests/test_kernel_configs.py::test_the_short_convs_kernels_compile_within_each_gpus_resources[sm120]": [
-33.028,
-null,
-729010176
-],
-"tests/test_kernel_configs.py::test_the_short_convs_kernels_compile_within_each_gpus_resources[sm80]": [
-42.652,
-null,
-688906240
-],
-"tests/test_kernel_configs.py::test_the_short_convs_kernels_compile_within_each_gpus_resources[sm86]": [
-33.369,
-null,
-664731648
-],
-"tests/test_kernel_configs.py::test_the_short_convs_kernels_compile_within_each_gpus_resources[sm89]": [
-41.263,
-44.65,
-652128256
-],
-"tests/test_kernel_configs.py::test_the_short_convs_kernels_compile_within_each_gpus_resources[sm90]": [
-32.762,
-null,
-702689280
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[attention-a routes training step is on par: sm80-128-gqa-8-2-causal-tile-bias-two-float16-accurate-combination3]": [
 22.848,
