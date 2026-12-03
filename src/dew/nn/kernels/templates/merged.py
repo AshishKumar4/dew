@@ -58,7 +58,7 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     kept_dtype,
     kinds_of,
-    output_hooked,
+    output_hooked_rows,
     ungrouped_rows,
 )
 from dew.nn.kernels.templates.axes import whole
@@ -109,7 +109,7 @@ def _value(padded, stacked, *extra, units: windows.Units, queries: int, width: i
         # single slice's fused hook and a merge's compute alike (an fp64 gate of 1 + 2^-25: 0 against 2^-25).
         params = tuple(Side(arg.astype(kept_dtype(arg.dtype)), kind)
                        for arg, kind in zip(out_args, output_kinds, strict=True))
-        ungrouped = jnp.swapaxes(output_hooked(jnp.swapaxes(ungrouped, 1, 2), output_mod, params), 1, 2)
+        ungrouped = output_hooked_rows(ungrouped, output_mod, params)
     return (ungrouped.astype(out_dtype),)
 
 
