@@ -221,12 +221,16 @@ def test_vmap_unfolded_named_triton_lowers_for_cuda():
     assert shaped.shape == (b, m, n)
 
 
-def test_a_vmapped_dense_products_bias_epilogue_reads_its_rows_rank_equal():
-    """A batch of dense products with a `[1, width]` bias side broadcast along the rows (axes `(None,
-    'columns')`, a Dense layer's bias riding the epilogue) folds into one grouped launch, each batch's bias
-    its group's, read rank-equal by its rows: values and every gradient exactly the batch's own over small
-    integers, where its singleton kept beside the groups' axis read `[rows, 1, width]` against the
-    `[rows, width]` accumulator."""
+def _shaped_bias(acc, b):
+    """A bias epilogue branching on its side's shape: `acc + b` for a `[1, width]` side, `acc + 2 b` else."""
+    return acc + b.astype(acc.dtype) if b.shape[0] == 1 else acc + 2 * b.astype(acc.dtype)
+
+
+def test_a_vmapped_dense_products_bias_epilogue_keeps_its_hooks_signature():
+    """A batch of dense products with a mapped `[1, width]` bias side (axes `(None, 'columns')`, a Dense
+    layer's bias riding the epilogue), its hook branching on its side's shape: unfolded, the hook called at
+    its own signature, so values and every gradient are exactly the batch's own over small integers (row
+    15221: folded to a groups' side it read another shape)."""
     draw = np.random.default_rng(31)
     x = jnp.asarray(draw.integers(-3, 4, (3, 64, 128)), jnp.bfloat16)
     w = jnp.asarray(draw.integers(-3, 4, (128, 64)), jnp.bfloat16)
@@ -234,15 +238,13 @@ def test_a_vmapped_dense_products_bias_epilogue_reads_its_rows_rank_equal():
     dy = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
 
     def hooked(x, bias):
-        return gemm.gemm(x, w, epilogue=Hook(lambda acc, b: acc + b.astype(acc.dtype),
-                                             (Side(bias, (None, "columns")),)), out_dtype=jnp.float32,
-                         interpret_on_cpu=True)
+        return gemm.gemm(x, w, epilogue=Hook(_shaped_bias, (Side(bias, (None, "columns")),)),
+                         out_dtype=jnp.float32, interpret_on_cpu=True)
 
     def plain(x, bias):
         return jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32)) + bias
 
-    # The template's launch interpreted as a Hopper's, under strict rank promotion as a layer's checks run:
-    # the grouped launch's tables broadcast explicitly.
+    # The template's launch interpreted as a Hopper's, a call a batch element, under strict rank promotion.
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), \
             jax.numpy_rank_promotion("raise"):
         got, pull = jax.vjp(jax.vmap(hooked), x, bias)
