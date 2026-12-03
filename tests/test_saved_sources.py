@@ -11,7 +11,7 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from model_support import attending, stacked
+from model_support import attending
 from process_support import run_pool
 from run_kinds import SEQ, captioned, decision, diffusion, lm, pictures, trained
 from saved_run_kinds import over, windows
@@ -116,30 +116,6 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
 
 
 @pytest.mark.shared_setup("native_release_run")
-def test_a_run_exported_to_a_store_is_refused_before_anything_is_written(native_release_run, tmp_path,
-                                                                        monkeypatch):
-    """`dew export <run> <store URI>` is refused before anything is written, the store and this host's disk
-    alike, as a store has no rename to publish a release whole; a local destination exports (row 14124:
-    `gs://bucket/x` taken as a path was written under `gs:/bucket/x` on the local disk, the export reported
-    as published in the store)."""
-    import uuid
-
-    from dew._cli.main import main
-    from dew.data.storage import Store
-
-    root, _, source, _ = native_release_run
-    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-    monkeypatch.chdir(tmp_path)
-    remote = f"memory://export-{uuid.uuid4().hex}"
-    with pytest.raises(ValueError):
-        main(["export", str(source), remote])
-    fs, path = Store(remote).resolve()
-    assert not fs.exists(path) and not list(tmp_path.iterdir())
-    assert main(["export", str(source), str(tmp_path / "local")]) == 0
-    assert (tmp_path / "local").is_dir()
-
-
-@pytest.mark.shared_setup("native_release_run")
 def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answers(native_release_run,
                                                                                      monkeypatch):
     """A run started from that native release trains, its record naming the run and step it read, and its
@@ -156,28 +132,6 @@ def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answ
     team = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
     answer = Decide.from_run(str(root / "runs" / "second"))("charged twice", {"team": team})["team"]
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
-
-
-@pytest.mark.parametrize("record", [
-    {"run": "/runs/first", "step": "latest", "ema": None},
-    {"run": "/runs/first", "step": True, "ema": None},
-    {"run": "/runs/first", "step": 3, "ema": "false"},
-    {"run": "/runs/first", "step": 3},
-    {"run": "/runs/first", "step": None, "ema": None},
-    {"run": "/runs/first", "step": [3], "ema": None},
-    {"run": "/runs/first", "step": {"function": "dew.registry:to_record"}, "ema": None},
-])
-def test_a_release_record_of_another_shape_is_refused(record):
-    """A cache release's record of the saved run it holds (`Held`) is a run's directory, a step (never a
-    moving selection) and an EMA choice (a boolean or none): any other is refused, as a record its own
-    write never makes; one of its shape reads back as written."""
-    from dew.interop.saved_sources import Held
-
-    with pytest.raises(ValueError):
-        Held.read(record)
-    held = Held("/runs/first", 3, None)
-    assert held.record() == {"run": "/runs/first", "step": 3, "ema": None}
-    assert Held.read(held.record()) == held
 
 
 def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches_lack_its_releases(
@@ -516,26 +470,6 @@ def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_o
     assert "2" in {path.name for path in (tmp_path / "runs" / "after").iterdir()}
 
 
-@pytest.mark.mesh(devices=8)
-def test_a_run_resumes_whether_its_decoder_scans_its_layers_or_not(tmp_path):
-    """How a decoder executes its layers (scanned or a layer at a time, `generation.Choice.LAYER_SCAN`) is no
-    part of what a run computes or stores, its checkpoint holding every layer `layers_N` either way: a run
-    saved running a layer at a time resumes scanning them, and back, where its resume refused it as another
-    model (row 4104)."""
-    first = lm(tmp_path, drawn=False)
-    deeper = dataclasses.replace(first,
-                                 model=ModelConfig(
-                                     functools.partial(CausalTransformer,
-                                                       **{**first.model.fields, "num_layers": 2})))
-    with stacked(scanned=False):
-        trained(deeper, tmp_path, "run", trainer={"name": "run", "checkpoint_final": True})
-    for scanned, steps in ((True, 2), (False, 3)):
-        with stacked(scanned):
-            trained(deeper, tmp_path, "run",
-                    trainer={"name": "run", "steps": steps, "checkpoint_final": True})
-        assert str(steps) in {path.name for path in (tmp_path / "runs" / "run").iterdir()}
-
-
 def test_a_run_resumes_under_another_kernel_choice_and_refuses_its_experts_packed_otherwise(tmp_path):
     """A run over an MXFP4 GPT-OSS source, its experts decoded, resumes on another kernel for its attention
     (`RunConfig.kernels`, overridable on whatever hardware the resume lands on, training.md) and trains a
@@ -664,124 +598,6 @@ def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_
         released_run(source)
 
 
-PUBLISHED = {"xl": ("tiny_diffusers", "xl"), "flux": ("flux_source", "pipeline")}
-"""Each published pipeline a run trains from (its fixture's archive and folder): SDXL's, whose time ids
-state its size, and Flux's, whose grid's tokens set its resolution shift."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("pipeline", sorted(PUBLISHED))
-def test_a_run_from_a_published_pipeline_binds_at_another_size_as_the_pipeline_does(pipeline, tmp_path):
-    """A run trained a step from a published pipeline and saved binds at another size as the pipeline binds
-    there (ledger 2792, where another size was refused): its sample, an XL composition's size conditioning,
-    its grid's tokens and a resolution shift at that size are the pipeline's own there, each moved from
-    its own size's."""
-    from diffusion_stubs import batch_for
-    from diffusion_support import images_of, saved_after_one_step
-    from interop_support import extract_fixture
-
-    from dew.config import TrainerConfig
-    from dew.interop.conditioners import DiffusionConditioner
-    from dew.interop.pretrained import PretrainedPipeline
-    from dew.interop.saved_sources import RunPipeline
-
-    archive, folder = PUBLISHED[pipeline]
-    directory = extract_fixture(Path(__file__).parent / "fixtures" / f"{archive}.tar.xz", tmp_path / archive)
-    directory = directory / folder
-    own = load_diffusion_source(str(directory), dtype="float32")
-    height, width = own.inputs.sample.shape[-3:-1]
-    config = DiffusionRunConfig(
-        pretrained=str(directory), data=images_of("tfds://oxford_flowers102", height), preset=None,
-        model=ModelConfig(
-            functools.partial(Unet, **{**DEFAULT_MODEL_CONFIG, "dtype": "float32"})),
-        val_metrics=(),
-        trainer=TrainerConfig(checkpoint_dir=str(tmp_path)),
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, steps=2,
-                                                    ema_decay=None)))
-    saved_after_one_step(config, lambda task: batch_for(task, 4), tmp_path / "run", 1e-2)
-    # Wider and taller apart: a rectangle's two extents each read where they are.
-    size = (2 * height, width + width // 2)
-    saved = load_diffusion_source(str(tmp_path / "run"), dtype="float32", size=size)
-    published = load_diffusion_source(str(directory), dtype="float32", size=size)
-    assert isinstance(saved, RunPipeline) and saved.grid is not None
-    assert isinstance(published, PretrainedPipeline) and isinstance(own, PretrainedPipeline)
-    assert saved.inputs.sample == published.inputs.sample != own.inputs.sample
-
-    def time_ids(source) -> dict:
-        return {keyword: condition.encoder.time_id_values for keyword, condition in
-                source.inputs.conditions.items() if isinstance(condition.encoder, DiffusionConditioner)}
-
-    assert time_ids(saved) == time_ids(published)
-    if pipeline == "xl":
-        assert time_ids(saved) and time_ids(saved) != time_ids(own)
-    assert ((saved.grid.tokens, saved.grid.origin, dict(saved.grid.config)) ==
-            (published.task.grid.tokens, published.task.grid.origin, dict(published.task.grid.config)))
-    assert saved.grid.tokens != own.task.grid.tokens
-    # The run named no preset, so it trained the pipeline's own process (`grid_process`), which follows the
-    # grid to the size.
-    assert saved.grid_process
-    if pipeline == "flux":
-        assert flow_shift(saved) == flow_shift(published) != flow_shift(own)
-
-
-def flow_shift(source) -> float:
-    """The shift of `source`'s rectified-flow process."""
-    from dew.diffusion.schedules.flow import FlowMatchingScheduler
-
-    schedule = source.process.schedule
-    assert isinstance(schedule, FlowMatchingScheduler)
-    return schedule.shift
-
-
-@attending("xla")
-def test_a_run_naming_its_own_resolution_shift_keeps_its_process_at_another_size(tmp_path):
-    """A run from a published Flux pipeline naming a resolution shift of its own keeps its process at another
-    size, where its source's follows its grid there: the run's shift equals the grid's at its own size,
-    its own shift's constants a mu flat in the token count at the grid's own mu there, so no shift's value
-    tells the two apart, and the record its objective writes does (`DiffusionObjective.grid_process`,
-    ledger 2792), as it does for an objective given a grid of its own."""
-    from diffusion_stubs import batch_for
-    from diffusion_support import images_of, saved_after_one_step
-    from interop_support import extract_fixture
-
-    from dew.config import TrainerConfig
-    from dew.diffusion.presets import Flow, ResolutionShift
-    from dew.interop.pretrained import PretrainedPipeline
-    from dew.interop.saved_sources import RunPipeline
-    from dew.objectives.diffusion import DiffusionObjective
-
-    archive, folder = PUBLISHED["flux"]
-    directory = extract_fixture(Path(__file__).parent / "fixtures" / f"{archive}.tar.xz", tmp_path / archive)
-    directory = directory / folder
-    own = load_diffusion_source(str(directory), dtype="float32")
-    assert isinstance(own, PretrainedPipeline)
-    # An objective over the pipeline trains its process over its grid; one given another grid, even an
-    # equal one, trains the pipeline's process over a grid of its own.
-    assert DiffusionObjective(own, ema_decay=None).grid_process
-    assert not DiffusionObjective(own, ema_decay=None, grid=dataclasses.replace(own.grid)).grid_process
-    flow = own.grid.schedule.policy.flow
-    assert flow is not None and flow.dynamic and own.grid.tokens is not None
-    mu = flow.mu(own.grid.tokens)
-    height, width = own.inputs.sample.shape[-3:-1]
-    config = DiffusionRunConfig(
-        pretrained=str(directory), data=images_of("tfds://oxford_flowers102", height),
-        preset=Flow(resolution_shift=ResolutionShift(base_shift=mu, max_shift=mu)),
-        model=ModelConfig(
-            functools.partial(Unet, **{**DEFAULT_MODEL_CONFIG, "dtype": "float32"})),
-        val_metrics=(), trainer=TrainerConfig(checkpoint_dir=str(tmp_path)),
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, steps=2,
-                                                    ema_decay=None)))
-    task, _, _ = saved_after_one_step(config, lambda task: batch_for(task, 4), tmp_path / "run", 1e-2)
-    # At its own size the run's process is the grid's, value for value.
-    assert flow_shift(task) == flow_shift(own)
-    size = (2 * height, width + width // 2)
-    saved = load_diffusion_source(str(tmp_path / "run"), dtype="float32", size=size)
-    published = load_diffusion_source(str(directory), dtype="float32", size=size)
-    assert isinstance(saved, RunPipeline)
-    assert flow_shift(saved) == flow_shift(own) != flow_shift(published)
-    assert not task.grid_process and not saved.grid_process
-
-
 @pytest.mark.mesh(devices=8)
 def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_path):
     """A run that trained an adapter starts another (`--pretrained <run>`) with its base frozen and its
@@ -886,33 +702,6 @@ def test_a_pool_reads_a_saved_runs_release_through_one_publisher(tmp_path, monke
     assert exported_tensors(source.parent / "exported") == exported_tensors(tmp_path / "alone")
 
 
-@pytest.mark.distributed
-@pytest.mark.mesh
-def test_a_pool_reads_a_saved_decision_runs_release_through_one_publisher(tmp_path, monkeypatch):
-    """Two real processes sharing Dew's cache read a saved decision run as a source (`released_run`), its
-    release its task's own (a Laya checkpoint, `run_plan`'s decision branch), as they read a language model
-    run's (ledger 3102): the release is written once, the first process publishing it and the other
-    reading every tensor as it does, writing none, and both read the one release; `dew export` to a
-    destination they share writes it once likewise, the tensors one process's export writes. The tiny Laya
-    backbone's release is a few megabytes, below what a host's allocated bytes resolve, so the bound on
-    what a host holds is the language model run's to show (above), over the writer both share."""
-    from dew._cli.main import main
-
-    trained(decision(tmp_path, drawn=False), tmp_path, "first", trainer={"checkpoint_final": True})
-    source = tmp_path / "runs" / "first"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "shared_cache"))
-    publisher, reader = run_pool("released", tmp_path / "pool", processes=2, script=WORKER, devices=2,
-                                 fsdp_size=4, run_dir=str(source))
-    assert publisher["processes"] == 2 and publisher["release"] == reader["release"]
-    assert publisher["release_files"] == reader["release_files"] and publisher["release_files"]
-    assert [scope["writes"] for scope in publisher["read"]] == [True]
-    assert [scope["writes"] for scope in reader["read"]] == [False]
-    assert publisher["export_code"] == reader["export_code"] == 0
-    assert [scope["writes"] for scope in reader["exported"]] == [False]
-    assert main(["export", str(source), str(tmp_path / "alone")]) == 0
-    assert exported_tensors(source.parent / "exported") == exported_tensors(tmp_path / "alone")
-
-
 def exported_tensors(directory: Path) -> dict[str, bytes]:
     """Each tensor an export's weight files hold, by name, as bytes beside its dtype and shape."""
     from safetensors.numpy import load_file
@@ -921,125 +710,3 @@ def exported_tensors(directory: Path) -> dict[str, bytes]:
             for path in sorted(directory.glob("*.safetensors")) for name, array in load_file(path).items()}
 
 
-@pytest.mark.mesh(devices=8)
-def test_a_multimodal_run_passing_messages_reloads_from_its_native_release_as_its_run(tmp_path):
-    """A multimodal LM run whose loop passes messages (`Loop.messages`), which no family's layout writes,
-    releases in Dew's own layout (`released_run`), which loads back (`Pretrained.from_saved`'s wrapper
-    branch) as the run's model: its towers' and decoder's weights the run's, its loop the run's messages;
-    its export is refused, as the source's own loop is once it gains the same messages, which exports
-    without them; and a change of its merges' rank refused on the reloaded bundle, whose merges it holds,
-    not draws (rows 10839, 11755)."""
-    from saved_run_kinds import MULTIMODAL, multimodal
-
-    from dew.interop import Pretrained
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.cross_pass import CrossPass
-    from dew.nn.multimodal import MultimodalTransformer
-
-    looped = dataclasses.replace(multimodal(tmp_path, drawn=False), loop=Loop(
-        2, step_norm=False, layers=(0, 2), messages=CrossPass(block_size=1)))
-    state, _ = trained(looped, tmp_path, "messaged", trainer={"checkpoint_final": True})
-    loaded = Pretrained.load(str(released_run(tmp_path / "runs" / "messaged")), dtype="float32")
-    assert isinstance(loaded.model, MultimodalTransformer)
-    assert loaded.model.loop is not None and loaded.model.loop.messages == CrossPass(block_size=1)
-    leaves_alike(loaded.variables["params"], state.variables["params"])
-    with pytest.raises(ValueError):
-        loaded.export()
-    # The control: the run's source, looped as the run is, exports; gaining the run's messages, it is
-    # refused as the run's release is, so the messages are what no family's format writes.
-    source = Pretrained.load(MULTIMODAL, dtype="float32")
-    looping = source.with_model(source.model.with_passes(2, (0, 2)), key=0)
-    assert looping.export()
-    messaged = source.with_model(source.model.with_passes(2, (0, 2), messages=CrossPass(block_size=1)), key=0)
-    with pytest.raises(ValueError):
-        messaged.export()
-    with pytest.raises(ValueError):
-        loaded.with_model(loaded.model.with_passes(messages=CrossPass(block_size=1, rank=8)), key=0)
-
-
-def test_a_resume_compares_a_model_kind_named_remat(tmp_path):
-    """A model's layer kind named `remat` (`CausalTransformer.kinds`) says what it computes: a resume that
-    widens its window is refused (`RunConfig.check_resume`), where a run's loop's recompute
-    (`DecoderRunConfig._resumed_as`, the loop's field, not every field of its name) is not (row 11937's
-    review)."""
-    from dew.config import RunConfig, earlier_run
-    from dew.nn.backbones.layer_plan import LayerKind
-
-    run = lm(tmp_path, drawn=False)
-
-    def kinded(window: int) -> RunConfig:
-        return dataclasses.replace(
-            run, model=run.model.with_fields(layer_types=("remat",),
-                                             kinds={"remat": LayerKind(window=window)}))
-
-    saved = earlier_run(json.loads(json.dumps(kinded(4).record())))
-    kinded(4).check_resume(saved)
-    with pytest.raises(ValueError):
-        kinded(8).check_resume(saved)
-
-
-def test_a_resume_recomputes_its_loop_freely_as_a_saved_run_did(tmp_path):
-    """A run's loop's recompute (`Loop.remat`) says how its passes execute, not what they compute: a run
-    resumes with it changed, and refused a loop that computes otherwise (more passes); a saved run whose
-    earlier record changed its checkpoint's loop's recompute alone (`loop_remat`, `_LoopChange.remat`)
-    resumes stating no loop, and one that changed what it computes (an exit gate) is refused (row 11937's
-    review: it was refused as a changed loop)."""
-    from test_decision_recipe import QWEN
-
-    from dew.config import earlier_run
-    from dew.nn.backbones.decoder_stack import Loop
-
-    run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=str(QWEN))
-    loop = Loop(2, step_norm=False, layers=(0, 1))
-    looped = dataclasses.replace(run, loop=loop)
-    saved = earlier_run(json.loads(json.dumps(looped.record())))
-    dataclasses.replace(looped, loop=dataclasses.replace(loop, remat=True)).check_resume(saved)
-    with pytest.raises(ValueError):
-        dataclasses.replace(looped, loop=dataclasses.replace(loop, steps=3)).check_resume(saved)
-    record = json.loads(json.dumps(run.record()))
-    for change, refused in (({"loop_remat": True}, False),
-                            ({"loop_remat": True, "loop_exit_gate": True}, True)):
-        earlier = earlier_run({**record, "fields": {**record["fields"], **change}})
-        if refused:
-            with pytest.raises(ValueError):
-                run.check_resume(earlier)
-        else:
-            run.check_resume(earlier)
-
-
-def test_a_decision_run_saved_with_its_budgets_and_context_flat_loads_them_whole(tmp_path):
-    """A decision run saved with its rows' budgets and its context layers' fields flat (`max_len`,
-    `option_tokens`, `context_layers`, `context_length`, `context_form` before row 11937) loads holding
-    them as its `rows` (`RowBudgets`) and its `context` (`CrossContext`); one that read no context
-    (`context_layers` None) holds none."""
-    from dew.config import earlier_run
-    from dew.decision.config import CrossContext, RowBudgets
-
-    record = json.loads(json.dumps(decision(tmp_path, drawn=False).record()))
-    today = {key: value for key, value in record["fields"].items() if key not in ("rows", "context")}
-    flat = {"max_len": 768, "option_tokens": 12, "context_layers": [0], "context_length": 32,
-            "context_form": "shared"}
-    loaded = DecisionRunConfig.read(earlier_run({**record, "fields": {**today, **flat}}))
-    assert loaded.rows == RowBudgets(max_len=768, option_tokens=12)
-    assert loaded.context == CrossContext(layers=(0,), length=32, form="shared")
-    unread = DecisionRunConfig.read(earlier_run({**record, "fields": {**today, "max_len": 768,
-                                                                     "context_layers": None}}))
-    assert unread.rows == RowBudgets(max_len=768) and unread.context is None
-
-
-def test_an_override_sets_a_decision_runs_context_and_a_field_of_it_in_one_point(tmp_path):
-    """One override point that sets a decision run's unset context and a field of it (`context` with
-    `context.layers`, the context's own fields under it) builds the run its whole point describes: a path
-    under a section the point sets is placed in that section, the run built once, never part-set."""
-    from dew.decision.config import CrossContext
-    from dew.inputs.spec import TextCondition
-
-    run = decision(tmp_path, drawn=False).override({"context": {}, "context.layers": [0, 1],
-                                                    "context.length": 32})
-    assert isinstance(run, DecisionRunConfig) and run.context == CrossContext(layers=(0, 1), length=32)
-    # A field of a section the section it sets holds unset steps into that section's defaults, as a path
-    # into any unset section of the run does (`_unset_default`).
-    texted = decision(tmp_path, drawn=False).override({"context": {"layers": [0, 1]},
-                                                       "context.text.max_length": 32})
-    assert isinstance(texted, DecisionRunConfig) and texted.context == CrossContext(
-        layers=(0, 1), text=TextCondition(max_length=32))

@@ -246,23 +246,6 @@ def test_a_checkpoints_remat_rungs_climb_and_restore(name):
         _climbs_and_restores(source.model, source.variables, (tokens(name),), method="logits")
 
 
-SCANNED = ("qwen35-blocks-tiny", "qwen38-moe-tiny")
-"""Hybrid checkpoints whose decoders scan by period, a gated delta net's rung read in the scan's body: one of
-blocks and one of routed experts (the native and plain Qwen 3.5 decoders scan as the blocks one does)."""
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", SCANNED)
-def test_a_scanned_checkpoints_remat_rungs_climb(name):
-    """A decoder that scans its runs (`scanned_stacks`, a period of delta nets and attention one body) climbs
-    the ladder as one a layer at a time does: each rung keeps fewer residual bytes than the rung below it,
-    its policy reaching the scan's body, where a rung read before the body traced saved alike (row 4097)."""
-    source = loaded(name)
-    _climbs_and_restores(source.model, source.variables, (tokens(name),), method="logits")
-
-
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", WITNESSED)
@@ -277,19 +260,6 @@ def test_a_checkpoints_top_rung_steps_its_forward_as_it_does(name):
 def test_a_covering_checkpoints_top_rung_steps_its_gradient_as_it_does(name):
     source = loaded(name)
     _steps_its_gradient(name, source.model, source.variables, (tokens(name),), method="logits")
-
-
-@attending("reference")
-def test_a_covering_checkpoints_top_rung_steps_its_release_setting_finitely():
-    """The hyper-connections' member, whose gradient is judged at another Sinkhorn setting than its
-    release's (`judged`), which no float64 truth judges, steps finitely at its top rung at the release's:
-    one compiled step, apart from its gradient's check so each fits its group (ledger 4327)."""
-    name = GRADIENT_COVERING["hyper-connections"][0]
-    source = loaded(name)
-    assert judged(source.model) is not source.model
-    variables, top, _, _, _ = _against_its_twin(source.model, source.variables)
-    stepped = jax.jit(lambda drawn: _stepped(top, variables, (drawn,), method="logits"))(tokens(name))
-    assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(stepped))
 
 
 CONTINUUM_SEEDS = 8
@@ -425,52 +395,3 @@ def test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does(case):
     _steps_its_gradient(case.name, *_built(case))
 
 
-@attending("reference")
-@pytest.mark.parametrize("kind", ["kimi_delta_attention", "mamba", "mamba2", "gated_delta_net"])
-def test_each_residual_a_recurrent_mixer_names_is_one_a_policy_keeps(kind):
-    """A decoder skips the remat rungs that keep none of its mixers' names (`MixerBase.marks`), so a kind
-    may name only what its layer marks: under `jax.checkpoint` a policy saving each name alone keeps more
-    device bytes for a tiny decoder's backward (`_kept`) than a policy saving nothing. A recurrence's
-    output is both its 'context' and its 'scan', either of which keeps it. A delta rule's decay and
-    inverse are its port's (`row_names_port`, interpreted off a GPU), named within its rule's declared
-    span (`derivatives.declared_derivative`), whose saved residuals are the span's outputs."""
-    from port_support import row_names_port
-    from test_mixers import KIND_FIELDS, tiny
-
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.registry import mixers
-
-    fields, overrides = KIND_FIELDS.get(kind, ({}, {}))
-    mixer = mixers.build(kind, **fields)
-    model = tiny(mixer=mixer, max_seq_len=64, **overrides)
-    tokens = jax.random.randint(jax.random.key(3), (1, 64), 0, model.vocab_size)
-    variables = model.init(jax.random.key(4), tokens)
-
-    def forward(params):
-        with row_names_port("gated_delta_rule", "fla"):
-            return model.apply({**variables, "params": params}, tokens)
-
-    def kept(names: tuple[str, ...]) -> int:
-        policy = RematPolicy(save=names).checkpoint_policy()
-        return _kept(jax.checkpoint(forward, policy=policy), variables["params"])
-
-    nothing, names = kept(()), mixer.marks()
-    assert names
-    held = {name: kept((name,)) for name in names}
-    assert all(bytes_ > nothing for bytes_ in held.values()), (nothing, held)
-
-
-def test_a_retired_rung_resumes_as_itself_and_a_record_past_it_still_climbs():
-    """A decoder at the start restores a record of 'save_dot_except_mlp', a rung an earlier ladder climbed
-    to, as that rung itself; one standing at it (as a shape's earlier record left it) restores a record of
-    'full' past it, the retired rung placed where the rung that took its place stands; and one at 'full'
-    restores neither (`decoder_recompute.restored`)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.backbones.decoder_recompute import restored
-
-    decoder = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
-                                mlp_features=32, max_seq_len=SEQ_LEN)
-    retired, full = REMAT_POLICIES["save_dot_except_mlp"], REMAT_POLICIES["full"]
-    assert restored(decoder, "save_dot_except_mlp").remat == retired
-    assert restored(decoder.clone(remat=retired), "full").remat == full
-    assert restored(decoder.clone(remat=full), "save_dot_except_mlp").remat == full

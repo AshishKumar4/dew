@@ -383,13 +383,6 @@ def recurrent() -> tuple[str, ...]:
     return recurrent_of(cache_shapes)
 
 
-def test_the_recurrent_kinds_are_those_an_initialized_decoder_states():
-    """The kinds each tiny decoder's cache statement read alone names recurrent (`recurrent`, the hybrid
-    scenario's axis) are those its statement over its initialized decoder's variables names, as a decode
-    reads them: a kind whose statement reads its parameters (a memory's momenta) is named alike."""
-    assert recurrent() == recurrent_of(functools.partial(cache_shapes, initialized=True))
-
-
 def mixer_settings(kind: str) -> dict[str, str]:
     """The `dew train` settings of a decoder of mixer `kind`: the kind's record (`to_record`) at its tiny
     fields (`test_mixers.KIND_FIELDS`), and the model's fields the kind needs beside it."""

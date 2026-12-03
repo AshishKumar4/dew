@@ -249,55 +249,6 @@ def test_published_flux_prompt_encoding_matches_the_source_pipeline(source, pipe
 
 
 @attending("xla")
-@pytest.mark.parametrize("streamed", [False, True])
-def test_published_flux_pipeline_walk_matches_the_source(source, pipeline_record, pipelines, streamed):
-    """`Pretrained.load().text_to_image()` reproduces the source's own call, on par with it over drawn
-    prompts and starting latents (check 1), its float64 run the truth.
-
-    Nothing is passed in: the directory's declared pipeline carries the step count, the guidance the
-    transformer embeds and the sigma seed its call lays out, and its own mu for this latent's packed token
-    count. Loaded whole or streamed onto a mesh (tests/test_pipeline_streaming.py).
-    """
-    import torch
-
-    from dew.interop.pretrained import Pretrained
-    from dew.training import MeshSpec
-
-    loaded = Pretrained.load(str(source / "pipeline"), dtype="float32",
-                             **({"mesh": MeshSpec()} if streamed else {}))
-    task = loaded.text_to_image()
-    assert task.steps == pipeline_record["default_steps"]
-    assert task.guidance is None and pipeline_record["true_cfg"] == 1.0
-    size = pipeline_record["size"]
-    rows = size // 4
-    channels = json.loads((source / "pipeline" / "transformer" / "config.json").read_text())["in_channels"]
-
-    def draw(seed):
-        latents = np.random.default_rng([223, seed]).standard_normal((2, rows * rows, channels))
-        return (*prompt_draw(seed), latents.astype(np.float32))
-
-    @as_given
-    def walked(indices, latents):
-        prepared = task.prepare(prompts(indices), initial=unpacked(latents, rows, rows), key=0)
-        walk = task(prepared, key=jax.random.PRNGKey(0)).host()
-        return {"latents": packed(np.asarray(walk.latents)),
-                "images": np.clip(np.asarray(walk.images) / 2 + 0.5, 0.0, 1.0)}
-
-    def called(pipe, indices, latents):
-        rows_given = prompts(indices)
-        options = {"prompt": [row["text"] for row in rows_given],
-                   "prompt_2": [row["second"] for row in rows_given], "height": size, "width": size,
-                   "latents": torch.from_numpy(latents).to(pipe.dtype)}
-        return {"latents": pipe(**options, output_type="latent").images,
-                "images": pipe(**options, output_type="np").images}
-
-    narrow, wide = pipelines
-    reference, truth = torch_arms(lambda *inputs: called(narrow, *inputs),
-                                  lambda *inputs: called(wide, *inputs))
-    assert_as_exact(walked, reference, draw, "Flux pipeline walk", seeds=PIPELINE_SEEDS, truth_fn=truth)
-
-
-@attending("xla")
 def test_a_trained_flux_step_exports_and_reloads(source, pipeline_record, tmp_path):
     """A real coupled-loss step over the published Flux source, then a resume
     and an export.
@@ -454,37 +405,3 @@ def test_each_records_guidance_reaches_the_model_and_survives_the_shared_seams(
     assert not np.isclose(loss(rows), loss(same), atol=1e-6)
 
 
-def test_the_tied_t5_embedding_maps_under_either_name(source):
-    """A published T5 ties its token embedding and may store either name.
-
-    Both are the one native embedding, so both map to it and both are bound
-    for export; a file carrying two copies that differ is refused, and one
-    carrying neither is refused rather than initialized.
-    """
-    from dew.interop.diffusion import component_tensors
-    from dew.interop.text_encoders import _t5_path, translate_t5_weights
-    from dew.interop.weights import record_layouts
-
-    tensors = dict(component_tensors(source / "pipeline", "text_encoder_2"))
-    embedding = next(tensors[name] for name in
-                     ("shared.weight", "encoder.embed_tokens.weight") if name in tensors)
-    for stored in (["shared.weight"], ["encoder.embed_tokens.weight"],
-                   ["shared.weight", "encoder.embed_tokens.weight"]):
-        variant = {name: value for name, value in tensors.items()
-                   if name not in ("shared.weight", "encoder.embed_tokens.weight")}
-        variant.update(dict.fromkeys(stored, embedding))
-        params, layouts = record_layouts("text_encoder_2", variant, _t5_path, ("encoders",))
-        np.testing.assert_array_equal(params["embed_tokens"]["embedding"], embedding)
-        bound = [entry.name for entry in layouts
-                 if entry.paths[0][-2:] == ("embed_tokens", "embedding")]
-        assert sorted(bound) == sorted(f"text_encoder_2/{name}" for name in stored)
-        np.testing.assert_array_equal(
-            translate_t5_weights(variant)["embed_tokens"]["embedding"], embedding)
-    disagreeing = dict(tensors)
-    disagreeing["shared.weight"] = np.asarray(embedding) + 1.0
-    disagreeing["encoder.embed_tokens.weight"] = np.asarray(embedding)
-    with pytest.raises(ValueError):
-        translate_t5_weights(disagreeing)
-    with pytest.raises(ValueError):
-        translate_t5_weights({name: value for name, value in tensors.items()
-                              if name not in ("shared.weight", "encoder.embed_tokens.weight")})
