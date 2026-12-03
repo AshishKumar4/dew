@@ -36,7 +36,8 @@ def _fold_sides(arrays: tuple, axes_of: tuple, batched_flags, axis_size: int, ro
 
     Normalizes singleton `('groups', ...)` axes on dense sides (squeezing `(B, 1, ...)` -> `(B, ...)` when
     mapped and preserving `(1, ...)` for `_expand_groups` when unmapped). Returns
-    `(folded_arrays, folded_axes, needs_grouped)` or `None` if an axis ordering cannot be folded."""
+    `(folded_arrays, folded_axes, needs_grouped)` or `None` if an axis ordering cannot be folded, or a mapped
+    side has no groups' axis (its hook would read it at another signature)."""
     flags = tuple(batched_flags) if arrays else ()
     folded_arrays = []
     folded_axes = []
@@ -58,16 +59,10 @@ def _fold_sides(arrays: tuple, axes_of: tuple, batched_flags, axis_size: int, ro
                 return None
             folded_arrays.append(_broadcast_rows(array, axis_size, rows_each, batched))
             folded_axes.append(axes)
-        elif batched and axes and axes[0] is None:
-            # A side broadcast along the rows (a bias `[1, width]`, `[B, 1, width]` batched): each batch's
-            # value its group's, the rows' singleton the groups' axis, so a group's rows read it rank-equal.
-            needs_grouped = True
-            folded_arrays.append(array[:, 0])
-            folded_axes.append((GROUPS, *axes[1:]))
         elif batched:
-            needs_grouped = True
-            folded_arrays.append(array)
-            folded_axes.append((GROUPS, *axes))
+            # A mapped side of no groups' axis: as a groups' one each group's rows would read it at a rank its
+            # hook was not called at (row 15221), so the call is unfolded, its hook at its own signature.
+            return None
         else:
             folded_arrays.append(array)
             folded_axes.append(axes)
@@ -84,14 +79,15 @@ def _expand_groups(arrays: tuple, axes_of: tuple, axis_size: int) -> tuple:
 
 
 def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, args: tuple, *,
-                   interpret_on_cpu: bool = False):
+                   interpret_on_cpu: bool = False, element_fn: Callable | None = None):
     """Execute an unfoldable vmapped GEMM preserving named dispatch:
     - Named `cutlass` / `xla` and native (non-interpreted) `triton` run through `dispatch_fn` so CUTLASS FFI
       sequential batching (row 4389), Triton `pallas_call` batching, and route selection stay active
       (raising `KernelRefused` when the named route refuses the call).
     - Non-batchable forced kernels (`mosaic`, or CPU-interpreted `triton`) run the named kernel once a batch
-      element (`lax.map`), as the unmapped calls run: a nested vmap's outer map over a grouped call's side (a
-      bias the inner one made a group's) never silently falls back to XLA.
+      element (`lax.map` of `element_fn`, the batched call itself where given, so an enclosing vmap batches
+      each element's call by this rule again: a nested vmap over a side alone), as the unmapped calls run,
+      never silently XLA's.
     - Auto selection (`forced is None`) maps `portable_fn` cleanly."""
     from dew.nn.kernels import generation, selection, xla_products
 
@@ -110,7 +106,7 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
             taken = iter(sliced)
             each = [next(taken) if mapped else leaf
                     for leaf, mapped in zip(leaves, mapped_along, strict=True)]
-            return dispatch_fn(*jax.tree.unflatten(structure, each))
+            return (element_fn or dispatch_fn)(*jax.tree.unflatten(structure, each))
 
         mapped = jax.lax.map(one, mapped_leaves)
     else:
@@ -160,7 +156,8 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
                                     dense=not grouped)
                 batched_out = jax.tree.map(lambda y: y.reshape(axis_size, rows_each, *y.shape[1:]), flat_out)
                 return batched_out, jax.tree.map(lambda _: True, batched_out)
-        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, interpret_on_cpu=interpret_on_cpu)
+        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, interpret_on_cpu=interpret_on_cpu,
+                              element_fn=dispatched)
 
     return lambda *args: _with_committed(dispatched, *args)
 
@@ -190,6 +187,7 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
                 sizes_in = jnp.full((axis_size,), rows_each, jnp.int32)
                 grouped_out = run_gemm_t(lhs_flat, rhs_flat, sizes_in, pro_arrs, pro_ax, dense=False)
                 return grouped_out[:, None, :, :], True
-        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, interpret_on_cpu=interpret_on_cpu)
+        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, interpret_on_cpu=interpret_on_cpu,
+                              element_fn=dispatched)
 
     return lambda *args: _with_committed(dispatched, *args)
