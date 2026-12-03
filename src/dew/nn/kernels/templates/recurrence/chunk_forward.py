@@ -242,8 +242,9 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     fused = skip if call.gated_keys else None
     epilogue, sides = None, ()
     # The epilogue normalizes a row whole across its value blocks; a chunk walked a block of rows at a time
-    # (`Call.pair`) stores its rows a block at a time, so there the layers' norm follows the launch.
-    after = normed if normed is not None and call.pair_blocks > 1 else None
+    # (`Call.pair`) stores its rows a block at a time, so there the layers' norm follows the launch, but for
+    # one whose group spans several heads, whose launch emits its rows' sums a block at a time (`heads`).
+    after = normed if normed is not None and call.pair_blocks > 1 and normed.heads == 1 else None
     if normed is not None and after is None:
         # The norm a row hook over the head's real values (`norms.norm_row_hook`): its gate laid as the
         # output's rows and heads are, its weight every head's, each padded to the launch's value width.
