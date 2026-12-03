@@ -515,6 +515,9 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
 
     name = qualified.rsplit(".", 1)[1]
     found, signatures = [], set()
+    # The forms chosen so far, each standing in for the site at its own signature while the rest are chosen:
+    # a 16-bit case's derivative reads the site in float32 (`_provisional`).
+    made: dict[tuple, Callable] = {}
     for case, primals in enumerate(form.cases.operands):
         values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
                        for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
@@ -534,20 +537,23 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
             for policy in form.cases.policies:
                 label = f"{qualified} ({policy}, {target}, {case})"
                 gate = admits(function, operands, cases, label, truth=truth)
+                key = (policy, tangents.TARGET, signature)
+                single = not isinstance(jax.eval_shape(function, *operands), tuple)
 
-                def own(candidate: Callable, policy: str = policy, operands=operands, held=held) -> bool:
+                def own(candidate: Callable, key=key, single=single, held=held) -> bool:
                     # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
                     # differentiates as itself: its own form stands in for the site's while it is held.
-                    with _provisional(name, policy, operands, candidate):
+                    with _provisional(name, single, {**made, key: candidate}):
                         return held(candidate)
 
                 # Anywhere else the site is differentiated while its form is chosen, the meaning's own
                 # derivative, the form as written, stands in for it.
-                with _generating(policy, target), _provisional(name, policy, operands, function):
+                with _generating(policy, target), _provisional(name, single, {**made, key: function}):
                     choice = error.choose(function, operands, accurate=policy == "accurate",
                                           saturation=algebra.SATURATION, admits=gate, in_range=own)
                     candidate = choice.chosen
                     closed = jax.make_jaxpr(candidate.form or candidate.function)(*operands)
+                made[key] = candidate.function
                 text, _ = printed.source(closed, "form", compensated=candidate.compensated,
                                          borrow_shapes=True)
                 found.append(_Chosen(name, policy, target, case, operands, text,
@@ -671,11 +677,10 @@ def _bootstrapping() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _provisional(name: str, policy: str, operands: Sequence[jax.ShapeDtypeStruct],
-                 candidate: Callable) -> Iterator[None]:
-    """`candidate` as the derived tangent `name`'s form at its operands' dtype signature while it is held
-    (`_tangent_chosen`), in the generated module generation runs (`_bootstrap`), the module's own table
-    restored after it."""
+def _provisional(name: str, single: bool, entries: Mapping[tuple, Callable]) -> Iterator[None]:
+    """`entries` (each a form by its policy, target and dtype signature) as the derived tangent `name`'s forms
+    in the generated module generation runs (`_bootstrap`) while a form of it is chosen (`_tangent_chosen`),
+    the module's own table restored after it."""
     import types
 
     from dew.algebra import tangents
@@ -686,13 +691,13 @@ def _provisional(name: str, policy: str, operands: Sequence[jax.ShapeDtypeStruct
     table = _generated.table_name(name)
     held = getattr(module, table, None)
 
-    def flat(*values):
-        found = candidate(*values)
-        return found if isinstance(found, tuple) else (found,)
+    def flat(function: Callable) -> Callable:
+        def flattened(*values):
+            found = function(*values)
+            return found if isinstance(found, tuple) else (found,)
+        return flattened
 
-    single = not isinstance(jax.eval_shape(candidate, *operands), tuple)
-    cases = {} if held is None else dict(held.cases)
-    cases[policy, tangents.TARGET, _generated.dtypes_of(operands)] = flat
+    cases = {key: flat(function) for key, function in entries.items()}
     setattr(module, table, _generated.Forms(single=single, cases=cases, shaped=False))
     try:
         yield
