@@ -66,8 +66,9 @@ def trained_counts(saved: list[JSON], counts: list[JSON]) -> list[JSON]:
     return [None if held is None else count for held, count in zip(saved, counts, strict=False)]
 
 
-def _phase(batch: Batch) -> int:
-    """The phase `batch` was read in: its host `PHASE`'s index, 0 where its data has none."""
+def phase_of(batch: Batch) -> int:
+    """The phase `batch` was read in: its host `PHASE`'s index, 0 where its data has none (a loader's that
+    marks no phase, its one phase's)."""
     return batch[PHASE].index if PHASE in batch else 0
 
 
@@ -201,7 +202,7 @@ class PhasePasses[L, E]:
         """The count of the phase `batch` was read in (its host `PHASE`, phase 0 where its data has none);
         None where the run states no counts; the cap where it draws one per microbatch, whatever phase its
         data reads. A phase past the counts is refused, naming both."""
-        return self._count_at(_phase(batch))
+        return self._count_at(phase_of(batch))
 
     def _count_at(self, phase: int) -> int | None:
         """`count` of a batch of phase `phase`."""
@@ -217,7 +218,7 @@ class PhasePasses[L, E]:
     def steps(self, batch: Batch) -> tuple[DeviceStep, ...]:
         """The device steps of the phase `batch` was read in (`devices`, its host `PHASE`, phase 0 where its
         data has none), the one set where every phase runs it."""
-        return self._selected(_phase(batch))[1]
+        return self._selected(phase_of(batch))[1]
 
     def _selected(self, phase: int) -> tuple[int | None, tuple[DeviceStep, ...], int]:
         """What the step of a batch of phase `phase` runs, read once off the phase: its count (`count`), its
@@ -289,7 +290,7 @@ class PhasePasses[L, E]:
         """The count of the phase `batch` was read in (`count`) and its device steps (`steps`), taken as the
         step being compiled's (`current`, `device`): the one place a step's phase is read before it is
         built."""
-        self.phase = _phase(batch)
+        self.phase = phase_of(batch)
         self.current, self.device, self.first = self._selected(self.phase)
         return self.current
 
@@ -297,7 +298,7 @@ class PhasePasses[L, E]:
         """`at`, for a batch the fit's main loop steps its state on: the phase it was read in held as
         trained (`trained`) besides."""
         if self.counts and self.sampled is None:
-            self.trained = self.trained | {_phase(batch)}
+            self.trained = self.trained | {phase_of(batch)}
         return self.at(batch)
 
     def began(self, *, handed: bool) -> None:
@@ -322,7 +323,7 @@ class PhasePasses[L, E]:
         read in rather than the step being compiled's: the step a batch read ahead of the loop's is placed
         for (a prefetch worker's, `dew.training._fit.FitRun.placing`), and a later phase's as the loop
         keys it (`dew.training.ahead.phase_key`)."""
-        passes, _, first = self._selected(_phase(batch))
+        passes, _, first = self._selected(phase_of(batch))
         return self.key_at(signature, self._program(passes, first))
 
     @property
