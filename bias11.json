@@ -1,0 +1,124 @@
+{
+ "sha": "0ff237c471111a88187d5d791758ef8e4e52739f",
+ "selection": "named",
+ "items": [
+  {
+   "item": "tests/test_dense.py",
+   "green": false,
+   "why": "exit 3",
+   "finished": false,
+   "cases": {},
+   "seconds": {},
+   "tail": "tests/test_dense.py:737: in biases\n    calls = kernel_calls(lowered_for(call, shapes, \"sm90\", expected))\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\ntests/kernel_compile.py:320: in lowered_for\n    traced = jax.jit(fn).trace(*placed)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^\ntests/test_dense.py:729: in call\n    return layer.apply({\"params\": {\"kernel\": kernel, \"bias\": bias}}, x)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsrc/dew/nn/dense.py:496: in __call__\n    return self._envelope(self._linear, inputs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsrc/dew/nn/dense.py:500: in _envelope\n    return linear(inputs)\n           ^^^^^^^^^^^^^^\nsrc/dew/nn/dense.py:574: in _linear\n    return _biased(self, inputs, kernel, dimensions, bias, lambda bias: bias, stored, tensor_scale=scale)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsrc/dew/nn/dense.py:283: in _biased\n    return _product(layer, inputs, kernel, dimensions, None if bias is None else shaped(bias),\nsrc/dew/nn/dense.py:226: in _product\n    return projections.dot_general(product, projections.kernel_path(layer), columns)(\nsrc/dew/nn/kernels/projections.py:831: in product\n    if launched(rows, rhs, out_dtype, precision):\n       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsrc/dew/nn/kernels/projections.py:1142: in launched\n    return launches(rows_type, matrix_type, out_dtype, precision, whole=whole)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsrc/dew/nn/kernels/projections.py:1151: in launches\n    taken, found = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole)\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsrc/dew/nn/kernels/projections.py:1177: in _decided\n    return _cache.holding(_DECISIONS, key, made, DECISIONS_HELD)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nsrc/dew/_cache.py:582: in holding\n    value = made()\n            ^^^^^^\nsrc/dew/nn/kernels/projections.py:1173: in made\n    taken = _launche\nrun_tests: no report\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_joined.py",
+   "green": false,
+   "why": "tests/test_joined.py#5/5: exit 3: tests/test_joined.py::test_projections_of_two_products_do_not_join",
+   "finished": false,
+   "cases": {
+    "tests/test_joined.py": "passed"
+   },
+   "seconds": {},
+   "tail": "FAILURE tests.test_joined::test_projections_of_two_products_do_not_join: assert (False, False) == (False, True)\n  \n  At index 1 diff: False != True\n  \n  Full diff:\n    (\n        False,\n  -     True,\n  +     False,\n    )\n......F............................                                      [100%]\n=================================== FAILURES ===================================\n_________________ test_projections_of_two_products_do_not_join _________________\ntests/test_joined.py:200: in test_projections_of_two_products_do_not_join\n    assert Pair().apply(params, x) == (False, True)\nE   assert (False, False) == (False, True)\nE     \nE     At index 1 diff: False != True\nE     \nE     Full diff:\nE       (\nE           False,\nE     -     True,\nE     +     False,\nE       )\nshared XLA cache: 637 programs fetched (4.6 MB read), 637 of those listed loaded, 0 bundles uploaded (0.0 MB)\n=========================== short test summary info ============================\nFAILED tests/test_joined.py::test_projections_of_two_products_do_not_join - assert (False, False) == (False, True)\n  \n  At index 1 diff: False != True\n  \n  Full diff:\n    (\n        False,\n  -     True,\n  +     False,\n    )\n1 failed, 34 passed, 8 deselected in 100.08s (0:01:40)\n\nrun_tests: no report\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_fp8_preset.py",
+   "green": true,
+   "why": "4 groups green",
+   "finished": true,
+   "cases": {
+    "tests/test_fp8_preset.py": "passed"
+   },
+   "seconds": {},
+   "tail": "..................                                                       [100%]\n=============================== warnings summary ===============================\ntests/test_fp8_preset.py::test_a_training_step_in_the_fp8_preset_is_on_par_with_a_fake_quantized_model\n  /home/ci/work/dew/dew/.venv-3.12/lib/python3.12/site-packages/jax/_src/ops/scatter.py:105: FutureWarning: scatter inputs have incompatible types: cannot safely cast value from dtype=int64 to dtype=int32 with jax_numpy_dtype_promotion=standard. In future JAX releases this will result in an error.\n    warnings.warn(\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\nshared XLA cache: 1239 programs fetched (9.3 MB read), 1237 of those listed loaded, 1 bundles uploaded (9.2 MB)\n18 passed, 46 deselected, 1 warning in 75.76s (0:01:15)\nrun_tests: {\"tests\": 18, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 18, \"cases\": {}}\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_bf16_window.py",
+   "green": true,
+   "why": "2 groups green",
+   "finished": true,
+   "cases": {
+    "tests/test_bf16_window.py": "passed"
+   },
+   "seconds": {},
+   "tail": ".......................                                                  [100%]\nshared XLA cache: 750 programs fetched (4.4 MB read), 750 of those listed loaded, 0 bundles uploaded (0.0 MB)\n23 passed, 19 deselected in 74.26s (0:01:14)\nrun_tests: {\"tests\": 23, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 23, \"cases\": {}}\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_column_product.py",
+   "green": true,
+   "why": "12 passed, 0 skipped",
+   "finished": true,
+   "cases": {
+    "tests/test_column_product.py": "passed"
+   },
+   "seconds": {},
+   "tail": "............                                                             [100%]\nshared XLA cache: 2656 programs fetched (12.0 MB read), 2656 of those listed loaded, 0 bundles uploaded (0.0 MB)\n12 passed in 30.79s\nrun_tests: {\"tests\": 12, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 12, \"cases\": {}}\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_projection_shards.py",
+   "green": true,
+   "why": "19 passed, 0 skipped",
+   "finished": true,
+   "cases": {
+    "tests/test_projection_shards.py": "passed"
+   },
+   "seconds": {},
+   "tail": "...................                                                      [100%]\nshared XLA cache: 54 programs fetched (0.7 MB read), 49 of those listed loaded, 1 bundles uploaded (1.6 MB)\n19 passed in 65.67s (0:01:05)\nrun_tests: {\"tests\": 19, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 19, \"cases\": {}}\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_gemm_template.py",
+   "green": true,
+   "why": "15 groups green",
+   "finished": true,
+   "cases": {
+    "tests/test_gemm_template.py": "passed"
+   },
+   "seconds": {},
+   "tail": "......                                                                   [100%]\nshared XLA cache: 39 programs fetched (1.4 MB read), 39 of those listed loaded, 0 bundles uploaded (0.0 MB)\n6 passed, 324 deselected in 74.49s (0:01:14)\nrun_tests: {\"tests\": 6, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 6, \"cases\": {}}\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_gemm_vmap.py",
+   "green": true,
+   "why": "4 passed, 0 skipped",
+   "finished": true,
+   "cases": {
+    "tests/test_gemm_vmap.py": "passed"
+   },
+   "seconds": {},
+   "tail": "....                                                                     [100%]\n=============================== warnings summary ===============================\ntests/test_gemm_vmap.py::test_vmap_unfolded_named_triton_lowers_for_cuda\ntests/test_gemm_vmap.py::test_vmap_unfolded_named_triton_lowers_for_cuda\ntests/test_gemm_vmap.py::test_vmap_unfolded_named_triton_lowers_for_cuda\ntests/test_gemm_vmap.py::test_vmap_unfolded_named_triton_lowers_for_cuda\n  /home/ci/work/dew/dew/.venv-3.12/lib/python3.12/site-packages/jax/_src/pallas/pallas_call.py:938: DeprecationWarning: The Pallas Triton backend is deprecated and will be removed in a future JAX version. To keep using Pallas on GPU, please migrate to the Mosaic GPU backend. To keep using Triton, switch to the official Triton bindings and jax_triton.\n    return rule(ctx, *in_nodes, compiler_params=compiler_params, **params)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\nshared XLA cache: 167 programs fetched (1.7 MB read), 147 of those listed loaded, 1 bundles uploaded (1.4 MB)\n4 passed, 4 warnings in 41.91s\nrun_tests: {\"tests\": 4, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 4, \"cases\": {}}\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_contracts_gemm.py",
+   "green": true,
+   "why": "6 groups green",
+   "finished": true,
+   "cases": {
+    "tests/test_contracts_gemm.py": "passed"
+   },
+   "seconds": {},
+   "tail": ".........................                                                [100%]\nshared XLA cache: 455 programs fetched (4.2 MB read), 455 of those listed loaded, 1 bundles uploaded (4.5 MB)\n25 passed, 149 deselected in 84.07s (0:01:24)\nrun_tests: {\"tests\": 25, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 25, \"cases\": {}}\n",
+   "evidence": []
+  },
+  {
+   "item": "tests/test_bf16_reference.py",
+   "green": true,
+   "why": "11 groups green",
+   "finished": true,
+   "cases": {
+    "tests/test_bf16_reference.py": "passed"
+   },
+   "seconds": {},
+   "tail": ".                                                                        [100%]\nshared XLA cache: 1354 programs fetched (6.2 MB read), 4 of those listed loaded, 0 bundles uploaded (0.0 MB)\n1 passed in 46.78s\nrun_tests: {\"tests\": 1, \"failures\": 0, \"errors\": 0, \"skipped\": 0, \"passed\": 1, \"cases\": {}}\n",
+   "evidence": []
+  }
+ ]
+}
