@@ -1395,10 +1395,11 @@ def _scores_back_held(call: Call, grads: Operand) -> Held:
     registers to ptxas at Kimi's log-linear level, jsf-llc120d)."""
     chunk, given, held = call.chunk, call.given, dataclasses.replace(call.held, rows=call.rows)
     narrow = [] if grads.stored == jnp.float32 else held_tile(grads, chunk, chunk)
-    # An fp32 call's value products two accumulators across the value blocks, the corrections' and the
-    # leading product's (`_leading_apart`).
-    leading_apart = max(given.parts, held.parts) > 2
-    phases = ([f32(chunk, chunk)] * (3 + (grads.parts > 1) + leading_apart)
+    # An fp32 call's value products take two accumulators across the value blocks (`_leading_apart`), the
+    # leading one live while the scores' and pairs' tiles are not: counted beside them, the fp32 turned
+    # call's packed backward stated more than an H100 holds, where ptxas holds it unspilled
+    # (test_an_fp32_turned_training_step_certifies_on_h100).
+    phases = ([f32(chunk, chunk)] * (3 + (grads.parts > 1))
               + narrow
               + masks(chunk, chunk)
               # In turn: the queries against the keys read transposed ('local_t'); the output's gradient
