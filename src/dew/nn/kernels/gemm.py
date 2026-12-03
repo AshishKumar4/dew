@@ -1691,9 +1691,8 @@ def _bias_summed(epilogue, count: int, accs: tuple, sides: tuple, axes_of: tuple
                     values_in = [broadcast_summed(value, shape, tuple(range(len(shape))), dtype=value.dtype)
                                  if isinstance(var, core.Var) and var in spread and value.shape != shape
                                  else value for var, value in zip(eq.invars, values_in, strict=True)]
-                subfuns, params = eq.primitive.get_bind_params(eq.params)
                 with eq.ctx.manager:
-                    out = eq.primitive.bind(*subfuns, *values_in, **params)
+                    out = eq.primitive.bind(*values_in, **eq.params)
             env.update(zip(eq.outvars, out if eq.primitive.multiple_results else (out,), strict=True))
         return tuple(map(read, closed.jaxpr.outvars))
 
