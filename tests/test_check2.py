@@ -2,6 +2,7 @@
 primitive at a time, natively, each equation held to its own operation's contract, as the lane
 computes (`lane`, measured on it), and a primitive without a contract refused."""
 
+import contextlib
 import itertools
 
 import certified as ct
@@ -19,6 +20,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.extend import core as jcore
 from jax.extend.core import primitives
 
+from dew.nn.kernels import generation
 from dew.nn.precision import correctly_rounded_divide_p
 
 
@@ -1701,11 +1703,15 @@ def test_the_recurrence_step_witness_holds_an_unbounded_steep_column(dtype, part
 
 
 @INTERPRETS
-def test_the_recurrence_step_witness_holds_a_write_gate_on_the_keys_side_and_refuses_one_dropped():
+@pytest.mark.parametrize("route", [None, "sm80"], ids=["its target's", "an A100's"])
+def test_the_recurrence_step_witness_holds_a_write_gate_on_the_keys_side_and_refuses_one_dropped(route):
     """The step witness (row 2084 (e)) where the write gate takes the keys' side, Mamba2's SSD under the fast
-    forms (`rw.assert_keys_gated_witnessed`): every record a bf16 call of three chunks keeps inside its step's
-    enclosure, and a kernel reading every write gate as one refused."""
-    rw.assert_keys_gated_witnessed(rw.interpreted_lane())
+    forms (`rw.assert_keys_gated_witnessed`): every record a bf16 call of three chunks or more keeps inside
+    its step's enclosure, its boundaries in limbs, a kernel reading every write gate as one refused and one
+    read from swapped limbs refused; on the group's target and an A100's, whose chunk its price and shared
+    memory hold (`template.chunk_of`)."""
+    with generation.assumed(route, interpreted=True) if route else contextlib.nullcontext():
+        rw.assert_keys_gated_witnessed(rw.interpreted_lane())
 
 
 @INTERPRETS

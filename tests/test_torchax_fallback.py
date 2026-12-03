@@ -1749,8 +1749,11 @@ def a_bf16_tier_three_qwen3_next_steps_through_dews_native_kernels(tmp_path):
     torch.manual_seed(0)
     model = transformers.Qwen3NextForCausalLM(transformers.Qwen3NextConfig(**QWEN3_NEXT_GPU)).eval()
     model.save_pretrained(tmp_path)
-    loaded = Pretrained.load(tmp_path, dtype="bfloat16", fallback="torchax")
-    params = {name: jnp.asarray(leaf) for name, leaf in loaded.variables["params"].items()}
+    # Held on the host (`on_host`): a GPU tier part's prepare, its device compiling only, places nothing
+    # (bible §8), so it traces and lowers the step below and reaches the check-1 site, whose run places each
+    # call's operands as a host tree's are.
+    loaded = Pretrained.load(tmp_path, dtype="bfloat16", fallback="torchax", on_host=True)
+    params = dict(loaded.variables["params"])
     tokens = np.random.default_rng(0x13280).integers(0, QWEN3_NEXT["vocab_size"], (ROWS, SEQ + 1)).astype(
         np.int32)
     objective = LMObjective(loaded, seq_len=SEQ, ema_decay=None)
@@ -1766,8 +1769,8 @@ def a_bf16_tier_three_qwen3_next_steps_through_dews_native_kernels(tmp_path):
     assert isinstance(loaded.model, TorchCausalLM)
     computed = {name: leaf.astype(jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf
                 for name, leaf in params.items()}
-    forward, _, _ = loaded.model.graph.traced(computed, loaded.variables["buffers"],
-                                              jnp.asarray(tokens[:, :-1]), None, train=False)
+    forward, _, _ = loaded.model.graph.traced(computed, loaded.variables["buffers"], tokens[:, :-1], None,
+                                              train=False)
     handed = [tuple(var.aval.dtype for var in eqn.invars[:3] if isinstance(var.aval, ShapedArray))
               for eqn in equations(forward.jaxpr)
               if eqn.primitive.name == "jit" and eqn.params["name"] == "delta_rule"]

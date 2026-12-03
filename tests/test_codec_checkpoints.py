@@ -123,12 +123,14 @@ PACKED_ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 """The attention's Linears `_w4a16_qwen3` stores as W4A16_NVFP4 too where asked, beside their biases."""
 
 
-def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None = None) -> Path:
+def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None = None,
+                 activations: bool = False) -> Path:
     """A one-layer Qwen3 whose MLP's Linears ModelOpt stores as W4A16_NVFP4 (`quant_algo`, the layers whose
     scales are stored): U8 pairs of drawn codes, drawn E4M3 block scales and a float32 global scale, each
     depth one NVFP4 stage (256, `formats.NVFP4_STAGE`); its attention bf16, or with `attention` W4A16 too
     and biased (`attention_bias`, Qwen2's), its norms and embedding bf16, the embedding its tied head, or
-    with `untied` an output head of its own stored W4A16 under that tensor scale."""
+    with `untied` an output head of its own stored W4A16 under that tensor scale. With `activations` they
+    are W4A4 (`NVFP4`), each beside a drawn float32 input scale its input quantizes under."""
     import ml_dtypes
     from safetensors.numpy import save_file
 
@@ -175,18 +177,83 @@ def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None 
         tensors[stem + "_scale"] = scales.astype(ml_dtypes.float8_e4m3fn)
         overall = untied if stem == "lm_head.weight" else rng.uniform(0.002, 0.02)
         tensors[stem + "_scale_2"] = np.asarray(overall, np.float32)
+        if activations:
+            tensors[stem.removesuffix("weight") + "input_scale"] = np.asarray(rng.uniform(0.001, 0.004),
+                                                                               np.float32)
     config = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": width,
               "intermediate_size": inner, "num_hidden_layers": 1, "num_attention_heads": heads,
               "num_key_value_heads": kv, "head_dim": head, "hidden_act": "silu", "vocab_size": 96,
               "max_position_embeddings": 64, "rms_norm_eps": 1e-6, "tie_word_embeddings": untied is None,
               "attention_bias": attention, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
               "layer_types": ["full_attention"], "dtype": "bfloat16",
-              "quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4",
+              "quantization_config": {"quant_method": "modelopt",
+                                      "quant_algo": "NVFP4" if activations else "W4A16_NVFP4",
                                       "producer": {"name": "modelopt", "version": "0.47.0"}}}
     directory.mkdir(parents=True)
     (directory / "config.json").write_text(json.dumps(config))
     save_file(tensors, str(directory / "model.safetensors"), metadata={"format": "pt"})
     return directory
+
+
+W4A4_SEEDS = 8
+"""The draws check 1 declares for a W4A4 source's packed logits (`seeds_for`'s, sized on armada)."""
+
+
+@attending("reference")
+def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_decoded_ones_do(tmp_path):
+    """A ModelOpt source's W4A4 NVFP4 Linears (`NVFP4`: each weight's codes under its block and tensor
+    scales, its input quantized and dequantized under a stored input scale) loaded packed at bfloat16
+    (row 11674): each kernel an NVFP4 matrix in `QUANTIZATION`, its input scale beside it as the decoded
+    load holds it, and the packed model's logits on par with the decoded load's, which quantizes its
+    inputs alike and multiplies its decoded weights (check 1, the truth that load in float64, its input
+    quantization's scale arithmetic the fp32 its format states and run as given, every product float64,
+    sized at 8 on armada); its logits moved by a site's input scale (its packed products read the quantized
+    rows); a packed load
+    at another dtype, whose product would round its quantized rows again, is refused."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+    from reference_error import as_given, assert_as_exact
+
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import INPUT_SCALES, QUANTIZATION
+
+    source = _w4a16_qwen3(tmp_path / "source", activations=True)
+    packed = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+    decoded = Pretrained.load(source, dtype="bfloat16")
+    held = flatten_dict(dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4))
+    banks = {path[:-1] for path, leaf in held.items() if isinstance(leaf, NvFp4)}
+    scales = {path[:-1]: np.asarray(leaf) for path, leaf in held.items() if path[-1] == INPUT_SCALES["nvfp4"]}
+    assert sorted(path[-1] for path in banks) == sorted(PACKED_MLP) and set(scales) == banks
+    stored = flatten_dict(dict(decoded.variables[QUANTIZATION]))
+    for site, scale in scales.items():
+        np.testing.assert_array_equal(scale, np.asarray(stored[(*site, INPUT_SCALES["nvfp4"])]))
+
+    def draw(seed: int):
+        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
+
+    wide = decoded.model.clone(dtype="float64")
+
+    @as_given
+    def truth(tokens):
+        # The source's input QDQ computes its scales in fp32 by its format (`quantization.nvfp4_input_qdq`):
+        # a stated rounding, which the gate reads only as casts; every other operation float64.
+        with jax.enable_x64(new_val=True):
+            variables = jax.tree.map(lambda leaf: np.asarray(leaf, np.float64) if np.issubdtype(
+                np.asarray(leaf).dtype, np.floating) else np.asarray(leaf), decoded.variables)
+            return np.asarray(jax.jit(wide.apply)(variables, np.asarray(tokens)))
+
+    served = jax.jit(packed.model.apply)
+    assert_as_exact(lambda tokens: served(packed.variables, tokens),
+                    jax.jit(lambda tokens: decoded.model.apply(decoded.variables, tokens)), draw,
+                    "a ModelOpt W4A4 model served packed", seeds=W4A4_SEEDS, truth_fn=truth)
+    # A power of two moves no product: E4M3 local scales take it exactly. 1.37 moves their rounding.
+    moved = {path: (leaf * np.float32(1.37) if path[-1] == INPUT_SCALES["nvfp4"] and path[-2] == "down_proj"
+                    else leaf) for path, leaf in held.items()}
+    rescaled = {**packed.variables, QUANTIZATION: unflatten_dict(moved)}
+    tokens, = draw(0)
+    assert not np.array_equal(np.asarray(served(rescaled, tokens)),
+                              np.asarray(served(packed.variables, tokens)))
+    with pytest.raises(ValueError):
+        Pretrained.load(source, dtype="float32", packed_weights=True)
 
 
 @attending("reference")

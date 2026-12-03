@@ -16,10 +16,10 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from flax import linen as nn
 from flax.core import freeze, unfreeze
+from interop_support import vae_tree
 from model_support import attending, moved
 from reference_error import as_given, assert_as_exact, torch_with_gradients, widened, with_gradients
 
-from dew.interop.autoencoders.vae import translate_vae_weights
 from dew.nn.attention_blocks import Stage
 from dew.nn.autoencoders.vae import FlaxEncoder
 from dew.nn.backbones.dit import SimpleDiT
@@ -166,8 +166,8 @@ def test_a_vae_encoder_is_as_exact_as_diffusers(batch, backward):
         arrays = dict(loaded)
     names = [key.removeprefix("param.") for key in arrays if key.startswith("param.")]
     source = {name: arrays[f"param.{name}"].view(ml_dtypes.bfloat16).astype(np.float32) for name in names}
-    params = jax.tree.map(jnp.asarray, translate_vae_weights(
-        {f"encoder.{name}": value for name, value in source.items()})["encoder"])
+    params = jax.tree.map(jnp.asarray,
+                          vae_tree({f"encoder.{name}": value for name, value in source.items()})["encoder"])
     model = FlaxEncoder(out_channels=4, block_out_channels=(32, 64), layers_per_block=1, norm_num_groups=8)
     encoder = AutoencoderKL.from_config(CONFIG).encoder.eval()
     encoder.load_state_dict({name: torch.from_numpy(value) for name, value in source.items()})
@@ -182,7 +182,7 @@ def test_a_vae_encoder_is_as_exact_as_diffusers(batch, backward):
     def source_layout(tree, name: str):
         """A Dew gradient in Diffusers' layout: the one tensor translated alone names its place, and
         kernels transpose back."""
-        [(path, _)] = jax.tree_util.tree_flatten_with_path(translate_vae_weights(
+        [(path, _)] = jax.tree_util.tree_flatten_with_path(vae_tree(
             {f"encoder.{name}": np.zeros(source[name].shape, np.float32)})["encoder"])[0]
         value = tree
         for key in path:

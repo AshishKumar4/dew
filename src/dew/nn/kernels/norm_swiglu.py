@@ -1394,6 +1394,10 @@ class _Rows(tuning.KernelOp):
     def _get_heuristics_config(self, ba) -> BlockConfig:
         return BlockConfig(ROW_BLOCK, 4)
 
+    def keeps(self, ba, config: Hashable) -> bool:
+        # Its block derived from its operands' shapes alone, read after their trace as during it.
+        return self.offered_again(ba, config)
+
     def variants(self, ba) -> tuple[BlockConfig, ...]:
         return _neighbours(ba.heuristics_config, block=(128, 4 * ROW_BLOCK), warps=WARPS)
 

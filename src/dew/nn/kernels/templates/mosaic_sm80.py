@@ -1315,8 +1315,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = (),
-                prefetch: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None, prefetch: Callable | None = None
+                ) -> tuple[C, tuple[jax.Array, ...]]:
         # Its products are synchronous: none stays in flight past its step, and `_streamed` gives
         # each stage back as its step ends, so no step holds one past it, nor reads one ahead. With
         # `prefetch(slots)` (`prefetches_fragments`), `_streamed` reads a step's first fragments under the
@@ -1324,8 +1325,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         # (`step(..., prefetched=, boundary=)`, returning its carry and the next's fragments), where it keeps
         # two slots or more (its prefetch's own refill) and gathers no rows (`_Gathered`'s own copies);
         # elsewhere each step is called as without it.
-        if mosaic.ahead_streams(products):
-            raise NotImplementedError(f"{self.name}'s pipeline reads no stream ahead")
+        if mosaic.ahead_streams(products) or deferred or drain is not None:
+            raise NotImplementedError(f"{self.name}'s pipeline reads no stream ahead or late")
         del first, in_flight, unrolled
         segments = mosaic.stepped(segments)
         blocks = streams.pipeline.blocks
