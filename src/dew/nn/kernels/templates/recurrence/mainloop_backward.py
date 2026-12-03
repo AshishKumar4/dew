@@ -483,7 +483,8 @@ def _reverse_held(call: Call, bv: int, *, gates: bool, skips: bool = False) -> H
         + held_tile(held, call.block, bv) + held_tile(call.memories, call.block, bv)
         + held_tile(_reverse_values(call, gates=gates), chunk, bv)
         + _reverse_products(call, bv),
-        [f32(chunk, bv)] * (2 + gates + skips) + [f32(call.block, bv)] * _reverse_sums(call)))
+        [f32(chunk, bv)] * (2 + gates + skips + _coarse_reads(call))
+        + [f32(call.block, bv)] * _reverse_sums(call)))
 
 
 def _reverse_sums(call: Call) -> int:
@@ -501,7 +502,8 @@ def _reverse_sums(call: Call) -> int:
     if not call.family.products_overlap or max(keyed.parts, held.parts, read.parts) <= 2:
         return 0
     return (call.width // call.block) * (len(product.terms(keyed.parts, held.parts))
-                                         + len(product.terms(keyed.parts, read.parts)))
+                                         + len(product.terms(keyed.parts, read.parts))
+                                         + _coarse_reads(call))
 
 
 def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
@@ -513,6 +515,39 @@ def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
     if call.per_key:
         return held, held, call.given
     return call.given, held, Operand(call.rows, 2 if held.parts == 1 else held.parts, jnp.dtype(jnp.float32))
+
+
+def _coarse_reads(call: Call) -> bool:
+    """Whether the reverse walk's read product takes a coarse leading term (`_coarse_read_issue`): a scalar
+    decay's 16-bit call whose memory is held in fp32's three parts, the decayed output gradient read in
+    as many."""
+    return not call.per_key and call.given.dtype == jnp.bfloat16 and call.held.parts > 2
+
+
+def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
+    """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries against the decayed
+    output gradient) taken as two: a coarse leading term on one fixed-point grid a value column, aligned to
+    the column's largest exponent over the chunk, whose products with the 16-bit queries sum exactly in an
+    fp32 accumulator (8 query bits, `fraction` bits a term, the depth's carries, the queries' own spread in
+    the half left), and the exact remainder in its parts. Taken whole, the read's leading limb summed each
+    term at its own binade in fp32 and put the initial memory's gradient 1.71 times the portable math's
+    distance from float64 on a GH200 natively, 1.45 to 2.39 interpreted by host, past check 1's 1.5 (train
+    1597's red); the grid's took it to 0.65 on either host."""
+    if name != "reads":
+        return issue(name, lhs, rhs)
+    significand = jnp.finfo(jnp.float32).nmant + 1
+    query = jnp.finfo(jnp.bfloat16).nmant + 1
+    carries = (rhs.shape[0] - 1).bit_length()
+    fraction = min(query - 1, (significand - query - carries) // 2)
+    words = jax.lax.bitcast_convert_type(rhs, jnp.uint32)
+    exponent = (words >> jnp.uint32(jnp.finfo(jnp.float32).nmant)) & jnp.uint32(0xFF)
+    distance = jnp.max(exponent, axis=0) - exponent
+    # Each word's bits below its column's grid cleared: a term past `fraction` binades under the column's
+    # largest falls wholly to the remainder.
+    cut = jnp.minimum(distance + (significand - 1 - fraction), significand - 1)
+    grid = jax.lax.bitcast_convert_type(words & (jnp.uint32(0xFFFFFFFF) << cut), jnp.float32)
+    coarse = jnp.where(distance <= fraction, grid, 0.0).astype(jnp.bfloat16)
+    return issue(name, lhs, rhs - coarse.astype(jnp.float32)) + issue("coarse_reads", lhs, coarse)
 
 
 def _reverse_products(call: Call, bv: int) -> list:
@@ -617,7 +652,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
                          grid_names=("blocks", "sequences", "heads"), blocks=blocks, stages=(1, 2),
                          steps=steps, model=2 * (2 + call.delta) * chunk * width * walked_width * steps,
                          held=table_held(_reverse_held(call, bv, gates=gates, skips=skips), call, table, bv),
-                         consumers=tiles.walkers,
+                         consumers=tiles.walkers, reducing=_coarse_reads(call),
                          live=sequence_live(walks),
                          staging=(*staging_tiles(held, *dict.fromkeys(((call.block, bv), (chunk, bv)))),
                                   (plgpu.SMEM((chunk, bv), held.stored),)),
@@ -700,8 +735,12 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, v, beta, call: C
             # the next stages; an fp32 call's two parts are the memory products' own (a third took the
             # product's parts apart, each its own accumulator: 277 values live at the walk's peak against a
             # 16-bit call's 133, 100 bytes spilled on an H100, back-need at 5cec06bd8).
-            issue = Issuer(call, {"values_dv": sliced, "weights_dv": chunked,
-                                   "reads": chunked if len(chunked) > 1 else (*chunked, second)})
+            issuer = Issuer(call, {"values_dv": sliced, "weights_dv": chunked,
+                                    "reads": chunked if len(chunked) > 1 else (*chunked, second)})
+            issue: algebra.Issue = issuer
+            if _coarse_reads(call):
+                issuer.buffers["coarse_reads"] = chunked[:1]
+                issue = functools.partial(_coarse_read_issue, issuer)
             return functools.partial(_reverse_step, lands, issue, walked + role * bv, pl.ds(role * bv, bv))
 
         def _reverse_step(lands, issue, column, columns, f, slots, grad, accumulators):
@@ -756,8 +795,8 @@ def _reverse_inputs(q, k, w, do, local, prefix: tuple, dht, sequences, v, beta, 
             *(() if table is None else table.returning)), len(walked) - 1
 
 
-def _reverse_carried(call: Call, slots, grad: list, out: Parts, columns, issue: Issuer, prefix: tuple, h,
-                     n, *, scale: float) -> tuple:
+def _reverse_carried(call: Call, slots, grad: list, out: Parts, columns, issue: algebra.Issue, prefix: tuple,
+                     h, n, *, scale: float) -> tuple:
     """`_reverse`'s step's algebra on chunk `n` of head `h`: the memory's gradient carried through the chunk
     and the corrected values' (`algebra.reverse_carried`; under a decay a key dimension
     `algebra.key_reverse_carried`, each key slice's rows decayed across the chunk by `exp2(g_last)` a
