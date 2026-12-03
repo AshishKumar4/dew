@@ -65,7 +65,7 @@ from dew.nn.kernels.templates.attention import (
     kept_value,
     kind_of,
     kinds_of,
-    output_hooked,
+    output_hooked_rows,
     output_split,
     prescale,
     prologued,
@@ -641,7 +641,7 @@ def _output_whole(out: jax.Array, hooks: Hooks, hooked: _Hooked, dtype, hooked_b
     whole output where the blocks' launches left it (`hooked_blocks`), in `dtype`."""
     if not hooked_blocks:
         return out
-    return jnp.swapaxes(_output_hooked(jnp.swapaxes(out, 1, 2), hooks, hooked), 1, 2).astype(dtype)
+    return _output_hooked(out, hooks, hooked).astype(dtype)
 
 def _form_tiles(spec: algebra.Forward, call, form: algebra.Forward, tiles: Tiles, spans_of):
     """The tiles a launch of `form` takes, and its spans' block map: the call's own (`spec`'s form) at
@@ -656,18 +656,18 @@ def _form_tiles(spec: algebra.Forward, call, form: algebra.Forward, tiles: Tiles
 
 
 def _output_hooked(out: jax.Array, hooks: Hooks, hooked: _Hooked) -> jax.Array:
-    """The normalized output `out` `[B, H, Qp, Dv]` fp32 under the output hook in XLA, its parameters as the
+    """The normalized output `out` `[B, Qp, H, Dv]` fp32 under the output hook in XLA, its parameters as the
     launches compute it on them (`hooked`, padded to the call's blocks, `kept_value`;
-    `template.output_hooked`)."""
+    `template.output_hooked_rows`)."""
     params = tuple(Side(kept_value(array), param.axes)
                    for array, param in zip(hooked.output, hooks.output.sides, strict=True))
-    return output_hooked(out, hooks.output.fn, params)
+    return output_hooked_rows(out, hooks.output.fn, params)
 
 
 def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
                    scale: float, natural: bool, tiles: Tiles, interpret: bool, scaled: bool = False,
                    counts: bool = True, registered: ForwardRegisters | None = None,
-                   tmem_columns: int | None = None):
+                   tmem_columns: int | None = None, out_dtype):
     """`MosaicForward`'s training launches at `tiles`, two a form: a walk of the logits alone for each row's
     anchor, its first key at the keys' largest logit (`_peak_consumer`), then the algebra's training step
     at that anchor and maximum (`algebra.anchored_step`) taken in place, the split sums `B` and the rows'
@@ -732,10 +732,10 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         dropped, divisor = algebra.dropped_total(form, acc, total)
         out = algebra.output_of(dropped, divisor, guarded=form.guarded or hooks.initial is not None,
                                 held=form.largest)
-        stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(q.dtype), registered=False)
+        stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(out_dtype), registered=False)
         out = algebra.settled_store(stored, out, dropped, divisor, hooked=hooks.output.fn is not None)
-        out = _output_hooked(out, hooks, hooked)
-        return (jnp.swapaxes(out, 1, 2).astype(q.dtype), rows[0], rows[1], anchors, split), status[0], None
+        out = _output_hooked(jnp.swapaxes(out, 1, 2), hooks, hooked)
+        return (out.astype(out_dtype), rows[0], rows[1], anchors, split), status[0], None
 
     def finished(walked):
         out, maximum, total, anchors, split = walked
@@ -1254,6 +1254,10 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
             return ref[head]
         if kind is Kind.WIDTH:
             return algebra.across(family.columns_of(ref.at[head if ref.shape[0] > 1 else 0]), tile)
+        if kind is Kind.OUTPUT:
+            # A row's width entries (a rotation's angles `[B, T, H or 1, D]`), the tile's own block of them.
+            return family.tile_of(ref.at[row if ref.shape[0] > 1 else 0, pl.ds(first, rows),
+                                         head if ref.shape[2] > 1 else 0])
         shared_row, shared_head = shared_place(ref.shape, row, head)
         return algebra.expand(family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 
