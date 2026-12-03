@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew import _cache
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import tiling
 
@@ -143,6 +144,18 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         rows, width = sides
         grid = whole(rows, config.block_m) * whole(width, config.block_n)
         return 1 - rows * width / grid if grid else None
+
+    def pinned(self, ba, *, exact: bool = False):
+        """`tuning.KernelOp.pinned`, no pin of a launch's own key read while a hook of the call is a user's
+        not yet bound to a tile (keyed alike, `traced`: a pin taken for another hook's call would match it,
+        row 15303), its kind's pin still where not `exact`; the bound launch reads its own."""
+        from .templates.gemm.locality import tile_callable
+
+        hooks = ba.arguments.get('hooks', NO_HOOKS)
+        if any(hook is not None and not tile_callable(hook) for hook in (hooks.prologue, hooks.epilogue)):
+            pins = dict(_cache.KERNEL_PINS.value)
+            return self.completed(ba, pins[type(self)]) if not exact and type(self) in pins else None
+        return super().pinned(ba, exact=exact)
 
     def output_sides(self, ba) -> tuple[int, int] | None:
         """The rows and columns of a dense call's output its tiles cover (`padded`): a product's (`Gmm`,

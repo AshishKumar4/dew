@@ -2308,29 +2308,18 @@ def _rows_of(launches, arguments) -> int:
     return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
 
 
-def _pinned_epilogue(implementation, arguments, options, pin):
-    """Transfer a validated original pin to just the issued key; ordinary launch validation and
-    tuning observers must still see the restricted binding and its actual config."""
-    from . import tuning
-
-    key = tuning._launch_key(implementation.keyed(implementation.bind(*arguments, **options)))
-    with tuning.pinned({key: pin}):
-        return implementation(*arguments, **options)
-
-
 def _output_launch(call, route, arguments, options
                    ) -> tuple[generation.Route, Callable | selection.Kernel[GroupedCase]]:
     """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
-    Use the chosen binding's prepared epilogue. All prologue arguments and route previews are intact."""
+    Use the chosen binding's prepared epilogue, restricted; the restricted launch reads its own exact pin
+    (none is matched on the unbound epilogue, row 15303). All prologue arguments and route previews are
+    intact."""
     from .templates.gemm.locality import epilogue_restriction
 
     implementation, ba = call.bound[route.kernel]
-    pin = implementation.pinned(ba, exact=True)
-    if pin is not None:
-        implementation.taken(ba)
     checked = epilogue_restriction(ba)
     if checked is None:
-        if pin is None and implementation.pinned(ba) is not None:
+        if implementation.pinned(ba) is not None:
             implementation.taken(ba)
         why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
                                 'ledger 13734', 'handoff')
@@ -2340,9 +2329,8 @@ def _output_launch(call, route, arguments, options
     if checked is not ba.arguments['hooks'].epilogue:
         # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`).
         hooks = dataclasses.replace(hooks, epilogue=checked, epilogue_broadcast=())
+    # The restricted launch reads its own exact pin, keyed by the program it emits (row 15303).
     options = {**options, 'hooks': hooks}
-    if pin is not None:
-        return route, functools.partial(_pinned_epilogue, implementation, arguments, options, pin)
     return route, functools.partial(implementation, *arguments, **options)
 
 

@@ -147,49 +147,77 @@ def test_a_nonlocal_output_does_not_hide_a_rejected_grouped_launch_pin():
 
 
 @pytest.mark.parametrize('legal', [False, True], ids=['invalid exact pin', 'valid exact pin'])
-def test_a_local_epilogue_keeps_its_original_exact_launch_pin(legal):
+def test_a_local_epilogue_reads_the_exact_pin_of_its_restricted_launch(legal):
+    """A grouped call's local epilogue reads the exact pin keyed by the launch it emits (its restricted
+    program), an illegal one refused (`Unpinnable`), a legal one taken over its kind's pin."""
     import dataclasses
 
     from dew.nn.kernels import grouped_matmul, tuning
 
-    x = jnp.ones((128,128),jnp.bfloat16)
-    w = jnp.ones((2,128,64),x.dtype)
-    b = jnp.arange(64,dtype=jnp.float32)[None,:]
-    sizes = jnp.array([64,64])
-    def run(x,w,b):
-        h = Hook(lambda acc, bias:acc+bias, (Side(b,(None,'columns')),))
-        return gemm.gemm(x,w,sizes,epilogue=h,out_dtype=jnp.float32,interpret_on_cpu=True)
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    w = jnp.ones((2, 128, 64), x.dtype)
+    b = jnp.arange(64, dtype=jnp.float32)[None, :]
+    sizes = jnp.array([64, 64])
+
+    def run(x, w, b):
+        h = Hook(lambda acc, bias: acc + bias, (Side(b, (None, 'columns')),))
+        return gemm.gemm(x, w, sizes, epilogue=h, out_dtype=jnp.float32, interpret_on_cpu=True)
+
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
-        with grouped_matmul.weighed() as calls:
-            jax.jit(run)(x,w,b)
-        pins = {}
-        for call,name in calls:
-            assert name=='mosaic'
-            op,bound=call.bound[name]
-            base=op.derived(bound,call.target)
-            assert base is not None
-            # grid_block_n changes the traversal without changing tile legality. Split depth forbids
-            # this hooked call. Use its logical key before (1,64) is squeezed for the tiled epilogue.
-            tile=dataclasses.replace(base,grid_block_n=1 if base.grid_block_n!=1 else 2,
-                                     splits=1 if legal else 2)
-            assert op.pinnable(bound,tile) == legal
-            pins[tuning._launch_key(op.keyed(bound))]=tile
+        with grouped_matmul.weighed() as calls, tuning.seen() as emitted:
+            jax.jit(run)(x, w, b)
+        (call, name), = calls
+        op, bound = call.bound[name]
+        base = op.derived(bound, call.target)
+        # grid_block_n changes the traversal without changing tile legality; split depth forbids this
+        # hooked call.
+        tile = dataclasses.replace(base, grid_block_n=1 if base.grid_block_n != 1 else 2,
+                                   splits=1 if legal else 2)
+        pins = {tuning._launch_key(obs.keyed): tile for obs in emitted}
         assert pins
-        with tuning.pinned(pins), tuning.seen() as emitted:
+        with tuning.pinned({type(op): base, **pins}), tuning.seen() as held:
             if not legal:
                 with pytest.raises(tuning.Unpinnable):
-                    jax.jit(run)(x,w,b)
+                    jax.jit(run)(x, w, b)
                 return
-            got=jax.jit(run)(x,w,b)
-        np.testing.assert_array_equal(got,np.broadcast_to(128+np.asarray(b),got.shape))
-        assert emitted and all(obs.config in pins.values() for obs in emitted),emitted
-        # An exact pin named by an observation of the emitted (restricted) launch already wins over
-        # the class default. A class pin found on the original logical binding must not shadow it.
-        issued_pins = {tuning._launch_key(obs.keyed):obs.config for obs in emitted}
-        assert issued_pins.keys().isdisjoint(pins)
-        with (tuning.pinned({type(op):base, **issued_pins}), tuning.seen() as held):
-            jax.jit(run)(x,w,b)
-        assert held and all(obs.config == issued_pins[tuning._launch_key(obs.keyed)] for obs in held), held
+            got = jax.jit(run)(x, w, b)
+        np.testing.assert_array_equal(got, np.broadcast_to(128 + np.asarray(b), got.shape))
+        assert held and all(obs.config == tile for obs in held), held
+
+
+def test_an_exact_pin_of_one_hooks_call_never_reaches_anothers():
+    """Two grouped calls of the same operands, their epilogues `a + 1` and `2 a`: an exact pin taken for the
+    first's launch, illegal for any hooked call (split depth), never refuses the second (row 15303: their
+    unbound hooks keyed alike), and the first refuses it."""
+    import dataclasses
+
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    w = jnp.ones((2, 128, 64), x.dtype)
+    sizes = jnp.array([64, 64])
+
+    def run(x, w, hook):
+        return gemm.gemm(x, w, sizes, epilogue=Hook(hook), out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    def first(x, w):
+        return run(x, w, lambda a: a + 1)
+
+    def second(x, w):
+        return run(x, w, lambda a: 2 * a)
+
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        with grouped_matmul.weighed() as calls, tuning.seen() as emitted:
+            jax.jit(first)(x, w)
+        (call, name), = calls
+        op, bound = call.bound[name]
+        tile = dataclasses.replace(op.derived(bound, call.target), splits=2)
+        pins = {tuning._launch_key(obs.keyed): tile for obs in emitted}
+        with tuning.pinned(pins):
+            got = jax.jit(second)(x, w)
+            with pytest.raises(tuning.Unpinnable):
+                jax.jit(first)(x, w)
+    np.testing.assert_array_equal(np.asarray(got), np.full((128, 64), 256.0, np.float32))
 
 
 @pytest.mark.parametrize('nonlocal_read', [True,False],ids=['whole epilogue','table only'])
