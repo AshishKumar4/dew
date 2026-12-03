@@ -484,3 +484,14 @@ class Store:
             cursor = page["cursor"]
             if not cursor:
                 return
+
+
+def opened(url: str, token: str, user_agent: str, timeout: float, send: Sender = urllib_send):
+    """The store at `url`: the R2 Worker's (`Store`), or, for a file:// URL, the shared filesystem's under its
+    path (`file_store.FileStore`, the train CI's fleet's), which keeps the Worker's contract, so its callers
+    move to it by the URL alone."""
+    if url.startswith("file://"):
+        from tools.armada.file_store import FileStore
+        return FileStore(Path(urllib.parse.urlparse(url).path))
+    return Store(url, token, user_agent, timeout, send)
+

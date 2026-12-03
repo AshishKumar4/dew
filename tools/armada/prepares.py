@@ -787,8 +787,8 @@ def _before(ci, python: str, name: str, group: str, until: float) -> set[Cell | 
         return UNREAD
     held, row_variant = ci.run_keys.device_class(), group.partition(ci.VARIED)[2]
     place = ci.row_place(ci.row(python, name, ""), held).rpartition("/")[0] + "/"
-    store = ci.r2.Store(os.environ["DEW_XLA_CACHE_URL"], token, "dew-ci-test-cache", timeout=10.0,
-                        send=ci.records.SEND)
+    store = ci.r2.opened(os.environ["DEW_XLA_CACHE_URL"], token, "dew-ci-test-cache", timeout=10.0,
+                         send=ci.records.SEND)
     failures = (ci.r2.R2Error, OSError)
     try:
         cuts = listed_cuts(store, f"{ci.CACHE_PREFIX}-baseline/{commit}/{python}/{place}", row_variant, until)

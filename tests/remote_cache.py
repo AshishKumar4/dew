@@ -112,7 +112,7 @@ class RemoteCache:
 
     def __init__(self, directory: Path, url: str, token: str, prefix: str):
         self.directory, self.prefix = Path(directory), prefix.strip("/")
-        self.store = r2.Store(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
+        self.store = r2.opened(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
         self.failures = 0
         self.given_up = False
         self.lock = threading.Lock()
@@ -585,7 +585,7 @@ def prefetch(directory: Path, url: str, token: str, prefix: str, bundles: list[s
     ran, and a tier's groups are recut as its GPU seconds move): the programs written. A remote that cannot
     be reached stops it where it is, the bundles fetched so far recorded, and the run fetches the rest
     itself. How many programs it wrote, and how many it dropped as not the bytes written (`unpacked`)."""
-    store = r2.Store(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
+    store = r2.opened(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
     directory.mkdir(parents=True, exist_ok=True)
 
     def key(name: str) -> str:
