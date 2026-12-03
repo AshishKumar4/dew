@@ -420,3 +420,14 @@ def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_bo
     want = jax.vjp(plain, x, w, bias)[1](dy)
     for each, expected in zip(got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(each), np.asarray(expected))
+
+
+@pytest.mark.parametrize(("kernel", "capable"), [("cutlass", False), ("xla", False), ("mosaic", True)])
+def test_epilogue_capable_answers_whether_the_selected_launch_takes_an_epilogue(kernel, capable):
+    """`gemm.epilogue_capable` answers, reporting nothing, whether the launch a bare product takes accepts
+    an epilogue: CUTLASS named on an A100 takes none, XLA's program is no launch, the template named does."""
+    rows = jnp.zeros((ROWS, DEPTH), jnp.bfloat16)
+    matrix = jnp.zeros((DEPTH, WIDTH), jnp.bfloat16)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
+        assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16) is capable
+    assert not found
