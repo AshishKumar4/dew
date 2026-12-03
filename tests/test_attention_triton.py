@@ -1047,20 +1047,22 @@ def test_a_scaled_triton_forward_derives_wherever_its_common_one_does(generation
 
 
 @COMPILES_ON_CPU
-def test_a_program_whose_block_xla_refuses_steps_its_triton_launch_down():
+def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_compiles():
     """A training step's backward at width 256 derived for an RTX PRO 6000 (sm120) said to hold an A100's
-    block, and compiled for the GPU's own (a compile-only device on this CPU): XLA refuses the program,
-    naming no kernel, where its launches ask more shared memory than the GPU's 99 KB block; the run's
-    compile (`report.kept`) refuses the configs of the traced Triton launches XLA refuses each compiled
-    alone (`report.refused_alone`), each at the bytes it asked, each derivation takes its next config, and
-    the program compiles on its one recompile (row 3584, audit group 71)."""
+    block, certified and compiled for the GPU's own (a compile-only device on this CPU): each Triton launch
+    XLA refuses compiled alone, for asking more shared memory than the GPU's 99 KB block, is refused at the
+    bytes it asked (`Binary.blocked`) as its trace certifies it, and its derivation takes its next config, so
+    the program compiles at its first compile, every kernel within the block (row 3584, audit group 71: a
+    refusal of the whole program, which names no kernel, relowered it once more)."""
     import dataclasses
 
     import kernel_compile
     from jax.sharding import NamedSharding, PartitionSpec
 
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.templates import report
 
+    limit = generation.TARGETS["sm120"].shared_limit
     said = dataclasses.replace(generation.TARGETS["sm120"],
                                shared_limit=generation.TARGETS["sm80"].shared_limit)
     spans = template.spans(512, 512, 1, causal=True)
@@ -1068,32 +1070,17 @@ def test_a_program_whose_block_xla_refuses_steps_its_triton_launch_down():
     shape = jax.ShapeDtypeStruct((1, 512, 2, 256), jnp.bfloat16,
                                  sharding=NamedSharding(mesh, PartitionSpec()))
     backward = _trained(spans)
-
-    def lowered():
-        # A function of its own each lowering, as a run's relowering takes (`OuterProgram._jitted`): JAX keeps
-        # a function's trace.
-        def fresh(*operands):
-            return backward(*operands)
-
-        with generation.assumed(said), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm120")):
-            return jax.jit(fresh).trace(*[shape] * 4).lower()
-
-    from dew.nn.kernels.lowered import triton_kernels
-
-    first = lowered()
-    alone = report.refused_alone(first)
-    every = set(triton_kernels(first))
     with report.refusals():
-        report.kept(first, relower=lowered)
+        with (report.certifying(compile_only_gpus("sm120")[0]), generation.assumed(said),
+              jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm120"))):
+            lowered = jax.jit(backward).trace(*[shape] * 4).lower()
+        compiled = report.xla_compiled(lowered, None)
         misses = [miss for miss in report.misses() if miss.shared is not None]
-        refused = [config for _, config, _ in report.refused_launches()]
-    assert alone and set(alone) <= every, (alone, every)
-    assert misses and all(miss.stepped for miss in misses), misses
-    assert {miss.config for miss in misses} == set(refused), (misses, refused)
-    # Each launch refused is one XLA refuses alone, at the bytes it asked alone (a launch the run did not
-    # trace, the backward's here, derives again with the forward it reads).
-    assert {(miss.kernel, miss.shared) for miss in misses} <= {
-        (assembled.kernel_of(name)[0], asked) for name, asked in alone.items()}, (misses, alone)
+        refused = {config for _, config, _ in report.refused_launches()}
+    assert misses and all(miss.stepped and miss.shared > limit for miss in misses), misses
+    assert {miss.config for miss in misses} <= refused, (misses, refused)
+    shared = [binary.shared for binary in assembled.binaries(compiled) if binary.shared is not None]
+    assert shared and max(shared) <= limit, shared
 
 
 @COMPILES_ON_CPU

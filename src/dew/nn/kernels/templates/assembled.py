@@ -135,6 +135,10 @@ class Binary:
     """XLA uniquification suffix (`__1`) where a second cubin shares `(kernel, launch)`; None otherwise."""
     spilled: int | None = None
     """The bytes ptxas spilled for it (its record's `spilled_bytes`); None where its record states none."""
+    blocked: int | None = None
+    """The shared bytes its launch asked past a block, where XLA refused the launch compiled alone for them
+    (`report.certified`: a Pallas-Triton kernel's, Triton's own figure, which XLA's refusal names); None where
+    it compiled."""
 
     spills = property(lambda self: spilled_bytes(self.frame, self.spilled))
     """The bytes it spills a thread (`spilled_bytes`)."""
@@ -147,8 +151,8 @@ class Binary:
 
     @property
     def refused(self) -> bool:
-        """Whether its config is refused for it (`refuses`)."""
-        return refuses(self.spills, [note.code for note in self.notes])
+        """Whether its config is refused for it: its block past the GPU's (`blocked`), or `refuses`."""
+        return self.blocked is not None or refuses(self.spills, [note.code for note in self.notes])
 
 
 def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
