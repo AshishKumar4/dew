@@ -171,7 +171,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
         from .templates.gemm import quantized
         from .templates.gemm.hooks import column_local
-        from .templates.gemm.locality import code_key, dense_hook_shape, tile_callable
+        from .templates.gemm.locality import dense_hook_shape, tile_callable
 
         traced = math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
             value.out_forms, value.out_dtypes or ()) if form is not None and form.narrowed))
@@ -182,8 +182,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                 return None
             if not tile_callable(hook):
                 # A user's hook not yet restricted to a tile (a grouped epilogue before its route binds it)
-                # is never called at a tile's shape (row 15228): keyed by its code, never traced.
-                return code_key(hook)
+                # is never called at a tile's shape (row 15228), nor keyed by its code: an unbound hook
+                # keys alike, its sides' axes and dtypes beside; its restriction keys the launch it emits.
+                return 'unbound hook'
+
             tile, *sides = dtypes
             rows, columns = dense_hook_shape(hook, (extent, extent))
             sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}

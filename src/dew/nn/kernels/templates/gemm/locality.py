@@ -11,7 +11,6 @@ import dataclasses
 import functools
 import logging
 import math
-import types
 from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
@@ -382,50 +381,17 @@ def _program(hook):
 
 
 def tile_callable(hook) -> bool:
-    """Whether `hook`, as a launch holds it (`hooks._unsqueezed`'s, `tuning.Prepared`'s), may be called at a
-    tile's shape: Dew's own restriction of a whole program (`_program`) or a hook its maker declares local
-    (`_declared_local`); a user's hook otherwise, called only at its own call's signature."""
-    from .hooks import _unsqueezed
-
-    while True:
-        if isinstance(hook, tuning.Prepared):
-            hook = hook.source
-        elif isinstance(hook, functools.partial) and hook.func is _unsqueezed:
-            hook = hook.args[0]
-        else:
-            break
-    return _program(hook) is not None or _declared_local(hook)
-
-
-def code_key(hook) -> str:
-    """A key of what `hook` computes read from its code alone, never by calling it: as a launch holds it
-    (`tuning.Prepared`'s source, `hooks._unsqueezed`'s hook), a function's module, qualified name, bytecode,
-    constants and captured values (an array by its abstract value, a function by its own key), a partial's
-    function and arguments alike, any other callable's type."""
+    """Whether `hook`, as a launch holds it (`tuning.Prepared`'s), may be called at a tile's shape: Dew's own
+    restriction of a whole program (`_program`), or a hook its maker declares local (`_declared_local`) and
+    the launch hands its sides at their own shapes (no `hooks._unsqueezed` giving a side's dimensions of
+    one back across the tile); a user's hook otherwise, called only at its own call's signature."""
     from .hooks import _unsqueezed
 
     if isinstance(hook, tuning.Prepared):
-        return code_key(hook.source)
-    if isinstance(hook, functools.partial):
-        if hook.func is _unsqueezed:
-            return code_key(hook.args[0])
-        return repr(('partial', code_key(hook.func), tuple(map(_held_repr, hook.args)),
-                     tuple(sorted((k, _held_repr(v)) for k, v in hook.keywords.items()))))
-    if not isinstance(hook, types.FunctionType):
-        return repr(('object', type(hook).__module__, type(hook).__qualname__))
-    code = hook.__code__
-    cells = tuple(_held_repr(cell.cell_contents) for cell in (hook.__closure__ or ()))
-    return repr(('code', hook.__module__, hook.__qualname__, code.co_code.hex(),
-                 tuple(map(_held_repr, code.co_consts)), cells))
-
-
-def _held_repr(value) -> str:
-    """A captured value as a key holds it: an array by its abstract value, a function by its code."""
-    if isinstance(value, jax.Array | np.ndarray):
-        return repr(jax.typeof(value))
-    if isinstance(value, types.FunctionType | functools.partial | tuning.Prepared):
-        return code_key(value)
-    return repr(value)
+        hook = hook.source
+    if isinstance(hook, functools.partial) and hook.func is _unsqueezed:
+        return _program(hook.args[0]) is not None
+    return _program(hook) is not None or _declared_local(hook)
 
 
 def _declared_local(hook) -> bool:

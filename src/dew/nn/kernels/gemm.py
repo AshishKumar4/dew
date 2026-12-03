@@ -814,7 +814,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     call = batched.batched_gemm_t(
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, pro, pa, *, dense: _gemm_t(lf, rf, None if dense else s, pro, pa, prologue_axes,
+        lambda lf, rf, s, pa, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
                                                      out_dtype=out_dtype, precision=precision,
                                                      interpret_on_cpu=interpret_on_cpu),
         portable, dense=dense, interpret_on_cpu=interpret_on_cpu, prologue=(prologue, prologue_axes))
@@ -1598,8 +1598,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
         lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, ri, s, pro, pa, epi, ea, *, dense: _gemm(
-            lf, ri, s, pro, pa, prologue_axes, epi, ea, epilogue_axes, dtypes, several=several,
+        lambda lf, ri, s, pa, ea, *, dense: _gemm(
+            lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
             dense=dense, summed_as=summed_as, selected=selected),
         portable, dense=dense, interpret_on_cpu=interpret_on_cpu,
