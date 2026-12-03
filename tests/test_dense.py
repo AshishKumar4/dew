@@ -642,7 +642,8 @@ def test_a_biased_layer_under_a_recipe_quantizes_its_product_on_every_route(reci
 def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
     """Three bfloat16 Dense calls of distinct parameter sets and inputs, vmapped on the template
     (`_routed('mosaic')`: GEMM's batching folds the bias's `[1, N]` side to `[B, N]`), are each call's own,
-    its output and every gradient, bit for bit (small integer operands: every sum exact)."""
+    its output and every gradient, bit for bit (small integer operands: every sum exact), under rank promotion
+    refused."""
     rng = np.random.default_rng(15133)
     layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
 
@@ -651,7 +652,7 @@ def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
 
     params = {"params": {"kernel": drawn((3, 256, 128)), "bias": drawn((3, 128), 8)}}
     x, cotangent = drawn((3, 32, 256)), drawn((3, 32, 128), 2)
-    with _routed("mosaic"):
+    with _routed("mosaic"), jax.numpy_rank_promotion("raise"):
         out, pull = jax.vjp(jax.vmap(layer.apply), params, x)
         mapped = (out, pull(cotangent))
         alone = []
