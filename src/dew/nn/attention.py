@@ -538,7 +538,9 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
         if quantized:
             from .kernels.templates import attention_quantized
 
-            # A quantized model's products, which the template forms as its rule does (row 4858).
+            # A quantized model's products, which the template forms as its rule does (row 4858), of the
+            # operands its prologues give (`prologues_taken`): its rule encodes the query and keys it reads.
+            query, key, hooks = template.prologues_taken(query, key, hooks)
             return attention_quantized.attend(query, key, value, spans, hooks)
         from .kernels.templates import attention_route
 
