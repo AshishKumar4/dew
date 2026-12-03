@@ -11,6 +11,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { operatorRequest, productionLanding, sessionEndpoint } from './operator-request.mjs';
 
 const words = process.argv.slice(2);
 const at = words.indexOf('--operator-secret-file');
@@ -19,7 +20,9 @@ const [url, out = 'cells'] = words.filter((word, index) => !word.startsWith('--'
 if (!url || (at >= 0 && !secretFile) || words.some((word) => word.startsWith('--') && word !== '--operator-secret-file')) {
 	throw new Error('usage: node scripts/run-cells.mjs URL [out] [--operator-secret-file PATH]');
 }
+const landing = productionLanding(url);
 const operatorSecret = secretFile && JSON.parse(readFileSync(path.resolve(secretFile), 'utf8')).OPERATOR_SECRET;
+if (secretFile && !operatorSecret) throw new Error('Missing live operator credential.');
 const LIMIT = 8 * 60_000; // an example may wait its turn on a busy host before it runs
 const { pool } = JSON.parse(readFileSync(new URL('../snippets/cells.json', import.meta.url), 'utf8'));
 
@@ -70,13 +73,22 @@ if (operatorSecret) {
 		body: 'window.turnstile = { render: (element, options) => { setTimeout(() => options.callback("operator"), 0); '
 			+ 'return "operator"; }, remove: () => {} };',
 	}));
-	await page.route('**/v1/sessions', (route) => route.request().method() === 'POST'
-		? route.continue({ headers: { ...route.request().headers(), authorization: `Bearer ${operatorSecret}` } })
-		: route.continue());
+	await page.route(sessionEndpoint, async (route) => {
+		const request = route.request();
+		const frame = !request.redirectedFrom() && request.frame() === page.mainFrame() ? request.frame().url() : null;
+		const session = operatorRequest(request.url(), request.method(), frame, request.postDataBuffer(), operatorSecret);
+		if (!session) return route.continue();
+		// Never use route.continue({ headers }): these overrides follow browser redirects.
+		const response = await fetch(session).catch(() => null);
+		if (!response) return route.abort('failed');
+		await route.fulfill({ status: response.status, contentType: 'application/json',
+			headers: { 'access-control-allow-origin': new URL(landing).origin }, body: await response.text() });
+	});
 }
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
-await page.goto(url, { waitUntil: 'load' });
+await page.goto(landing, { waitUntil: 'load' });
+productionLanding(page.url());
 let failed = 0;
 for (const example of examples) {
 	const panel = page.locator(example.root);

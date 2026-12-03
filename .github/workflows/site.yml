@@ -29,9 +29,9 @@ on:
         required: false
         default: ""
       unattended_cells:
-        description: "The unattended cell check: a deployed landing page whose live cells to run with the operator's bearer in a visitor challenge's place (LIVE_OPERATOR_SECRET)"
-        required: false
-        default: ""
+        description: "Run the unattended cell check on https://dewml.dev"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -118,9 +118,8 @@ jobs:
     - run: |
         umask 077
         printf '{"OPERATOR_SECRET": "%s"}' "$OPERATOR_SECRET" > "$RUNNER_TEMP/operator.json"
-        node scripts/run-cells.mjs "$URL" cells --operator-secret-file "$RUNNER_TEMP/operator.json"
+        node scripts/run-cells.mjs https://dewml.dev cells --operator-secret-file "$RUNNER_TEMP/operator.json"
       env:
-        URL: ${{ inputs.unattended_cells }}
         OPERATOR_SECRET: ${{ secrets.LIVE_OPERATOR_SECRET }}
     - uses: actions/upload-artifact@v4
       if: always()
