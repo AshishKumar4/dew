@@ -52,7 +52,7 @@ def test_a_convolution_compiled_ahead_without_its_gpu_is_compiled_on_it(tmp_path
     assert refused.value.programs == ("conv",)
     # Compiled offline, for its memory or a step file's program, it holds the algorithm left to run time
     # (`report.left_at_run`, by which a step file is never taken: `AheadOfTime.at_run`); the product not.
-    placed = jax.sharding.SingleDeviceSharding(compile_only_gpus("sm80", 1)[0])
+    placed = jax.sharding.make_single_device_sharding(compile_only_gpus("sm80", 1)[0])
 
     def offline(function, *shapes):
         lowered = jax.jit(function).trace(*(jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=placed)

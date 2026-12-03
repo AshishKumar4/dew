@@ -217,6 +217,11 @@ class RemoteCache:
         self.bundle_entries: dict[str, dict[str, set[frozenset]]] = {}
         """Each bundle's own entries of each certification store: those its fetch restored and those its
         tests certified, which it sends of that store and none of another bundle's (`_store_body`)."""
+        self.remote_entries: dict[tuple[str, str], dict[frozenset, str]] = {}
+        """Each bundle's certification store as the remote holds it, by the bundle and the store, each entry's
+        canonical payload's digest by its key (`entry_payloads`): what the bundle holds, which the merge into
+        the local store need not leave locally (`merged_verdicts` keeps a local refusal over a restored
+        acceptance), so a bundle whose store the local one moved past reads as changed (row 15328)."""
         if not self.writes.watching:
             # No program a run compiles could be told from the rest without listing the directory at every
             # switch: the task compiles without the remote.
@@ -377,9 +382,10 @@ class RemoteCache:
                 self.unrestored.add(file)
                 self._failed(error)
             self.fetched[file] = keys
-            # Each store as restored (`_restored_store`), so a store the run grows reads as changed.
-            self.held[file] = self._identities(file, (key for key, _ in entries))
-            self.chunked[file] = [[self._identity(file, key) for key in keys_]
+            # Each store as the remote holds it (`remote_entries`), so a store the run grows, or a local
+            # payload the restore kept over the remote's, reads as changed.
+            self.held[file] = self._identities(file, (key for key, _ in entries), remote=True)
+            self.chunked[file] = [[self._identity(file, key, remote=True) for key in keys_]
                                   for keys_ in self.chunked.get(file, [])]
         if keys and file not in self.unrestored:
             self._answered()
@@ -417,24 +423,26 @@ class RemoteCache:
             self.programs_dropped += dropped
         return entries
 
-    def _identity(self, file: str, key: str) -> str:
+    def _identity(self, file: str, key: str, *, remote: bool = False) -> str:
         """Entry `key` of bundle `file` as its chunks are compared: a program by its name, which names its
         bytes (JAX's key); a certification store (`VERDICTS`), whose name stays as its entries change, by its
         name and each entry the bundle holds of it with its payload's digest (`bundle_entries`,
         `store_entries`), so one that gained a verdict or replaced one under its key is sent again (rows
         15209, 15215: compared by name, then by its entries' keys alone, a task that certified a verdict
         into a store its bundle held, or replaced an acceptance with a refusal, compiling no program, never
-        sent it, and each cold task read what it held before)."""
+        sent it, and each cold task read what it held before). `remote`, the store as the bundle on the
+        remote holds it (`remote_entries`), where the local one may hold another payload under a key."""
         if not key.startswith(VERDICTS):
             return key
-        payloads = self.store_entries.get(key, {})
+        payloads = (self.remote_entries.get((file, key), {}) if remote
+                    else self.store_entries.get(key, {}))
         own = sorted([json.dumps(sorted(entry)), payloads.get(entry)]
                      for entry in self.bundle_entries.get(file, {}).get(key, set()))
         return f"{key}#{hashlib.sha256(json.dumps(own).encode()).hexdigest()[:16]}"
 
-    def _identities(self, file: str, keys) -> set[str]:
+    def _identities(self, file: str, keys, *, remote: bool = False) -> set[str]:
         """`keys` of bundle `file` by their identities (`_identity`)."""
-        return {self._identity(file, key) for key in keys}
+        return {self._identity(file, key, remote=remote) for key in keys}
 
     def _seeded(self, key: str, value: bytes) -> bool:
         return seeded(self.directory, key, value)
@@ -465,6 +473,7 @@ class RemoteCache:
         except ValueError as error:
             logger.warning("the shared cache's %s of %s is left out: %s", key, file, error)
             return
+        self.remote_entries[(file, key)] = entry_payloads(json.loads(value)["data"])
         self.bundle_entries.setdefault(file, {}).setdefault(key, set()).update(restored)
         # The store as the merge left it, so what the bundle's tests change of it after reads as theirs.
         self.store_entries[key] = stored_payloads(self._path(key))
@@ -661,7 +670,12 @@ def stored_payloads(path: Path) -> dict[frozenset, str]:
         held = json.loads(path.read_bytes())
     except (OSError, ValueError):
         return {}
-    entries = held.get("data") if isinstance(held, dict) else None
+    return entry_payloads(held.get("data") if isinstance(held, dict) else None)
+
+
+def entry_payloads(entries) -> dict[frozenset, str]:
+    """Each of a certification store's `entries`, its canonical payload's digest by the key it is stored under
+    (`stored_key`); none where it holds none."""
     return {stored_key(entry): hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
             for entry in entries or [] if isinstance(entry, dict)}
 
@@ -669,10 +683,13 @@ def stored_payloads(path: Path) -> dict[frozenset, str]:
 def merged_verdicts(path: Path, value: bytes) -> set[frozenset]:
     """A bundle's certification store `value` merged into the store at `path` under the lock its writer
     takes (`dew.nn.kernels.tuning._store_entries`): each of its entries the local store lacks added, by the
-    key it is stored under (its string fields), the local ones kept; written whole in place, as that writer
-    writes it; the keys of the bundle's entries. A store of another target, or that is no store, is left out
-    (ValueError)."""
+    key it is stored under (its string fields), and each under a key the local store holds too kept as the
+    store's owner keeps one of two (`kept_entry`: a verdict refusing a kernel over one refusing none,
+    whichever arrived first, row 15328); written whole in place, as that writer writes it; the keys of the
+    bundle's entries. A store of another target, or that is no store, is left out (ValueError)."""
     import filelock
+
+    from dew.nn.kernels.tuning import kept_entry
 
     incoming = json.loads(value)
     if not isinstance(incoming, dict) or not isinstance(incoming.get("data"), list):
@@ -684,12 +701,22 @@ def merged_verdicts(path: Path, value: bytes) -> set[frozenset]:
         if local.get("target") != incoming.get("target"):
             raise ValueError(f"{path.name}: a bundle's store of {incoming.get('target')!r} is not this one's")
 
-        held = {stored_key(entry) for entry in local["data"] if isinstance(entry, dict)}
+        data = list(local["data"])
+        held = {stored_key(entry): at for at, entry in enumerate(data) if isinstance(entry, dict)}
         theirs = [entry for entry in incoming["data"] if isinstance(entry, dict)]
-        added = [entry for entry in theirs if stored_key(entry) not in held]
-        if added:
+        changed = False
+        for entry in theirs:
+            at = held.get(stored_key(entry))
+            if at is None:
+                held[stored_key(entry)] = len(data)
+                data.append(entry)
+                changed = True
+            elif (kept := kept_entry(data[at], entry)) is not data[at]:
+                data[at] = kept
+                changed = True
+        if changed:
             staged = path.with_name(f".{path.name}.{os.getpid()}.partial")
-            staged.write_text(json.dumps({"target": local.get("target"), "data": [*local["data"], *added]}))
+            staged.write_text(json.dumps({"target": local.get("target"), "data": data}))
             os.replace(staged, path)
     return {stored_key(entry) for entry in theirs}
 

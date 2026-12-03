@@ -21,20 +21,19 @@ dependencies = [
     # HiPrim; qwix imports nnx); <0.13 so that a flax that changes linen or nnx
     # arrives through a bump the suite checks, as jax does below.
     "flax>=0.12.10,<0.13",
-    # Dew's JAX build: 0.12.0.1 with the fixes no release has yet (constraints.txt
-    # names them), which only Dew's package index serves, pypi.dewml.dev. The
-    # first build with every fix is post142; a release sorts below it, so an
-    # install from PyPI alone stops at resolving jax rather than running on a
-    # jax without them (docs/installation.md). Its jaxlib, and the CUDA and
-    # PJRT plugins the cuda12 and cuda13 extras name, are Dew's builds of its
-    # native code, post142's on Linux x86_64 and aarch64: a GPU program's buffer
-    # assignment reaches jaxlib's client of the plugin through them alone
-    # (Compiled.peak_live). Elsewhere jaxlib is the release's own. A bump runs
-    # the GPU checks docs/installation.md lists under "Bumping JAX" first: CI
-    # is CPU-only.
-    "jax>=0.12.0.1.post142,<0.12.1",
-    "jaxlib==0.12.0.1.post142; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-    "jaxlib==0.12.0.1; sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')",
+    # Dew's JAX build: 0.12.2 with the fixes no release has yet (constraints.txt
+    # names them), which only Dew's package index serves, pypi.dewml.dev. A
+    # release sorts below the build named here, so an install from PyPI alone
+    # stops at resolving jax rather than running on a jax without them
+    # (docs/installation.md). Its jaxlib is Dew's build on Linux x86_64 and
+    # aarch64, macOS arm64 and Windows x86_64, as no JAX release has a jaxlib
+    # 0.12.2; the CUDA and PJRT plugins the cuda12 and cuda13 extras name are
+    # Dew's builds too, as a GPU program's buffer assignment reaches jaxlib's
+    # client of the plugin through them alone (Compiled.buffer_assignment). A
+    # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
+    # first: CI is CPU-only.
+    "jax>=0.12.2.post8,<0.12.3",
+    "jaxlib==0.12.2.post7",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -95,6 +94,11 @@ dependencies = [
     # attention derivations 4.069 s to 3.599 s CPU a round).
     "egglog==14.0.0.post2; sys_platform == 'linux'",
     "egglog==14.0.0; sys_platform != 'linux'",
+    # dew._files.locked on Windows: LockFileEx's shared and exclusive locks, waited for or not, through
+    # portalocker's Win32Locker, which needs pywin32 (its win32 extra); POSIX locks with fcntl.flock. A
+    # maintained library's lock rather than Dew's own ctypes binding of kernel32's (Main, 2026-12-02); 4.4's
+    # Win32Locker takes a fresh OVERLAPPED a call and locks from the file's first byte.
+    "portalocker[win32]>=4.4; sys_platform == 'win32'",
 ]
 license = "MIT"
 # Third-party code Dew carries keeps its notice: each file translated or
@@ -129,15 +133,15 @@ dew = "dew._cli.main:main"
 # release jax posts, with Mosaic GPU's fixes (docs/installation.md), which only Dew's package index serves,
 # beside its jaxlib (the dependencies above), which reads a program's buffer assignment from them. Named
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
-# post142's on every machine, x86_64 and aarch64 alike. Each GPU lock resolves for every machine at once,
+# one build on every machine, x86_64 and aarch64 alike. Each GPU lock resolves for every machine at once,
 # carrying each machine's pins under its markers (tools/lock_environment.sh).
-cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.0.1.post142", "jax-cuda12-pjrt==0.12.0.1.post142",
+cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post7", "jax-cuda12-pjrt==0.12.2.post7",
           "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.0.1.post142", "jax-cuda13-pjrt==0.12.0.1.post142",
+cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post7", "jax-cuda13-pjrt==0.12.2.post7",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu13~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-tpu = ["libtpu==0.0.50.*", "requests"]
+tpu = ["libtpu==0.0.53.*", "requests"]
 # dew.telemetry.profile reads XProf's native converters, the same in 2.23.1
 # and 2.23.2. xprof 2.23.2 declares setuptools<70.0.0, which torch>=2.13's
 # setuptools>=77.0.3 cannot meet; the cap is the build lock's, read into the
@@ -151,7 +155,7 @@ profile = ["xprof>=2.23.1,!=2.23.2,<3"]
 # qwix.is_quantized(model), conv_general_qt's backward over grouped
 # convolutions, and conv_general's scales over an integer product in at least
 # float32, CUDA convolving int8 codes exactly in float32 chunks (post4).
-quantization = ["qwix==0.1.8.post4"]
+quantization = ["qwix==0.1.8.post5"]
 test = [
     "pytest",
     # tools/armada/ci.py's coverage report: branch coverage of src/dew over the suite on armada.
@@ -299,21 +303,21 @@ augment = ["albumentations>=2"]
 torchax = ["torch>=2.14,<2.15", "torchax==0.0.14.dev20260922", "accelerate>=1.15"]
 # tests/kernel_compile.py compiles every declared Pallas kernel config for each GPU generation with the
 # compiler the GPU runs, XLA's CUDA backend of Dew's PJRT plugin (jax-cuda12-pjrt) for a compile-only device
-# (the Triton it builds, CUDA's libdevice and ptxas from the nvcc wheel, which Mosaic GPU's kernels compile
-# through too: each CUDA build's nvcc at the release its plugin compiles PTX with, 12.9 and 13.0,
-# tests/kernel_compile.py's BUILD_NVCC), and each Mosaic TPU kernel with libtpu for a compile-only TPU, on a
-# host with no accelerator, with Dew's kernel wheels, whose FFI targets a GPU program's lowering reads
+# (the Triton it builds, CUDA's libdevice and ptxas from the nvcc wheel). The gate checks both nvcc tools
+# against their deployment locks and the loaded plugin's actual Mosaic provider (tests/kernel_compile.py).
+# The same environment compiles Mosaic TPU kernels with libtpu and contains Dew's kernel wheels
+# so their FFI targets are available during GPU lowering on a host without an accelerator
 # (dew-cutlass's .so links the CUDA runtime alone, so it loads with no GPU): locks/cpu.txt takes this extra,
 # and a GPU host's lock has its own CUDA plugin already (tools/lock_environment.sh). Its nvJitLink is the
 # cuda12 lock's, through which the plugin's XLA links a Pallas-Triton kernel as the GPU's does: without it,
 # ptxas alone assembled SwigluBackward's (4096, 4) kernel at 80 registers and an 8-byte frame where the GPUs'
 # held 124 (row 15155, FS-CERT-LINK-a100).
-kernel-compile = ["jax-cuda12-plugin==0.12.0.1.post142; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "jax-cuda12-pjrt==0.12.0.1.post142; sys_platform == 'linux' and platform_machine == 'x86_64'",
+kernel-compile = ["jax-cuda12-plugin==0.12.2.post7; sys_platform == 'linux' and platform_machine == 'x86_64'",
+                  "jax-cuda12-pjrt==0.12.2.post7; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-nvjitlink-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "nvidia-cuda-nvcc==13.0.88; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "libtpu==0.0.50.*; sys_platform == 'linux' and platform_machine == 'x86_64'",
+                  "nvidia-cuda-nvcc==13.4.92; sys_platform == 'linux' and platform_machine == 'x86_64'",
+                  "libtpu==0.0.53.*; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-runtime-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'"]

@@ -274,7 +274,7 @@ elif mode == "compile":
     # No GPU in this process (none visible, JAX_PLATFORMS=cpu): XLA compiles over the topology with none to
     # tune on.
     (compile_only,) = host_gpus(sys.argv[4], topology, 1)
-    there = jax.sharding.SingleDeviceSharding(compile_only)
+    there = jax.sharding.make_single_device_sharding(compile_only)
     placed = jax.ShapeDtypeStruct(SHAPE, jnp.bfloat16, sharding=there)
     jax.jit(program).lower(placed, placed).compile()
     print(json.dumps({"read": len(read)}))
