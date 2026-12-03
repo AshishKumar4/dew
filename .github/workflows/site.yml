@@ -24,8 +24,12 @@ on:
     paths: *paths
   workflow_dispatch:
     inputs:
-      run_cells:
-        description: "A deployed landing page whose live cells to run, such as https://preview.dewml.dev"
+      production_smoke:
+        description: "A person's production smoke: a deployed landing page (https://dewml.dev) whose live cells to press as a visitor, through production's Turnstile, whose challenge may ask for a click"
+        required: false
+        default: ""
+      unattended_cells:
+        description: "The unattended cell check: a deployed landing page whose live cells to run with the operator's bearer in a visitor challenge's place (LIVE_OPERATOR_SECRET)"
         required: false
         default: ""
 
@@ -33,12 +37,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: site-${{ github.ref }}${{ inputs.run_cells && '-cells' || '' }}
+  group: site-${{ github.ref }}${{ (inputs.production_smoke || inputs.unattended_cells) && '-cells' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   build:
-    if: ${{ !inputs.run_cells }}
+    if: ${{ !inputs.production_smoke && !inputs.unattended_cells }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -76,10 +80,11 @@ jobs:
         path: site/dist
         retention-days: 7
 
-  # Run on a deployed page: every landing cell that runs on the live pool, pressed as a visitor
-  # would, each screenshotted once it finishes (scripts/run-cells.mjs).
-  cells:
-    if: ${{ inputs.run_cells }}
+  # A person's production smoke on a deployed page: every landing cell that runs on the live pool, pressed as a
+  # visitor would through production's Turnstile, each screenshotted once it finishes (scripts/run-cells.mjs). A
+  # challenge that asks for a click stops it: it is a person's check, not an unattended one.
+  production-smoke:
+    if: ${{ inputs.production_smoke }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     defaults:
@@ -90,10 +95,36 @@ jobs:
     - uses: ./.github/actions/site
     - run: node scripts/run-cells.mjs "$URL" cells
       env:
-        URL: ${{ inputs.run_cells }}
+        URL: ${{ inputs.production_smoke }}
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: cells
+        name: production-smoke
+        path: site/cells
+        retention-days: 14
+
+  # The unattended cell check: the same cells, with the live Worker's operator bearer in a visitor challenge's
+  # place (run-cells.mjs --operator-secret-file), so only the cells decide it. Production's Turnstile is unchanged.
+  unattended-cells:
+    if: ${{ inputs.unattended_cells }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: site
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/site
+    - run: |
+        umask 077
+        printf '{"OPERATOR_SECRET": "%s"}' "$OPERATOR_SECRET" > "$RUNNER_TEMP/operator.json"
+        node scripts/run-cells.mjs "$URL" cells --operator-secret-file "$RUNNER_TEMP/operator.json"
+      env:
+        URL: ${{ inputs.unattended_cells }}
+        OPERATOR_SECRET: ${{ secrets.LIVE_OPERATOR_SECRET }}
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: unattended-cells
         path: site/cells
         retention-days: 14

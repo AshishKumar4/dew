@@ -16,6 +16,7 @@ import functools
 import math
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -119,6 +120,13 @@ def fused_packed(*, axes=None):
 def traced(fn, *args):
     """The equations of `fn`'s traced program, its sub-programs' in turn."""
     return list(equations(jax.make_jaxpr(fn)(*args)))
+
+
+def resharded(graph) -> list:
+    """The equations of `graph` (`traced`'s) that move an array between placements: every reshard but a
+    literal's, which JAX 0.12.1 places on the mesh (an unplaced 0.0) moving nothing."""
+    return [eq for eq in graph if eq.primitive is jax.extend.core.primitives.reshard_p
+            and not isinstance(eq.invars[0], jax.extend.core.Literal)]
 
 
 SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24576, 17): 8,
@@ -700,6 +708,24 @@ def test_a_decode_steps_gated_norm_of_an_fp32_input_by_a_bf16_gate_holds_the_flo
     assert_gated_norm_holds(draw, activation, output, "decode gated norm", SEEDS[shape])
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_large_swiglu_cotangent_is_scaled_by_up_before_the_silu_pull(packed):
+    gate = jnp.full((1, 32), 2, jnp.bfloat16)
+    up = jnp.full_like(gate, 0.5)
+    dy = jnp.full_like(gate, 1.9375 * 2.0 ** 127)
+    if packed:
+        _, pull = jax.vjp(fused_packed(), jnp.stack((gate, up), axis=-2))
+        dg = pull(dy)[0][..., 0, :]
+    else:
+        _, pull = jax.vjp(fused_swiglu(), gate, up)
+        dg, _ = pull(dy)
+    # Independent reference: evaluate the written product's derivative in FP64 before BF16 rounding.
+    with jax.enable_x64(new_val=True):
+        _, reference = jax.vjp(lambda x: jax.nn.silu(x) * up.astype(jnp.float64), gate.astype(jnp.float64))
+        (expected,) = reference(dy.astype(jnp.float64))
+    np.testing.assert_array_equal(dg, expected.astype(jnp.bfloat16))
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
 @pytest.mark.parametrize("shape", [(2, 3, 1000), (3, 4096), (3, 257, 17)])
 def test_swiglu_forward_and_both_gradients(dtype, shape):
@@ -919,8 +945,7 @@ def test_seam_and_product_run_per_shard_where_an_explicit_mesh_places_their_oper
                 assert norm_swiglu.packed_swiglu_kernel("pallas", sharded_p, axes=MLP_HIDDEN) == "pallas"
             assert any(eq.primitive.name == "shard_map"
                        for eq in traced(packed_run, sharded_p, sharded_d))
-            assert not any(eq.primitive.name == "reshard"
-                           for eq in traced(packed_ref, sharded_p, sharded_d))
+            assert not resharded(traced(packed_ref, sharded_p, sharded_d))
         assert_runs_per_shard(packed_run, draw_packed, [spec_p, out_spec], mesh,
                               f"packed swiglu explicit mesh {tag}", seeds=SEEDS["per shard"],
                               truth_fn=packed_ref)
@@ -932,7 +957,7 @@ def test_seam_and_product_run_per_shard_where_an_explicit_mesh_places_their_oper
                                [PartitionSpec("data", None), PartitionSpec("data")], mesh)
         with generation.assumed("sm90"):
             assert norm_swiglu.packed_swiglu_kernel("pallas", r3_p) == "pallas"
-        assert not any(eq.primitive.name == "reshard" for eq in traced(packed_ref, r3_p, r3_d))
+        assert not resharded(traced(packed_ref, r3_p, r3_d))
     # A pair the mesh splits is refused by the kernel and moved onto the hidden width by the product
     # (`whole_along`, row 12225): its output split there, each device's share on par with one device's, the
     # move the one exchange it makes (a share computed at another width rounds its transcendental apart).
@@ -1099,7 +1124,7 @@ def test_a_packed_mlp_model_trains_on_an_explicit_data_mesh():
             graph = traced(lambda v, b: explicit_obj.scalar_loss(v, b, step)[0], state0.variables, sharded)
     assert {route.kernel for route in routes if route.choice == "swiglu"} == {"pallas"}
     assert any(eq.primitive.name == "shard_map" for eq in graph)
-    assert not any(eq.primitive.name == "reshard" for eq in graph)
+    assert not resharded(graph)
 
 
 def _checked_shard_operands(draw: int = 0):
@@ -1396,3 +1421,23 @@ def test_each_norm_and_swiglu_launch_states_its_outputs_dimensions():
     for stated in returning:
         assert stated is not None, "a norm/swiglu launch returning arrays states no output_dims"
         assert all(dims is not None and bool(dims[0]) for dims in stated), stated
+
+
+def test_a_launch_body_is_staged_within_compile_time_evaluation():
+    """Row 15220: a launch's body (`launches.pallas_call`) reading its grid's place (`pl.program_id`, a
+    primitive of no inputs and no eager rule) traces within compile-time evaluation
+    (`jax.ensure_compile_time_eval`, as a host's evaluation encloses a model's load, `programs.on_host`),
+    where folded eagerly it raised (GLiDE-9B's load certifying its RMSNorm on a GH200)."""
+    from jax.experimental import pallas as pl
+
+    from dew.nn.kernels import launches
+
+    def body(x_ref, y_ref):
+        y_ref[...] = x_ref[...] + pl.program_id(0).astype(x_ref.dtype)
+
+    block = pl.BlockSpec((1, 8, 128), lambda i: (i, 0, 0))
+    call = launches.pallas_call(body, name="placed_rows", grid=(2,), in_specs=[block], out_specs=block,
+                                out_shape=jax.ShapeDtypeStruct((2, 8, 128), jnp.float32), interpret=True)
+    with jax.ensure_compile_time_eval():
+        placed = call(jnp.zeros((2, 8, 128), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(placed)[:, 0, 0], [0.0, 1.0])

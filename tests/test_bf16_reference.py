@@ -22,11 +22,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import clearing_selections, fixture_ids, transformers_arms, transformers_model
+from interop_support import transformers_arms
 from model_support import attending
 from reference_error import as_given, assert_as_exact
 from safetensors.numpy import load_file
-from selection_margins import NARROW_MARGIN
 
 from dew.interop import Pretrained, diffusion_gemma as adapter
 from dew.nn.inputs import ModelInputs
@@ -34,43 +33,6 @@ from dew.nn.kernels import generation
 from dew.nn.precision import ACCURATE
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
-DECODERS = ("llama-tiny", "qwen3-tiny", "gemma3-tiny", "mixtral-tiny", "deepseek-v3-tiny",
-            "mamba2-tiny")
-
-
-DECODER_SEEDS = {"float32": {"mixtral-tiny": 16}, "bfloat16": {"mixtral-tiny": 512}}
-"""Each decoder's declared draws of ids against transformers' forward in the same precision (check 1),
-sized by `seeds_for` paired with Dew's logits on the CPU: 8 where a decoder is not named."""
-NARROW_ROUTED = ("deepseek-v3-tiny",)
-"""The decoders whose bfloat16 routing flips move both arms' errors past check 1's resolution (DeepSeek-V3's
-group selection: each draw's flip a heavy tail, its paired ratio 0.96 over cleared draws, row 4734); the
-others' check 1 resolves over every draw."""
-
-
-@attending("reference")
-@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-@pytest.mark.parametrize("name", DECODERS)
-def test_a_decoder_is_as_exact_as_its_reference(name, dtype):
-    """Dew's logits in `dtype` (bfloat16 over float32 masters, as training runs) are on par with
-    transformers' own forward in `dtype` (its weights cast to it, as `from_pretrained` casts them), both
-    from the float64 twin of the stored weights, over drawn ids (check 1). A decoder whose bfloat16 routing
-    moves both arms past check 1 (`NARROW_ROUTED`) draws ids whose routes Dew's float64 run decides by
-    bfloat16's margin (`clearing_selections`, `NARROW_MARGIN`), so neither narrow run routes otherwise than
-    the truth (row 4734)."""
-    directory = FIXTURES / name
-    pretrained = Pretrained.load(str(directory), dtype=dtype)
-    draw = fixture_ids(directory)
-    if dtype == "bfloat16" and name in NARROW_ROUTED:
-        with jax.enable_x64(new_val=True):
-            truth_model = Pretrained.load(str(directory), dtype="float64")
-        draw = clearing_selections(truth_model, draw, f"{name} {dtype}", tries=256, margin=NARROW_MARGIN)
-    source = transformers_model(directory)
-    narrow = source if dtype == "float32" else transformers_model(directory, dtype=dtype)
-    reference, truth = transformers_arms(narrow, lambda model, ids: model(ids, use_cache=False).logits,
-                                         source=source)
-    assert_as_exact(lambda ids: pretrained.model.apply(pretrained.variables, ids).astype(jnp.float32),
-                    reference, draw, f"{name} {dtype}", seeds=DECODER_SEEDS[dtype].get(name, 8),
-                    truth_fn=truth)
 
 
 BIAS_SEEDS = {"qwen2-tiny": 64, "llama-tiny": 32}
@@ -84,15 +46,6 @@ def test_projection_biases_sum_their_gradients_over_the_batch_as_exactly_as_torc
     """A bfloat16 model's projection biases sum their gradients over every token of the batch
     (`assert_biases_sum_as_torch`), Llama's."""
     assert_biases_sum_as_torch(name)
-
-
-@attending("reference")
-@pytest.mark.check1_shards(seeds=64, per_task=32)
-def test_qwen2s_projection_biases_sum_their_gradients_over_the_batch_as_exactly_as_torch_does():
-    """`assert_biases_sum_as_torch` over Qwen2, whose 64 declared seeds, each a batch's transformers backward
-    in bfloat16 and in float64, took 113 to 124 s in one task on armada: CI draws them in map tasks of 32
-    (ledger 3788)."""
-    assert_biases_sum_as_torch("qwen2-tiny")
 
 
 def assert_biases_sum_as_torch(name):

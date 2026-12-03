@@ -49,7 +49,7 @@ from egglog.declarations import (
     TypeRefWithVars,
 )
 from egglog.runtime import RuntimeFunction
-from jax._src import ad_util, core as jax_core
+from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
 from jax.experimental.layout import Layout
@@ -1080,10 +1080,7 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
                 # included), so keying the interned object preserves every equation-local policy in O(1).
                 ctx_key = _collect_opaque(("object", "eqn_ctx", ctx), opaques)
             else:
-                ctx_key = _collect_opaque(parameter_key((
-                    ctx.compute_type, ctx.threefry_partitionable, ctx.xla_metadata,
-                    str(ctx.cur_layout_mode), ctx.remove_size_one_mesh_axis,
-                    ctx.no_collectives, ctx.cur_abstract_mesh)), opaques)
+                ctx_key = _collect_opaque(parameter_key(context_key(ctx)), opaques)
             ctx_keys[id(ctx)] = ctx_key
         params_key = (_digest_parameters(equation, opaques, in_process, reject_device)
                       if equation.params else ())
@@ -1424,9 +1421,35 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
                   _cast_identities(closed, env, read) if forms is Term else ())
 
 
+def equation_configs(ctx: jax_core.JaxprEqnContext) -> Mapping[str, object]:
+    """The configs an equation was traced under, by name: JAX's `JaxprEqnContext.configs` (from 0.12.1 its
+    one record of them, its fields gone), in the order `config.jaxpr_eqn_ctx_names()` names them."""
+    return dict(zip(jax_config.jaxpr_eqn_ctx_names(), ctx.configs, strict=True))
+
+
+@functools.cache
+def _config_place(name: str) -> int:
+    """Where config `name` lies in every equation context's `configs` (a process's one order, which configs
+    registered later only extend)."""
+    return jax_config.jaxpr_eqn_ctx_names().index(name)
+
+
+def equation_mesh(ctx: jax_core.JaxprEqnContext):
+    """The abstract mesh an equation was traced under (its context's `abstract_mesh_context_manager`)."""
+    return ctx.configs[_config_place("abstract_mesh_context_manager")]
+
+
+def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:
+    """An equation's context as plain data (`parameter_key`, a key across processes): its XLA metadata and
+    each config it was traced under by name (`equation_configs`), a layout mode by its name, as an enum member
+    is no data apart from its process."""
+    return ctx.xla_metadata, tuple((name, str(value) if name == "layout_tracing_mode" else value)
+                                   for name, value in equation_configs(ctx).items())
+
+
 def unplaced_equation(equation: jcore.JaxprEqn) -> bool:
     """An equation seen later outside its trace may still hold explicit or manual placement."""
-    mesh = equation.ctx.cur_abstract_mesh
+    mesh = equation_mesh(equation.ctx)
     if mesh is not None and (mesh.explicit_axes or mesh.manual_axes):
         return False
     if equation.params.get("out_sharding") is not None:
@@ -2043,7 +2066,7 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
     # An abstract scalar: the pass reads a jit's trace after it is made, where a process compiling for a
     # device it does not hold (a compile-only GPU) places no array.
     scalar = jax.ShapeDtypeStruct((), jnp.float32)
-    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, jnp.maximum(a, a), jnp.exp(a),
+    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, -a, jnp.maximum(a, a), jnp.exp(a),
                                        jnp.log1p(a), jnp.expm1(a), jax.lax.rsqrt(a),
                                        jax.lax.integer_pow(a, -1),
                                        *(a.astype(narrow).astype(jnp.float32) for narrow in WIDENED)))(scalar)
@@ -2086,14 +2109,7 @@ def spoken_as(equation: jcore.JaxprEqn) -> str | None:
     return operation.symbol if operation is not None else None
 
 
-def form_value(region_: Region, form: Term, values: list) -> jax.Array:
-    """One chosen `form`'s value over `region_`'s leaves' `values` (a region of the language alone, whose
-    leaves are its inputs), each shared term evaluated once."""
-    (made,) = forms_value(region_, [form], values)
-    return made
-
-
-def forms_value(region_: Region, forms: list[Term], values: list) -> list[jax.Array]:
+def forms_value(region_: Region, forms: Sequence[Term], values: Sequence) -> list[jax.Array]:
     """Chosen `forms`' values over `region_`'s leaves' `values` together, each term any of them shares
     evaluated once (`dew.algebra.program._splices`: roots priced together are made together)."""
     known: dict[Hashable, jax.Array] = {}

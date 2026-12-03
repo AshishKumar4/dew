@@ -853,22 +853,25 @@ same module prints none, and its registers, spills, raise and its producer's dec
 under each build (`_assembly`)."""
 
 
-BUILD_NVCC = {"cuda12": ("nvidia.cuda_nvcc", "12.9"), "cuda13": ("nvidia.cu13", "13.0")}
-"""Each of JAX's CUDA builds (`dew._builds.CUDA_BUILDS`): the package of the nvcc wheel this environment
-installs (locks/cpu.txt) and the release of the build's PTX compiler, which it must report: the CUDA release
-the build's plugin was built against (Dew's JAX fork's .bazelrc, HERMETIC_CUDA_VERSION 13.0.0 and 12.9.1),
-whose PTX compiler, linked into the plugin (Mosaic GPU's `GetAssemblyToBinaryCompilationProvider`:
-libnvptxcompiler), compiles a Mosaic GPU kernel's PTX on a GPU running that build, whatever nvcc is installed
-beside it: a B200 compiled with 13.0 where 13.4 held kernels 13.0 spilled (rows 5671, 5759)."""
+BUILD_NVCC = {"cuda12": ("nvidia.cuda_nvcc", "nvidia-cuda-nvcc-cu12"),
+              "cuda13": ("nvidia.cu13", "nvidia-cuda-nvcc")}
+"""The Python namespace and wheel providing ptxas in each deployment lock. The CPU compile environment
+installs both; the version to judge is the deployment's, not whatever executable the CPU lock supplied."""
 
 
 @functools.cache
 def ptxas_of(build: str) -> Path:
-    """The ptxas that judges kernels as a GPU running JAX's CUDA `build` compiles them: its nvcc wheel's
-    (`BUILD_NVCC`), refused unless its release is the build's PTX compiler's (`BUILD_NVCC`), naming the
-    ptxas, its version and the build, so a relock that moves the wheel fails the gate rather than judging
-    with another compiler."""
-    package, release = BUILD_NVCC[build]
+    """Use the nvcc version locked for this GPU build, and check that an installed Mosaic plugin of
+    that build actually selects the same assembler. The GPU-free gate also rebuilds PTX for a build
+    whose plugin is absent: its deployment lock sets the required version in that case."""
+    from dew.nn.kernels.templates import assemblers as providers
+
+    package, wheel = BUILD_NVCC[build]
+    lock = Path(__file__).resolve().parents[1] / 'locks' / f'{build}.txt'
+    matches = set(re.findall(rf'^{re.escape(wheel)}==([^;\s]+)', lock.read_text(), re.MULTILINE))
+    if len(matches) != 1:
+        raise RuntimeError(f"{lock} must pin one {wheel} for the compile gate, found {sorted(matches)}")
+    release, = matches
     found = importlib.util.find_spec(package)
     if found is None:
         raise RuntimeError(f"no {package} in this environment: the gate judges {build}'s GPUs' kernels with "
@@ -878,11 +881,13 @@ def ptxas_of(build: str) -> Path:
         # A namespace another of its wheels installs (a CUDA library's) holds no assembler.
         raise RuntimeError(f"no ptxas in {package} here ({ptxas}): the gate judges {build}'s GPUs' kernels "
                            f"with CUDA {release}'s")
-    reported = subprocess.run([str(ptxas), "--version"], capture_output=True, text=True, check=False).stdout
-    if f"release {release}," not in reported:
-        version = reported.strip().splitlines()[-1] if reported.strip() else "no version"
-        raise RuntimeError(f"{ptxas} ({version}) would judge the kernels of every GPU running {build}, which "
-                           f"compiles them with CUDA {release}'s PTX compiler")
+    identity = providers.ptxas_identity(ptxas.resolve())
+    if identity is None or identity.version != release:
+        raise RuntimeError(f"{ptxas} must be {wheel} {release} from {lock}; read {identity}")
+    if cuda_builds() == [build]:
+        provider = providers.mosaic()
+        if provider != ('SubprocessCompilationProvider', identity.build):
+            raise RuntimeError(f"{ptxas} ({identity.build}) cannot judge {build}: Mosaic provider {provider}")
     return ptxas
 
 
@@ -994,23 +999,27 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
     if builds is not None and not set(builds) <= set(ordered):
         raise ValueError(f"{generation}'s GPUs run {ordered} under this environment, not {builds}")
     found: list[dict] = []
+    judged = ordered if builds is None else tuple(build for build in ordered if build in builds)
     for case in cases:
         runs: dict[str, dict] = {}
-        for build in (ordered if builds is None else tuple(build for build in ordered if build in builds)):
-            run = _header(case, generation)
-            if runs:
-                run["name"] = f"{case.name} under {build}"
-            # This process's compiler's run binds its certifications' dumps alone (`_Bound`); another
-            # build's remakes them as that build assembles them (`_Rebuilt`).
-            rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
-            _run(case, generation, run, build, judge=rebuilt or _Bound(),
-                 earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
-            if rebuilt is not None:
-                run["unjudged"], run["rejected"] = rebuilt.unjudged, rebuilt.rejected
-                run["unqualified"] = sorted({*rebuilt.unqualified, *(
-                    assembled.launch_name(kernel["kernel"], kernel["launch"])
-                    for kernel in run.get("kernels", ()) if kernel["kind"] != "mosaic_gpu")})
-            runs[build] = run
+        # Each launch lowered and compiled alone once for every build's certification of it, each build's
+        # judge remaking that compile's kernels (`report.judged_alike`).
+        with report.judged_alike():
+            for build in judged:
+                run = _header(case, generation)
+                if runs:
+                    run["name"] = f"{case.name} under {build}"
+                # This process's compiler's run binds its certifications' dumps alone (`_Bound`); another
+                # build's remakes them as that build assembles them (`_Rebuilt`).
+                rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
+                _run(case, generation, run, build, judge=rebuilt or _Bound(),
+                     earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
+                if rebuilt is not None:
+                    run["unjudged"], run["rejected"] = rebuilt.unjudged, rebuilt.rejected
+                    run["unqualified"] = sorted({*rebuilt.unqualified, *(
+                        assembled.launch_name(kernel["kernel"], kernel["launch"])
+                        for kernel in run.get("kernels", ()) if kernel["kind"] != "mosaic_gpu")})
+                runs[build] = run
         record, *others = runs.values()
         record["builds"] = dict(zip(list(runs)[1:], others, strict=True))
         found.append(record)
@@ -1381,25 +1390,28 @@ def _tpu_device(generation: str) -> Mesh:
     return Mesh(np.array(topology.devices[:1]), ("data",))
 
 
+def lower_tpu_case(fn, args, generation: str):
+    """Trace and lower `fn` over `args` for a compile-only TPU of `generation`, under its abstract mesh and
+    assumed generation so a kernel's `get_tpu_info` and target facts read that TPU."""
+    mesh = _tpu_device(generation)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
+                          if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
+    with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        return jax.jit(fn).trace(*placed).lower()
+
+
 def compile_tpu_kernels(cases, generation: str) -> list[dict]:
     """Each case compiled by libtpu for a compile-only TPU of `generation`, traced under its abstract mesh
     so a kernel's `get_tpu_info` reads that TPU: its name and generation, or the error, Mosaic's refusal
     of a kernel past its stated VMEM limit included."""
-    mesh = _tpu_device(generation)
-    replicated = NamedSharding(mesh, PartitionSpec())
-    # The generation assumed as well as its mesh, so a kernel's facts are its target's
-    # (`dew.nn.kernels.splash.block_sizes`' scoped VMEM).
     found: list[dict] = []
     for case in cases:
         record: dict = {"name": case.name, "generation": generation}
         found.append(record)
         fn, args = case.call()
-        placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
-                              if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
         try:
-            with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-                lowered = jax.jit(fn).trace(*placed).lower()
-            lowered.compile()
+            lower_tpu_case(fn, args, generation).compile()
         except Exception as error:  # A case that does not lower or compile is its own failure.
             # Mosaic TPU's refusal leads with its reason and ends with diagnostics: both ends kept.
             text = str(error)

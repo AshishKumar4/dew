@@ -1,0 +1,644 @@
+"""The plan (`plan`): the rows a run keeps from a green run on exactly its inputs, a check-1 site's map tasks
+and judge, the collect entries, and what a task affords of the rows it kept. Loaded by tools/armada/ci.py by
+its path (`ci._sibling`), which hands itself here as `ci`: the names ci.py's code shares are read through it,
+so one replaced there is replaced for every caller."""
+
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import Counter
+from collections.abc import Container, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+ci: Any = __spec__.loader_state
+"""tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
+loader state as it loads it (`ci._sibling`)."""
+
+
+if TYPE_CHECKING:
+    from costs import Cost, Mark
+    from run_keys import Reading
+
+
+CLASSES = ("AuthenticAMD-25-17", "AuthenticAMD-26-17", "AuthenticAMD-25-1", "GenuineIntel-6-106")
+"""The CPU classes CI's tasks land on where .armada.json pins none (armada's AMD hosts, the train CI's
+A10s), as `cpu_class` names them: a row green on any of them is reused on any (owner, 2026-12-02: a GPU/TPU
+library's CI is held by no CPU model), each row still recorded under the class it ran on."""
+
+
+def pinned_classes() -> list[str]:
+    """The CPU classes a row's green run is looked up under: those .armada.json pins its tasks to (task.cpu,
+    one or a list), as `cpu_class` names them, else every class CI's tasks land on (CLASSES); none where the
+    tasks run on a CUDA lane, whose class (`device_class`) the plan cannot know."""
+    config = Path(".armada.json")
+    if not config.is_file() or "cuda" in os.environ.get("JAX_PLATFORMS", "").split(","):
+        return []
+    cpu = json.loads(config.read_text()).get("task", {}).get("cpu")
+    if not cpu:
+        return list(ci.CLASSES)
+    return [f"{each['vendor']}-{each['family']}-{each['model']}" for each in
+            ([cpu] if isinstance(cpu, dict) else cpu)]
+
+
+def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
+             changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
+             alone: dict[str, float] | None = None,
+             candidates: dict[tuple[str, str], str] | None = None) -> dict[tuple[str, str], str]:
+    """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
+    inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
+    which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
+    task of their own would only look each up and exit. A heavy file's groups are rows like any other,
+    each looked up by its own (2026-10-30: the plan looked up whole files alone, and a docs-only change's
+    1,034 green groups of heavy files each booted a container to read its record). Each with where its
+    green run is kept (`green_key`'s class and key, `session.KEPT_AT`'s token), which the plan hands the
+    task that holds it, so no run of another commit replacing a row's last record between plan and task
+    can hide it (2026-10-30: a kept task found 23 of its 259 files and ran the rest). None where the plan
+    has no token or no class (the maintainer, 2026-10-28: a lane run with most files unchanged booted a
+    container a task; 2026-10-29: the suite pinned to 25/17 and 26/17). Why each other row was not,
+    counted in `missed` (`green_record`'s word); and, where `changed` is given, what changed for it since its
+    last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
+    (`weights`, a row's planned seconds, one where none is given)."""
+    token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
+    if not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
+        return {}
+    # The plan's one reading of the checkout, which every row's key reads its inputs from.
+    reading = ci.run_keys.Reading()
+
+    misses: dict[tuple[str, str], list[str]] = {}
+    changes: dict[tuple[str, str], list[list[str]]] = {}
+    probes: dict[tuple[str, str], list[dict[str, str]]] = {}
+    def hit(each_row: tuple[str, str]) -> str | None:
+        name, group = each_row
+        for each in held:
+            found = ci.green_record(python, name, group, common, token, [each], reading, misses.setdefault(
+                each_row, []), changes.setdefault(each_row, []), probes.setdefault(each_row, []))
+            # Kept only where its green run is kept by its key, as the task reads it.
+            if found is not None and ci.recorded(
+                    ci.green_key(python, ci.row(python, name, group), each, found[0]["key"]),
+                    token) is not None:
+                return f"{each}:{found[0]['key']}"
+            if found is not None:
+                misses[each_row].insert(0, ci.records.MISSED["kept"])
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(32) as pool:
+        found = {each: kept for each, kept in zip(rows, pool.map(hit, rows), strict=True) if kept}
+    missed.update(Counter(misses[e][0] for e in rows if e not in found))
+    if changed is not None:
+        unkept = [each for each in rows if each not in found]
+        ci.run_keys.tally_changes(unkept, changes, weights or {}, changed, alone)
+        print(*ci.run_keys.probe_misses(python, unkept, probes), sep="", end="", file=sys.stderr)
+        if candidates is not None and held:
+            candidates.update(ci.run_keys.limit_candidates(unkept, changes, held[0]))
+    return found
+
+
+def eager_sites(python: str, sites: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+    """The check-1 sites of `sites` (each its file and test) whose judge's last run on a class the tasks
+    run on (`pinned_classes`) needed its later map tasks (`LATER_JUDGED`), which the plan then draws in the
+    first wave (`site_entries`): read with the plan's read token from each class's last-run record
+    (`record_key`, whatever inputs it ran on and whatever its key), apart from reuse, which it never grants.
+    A site no class's record says so of, a record or field missing, or a Worker that did not answer, keeps
+    its later tasks later."""
+    token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
+    if not sites or not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
+        return set()
+
+    def needed(site: tuple[str, str]) -> bool:
+        return any(((ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) or {}).get("row")
+                    or {}).get(ci.LATER_JUDGED) is True for each in held)
+
+    with concurrent.futures.ThreadPoolExecutor(32) as pool:
+        return {site for site, later in zip(sites, pool.map(needed, sites), strict=True) if later}
+
+
+def green_record(python: str, name: str, split: str, common: str, token: str, classes: list[str],
+                 reading: "Reading | None", why: list[str],
+                 changed: list[list[str]] | None = None,
+                 probed: list[dict] | None = None) -> tuple[dict, str] | None:
+    """The record of test file `name`'s row (in `split`'s group) that ran green on exactly these inputs on one
+    of `classes`, the first found, with its class; else None. The plan (`reusable`) and a task (`reused`) read
+    it alike, from one reading of the inputs (`Reading`). A row's key hashes the inputs its run executed, so
+    these inputs are keyed with the executed set of the last run on these shared inputs: its own record where
+    its key holds here, else the green run of exactly that key (`green_key`), whatever ran since; and where
+    neither holds, with the set of main's own run of it at this checkout's main (`mainline`, `main_key`),
+    which a lane's later run on its branch re-recording the row hides from the last record (Main,
+    2026-11-14: a walk over each row's earlier sets found it, at about seven reads a row, 139 s of a plan;
+    two reads now). A hit is sound: its key equals a green run's only where every input that run executed,
+    its units among them, holds here what it held then. A miss says why in `why`, a class at a time
+    (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: every one of its
+    key's parts that differ (`run_keys.changed_parts`), or of what every row shares where no run on these
+    shared inputs is found, `shared: ` before its name; and in `probed`, a probe its sole change, both answers
+    stated (`run_keys.probe_miss`)."""
+    reading = ci.run_keys.Reading() if reading is None else reading
+    place = ci.row(python, name, split)
+    for each in classes:
+        try:
+            current = ci.epoch(python, place, each, common, token)[0]
+        except ci.Unread:
+            why.append(ci.records.MISSED["unread"])
+            continue
+        if current is None:
+            why.append(ci.records.MISSED["shared"])
+            if changed is not None:
+                # What every row shares, and the row's own parts at the same boundary: its last run's executed
+                # set read here against the parts that run kept, so a shared change and an edit of the row's
+                # own files at once name both. Where that run kept neither, its own change is unknown
+                # (`run_keys.UNRECORDED`), and no part is its sole one (Main, train 1562's review: a row file
+                # edited beside constraints.txt was credited to constraints.txt alone).
+                last = ci.recorded(ci.record_key(python, place, each), token) or {}
+                unrecorded = last.get("depends") is None or last.get("parts") is None
+                own = ([ci.run_keys.UNRECORDED] if unrecorded else
+                       ci.run_keys.changed_parts(last["parts"], ci.run_keys.part_digests(
+                           ci.run_keys.key_parts(name, split, last["depends"], reading))))
+                changed.append(["shared: " + part for part in ci.run_keys.changed_parts(
+                    last.get("shared"), ci.run_keys.SHARED_PARTS.get(common, {}))] + own)
+            continue
+        found = ci.recorded(ci.record_key(python, place, each, common), token)
+        # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
+        # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
+        recorded_set = None if found is None else found["depends"]
+        parts = None if recorded_set is None else ci.run_keys.key_parts(name, split, recorded_set, reading)
+        key = None if parts is None else ci.run_keys.hashed(common, parts)
+        why.append(ci.records.missed(found, key, current))
+        if changed is not None and found is not None and why[-1] == ci.records.MISSED["inputs"]:
+            changed.append(ci.run_keys.changed_parts(found.get("parts"), ci.run_keys.part_digests(parts)))
+            if probed is not None and (miss := ci.run_keys.probe_miss(changed[-1], found, parts or [])):
+                probed.append(miss)
+        if key is not None:
+            if found["key"] is not None and found["key"] == key and ci.standing(found, current):
+                return found, each
+            kept = ci.recorded(ci.green_key(python, place, each, key), token)
+            if kept is not None and kept["key"] == key and ci.standing(kept, current):
+                return kept, each
+        base = ci.mainline()
+        named = {} if base is None else ci.recorded(ci.main_key(base, python, place, each), token) or {}
+        main_run = None if not named else ci.recorded(ci.green_key(python, place, each, named["key"]), token)
+        if (main_run is not None and main_run["depends"] is not None and main_run["key"] == named["key"]
+                and ci.run_keys.cache_key(common, name, split, main_run["depends"], reading) == named["key"]
+                and ci.standing(main_run, current)):
+            return main_run, each
+    return None
+
+
+def reused_classes(network: bool = False) -> list[str]:
+    """The classes whose green rows a task on this host reuses: every class the plan looked rows up under
+    (`pinned_classes`), as it counted a row green on any of them reusable (`reusable`), so the task holding
+    the files it kept reuses them wherever it lands; this host's class first where it is none of them."""
+    own, held = ci.run_keys.device_class(network), ci.pinned_classes()
+    return held if own in held else [own, *held]
+
+
+def reused(python: str, name: str, split: str, common: str, network: bool = False,
+           kept: tuple[str, str] | None = None, reading: "Reading | None" = None,
+           named: dict[str, tuple[str, str]] | None = None) -> dict | None:
+    """The green row of test file `name` (in `split`'s group) recorded on a class this host reuses
+    (`reused_classes`), if it ran green there on exactly these inputs, `cached` with that run's key (armada
+    counts it reused and times no file by it); else None. A file its plan kept
+    (`kept`: its green run's class and key, `reusable`) reads that run, fresh here; any other, the record of
+    the last run on these shared inputs: a key hashes them (`cache_key`), so no run on others, whose record
+    the last run's may be, can be fresh here, all from one reading of the inputs (`Reading`). The run it
+    reads is the commit's to name (`named_at_commit`) once its row is graded: `named` takes its row's name to
+    that run's class and key (`reused_rows`)."""
+    token = os.environ.get("DEW_XLA_CACHE_TOKEN")
+    if not token or "DEW_XLA_CACHE_URL" not in os.environ:
+        return None
+    place = ci.row(python, name, split)
+    if kept is not None and kept[1] != ci.run_keys.LIMIT_ONLY:
+        found, current = ci.recorded(ci.green_key(python, place, *kept), token), None
+        try:
+            current = ci.epoch(python, place, kept[0], common, token)[0]
+        except ci.Unread:
+            found = None
+        if (found is not None and found["key"] == kept[1] and ci.fresh(found, name, common, reading)
+                and ci.standing(found, current)):
+            if named is not None:
+                named[found["row"]["name"]] = kept
+            return {**found["row"], "cached": found["key"]}
+    hit = ci.green_record(python, name, split, common, token, ci.reused_classes(network), reading, [])
+    if hit is None:
+        return None
+    if named is not None:
+        named[hit[0]["row"]["name"]] = (hit[1], hit[0]["key"])
+    return {**hit[0]["row"], "cached": hit[0]["key"]}
+
+
+def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = None) -> bool:
+    """Whether test file `name`'s record was made by a green run on exactly these inputs, as `reading` finds
+    them (`cache_key`). A run that keeps no key (`record`: a red one among them) is fresh on none."""
+    return recorded["key"] is not None and recorded["key"] == ci.run_keys.cache_key(
+        common, name, ci.parsed_row(recorded["row"]["name"])[2], recorded["depends"], reading)
+
+
+LATER_JUDGED = "check1_later"
+"""A check-1 site judge's row's word that its judgement needed its later map tasks (`later_judged`), which the
+next plan reads to draw them in the first wave (`eager_sites`)."""
+
+
+def rate(python: str, name: str, test: str, spans: Sequence[tuple[int, int]], measured: Mapping[str, float],
+         timings: Mapping[str, float], *, weighed: bool) -> "Cost | None":
+    """What a map task of test file `name`'s site `test` takes under `python`: its setup and a unit's draws as
+    its last judge timed them from its map tasks' records (`timings`, armada's file timings, `site_costs`),
+    whatever their sizes; else over those of its map tasks' `spans` that armada measured (under their task
+    names, `site_task`, `costs.fitted`); None where it measured none. Tasks of one size, cut by their seconds
+    over units, charged each draw the setup, so a site was cut finer and measured at one size again, run after
+    run (2026-11-11: 565 map tasks to 1,344), which the records' setup ends. Once a site runs as map tasks,
+    the durations record holds no whole run of it (its test's seconds are one task's, its judge's pooling
+    among them), so its map tasks are what tell its cost."""
+    found = ci.costs.recorded(ci.run_keys.site_task(python, name, test), timings, weighed=weighed)
+    return found or ci.costs.fitted([
+        (stop - start, seconds) for start, stop in spans
+        if (seconds := measured.get(ci.run_keys.site_task(python, name, test, (start, stop))))])
+
+
+def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[str, Mapping[str, float]], *,
+              weighed: bool) -> "Cost | None":
+    """What a map task of test file `name`'s site `test` takes under `python` (`rate`), by its judge's records
+    of its map tasks (`timings`' files), else over its map tasks of any cut armada measured, by their names
+    (`site_task`), each span read from its name's end: its weighed check's units apart from the rest
+    (`weighed`), as they cost their own."""
+    measured = timings.get("rows", {})
+    prefix = f"{ci.run_keys.site_task(python, name, test)}-draws-"
+    spans = [(int(start), int(stop)) for task in measured if task.startswith(prefix)
+             for start, _, stop in [task[len(prefix):].partition("-")]]
+    return ci.rate(python, name, test, [span for span in spans if (span[0] >= mark.units) == weighed],
+                   measured, timings.get("files", {}), weighed=weighed)
+
+
+def site_records(python: str, name: str, test: str) -> list[dict]:
+    """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
+    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS); none where
+    they hold none of the site's."""
+    held = ci.run_keys.sites(name)
+    if test not in held:
+        return []
+    found = []
+    for path in ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS).rglob("*.seconds.json"):
+        record = json.loads(path.read_text())
+        python_, _, rest = record["site"].partition("::")
+        node = rest.rpartition("::")[0]
+        if (python_, ci.grading.owning(node)) == (python, name) and ci.session.site_name(node, held) == test:
+            found.append(record)
+    return found
+
+
+def site_costs(python: str, name: str, test: str) -> dict[str, float]:
+    """A judge's timings of its site's map tasks (`costs.timed`), from their records (`site_records`), an
+    earlier run's told rate kept (`costs.kept_told`); nothing where its inputs hold none of the site's."""
+    held = ci.run_keys.sites(name)
+    if test not in held:
+        return {}
+    # Each record's own words, those of what its draws paid once among them where it keeps them.
+    records = [ci.costs.Drawn(**{word: record[word] for word in ci.costs.Drawn.__annotations__
+                                 if word in record}) for record in site_records(python, name, test)]
+    task = ci.run_keys.site_task(python, name, test)
+    files = ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES)
+    return ci.costs.kept_told(task, ci.costs.timed(task, records, held[test].units), ci.costs.planned(files))
+
+
+def site_classes(python: str, name: str, test: str) -> list[str]:
+    """The CPU classes the draws a judge pooled were drawn on, each as `host.cpu_class` names it, from its map
+    tasks' records (`site_records`, their `host`): what its verdict's numerics belong to, never its own
+    host's, which the queue's isolation grades the site on where they are one (Main, 2026-12-03). None where
+    any record names none (one of a client from before), as a part of the pool's classes is no account of
+    them."""
+    records = site_records(python, name, test)
+    if not records or any("host" not in record for record in records):
+        return []
+    return sorted({record["host"] for record in records})
+
+
+def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
+                 kept: Mapping[tuple[str, str], str], timings: dict, target: float,
+                 eager: Container[tuple[str, str]] = ()) -> list[dict]:
+    """The plan's entries for each site of `marked` (`sites`, by its file) under `python`: a map task each
+    `per_task` of its units, or as many as two of `target` hold once their rate is told (`cut_draws`,
+    `costs.slowest`), which runs its test over them alone, records their draws among its artifacts and judges
+    nothing; and its judge, which runs once they all passed (armada's `after`), pools
+    their draws from its inputs and reports the site's row as a run that drew every unit itself would. A site
+    whose judge's row ran green on exactly these inputs (`kept`, `reusable`) has none: a kept task reads its
+    row, and no draw runs. A map task weighs what armada measured it at, under its task's name
+    (`site_task`), else its setup and units as the site's map tasks of its kind that armada measured cost
+    (`rate`: its first stage runs every time, so a later task its judge has not asked for since weighs what
+    its seeds take), else the target: armada keeps the measures of the tasks a run named, so a site the last
+    run reused has none, and the durations record times its judge's pooling, no measure of its draws
+    (`folded`); a judge, its row's pooling as armada measured it, else the target. A judge
+    names no row: armada reads one whose map tasks did not all pass red under its task's name, naming them,
+    which a named row would leave not graded. A check-1 site's tasks past its first stage are later, run
+    only where its judge asks for them, but a site of `eager` (its judge's last run needed them,
+    `eager_sites`), whose later tasks, its second stage's and its weighed check's alike, run in the first wave
+    beside its first stage's: its judge reads each stage's seeds alone (`_staged` slices them), so its verdict
+    is the one it reaches asking, and it asks for nothing its pool holds."""
+    measured = timings.get("rows", {})
+    pace = ci.costs.slowest(timings.get("files", {}))
+    print(f"plan: {python}: the slowest serving CPU class at {pace:.2f}x (`costs.slowest`)", file=sys.stderr)
+    entries = []
+    for name, held in sorted(marked.items()):
+        for test in sorted(held):
+            if (name, test) in kept:
+                continue
+            mark = held[test]
+            rates = {weighed: ci.site_rate(python, name, test, mark, timings, weighed=weighed)
+                     for weighed in (False, True)}
+            spans = ci.costs.cut_draws(mark, rates, target, pace)
+            maps = []
+            for start, stop in spans:
+                group = f"{test}.draws-{start}-{stop}"
+                task_name = ci.run_keys.site_task(python, name, test, (start, stop))
+                # A weighed check's units cost their own, as those of them armada measured did.
+                cost = rates[start >= mark.units]
+                weight = measured.get(task_name) or (
+                    cost.seconds(start, stop) if cost is not None else target)
+                # A check-1 site's second-stage seeds, drawn only where its judge's first stage asks for
+                # them (armada's `later`), or at once where its last judgement needed them (`eager`).
+                maps.append({"name": task_name, "python": python, "tests": name, "split": group,
+                             "rows": [ci.row(python, name, group)], "weight": weight,
+                             **({"later": True} if start >= mark.timed and (name, test) not in eager
+                                else {})})
+            entries += [*maps, {"name": ci.run_keys.site_task(python, name, test), "python": python,
+                                "tests": name, "split": test, "after": [each["name"] for each in maps],
+                                "weight": measured.get(ci.row(python, name, test)) or target}]
+    return entries
+
+
+def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None) -> list[dict]:
+    """The matrix's entries: about `target` seconds of files each, for each Python. A file nothing has timed
+    runs alone, so however long it takes it holds up no other file, and its time is known from then on. Files
+    marked `torchax` (`APART`) share tasks only with one another. Each entry carries the test cache's policy,
+    DEW_TEST_CACHE here (`policy`), to its task. Under the policy "on", the files whose rows the cache holds
+    for exactly these inputs (`reusable`) share tasks of the target's lookups each, which look each up again
+    in their containers, so the verdict names every file and containers scale with the change. Under the
+    policy "off" or "cold" every task that runs a file carries COLD_SECONDS, so armada sizes the pool by the
+    work, not the longest task, as warm estimates did. A site marked one of `session.SHARDS` runs as armada's
+    map and judge, apart from its file's tasks (`site_entries`). The `census` (check 1's CENSUS) is the whole
+    suite with the cache off, whatever this environment says, each entry carrying it to its task."""
+    cache = "off" if census else os.environ.get("DEW_TEST_CACHE") or "on"
+    # What every entry carries to its task (.armada.json's command): the cache's policy, the census, and
+    # main's commit, which a task's checkout cannot find (`mainline`).
+    stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
+    every = ci.test_files()
+    # Every file's check-1 sites its marks shard, refused where one site's map tasks outnumber what its
+    # judges' job takes (`refused_sites`).
+    shards = {name: held for name in every if (held := ci.run_keys.sites(name))}
+    ci.costs.refused_sites(shards)
+    # Every file's shared setups, read so a mark the plan cannot read refuses its file now
+    # (`session.shared_setups`), not where a cut first reads it.
+    for name in every:
+        ci.session.shared_setups(name)
+    recorded = ci.recorded_tests()
+    stored = ci.stored_weights()
+    heavy = ci.session.heavy_files()
+    entries = []
+    for python in ci.PYTHONS:
+        # Every file on the floor, and on the census every file on every Python; on a pushed run, its cache's
+        # policy on or off, the newest takes `NEWEST_FILES` whole.
+        files = every if python == ci.PYTHONS[0] or census else [
+            name for name in every if name in ci.NEWEST_FILES]
+        timings = ci.borrowed(timings, python)
+        timed = ci.weights(files, timings, python)
+        # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
+        # its own; a file one group holds runs whole, alone, under its own row.
+        groups: dict[str, list[tuple[str, float]]] = {}
+        for name, seconds in timed.items():
+            if seconds is not None and seconds > target:
+                cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, target,
+                                      ci.measured_cut(timings, python, name), stored.get(name, ()))
+                groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
+                                for group, weight in enumerate(cut, start=1)]
+        # Each check-1 site its file's marks shard is a row of its own, its judge's.
+        marked = {name: shards[name] for name in files if name in shards}
+        rows_of = [(name, "") for name in timed if name not in groups] + [
+            (name, group) for name, cut in groups.items() for group, _ in cut] + [
+            (name, test) for name, held in marked.items() for test in held]
+        missed: dict[str, int] = {}
+        changed: dict[str, float] = {}
+        sole: dict[str, float] = {}
+        weighed = {**{(name, ""): seconds or 0.0 for name, seconds in timed.items() if name not in groups},
+                   **{(name, group): weight for name, cut in groups.items() for group, weight in cut}}
+        candidates: dict[tuple[str, str], str] = {}
+        found = ci.reusable(python, rows_of, ci.shared(python), missed, changed, weighed, sole, candidates) \
+            if cache != "off" else {}
+        if reach is not None:  # reach.py's: the rows and those kept (None off "on")
+            reach[python] = (rows_of, found if cache == "on" else None)
+        print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}; of those, looked up "
+              f"in kept tasks as an execution limit alone changed: {len(candidates)}", file=sys.stderr)
+        # Those candidates are kept tasks' lookups (`run_keys.limit_candidates`), keyed on their tasks' own.
+        found = {**found, **candidates}
+        # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
+        # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
+        # (Main, 2026-11-30; 2026-12-01: the first part alone blamed what sorts first).
+        for said, seconds_of in (("every changed input", changed), ("the sole changed input", sole)):
+            if seconds_of:
+                ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
+                print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
+                      + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
+        # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups. A
+        # check-1 site's kept rows are packed apart from the rest, each such task marked `site`: on a lookup's
+        # miss it runs its site's judge, which only the executor holding the site's maps may run (the train
+        # CI's split).
+        sited = {(name, test) for name, held in marked.items() for test in held}
+        tasks: list[tuple[list[tuple[str, str]], float]] = [
+            (held, float(len(held))) for kept in ({row: at for row, at in found.items() if row not in sited},
+                                                  {row: at for row, at in found.items() if row in sited})
+            for held in ci.kept_tasks(python, kept, target)]
+        tasks += [([(name, "")], target) for name, seconds in timed.items()
+                  if seconds is None and (name, "") not in found]
+        tasks += [([(name, group)], weight) for name, cut in groups.items() for group, weight in cut
+                  if (name, group) not in found]
+        tasks += light_tasks(timed, groups, found, target)
+        for index, (held_rows, weight) in enumerate(tasks, start=1):
+            # A kept row says where its green run is kept, and its group where it has one (`kept_of`); a task
+            # of one file's group runs that group (`split`).
+            alone = held_rows[0][1] if len(held_rows) == 1 and held_rows[0] not in found else ""
+            tokens = [ci.kept_token(name, group, found[(name, group)]) if (name, group) in found else name
+                      for name, group in held_rows]
+            entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
+                            "split": alone,
+                            "rows": [ci.row(python, name, group) for name, group in held_rows],
+                            "weight": weight + (ci.COLD_SECONDS if cache != "on" and any(
+                                each not in found for each in held_rows) else 0.0),
+                            **({"site": True} if any(each in sited for each in held_rows) else {}),
+                            **stamped})
+        # The sites to run whose judge's last run needed its later map tasks draw them at once
+        # (`eager_sites`).
+        eager = ci.eager_sites(python, [(name, test) for name, held in marked.items() for test in held
+                                        if (name, test) not in found])
+        entries += [{**entry, "weight": entry["weight"] + (ci.COLD_SECONDS if cache != "on" else 0.0),
+                     **stamped}
+                    for entry in ci.site_entries(python, marked, found, timings, target, eager)]
+        # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
+        # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.
+        if python == ci.PYTHONS[0] and not census:
+            entries += [{**entry, "size": ci.PREPARE_SIZE}
+                        for entry in ci.prepares.entries(ci, python, timings, target, cache,
+                                                         stamped)]
+    # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
+    rest = [] if census else [name for name in every if name not in ci.NEWEST_FILES]
+    collecting = ci.collect_entries(rest, timings, target)
+    return ci.keyed([ci.session.sized(entry, heavy)
+                     for entry in entries + [{**entry, **stamped} for entry in collecting]])
+
+
+def light_tasks(timed: Mapping[str, float | None], groups: Mapping[str, object],
+                found: Mapping[tuple[str, str], object],
+                target: float) -> list[tuple[list[tuple[str, str]], float]]:
+    """The plan's tasks of the files lighter than `target` it runs whole and keeps no row of (`plan`): packed
+    into as few tasks as their seconds fill at `target` each (`packed`), the files `APART` marks in tasks of
+    their own, each task's rows and weight."""
+    light = {name: seconds for name, seconds in timed.items()
+             if seconds is not None and name not in groups and (name, "") not in found}
+    apart = {name for name in light if ci.APART.search(Path(name).read_text())}
+    tasks = []
+    for family in (sorted(set(light) - apart), sorted(apart)):
+        count = max(math.ceil(sum(light[name] for name in family) / target), 1)
+        tasks += [([(name, "") for name in names], held)
+                  for held, names in ci.packed({name: light[name] for name in family}, count) if names]
+    return tasks
+
+
+def keyed(entries: list[dict]) -> list[dict]:
+    """`entries`, each with the `key` armada keeps its recorded use under (its `keyOf`): the rows it runs (a
+    site's judge by its name), whether it was kept (it looks its rows up and runs none) and how it runs them
+    (the cache's policy and the census's compiles, each its own use), never an entry's
+    name or weight, which each plan cuts anew. A task that recurs then packs on what it used, not on its
+    class's estimate (2026-11-07: no record of a task ever matched the next plan's, and each container's
+    CPU was about a quarter used). Hashed: a kept task's entry, which travels whole as one environment
+    string, holds up to `KEPT_BYTES` of row names already."""
+    def key(entry: dict) -> str:
+        identity = {"rows": entry.get("rows") or [entry["name"]],
+                    "kept": ci.session.KEPT_AT in entry["tests"],
+                    **{field: entry.get(field) for field in ("cache", "census")}}
+        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return [{**entry, "key": key(entry)} for entry in entries]
+
+
+def collect_entries(names: list[str], timings: dict, target: float) -> list[dict]:
+    """The newest Python's tasks that import `names` without running them (`collect`): each at most
+    `target` seconds of files at the slowest per-file rate armada recorded for a collection (else
+    `COLLECT_SECONDS`), and weighed at that. A collect task's rows split its seconds evenly, and the same
+    files collect five times as long on one host class as on another, so the slowest rate keeps every task
+    within the target on any host; weighed at the target, train 459's four tasks of 140 files started last
+    and ran 485-910 s on Genoa hosts, and the run ended with them."""
+    rates = [seconds for name, seconds in timings.get("rows", {}).items()
+             if ":" in name and ci.parsed_row(name)[0] == ci.PYTHONS[-1]
+             and ci.parsed_row(name)[2] == ci.COLLECT]
+    rate = max(rates, default=ci.COLLECT_SECONDS)
+    # The files a task holds within the target, one where a file alone takes longer; and no task holds none:
+    # armada cannot grade a row its entry names that its task never reports.
+    each = max(math.floor(target / rate), 1)
+    count = math.ceil(len(names) / each)
+    return [{"name": f"{ci.PYTHONS[-1]}-{ci.COLLECT}-{index + 1}", "python": ci.PYTHONS[-1],
+             "tests": " ".join(held),
+             "split": ci.COLLECT, "rows": [ci.row(ci.PYTHONS[-1], name, ci.COLLECT) for name in held],
+             "weight": len(held) * rate}
+            for index, held in enumerate(names[at::count] for at in range(count))]
+
+
+KEPT_UNFOUND = "stale, not run: the plan kept it on a record this task did not find, "
+"""How a kept row this task did not find or could not run begins what it says (`stale_row`)."""
+
+
+def stale_row(python: str, name: str, group: str, why: str) -> dict:
+    """Row `name` (in `group`'s group) with no verdict of its tests (`grading.STALE`), not run, saying `why`:
+    a kept row this task did not find, which the queue runs again, or a unit its GPU lane cannot hold
+    (`gpu_lane`), which Platform's harness evidence says, never a red of a test nor its file's verdict (Main's
+    audit, row 7614: as a red of its own kind, the tier read it as its file's verdict and its tests' red)."""
+    return {"name": ci.row(python, name, group), "exitCode": 1, "seconds": 0.0, "output": why,
+            "tests": {}, "ynn_switched": [], "cells": {}, "timings": {ci.row(python, name, ""): 0.0},
+            **ci.grading.red_as(ci.grading.STALE, [])}
+
+
+def unbaselined(python: str, rows: list[dict], unnamed: Container[str]) -> list[dict]:
+    """`rows`, each dry prepare's green row whose baseline the CI store did not take (`unnamed`,
+    `baselined`) said stale: it runs again rather than stand green with no baseline."""
+    why = "its prepare's baseline was not written to the CI store; it runs again"
+    named = {found["name"]: ci.parsed_row(found["name"]) for found in rows if found["name"] in unnamed}
+    # Stale, keeping what its prepare left unprepared and its output (a capped row's banner).
+    return [{**ci.stale_row(python, named[found["name"]][1], named[found["name"]][2], why),
+             **{field: found[field] for field in ("unprepared", "capped") if field in found},
+             "output": "\n".join([why, found.get("output") or ""])} if found["name"] in named
+            else found for found in rows]
+
+
+def stale_cost(name: str, group: str, reading: "Reading") -> float:
+    """What a kept row of test file `name` (in `group`'s group) costs a task that runs it, its record not
+    found: its tests' recorded seconds, its check-1 sites' aside, which run apart (`own_tests`; a group's,
+    `members`), each its recorded cost, and what a run cold adds to them (`COLD_SECONDS`), as the plan weighs
+    a cold row; a file the record does not name, that alone."""
+    reading.cut(name, 1)
+    own = ci.run_keys.own_tests(name, (reading.durations or {}).get(name, {}))
+    evenly = ci.prepares.prepared_group(group, ci.VARIED)
+    nodes = ci.run_keys.members(name, cut, reading, evenly=evenly) if (cut := ci.cut_of(group)) else list(own)
+    return sum(own.get(node, 0.0) for node in nodes) + ci.COLD_SECONDS
+
+
+def sited(group: str) -> bool:
+    """Whether a row's `group` is a check-1 site's judge's (`session.SITE`, its test's own, not a map task's
+    draws span): never a file's whole (""), a cut file's part (`k/n`) or a dry prepare's variant
+    (`k/n@prepare-...`)."""
+    site = ci.session.SITE.fullmatch(group)
+    return site is not None and site["start"] is None
+
+
+def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple[str, str]],
+             left: float) -> tuple[list[str], list[dict]]:
+    """Of `tests` a task still has to run, those it runs and the rows of those it does not: a row its plan
+    kept (`kept`) that this task did not find (its record replaced since) runs here only where what it costs
+    run cold fits what is `left` of the task's deadline, in turn (`stale_cost`); any other is said stale, not
+    run (`grading.STALE`), which the queue runs again as a row of its own, neither a red of its tests nor
+    flaky (Main, 2026-11-07; row 4468: 163 of a kept task's 165 rows ran out its deadline one after
+    another)."""
+    fitting, stale_rows, reading = [], [], ci.run_keys.Reading()
+    for name in tests:
+        # A check-1 site's kept row not found is never run here, where its judge would read no maps' draws:
+        # said stale, the queue runs its site again whole (review of the train CI's site split).
+        if name in kept and ci.sited(group):
+            stale_rows.append(ci.stale_row(
+                python, name, group, f"{ci.KEPT_UNFOUND}a check-1 site's judge runs only beside its maps"))
+            continue
+        # A lookup candidate not found on this worker's own key (`run_keys.LIMIT_ONLY`) is never run here.
+        if name in kept and kept[name][1] == ci.run_keys.LIMIT_ONLY:
+            stale_rows.append(ci.stale_row(python, name, group,
+                                           f"{ci.KEPT_UNFOUND}an execution limit alone changed"))
+            continue
+        cost = ci.stale_cost(name, group, reading)
+        if name in kept and cost > left:
+            stale_rows.append(ci.stale_row(python, name, group,
+                                           f"{ci.KEPT_UNFOUND}its {cost:.0f} s past the {left:.0f} s left"))
+            continue
+        fitting.append(name)
+        left -= cost
+    return fitting, stale_rows
+
+
+def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
+    """Import `tests` under `python` without running them and write one verdict row a file: red
+    where collecting it errs or skips on a missing import, which running it would have."""
+    began = time.monotonic()
+    command = [f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q", "-rs", *tests]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=deadline)
+    output = done.stdout + done.stderr
+    errors = dict.fromkeys(re.findall(r"ERROR collecting (tests/\S+\.py)", output), "")
+    section = r"_+ ERROR collecting (tests/\S+\.py) _+\n(.*?)(?=\n_{3,} |\n={3,} )"
+    for header in re.finditer(section, output, re.S):
+        errors[header.group(1)] = header.group(2)[-4000:]
+    for name, reason in re.findall(r"SKIPPED \[\d+\] (tests/\S+\.py):\d+: (could not import[^\n]*)", output):
+        errors.setdefault(name, f"SKIPPED on a missing import: {reason}")
+    if done.returncode not in (0, 2, 5) and not errors:
+        errors = dict.fromkeys(tests, f"pytest --collect-only exited {done.returncode}\n{output[-4000:]}")
+    seconds = (time.monotonic() - began) / len(tests)
+    # A collection runs no test, so it moved no site onto YNNPACK's fusions: counted, not unknown.
+    rows = [{"name": ci.row(python, name, ci.COLLECT), "exitCode": 1 if name in errors else 0,
+             "seconds": seconds,
+             "output": errors.get(name, ""), "ynn_switched": [], "cells": {},
+             **(ci.grading.red_as(ci.COLLECT, []) if name in errors else {})}
+            for name in tests]
+    out.write_text(json.dumps({"rows": rows}))
+    return 0

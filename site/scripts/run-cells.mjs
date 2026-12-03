@@ -1,15 +1,25 @@
-// node scripts/run-cells.mjs URL [out]: on a deployed landing page, press Run on every example that runs on the
-// live pool, one after another as a visitor would: the hero, each pool cell of snippets/cells.json, text
-// generation and the sampler. Each must finish with output it produced, not its recording, and is
-// screenshotted at 1440 and 390 wide. Exits 1 if the page lacks one of them, or any stops with an error, shows
-// nothing new, or has not finished within its time. Use preview.dewml.dev: its Turnstile key always passes
-// for a headless browser, and it runs on the same pool as dewml.dev.
+// node scripts/run-cells.mjs URL [out] [--operator-secret-file PATH]: on a deployed landing page, press Run on every
+// example that runs on the live pool, one after another as a visitor would: the hero, each pool cell of
+// snippets/cells.json, text generation and the sampler. Each must finish with output it produced, not its
+// recording, and is screenshotted at 1440 and 390 wide. Exits 1 if the page lacks one of them, or any stops with an
+// error, shows nothing new, or has not finished within its time. It runs on the deployed site, dewml.dev, against
+// production's live pool: there is no hosted preview (retired 2026-12-02).
+// Two checks, named apart (site.yml): the production smoke, a person's, passes production's Turnstile as a visitor,
+// so a challenge that asks for a click stops it; the unattended cell check (--operator-secret-file, the live
+// Worker's OPERATOR_SECRET) passes no visitor challenge: its session requests carry the operator's bearer, which
+// the Worker takes in a challenge's place, so only the cells decide it. Production's Turnstile is as it was.
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 
-const [url, out = 'cells'] = process.argv.slice(2);
-if (!url) throw new Error('usage: node scripts/run-cells.mjs URL [out]');
+const words = process.argv.slice(2);
+const at = words.indexOf('--operator-secret-file');
+const secretFile = at < 0 ? undefined : words[at + 1];
+const [url, out = 'cells'] = words.filter((word, index) => !word.startsWith('--') && (at < 0 || index !== at + 1));
+if (!url || (at >= 0 && !secretFile) || words.some((word) => word.startsWith('--') && word !== '--operator-secret-file')) {
+	throw new Error('usage: node scripts/run-cells.mjs URL [out] [--operator-secret-file PATH]');
+}
+const operatorSecret = secretFile && JSON.parse(readFileSync(path.resolve(secretFile), 'utf8')).OPERATOR_SECRET;
 const LIMIT = 8 * 60_000; // an example may wait its turn on a busy host before it runs
 const { pool } = JSON.parse(readFileSync(new URL('../snippets/cells.json', import.meta.url), 'utf8'));
 
@@ -52,6 +62,18 @@ const examples = [
 mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({ channel: 'chrome' });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+if (operatorSecret) {
+	// The unattended check: the widget's script answers at once with no challenge, and each session request carries
+	// the operator's bearer, which the Worker takes in the token's place (live/src/index.ts createSession).
+	await page.route('https://challenges.cloudflare.com/turnstile/**', (route) => route.fulfill({
+		contentType: 'text/javascript',
+		body: 'window.turnstile = { render: (element, options) => { setTimeout(() => options.callback("operator"), 0); '
+			+ 'return "operator"; }, remove: () => {} };',
+	}));
+	await page.route('**/v1/sessions', (route) => route.request().method() === 'POST'
+		? route.continue({ headers: { ...route.request().headers(), authorization: `Bearer ${operatorSecret}` } })
+		: route.continue());
+}
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 await page.goto(url, { waitUntil: 'load' });

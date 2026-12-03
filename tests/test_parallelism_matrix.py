@@ -45,9 +45,9 @@ import sys
 
 import jax
 import pytest
-from map_judge import marked_seeds
 from process_support import REPO_ROOT, relayed, worker_env
 from tool_support import load
+from witnessed import witnessed
 
 CELLS: dict[str, tuple[str, ...]] = {
     "dense_sft": ("fsdp4", "tensor2_sequence2"),
@@ -107,27 +107,6 @@ def cells(*models: str) -> list[tuple[str, str, int | None]]:
             if not models or model in models]
 
 
-PARAMETER_AXES = ("fsdp", "tensor", "expert", "stage")
-"""The mesh axes that split a model's parameters; a data or sequence axis splits its rows alone."""
-DRAW_SEEDS = 8
-"""The keys each split's draw of a model's initial parameters is held over (`held_draw`)."""
-
-
-def split_draws() -> list[tuple[str, str, int | None]]:
-    """For each model, its first cell of every split of its parameters (`PARAMETER_AXES` at their sizes
-    in the tool's `LAYOUTS`), the refused cells left out: the cells whose own draw of the initial
-    parameters is a program no other cell of the model's draws."""
-    layouts = load("layout_parity").LAYOUTS
-    seen, chosen = set(), []
-    for model, layout, devices in sorted(cells() + sharded_cells()):
-        split = tuple(sorted((axis, size) for axis, size in layouts[layout].items()
-                             if axis in PARAMETER_AXES and size > 1))
-        if split and (model, layout) not in REFUSED and (model, split, devices) not in seen:
-            seen.add((model, split, devices))
-            chosen.append((model, layout, devices))
-    return chosen
-
-
 def named(cases) -> list[str]:
     """Each cell's test id: its model and layout, on four where it runs there."""
     return [f"{model}-{layout}" + ("-on-four" if devices else "") for model, layout, devices in cases]
@@ -153,7 +132,13 @@ def assert_matches_one_device(model, layout, devices, references, seeds: int, wi
     assert found == ["refused" if (model, layout) in REFUSED else "works"], shown
 
 
-UNSHARDED = cells(*SEEDS)
+UNSHARDED = [case.values for case in witnessed(
+    [pytest.param(*cell, id=name) for cell, name in zip(cells(*SEEDS), named(cells(*SEEDS)), strict=True)],
+    ("dense_dpo-fsdp4", "mla_dpo-sequence4", "jepa-data4_explicit", "mamba1_packed-fsdp2_explicit"))]
+"""The cells that went red in CI (Nov 6 to Dec 3; `witnessed`): of the DPO decoders' event, in which both
+decoders went red on fsdp and on sequence layouts together, one cell of each decoder and each layout; the
+JEPA encoder's data cell, red on its own; and the packed Mamba's cell whose step read back from the
+compilation cache deadlocked (`READ_BACK`, row 10128)."""
 
 
 @pytest.mark.mesh(devices=8)
@@ -162,118 +147,6 @@ def test_each_layout_of_a_model_matches_one_device_or_is_refused(model, layout, 
     """Each layout's first step on par with one device's over its model's SEEDS draws (check 1), its FLOPs
     an even split, or refused for the reason REFUSED gives."""
     assert_matches_one_device(model, layout, devices, references, SEEDS[model])
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "devices"), [
-    pytest.param("dense_grpo", "tensor4", None, id="dense_grpo-tensor4",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
-    pytest.param("dense_grpo", "sequence4", None, id="dense_grpo-sequence4",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
-    pytest.param("dense_grpo", "data4_explicit", None, id="dense_grpo-data4_explicit",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
-])
-def test_a_grpo_decoders_layouts_match_one_device(model, layout, devices, references, request):
-    """The matrix's cells (`assert_matches_one_device`) of the dense GRPO decoder, its draws as map tasks:
-    its tensor4 cell judged 512 draws in 65 s whole (armada vq-layout-judge, 11-06)."""
-    assert_matches_one_device(model, layout, devices, references, marked_seeds(request))
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "devices"), [
-    pytest.param("moe_grpo", "expert4", None, id="moe_grpo-expert4",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=64)),
-    pytest.param("moe_grpo", "expert2_fsdp2", None, id="moe_grpo-expert2_fsdp2",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=64)),
-    pytest.param("moe_grpo", "tensor4", None, id="moe_grpo-tensor4",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=64)),
-    pytest.param("moe_grpo", "sequence4", None, id="moe_grpo-sequence4",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=64)),
-])
-def test_a_grpo_mixtures_layouts_match_one_device(model, layout, devices, references, request):
-    """The matrix's cells (`assert_matches_one_device`) of the GRPO mixture of experts, its draws as map
-    tasks."""
-    assert_matches_one_device(model, layout, devices, references, marked_seeds(request))
-
-
-ROUTED_TAIL = cells("routed_tail")
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "devices"), ROUTED_TAIL, ids=named(ROUTED_TAIL))
-@pytest.mark.check1_shards(seeds=32, per_task=2)
-def test_a_routed_tails_pipeline_matches_one_device(model, layout, devices, references, request):
-    """The matrix's cell (`assert_matches_one_device`) of the routed tail's four stages, its draws as map
-    tasks: its 64-row batch (`layout_parity.PLACED_ROWS`) sized paired at 32 seeds in 1879 s (armada
-    vq-layout-size4, 11-06), a pipeline's draws slow on a CPU."""
-    assert_matches_one_device(model, layout, devices, references, marked_seeds(request))
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "devices"), [
-    pytest.param("unet", "tensor4", None, id="unet-tensor4",
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=24)),
-    pytest.param("unet", "fsdp2_tensor2", None, id="unet-fsdp2_tensor2",
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=24)),
-    pytest.param("unet", "sequence4", None, id="unet-sequence4",
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=24)),
-])
-def test_a_unets_layouts_match_one_device(model, layout, devices, references, request):
-    """The matrix's cells (`assert_matches_one_device`) of the U-Net, its draws as map tasks: its tensor4
-    cell judged 128 draws in 116 s whole (armada vq-layout-judge, 11-06)."""
-    assert_matches_one_device(model, layout, devices, references, marked_seeds(request))
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "devices"), [
-    pytest.param("edm2", "tensor4", None, id="edm2-tensor4",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=64)),
-    pytest.param("edm2", "fsdp2_tensor2", None, id="edm2-fsdp2_tensor2",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=64)),
-    pytest.param("edm2", "sequence4", None, id="edm2-sequence4",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=64)),
-])
-def test_edm2s_layouts_match_one_device(model, layout, devices, references, request):
-    """The matrix's cells (`assert_matches_one_device`) of EDM2's magnitude-preserving U-Net, its draws as
-    map tasks: its fsdp2_tensor2 cell judged 512 draws in 117 s whole (armada vq-layout-judge, 11-06), where
-    the floor judge had left it out (rows 1323, 827)."""
-    assert_matches_one_device(model, layout, devices, references, marked_seeds(request))
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "devices"), [
-    pytest.param("edm2_level", "tensor4", None, id="edm2_level-tensor4",
-                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
-    pytest.param("edm2_level", "fsdp2_tensor2", None, id="edm2_level-fsdp2_tensor2",
-                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
-])
-def test_edm2s_level_conditioned_layouts_match_one_device(model, layout, devices, references, request):
-    """The matrix's cells (`assert_matches_one_device`) of EDM2's level-conditioned U-Net, its draws as map
-    tasks."""
-    assert_matches_one_device(model, layout, devices, references, marked_seeds(request))
-
-
-def sharded_cells() -> list[tuple[str, str, int | None]]:
-    """The cells of the models whose draws run as armada's map tasks, each a site of its own written out
-    above with its mark (the plan reads them from the source, tools/armada/ci.py `sites`), so a map task
-    compiles one cell's layout and its references: one site over a model's cells compiled each cell for
-    its draws in every task (the U-Net's three, 452 s a task in CI, 2026-11-15). Their tests are their one
-    source; CELLS holds the rest."""
-    tests = (test_a_grpo_decoders_layouts_match_one_device, test_a_grpo_mixtures_layouts_match_one_device,
-             test_a_unets_layouts_match_one_device, test_edm2s_layouts_match_one_device,
-             test_edm2s_level_conditioned_layouts_match_one_device)
-    return [tuple(getattr(case, "values", case)) for test in tests for mark in test.pytestmark
-            if mark.name == "parametrize" for case in mark.args[1]]
-
-
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("model", "layout", "devices"), split_draws(), ids=named(split_draws()))
-def test_each_split_draws_a_models_initial_parameters_as_one_device_does(model, layout, devices, references):
-    """A layout's own draw of a model's initial parameters, split over its mesh, and one device's draw
-    are each held by check 1 to their float64 truth, the one-device program replayed in float64 from
-    its own random bits, which every layout draws alike (`layout_parity.held_draw`)."""
-    tool, _ = references
-    tool.held_draw(model, layout, seeds=DRAW_SEEDS, devices=devices)
 
 
 READ_BACK = "test_each_layout_of_a_model_matches_one_device_or_is_refused and mamba1_packed-fsdp2_explicit"

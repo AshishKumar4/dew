@@ -93,6 +93,7 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     forward_products,
     logits_ahead,
     rewalks_in_place,
+    ring_stages,
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     dq_summed,
@@ -130,6 +131,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     reducing,
     refused,
     scaled_drop,
+    scopes_products,
     score_places,
     split_queries,
     streams_operands,
@@ -140,7 +142,11 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     walked_unit,
     whole_tiles,
 )
-from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters, ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_registers import (
+    BackwardRegisters,
+    ForwardRegisters,
+    reduces_through_memory,
+)
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
@@ -380,6 +386,7 @@ class MosaicForward(_Mainloop[Tiles]):
     (`_forward_call`)."""
     query_kinds: tuple[Kind, ...] = ()
     query_dtypes: tuple[str, ...] = ()
+    query_widths: tuple[int, ...] = ()
     query_width: int = TRACED_TILE
     query_dtype: str = "float32"
     out_dtype: str | None = None
@@ -531,8 +538,8 @@ class MosaicForward(_Mainloop[Tiles]):
             case Kept.SPLIT:
                 if scales is not None:
                     raise NotImplementedError("a quantized cache's keys are read by inference alone")
-                spec, launch, finished = _training_walk(query, key, value, spans, hooks,
-                                                        scaled=scaled, **form)
+                spec, launch, finished = _training_walk(query, key, value, spans, hooks, scaled=scaled,
+                                                        out_dtype=self.out_dtype or query.dtype, **form)
                 return spec, launch, finished, False
             case Kept.NONE | Kept.OUTPUT:
                 return _plain_walk(query, key, value, spans, hooks, rows=residuals is Kept.OUTPUT,
@@ -602,10 +609,8 @@ class MosaicForward(_Mainloop[Tiles]):
         return not self.scaled or self.proposes(ba, config, self.launch_target())
 
     def completed(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
-        """A pin's or an explicit config's natural rewalk derived once where it names none (`_relaunched`,
-        rows 2621, 2647); the config as it is where it names any of its rewalk's tiles (its key tile, its
-        consumers, its value columns: row 2675) or none derives (a config of another type, which `pinnable`
-        refuses)."""
+        """Bind the call's mode (`_with_mode`); keep an active pin's rewalk or derive it where unnamed. An
+        unrewalked call's overrides have no launch to configure and contribute no operand padding."""
         if not isinstance(config, Tiles):
             return config
         target = self.launch_target()
@@ -613,8 +618,9 @@ class MosaicForward(_Mainloop[Tiles]):
         if config.family not in self._named(target.generation, query.dtype, query.shape[1]):
             return config  # Let pinnable diagnose an unavailable family.
         config = self._with_mode(ba, config, target)
-        if config.natural_form or (config.relaunch_k, config.relaunch_consumers,
-                                   config.relaunch_columns) != (None,) * 3:
+        if config != config.main_walk():
+            return config.main_walk() if config.natural_form or self._unrewalked(ba) else config
+        if config.natural_form:
             return config
         return self._relaunched(ba, config, target) or config
 
@@ -633,7 +639,28 @@ class MosaicForward(_Mainloop[Tiles]):
         in_place = rewalks_in_place(family, args["query"], args["value"], masked=self.masked,
                                     has_output_mod=self.output_mod is not None,
                                     in_key=self.reads_key_slot(family), target=target)
+        config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
+
+    def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: generation.GpuTarget) -> Tiles:
+        """`config` with its register family's main walk deferring its weighted values a step
+        (`attention_mosaic_deferred`, FlashAttention 3's PV under the next softmax) where its pin names
+        neither and the step's weights carried across it fit the consumers' registers: an H100's derived 64 x
+        128 at width 128 defers, faster than taking turns alone (M-NA-91: 1.26 and 1.20 FA3's time against
+        1.35 and 1.33, causal and full); its 64 x 256 at width 64 holds two weights tiles and its logits
+        beside its sums, past 240 (ptxas spilled 192 bytes), and does not."""
+        if (config.ahead is not None or config.natural_form or scopes_products(family)
+                or ba.arguments.get("drop") is not None):
+            return config
+        if ring_stages(family, config, self.keys) < 3:
+            # Its values' slot is held a step longer: two slots left the ring refilling behind the walk (a
+            # GH200's 64 x 64 at width 256 on two stages ran 1.84 FA3's time deferred, 1.34 not, M-NA-94).
+            return config
+        deferring = dataclasses.replace(config, ahead=True)
+        ahead = self._ahead(ba, deferring, target)
+        registers = self.registers(ba, deferring, target=target) if ahead else None
+        fits = registers is not None and registers <= self.register_budget(config, target)
+        return deferring if fits else config
 
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> bool:
         """Its launch's (`_launch_legal`), and a fold's natural rewalk at the tiles the config names (the
@@ -823,7 +850,7 @@ class MosaicForward(_Mainloop[Tiles]):
         identity = report._identity(self, ba, target)
         hookless = dataclasses.replace(
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
-            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=())
+            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=())
 
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
 
@@ -1056,8 +1083,7 @@ class MosaicForward(_Mainloop[Tiles]):
         most consumers that hold its own registers, each dividing the config's (et-fwdhooks3: at the fold's
         tiles it spilled 2 KB at width 64); a call that keeps its logits natural rewalks nothing. None where
         no tile holds the rewalk."""
-        config = dataclasses.replace(config, relaunch_k=None, relaunch_consumers=None, relaunch_columns=None,
-                                     relaunch_family=None, relaunch_q=None)
+        config = config.main_walk()
         if self._unrewalked(ba):
             return config
         query, value = ba.arguments["query"], ba.arguments["value"]
@@ -1070,8 +1096,9 @@ class MosaicForward(_Mainloop[Tiles]):
         col_blocks = _column_blocks_of(family, query.dtype, value.shape[-1])
         if config.columns is not None:
             col_blocks = [c for c in col_blocks if c is not None and c <= config.columns]
+        # Each candidate the rewalk as it launches (`Tiles.relaunch`), its schedule its own, not the pin's.
         relaunches = (dataclasses.replace(config, block_k=block, consumers=consumers, natural_form=True,
-                                          columns=columns)
+                                          columns=columns, ahead=None, turns=None)
                       for columns in col_blocks
                       for consumers in range(config.consumers, 0, -1)
                       for block in walked_extents(family, query.dtype, config.block_k, parts=self.parts)
@@ -1106,7 +1133,7 @@ class MosaicForward(_Mainloop[Tiles]):
         refused: set[Tiles] = set()
         while (fallback := self._tiles(ba, target, skip=family, refused=refused, priced=priced)) is not None:
             relaunch = fallback.relaunch if fallback.relaunch_k is not None else dataclasses.replace(
-                fallback, natural_form=True)
+                fallback, natural_form=True, ahead=None, turns=None)
             if not (self._launch_legal(ba, relaunch, target) and self.proposes(ba, relaunch, target)):
                 return None
             launched = dataclasses.replace(config, relaunch_family=relaunch.family,
@@ -1153,8 +1180,9 @@ class MosaicForward(_Mainloop[Tiles]):
         width, full_v = (_width(array.shape[-1], family, query.dtype) for array in (query, value))
         # A launch of a block of the value columns (`Tiles.columns`) stages that block.
         value_width = value_columns(full_v, config.columns)
-        padded_q, padded_k = _padded(query.shape[1], _keys(ba), config)
-        steps = padded_k // config.block_k
+        fwd_spec, _ = self._folded(query, ba.arguments.get("residuals"))
+        geometry = config if fwd_spec.reaches else config.main_walk()
+        padded_q, padded_k = _padded(query.shape[1], _keys(ba), geometry)
         training = ba.arguments.get("residuals") is Kept.SPLIT
         out_dtype = None if self.out_dtype is None else jnp.dtype(self.out_dtype)
         # The forward's plan of its columns (`forward_block_plan`): its output's dtype and the hook's place,
@@ -1164,8 +1192,9 @@ class MosaicForward(_Mainloop[Tiles]):
         # A paged call's key tile of several pages loaded as its launch loads it (`paged_reads`).
         page = _page(ba)
         deciding = self.deciding(ba, config, target=target) if decides is None else decides
+        stages = ring_stages(family, config, self.keys)
         allocations = _forward_allocations(family, config, width, value_width, query.dtype, training,
-                                           min(config.stages, steps), out_dtype=plan.out_dtype, page=page,
+                                           stages, out_dtype=plan.out_dtype, page=page,
                                            codes=_codes_of(ba.arguments["key"], ba.arguments.get("scales")),
                                            parts=self.parts, params=self.score_types,
                                            in_key=self.reads_key_slot(family), decides=deciding)
@@ -1176,7 +1205,6 @@ class MosaicForward(_Mainloop[Tiles]):
         cached = self.cached(arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
         reduced = reducing(family, config.consumers, self.score_reduces or plan.output_hook,
                            magnitudes=(cached and self.scales_in_kernel(ba)) or deciding)
-        fwd_spec, _ = self._folded(query, arguments.get("residuals"))
         fwd_spec = dataclasses.replace(
             fwd_spec, ids=arguments.get("query_ids") is not None,
             queries=query.shape[1] if padded_q > query.shape[1] or self.per_span > 1 else None,
@@ -1256,11 +1284,11 @@ class MosaicForward(_Mainloop[Tiles]):
         """Whether the launch at `config` issues its logits a step ahead of their read (`logits_ahead`)."""
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         query, value = ba.arguments["query"], ba.arguments["value"]
-        steps = _padded(query.shape[1], _keys(ba), config)[1] // config.block_k
+        stages = ring_stages(family, config, self.keys)
         coded = _codes_of(ba.arguments["key"], ba.arguments.get("scales")) is not None
         value_width = value_columns(_width(value.shape[-1], family, query.dtype), config.columns)
-        return logits_ahead(family, config, value_width,
-                            query.dtype, stages=min(config.stages, steps), parts=self.parts, coded=coded,
+        return config.ahead is not False and logits_ahead(family, config, value_width,
+                            query.dtype, stages=stages, parts=self.parts, coded=coded,
                             scaled=self.scales_in_kernel(ba),
                             training=ba.arguments.get("residuals") is Kept.SPLIT,
                             tmem_columns=target.tmem_columns)
@@ -1319,8 +1347,8 @@ class MosaicForward(_Mainloop[Tiles]):
                                 dropped=drop is not None,
                                 weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
                                 scaled_products=scaled_drop(computed, drop, initial),
-                                prologue=(None if self.query_mod is None
-                                          else (self.query_mod, self.query_kinds, self.query_dtypes)),
+                                prologue=(None if self.query_mod is None else (
+                                    self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths)),
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
                                 out_dtype=self.out_dtype,
                                 has_output_mod=self.output_mod is not None,
@@ -1585,6 +1613,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                        query_mod=hooks.query.fn,
                        query_kinds=kinds_of(hooks.query.sides),
                        query_dtypes=tuple(jnp.dtype(param.value.dtype).name for param in hooks.query.sides),
+                       query_widths=tuple(head_width(param.value.shape[-1]) for param in hooks.query.sides),
                        query_width=query.shape[3], query_dtype=jnp.dtype(query.dtype).name)
     args = (query, key, value, spans.start, spans.end, spans.query_ids, spans.key_ids,
             tuple(param.value for param in hooks.score.sides),
@@ -1604,14 +1633,36 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
     query (`MosaicForward.query_mod`) at the config it derives without it: a neighbour joins a kernel that
     still holds its residency (kernel-templates.md's hooks), never one whose prologue's registers
     (`ForwardRegisters.prologue`) cost it a consumer or a tile its walk would run (Qwen3's QK-norm and RoPE
-    at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits)."""
+    at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits), each config as the
+    launch takes it (`taken`: where a device certifies launches, the assembler's; a prologue computing its
+    angles' sines in the kernel priced within the budget and spilled every config)."""
+    if residuals is Kept.SPLIT or (residuals is Kept.OUTPUT and op.query_width < 128):
+        # A split-sum training forward walks its peaks, its anchored step and their natural rewalks, each
+        # at tiles of its own, which no derivation here prices under the prologue: XLA takes it before. A
+        # training forward of heads under 128 wide too: holding it, an A100's Qwen3-shaped d64 training step
+        # compiled 26 MiB (9.8%) more temp than its eager one, past parity, where d128's held 6.2% less
+        # (M-NA-111).
+        return False
+    if reduces_through_memory(op.query_width, op.query_dtype, op.query_mod, op.query_kinds, op.query_dtypes,
+                              op.query_widths):
+        return False
     target = generation.gpu_target()
 
     def holds(op: MosaicForward) -> bool:
-        plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=())
-        held = op.fits(op.bind(*args, residuals=residuals, interpret=False), target)
-        alone = plain.fits(plain.bind(*args[:-1], (), residuals=residuals, interpret=False), target)
-        return bool(held) and held == alone
+        plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=(), query_widths=())
+        bound, alone = (op.bind(*args, residuals=residuals, interpret=False),
+                        plain.bind(*args[:-1], (), residuals=residuals, interpret=False))
+        held = op.fits(bound, target)
+        if not held or held != plain.fits(alone, target):
+            return False
+        try:
+            # The configs the launches take as certified, a pin's or a tuned pick's among them: one, or the
+            # prologue cost the launch the config it runs without it.
+            return op.taken(bound) == plain.taken(alone)
+        except tuning.Unpinnable:
+            # A pin the common walk takes that this walk's registers refuse (a rare walk's, which its launch
+            # leaves for its own derivation, `_fwd`): its prologue taken before the launch.
+            return False
 
     # Its scaled op's too where the call may launch it (`MosaicForward._fwd`): the prologue is the call's,
     # either branch's.
@@ -2354,7 +2405,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # ran slower on every launch measured (M-FS-15: a GH200's 0.692, an A100's six at 0.62 to 0.94).
         del ba, target
         return True
-
 
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:

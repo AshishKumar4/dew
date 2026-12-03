@@ -19,7 +19,7 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import JSON, boolean, integer, integers, json_value, record, text
+from dew._records import JSON, boolean, integer, integers, json_value, listed, record, text
 from dew.batch import Batch
 from dew.data.dataset import LONG_RUN, logged_run
 from dew.data.pipeline import (
@@ -1018,6 +1018,62 @@ class Left:
     position: JSON
     low: int
     past: tuple[int, ...]
+
+
+@dataclasses.dataclass
+class _Frontier:
+    """Where the run stands on one member of one mix read in a phase (`dew.data.dataset.StepPhases`): from
+    `low`, the pull after the last the run trained before one it did not, and the member's position there
+    (`at`), the pulls at or past it the run trained (`trained`: those an earlier phase did, or this one did
+    out of order behind a packer or a shuffle), and the member's position after each this phase trained
+    (`positions`), which moves `low` on as the run trains every pull before one."""
+
+    low: int
+    at: JSON
+    trained: set[int] = dataclasses.field(default_factory=set)
+    positions: dict[int, JSON] = dataclasses.field(default_factory=dict)
+
+    @classmethod
+    def started(cls, left: Left) -> _Frontier:
+        """The frontier of a member a phase starts at `left` (`mix_reads`)."""
+        return cls(left.low, left.position, set(left.past))
+
+    def add(self, pull: int, position: JSON) -> None:
+        """A pull the run trained, the member's `position` after it."""
+        self.trained.add(pull)
+        self.positions[pull] = position
+        moved, at = self.low, self.low
+        while at in self.trained:
+            at += 1
+            if at - 1 in self.positions:
+                moved = at
+        if moved > self.low:
+            self.at = self.positions[moved - 1]
+            self.low = moved
+            self.trained = {held for held in self.trained if held >= moved}
+            self.positions = {held: where for held, where in self.positions.items() if held >= moved}
+
+    def left(self) -> Left:
+        """Where a phase continuing the member starts it (`Left`)."""
+        return Left(self.at, self.low, tuple(sorted(self.trained)))
+
+    def record(self) -> dict[str, JSON]:
+        trained: list[JSON] = [*sorted(self.trained)]
+        positions: list[JSON] = [[pull, where] for pull, where in sorted(self.positions.items())]
+        return {"low": self.low, "at": self.at, "trained": trained, "positions": positions}
+
+    @classmethod
+    def of(cls, saved: Mapping[str, JSON]) -> _Frontier:
+        positions = listed(saved["positions"], "trained positions", read=json_value, what="a list of pulls")
+        held: dict[int, JSON] = {}
+        for entry in positions:
+            match entry:
+                case [int(pull), where]:
+                    held[pull] = where
+                case _:
+                    raise ValueError(f"a trained pull's position is its pull and the position, got {entry!r}")
+        return cls(integer(saved["low"], "a frontier's low pull"), json_value(saved["at"], "its position"),
+                   set(integers(saved["trained"], "its trained pulls")), held)
 
 
 def _stamped_mixes(state: JSON) -> list[dict[str, JSON]]:

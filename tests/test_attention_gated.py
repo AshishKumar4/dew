@@ -76,7 +76,7 @@ def test_epilogue_registers_follow_last_uses_across_a_nested_hook():
 
     serial, plan = price(chain)
     parallel, _ = price(branched)
-    chunk = plan.epilogue_chunk(family, width, jnp.bfloat16)
+    chunk = plan.epilogue_chunk(family, width, jnp.bfloat16, rows=rows)
     def required(*dtypes):
         return (resources.live_registers(family, carried, [(rows, chunk, dt) for dt in dtypes])
                 + 2 * family.row_registers(rows, jnp.float32))
@@ -103,7 +103,7 @@ def test_epilogue_registers_follow_last_uses_across_a_nested_hook():
         outer = positions.astype(jnp.float32)
         return siblings(q.astype(jnp.bfloat16)) + outer
 
-    actual = registers.prologue_registers(family, rows, width, jnp.float32, prologue, (), ())
+    actual = registers.prologue_registers(family, rows, width, jnp.float32, prologue, (), (), ())
     expected = resources.live_registers(family, [], [(rows, width, jnp.bfloat16)] * 5
                                                   + [(rows, 1, jnp.float32)])
     assert actual == expected

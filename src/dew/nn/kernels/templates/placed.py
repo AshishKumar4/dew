@@ -212,10 +212,11 @@ class Tcgen05Placed(Tcgen05Rings):
         refs = tuple(turn[name == WEIGHTS] for turn in self._scoped()[LOGITS][role])
         return tuple(Accumulator(ref, tuple(ref.shape), dtype=ref.dtype) for ref in refs)
 
-    def scored(self, declared: mosaic.Product, lhs, index, slots, shape: tuple[int, int]) -> jax.Array:
+    def scored(self, declared: mosaic.Product, lhs, index, slots, shape: tuple[int, int], *, pending: int
+               ) -> jax.Array:
         # The issuer's logits of the step (`issuing`), awaited at its turn and read in tensor memory's own
-        # layout from its turn's accumulator.
-        del lhs, index, shape
+        # layout from its turn's accumulator, its signal exact whatever is in flight (`pending`).
+        del lhs, index, shape, pending
         scored, _, _ = self._signals()
         scored.wait(scored.turn(slots.n))
         return self.read(self._turns(declared.into)[slots.turn], layout=TMEM)
@@ -276,16 +277,18 @@ class Tcgen05Placed(Tcgen05Rings):
         found, role = self._scoped(), mosaic.ROLE.get()
         (shape,) = shapes
         sums = (Accumulator(found[SUMS][role], shape),)
-        return mosaic.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = ()
-                ) -> tuple[C, tuple]:
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None) -> tuple[C, tuple]:
         # The consumer's walk of its one segment: no ring of its own (the issuer reads them, `issuing`), each
         # step at its ordinal (its signals' turn), its first peeled from the rest (it awaits no sums before it
         # and rescales none), the rest two a trip (its tiles' turns constants), an even count's last alone;
         # each marked (`mosaic.stepped`); then the last step's weighted values awaited.
+        if deferred or drain is not None:
+            raise NotImplementedError(f"{self.name} issues its products on a role: none deferred")
         del streams, first, in_flight, unrolled, products
         ((step, lo, hi),) = mosaic.stepped(segments)
         count = hi - lo
@@ -300,9 +303,9 @@ class Tcgen05Placed(Tcgen05Rings):
         def last(_, carry, accumulators):
             return placed(hi - 1, carry, accumulators, turn=1)
 
-        loops = (mosaic.Loop(functools.partial(placed, turn=0, opening=True), lo, jnp.minimum(lo + 1, hi)),
-                 mosaic.Loop(trip, 0, jnp.maximum(count - 1, 0) // 2),
-                 mosaic.Loop(last, 0, jnp.where((count > 0) & (count % 2 == 0), 1, 0)))
+        loops = (rings.Loop(functools.partial(placed, turn=0, opening=True), lo, jnp.minimum(lo + 1, hi)),
+                 rings.Loop(trip, 0, jnp.maximum(count - 1, 0) // 2),
+                 rings.Loop(last, 0, jnp.where((count > 0) & (count % 2 == 0), 1, 0)))
         carry, kept = self.accumulated(loops, start, shapes, interpret, initial)
         _, _, summed = self._signals()
         # Its last two steps' weighted values, each turn's last phase observed in order.
@@ -340,9 +343,9 @@ class Tcgen05Placed(Tcgen05Rings):
             step(count - 1, 0)
             return carry, accumulators
 
-        loops = (mosaic.Loop(trip, 0, jnp.maximum(count - 1, 0) // 2),
-                 mosaic.Loop(last, 0, jnp.where((count > 1) & (count % 2 == 0), 1, 0)))
-        mosaic.looped(loops, None, ())
+        loops = (rings.Loop(trip, 0, jnp.maximum(count - 1, 0) // 2),
+                 rings.Loop(last, 0, jnp.where((count > 1) & (count % 2 == 0), 1, 0)))
+        rings.looped(loops, None, ())
 
     def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
                 lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None) -> None:
@@ -419,7 +422,7 @@ class Tcgen05Placed(Tcgen05Rings):
                 start, end = reaches[c]
                 pl.when(start < end)(
                     lambda c=c: plgpu.async_copy_smem_to_tmem(lefts[c][scores.left], found[QUERY][c]))
-        mosaic.looped(issued(score, weigh, lo, hi), None, ())
+        rings.looped(issued(score, weigh, lo, hi), None, ())
 
     def stored_row(self, vector: jax.Array, smem) -> jax.Array:
         """`vector` `[rows]` in the epilogue's row layout (`STORED.reduce(1)`), relayed through `smem` once
@@ -502,9 +505,9 @@ def _rescaled(family: Tcgen05Placed, acc: Accumulator, scale: Callable[[jax.Arra
         family.update(acc, scale, first=column, columns=min(RESCALED_COLUMNS, acc.shape[1] - column))
 
 
-def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[mosaic.Loop, ...]:
+def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[rings.Loop, ...]:
     """The issuer's walk of steps `lo` to `hi` (`Tcgen05Placed.issuing`) as the loops it runs in turn
-    (`mosaic.Loop`), each step's next logits `score(index + 1, turn)` before its weighted values
+    (`rings.Loop`), each step's next logits `score(index + 1, turn)` before its weighted values
     `weigh(index, turn)`, each at its turn (a step's place among its two tiles, its parity) a constant: the
     first step's with its own logits too, then two steps a trip, an odd count's step before its last, and
     the last's weighted values alone. Each step's weighted values marked (`mosaic.stepped`): a count of its
@@ -536,10 +539,10 @@ def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[mosaic.Loop, ...]:
         lax.cond(count % 2 == 0, lambda: weigh(hi - 1, 1), lambda: weigh(hi - 1, 0))
         return carry, accumulators
 
-    return (mosaic.Loop(opening, lo, jnp.minimum(lo + 1, hi)),
-            mosaic.Loop(trip, 0, jnp.maximum(count - 2, 0) // 2),
-            mosaic.Loop(odd, 0, jnp.where((count > 2) & (count % 2 == 1), 1, 0)),
-            mosaic.Loop(last, 0, jnp.where(count > 1, 1, 0)))
+    return (rings.Loop(opening, lo, jnp.minimum(lo + 1, hi)),
+            rings.Loop(trip, 0, jnp.maximum(count - 2, 0) // 2),
+            rings.Loop(odd, 0, jnp.where((count > 2) & (count % 2 == 1), 1, 0)),
+            rings.Loop(last, 0, jnp.where(count > 1, 1, 0)))
 
 
 ROWS = Tcgen05Placed()
@@ -757,13 +760,15 @@ class Tcgen05Walked(Tcgen05Placed):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = ()
-                ) -> tuple[C, tuple]:
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None) -> tuple[C, tuple]:
         # A compute warpgroup's steps of the walk's one segment, those whose ordinal is its own among the
         # `consumers` (its role `mosaic.ROLE`), a trip the steps of `TURNS` in turn that are its (each turn a
         # constant: a traced turn picks no allocation), each at its ordinal (its signals' turn), past the
-        # walk's end not taken (`mosaic.taken`), and marked (`mosaic.stepped`); then the issuer's last
+        # walk's end not taken (`rings.taken`), and marked (`mosaic.stepped`); then the issuer's last
         # products awaited (`finished`), whose sums the epilogue reads, zeros where the walk has no step.
+        if deferred or drain is not None:
+            raise NotImplementedError(f"{self.name} issues its products on a role: none deferred")
         del streams, first, in_flight, unrolled, products
         segments = list(mosaic.stepped(segments))
         if not segments:
@@ -787,13 +792,13 @@ class Tcgen05Walked(Tcgen05Placed):
                     if turn == own:
                         carry = stepped(carry)
                     else:
-                        (carry,) = mosaic.taken(n < count, lambda held, stepped=stepped: (stepped(held),),
+                        (carry,) = rings.taken(n < count, lambda held, stepped=stepped: (stepped(held),),
                                                 carry)
                 return carry, accumulators
 
             first_trip = lax.div(jnp.maximum(seg_lo - lo - own, 0) + TURNS - 1, TURNS)
             end_trip = lax.div(jnp.maximum(seg_hi - lo - own, 0) + TURNS - 1, TURNS)
-            return mosaic.Loop(placed, first_trip, end_trip)
+            return rings.Loop(placed, first_trip, end_trip)
 
         loops = tuple(make_loop(*segment) for segment in segments)
         carry, kept = self.accumulated(loops, start, shapes, interpret, initial)
@@ -820,7 +825,7 @@ class Tcgen05Walked(Tcgen05Placed):
         found = self._scoped()
         sums = tuple(Accumulator(found[name], shape)
                      for name, shape in zip(self.kept_sums, shapes, strict=True))
-        return mosaic.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
 
     def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
                 lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None,
@@ -891,7 +896,7 @@ class Tcgen05Walked(Tcgen05Placed):
 
         for barrier in ready:
             plgpu.barrier_wait(barrier)
-        mosaic.looped(issued(score, weigh, lo, hi), None, ())
+        rings.looped(issued(score, weigh, lo, hi), None, ())
         if placed.fused is not None:
             # The last turns' frees, which no step after them waits for: observed, so no phase of `freed`
             # completes unseen (the ring protocol's checker, tests/test_attention_placed.py).

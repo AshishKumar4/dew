@@ -84,12 +84,12 @@ def flux_pipeline() -> str:
 def guided() -> DiffusionRunConfig:
     """The diffusion recipe over a guidance-embedded denoiser, a tiny Flux reading the committed pipeline's
     text towers, whose guidance input guidance distillation trains into (the recipe's DiT has none)."""
-    from test_guidance_distillation import FLUX
-
     return dataclasses.replace(
         diffusion(guidance=None, ema_decay=None),
-        model=ModelConfig(
-            functools.partial(FluxTransformer, **{**FLUX, "dtype": "float32"})),
+        model=ModelConfig(functools.partial(
+            FluxTransformer, in_channels=12, out_channels=12, num_layers=1, num_single_layers=1, heads=2,
+            head_dim=12, joint_attention_dim=16, pooled_projection_dim=10, guidance_embeds=True,
+            axes_dims_rope=[4, 4, 4], dtype="float32")),
         text=TextCondition(encoder="diffusion_text", checkpoint=flux_pipeline()))
 
 

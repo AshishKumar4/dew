@@ -23,6 +23,7 @@ from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, memref as mgpu_memref, vector as mgpu_vector
 
 from dew.nn.kernels.templates import across, rings, stores, swizzling
+from dew.nn.kernels.templates.mosaic import READ
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,7 +56,7 @@ class Ring(rings.Ring):
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         copies = functools.partial(gathered_copies, swizzle=bytes_)
-        refs = (plgpu.RefType(), plgpu.RefType(), plgpu.RefType(swizzle), plgpu.RefType())
+        refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType())
         plgpu.inline_mgpu(arg_types=refs)(lambda ctx, *refs: copies(*refs))(
             source, rows.table.at[pl.ds(rows.start, height)], self.smem.at[slot],
             self.full.at[pl.ds(slot, 1)])
@@ -124,7 +125,7 @@ class Committed(Ring):
         _, rows = view
         height, _ = self.block
         splat = plgpu.Layout.WG_SPLAT(())
-        plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), splat, splat))(
+        plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat, splat))(
             Started(self.share, rows.tiled))(self.entries, rows.table.at[pl.ds(rows.start, height)],
                                              jnp.asarray(ahead.parity, jnp.int32),
                                              jnp.asarray(ahead.held, jnp.int32))
@@ -151,7 +152,7 @@ class Committed(Ring):
         splat = plgpu.Layout.WG_SPLAT(())
         operands = (tokens, rows.table.at[pl.ds(rows.start, height)], self.smem.at[slot],
                     self.full.at[pl.ds(slot, 1)], jnp.asarray(depth * width, jnp.int32))
-        refs = (plgpu.RefType(), plgpu.RefType(), plgpu.RefType(swizzle), plgpu.RefType(), splat)
+        refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat)
         if ahead is not None:
             # This step's entries where its await left them (`awaited`): the step's parity (`Ahead.parity`).
             operands += (self.entries, jnp.asarray(ahead.parity, jnp.int32))
@@ -165,7 +166,7 @@ class Committed(Ring):
                 # index type and stride), none past the walk's last (base review ac90e3e16 F1, F2).
                 _, following = ahead.view()
                 next_rows = following.table.at[pl.ds(following.start, height)]
-                plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), splat))(Filled(self.share))(
+                plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat))(Filled(self.share))(
                     self.entries, next_rows, 1 - jnp.asarray(ahead.parity, jnp.int32))
 
     def release(self, turn: rings.Turn) -> None:
@@ -642,7 +643,7 @@ def scattered_rows(smem, out: stores.Scattered, row_start, first, stored, column
         _scattered_pieces(smem_ref, table_ref, dest_ref, splat_value(first_value), splat_value(stored_value))
 
     plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), plgpu.RefType(), plgpu.RefType(), scalar, scalar))(pieces)(
+        arg_types=(plgpu.RefType(), READ, plgpu.RefType(), scalar, scalar))(pieces)(
         smem, table, dest, jnp.asarray(first, jnp.int32), jnp.asarray(stored, jnp.int32))
 
 
