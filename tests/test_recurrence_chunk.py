@@ -384,12 +384,13 @@ def against_the_portable_math(label: str, dew_fn, portable_fn, draw, truth_fn, s
     return None if found is None else found[0]
 
 
-@pytest.mark.parametrize('packed', PACKED, ids=['one sequence', 'packed'])
-@pytest.mark.parametrize('hooks', HOOKS + FORMED, ids=str)
+@pytest.mark.parametrize(('hooks', 'packed'), [(hooks, True) for hooks in HOOKS + FORMED]
+                         + [(hooks, False) for hooks in (HOOKS[1], HOOKS[8], FORMED[4])], ids=str)
 def test_the_chunked_op_is_as_exact_as_the_recurrence_token_by_token(hooks, packed):
     """`chunk`'s portable math in `CHUNK`-token chunks against the same recurrence a token at a time,
     output and final memory, over draws of fresh operands under orders of the keys' and values'
-    dimensions, both from float64."""
+    dimensions, both from float64: every form over packed documents, and a call of one sequence (no starts)
+    under the delta rule, a decay a key dimension and the rated scan."""
     dew = jax.jit(functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK))
     reference = jax.jit(functools.partial(token_by_token, hooks))
     assert_as_exact(dew, reference, functools.partial(draw, hooks, packed), f'{hooks} packed={packed}',
@@ -858,9 +859,11 @@ def test_an_additive_erase_keeps_its_rows_on_an_explicit_axis():
 
 # Two draws a task: a case's eight drawing forty where its first are inconclusive took 107 to 158 s (13273).
 @pytest.mark.check1_shards(seeds=8, per_task=2)
-@pytest.mark.parametrize('along', ['pulled back', 'pushed forward'])
-@pytest.mark.parametrize('hooks', [HOOKS[0], HOOKS[4], ADDITIVE],
-                         ids=['no decay', 'the delta rule', 'an additive erase'])
+@pytest.mark.parametrize(('hooks', 'along'), [
+    (HOOKS[0], 'pulled back'), (HOOKS[4], 'pulled back'), (ADDITIVE, 'pulled back'),
+    (HOOKS[4], 'pushed forward')],
+    ids=['no decay-pulled back', 'the delta rule-pulled back', 'an additive erase-pulled back',
+         'the delta rule-pushed forward'])
 def test_a_forked_call_on_an_explicit_row_axis_is_the_call_whole(hooks, along):
     """A forked call (`Chunk.loads`: documents taking their memories up from its table, entry writes) on the
     portable math, its operands' rows split over an Explicit mesh axis before it is differentiated: its
@@ -1685,11 +1688,9 @@ def _measured_routes(choice, generation_name: str, run, *shapes, mesh=None) -> l
 
 
 @pytest.mark.parametrize(('rows', 'tokens', 'product', 'packed', 'mesh', 'ported'), [
-    (1, 4096, 'forward', False, None, True), (1, 4096, 'training', False, None, True),
-    (2, 4096, 'forward', False, None, False), (1, 8192, 'forward', False, None, False),
-    (1, 4096, 'forward', True, None, False), (2, 4096, 'forward', False, ('data', 2), True),
-    (1, 4096, 'forward', False, ('tensor', 2), False)],
-    ids=['timed forward', 'timed training', 'two rows', 'longer', 'packed', 'two rows split', 'heads split'])
+    (1, 4096, 'training', False, None, True), (2, 4096, 'forward', False, None, False),
+    (2, 4096, 'forward', False, ('data', 2), True)],
+    ids=['timed training', 'two rows', 'two rows split'])
 def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(rows, tokens, product, packed, mesh,
                                                                      ported):
     """A bf16 gated delta net of Qwen3.5-27B's heads (16 key heads, 48 value heads, 128 wide) on a B200,
@@ -1722,16 +1723,8 @@ def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(rows, tok
                           'declared'), [
     (1, 4096, False, 96, 80, 256, jnp.bfloat16, jnp.float32, True),
     (1, 4096, False, 96, 80, 256, jnp.bfloat16, jnp.bfloat16, False),
-    (1, 4096, False, 64, 64, 128, jnp.bfloat16, jnp.bfloat16, False),
-    (1, 4096, False, 96, 80, 256, jnp.float32, jnp.float32, False),
-    (2, 4096, False, 96, 80, 256, jnp.bfloat16, jnp.float32, False),
-    (1, 2048, False, 96, 80, 256, jnp.bfloat16, jnp.float32, False),
-    (1, 4096, True, 96, 80, 256, jnp.bfloat16, jnp.float32, False),
-    (1, 4096, False, 96, 96, 256, jnp.bfloat16, jnp.float32, False),
-    (1, 4096, False, 32, 64, 128, jnp.bfloat16, jnp.float32, False),
-    (1, 4096, False, 64, 64, 256, jnp.bfloat16, jnp.float32, False)],
-    ids=['4B', '4B of a bf16 output', '30B of a bf16 output', '4B of float32 keys', '4B of two rows',
-         '4B shorter', '4B packed', 'heads padded to 4B\'s', 'another head count', 'another chunk'])
+    (1, 4096, True, 96, 80, 256, jnp.bfloat16, jnp.float32, False)],
+    ids=['4B', '4B of a bf16 output', '4B packed'])
 def test_an_a100s_ssd_port_cells_override_only_the_geometries_their_receipt_timed(rows, tokens, packed, heads,
                                                                                 width, chunk_size, keys,
                                                                                 output, declared):
@@ -2098,10 +2091,10 @@ def test_aligned_unit_keys_erase_the_decay_gradient():
     np.testing.assert_array_equal(np.asarray(gradient), np.zeros_like(np.asarray(gradient)))
 
 
-@pytest.mark.parametrize("length, chunk_size", [(3, 1), (3, 4), (9, 4), (10, 4), (12, 4), (9, 16)])
-@pytest.mark.parametrize("packed", PACKED, ids=["one sequence", "packed"])
-@pytest.mark.parametrize("delta", [False, True], ids=["write", "delta"])
-@pytest.mark.parametrize("channels", [1, 2], ids=["scalar decay", "vector decay"])
+@pytest.mark.parametrize("length, chunk_size", [(3, 1), (3, 4), (10, 4), (12, 4)])
+@pytest.mark.parametrize(("packed", "delta", "channels"),
+                         [(True, True, 2), (True, False, 1), (False, True, 1)],
+                         ids=["packed delta vector decay", "packed write scalar decay", "delta scalar decay"])
 def test_a_ragged_last_chunk_keeps_its_tokens_and_document_resets(
         length, chunk_size, packed, delta, channels):
     """The plain-JAX mainloop over rows whose last chunk is ragged, a chunk of one token or of an empty

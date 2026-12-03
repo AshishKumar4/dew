@@ -350,9 +350,17 @@ saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s w
 12969). Their marks are literal parameters (`pytest.param`), as the plan reads a site's from the source."""
 
 
+COVERED_ORDINARY = {'decays near one': None, 'steep then mild': 'vector delta'}
+"""Ordinary regimes whose forward cases another site covers: decays near one, the draws' own decays, every
+form's template site (test_recurrence_mosaic_gradient's, test_recurrence_chunk's interpreted ones); steep
+then mild, a decay per key dimension's clip, Kimi delta attention's alone (`stressed`'s floors), the other
+forms' decays only the decay bound's (its own case)."""
+
+
 @pytest.mark.parametrize(('name', 'regime', 'forms'), [
     *((name, regime, forms) for name, regime, product, forms in CASES
-      if product == 'forward' and regime in ORDINARY and (name, regime) not in SHARDED_ORDINARY),
+      if product == 'forward' and regime in ORDINARY and (name, regime) not in SHARDED_ORDINARY
+      and COVERED_ORDINARY.get(regime, name) == name),
     pytest.param('vector delta', 'resets on chunk edges', None, id='vector_delta-resets_on_chunk_edges',
                  marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
     pytest.param('vector delta', 'the decay bound', None, id='vector_delta-the_decay_bound',
