@@ -389,6 +389,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     pairs = multiprocessors // pair
     stepped, read, fixed = stepped_sides(family, prologue_axes, 'depth')
     rewritten, bounded = prologue_rewritten(family, prologue), None if when is None else chained
+    producer, rewriting = producer_registers(tiles, family, rewritten), rewriters(family, rewritten)
     allocations = _gmm_allocated(tiles, family, (lhs, rhs, paired, scales, step_scales, mx_scales, gather),
                                  hooks, sides, dtypes, transpose_rhs=transpose_rhs, packed_rows=packed_rows,
                                  transpose_lhs=transpose_lhs, interpret=bool(interpret), joined=joined,
@@ -450,9 +451,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=_unrolled(prologue, packed_rows, exact_sums),
-                           **_summed(family, tiles, exact_sums, allocations.held),
-                           producer=tiles.producers.of(GMM), whole=allocations.whole,
-                           **({'pingpong': True} if tiles.pingpong else {}),
+                           **_summed(family, tiles, exact_sums, allocations.held), producer=producer,
+                           whole=allocations.whole, **({'pingpong': True} if tiles.pingpong else {}),
                            chunks=tiles.stated(allocations.outputs, family), exchanged=allocations.exchanged,
                            **_prologue_rewrite(rewritten, family, prologue, (prologue_axes, prologue_gmems),
                                                (stepped, read, fixed), (fixed_smems, fixed_barriers), g))
@@ -470,9 +470,9 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     called = (*(operands if dense else (table, *operands)), *prologue_operands, *epilogue_operands,
               *_workspace(tail, (tiles, family, pair * pairs), interpret))
     kernel = family.kernel(body, out_type=out_type, grid=(multiprocessors // pair,), grid_names=("programs",),
-                           consumers=consumers + rewritten, interpret=interpret, approx_math=APPROX_MATH,
-                           name=GMM if when is None else GUARDED_GMM, cluster=pair, resident=tiles.programs,
-                           scalars=0 if dense else 1, registers=registers, producer=tiles.producers.of(GMM),
+                           consumers=consumers + rewriting, producer=producer, resident=tiles.programs,
+                           interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
+                           name=GMM if when is None else GUARDED_GMM, scalars=0 if dense else 1,
                            model_flops=0 if when is not None else 2 * (rows or m) * n * k * len(matrices),
                            cost=walk.stated(*called, *out_type), shared=shared, moves=MOVES,
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
@@ -1856,9 +1856,28 @@ def prologue_rewritten(family: mosaic.Family, prologue) -> bool:
     """Dew: whether `gmm`'s prologue rewrites each step's rows stage in its family's own role
     (`mosaic.Family.rewrites_in_persist`, tcgen05's rewriting warpgroup, `persist`'s `prepared`), the
     products reading the stage as rewritten, where its consumers issue no products to take the prologue's
-    value in registers (warpgroup MMA's register operand, mma.sync's fragments). The one decision: the
-    kernel's role and its planning's (`grouped_matmul._Mosaic.rewritten`)."""
-    return prologue is not None and family.rewrites_in_persist
+    value in registers (mma.sync's fragments), or where its family's producer rewrites it behind its loads
+    for consumers that would (`rewrite_producer`: wgmma's, whose register operand ran an H100's
+    Llama-3-8B qkv at 1.44x its plain product, FS-PRENORM4). The one decision: the kernel's role and its
+    planning's (`grouped_matmul._Mosaic.rewritten`)."""
+    return prologue is not None and (family.rewrites_in_persist or family.rewrite_producer is not None)
+
+
+def rewriters(family: mosaic.Family, rewritten: bool) -> int:
+    """Dew: the warpgroups a launch whose stage a role of its family's own rewrites (`rewritten`) runs beside
+    its consumers: tcgen05's rewriting warpgroup (`mosaic.Family.rewrites_in_persist`), sized as one; none
+    where its producer rewrites it (`mosaic.Family.rewrite_producer`), or none rewrites it."""
+    return int(rewritten and family.rewrites_in_persist)
+
+
+def producer_registers(tiles: Tiles, family: mosaic.Family, rewritten: bool, kernel: str = GMM) -> int | None:
+    """Dew: the registers a launch's producer lowers to (`kernel`'s): its tile's (`Tiles.producers`), no
+    fewer than its family's rewrite's where its producer rewrites the stage behind its loads (`rewritten`,
+    `mosaic.Family.rewrite_producer`), the kernel's, its persist's and its planner's alike."""
+    stated = tiles.producers.of(kernel)
+    if not rewritten or family.rewrites_in_persist or family.rewrite_producer is None:
+        return stated
+    return max(stated or 0, family.rewrite_producer)
 
 
 def rewrites(family: mosaic.Family, k_major: bool, unstaged: bool) -> bool:
