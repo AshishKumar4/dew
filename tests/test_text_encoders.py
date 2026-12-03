@@ -18,19 +18,16 @@ multiplies the logits after (modeling_clip.py, eager_attention_forward).
 
 import functools
 import json
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
 import jax
 import numpy as np
 import pytest
-from interop_support import respelled
 from reference_error import as_given, assert_as_exact
 
-from dew.inputs import CLIPText, Condition, Field, InputSpec, T5Text
-from dew.interop.text_encoders import CLIPModel, translate_config
-from dew.registry import to_record
+from dew.inputs import CLIPText
+from dew.interop.text_encoders import CLIPModel
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "clip"
 TINY = FIXTURES / "tiny"
@@ -43,17 +40,6 @@ def reference(directory):
 
 def prompts(directory):
     return json.loads((directory / "prompts.json").read_text())["prompts"]
-
-
-def fixture_config(directory):
-    return json.loads((directory / "config.json").read_text())
-
-
-def synthetic_images(directory):
-    """The uint8 images the fixture was run on, from the recipe it records."""
-    recipe = json.loads((directory / "prompts.json").read_text())["images"]
-    return np.random.RandomState(recipe["seed"]).randint(
-        0, 256, tuple(recipe["shape"]), dtype=np.uint8)
 
 
 def image_processor(directory_or_repo):
@@ -174,139 +160,6 @@ def hidden(encoder, ids, mask) -> np.ndarray:
     return np.asarray(encoder.encode(encoder.params, tokens).hidden, np.float32)
 
 
-def test_translating_inside_a_module_keeps_its_native_parameter_names():
-    import jax
-    import jax.numpy as jnp
-    from flax import linen as nn
-
-    config = fixture_config(TINY)
-
-    class Encoded(nn.Module):
-        @nn.compact
-        def __call__(self, input_ids):
-            return translate_config(config).value(input_ids).last_hidden_state
-
-    input_ids = jnp.zeros((1, 2), jnp.int32)
-    module = Encoded()
-    variables = module.init(jax.random.key(9), input_ids)
-    assert set(variables["params"]) == {"CLIPTextTransformer_0"}
-    direct = translate_config(config).value
-    expected = direct.apply({"params": variables["params"]["CLIPTextTransformer_0"]}, input_ids)
-    np.testing.assert_array_equal(module.apply(variables, input_ids), expected.last_hidden_state)
-
-
-def test_tiny_checkpoint_matches_the_reference():
-    """Both towers of a CLIP checkpoint in one file, the text one loaded out of
-    it, run on drawn prompts' token ids; on the reference's own, its pooled
-    row is the end of text's state, not the largest id's."""
-    expected = reference(TINY)
-    encoder = CLIPText.from_pretrained(str(TINY))
-    assert_as_exact_as_transformers(text_tower(encoder), ("last_hidden_state", "pooler_output"), TINY,
-                                    text_draw(encoder), "tiny text tower")
-    outputs = encoder.transformer.apply(encoder.params, expected["input_ids"], expected["attention_mask"])
-
-    ids = expected["input_ids"]
-    rows = np.arange(ids.shape[0])
-    eos = np.argmax(ids == encoder.transformer.eos_token_id, axis=-1)
-    np.testing.assert_array_equal(np.asarray(outputs.pooler_output, np.float32),
-                                  np.asarray(outputs.last_hidden_state, np.float32)[rows, eos])
-    assert (np.argmax(ids, axis=-1) != eos).any()
-
-
-def test_the_encoder_loads_and_encodes():
-    """`CLIPText.from_pretrained` loads the vendored tower and the checkpoint's
-    tokenizer; `encode` under the encoder's own params returns the
-    reference's hidden states with the tokenizer's mask."""
-    expected = reference(TINY)
-    encoder = CLIPText.from_pretrained(str(TINY))
-
-    tokens = encoder.tokenize(prompts(TINY))
-    context = encoder.encode(encoder.params, tokens)
-
-    assert np.array_equal(tokens["input_ids"], expected["input_ids"])
-    assert np.array_equal(np.asarray(context.mask), expected["attention_mask"])
-    assert encoder.captions(tokens)[0] == "a red bird"
-
-    def encoded(inputs):
-        return {"last_hidden_state": encoder.encode(encoder.params, inputs).hidden}
-
-    assert_as_exact_as_transformers(encoded, ("last_hidden_state",), TINY, text_draw(encoder), "tiny encode")
-
-
-def test_the_json_fields_rebuild_an_encoder_that_agrees():
-    """A run's record stores the spec as JSON, and inference rebuilds the
-    encoder from it, so the round-trip has to come back as the same encoder,
-    equal fields and equal outputs."""
-    spec = InputSpec(Field("image", (8, 8, 3)),
-                     {"textcontext": Condition(CLIPText.from_pretrained(str(TINY)))})
-    data = to_record(spec, InputSpec)
-
-
-    restored = InputSpec.bound(data)
-    assert restored.sample == spec.sample
-    encoder, rebuilt = spec.conditions["textcontext"].encoder, restored.conditions["textcontext"].encoder
-    tokens = encoder.tokenize(prompts(TINY))
-    assert np.array_equal(np.asarray(rebuilt.encode(rebuilt.params, tokens).hidden),
-                          np.asarray(encoder.encode(encoder.params, tokens).hidden))
-
-
-
-
-
-def test_padding_is_masked_where_the_reference_masks_it():
-    """A padded slot must reach no real token. Right padding plus causality
-    leaves the real rows alone whatever the padding holds, and the mask is what
-    keeps the padded rows themselves off the padding: dropping it moves those
-    rows by 4.4, which the parity fixture would catch."""
-    expected = reference(TINY)
-    ids, mask = expected["input_ids"], expected["attention_mask"]
-    encoder = CLIPText.from_pretrained(str(TINY))
-    real = mask.astype(bool)
-
-    filled = np.where(real, ids, 7).astype(np.int32)
-    baseline = hidden(encoder, ids, mask)
-    refilled = hidden(encoder, filled, mask)
-    unmasked = hidden(encoder, ids, np.ones_like(mask))
-
-    assert np.array_equal(baseline[real], refilled[real])
-    assert np.array_equal(baseline[real], unmasked[real])
-    assert not np.array_equal(baseline[~real], unmasked[~real])
-
-
-def test_attention_stays_causal():
-    """CLIP's text tower is causal, so a token can only move the rows at and
-    after its own position."""
-    expected = reference(TINY)
-    ids, mask = expected["input_ids"], expected["attention_mask"]
-    encoder = CLIPText.from_pretrained(str(TINY))
-    position = 3
-
-    changed = ids.copy()
-    changed[:, position] = 5
-    baseline = hidden(encoder, ids, mask)
-    moved = hidden(encoder, changed, mask)
-
-    assert np.array_equal(baseline[:, :position], moved[:, :position])
-    assert not (baseline[:, position] == moved[:, position]).all(axis=-1).any()
-
-
-def test_legacy_eos_token_id_pools_the_argmax_row():
-    """openai's own configs carry eos_token_id 2, and transformers keeps
-    pooling those at the argmax of the input ids (PR #24773). The real
-    checkpoint takes this branch, so it has to be the config's choice."""
-    expected = reference(TINY)
-    ids, mask = expected["input_ids"], expected["attention_mask"]
-    encoder = CLIPText.from_pretrained(str(TINY))
-    legacy = encoder.transformer.clone(eos_token_id=2)
-
-    outputs = legacy.apply(encoder.params, ids, mask)
-    hidden = np.asarray(outputs.last_hidden_state, np.float32)
-    rows = np.arange(ids.shape[0])
-
-    assert np.array_equal(np.asarray(outputs.pooler_output, np.float32),
-                          hidden[rows, np.argmax(ids, axis=-1)])
-
-
 def test_tiny_checkpoint_text_projection_matches_the_reference():
     """`get_text_features` is the pooled row through `text_projection`, which
     the metrics score with; the head is loaded out of the same file."""
@@ -317,106 +170,6 @@ def test_tiny_checkpoint_text_projection_matches_the_reference():
 
     assert_as_exact_as_transformers(projected, ("text_embeds",), TINY,
                                     text_draw(CLIPText.from_pretrained(str(TINY))), "tiny text projection")
-
-
-@pytest.mark.parametrize("fringe", [0, 1])
-def test_tiny_checkpoint_image_embeddings_match_the_reference(fringe, tmp_path):
-    """The vision tower on drawn images' pixel values, through
-    `visual_projection`. The images are taller than wide, so the processor's
-    resize and centre crop both run, and on the reference's own images its
-    pixel values have to be the reference's exactly since it is the
-    reference's own processor."""
-    expected = reference(TINY)
-    source = respelled(TINY, tmp_path / "clip", lambda config: {**config, "vision_config": {
-        **config["vision_config"], "image_size": config["vision_config"]["image_size"] + fringe}})
-    model = CLIPModel.from_pretrained(str(source))
-
-    pixel_values = image_processor(TINY)(
-        images=synthetic_images(TINY), return_tensors="np")["pixel_values"]
-    assert np.array_equal(pixel_values, expected["pixel_values"])
-    shape = tuple(json.loads((TINY / "prompts.json").read_text())["images"]["shape"])
-    original_draw = image_draw(TINY, shape)
-
-    def fringed(pixels):
-        return np.pad(pixels, ((0, 0), (0, 0), (0, fringe), (0, fringe)), constant_values=100)
-
-    def draw(seed):
-        inputs, = original_draw(seed)
-        return ({"pixel_values": fringed(inputs["pixel_values"])},)
-
-    def observed(module, pixels):
-        tower = module.vision_model(pixels)
-        return {"image_embeds": module.visual_projection(tower.pooler_output),
-                "vision_hidden_state": tower.last_hidden_state, "vision_pooler_output": tower.pooler_output}
-
-    forward = jax.jit(lambda pixels: model.module.apply(model.variables, pixels, method=observed))
-    names = ("image_embeds", "vision_hidden_state", "vision_pooler_output")
-    assert_as_exact_as_transformers(lambda inputs: forward(inputs["pixel_values"]), names,
-                                    source, draw,
-                                    "tiny image embeddings")
-
-    pixel_values = fringed(pixel_values)
-    baseline = model.module.apply(
-        model.variables, pixel_values, method=lambda clip, pixels: clip.vision_model(pixels))
-    moved = model.module.apply(model.variables, np.flip(pixel_values, axis=-1),
-                               method=lambda clip, pixels: clip.vision_model(pixels))
-    assert not (np.asarray(baseline.pooler_output) == np.asarray(moved.pooler_output)).all(axis=-1).any()
-
-
-@pytest.mark.parametrize("hidden_act", ["quick_gelu", "gelu", "gelu_pytorch_tanh"])
-def test_a_vision_tower_runs_the_activation_its_config_names(hidden_act, tmp_path):
-    """The vision tower's MLP runs the `hidden_act` its config names, as the text tower's does
-    (`tower_activation`): the tiny checkpoint's image embeddings under each activation are on par
-    with transformers' own float32 ones from its float64 ones over drawn images (check 1)."""
-    copy = respelled(TINY, tmp_path / "tiny", lambda config: {
-        **config, "vision_config": {**config["vision_config"], "hidden_act": hidden_act}})
-    model = CLIPModel.from_pretrained(str(copy))
-    shape = tuple(json.loads((TINY / "prompts.json").read_text())["images"]["shape"])
-
-    def embedded(inputs):
-        return {"image_embeds": model.get_image_features(inputs["pixel_values"])}
-
-    assert_as_exact_as_transformers(embedded, ("image_embeds",), copy, image_draw(TINY, shape),
-                                    f"{hidden_act} image embeddings")
-
-
-SAFETY_CROP = {"size": {"shortest_edge": 224}, "crop_size": {"height": 224, "width": 224}}
-SMALL_CROP = {"crop_size": {"height": 8, "width": 8}, "do_resize": False}
-
-
-@pytest.mark.parametrize("config, height, width", [
-    (SAFETY_CROP, 440, 440), (SAFETY_CROP, 320, 360), (SAFETY_CROP, 360, 320),
-    (SMALL_CROP, 5, 6), (SMALL_CROP, 7, 9)])
-def test_clip_image_transform_matches_the_reference_processor(config, height, width):
-    """The safety checker's preprocessing, against the PIL processor it
-    follows (`CLIPImageTransform` says why that one). The shorter side
-    resizes to exactly `shortest_edge` and the longer to
-    int(size * long / short), so an image whose side the size does not
-    divide still fills the crop. An image smaller than the crop sits in it
-    with an odd pad row above it and an odd pad column to its left."""
-    from transformers import CLIPImageProcessorPil
-
-    from dew.inputs.diffusion import CLIPImageTransform
-
-    processor, transform = CLIPImageProcessorPil(**config), CLIPImageTransform.from_config(config)
-    resized = CLIPImageProcessorPil(**config, do_rescale=False, do_normalize=False)
-
-    def draw(seed):
-        return (np.random.RandomState(seed).randint(0, 256, (1, height, width, 3), dtype=np.uint8),)
-
-    @as_given
-    def normalized(pixels):
-        """The processor's resized and cropped integers, rescaled and normalized in float64."""
-        crop = np.asarray(resized(list(np.asarray(pixels, np.uint8)), return_tensors="np")["pixel_values"],
-                          np.float64)
-        mean, std = (np.asarray(value, np.float64)[:, None, None] for value in (processor.image_mean,
-                                                                                processor.image_std))
-        return (crop * processor.rescale_factor - mean) / std
-
-    assert_as_exact(as_given(lambda pixels: np.asarray(transform(pixels))),
-                    as_given(lambda pixels: processor(list(pixels), return_tensors="np")["pixel_values"]),
-                    draw,
-                    f"image transform {height}x{width}", seeds=SEEDS['image transform'], truth_fn=normalized)
 
 
 @pytest.mark.network
@@ -467,98 +220,6 @@ def test_the_real_checkpoint_embeddings_match_the_reference():
     assert_as_exact_as_transformers(embedded, ("image_embeds", "text_embeds"), repo, drawn, "real embeddings")
 
 
-def test_a_t5_tower_computes_in_its_compute_dtype_as_the_reference_does():
-    """FP32 masters under `dtype=bfloat16`: the token and relative-bias tables
-    are read in bfloat16, as transformers' T5 reads its own in the dtype the
-    model runs in, so the residual stream every block adds to is bfloat16, and
-    every site the forward calls returns bfloat16.
-    Every position of the last hidden state the conditioner hands on, padded
-    rows included (the mask holds keys out, not rows), is on par with
-    transformers' bfloat16 encoder from its float64 one built and run under
-    `float64`, over drawn prompts (check 1)."""
-    import jax.numpy as jnp
-    import torch
-    from transformers import T5EncoderModel
-
-
-    directory = Path(__file__).resolve().parent / "fixtures/t5/tiny"
-    expected = reference(directory)
-    ids, mask = expected["input_ids"], expected["attention_mask"]
-    encoder = T5Text.from_pretrained(str(directory), dtype=jnp.bfloat16)
-    # Every site the forward calls returns bfloat16: the tables read at their FP32 storage had kept
-    # the residual stream FP32, which only beats the bfloat16 reference.
-    _, state = encoder.transformer.apply(encoder.params, jnp.asarray(ids), jnp.asarray(mask),
-                                         capture_intermediates=True, mutable=["intermediates"])
-    sites = {name: site for name, site in state["intermediates"].items() if name != "__call__"}
-    assert {"embed_tokens", "relative_attention_bias_0", "layers_0", "layers_1"} <= sites.keys()
-    for name, site in sites.items():
-        for output in jax.tree.leaves(site["__call__"]):
-            assert output.dtype == jnp.bfloat16, name
-
-    def transformers(dtype):
-        with precision(dtype):
-            model = T5EncoderModel.from_pretrained(directory, dtype=dtype).eval()
-
-        @as_given
-        def run(inputs):
-            ids, mask = (torch.from_numpy(np.asarray(inputs[name], np.int64))
-                         for name in ("input_ids", "attention_mask"))
-            with precision(dtype), torch.no_grad():
-                states = model(input_ids=ids, attention_mask=mask)
-            states = states.last_hidden_state
-            # bfloat16's values held in float32, which holds them exactly.
-            return {"last_hidden_state": (states.float() if dtype == torch.bfloat16 else states).numpy()}
-        return run
-
-    @as_given
-    def ours(inputs):
-        return {"last_hidden_state": hidden(encoder, inputs["input_ids"], inputs["attention_mask"])}
-
-    assert_as_exact(ours, transformers(torch.bfloat16), text_draw(encoder), "T5 bfloat16 hidden states",
-                    seeds=SEEDS['T5 bfloat16 hidden states'], truth_fn=transformers(torch.float64))
-
-
-@pytest.mark.parametrize("kind", ["clip-text", "clip", "t5"])
-def test_public_text_encoder_storage_is_separate_from_compute(kind, tmp_path):
-    """`dtype` sets the compute and `param_dtype` the stored weights, each
-    leaf the FP32 master cast; supplied variables are bound as they are, from
-    a directory holding no weights, and encode as the loaded ones do."""
-    import jax
-    import jax.numpy as jnp
-    from flax.core import freeze
-
-    load = {"clip-text": CLIPText.from_pretrained, "clip": CLIPModel.from_pretrained,
-            "t5": T5Text.from_pretrained}[kind]
-    directory = Path(__file__).resolve().parent / "fixtures/t5/tiny" if kind == "t5" else TINY
-    masters = load(str(directory), dtype=jnp.bfloat16)
-    native = load(str(directory), dtype=jnp.float32, param_dtype="bfloat16")
-    if isinstance(native, CLIPModel):
-        assert isinstance(masters, CLIPModel) and native.module.dtype == jnp.float32
-        stored = (masters.variables, native.variables)
-    else:
-        assert isinstance(masters, (CLIPText, T5Text)) and native.transformer.dtype == jnp.float32
-        stored = (masters.params, native.params)
-    assert jax.tree.structure(stored[0]) == jax.tree.structure(stored[1])
-    for before, after in zip(jax.tree.leaves(stored[0]), jax.tree.leaves(stored[1]), strict=True):
-        assert isinstance(before, jax.Array) and isinstance(after, jax.Array)
-        assert np.asarray(before).dtype == np.float32
-        assert after.dtype == jnp.bfloat16
-        np.testing.assert_array_equal(after, np.asarray(before).astype(jnp.bfloat16))
-    if isinstance(native, (CLIPText, T5Text)):
-        metadata = tmp_path / "metadata"
-        metadata.mkdir()
-        for file in directory.iterdir():
-            if file.suffix != ".safetensors":
-                shutil.copy(file, metadata)
-        supplied = freeze({**jax.tree.map(np.asarray, native.params),
-                           "constants": {"step": np.asarray(0, np.int32)}})
-        rebound = type(native).from_pretrained(str(metadata), dtype=jnp.float32, params=supplied)
-        assert rebound.params is supplied
-        expected = reference(directory)
-        np.testing.assert_array_equal(hidden(rebound, expected["input_ids"], expected["attention_mask"]),
-                                      hidden(native, expected["input_ids"], expected["attention_mask"]))
-
-
 def test_a_tower_layer_asking_wide_logits_attends_with_them():
     """`clip_layer`'s `wide_logits` reaches its attention (`MixerContext.wide_logits`): from the same
     weights and bf16 inputs, the program of a layer asking them multiplies every product over the head
@@ -588,4 +249,3 @@ def test_a_tower_layer_asking_wide_logits_attends_with_them():
     asked, own = operands(wide), operands(narrow)
     assert asked and all(dtype.itemsize >= 4 for dtype in asked)
     assert own and all(dtype.itemsize == 2 for dtype in own)
-

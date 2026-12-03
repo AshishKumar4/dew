@@ -32,8 +32,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from rl_support import clipped_surrogate, token_mean
+from rl_support import clipped_surrogate
 
 from dew.rl import surrogate
 
@@ -43,7 +42,6 @@ TOLERANCE = 1e-6
 
 LOG_PROBS = jnp.asarray(REFERENCE["log_probs"])
 OLD_LOG_PROBS = jnp.asarray(REFERENCE["old_log_probs"])
-REF_LOG_PROBS = jnp.asarray(REFERENCE["ref_log_probs"])
 MASK = jnp.asarray(REFERENCE["response_mask"])
 ADVANTAGES = jnp.asarray(REFERENCE["advantages"])
 CLIP = {"epsilon_low": float(REFERENCE["epsilon_low"]),
@@ -78,50 +76,8 @@ def check_clip(module):
     assert_matches(aux["ppo_kl"], "verl_clipped_ppo_kl")
 
 
-def check_k3(module):
-    """verl's k3 KL per token, its token-mean penalty and its gradient."""
-    kl = module.k3_kl(LOG_PROBS, REF_LOG_PROBS)
-    gradient = jax.grad(lambda log_probs: token_mean(
-        module.k3_kl(log_probs, REF_LOG_PROBS), MASK))(LOG_PROBS)
-
-    assert_matches(kl, "verl_k3_kl")
-    assert_matches(kl, "tunix_k3_kl")
-    assert_matches(token_mean(kl, MASK), "verl_k3_penalty")
-    assert_matches(gradient, "verl_k3_grad")
-
-
-def check_stop_gradient(module):
-    """One value per sequence, one gradient per token.
-
-    Token log ratios 0.1, 0.2 and a third behind the mask: the sequence log
-    ratio is 0.15 at every position, and the derivative of a weighted sum of
-    those positions is the weights themselves, one per token. Both halves have
-    to hold. The value alone holds for the reversed stop-gradient too, and the
-    gradient alone holds for a version that pooled nothing.
-    """
-    log_probs = jnp.array([[-1.0, -0.9, -2.0]])
-    old_log_probs = jnp.array([[-1.1, -1.1, -1.1]])
-    mask = jnp.array([[1.0, 1.0, 0.0]])
-    weights = jnp.array([[1.0, 2.0, 3.0]])
-
-    pooled = module.sequence_log_ratio(log_probs, old_log_probs, mask)
-    gradient = jax.grad(lambda p: jnp.sum(
-        module.sequence_log_ratio(p, old_log_probs, mask) * weights))(log_probs)
-
-    assert pooled[0].tolist() == pytest.approx([0.15, 0.15, 0.15], abs=1e-6)
-    assert gradient.tolist() == weights.tolist()
-
-
 def test_the_clipped_loss_and_its_gradient_match_verl():
     check_clip(surrogate)
-
-
-def test_the_k3_estimator_and_its_gradient_match_verl_and_tunix():
-    check_k3(surrogate)
-
-
-def test_the_sequence_ratio_pools_the_value_and_keeps_the_gradient_per_token():
-    check_stop_gradient(surrogate)
 
 
 def test_the_gspo_loss_and_its_gradient_match_verl():

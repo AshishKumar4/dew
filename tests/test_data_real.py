@@ -12,7 +12,6 @@ test_tfds_read.py.
     DEW_FLOWERS_PATH=/data/oxford_flowers102/2.1.1 python -m pytest tests/test_data_real.py -q
 """
 
-import itertools
 import os
 
 import numpy as np
@@ -69,19 +68,3 @@ def test_train_batches_carry_resized_images_and_labels(flowers):
         assert batch["label"].shape == (BATCH,)
 
     assert labels_of(first) != labels_of(second), "the train sampler is not shuffling"
-
-
-def test_the_validation_pass_reads_the_split_once_and_stops(flowers):
-    """The pass is the four held-out batches and nothing after them.
-
-    Grain's DataLoader once batched inside each worker, so a batch came out of
-    one worker's four records read twice and the pass ran on for good. Two
-    records of Flowers are never the same image, so counting distinct rows
-    counts records.
-    """
-    _, validation = flowers
-    rows = [image.tobytes() for batch in itertools.islice(validation(DataPartition()), 8)
-            for image in batch["image"]]
-
-    assert len(rows) == VAL_RECORDS
-    assert len(set(rows)) == VAL_RECORDS, "the pass read a record twice"

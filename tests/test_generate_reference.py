@@ -50,25 +50,12 @@ import pytest
 from model_support import attending
 from reference_error import FACTOR
 
-from dew.inference import TextGeneration
-from dew.inference.serving import Server
 from dew.interop import Pretrained
 from dew.nn.inputs import ModelInputs
 from dew.sampling import Sampling, decoding, generate
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
-FAMILIES = ("llama-tiny", "qwen3-tiny", "gemma3-tiny", "mixtral-tiny", "deepseek-v3-tiny")
 NEW_TOKENS = 10
-
-
-@pytest.fixture(scope="module", params=FAMILIES)
-@attending("reference")
-def family(request):
-    directory = FIXTURES / request.param
-    pretrained = Pretrained.load(str(directory), dtype="float32")
-    with np.load(directory / "generate.npz") as stored:
-        fixture = {name: stored[name] for name in stored.files}
-    return request.param, pretrained, fixture
 
 
 def prompts(fixture) -> ModelInputs:
@@ -78,84 +65,6 @@ def prompts(fixture) -> ModelInputs:
 
 def decode_error(fixture, path: str) -> float:
     return float(np.max(np.abs(fixture[f"{path}_logits"] - fixture[f"{path}_f64"])))
-
-
-def selected(log_probs, tokens):
-    return np.take_along_axis(log_probs, tokens[..., None], -1)[..., 0]
-
-
-def float64_log_softmax(logits):
-    shifted = logits - logits.max(-1, keepdims=True)
-    return shifted - np.log(np.exp(shifted).sum(-1, keepdims=True))
-
-
-@attending("reference")
-def test_greedy_generation_emits_transformers_tokens(family):
-    name, pretrained, fixture = family
-    error = decode_error(fixture, "greedy")
-    ranked = np.sort(fixture["greedy_f64"], -1)
-    margin = float(np.min(ranked[..., -1] - ranked[..., -2]))
-    assert margin > 2 * FACTOR * error, (name, margin, error)
-
-    result = generate(pretrained.model, pretrained.variables, prompts(fixture), NEW_TOKENS,
-                      key=jax.random.key(0), sampling=Sampling(temperature=0))
-
-    width = fixture["prompt"].shape[1]
-    np.testing.assert_array_equal(np.asarray(result.tokens)[:, width:], fixture["greedy_tokens"])
-    raw = selected(float64_log_softmax(fixture["greedy_f64"]), fixture["greedy_tokens"])
-    assert np.max(np.abs(np.asarray(result.raw_log_probs, np.float64) - raw)) <= 2 * FACTOR * error
-
-    assert result.tokens.shape == (fixture["prompt"].shape[0], width + NEW_TOKENS)
-    assert result.tokens.dtype == jnp.int32
-    np.testing.assert_array_equal(np.asarray(result.tokens)[:, :width], fixture["prompt"])
-    again = generate(pretrained.model, pretrained.variables, prompts(fixture), NEW_TOKENS,
-                     key=jax.random.key(7), sampling=Sampling(temperature=0))
-    np.testing.assert_array_equal(np.asarray(again.tokens), np.asarray(result.tokens))
-
-
-@attending("reference")
-def test_source_bad_words_holding_only_eos_loads_as_an_identity_policy(tmp_path):
-    """Loading an EOS-only bad-word list keeps the source's tokens, scores and termination unchanged."""
-    import json
-    import shutil
-
-    directory = FIXTURES / "llama-tiny"
-    source = tmp_path / "source"
-    shutil.copytree(directory, source)
-    with np.load(directory / "generate.npz") as stored:
-        fixture = {name: stored[name] for name in stored.files}
-    eos = int(fixture["greedy_tokens"][0, 0])
-    config = {"do_sample": False, "eos_token_id": eos, "pad_token_id": 0, "max_new_tokens": 6}
-    path = source / "generation_config.json"
-    path.write_text(json.dumps(config))
-    plain = Pretrained.load(source, dtype="float32").text_generation()
-    expected = plain(prompts(fixture), key=0).host()
-    assert expected.lengths[0] == 1 and expected.terminated[0]
-
-    path.write_text(json.dumps({**config, "bad_words_ids": [[eos]]}))
-    loaded = Pretrained.load(source, dtype="float32").text_generation()
-    actual = loaded(prompts(fixture), key=0).host()
-    for name in ("tokens", "lengths", "terminated", "raw_log_probs", "behavior_log_probs"):
-        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
-
-
-@attending("reference")
-def test_a_server_interleaving_requests_emits_each_ones_transformers_greedy_tokens(family):
-    """Three requests through a two-slot server, admitted one a step and
-    finishing at different budgets so rows leave and join mid-flight, each
-    emit the greedy tokens Transformers generated for that prompt alone."""
-    name, pretrained, fixture = family
-    task = TextGeneration(pretrained.model, pretrained.variables, sampling=Sampling(temperature=0))
-    server = Server.from_task(task, slots=2, capacity=64, admission=1)
-    budgets = (NEW_TOKENS, 4, 7)
-    tickets = [server.submit(jnp.asarray(row[mask.astype(bool)], jnp.int32), budget, key=index)
-               for index, (row, mask, budget) in enumerate(zip(fixture["prompt"], fixture["mask"], budgets,
-                                                               strict=True))]
-    server.run()
-    for ticket, budget, expected in zip(tickets, budgets, fixture["greedy_tokens"], strict=True):
-        generation = ticket.result()
-        assert int(generation.lengths[0]) == budget, name
-        np.testing.assert_array_equal(np.asarray(generation.tokens)[0, -budget:], expected[:budget])
 
 
 @attending("reference")

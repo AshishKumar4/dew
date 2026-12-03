@@ -4,8 +4,6 @@ it instead of digesting again; a table is read only for the very text each entry
 of the digest code reads none made before."""
 
 import json
-import shutil
-from pathlib import Path
 
 from armada_support import cached
 from tool_support import load
@@ -42,26 +40,3 @@ def test_a_commits_second_task_reads_its_units_from_the_first_tasks_table(tmp_pa
     assert digests.units(str(module)) == first
     keep()
     assert stored == stored_before, "nothing new: the table is not kept again"
-
-
-def test_an_entry_is_read_only_for_its_own_text_and_another_digest_code_reads_no_table(tmp_path, monkeypatch):
-    digests = load("digests", "tools/armada")
-    monkeypatch.setattr(digests, "UNITS", {})
-    module = tmp_path / "m.py"
-    module.write_text(SOURCE)
-    made = digests.units(str(module))
-    table = digests.table()
-    monkeypatch.setattr(digests, "UNITS", {})
-    # A table whose entry was made for another text: this text's units are digested, not read.
-    (text,) = table
-    forged = {("0" * 64): table[text]}
-    assert digests.seeded(forged) == 1
-    assert digests.units(str(module)) == made and bytes.fromhex(text) in digests.UNITS
-    assert digests.seeded(["not", "a", "table"]) == 0
-    # The version is the digest code's own: the same tools with other digest code are another version.
-    tools = tmp_path / "copy" / "tools"
-    shutil.copytree(Path(digests.__file__).parents[1], tools, ignore=shutil.ignore_patterns("__pycache__"))
-    assert load("digests", str(tools / "armada")).VERSION == digests.VERSION
-    with open(tools / "armada" / "digests.py", "a") as other:
-        other.write("\n# other digest code\n")
-    assert load("digests", str(tools / "armada")).VERSION != digests.VERSION

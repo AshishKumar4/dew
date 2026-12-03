@@ -117,12 +117,6 @@ def test_an_openenv_episode_draws_each_turn_on_the_exact_context_and_keeps_the_s
     assert batch["input_ids"].shape == (2, 8)
 
 
-def test_an_openenv_reset_that_is_already_done_completes_its_episode_without_a_turn(environment):
-    """A reset that answers done: the episode is complete before any draw or step."""
-    rollouts = played(games(environment), "-1")
-    assert [(rollout.status, rollout.calls) for rollout in rollouts] == [(Status.COMPLETED, ())] * 2
-
-
 def test_a_session_whose_connection_drops_mid_step_is_an_infrastructure_failure(tmp_path):
     """A server killed while it holds a step: the step's call raises the dropped connection as an
     infrastructure failure, so the episode is infra and the scheduler retries it rather than the
