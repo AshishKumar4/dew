@@ -770,7 +770,7 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             # A product another rule takes, the bias added past it by its own (`precision.biased`).
             return out if bias is None else biased(out, bias)
 
-        def summed():
+        def summed(widened: Callable[[jax.Array, jax.Array], jax.Array], bias: jax.Array):
             # A bias wider than the output rounded once with the product, where no epilogue takes it: the
             # caller's fp32 sums of the operands as it gave them (`widened`), the bias added, rounded once.
             return biased(widened(*given), bias).astype(out_dtype)
@@ -797,7 +797,9 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         hook = (bias_hook(lhs, rhs, bias, out_dtype, precision, path, widened=widened is not None)
                 if plain and columns is None else None)
         if widened is not None and hook is None:
-            return summed()
+            if bias is None:
+                raise ValueError("a product rounded once with its bias is given one")
+            return summed(widened, bias)
         # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
         if columns is None and hook is None and (taken := recipe(rhs)) is not None:
             return added(taken)
