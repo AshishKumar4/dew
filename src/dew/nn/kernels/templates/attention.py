@@ -1202,13 +1202,21 @@ def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]
     batch, tokens, heads, _ = operand.shape
     positions = jnp.arange(tokens)[:, None]
 
-    def one(tile, row, head):
-        values = (_prologue_param(param, row, head) for param in params)
-        return mod(tile, positions, *values).astype(operand.dtype)
+    def applied(operand, *values):
+        sides = tuple(map(Side, values, (param.axes for param in params)))
 
-    # Mapped over the operand's own axes, its layout kept: no gather of its tiles nor transpose after.
-    heads_of = jax.vmap(one, in_axes=(1, None, 0), out_axes=1)
-    return jax.vmap(heads_of, in_axes=(0, 0, None))(operand, jnp.arange(batch), jnp.arange(heads))
+        def one(tile, row, head):
+            taken = (_prologue_param(side, row, head) for side in sides)
+            return mod(tile, positions, *taken).astype(tile.dtype)
+
+        # Mapped over the operand's own axes, its layout kept: no gather of its tiles nor transpose after.
+        heads_of = jax.vmap(one, in_axes=(1, None, 0), out_axes=1)
+        return jax.vmap(heads_of, in_axes=(0, 0, None))(operand, jnp.arange(batch), jnp.arange(heads))
+
+    # Its intermediates recomputed by a differentiating caller, none kept, as a model's own norm keeps none
+    # (`norms.normalized_in_fp32`): kept, a Qwen3-8B training step's peak passed its eager one's (M-NA-102).
+    return jax.checkpoint(applied, policy=jax.checkpoint_policies.nothing_saveable)(
+        operand, *(param.value for param in params))
 
 
 def key_prologue_taken(key: jax.Array, hooks: Hooks) -> tuple[jax.Array, Hooks]:
