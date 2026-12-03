@@ -406,31 +406,49 @@ def test_a_grouped_norms_layer_trains_with_its_rows_split_over_an_explicit_axis(
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("split", ["rows", "heads"])
-def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_the_unsplit_norm(split):
-    """The grouped norm (`norms.output_normed` of `OutputNorm.heads` two) of fp32 values an Explicit axis of
-    two splits, by their rows (two groups) or by their heads (one group, which the split cuts): bit for bit
-    the norm of the values unsplit, placed as they were. Integers, every sum of squares exact (train 1631's
-    re-review of 7873a5d2e3e: the group's reshape refused either split)."""
+@pytest.mark.parametrize("split", ["rows", "heads", "gate"])
+def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_unsplit_norm(split):
+    """The grouped norm (`norms.output_normed` over three groups of two heads) of fp32 values and their gate
+    an Explicit axis of two splits: by their rows, by their heads (three a device, the split cutting a group)
+    or by the gate's heads alone (the values whole, the gated rows split as the gate is): its output and the
+    gradients of the values, the gate and the weight on par (check 1) with the norm unsplit, the float64 norm
+    the truth, the output placed as the gated rows are (train 1631's re-review of 7873a5d2e3e and its confirm
+    of c9b347db13a: a group's reshape refused each split, the last where the values were whole)."""
     from dew.nn import norms
 
-    heads = 4 if split == "rows" else 2
-    rng = np.random.default_rng(15329)
-    out, gate = (jnp.asarray(rng.integers(-3, 4, size=(2, 8, heads, 64)), jnp.float32) for _ in range(2))
-    weight = jnp.asarray(rng.integers(1, 4, size=(heads, 64)), jnp.float32)
-    norm = norms.OutputNorm(1e-5, 'silu', gate_first=True, heads=2)
+    spec = jax.sharding.PartitionSpec
+    heads = spec(None, None, "x")
+    values, gate = {"rows": (spec("x"), spec("x")), "heads": (heads, heads), "gate": (spec(), heads)}[split]
     mesh = jax.make_mesh((2,), ("x",), axis_types=(jax.sharding.AxisType.Explicit,),
                          devices=jax.devices()[:2])
-    spec = jax.sharding.PartitionSpec("x") if split == "rows" else jax.sharding.PartitionSpec(None, None, "x")
+    norm = norms.OutputNorm(1e-5, 'silu', gate_first=True, heads=2)
 
-    def normed(out, gate):
-        return norms.output_normed(norm, out, gate, weight, jnp.float32, jnp.float32)
+    def draw(seed):
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 15329]))
+        out, z, cotangent = (jnp.asarray(rng.standard_normal((2, 8, 6, 64)), jnp.float32) for _ in range(3))
+        return out, z, jnp.asarray(rng.uniform(0.5, 2.0, (6, 64)), jnp.float32), cotangent
+
+    def normed(dtype):
+        return with_gradients(lambda out, z, weight: norms.output_normed(norm, out, z, weight, dtype, dtype))
+
+    split_fn = jax.jit(normed(jnp.float32))
+
+    def placed(out, z, weight, cotangent):
+        def put(array, where):
+            return jax.device_put(array, jax.sharding.NamedSharding(mesh, where))
+        return put(out, values), put(z, gate), weight, put(cotangent, gate)
+
+    def on_mesh(*inputs):
+        with jax.set_mesh(mesh):
+            return jax.device_get(split_fn(*placed(*inputs)))
 
     with jax.set_mesh(mesh):
-        placed = jax.sharding.NamedSharding(mesh, spec)
-        found = jax.jit(normed)(jax.device_put(out, placed), jax.device_put(gate, placed))
-        assert jax.typeof(found).sharding.spec == jax.typeof(jax.device_put(out, placed)).sharding.spec
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(jax.jit(normed)(out, gate)))
+        inputs = placed(*draw(0))
+        found = split_fn(*inputs)[0]
+        assert jax.typeof(found).sharding.spec == jax.typeof(inputs[1]).sharding.spec, jax.typeof(found)
+    assert_as_exact(on_mesh, jax.jit(normed(jnp.float32)), draw,
+                    f"a grouped norm of values split by their {split}", seeds=8,
+                    truth_fn=jax.jit(normed(jnp.float64)))
 
 
 def test_a_grouped_norms_weight_is_made_where_an_apply_makes_parameters():
