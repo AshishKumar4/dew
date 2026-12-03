@@ -393,3 +393,25 @@ def test_a_hooked_product_mapped_over_its_matrix_then_its_rows_runs_as_its_calls
         nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(0, None))(x, w)
         each = jnp.stack([jnp.stack([hooked(x[i], w[j]) for j in range(3)]) for i in range(2)])
     np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))
+
+
+@pytest.mark.parametrize("kernel", [None, "xla"])
+def test_a_declared_local_product_mapped_over_its_matrix_then_its_rows_runs_as_its_calls(kernel):
+    """A product with a declared local epilogue vmapped over its matrices inside (folded into a grouped
+    call) and its rows outside, each shared across the other map, any kernel named or none: each value its
+    unmapped call's (the grouped call mapped a call at a time, whose ragged dot JAX does not batch over one
+    operand alone)."""
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    draw = np.random.default_rng(67)
+    x = jnp.asarray(draw.integers(-3, 4, (2, 64, 64)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.bfloat16)
+
+    def hooked(x, w):
+        epilogue = Hook(ColumnLocal(lambda a: a + 1, rows_local=True))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
+        nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(0, None))(x, w)
+        each = jnp.stack([jnp.stack([hooked(x[i], w[j]) for j in range(3)]) for i in range(2)])
+    np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))

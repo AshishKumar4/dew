@@ -35,10 +35,10 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
     """`hook`'s sides as a launch folding `axis_size` calls of `rows_each` rows each into one takes them,
     where the hook may be called at the folded rows: none, or one its maker declares row- and column-local
     (`ColumnLocal(rows_local=True)`), which reads no extent and computes each row from that row alone (row
-    15226). A side of the call's rows folds its calls' rows together; one of no rows, unmapped, is shared.
-    None where the call cannot fold so: another hook (called only at each call's own signature, so the call
-    runs unfolded), a mapped side of no rows, a side of the groups', or one whose rows are not the call's (a
-    row of one, broadcast)."""
+    15226), each side of the call's own rows, folding its calls' rows together. None where the call cannot
+    fold so: another hook (called only at each call's own signature, so the call runs unfolded), a side of
+    no rows (a folded grouped launch would hand it back spread across a tile), of the groups', or whose rows
+    are not the call's (a row of one, broadcast)."""
     from .hooks import ColumnLocal
 
     if hook is None:
@@ -51,10 +51,7 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
         if 'groups' in axes:
             return None
         if 'rows' not in axes:
-            if mapped:
-                return None
-            folded.append(array)
-            continue
+            return None
         at = axes.index('rows')
         if array.shape[at + int(bool(mapped))] != rows_each:
             return None
@@ -82,8 +79,8 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
 
     in_axes = jax.tree.map(lambda batched: 0 if batched else None, tuple(in_batched))
     chosen = selection.forced(generation.Choice.GROUPED_MATMUL)
-    batchable = not named and (chosen in ('cutlass', 'xla')
-                               or (chosen == 'triton' and not xla_products.interpreted(interpret_on_cpu)))
+    native_triton = chosen == 'triton' and not xla_products.interpreted(interpret_on_cpu)
+    batchable = dense and not named and (chosen in ('cutlass', 'xla') or native_triton)
     if batchable:
         mapped = jax.vmap(dispatch_fn, in_axes=in_axes)(*args)
     elif chosen is not None or named or not dense:
