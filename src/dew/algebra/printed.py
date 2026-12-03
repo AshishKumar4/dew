@@ -319,7 +319,7 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
         for var, named in zip(equation.outvars, outputs, strict=True):
             printer.names[var] = named
         operands = tuple(printer.operand(atom) for atom in equation.invars)
-        keywords = tuple((key, _layout(printer, value) if key == "shape" else _parameter(value))
+        keywords = tuple((key, _layout(printer, value) if key in _EXTENTS else _parameter(value))
                          for key, value in equation.params.items())
         printer.lines.append(Binding(tuple(outputs), Call(Primitive(primitive), operands, keywords),
                                      unpack=primitive.multiple_results))
@@ -332,6 +332,11 @@ def _dews_logistic(equation: jcore.JaxprEqn) -> bool:
 
     return (equation.primitive is jcore.primitives.custom_jvp_call_p
             and recognize._read_as(equation) is lax.logistic_p)
+
+
+_EXTENTS = frozenset({"shape", "new_sizes"})
+"""The parameters a printed equation states extents in (a broadcast's shape, a reshape's sizes), each read
+from its declared inputs' shapes where they borrow them (`_layout`)."""
 
 
 def _layout(printer: _Printer, value) -> Operand:
