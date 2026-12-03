@@ -1186,7 +1186,7 @@ def test_the_tpu_ssd_chunk_contracts_a_write_before_its_decay():
     _, d_keys, *_ = jax.jit(ssd._chunk_backward)(value, x, x, a, jnp.zeros((16, 16), jnp.float32), x, d_next)
     # The leaving decay's three rounded factors at token 0 applied in the backward's order to the exact,
     # normal contraction `2^-4`: an independently formed, finite, nonzero reference.
-    *_, (f1, f2, f3), _, _ = ssd._chunk_weights(a)
+    *_, (f1, f2, f3), _, _ = ssd._chunk_weights(a, apart=0)
     expected = ((jnp.float32(2. ** -4) * f1[0]) * f2[0]) * f3[0]
     assert float(expected) > 0
     np.testing.assert_array_equal(d_keys[0, 8], expected)
