@@ -31,8 +31,7 @@ import numpy as np
 from jax import lax
 
 from dew.algebra import _generated
-from dew.nn import activations
-from dew.nn import precision
+from dew.nn import activations, precision
 
 
 def _compensated_sum_0(x1, x2, x3):
@@ -273,6 +272,18 @@ def _logistic_4(x1, x2, x3):
 
 
 def _logistic_5(x1, x2, x3):
+    v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v5 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v6 = activations.logistic(v5)
+    v7 = lax.neg_p.bind(v5)
+    v8 = activations.logistic(v7)
+    v9 = lax.mul_p.bind(v6, v8, out_dtype=None)
+    v10 = lax.mul_p.bind(v4, v9, out_dtype=None)
+    v11 = lax.convert_element_type_p.bind(v10, new_dtype=jnp.dtype('float16'), weak_type=False, sharding=None)
+    return (v11,)
+
+
+def _logistic_6(x1, x2, x3):
     v4 = lax.sub_p.bind(np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float64')), x3)
     v5 = lax.mul_p.bind(x3, v4, out_dtype=None)
     v6 = lax.mul_p.bind(x2, v5, out_dtype=None)
@@ -323,53 +334,6 @@ def _gelu_exact_0(x1, x2, x3):
 
 
 def _gelu_exact_1(x1, x2, x3):
-    v4 = lax.mul_p.bind(
-        x2, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v5 = lax.neg_p.bind(x1)
-    v6 = lax.mul_p.bind(
-        v5, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v7 = lax.erfc_p.bind(v6, accuracy=None)
-    p9 = _generated.multiplied_words(v4, v7)
-    v10 = lax.mul_p.bind(
-        x1, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v11 = lax.neg_p.bind(x2)
-    v12 = lax.mul_p.bind(
-        np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=jnp.dtype('float32')), v11, out_dtype=None)
-    v13 = lax.abs_p.bind(v6)
-    v14 = lax.min_p.bind(v13, np.array(float.fromhex('0x1.6000000000000p+3'), dtype=jnp.dtype('float32')))
-    v15 = lax.bitcast_convert_type_p.bind(v14, new_dtype=jnp.dtype('uint32'))
-    v16 = lax.and_p.bind(v15, np.array(4294963200, dtype=jnp.dtype('uint32')))
-    v17 = lax.bitcast_convert_type_p.bind(v16, new_dtype=jnp.dtype('float32'))
-    v18 = lax.mul_p.bind(v17, v17, out_dtype=None)
-    v19 = lax.neg_p.bind(v18)
-    v20 = lax.exp_p.bind(v19, accuracy=lax.AccuracyMode.HIGHEST)
-    p22 = _generated.added_words(v14, -(v17))
-    p24 = _generated.added_words(v14, v17)
-    v21 = p22[0]
-    v23 = p24[0]
-    v25 = lax.mul_p.bind(v21, v23, out_dtype=None)
-    v26 = lax.neg_p.bind(v25)
-    v27 = lax.polynomial_p.bind(
-        v26, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.5555560000000p-3'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.5555560000000p-5'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.1111120000000p-7'), dtype=jnp.dtype('float32')))
-    v28 = lax.mul_p.bind(v26, v27, out_dtype=None)
-    p30 = _generated.multiplied_words(v20, v28)
-    p32 = _generated.added_words(p30, (v20, jnp.zeros_like(v20)))
-    v31 = p32[0]
-    v33 = lax.mul_p.bind(v12, v31, out_dtype=None)
-    v34 = lax.mul_p.bind(
-        np.array(float.fromhex('-0x1.20dd760000000p+0'), dtype=jnp.dtype('float32')), v33, out_dtype=None)
-    p36 = _generated.multiplied_words(v10, v34)
-    p38 = _generated.added_words(p9, p36)
-    v37 = p38[0]
-    v39 = lax.copy_p.bind(v37)
-    return (v39,)
-
-
-def _gelu_exact_2(x1, x2, x3):
     v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v5 = lax.mul_p.bind(
         np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')), v4, out_dtype=None)
@@ -416,7 +380,7 @@ def _gelu_exact_2(x1, x2, x3):
     return (v35,)
 
 
-def _gelu_exact_3(x1, x2, x3):
+def _gelu_exact_2(x1, x2, x3):
     v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v5 = lax.mul_p.bind(
         np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')), v4, out_dtype=None)
@@ -462,7 +426,7 @@ def _gelu_exact_3(x1, x2, x3):
     return (v35,)
 
 
-def _gelu_exact_4(x1, x2, x3):
+def _gelu_exact_3(x1, x2, x3):
     v4 = lax.mul_p.bind(
         x2, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float64')), out_dtype=None)
     v5 = lax.neg_p.bind(x1)
@@ -667,19 +631,19 @@ _gelu_exact_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32',) * 3,)):
         _gelu_exact_0,
     ('accurate', 'sm90', (*('float32',) * 3,)):
-        _gelu_exact_1,
+        _gelu_exact_0,
     ('default', 'sm90', (*('bfloat16',) * 3,)):
-        _gelu_exact_2,
+        _gelu_exact_1,
     ('accurate', 'sm90', (*('bfloat16',) * 3,)):
-        _gelu_exact_2,
+        _gelu_exact_1,
     ('default', 'sm90', (*('float16',) * 3,)):
-        _gelu_exact_3,
+        _gelu_exact_2,
     ('accurate', 'sm90', (*('float16',) * 3,)):
-        _gelu_exact_3,
+        _gelu_exact_2,
     ('default', 'sm90', (*('float64',) * 3,)):
-        _gelu_exact_4,
+        _gelu_exact_3,
     ('accurate', 'sm90', (*('float64',) * 3,)):
-        _gelu_exact_4,
+        _gelu_exact_3,
 }, shaped=False)
 
 
@@ -725,11 +689,11 @@ _logistic_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float16',) * 3,)):
         _logistic_4,
     ('accurate', 'sm90', (*('float16',) * 3,)):
-        _logistic_4,
+        _logistic_5,
     ('default', 'sm90', (*('float64',) * 3,)):
-        _logistic_5,
+        _logistic_6,
     ('accurate', 'sm90', (*('float64',) * 3,)):
-        _logistic_5,
+        _logistic_6,
 }, shaped=False)
 
 
