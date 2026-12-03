@@ -771,6 +771,14 @@ def grouped_finished(norm: OutputNorm, out, totals, z, weight, dtype, work):
     return _grouped(norm, out, totals, z, weight, dtype)
 
 
+def _cuts_groups(x, axis: int, groups: int) -> bool:
+    """Whether an Explicit axis splits `x`'s heads (its dimension `axis`) at other than a boundary of its
+    `groups`: a split the groups' reshape cannot place from its operand."""
+    placed = explicit_spec(x)
+    return placed is not None and groups % math.prod(placed.mesh.shape[name]
+                                                     for name in mesh_axes(placed.spec[axis])) != 0
+
+
 def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
     """`norm` over each group of `norm.heads` heads of `out` `[..., Hv, Dv]` in XLA (`MambaRMSNormGated`'s
     groups), its statistics the group's values' (`rms_statistics`) or, given each head's squares' `totals`
@@ -779,18 +787,18 @@ def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
     if heads % norm.heads:
         raise ValueError(f"a norm over groups of {norm.heads} heads takes a multiple of them, not {heads}")
     groups = heads // norm.heads
-    placed, like = explicit_spec(out), out
-    # An Explicit split of the heads that cuts a group: the heads whole while their groups are formed,
-    # placed back after.
-    cut = placed is not None and groups % math.prod(placed.mesh.shape[axis] for axis in
-                                                    mesh_axes(placed.spec[-2]))
-    if cut:
-        out, z = whole_along(out, out.ndim - 2), whole_along(z, z.ndim - 2)
-        totals = None if totals is None else whole_along(totals, totals.ndim - 1)
     wide = at_least_fp32(out.dtype)
     activate = GATE_ACTIVATIONS[norm.activation]
     gate = z.astype(wide)
-    rows = gated_rows(norm, out.astype(wide), gate, activate=activate)
+    rows = like = gated_rows(norm, out.astype(wide), gate, activate=activate)
+    # The statistic's input (the gated rows, which a split output or gate splits, or the totals) split over
+    # its heads by an Explicit axis that cuts a group: its heads whole while their groups are formed, the
+    # result placed back as the gated rows were.
+    cut = _cuts_groups(rows if totals is None else totals, -2 if totals is None else -1, groups)
+    if cut and totals is None:
+        rows = whole_along(rows, rows.ndim - 2)
+    elif cut:
+        totals = whole_along(totals, totals.ndim - 1)
     if totals is None:
         # The heads split into their groups, then a group's values joined: two reshapes, each of which an
         # Explicit mesh places from its operand, where one splitting and joining at once it refuses.
