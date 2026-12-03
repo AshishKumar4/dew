@@ -103,12 +103,12 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
         mapped = jax.vmap(dispatch_fn, in_axes=in_axes)(*args)
     elif chosen is not None:
         leaves, structure = jax.tree.flatten(args)
-        flags = jax.tree.leaves(tuple(in_batched))
-        mapped_leaves = [leaf for leaf, flag in zip(leaves, flags, strict=True) if flag]
+        mapped_along = jax.tree.leaves(tuple(in_batched))
+        mapped_leaves = [leaf for leaf, mapped in zip(leaves, mapped_along, strict=True) if mapped]
 
         def one(sliced):
             taken = iter(sliced)
-            each = [next(taken) if flag else leaf for leaf, flag in zip(leaves, flags, strict=True)]
+            each = [next(taken) if mapped else leaf for leaf, mapped in zip(leaves, mapped_along, strict=True)]
             return dispatch_fn(*jax.tree.unflatten(structure, each))
 
         mapped = jax.lax.map(one, mapped_leaves)
