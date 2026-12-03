@@ -445,7 +445,8 @@ class _Walk:
         state = (jnp.int32(0), ahead, carried, jnp.int32(0), jnp.int32((stages - lead) % stages), first)
         # The steps whose wait leaves every later group in flight, the last of them stopping one short where
         # a boundary awaits the next step's slots at the next step's count.
-        steady = self.trips - (stages - 1 - lead) - (self.prefetch is not None)
+        short = stages - 1 - lead + (self.prefetch is not None)
+        steady = self.trips - short
         in_flight = max(0, stages - 1 - lead) * copies
         if self.copier.empty_commits and isinstance(self.trips, int) and self.rotates:
             # Every step's wait the same: the later stages' groups always committed, empty past the last.
@@ -453,17 +454,17 @@ class _Walk:
         elif self.copier.empty_commits:
             state = lax.fori_loop(0, self.trips, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
-        elif isinstance(self.trips, int):
-            steady = max(0, steady)
+        elif isinstance(trips := self.trips, int):
+            steady = max(0, trips - short)
             if self.rotates:
                 state = self.rotations(body, state, steady, wait=in_flight)
             else:
                 state = lax.fori_loop(0, steady, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
             # A wait's count an immediate: the drain unrolled, each step's fewer, rotated or not.
-            for index in range(steady, self.trips):
-                state = self.step(body, jnp.int32(index), state, wait=(self.trips - 1 - index) * copies,
-                                  next_wait=max(0, self.trips - 2 - index) * copies)
+            for index in range(steady, trips):
+                state = self.step(body, jnp.int32(index), state, wait=(trips - 1 - index) * copies,
+                                  next_wait=max(0, trips - 2 - index) * copies)
         else:
             steady = jnp.maximum(steady, 0)
             state = lax.fori_loop(0, steady, functools.partial(self.step, body, wait=in_flight,
