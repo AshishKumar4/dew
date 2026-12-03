@@ -485,6 +485,7 @@ def _reverse_held(call: Call, bv: int, *, gates: bool, skips: bool = False) -> H
         + held_tile(_reverse_values(call, gates=gates), chunk, bv)
         + _reverse_products(call, bv),
         [f32(chunk, bv)] * (2 + gates + skips + _coarse_reads(call))
+        + held_tile(given, call.block, chunk) * _coarse_reads(call)
         + [f32(call.block, bv)] * _reverse_sums(call)))
 
 
@@ -526,28 +527,31 @@ def _coarse_reads(call: Call) -> bool:
 
 
 def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
-    """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]` against the
-    decayed output gradient `[C, V]`) as two summed in one accumulator's precision: a coarse leading term on
-    one fixed-point grid a value column, aligned to its largest finite term over the chunk, and the exact
-    remainder in its parts. The coarse term's products with the 16-bit queries sum exactly in fp32 where
-    `query_bits + fraction_bits + 1 + carries + query_spread <= 24` (its terms within `fraction_bits`
-    binades of the column's largest, the depth's `carries`). A column whose largest term times the largest
-    query, summed over the depth, could pass fp32's range takes no coarse term, nor does a nonfinite term:
-    its reads are the remainder's whole, the product as the walk took it unsplit, so no partial sum the
-    split forms overflows where the whole's does not."""
-    if name != "reads":
+    """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]`, a 16-bit
+    tile in shared memory, against the decayed output gradient `[C, V]`) with a coarse leading term: one
+    fixed-point grid a value column, aligned to its largest finite term over the chunk, whose products with
+    the queries sum exactly in fp32 where `query_bits + fraction_bits + 1 + carries + query_spread <= 24`
+    (its terms within `fraction_bits` binades of the column's largest, the depth's `carries`). The remainder
+    takes its parts' products as the walk's (`Family.apart`, smallest first), the coarse product issued into
+    its leading part's accumulator before that part's own, so the coarse sum and the leading part's cancel
+    before the smaller parts' sums meet them. A column whose largest read times the largest query, summed
+    over the depth, could pass fp32's range takes no coarse term, nor does a nonfinite read: its reads are
+    the remainder's whole, the walk's own product, so no partial sum overflows where the whole's does not."""
+    family, interpret = issue.call.family, issue.call.interpret
+    if name != "reads" or not isinstance(lhs, Parts) or len(lhs.refs) != 1:
         return issue(name, lhs, rhs)
     limits = jnp.finfo(jnp.float32)
     significand, query_bits = limits.nmant + 1, jnp.finfo(jnp.bfloat16).nmant + 1
     carries = (rhs.shape[0] - 1).bit_length()
     fraction_bits = min(query_bits - 1, (significand - query_bits - carries) // 2)
+    top = 2 * limits.maxexp - 1
     words, _, biased, _ = float_bits.raw_fields(rhs)
-    nonfinite = biased == jnp.uint32(2 * limits.maxexp - 1)
+    nonfinite = biased == jnp.uint32(top)
     largest = jnp.max(jnp.where(nonfinite, jnp.uint32(0), biased), axis=0).astype(jnp.int32)
-    _, _, query_biased, _ = float_bits.raw_fields(lhs)
-    query_nonfinite = query_biased == query_biased.dtype.type(2 * limits.maxexp - 1)
-    queries = jnp.max(jnp.where(query_nonfinite, 0, query_biased.astype(jnp.int32)))
-    # |sum| < 2^(carries + e_q + e_r + 2), the unbiased exponents of the largest query and read: below 2^128.
+    _, _, query_biased, _ = float_bits.raw_fields(lhs.value())
+    queries = jnp.max(query_biased.astype(jnp.int32))
+    # |sum| < 2^(carries + e_q + e_r + 2), of the largest query's and read's unbiased exponents: past 2^127
+    # no coarse term, a nonfinite query's top exponent past it too.
     ranged = largest + queries + carries + 2 <= 3 * (limits.maxexp - 1)
     distance = largest - biased.astype(jnp.int32)
     # Each word's bits below its column's grid cleared: a term past `fraction_bits` binades under the
@@ -556,7 +560,18 @@ def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
     grid = jax.lax.bitcast_convert_type(words & (jnp.uint32(0xFFFFFFFF) << cut), jnp.float32)
     coarse = jnp.where((distance <= fraction_bits) & ~nonfinite & ranged, grid, 0.0)
     remainder = jnp.where(nonfinite, rhs, rhs - coarse)
-    return issue(name, lhs, remainder) + issue("coarse_reads", lhs, coarse.astype(jnp.bfloat16))
+    left = lhs.refs
+    (grid_part,) = issue._operand(coarse.astype(jnp.bfloat16), "coarse_reads", lhs)
+    right = issue._operand(remainder, name, lhs)
+    shape = (lhs.shape[0], rhs.shape[1])
+    terms = product.terms(len(left), len(right))
+
+    def term(i: int, j: int, acc):
+        if (i, j) == terms[-1]:
+            acc = family.products(acc, left[i], grid_part)
+        return family.products(acc, left[i], right[j])
+
+    return functools.reduce(jnp.add, (family.summed(shape, functools.partial(term, i, j)) for i, j in terms))
 
 
 def _reverse_products(call: Call, bv: int) -> list:
@@ -748,7 +763,9 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, v, beta, call: C
                                     "reads": chunked if len(chunked) > 1 else (*chunked, second)})
             issue: algebra.Issue = issuer
             if _coarse_reads(call):
-                issuer.buffers["coarse_reads"] = chunked[:1]
+                # The coarse term staged beside the remainder's parts, both read by one accumulator's
+                # products: the tile the reads' parts leave free where they take the chunk's own three.
+                issuer.buffers["coarse_reads"] = (second,)
                 issue = functools.partial(_coarse_read_issue, issuer)
             return functools.partial(_reverse_step, lands, issue, walked + role * bv, pl.ds(role * bv, bv))
 
