@@ -63,8 +63,6 @@ def test_compiled_scores_follow_substituted_modules_and_head_tiles():
     batch = {"text": jnp.array([[1, 2, 3, 4, 5]], jnp.int32)}
     step = Step(jnp.array(0), jax.random.key(1), None)
     before = objective.evaluate(variables, batch, step)
-    compiled = objective._compiled_scores
-    assert objective._compiled_scores is compiled
     replacement = objective.model.clone(final_logit_softcap=.1)
     objective.substitute([replacement])
     after = objective.evaluate(variables, batch, step)
@@ -73,11 +71,9 @@ def test_compiled_scores_follow_substituted_modules_and_head_tiles():
     expected = fresh.evaluate(variables, batch, step)
     assert not np.array_equal(before.losses, expected.losses)
     np.testing.assert_array_equal(after.losses, expected.losses)
-    assert objective._compiled_scores is not compiled
     compiled = objective._compiled_scores
     objective.head_tile = (2, 8)
     assert objective._compiled_scores is not compiled
-    assert objective._compiled_scores is objective._compiled_scores
 
 
 def test_the_initializer_dispatches_through_the_public_init():

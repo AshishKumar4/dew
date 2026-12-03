@@ -129,16 +129,18 @@ def _formed(operands: Chunk, hooks, target) -> Chunk:
     return dataclasses.replace(operands, log_decay=target)
 
 
-def _aligned(operands: Chunk, hooks, normal: Callable) -> Chunk:
-    """Every token's key within 1e-3 of one unit vector a row and head, the write gate near one: 0.999,
-    or its logit where the gates form it through a sigmoid; a write the hooks take as one stays so."""
-    base = np.asarray(operands.key, np.float64)[:, :1]
-    keys = hosted(unit(base + 1e-3 * normal(operands.key.shape)))
+def _aligned_key(key: np.ndarray, normal: Callable) -> np.ndarray:
+    """Every token's key within 1e-3 of the first token's fp32-rounded unit vector, on the host."""
+    base = np.asarray(key, np.float64).astype(np.float32).astype(np.float64)[:, :1]
+    return unit(base + 1e-3 * normal(key.shape))
+
+
+def _aligned(operands: Chunk, hooks) -> Chunk:
+    """The write gate near one: 0.999, or its logit where the gates form it through a sigmoid; a write the
+    hooks take as one stays so. Keys are aligned on the host in `draw` (`_aligned_key`) before `hosted`."""
     near_one = np.log(0.999 / 0.001) if hooks.gates is not None else 0.999
     beta = None if operands.beta is None else jnp.full_like(operands.beta, near_one)
-    return dataclasses.replace(operands, key=keys, beta=beta)
-
-
+    return dataclasses.replace(operands, beta=beta)
 def _reset(operands: Chunk) -> Chunk:
     """Documents starting on every chunk's first token and on every chunk's last token."""
     starts = _reset_starts(operands.value.shape[1])
@@ -195,7 +197,7 @@ REGIMES = {
     'decays near one': (lambda o, h, rng, normal: _decayed(o, h, -1e-4, 5e-5, rng), None),
     'decays near zero': (lambda o, h, rng, normal: _decayed(o, h, -30.0, 5.0, rng), NEAR_ZERO),
     'the decay bound': (lambda o, h, rng, normal: _decayed(o, h, -5.0, 0.0, rng), None),
-    'aligned keys': (lambda o, h, rng, normal: _aligned(o, h, normal), None),
+    'aligned keys': (lambda o, h, rng, normal: _aligned(o, h), None),
     'resets on chunk edges': (lambda o, h, rng, normal: _reset(o), None),
     'saturated gates': (lambda o, h, rng, normal: _saturated(o, h, rng), None),
     'spread gates': (lambda o, h, rng, normal: _spread(o, h, rng), None),
@@ -387,10 +389,12 @@ def stressed(hooks, regime: str, seed: int, *, value_heads: int = VALUE_HEADS,
     dimension no steeper than the regime's floor (`FLOORS`): its normals `normal(shape)`'s where given (a
     recorded site's, the same on every host, `recorded_inputs.normals`), else NumPy's."""
     transform, length = REGIMES[regime]
-    (operands,) = draw(hooks, packed=False, seed=seed, value_heads=value_heads, normal=normal,
-                       **({} if length is None else {'length': length}))
     rng = np.random.default_rng([seed, 99])
-    operands = transform(operands, hooks, rng, normal or rng.standard_normal)
+    align_normal = normal or rng.standard_normal
+    align = (lambda key: _aligned_key(key, align_normal)) if regime == 'aligned keys' else None
+    (operands,) = draw(hooks, packed=False, seed=seed, value_heads=value_heads, normal=normal,
+                       align_key=align, **({} if length is None else {'length': length}))
+    operands = transform(operands, hooks, rng, align_normal)
     if hooks.decay == 'vector':
         operands = dataclasses.replace(operands, log_decay=jnp.maximum(operands.log_decay, floor(regime)))
     return (operands,)

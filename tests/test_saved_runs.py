@@ -112,9 +112,9 @@ def test_every_task_a_registered_objective_saves_its_runs_as_is_a_recorded_kinds
     """Every kind the corpus's writer saves (`SAVED_KINDS`) has a run a main recorded (`SAVED`), and every
     task a registered objective saves its runs as (`dew.registry.objectives`' `saved_task`) is the task of
     one of them, so a run of it a main saved loads back and answers
-    (`test_a_run_an_earlier_main_saved_loads_and_answers`); a masked-diffusion run's task had no kind, and
-    a kind the writer saves with no recording would pass a gate that read the writer's list (train 669's
-    review, row 4674)."""
+    (`test_an_earlier_mains_run_reads_back_answers_and_exports_alike`); a masked-diffusion run's task had no
+    kind, and a kind the writer saves with no recording would pass a gate that read the writer's list (train
+    669's review, row 4674)."""
     def built(kind: str):
         # Each kind's run built in a directory of its own, as the corpus's writer builds it.
         (tmp_path / kind).mkdir()
@@ -125,21 +125,6 @@ def test_every_task_a_registered_objective_saves_its_runs_as_is_a_recorded_kinds
     declared = {objectives[name].saved_task for name in objectives} - {None}
     saved = {objectives[built(kind).objective.name].saved_task for kind in SAVED_KINDS}
     assert declared <= saved, sorted(task.__name__ for task in declared - saved)
-
-
-@pytest.mark.parametrize(("recorded", "kind"), SAVED, ids=IDS)
-def test_a_saved_run_names_no_owner_time_or_place_of_the_machine_that_wrote_it(recorded, kind):
-    """Each archive of the corpus names nothing of its writer's machine, which the fetched store
-    publishes: its members hold no owner, user or group, and one time, and no file of it names an
-    absolute directory, a scratch directory, a checkout or a home (`saved_runs_reference.anonymous`)."""
-    with archived(recorded, kind) as packed:
-        members = packed.getmembers()
-        assert {(member.uid, member.gid, member.uname, member.gname, member.mtime) for member in members} == {
-            (0, 0, "", "", 0)}
-        for member in members:
-            if member.isfile():
-                found = packed.extractfile(member)
-                assert found is not None and not ABSOLUTE.search(found.read()), member.name
 
 
 INPUTS = "inputs"
@@ -215,15 +200,6 @@ def extracted(tmp_path: Path, recorded: str, kind: str) -> Path:
     return tmp_path / "runs" / kind
 
 
-@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+?(?=-(?:None|another)-|$)")
-@pytest.mark.parametrize(("recorded", "kind"), SAVED, ids=IDS)
-def test_a_run_an_earlier_main_saved_trained_to_finite_losses(tmp_path, recorded, kind):
-    """Each run of the corpus logged finite losses and gradient norms at every step it logged them
-    (`saved_run_kinds.trained_finite`): a run trained to NaN is no reference, and every later main's reads
-    of it would compare NaN to NaN."""
-    trained_finite(extracted(tmp_path, recorded, kind))
-
-
 def test_a_run_that_logged_a_loss_not_finite_is_refused_as_a_reference(tmp_path):
     """`trained_finite` refuses a run whose logged loss or gradient norm is NaN or infinite, at any step,
     and one that logged none, which no reference can be; a run of finite ones reads back its steps'."""
@@ -238,103 +214,6 @@ def test_a_run_that_logged_a_loss_not_finite_is_refused_as_a_reference(tmp_path)
     with LocalTracker(tmp_path / "finite" / "tracking") as tracker:
         tracker.log({"train/loss": 1.4, "train/grad_norm": 0.45, "train/accuracy": 0.3}, 1)
     assert trained_finite(tmp_path / "finite") == {1: {"train/loss": 1.4, "train/grad_norm": 0.45}}
-
-
-@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+?(?=-(?:None|another)-|$)")
-@pytest.mark.parametrize(("recorded", "kind"), SAVED, ids=IDS)
-def test_a_run_an_earlier_main_saved_loads_and_answers(tmp_path, monkeypatch, recorded, kind):
-    """A kind's run saved at an earlier main rebuilds from its record, in the compute it recorded, and,
-    where its objective declared a saved task then and the run recorded that declaration, pins its last
-    checkpoint and loads as that task, which answers a request. A run whose objective declared none at its
-    main recorded none (the corpus's JEPA runs, saved before a JEPA encoder had a release: row 4313,
-    `dew.inference.models.SavedModel`), so pinning it is refused; resuming it saves a step that declares
-    one (`test_a_run_an_earlier_main_saved_resumes_from_its_checkpoint`)."""
-    run = extracted(tmp_path, recorded, kind)
-    monkeypatch.chdir(checkout_of(tmp_path, recorded))
-    recorded_run = RunConfig.load(str(run))
-    seen = evidence(recorded, kind)
-    task = objectives[recorded_run.objective.name].saved_task
-    with Checkpoints(str(run)) as checkpoints:
-        last = checkpoints.latest
-        declared = checkpoints.artifact(last) is not None
-    if seen is not None:
-        assert recorded_run.compute_dtype() == seen["compute"]
-    if declared:
-        saved = SavedRun.pinned(str(run))
-        assert saved.step == last
-        loaded = task.from_run(str(run))
-        # The task loaded computes in the dtype its run did, as its model and numerics state it.
-        assert computes_in(loaded) == recorded_run.compute_dtype()
-        answered(loaded)
-    else:
-        with pytest.raises(ValueError):
-            SavedRun.pinned(str(run))
-
-
-@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+?(?=-(?:None|another)-|$)")
-@pytest.mark.parametrize(("recorded", "kind"), SAVED, ids=IDS)
-def test_a_run_an_earlier_main_saved_exports_and_loads_back_answering_as_its_run(tmp_path, recorded, kind):
-    """A kind's run saved at an earlier main, exported by `dew export` where its checkpoint declared its task,
-    loads back through `dew.pipeline` as the task its run loads (`from_run`) and answers one request as that
-    task does, leaf for leaf (MF01). A run that declared none (the corpus's JEPA runs, saved before a JEPA
-    encoder had a release) is refused by the export, as `SavedRun.pinned` refuses it."""
-    from option_witness import answered_alike, answers
-
-    from dew._cli.main import main
-    from dew.inference.loading import pipeline
-
-    run = extracted(tmp_path, recorded, kind)
-    task = objectives[RunConfig.load(str(run)).objective.name].saved_task
-    with Checkpoints(str(run)) as checkpoints:
-        declared = checkpoints.artifact(checkpoints.latest) is not None
-    release = tmp_path / "release"
-    if not declared:
-        with pytest.raises(ValueError):
-            main(["export", str(run), str(release)])
-        return
-    assert main(["export", str(run), str(release)]) == 0
-    assert answered_alike(answers(pipeline(str(release))), answers(task.from_run(str(run))))
-
-
-@attending("xla")
-@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+?(?=-(?:None|another)-|$)")
-@pytest.mark.parametrize(("recorded", "kind"), SAVED, ids=IDS)
-@pytest.mark.parametrize("data_resume", ["exact", "relaxed"])
-def test_an_earlier_mains_run_resumes_its_state_and_its_data_by_its_mode(
-        tmp_path, monkeypatch, recorded, kind, data_resume):
-    """A kind's run saved at an earlier main resumes from its last checkpoint where this Dew reads its
-    checkpoint's format (`resumed_by_its_format`): relaxed (the default) whatever data plan wrote its
-    position, its data started again where this Dew reads none of it, and exactly only where it reads its
-    plan, refused before it trains a step otherwise."""
-    run = extracted(tmp_path, recorded, kind)
-    recorded_run = RunConfig.load(str(run))
-    with Checkpoints(str(run)) as checkpoints:
-        last = checkpoints.latest
-    here = SAVED_KINDS[kind](tmp_path, drawn=False)
-    # A source the repo holds is recorded by its path in the repo (a decision run's backbone), read from
-    # the checkout's root as the run that wrote it read it.
-    monkeypatch.chdir(checkout_of(tmp_path, recorded))
-    # A run counted in examples reads on to its bound; one counted in steps, one step more.
-    clocked = recorded_run.trainer.examples is not None
-    steps = {} if clocked else {"steps": last + 1}
-    trainer = dataclasses.replace(recorded_run.trainer, checkpoint_dir=str(tmp_path / "runs"), stop=None,
-                                  resume="require", compilation_cache_dir=None, multi_host=False,
-                                  data_resume=data_resume, **steps)
-    sources = {"data": here.data, "validation": here.validation}
-    if refused_by_its_plan(run, lambda: dataclasses.replace(
-            recorded_run, trainer=trainer, **sources).prepare().train(kind), exact=data_resume == "exact"):
-        stepped = [step for step, _ in LocalTracker(run / "tracking").scalars()]
-        assert max(stepped) <= last
-        return
-    prepared = dataclasses.replace(recorded_run, trainer=trainer, **sources).prepare()
-    trained = []
-    if not resumed_by_its_format(run, prepared.objective, lambda: trained.append(prepared.train(kind))):
-        return
-    records = [json.loads(line) for line in (run / "tracking" / "records.jsonl").read_text().splitlines()]
-    started = [row["value"] for row in records if row["type"] == "FitStarted"][-1]
-    assert (started["start_step"], started["resumed_from"] is not None) == (last, True)
-    if data_resume == "relaxed":
-        holds_its_tokenizer_from_its_next_save(tmp_path, monkeypatch, run, prepared.objective)
 
 
 def holds_its_tokenizer_from_its_next_save(tmp_path: Path, monkeypatch, run: Path, objective) -> None:
@@ -378,61 +257,148 @@ def rebuilt(tmp_path: Path, monkeypatch, recorded: str, kind: str, **stated) -> 
     return run, last, dataclasses.replace(here, trainer=trainer, **sourced, **stated)
 
 
-@attending("xla")
-@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+?(?=-(?:None|another)-|$)")
+@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+")
 @pytest.mark.parametrize(("recorded", "kind"), SAVED, ids=IDS)
-def test_a_run_an_earlier_main_saved_resumes_when_its_command_runs_again(tmp_path, monkeypatch, recorded,
-                                                                         kind):
-    """A kind's run saved at an earlier main resumes from its last checkpoint when the run that made it is
-    built again from its command (`rebuilt`): every field it leaves for its build to resolve takes the
-    saved run's value (`RunConfig.BUILT`: a decision run's option text, its rows' writing, row 3848, and
-    its source's storage), so the resume compares alike and fits the one step past its checkpoint. A run
-    whose checkpoint is of an older format than the one before the current is refused instead
-    (`resumed_by_its_format`); one whose data plan version this Dew reads none of resumes relaxed, the
-    default, its data started again."""
-    run, last, built = rebuilt(tmp_path, monkeypatch, recorded, kind)
-    resumes_one_step(run, last, built, kind)
+def test_an_earlier_mains_run_reads_back_answers_and_exports_alike(tmp_path, monkeypatch, recorded, kind):
+    """A kind's run saved at an earlier main reads back as a user's process reads it:
+    - its archive names nothing of its writer's machine, which the fetched store publishes: its members hold
+      no owner, user or group, and one time, and no file of it names an absolute directory, a scratch
+      directory, a checkout or a home (`saved_runs_reference.anonymous`);
+    - it logged finite losses and gradient norms at every step it logged them (`trained_finite`): a run
+      trained to NaN is no reference, and every later main's reads of it would compare NaN to NaN;
+    - it rebuilds from its record, in the compute it recorded, and where its objective declared a saved task
+      then and the run recorded that declaration, pins its last checkpoint and loads as that task, computing
+      in its run's dtype, which answers a request; `dew export` writes a release that loads back through
+      `dew.pipeline` and answers that request as the task its run loads, leaf for leaf (MF01);
+    - a run whose objective declared none at its main recorded none (the corpus's JEPA runs, saved before a
+      JEPA encoder had a release: row 4313, `dew.inference.models.SavedModel`): pinning it and exporting it
+      are refused."""
+    from option_witness import answered_alike, answers
+
+    from dew._cli.main import main
+    from dew.inference.loading import pipeline
+
+    with archived(recorded, kind) as packed:
+        members = packed.getmembers()
+        assert {(member.uid, member.gid, member.uname, member.gname, member.mtime) for member in members} == {
+            (0, 0, "", "", 0)}
+        for member in members:
+            if member.isfile():
+                found = packed.extractfile(member)
+                assert found is not None and not ABSOLUTE.search(found.read()), member.name
+    run = extracted(tmp_path, recorded, kind)
+    trained_finite(run)
+    monkeypatch.chdir(checkout_of(tmp_path, recorded))
+    recorded_run = RunConfig.load(str(run))
+    seen = evidence(recorded, kind)
+    task = objectives[recorded_run.objective.name].saved_task
+    with Checkpoints(str(run)) as checkpoints:
+        last = checkpoints.latest
+        declared = checkpoints.artifact(last) is not None
+    if seen is not None:
+        assert recorded_run.compute_dtype() == seen["compute"]
+    release = tmp_path / "release"
+    if not declared:
+        with pytest.raises(ValueError):
+            SavedRun.pinned(str(run))
+        with pytest.raises(ValueError):
+            main(["export", str(run), str(release)])
+        return
+    assert SavedRun.pinned(str(run)).step == last
+    loaded = task.from_run(str(run))
+    # The task loaded computes in the dtype its run did, as its model and numerics state it.
+    assert computes_in(loaded) == recorded_run.compute_dtype()
+    answered(loaded)
+    assert main(["export", str(run), str(release)]) == 0
+    assert answered_alike(answers(pipeline(str(release))), answers(loaded))
 
 
 # The name `train` is given and the data's form are apart from each other and from the main that saved the
 # run: each main's run resumes through both forms, one under its trainer's name and one under another's.
+PYTHON_FORMS = ((None, "chain"), ("another", "loader"))
+
+
 @attending("xla")
-@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+?(?=-(?:None|another)-|$)")
-@pytest.mark.parametrize(("named", "given"), [(None, "chain"), ("another", "loader")])
+@pytest.mark.shared_setup("saved_run", by=r"[0-9a-f]{12}-[a-z0-9-]+")
 @pytest.mark.parametrize(("recorded", "kind"), SAVED, ids=IDS)
-def test_a_run_an_earlier_main_saved_resumes_through_its_python_train(tmp_path, monkeypatch, recorded, kind,
-                                                                      named, given):
-    """A kind's run saved at an earlier main resumes from its last checkpoint as a Python experiment trains
-    it: its objective built, then handed to `RunConfig.train` with its data, the chain it states uncompiled
-    as the examples hand it (`run.data`), or the loader its build compiled (`given`), the run naming no data
-    plan version, as one written in Python does. The train resolves it itself, the saved run's (`resumed`,
-    which `readied` asks whatever it is handed), so the resume
-    compares alike and fits the one step past its checkpoint, and the record it writes names the version
-    the saved run states (train 589's review: a run trained so read by this Dew's version and recorded
-    none, so a saved run's resume was refused; train 627's: the chain's path was not the one proven). The
-    run it resumes is the one `train` is given the name of, whatever its trainer names, none or another
-    (`named`). A run whose checkpoint is of an older format than the one before the current is refused
-    instead (`resumed_by_its_format`)."""
-    run, last, built = rebuilt(tmp_path, monkeypatch, recorded, kind)
-    stated = RunConfig.load(str(run)).data_plan_version
+def test_an_earlier_mains_run_resumes_one_step_by_every_way(tmp_path, monkeypatch, recorded, kind):
+    """A kind's run saved at an earlier main resumes from its last checkpoint for one step more, each way on a
+    copy of its own, where this Dew reads its checkpoint's format (`resumed_by_its_format`, refused before a
+    step otherwise: a whole state as one item, or a decision backbone's projections packed):
+    - when its command runs again (`rebuilt`): every field it leaves for its build to resolve takes the saved
+      run's value (`RunConfig.BUILT`: a decision run's option text, its rows' writing, row 3848, and its
+      source's storage), so the resume compares alike; a data plan version this Dew reads none of resumes
+      relaxed, the default, its data started again;
+    - as a Python experiment trains it (`RunConfig.train`), its objective built and handed in with the chain
+      its examples state uncompiled or the loader its build compiled, under its trainer's name or another's
+      (`PYTHON_FORMS`), the run naming no data plan version: the train resolves the saved run's (`resumed`),
+      so the record it writes names the version the saved run states, or this Dew's where it reads none of
+      it (train 589's review; train 627's: the chain's path was not the one proven);
+    - by its data resume mode: relaxed (the default) whatever data plan wrote its position, its data
+      started again where this Dew reads none of it, and exactly only where it reads its plan, refused
+      before it trains a step otherwise; resumed relaxed, it holds the Hugging Face tokenizer its next save
+      records and loads as its task from that copy with this host's cache fresh."""
+    stated = RunConfig.load(str(extracted(tmp_path / "record", recorded, kind))).data_plan_version
+    run, last, built = rebuilt(tmp_path / "command", monkeypatch, recorded, kind)
+    resumes_one_step(run, last, built, kind)
+    for named, given in PYTHON_FORMS:
+        run, last, built = rebuilt(tmp_path / f"python-{given}", monkeypatch, recorded, kind)
 
-    def train() -> None:
-        prepared = built.prepare()
-        python = dataclasses.replace(prepared.run, data_plan_version=None,
-                                     trainer=dataclasses.replace(prepared.run.trainer, name=named))
-        data, validation = ((built.chain(), built.validation) if given == "chain"
-                            else (prepared.dataset, prepared.validation))
-        python.train(prepared.objective, data, name=kind, metrics=prepared.metrics, rollout=prepared.rollout,
-                     summary=prepared.summary, validation=validation, after=prepared.after)
+        def train(built=built, named=named, given=given) -> None:
+            prepared = built.prepare()
+            python = dataclasses.replace(prepared.run, data_plan_version=None,
+                                         trainer=dataclasses.replace(prepared.run.trainer, name=named))
+            data, validation = ((built.chain(), built.validation) if given == "chain"
+                                else (prepared.dataset, prepared.validation))
+            python.train(prepared.objective, data, name=kind, metrics=prepared.metrics,
+                         rollout=prepared.rollout, summary=prepared.summary, validation=validation,
+                         after=prepared.after)
 
-    if not resumed_by_its_format(run, built.prepare().objective, train):
+        if not resumed_by_its_format(run, built.prepare().objective, train):
+            continue
+        records = [json.loads(line) for line in (run / "tracking" / "records.jsonl").read_text().splitlines()]
+        started = [row["value"] for row in records if row["type"] == "FitStarted"][-1]
+        assert (started["start_step"], started["resumed_from"] is not None) == (last, True)
+        # A plan version this Dew reads none of is read by its own where the run resumes relaxed (`resumed`).
+        readable = stated if stated in PLAN_VERSIONS else PLAN_VERSIONS[-1]
+        assert RunConfig.load(str(run)).data_plan_version == readable
+    for data_resume in ("exact", "relaxed"):
+        resumes_by_its_mode(tmp_path / data_resume, monkeypatch, recorded, kind, data_resume)
+
+
+def resumes_by_its_mode(tmp_path: Path, monkeypatch, recorded: str, kind: str, data_resume: str) -> None:
+    """`kind`'s run of `recorded` resumed `data_resume`: exactly only where this Dew reads its plan, refused
+    before a step otherwise; relaxed whatever plan wrote its position, holding its tokenizer from its next
+    save."""
+    run = extracted(tmp_path, recorded, kind)
+    recorded_run = RunConfig.load(str(run))
+    with Checkpoints(str(run)) as checkpoints:
+        last = checkpoints.latest
+    here = SAVED_KINDS[kind](tmp_path, drawn=False)
+    # A source the repo holds is recorded by its path in the repo (a decision run's backbone), read from
+    # the checkout's root as the run that wrote it read it.
+    monkeypatch.chdir(checkout_of(tmp_path, recorded))
+    # A run counted in examples reads on to its bound; one counted in steps, one step more.
+    clocked = recorded_run.trainer.examples is not None
+    steps = {} if clocked else {"steps": last + 1}
+    trainer = dataclasses.replace(recorded_run.trainer, checkpoint_dir=str(tmp_path / "runs"), stop=None,
+                                  resume="require", compilation_cache_dir=None, multi_host=False,
+                                  data_resume=data_resume, **steps)
+    sources = {"data": here.data, "validation": here.validation}
+    if refused_by_its_plan(run, lambda: dataclasses.replace(
+            recorded_run, trainer=trainer, **sources).prepare().train(kind), exact=data_resume == "exact"):
+        stepped = [step for step, _ in LocalTracker(run / "tracking").scalars()]
+        assert max(stepped) <= last
+        return
+    prepared = dataclasses.replace(recorded_run, trainer=trainer, **sources).prepare()
+    trained = []
+    if not resumed_by_its_format(run, prepared.objective, lambda: trained.append(prepared.train(kind))):
         return
     records = [json.loads(line) for line in (run / "tracking" / "records.jsonl").read_text().splitlines()]
     started = [row["value"] for row in records if row["type"] == "FitStarted"][-1]
     assert (started["start_step"], started["resumed_from"] is not None) == (last, True)
-    # A plan version this Dew reads none of is read by its own where the run resumes relaxed (`resumed`).
-    readable = stated if stated in PLAN_VERSIONS else PLAN_VERSIONS[-1]
-    assert RunConfig.load(str(run)).data_plan_version == readable
+    if data_resume == "relaxed":
+        holds_its_tokenizer_from_its_next_save(tmp_path, monkeypatch, run, prepared.objective)
 
 
 @attending("xla")

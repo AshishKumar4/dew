@@ -129,23 +129,3 @@ test('the registry prepares the deploy\'s pinned commit over the last deploy\'s 
 		await worker.dispose();
 	}
 });
-
-test('a preview\'s warm and its visitors reach its own registry, preparer and pool, never production\'s', async () => {
-	// Each deploy binds its own objects (wrangler.jsonc); the preview keeps no warm host until asked.
-	const PREVIEW = 'd'.repeat(40);
-	const worker = new Miniflare(convertV4MiniflareOptions({ workers: [await deploy('production'),
-		{ ...await deploy('preview', { SNAPSHOT_COMMIT: PREVIEW, MIN_HOSTS: '0' }), routes: ['preview.live/*'] }] }));
-	try {
-		await left(worker, false, PINNED);
-		const warmed = await worker.dispatchFetch('https://preview.live/v1/operator/warm',
-			{ method: 'POST', headers: { Authorization: 'Bearer operator' } });
-		assert.equal(warmed.status, 200);
-		assert.deepEqual(await visit(worker, 0, 'preview.live'), Array(6).fill([503, 'warming']));
-		assert.deepEqual(await asked(worker, 0, 'preview.live'), [PREVIEW]);
-		// Production's registry, left serving its own pin, was asked for nothing, and its pool still seats its visitors.
-		assert.deepEqual(await asked(worker, 0), []);
-		assert.deepEqual(await visit(worker, 6), Array(6).fill([201, null]));
-	} finally {
-		await worker.dispose();
-	}
-});

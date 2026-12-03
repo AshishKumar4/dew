@@ -5,6 +5,7 @@ outside its kernels; a program's launches compiled beside its trace; a refused l
 a spilling ladder certifying its ends; a start running the kernels its launches certified. Split from
 tests/test_attention_mosaic_compile.py, whose length passed SLOP009's."""
 
+
 import dataclasses
 
 import jax
@@ -98,6 +99,56 @@ def test_a_launch_is_certified_once_a_machine(tmp_path):
     assert certified(warm) == certified(cold)
 
 
+BUNDLED_FORWARD = """
+import sys
+import remote_cache
+remote = remote_cache.install(sys.argv[1], "token")
+assert remote is not None
+remote.opened("tests/test_attention_mosaic_certification.py")
+""" + CERTIFIED_FORWARD + """
+remote.drain()
+"""
+"""`CERTIFIED_FORWARD` in a process whose cache restores and sends its file's bundle through the shared cache
+(tests/remote_cache.py), its certification stores among its entries (`VERDICTS`)."""
+
+
+@COMPILES_ON_CPU
+def test_a_launchs_verdict_reaches_a_fresh_machine_in_its_files_bundle_and_no_changed_kernel_reads_it(
+        cache_worker, tmp_path):
+    """A launch certified by one task is certified by its stored verdict in the next task, on a machine of an
+    empty cache, through its file's bundle in the shared cache (row 15095: every check-1 map task certified
+    its kernels again, 15.4 of train 1598's 38 check-1 task-hours in first draws), the store's entries read as
+    certification keys them: a task whose kernel's code changed (its logit scale, which its IR states) reads
+    no verdict of the one before, and certifies its launch again."""
+    import shutil
+
+    from check1_wire import DRAWS
+    from process_support import REPO_ROOT, fresh, keeping_picks
+
+    url, _, _ = cache_worker
+    tree = tmp_path / "src"
+    for name in ("dew", "_dew_torch"):
+        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
+
+    def run(machine: str) -> list:
+        # A machine's cache directory, which the shared cache watches as a task's run fills it.
+        (tmp_path / machine).mkdir()
+        return fresh(BUNDLED_FORWARD, url, cache_dir=tmp_path / machine, flags=keeping_picks(), source=tree,
+                     variables={DRAWS: "0:1"})
+
+    cold = run("first")
+    warm = run("second")
+    assert cold and not any(stored for _, stored, _ in cold), cold
+    assert warm and all(stored for _, stored, _ in warm), warm
+    scaled = tree / "dew" / "nn" / "kernels" / "templates" / "attention.py"
+    source = scaled.read_text()
+    assert "return width ** -0.5 if scale is None else scale" in source
+    scaled.write_text(source.replace("return width ** -0.5 if scale is None else scale",
+                                     "return 0.5 * width ** -0.5 if scale is None else scale"))
+    changed = run("third")
+    assert changed and not any(stored for _, stored, _ in changed), changed
+
+
 EDITED_FORWARD = """
 import jax
 lowered, compiled = [], []
@@ -115,6 +166,7 @@ jax.monitoring.register_event_duration_secs_listener(heard)
 """ + CERTIFIED_FORWARD.replace("print(json.dumps([[", "print(json.dumps([lowered, compiled, *[[", 1).replace(
     "for found in report.certifications()]))", "for found in report.certifications()]]))", 1)
 """`CERTIFIED_FORWARD`, first naming each certification program it lowered and each it compiled."""
+
 
 HOOKED_FORWARD = EDITED_FORWARD.replace("import jax\n", "import jax\n\n\ndef capped(s, q_pos, k_pos):\n"
                                         "    return 30.0 * jax.numpy.tanh(s / 30.0)\n", 1).replace(
@@ -236,6 +288,43 @@ def test_a_programs_launches_compile_beside_its_trace(tmp_path):
     assert certified(warm_certs) == certified(cold_certs)
 
 
+REFUSED_MISSES = """
+import dataclasses
+import json
+from test_attention_mosaic_compile import _gated_backward
+from dew.nn.kernels import generation
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.templates import report
+
+op, arguments, derived = _gated_backward("sm90", 64, accurate=True)
+config = dataclasses.replace(derived, block_q=128)
+with generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]), report.refusals():
+    refused = report.certified(op, arguments, config)
+    report.missed(op, arguments, config, refused, stepped=True)
+    missed = [miss for miss in report.misses() if miss.op == type(op).__name__ and miss.config == config]
+print(json.dumps({"stored": [found.stored for found in report.certifications()],
+                  "misses": sorted(repr(miss) for miss in missed)}))
+"""
+"""`test_a_refused_launch_states_its_model_beside_the_assemblers_registers`'s refusal in a process of its
+own: whether its verdict was read back from its store, and each refused kernel's miss as its process recorded
+it."""
+
+
+@COMPILES_ON_CPU
+def test_a_refusal_read_back_from_a_warm_store_states_what_its_certification_did(tmp_path):
+    """A refused launch's verdict read back from its store (a warm start, or a task restoring its file's
+    bundle from the shared cache) states its refusal as the certification that stored it did: each kernel's
+    registers, spill and serialized notes, and the registers its launch's model stated (`Binary.modelled`), so
+    a warm store's refusal is a cold one's (a stored refusal held no model, which only a trace in its own
+    process stated: the register test failed on a second run on one machine)."""
+    from process_support import fresh, keeping_picks
+
+    cold = fresh(REFUSED_MISSES, cache_dir=tmp_path, flags=keeping_picks())
+    warm = fresh(REFUSED_MISSES, cache_dir=tmp_path, flags=keeping_picks())
+    assert cold["stored"] and not any(cold["stored"]) and all(warm["stored"]), (cold, warm)
+    assert cold["misses"] and warm["misses"] == cold["misses"], (cold, warm)
+
+
 @COMPILES_ON_CPU
 def test_a_ladder_holds_no_rung_its_assembler_caps_otherwise():
     """The accurate backward under an alibi hook 64 wide on an H100, at a 128-row query block: its dQ's
@@ -258,5 +347,3 @@ def test_a_ladder_holds_no_rung_its_assembler_caps_otherwise():
 
         assert stated(dataclasses.replace(config, block_q=64)) != stated(config)
         assert all(stated(rung) == stated(config) for rung in op.ladder(ba, config)), op.ladder(ba, config)
-
-

@@ -58,5 +58,3 @@ def test_a_residual_memory_built_by_position_reads_its_fields_as_given():
     narrow = ResidualMemory(*earlier, jnp.bfloat16)
     x = jnp.ones((1, 4), jnp.bfloat16)
     assert jnp.result_type(narrow.apply(narrow.init(jax.random.key(0), x), x)) == jnp.bfloat16
-
-

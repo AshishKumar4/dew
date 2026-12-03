@@ -2,11 +2,10 @@
 
 The codebooks are frozen tables, `[size, width]` each, a size per stage. Encoding takes, stage by
 stage, the codeword nearest the residual in Euclidean distance (the first on a tie) and subtracts
-it; decoding sums the chosen codewords. EnCodec's and Moshi's RVQ, as MiMo's audio tokenizer runs
+it. EnCodec's and Moshi's RVQ, as MiMo's audio tokenizer runs
 it (MiMo-V2.6's `modeling_mimo_v2.py`, ResidualVectorQuantization), in fp32.
 """
 
-import functools
 from collections.abc import Sequence
 
 import jax
@@ -35,9 +34,3 @@ def residual_quantize(x, codebooks: Sequence[jax.Array]) -> jax.Array:
         residual = residual - jnp.take(codebook.astype(jnp.float32), index, axis=0)
         codes.append(index)
     return jnp.stack(codes, axis=-1).astype(jnp.int32)
-
-
-def residual_dequantize(codes, codebooks: Sequence[jax.Array]) -> jax.Array:
-    """The sum of each stage's codeword for `codes` `[..., stages]`."""
-    return functools.reduce(jnp.add, [jnp.take(codebook.astype(jnp.float32), codes[..., stage], axis=0)
-                                      for stage, codebook in enumerate(codebooks)])
