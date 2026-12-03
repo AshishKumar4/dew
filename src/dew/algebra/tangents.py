@@ -14,12 +14,16 @@ import jax.numpy as jnp
 from jax.extend import core as jcore
 
 
-def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> jcore.ClosedJaxpr:
-    """`spec`'s tangent at `primals`' types as one program over `(*primals, *directions, *values)`: JAX's
-    derivative of the meaning (`jax.jvp`), each of its outputs' values an operand of its own (`values`, the
-    forward's), read wherever the derivative reads that output, so a tangent stated through its output (an
-    exponential's, a logistic's, a softmax's) reads the value the forward computed, as accurately as it
-    computed it. Its outputs are the tangents alone."""
+def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> tuple[jcore.ClosedJaxpr, int]:
+    """`spec`'s tangent at `primals`' types as one program over `(*primals, *directions, *values)`, and the
+    count of its tangents: JAX's derivative of the meaning (`jax.jvp`), each of the meaning's outputs' values
+    an operand of its own (`values`, the forward's), read wherever the derivative reads that output, so a
+    tangent stated through its output (an exponential's, a logistic's) reads the value the forward computed,
+    as accurately as it computed it. Its outputs are the tangents, then the meaning's outputs as the program
+    computes them, which extraction holds equal to the values (`error.choose`'s `equal`): a library rule that
+    computes its primal again (a log-sum-exp's) reads the forward's value too."""
+    from dew.nn import programs
+
     primals = tuple(primals)
 
     def jvp(*operands):
@@ -39,29 +43,39 @@ def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> jcore
                                   invars=[swapped.get(atom, atom) if isinstance(atom, jcore.Var) else atom
                                           for atom in equation.invars])
                  for equation in jaxpr.eqns]
-    from dew.nn import programs
-
     outvars = [swapped.get(atom, atom) if isinstance(atom, jcore.Var) else atom for atom in tangents]
-    body = jaxpr.replace(invars=[*jaxpr.invars, *values], outvars=outvars, eqns=equations,
+    body = jaxpr.replace(invars=[*jaxpr.invars, *values], outvars=[*outvars, *produced], eqns=equations,
                          debug_info=jaxpr.debug_info.with_unknown_names())
     # Every call opened (a library function's own custom derivative's primal, a jit's body): the derivative
     # is one program of the language, which extraction reads and a generated module prints.
     body = programs.flattened(body)[0]
     live = programs.live(body.eqns, body.outvars)
-    return closed.replace(jaxpr=programs.with_equations(body, live))
+    return closed.replace(jaxpr=programs.with_equations(body, live)), len(outvars)
 
 
-def derived_function(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> Callable:
-    """`derivative`'s program as a function of `(*primals, *directions, *values)`, its tangents its result
-    (one array where `spec` returns one, else their tuple)."""
-    closed = derivative(spec, primals)
-    single = len(closed.jaxpr.outvars) == 1
+def derived_function(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct], *,
+                     values: bool = False) -> Callable:
+    """`derivative`'s program as a function of `(*primals, *directions, *values)`: its tangents (one array
+    where `spec` returns one, else their tuple), or with `values` its whole result, the meaning's outputs
+    after the tangents."""
+    closed, count = derivative(spec, primals)
 
     def tangent(*operands):
         found = jax.core.eval_jaxpr(closed.jaxpr, closed.consts, *operands)
-        return found[0] if single else tuple(found)
+        if values:
+            return tuple(found)
+        return found[0] if count == 1 else tuple(found[:count])
 
     return tangent
+
+
+def sliced(function: Callable, count: int) -> Callable:
+    """`derived_function(..., values=True)`'s tangents alone (`count` of them), as a derived tangent runs."""
+    def tangents(*operands):
+        found = function(*operands)
+        return found[0] if count == 1 else tuple(found[:count])
+
+    return tangents
 
 
 def true_tangent(meaning: Callable, count: int) -> Callable:
