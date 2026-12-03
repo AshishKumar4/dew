@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew import _cache
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import tiling
 
@@ -104,7 +105,34 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             epilogue_dtypes=hooks.epilogue_dtypes or (() if hooks.epilogue is None else (
                 'float32', *named(*ba.arguments.get('epilogue_operands', ())))),
             accumulators=1 if ba.arguments.get('paired') is None else 2)
+        if self.name in ('mosaic', 'triton') and (stated.prologue is not None or stated.epilogue is not None):
+            from .templates.gemm.locality import bound
+            stated = bound(stated, ba.arguments, epilogue=self.binds_epilogue(ba))
+            return type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
         return ba if stated == hooks else type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
+
+    HANDED_EPILOGUE: ClassVar[bool] = False
+    """Whether a grouped call's epilogue is bound only once its route is chosen, handed the whole output
+    where no fragment computes it (`grouped_matmul._output_launch`), not at binding."""
+
+    def binds_epilogue(self, ba) -> bool:
+        """Whether binding `ba` binds its epilogue to its fragment (`locality.bound`): a dense call's, and a
+        grouped call's whose launch hands none off (`HANDED_EPILOGUE`)."""
+        return bool(ba.arguments.get('dense')) or not self.HANDED_EPILOGUE
+
+    def dense_hook_geometry(self, ba, config, target) -> bool:
+        """Whether `config`'s fragment spans every axis the call's hooks need whole: every one, for a
+        launch whose fragments run no hook program (CUTLASS's contract refuses one apart)."""
+        del ba, config, target
+        return True
+
+    def tiled_hooks(self, ba) -> bool:
+        """Whether every hook the launch binds runs as a fragment of its whole program (`locality`)."""
+        hooks = ba.arguments['hooks']
+        if hooks.prologue is None and hooks.epilogue is None:
+            return True
+        from .templates.gemm.locality import admitted
+        return admitted(hooks, epilogue=self.binds_epilogue(ba))
 
     ROWS: ClassVar[tuple[str, ...]]
     """The operands whose rows the launch's groups split: a product's `tokens`, a kernel gradient's
@@ -122,6 +150,18 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         rows, width = sides
         grid = whole(rows, config.block_m) * whole(width, config.block_n)
         return 1 - rows * width / grid if grid else None
+
+    def pinned(self, ba, *, exact: bool = False):
+        """`tuning.KernelOp.pinned`, no pin of a launch's own key read while a hook of the call is a user's
+        not yet bound to a tile (keyed alike, `traced`: a pin taken for another hook's call would match it,
+        row 15303), its kind's pin still where not `exact`; the bound launch reads its own."""
+        from .templates.gemm.locality import tile_callable
+
+        hooks = ba.arguments.get('hooks', NO_HOOKS)
+        if any(hook is not None and not tile_callable(hook) for hook in (hooks.prologue, hooks.epilogue)):
+            pins = dict(_cache.KERNEL_PINS.value)
+            return self.completed(ba, pins[type(self)]) if not exact and type(self) in pins else None
+        return super().pinned(ba, exact=exact)
 
     def output_sides(self, ba) -> tuple[int, int] | None:
         """The rows and columns of a dense call's output its tiles cover (`padded`): a product's (`Gmm`,
@@ -150,6 +190,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
         from .templates.gemm import quantized
         from .templates.gemm.hooks import column_local
+        from .templates.gemm.locality import dense_hook_shape, tile_callable
 
         traced = math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
             value.out_forms, value.out_dtypes or ()) if form is not None and form.narrowed))
@@ -158,9 +199,17 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                     extent: int = TRACED_TILE) -> str | None:
             if hook is None:
                 return None
+            if not tile_callable(hook):
+                # A user's hook not yet restricted to a tile (a grouped epilogue before its route binds it)
+                # is never called at a tile's shape (row 15228), nor keyed by its code: an unbound hook
+                # keys alike, its sides' axes and dtypes beside; its restriction keys the launch it emits.
+                return 'unbound hook'
+
             tile, *sides = dtypes
-            return tuning.program(hook, *(jax.ShapeDtypeStruct((extent, extent), tile),) * tiles,
-                                  *(jax.ShapeDtypeStruct((extent,) * len(axes), dtype)
+            rows, columns = dense_hook_shape(hook, (extent, extent))
+            sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}
+            return tuning.program(hook, *(jax.ShapeDtypeStruct((rows, columns), tile),) * tiles,
+                                  *(jax.ShapeDtypeStruct(tuple(sizes[a] for a in axes), dtype)
                                     for axes, dtype in zip(axes_of, sides, strict=True)))
 
         # A column-local epilogue (`hooks.ColumnLocal`) is read out a chunk at a time, another kernel than

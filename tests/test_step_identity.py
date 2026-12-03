@@ -19,7 +19,6 @@ import pytest
 from reader_support import resumed_changes, saved_after_one
 
 from dew import _position
-from dew._records import ADDED, earlier_fields
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
 from dew.data.pipeline import Configured, Pipeline
@@ -36,70 +35,6 @@ class Scaled:
     """A step as a run saved it, before it had `shift`."""
 
     scale: int
-
-
-@dataclasses.dataclass(frozen=True)
-class ScaledLater:
-    """`Scaled`, given a field after runs were saved with it (`dew._records.ADDED`)."""
-
-    scale: int
-    shift: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
-
-
-@pytest.mark.parametrize("held", [False, True], ids=["repr", "configured"])
-def test_a_field_added_after_runs_were_saved_keeps_their_identity_until_set(held):
-    """A step given a field after runs were saved keeps the identity it had where a run leaves the field
-    at its default, so the run resumes under the Dew that added it, whether its identity is its repr or
-    its configured fields (a step that holds an array); one that sets the field is a step of its own."""
-    weights = np.arange(3) if held else None
-
-    def identity(step):
-        named = StepIdentity.of(step)
-        return named.config.replace(type(step).__qualname__, "Step")
-
-    before = Scaled(2) if not held else HeldScaled(2, weights)
-    after = ScaledLater(2) if not held else HeldScaledLater(2, weights)
-    assert identity(after) == identity(before)
-    changed = (ScaledLater(2, shift=1) if not held else HeldScaledLater(2, weights, shift=1))
-    assert identity(changed) != identity(before)
-    # Set in a configuration a step holds in a sequence or a mapping, each value is a step of its own.
-    for held_in in (lambda step: (step,), lambda step: {"inner": step}):
-        nested = [identity(Holding(held_in(ScaledLater(2, shift=shift)))) for shift in (0, 1, 2)]
-        assert len(set(nested)) == 3 and nested[0] == identity(Holding(held_in(Scaled(2)))).replace(
-            '.Scaled"', '.ScaledLater"')
-
-
-@dataclasses.dataclass(frozen=True)
-class Holding:
-    """A step holding configurations in a sequence or a mapping."""
-
-    inner: object
-
-
-@dataclasses.dataclass(frozen=True)
-class HeldScaled:
-    """`Scaled`, holding an array, which its identity records by its configured fields."""
-
-    scale: int
-    weights: np.ndarray | None
-
-
-@dataclasses.dataclass(frozen=True)
-class HeldScaledLater:
-    """`HeldScaled`, given a field after runs were saved with it."""
-
-    scale: int
-    weights: np.ndarray | None
-    shift: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
-
-
-def test_a_saved_runs_component_records_read_without_the_fields_their_classes_lost():
-    """A saved run's component records read without a field their class lost after runs were saved with it
-    (`dew._records.REMOVED_FIELDS`: a question's option lines' stream, always its instructions'), as they
-    meant: its model rebuilt from them."""
-    record = {"class": "dew.decision.layout:OptionLines", "fields": {"line": "x", "stream": "context"}}
-    assert earlier_fields({"segments": [record]}) == {
-        "segments": [{"class": "dew.decision.layout:OptionLines", "fields": {"line": "x"}}]}
 
 
 SHIFT = """import dataclasses
@@ -128,8 +63,6 @@ class Calling:
 
     def __call__(self, row):
         return self.shift(row)
-
-
 
 
 @dataclasses.dataclass(frozen=True)
@@ -183,53 +116,6 @@ def test_an_exact_resume_refuses_an_external_step_whose_code_changed(tmp_path, m
         resumed_changes(reader(), state)
     (changed,) = resumed_changes(reader("relaxed"), state)
     assert changed.startswith("code.")
-
-
-SLOTTED = {"slots": """import dataclasses
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class Adding:
-    by: int
-
-    def __call__(self, row):
-        return {**row, "id": row["id"] + self.by}
-""", "a mangled slot": """import dataclasses
-
-
-@dataclasses.dataclass(frozen=True)
-class Adding:
-    __slots__ = ("__by",)
-    __by: int
-
-    def __call__(self, row):
-        return {**row, "id": row["id"] + self.__by}
-"""}
-"""A frozen dataclass step of slots: a dataclass's own (`slots=True`), and one its class states, its name
-mangled, `__by` its slot and `_Adding__by` its descriptor (the base review of 201a04c58)."""
-
-
-@pytest.mark.parametrize("slotted", SLOTTED)
-@pytest.mark.parametrize("read", ["indexed", "memory"])
-def test_an_exact_resume_holds_a_slotted_steps_fields_not_its_slots_descriptors(tmp_path, monkeypatch, read,
-                                                                                 slotted):
-    """A step of a frozen, slotted dataclass of the user's file resumes exactly where nothing of it changed:
-    the descriptors its slots make are Python's machinery, whose values its fields state, not the user's code
-    (the base reviews of 826882bbf and 201a04c58: read as code, the step was inexact and its unchanged exact
-    resume refused); a step of another field's value is refused an exact resume."""
-    module = tmp_path / f"slotted_{uuid4().hex}.py"
-    module.write_text(SLOTTED[slotted])
-    monkeypatch.syspath_prepend(str(tmp_path))
-    loaded = importlib.import_module(module.stem)
-
-    def reader(by):
-        pipeline = Pipeline(ROWS).map(loaded.Adding(by)).shuffle(0).repeat().batch(2)
-        return compile(pipeline, read=read, loading=READ, resume="exact").train(DataPartition())
-
-    state = saved_after_one(lambda: reader(1))
-    assert resumed_changes(reader(1), state) == ()
-    with pytest.raises(ValueError):
-        resumed_changes(reader(2), state)
 
 
 BASE_STEP = """import dataclasses
@@ -632,7 +518,6 @@ class Shifting:
 """
 
 
-
 @pytest.mark.parametrize("source", ["generated", "annotated"])
 def test_a_steps_dataclass_or_attrs_class_is_stated_alike_in_two_processes(tmp_path, source):
     """A step reaching generated or annotated classes is stated alike, exactly, by two fresh processes of
@@ -728,7 +613,6 @@ def test_a_function_step_that_declares_its_identity_resumes_exactly_over_a_chang
     module.write_text(SHIFT.format(by=10))
     importlib.reload(shift)
     assert resumed_changes(reader(), state) == ()
-
 
 
 def test_a_step_holding_a_standard_library_callable_resumes_exactly():

@@ -289,15 +289,6 @@ def peft_twin(model):
     return float64_twin(model, build)
 
 
-def next_token_losses(model, ids):
-    """The torch causal LM `model`'s cross entropy at each next token of `ids` in its logits' precision,
-    the per-token losses `LMObjective.token_scores` returns (a `run` of `transformers_arms`)."""
-    import torch
-
-    logits = model(ids, use_cache=False).logits
-    return torch.nn.functional.cross_entropy(logits[:, :-1].transpose(1, 2), ids[:, 1:], reduction="none")
-
-
 def dew_next_token_loss(model, variables, params, ids):
     """A Dew `model`'s mean cross entropy at each next token of `ids` under `params` in place of `variables`'
     own, with its logits: the loss whose gradient a decoder's parity holds against transformers'."""
@@ -367,14 +358,6 @@ def without_config_field(source: Path, directory: Path, *path: str) -> Path:
         del section[path[-1]]
         return config
     return respelled(source, directory, dropped)
-
-
-def vae_tree(tensors: dict[str, np.ndarray]) -> dict:
-    """A Diffusers AutoencoderKL's tensors as the KL VAE binds them (`_vae_path`), read whole."""
-    from dew.interop.autoencoders.vae import _vae_path
-    from dew.interop.weights import placed
-
-    return placed(tensors, lambda name: _vae_path(name, np.ndim(tensors[name])))[0]
 
 
 def fixture_arrays(path: Path) -> dict[str, np.ndarray]:

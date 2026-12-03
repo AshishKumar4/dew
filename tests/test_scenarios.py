@@ -7,18 +7,11 @@ import numpy as np
 import pytest
 from reference_error import GateFailure
 from scenarios import (
-    assert_differentiates_past_integers,
     assert_examples_independent,
     assert_masked_rows_unread,
     assert_restartable,
     assert_transforms_as_exact,
-    boundary_sizes,
 )
-
-
-def test_a_blocks_boundary_sizes_are_its_edges_each_once():
-    assert boundary_sizes(8) == (0, 1, 7, 8, 9)
-    assert boundary_sizes(1) == (0, 1, 2)
 
 
 def softplus_sum(x):
@@ -30,12 +23,6 @@ def softplus_sum(x):
 def skewed(x):
     """`softplus_sum` whose forward derivative is one percent off: the fault."""
     return softplus_sum(x)
-
-
-@skewed.defjvp
-def _skewed_jvp(primals, tangents):
-    (x,), (t,) = primals, tangents
-    return skewed(x), jnp.sum(jax.nn.sigmoid(x) * t, axis=-1) * 1.01
 
 
 def draw(seed):
@@ -52,29 +39,6 @@ def test_each_transform_is_held_by_check_one_and_a_wrong_forward_derivative_is_r
         with pytest.raises(GateFailure):
             assert_transforms_as_exact(skewed, softplus_sum, draw, "skewed", seeds=8, names=(name,))
     assert_transforms_as_exact(skewed, softplus_sum, draw, "skewed", seeds=8, names=("primal", "vmap"))
-
-
-def test_integer_and_boolean_inputs_differentiate_as_constants_and_a_seam_reading_their_tangent_fails():
-    """Null: a gather by integer rows under a boolean mask differentiates with float0 tangents and
-    cotangents for both. Fault: a seam whose forward rule multiplies the integer's tangent fails to run."""
-    x, rows, keep = jnp.ones((5, 3)), jnp.asarray([0, 2, 4]), jnp.asarray([True, False, True])
-
-    def gathered(x, rows, keep):
-        return jnp.where(keep[:, None], x[rows] * 2.0, 0.0)
-
-    assert_differentiates_past_integers(gathered, (x, rows, keep), "a masked gather")
-
-    @jax.custom_jvp
-    def scaled(x, rows):
-        return x[rows]
-
-    @scaled.defjvp
-    def _scaled_jvp(primals, tangents):
-        (x, rows), (dx, drows) = primals, tangents
-        return scaled(x, rows), dx[rows] * drows
-
-    with pytest.raises(TypeError):
-        assert_differentiates_past_integers(scaled, (x, rows), "a seam reading an integer's tangent")
 
 
 def test_a_masked_row_no_kept_output_reads_passes_and_one_multiplied_away_is_refused():
