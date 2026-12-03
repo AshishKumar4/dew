@@ -15,7 +15,7 @@ import numpy as np
 import optax
 from recording import RecordingTracker
 from run_kinds import settled
-from scenario_contract import CELL, Phase, assert_steps_finite
+from scenario_contract import Phase, assert_steps_finite
 
 from dew import registry
 from dew.checkpoints import Checkpoints
@@ -105,9 +105,11 @@ def diffusion_rl_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, 
 def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     """A JEPA encoder trained over images read as the cell reads, its modules computing in the cell's dtype,
     its mesh its devices' fsdp split, in this process in `phase` (`Phase`): every step's gradient finite;
-    and, the cell's own run, its target encoder (the context encoder's average) moved from where it started
-    and apart from the live encoder, and the trained encoder's representations of a held batch finite and
-    not all one value. Its process's persistent-cache counts."""
+    and, a run of the cell from its start to its end (`Phase.whole`: its own, or the resume claim's
+    uninterrupted run), its target encoder (the context encoder's average) moved from where it started and
+    apart from the live encoder, and the trained encoder's representations of a held batch finite and not
+    all one value. Its process's persistent-cache counts as its run ended, the held batch's encoding not
+    among them."""
     from test_jepa import GRID, RES, image_batches, images, make_encoder, make_predictor
 
     from dew.batch import part
@@ -115,8 +117,8 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     from dew.objectives.jepa import JepaObjective, MultiBlockMask
     from dew.telemetry.instrumentation import compilation_cache_counts
 
-    phase = Phase(**phase)
-    phase.entered()
+    ran = Phase(**phase)
+    ran.entered()
     compute = {"dtype": numerics_of(cell["precision"]).dtypes.compute}
     objective = JepaObjective(make_encoder(**compute), make_predictor(**compute),
                               MultiBlockMask.for_grid(GRID, num_targets=4, scale=(0.15, 0.2)),
@@ -126,16 +128,18 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
                    for image, label in zip(batch["image"], batch["label"], strict=True)])
     tracker = RecordingTracker()
     trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(fsdp=cell["devices"]),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=256), data_resume=phase.data_resume),
-                      tracker=tracker, checkpoints=Checkpoints(str(Path(root) / "runs" / phase.name)))
-    own = phase == CELL
-    start = jax.tree.map(np.asarray, trainer.initial_state().ema) if own else None
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=256), data_resume=ran.data_resume),
+                      tracker=tracker, checkpoints=Checkpoints(str(Path(root) / "runs" / ran.name)))
+    # The state a fresh run starts from, pure (`Trainer.initial_state`): read before the run, it moves
+    # nothing of it.
+    start = jax.tree.map(np.asarray, trainer.initial_state().ema) if ran.whole else None
     with run_precision(numerics_of(cell["precision"])):
-        state = trainer.fit(rows.read(cell["read"]).batch(8), steps=STEPS, log_every=1, stop=phase.stop,
-                            resume=phase.resume)
+        state = trainer.fit(rows.read(cell["read"]).batch(8), steps=STEPS, log_every=1, stop=ran.stop,
+                            resume=ran.resume)
     assert_steps_finite(tracker.scalars, "JEPA")
-    if not own:
-        return compilation_cache_counts()
+    counts = compilation_cache_counts()
+    if start is None:
+        return counts
     target, began = (jax.tree.leaves(tree["params"]["context_encoder"]) for tree in (state.ema, start))
     live = jax.tree.leaves(state.variables["params"]["context_encoder"])
     assert target and any(not np.array_equal(np.asarray(a), b) for a, b in zip(target, began, strict=True))
@@ -143,7 +147,7 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     represented = np.asarray(objective.encode(part(state.variables, "context_encoder"), images(batch=4)),
                              np.float32)
     assert np.isfinite(represented).all() and np.ptp(represented) > 0
-    return compilation_cache_counts()
+    return counts
 
 
 GGUF = ("Q8_0", "Q4_0")
