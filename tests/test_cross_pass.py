@@ -524,14 +524,13 @@ def _traced(fn, **_):
 def _prefilled(model, layers: dict[str, str], compiled=_traced):
     """`model`'s prefill of a draw's tokens from a fresh cache (`decode_steps`, each program `compiled`
     compiles: an arm's `without_ynn`, as the gate compiles two Dew arms): its logits and, for each name of
-    `layers`, the float entries of the cache layer it names."""
+    `layers`, every entry of the cache layer it names, its cursors among them (check 1 holds an integer
+    leaf exactly, so a cursor written back wrong fails beside logits that agree)."""
     made, step = decode_steps(model, compiled)
 
     def prefilled(variables, ids):
         logits, cache = step(variables, made(variables, ids.shape[0]), ids)
-        return {"logits": logits, **{name: [leaf for leaf in jax.tree.leaves(cache[layer])
-                                            if jnp.issubdtype(leaf.dtype, jnp.floating)]
-                                     for name, layer in layers.items()}}
+        return {"logits": logits, **{name: jax.tree.leaves(cache[layer]) for name, layer in layers.items()}}
     return prefilled
 
 
