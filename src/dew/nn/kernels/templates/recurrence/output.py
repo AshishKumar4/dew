@@ -292,12 +292,13 @@ def _sides(normed: Normed, family, refs: tuple, place: tuple, block, bv: int,
 
 
 def _output_walk(normed: Normed | None, family, views: dict, produced, *, prologue, chunk: int, steps: int,
-                 bv: int, refs: tuple, rows, columns, place: tuple, landing) -> mosaic.Walk:
+                 bv: int, refs: tuple, rows, columns, place: tuple, landing, blocks: int = 1) -> mosaic.Walk:
     """`output_launch`'s walk of its `steps` value blocks, each step's output `produced(index, slots,
     loaded)` stored at its block's columns (`columns`, `refs`' first, `_output_refs`); under an epilogue
     (`normed`) its rows' sums of squares carried across the steps, zero as the chunk starts, with a row of
     one block itself (`_normed_step`), and the rows normalized past the walk (`_normed_read`,
-    `mosaic.Walk.read`)."""
+    `mosaic.Walk.read`); an emitting one's (`Normed.emits`) each of the chunk's `blocks` blocks of rows
+    (`Call.pair`) stored as produced, its rows' sums carried a block each and emitted past the walk."""
     if normed is None:
         def step(index, slots, carry, accumulators, loaded=None):
             def store(rows, out):
@@ -310,23 +311,32 @@ def _output_walk(normed: Normed | None, family, views: dict, produced, *, prolog
         return mosaic.Walk(views, step, steps=steps, prologue=prologue)
     norm = normed
     if norm.emits:
+        pair = chunk // blocks
+        span, head = place
+
         def emitting_step(index, slots, carry, accumulators, loaded=None):
-            # The chunk's rows whole (an epilogue's one block of rows), stored, its statistic the norm's of
-            # what it stored (the layer's own norm reads the stored output).
-            found: list = []
-            produced(index, slots, loaded, lambda rows, out: found.append(out))
-            (out,) = found
-            out = out.astype(refs[0].dtype)
-            family.stored([out], [refs[0].at[columns(index)]], smem=landing["out"])
-            sides = _sides(norm, family, refs, place, index, bv, norm.reads)
-            return (carry[0] + norm.statistic(out.astype(jnp.float32), *sides),), accumulators
+            # Each block of rows stored as produced (`produced` gives them in order), its statistic the
+            # norm's of what it stored (the layer's own norm reads the stored output).
+            totals: list = []
+
+            def store(rows, out):
+                out = out.astype(refs[0].dtype)
+                family.stored([out], [refs[0].at[rows, columns(index)[1]]], smem=landing["out"])
+                sides = _sides(norm, family, refs, (rows, head), index, bv, norm.reads)
+                totals.append(carry[len(totals)] + norm.statistic(out.astype(jnp.float32), *sides))
+
+            produced(index, slots, loaded, store)
+            assert len(totals) == blocks, f"{len(totals)} blocks of rows stored of {blocks}"
+            return tuple(totals), accumulators
 
         def emitted(carry, sums):
-            span, head = place
-            family.stored([carry[0]], [refs[-1].at[head, span]], smem=landing["totals"])
+            for block, total in enumerate(carry):
+                family.stored([total], [refs[-1].at[head, pl.ds(span.start + block * pair, pair)]],
+                              smem=landing["totals"])
 
         return mosaic.Walk(views, emitting_step, steps=steps, prologue=prologue,
-                           carry=(family.as_row(family.zeros((chunk,))),), read=emitted)
+                           carry=tuple(family.as_row(family.zeros((pair,))) for _ in range(blocks)),
+                           read=emitted)
     epilogue = {"steps": steps, "bv": bv, "refs": refs, "rows": rows, "place": place}
 
     def normed_step(index, slots, carry, accumulators, loaded=None):
@@ -373,14 +383,13 @@ def _normed_staging(normed: Normed | None, chunk: int, bv: int, value_width: int
 def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tuple:
     """`output_launch`'s outputs' types and its stores' landing tiles: the output `[R, HV * Dv]` in
     `out_dtype`, landed a block of `Call.pair` rows and a value block at a time, and an emitting epilogue's
-    rows' totals `[HV, R]` fp32 (`Normed.emits`), landed a chunk's rows at a time (an epilogue's chunk one
-    block of rows, `chunk_forward.kept_forward`'s `after`)."""
+    rows' totals `[HV, R]` fp32 (`Normed.emits`), landed a block of rows at a time."""
     out_type = jax.ShapeDtypeStruct((call.rows, call.heads * call.value_width), out_dtype)
     landing = {"out": ((call.pair, bv), out_dtype)}
     if normed is None or not normed.emits:
         return out_type, landing
     return ((out_type, jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32)),
-            {**landing, "totals": ((call.chunk,), jnp.float32)})
+            {**landing, "totals": ((call.pair,), jnp.float32)})
 
 
 def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref, entered, store: Callable, *,
@@ -502,7 +511,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         return _output_walk(normed, family, views, produced, prologue=prologue, chunk=chunk, steps=steps,
                             bv=bv, refs=outputs, rows=rows[0] if rows else None,
                             columns=functools.partial(_columns, span, h * value_width, bv), place=(span, h),
-                            landing=landing)
+                            landing=landing, blocks=call.pair_blocks)
 
     streamed, staging = _output_streams(call, bv)
     out_type, landing = _output_types(call, bv, out_dtype, normed)
