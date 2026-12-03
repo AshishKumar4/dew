@@ -100,10 +100,10 @@ def at_counter(segments: tuple, counter) -> tuple:
 
 def unwalked(family: Family) -> PersistentWalk:
     """A walk of no steps (`Family.persist`'s, where a tile streams nothing): its carry and accumulators as
-    they start, no step's fragments to prefetch (`Transport.prefetches_fragments`' `prefetch`), no slots of
-    once streams taken."""
-    def walk(step, start, shapes, *, initial=None, prefetch=None, products=(), deferred=(), drain=None):
-        del step, prefetch, products, deferred, drain
+    they start, no step's fragments to prefetch (`Transport.prefetches_fragments`' `prefetch`), products to
+    issue or defer or streams to read ahead (`Family.walk`'s), no slots of once streams taken."""
+    def walk(step, start, shapes, *, initial=None, **given):
+        del step, given
         return start, family.started(shapes, initial)
 
     return PersistentWalk(walk)

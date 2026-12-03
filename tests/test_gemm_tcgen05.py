@@ -16,6 +16,7 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
+from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import Hook
 
 TILE = tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05')
@@ -106,7 +107,7 @@ def the_shared_mainloop_runs_exactly_on_blackwell():
 @pytest.mark.parametrize("depth", [576, 1088], ids=["nine steps", "seventeen steps"])
 def test_a_blackwell_tiles_sum_holds_every_step_however_its_rotations_fall(depth):
     """A dense product on tcgen05's bundle at a depth whose steps (64 deep, a ring of four stages) no tile's
-    rotations divide: its walk takes a rotation of the ring a trip (`mosaic.stepping`), so a tile past the
+    rotations divide: its walk takes a rotation of the ring a trip (`rings.stepping`), so a tile past the
     first starts within a rotation, and each step's products add onto the tile's sum but at its first step
     (the tensor-memory accumulator's `accumulate`), over integers from -1 to 1 bitwise numpy's at every
     tile; interpreted as an sm100."""
@@ -432,17 +433,19 @@ def a_pairs_partial_extents_hold_check_1_on_blackwell(rows, depth, width, transp
                     seeds=SEEDS, truth_fn=plain(truth=True))
 
 
+@ColumnLocal
 def _gated(gate, up):
-    """A gated MLP's SwiGLU of its two accumulators."""
+    """A gated MLP's SwiGLU of its two accumulators, entrywise (declared column-local, as
+    `activations.gated_hook` is)."""
     return jax.nn.silu(gate) * up
 
 
-def _gated_product(tile):
+def _gated_product(tile, hook=_gated):
     """The 4B's gated MLP as one paired product (gate and up over 12,288 rows of 2560, 9216 wide, SwiGLU in
-    the epilogue, bf16 out), pinned at `tile`."""
+    the epilogue, `hook`, bf16 out), pinned at `tile`."""
     def product(x, gate, up):
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-            return gemm.gemm(x, gate, None, paired=up, epilogue=Hook(_gated), out_dtype=jnp.bfloat16)
+            return gemm.gemm(x, gate, None, paired=up, epilogue=Hook(hook), out_dtype=jnp.bfloat16)
 
     shapes = (jax.ShapeDtypeStruct((12288, 2560), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16) for _ in range(2)))
@@ -461,6 +464,54 @@ def test_a_gated_mlp_runs_as_one_paired_product_on_tcgen05_within_its_resources(
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     case = support.KernelCase(f"tcgen05 gated mlp {tile.family}", lambda: _gated_product(tile))
+    found = compile_mosaic_kernels([case], "sm100")
+    assert found and all(record.get("kernels") for record in found), found
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+
+
+@INTERPRETS
+def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_plain_program():
+    """The 4B's gated MLP as one dense paired product at 128 x 128 on one CTA, its column-local SwiGLU
+    holding a chunk of both accumulators read out 32 columns at a time (`pricing.hook_staging`: two tiles
+    sharing tcgen05's 64-column chunk), interpreted as a B200: as exact as the plain program from float64
+    truth, every chunk's columns where the plain program's are."""
+    tile = dataclasses.replace(TILE, block_n=128)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 256)), jnp.bfloat16),
+                *(jnp.asarray(rng.normal(size=(256, 256)) / 16, jnp.bfloat16) for _ in range(2)))
+
+    def launched(x, gate, up):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, gate, None, paired=up, epilogue=Hook(_gated), out_dtype=jnp.bfloat16,
+                             interpret_on_cpu=True)
+
+    def plain(*, truth: bool = False):
+        def run(x, gate, up):
+            wide = jnp.float64 if truth else jnp.float32
+            products = (jnp.dot(x.astype(wide), matrix.astype(wide)) for matrix in (gate, up))
+            out = _gated(*products)
+            return out.astype(jnp.float64 if truth else jnp.bfloat16)
+        return run
+
+    with generation.assumed("sm100"):
+        assert_as_exact(jax.jit(launched), jax.jit(plain()), draw,
+                        "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
+
+
+@COMPILES_ON_CPU
+def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_its_resources():
+    """The 4B's gated MLP as one paired product on one CTA at 128 x 128, its SwiGLU rounded as a gated MLP
+    rounds it (`test_gemm_paired.swiglu`) and declared column-local as `activations.gated_hook` is, read out
+    32 columns at a time (`pricing.hook_staging`), compiled by Mosaic for a compile-only B200 through ptxas:
+    within its shared and tensor memory, no register spilled, where read out 64 at a time it spilled 28
+    bytes under JAX 0.12.1.post4 (probe/gemm-pin5)."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from test_gemm_paired import swiglu
+
+    tile = dataclasses.replace(TILE, block_n=128)
+    case = support.KernelCase("tcgen05 rounded gated mlp", lambda: _gated_product(tile, ColumnLocal(swiglu)))
     found = compile_mosaic_kernels([case], "sm100")
     assert found and all(record.get("kernels") for record in found), found
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))

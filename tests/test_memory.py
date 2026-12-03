@@ -804,7 +804,7 @@ def test_a_host_placed_array_holds_none_of_its_devices_memory():
     from dew.training.memory import resident_on
 
     device = jax.devices()[0]
-    host = jax.sharding.SingleDeviceSharding(device, memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(device, memory_kind="pinned_host")
     on_device = jax.device_put(jnp.ones((64,), jnp.float32), device)
     on_host = jax.device_put(jnp.ones((256,), jnp.float32), host)
     assert resident_on({"device": on_device, "host": on_host}) == {device: on_device.nbytes}

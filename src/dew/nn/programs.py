@@ -32,8 +32,8 @@ from jax._src.interpreters import partial_eval
 from jax._src.lax import lax as jax_lax_internal
 from jax._src.literals import TypedNdArray
 from jax._src.pallas.mpmd import mpmd_map_p
+from jax._src.pallas.pallas_call import pallas_call_p
 from jax.core import ShapedArray, Tracer
-from jax.experimental.pallas import pallas_call_p
 from jax.extend.backend import backends
 
 from dew._devices import _lowering_target
