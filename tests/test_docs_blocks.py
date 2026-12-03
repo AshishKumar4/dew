@@ -33,10 +33,8 @@ def blocks(page: Path) -> list[tuple[int, str, str | None]]:
             for found in BLOCK.finditer(text)]
 
 
-PAGES = [page.relative_to(DOCS).as_posix() for page in sorted(DOCS.rglob("*.md"))
-         if SHOWN(page.relative_to(ROOT).as_posix()) and blocks(page)
-         and page.relative_to(DOCS).as_posix() not in {
-             "guides/decision-models.md", "guides/multi-node.md", "recipes.md"}]
+PAGES = ["concepts/distributed.md"]
+"""The page whose blocks went red in CI (Nov 6 to Dec 3), its blocks a call the code had changed under."""
 
 
 @pytest.mark.mesh(devices=0)

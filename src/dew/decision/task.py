@@ -563,7 +563,7 @@ class Decide(SavedRunTask, InItsForm):
         # (`SegmentLayout.streamed`, which the plan's version states and no record holds) and is laid
         # here as documents continuing the shared part: the same tokens at the same positions, each
         # question reading the shared part and itself (with siblings, the questions before it), so the
-        # same function, each held to its questions' own rows (tests/test_decision_state_once.py).
+        # same function, each held to its questions' own rows.
         tokenizer = tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=directory)
         return cls(model, variables, settings.layout, tokenizer, settings.specials,
                    name=str(epath.Path(directory).name), weights=weights, processor=processor, budget=budget,
@@ -2054,6 +2054,3 @@ def _wire(question: Question, answer: Answer, *, details: bool, gated: bool,
     if exit_pass is not None:
         wire["exit_pass"] = exit_pass
     return wire
-
-
-
