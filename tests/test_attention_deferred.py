@@ -1,42 +1,57 @@
-"""FlashAttention 3's intra-warpgroup overlap on an H100's forward (`Tiles.ahead` on a register family,
-`attention_mosaic_deferred`): each step's weighted values issued under the next step's logits and softmax,
-on par with the reference interpreted, and its launch compiled unserialized and unspilled on a compile-only
-H100."""
+"""FlashAttention 3's schedule on an H100's forward: its intra-warpgroup overlap (`Tiles.ahead` on a register
+family, `attention_mosaic_deferred`: each step's weighted values issued under the next step's logits and
+softmax) and its persistent launch (`Tiles.persistent`, `attention_mosaic_launch._persisted`: a program a
+multiprocessor walking its query tiles in turn), on par with the reference interpreted, and its launch
+compiled unserialized and unspilled on a compile-only H100."""
+
+import dataclasses
 
 import jax
 import jax.numpy as jnp
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, equations
 from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_mosaic
 
-ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
-"""A call of two 64-key tiles a query block's walk reaches, so a step's deferred product runs under the
-next one's softmax, the first step's from its zero weights and the last's the drain's."""
+ROWS, HEADS, KV_HEADS = 1, 2, 1
+"""Calls of two 64-key tiles a query block's walk reaches (or past it, 200 tokens, the last tile's queries
+padded), so a step's deferred product runs under the next one's softmax, the first step's from its zero
+weights and the last's the drain's; two query tiles, one a head, which a persistent launch's one program
+walks in turn."""
 
 
-def drawing(width: int):
+def drawing(tokens: int, width: int):
     """A draw `(query, key, value)` by seed: unit Gaussians in bf16."""
     def draw(seed):
         streams = jax.random.split(jax.random.key(seed), 3)
-        return tuple(jax.random.normal(stream, (ROWS, TOKENS, heads, width), jnp.float32).astype(jnp.bfloat16)
+        return tuple(jax.random.normal(stream, (ROWS, tokens, heads, width), jnp.float32).astype(jnp.bfloat16)
                      for stream, heads in zip(streams, (HEADS, KV_HEADS, KV_HEADS), strict=True))
 
     return draw
 
 
+def _grids(fn, *args) -> list[tuple]:
+    """The grids of the Pallas launches `fn` traces."""
+    return [tuple(eqn.params["grid_mapping"].grid) for eqn in equations(jax.make_jaxpr(fn)(*args).jaxpr)
+            if eqn.primitive.name == "pallas_call"]
+
+
 @INTERPRETS
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
 @pytest.mark.parametrize("width", [64, 128])
-def test_a_deferring_forward_is_on_par_interpreted(width, causal):
-    """The H100 forward pinned to defer its weighted values (`Tiles.ahead`) under the interpreter: its output
-    on par with the reference's (check 1)."""
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=causal)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA, ahead=True)
+@pytest.mark.parametrize("tokens, persistent", [(128, False), (128, True), (200, True)],
+                         ids=["128", "128-persistent", "200-persistent"])
+def test_a_deferring_forward_is_on_par_interpreted(tokens, persistent, width, causal):
+    """The H100 forward pinned to defer its weighted values (`Tiles.ahead`), and `persistent` on one program
+    walking every query tile in turn, under the interpreter: its output on par with the reference's (check
+    1), its persistent launch one program."""
+    spans = template.spans(tokens, tokens, ROWS, causal=causal)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA, ahead=True, persistent=persistent or None)
     target = generation.gpu_target("sm90")
+    target = dataclasses.replace(target, multiprocessors=1) if persistent else target
 
     def ours(query, key, value):
         with _device(interpret=True, target=target), _pinned(tiles):
@@ -45,17 +60,20 @@ def test_a_deferring_forward_is_on_par_interpreted(width, causal):
     def reference(query, key, value):
         return template.reference(query, key, value, spans)
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), drawing(width), f"deferring forward {width}",
+    draw = drawing(tokens, width)
+    assert not persistent or (1,) in _grids(ours, *draw(0)), "its persistent launch is one program"
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"deferring forward {tokens} {width}",
                     seeds=SEEDS)
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("width", [64, 128])
-def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(width):
+@pytest.mark.parametrize("width, persistent", [(64, None), (128, None), (128, True)],
+                         ids=["64", "128", "128-persistent"])
+def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(width, persistent):
     """Qwen3-8B's 32 heads over 8, 8,192 causal tokens, an H100's forward deferring its weighted values at 64
-    x 128 on two consumers: every launch compiled by ptxas spilling nothing and certified, its warpgroup MMAs
-    not serialized (`mosaic_failures`), where issuing the next logits ahead serialized them at width 128
-    (C7514) and spilled at 64 (C7511)."""
+    x 128 on two consumers, launched a program a query tile or `persistent`: every launch compiled by ptxas
+    spilling nothing and certified, its warpgroup MMAs not serialized (`mosaic_failures`), where issuing the
+    next logits ahead serialized them at width 128 (C7514) and spilled at 64 (C7511)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -67,7 +85,8 @@ def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(widt
         op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
                                                   natural=attention_mosaic.NATURAL)
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        config = op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=True))
+        config = op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=True,
+                                                         persistent=persistent))
         case = KernelCase("deferring forward", lambda: op.lowering(ba, config))
         found = compile_mosaic_kernels([case], "sm90")
     failed = mosaic_failures(found)
