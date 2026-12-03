@@ -7,7 +7,7 @@ resume claim's four processes, where these take about 6 (row 7006)."""
 import dataclasses
 import functools
 import itertools
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import jax
@@ -102,14 +102,29 @@ def diffusion_rl_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, 
     return compilation_cache_counts()
 
 
+def probed[T](read: Callable[[], T]) -> T:
+    """What `read` computes past the persistent cache (`dew._cache.uncached`), neither reading a program
+    there nor writing one: a probe of a run's state, outside what the run's process counts of the cache and
+    leaves in it for a resumed run's (row 15223: written there, a probe's program was one the resumed run
+    read uncounted)."""
+    from dew._cache import uncached
+    from dew.telemetry.instrumentation import compilation_cache_counts
+
+    before = compilation_cache_counts()
+    with uncached():
+        found = read()
+    assert compilation_cache_counts() == before, (before, compilation_cache_counts())
+    return found
+
+
 def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     """A JEPA encoder trained over images read as the cell reads, its modules computing in the cell's dtype,
     its mesh its devices' fsdp split, in this process in `phase` (`Phase`): every step's gradient finite;
     and, a run of the cell from its start to its end (`Phase.whole`: its own, or the resume claim's
     uninterrupted run), its target encoder (the context encoder's average) moved from where it started and
     apart from the live encoder, and the trained encoder's representations of a held batch finite and not
-    all one value. Its process's persistent-cache counts as its run ended, the held batch's encoding not
-    among them."""
+    all one value, both read past the persistent cache. Its process's persistent-cache counts as its run
+    ended."""
     from test_jepa import GRID, RES, image_batches, images, make_encoder, make_predictor
 
     from dew.batch import part
@@ -131,8 +146,10 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
                       advanced=TrainerAdvanced(layout=Layout(min_shard=256), data_resume=ran.data_resume),
                       tracker=tracker, checkpoints=Checkpoints(str(Path(root) / "runs" / ran.name)))
     # The state a fresh run starts from, pure (`Trainer.initial_state`): read before the run, it moves
-    # nothing of it.
-    start = jax.tree.map(np.asarray, trainer.initial_state().ema) if ran.whole else None
+    # nothing of it. Compiled past the persistent cache (`uncached`), as is the encoding below: a program
+    # either wrote there is none the run compiled, and the resumed run's process would read it uncounted
+    # (row 15223).
+    start = probed(lambda: jax.tree.map(np.asarray, trainer.initial_state().ema)) if ran.whole else None
     with run_precision(numerics_of(cell["precision"])):
         state = trainer.fit(rows.read(cell["read"]).batch(8), steps=STEPS, log_every=1, stop=ran.stop,
                             resume=ran.resume)
@@ -144,8 +161,8 @@ def jepa_trained(cell: Mapping, root: str, phase: Mapping) -> dict[str, float]:
     live = jax.tree.leaves(state.variables["params"]["context_encoder"])
     assert target and any(not np.array_equal(np.asarray(a), b) for a, b in zip(target, began, strict=True))
     assert any(not np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(target, live, strict=True))
-    represented = np.asarray(objective.encode(part(state.variables, "context_encoder"), images(batch=4)),
-                             np.float32)
+    represented = probed(lambda: np.asarray(
+        objective.encode(part(state.variables, "context_encoder"), images(batch=4)), np.float32))
     assert np.isfinite(represented).all() and np.ptp(represented) > 0
     return counts
 
