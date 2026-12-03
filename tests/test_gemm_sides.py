@@ -327,3 +327,20 @@ def test_a_hooked_forward_is_taken_only_where_a_launch_takes_its_epilogue(kernel
     with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
         assert gemm.takes_epilogue(rows, matrix, epilogue, out_dtype=jnp.bfloat16) is taken
     assert not found
+
+
+def test_a_side_the_epilogue_reduces_keeps_its_own_gradient():
+    """A `[1, width]` side the epilogue sums over its singleton rows (`acc + b.sum(axis=0)`), not a bias it
+    only broadcasts: its gradient its own program's, each column the sum of its rows' cotangents once (2
+    under unit cotangents over two rows), where read spread to every row it summed every row's copy (4,
+    row 15193)."""
+    x = jnp.ones((2, 8), jnp.float32)
+    w = jnp.ones((8, 4), jnp.float32)
+    bias = jnp.zeros((1, 4), jnp.float32)
+
+    def hooked(bias):
+        epilogue = Hook(lambda acc, b: acc + b.sum(axis=0), (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
