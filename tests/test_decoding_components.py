@@ -111,5 +111,3 @@ def test_prompt_repetition_penalty_reads_only_the_prompt(penalty):
 
 
 PENALTIES = recording(Path(__file__).resolve().parent / "fixtures" / "decoding" / "penalties.npz")
-
-

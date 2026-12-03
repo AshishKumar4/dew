@@ -148,5 +148,3 @@ def test_a_float64_merge_keeps_what_float64_holds(way):
         outputs = np.asarray([[2.0 ** 900], [-(2.0 ** 900)], [2.0 ** -900]])
         merged = _ways(_merge, "a float64 merge")[way](outputs, np.ones(3), np.zeros(3))
         assert np.asarray(merged).tolist() == [2.0 ** -900 / 3]
-
-

@@ -247,5 +247,3 @@ def pipeline_arms(_):
         loaded, variables = perturbed_export(EXPORT, Path(scratch))
     assert digests(EXPORT) == json.loads(EXPORT_DIGESTS.read_text())
     return export_arms(loaded, variables, EXPORT)
-
-

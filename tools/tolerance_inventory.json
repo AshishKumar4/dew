@@ -221,10 +221,6 @@
    "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_hf_decoder_hybrids.py": {
-   "comparisons": 8,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_hf_decoder_moe.py": {
    "comparisons": 14,
    "lane": "Models, Serving & RL"

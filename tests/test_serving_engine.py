@@ -79,5 +79,3 @@ def test_a_requests_callback_reloads_from_inside_its_step():
         assert server.submit("y").result() == ("b", "b", "y", 2.0)
     finally:
         engine.close()
-
-

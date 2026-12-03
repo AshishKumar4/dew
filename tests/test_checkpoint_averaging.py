@@ -30,7 +30,6 @@ from dew.training import MeshSpec, Trainer
 STAGED = MeshSpec(fsdp=2, stage=2)
 """Two pipeline stages beside two fsdp shards, over eight devices: the decoder's two layers one a stage."""
 
-"""Check 1's declared seeds for three runs' fp32 mean against float64's."""
 
 LOADING = Loading(workers=0, threads=1, read_buffer=1)
 TOKENS = jnp.arange(1, 9)[None, :]
@@ -141,5 +140,3 @@ def running(*leaves) -> np.ndarray:
     for count, leaf in enumerate(leaves[1:], start=2):
         mean = _taken(mean, np.asarray(leaf, np.float32), count, "run", "first")
     return mean
-
-

@@ -27,10 +27,6 @@ WEIGHT_DECAY = 1e-2
 """The reference run's kernel decay (tools/torch_optim_reference.py)."""
 
 
-"""Adam's moments stored in its float64 parameters' dtype, where a run stores them in float32
-(`dew.optim.Adam.state_dtype`): the same algorithm read in float64 for the oracle rule."""
-
-
 def run(solver: optax.GradientTransformation, initial, grads) -> dict[str, list[jax.Array]]:
     """The parameters after each update, each reading its stored gradients."""
     params = dict(initial)
@@ -106,5 +102,3 @@ def test_a_run_saved_before_the_clip_pooled_its_maxima_resumes_and_steps_on(tmp_
     clip = (resumed.opt_state if groups is None else resumed.inner.opt_state)["z_clip"]
     assert int(resumed.step) == 2 and np.all(np.asarray(clip.steps) == 1)
     assert all(np.all(np.asarray(pooled) == 0) for pooled in clip.pooled.values())
-
-

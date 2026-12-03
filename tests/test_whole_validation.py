@@ -27,7 +27,6 @@ from dew.registry import objectives
 
 ROWS = 8
 """A batch's rows: one per device of the lane's eight."""
-"""TRL's token-accuracy references (`tools/token_accuracy_reference.py`)."""
 RECORDS = 9
 """The split: a batch and one record, so on two processes one share runs out
 a batch before the other's and covers it with a copy of its last."""
@@ -245,5 +244,3 @@ def named_records(mesh=None) -> list[tuple[str, int, int]]:
     objective, names = Features(), Names()
     Evaluation.run(objective, objective.init(jax.random.key(0)), data.val, key=0, metrics=(names,), mesh=mesh)
     return names.seen
-
-

@@ -74,5 +74,3 @@ def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():
     memory = jax.jit(chunked).lower(state, params, params).compile().memory_analysis()
     assert memory is not None
     assert memory.temp_size_in_bytes <= 2 * (2 * 512 * 512 * 4)
-
-

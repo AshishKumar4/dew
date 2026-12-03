@@ -63,5 +63,3 @@ def test_macro_f1_pools_each_class_over_a_pass_and_keeps_questions_classes_apart
     assert metric.finalize(accumulated) == np.mean(
         [2 * true / (2 * true + false + missed) for true, false, missed in accumulated.values()])
     assert count.finalize(counted) == len(gold)
-
-

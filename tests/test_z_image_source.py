@@ -296,5 +296,3 @@ def test_pipeline_walk_matches_the_source(load, source, record, request):
     assert_as_exact(native, as_given(lambda x_T: source_walk(narrow, x_T)), draw, f"Z-Image {load} walk",
                     seeds=PIPELINE_SEEDS["walk"],
                     truth_fn=as_given(lambda x_T: widened_call(wide, lambda pipe: source_walk(pipe, x_T))))
-
-

@@ -118,12 +118,6 @@ def walk(forms, values, chunks: range, state, axes: dict = OPERANDS, size: int =
     return outputs, state
 
 
-"""The SSD's walks each token reading the state after it or entering it (`Scan.reads`, RWKV-6's), over
-`draw`'s inputs, and reading before over `vanishing_draw`'s, a decay vanishing at a token with no reset; and
-each reading after its decay apart from its group's writes, a group of one, Mamba-3's ranks of two, four
-tokens, and two over vanishing decays."""
-
-
 def squared(h, x, dt, B, C, rate, skip):
     del C, skip
     return jnp.exp(dt * rate) * h * h + B[:, None] * x[None, :]
@@ -232,9 +226,6 @@ def rwkv_draw(seed, per_key: bool = False):
 VANISHED = -200.0
 """A log decay that vanishes alone (`exp(-200)`, zero in float32), no document's start."""
 
-"""A gate saturated at a document's start's own exponent (`scan.RESET_DECAY`), no document's start: RWKV7's
-`-exp(x)` past it at `x` of about 9.2."""
-
 
 def scanned(update_fn, readout_fn):
     """`update_fn`'s token scan, each token reading the state after it (`readout_fn`), from the state given
@@ -303,11 +294,6 @@ def test_a_chunk_form_any_target_extracts_computes_the_token_scan(update_fn, ope
 WIDE = 128
 """A production gated delta net's head: its keys' and its values' width (Qwen3.5's)."""
 
-"""The chunk the delta rule's portable walk takes at that width (`recurrence_chunk.held_chunk`)."""
-
-
-"""A scalar SSD's operands and their axes."""
-
 
 def adjoint(forms, chunk_of_values, count: int):
     """A loss's gradient through the derived forms: the chunks walked forward from a zero state, or from
@@ -347,11 +333,6 @@ def gradient_of(tokenwise_fn, names):
         return dict(zip(names, pullback(cotangents), strict=True))
 
     return run
-
-
-"""The forms correcting the state a token enters: RWKV7's erase along its own vector (`rwkv_erase`, rank two,
-`linear_scan.Affine.erased_before`) and the delta rule's along its write's (`delta_before`, rank one,
-`Affine.corrected_before`), each its update, readout, operands (a head's decay, a key's) and draw."""
 
 
 def pulled(run):
@@ -543,5 +524,3 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
 
 APART = dataclasses.replace(TWO_SIDED_FORMS, reads="apart")
 """Two-sided GLA read apart from its own write, which no form takes."""
-
-

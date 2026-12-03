@@ -221,5 +221,3 @@ def _recording(path: Path, keys: dict[str, float], revision: str = "1", **placed
     arrays = {key: np.full(1, value) for key, value in keys.items()}
     np.savez(path, provenance=np.asarray(json.dumps(recorded)), **arrays)
     return path
-
-

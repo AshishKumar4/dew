@@ -262,12 +262,6 @@ operation `_apart_bound` bounds, each rule that carries a floor to a quotient (`
 may have overflowed under each equation that reads it, and each sign the region claims."""
 
 
-"""The programs no bound is stated of where a value of theirs may have overflowed, by whether it may for a
-`y` up to `2**top` in a dtype: what reads an infinity, or the NaN two make, is bounded by nothing; nor is a
-quotient by a value whose composed floor the dtype holds no normal power of."""
-"""The programs no bound is stated of at all: a sign read through a reciprocal of a value that may be a zero
-of either sign, a root or a logarithm of a value that may be under zero, a quotient by a difference that may
-be zero."""
 APART_DTYPES = (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64)
 
 
@@ -297,8 +291,3 @@ def test_a_bound_over_the_reals_is_stated_of_operands_proven_finite_alone(fn, de
     if not declared:
         bounded = terms.region(jax.make_jaxpr(fn)(*operands), {0: (-1.0, 1.0), 1: (1.0, 2.0)})
         assert bounded.magnitudes.get(terms.key(bounded.outputs[0])) is not None
-
-
-"""A declaration's constant, an array the derivation reads as a constant of its program."""
-
-

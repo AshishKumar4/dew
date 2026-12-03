@@ -64,5 +64,3 @@ choice it reads as now and the kernel it names there."""
 
 
 LAYOUT = ROOT / "tests" / "fixtures" / "runs" / "hybrid-dit-176m" / "layout.json"
-
-

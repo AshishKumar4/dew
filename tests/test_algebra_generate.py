@@ -54,10 +54,6 @@ def test_the_written_modules_are_what_generation_writes(on_its_platform):
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
 
 
-"""The command as `python -m dew.algebra.generate` runs it (its `__main__` handing over to the module the
-declaring modules register with), that module's `DECLARING` the isolated one alone."""
-
-
 def exponentials(x):
     """`exp(x)`, a stable form's declaration in miniature."""
     return jnp.exp(x)
@@ -138,5 +134,3 @@ PROGRAMS = {
     "no outputs": lambda x, y: (),
     "a NaN's payload": lambda x, y: jax.lax.bitcast_convert_type(jnp.full_like(x, PAYLOAD), jnp.int32),
 }
-
-

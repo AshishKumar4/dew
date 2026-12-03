@@ -122,4 +122,3 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 16), jnp.float32))
     assert_forks_as_own_rows(mixer, variables, 16, layout, "Mamba", rows=32,
                              gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
-

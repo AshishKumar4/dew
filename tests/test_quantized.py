@@ -116,9 +116,6 @@ def source_tensors(loaded, variables):
             **{layout.name: layout.export(variables, mode) for layout in loaded.weight_layouts}}
 
 
-"""Check 1's declared seeds for the reloaded FP8 model against an independent dequantized-weight forward."""
-
-
 # --------------------------------------------------------------------------
 # The real checkpoint
 # --------------------------------------------------------------------------
@@ -131,5 +128,3 @@ SHARD = "model-00001-of-000163.safetensors"
 SOURCES = (("deepseek-ai/DeepSeek-V3", None), ("deepseek-ai/DeepSeek-V3.2-Exp", "ue8m0"))
 """The two released formats, and the `scale_fmt` each config declares. Layer
 zero's kv_a_proj lives in the first shard of both."""
-
-

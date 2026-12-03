@@ -180,5 +180,3 @@ def _quantized_values() -> np.ndarray:
     owed = np.float32(bits.NVFP4_OWED) * np.asarray(tensor)
     return np.asarray(ahead_arm(jax.jit(bits.nvfp4_decoded), "an NVFP4 tile's values, decoded")(
         np.asarray(words), np.asarray(scales)), np.float32) * owed
-
-

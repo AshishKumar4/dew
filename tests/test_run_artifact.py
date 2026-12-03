@@ -342,5 +342,3 @@ def test_a_policy_saved_beside_its_critic_loads_where_a_direct_read_places_it(ax
     assert recast.variables is task.variables
     wide = TextGeneration.from_run(run, ema=False, dtype="float32", **placement)
     assert_placed_as(recast.placed, wide.placed, "its copy over the model at fp32")
-
-

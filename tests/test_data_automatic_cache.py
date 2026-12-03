@@ -189,5 +189,3 @@ class Plain:
     """A dataclass of no module of Dew's, which the artifact codec has no schema for."""
 
     name: str = "plain"
-
-

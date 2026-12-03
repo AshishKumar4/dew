@@ -129,5 +129,3 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
                     jax.jit(lambda *xs: run_forked(forms_full, xs, strided=False)), forked_draw,
                     f"strided forked hooks stride={stride} origin={origin}", seeds=8,
                     truth_fn=jax.jit(forked_ref))
-
-

@@ -167,9 +167,6 @@ def merged_whole(forms: derive.Derived):
     return run
 
 
-"""A declaration closing over a typed key's declared draws against its whole function (check 1)."""
-
-
 def unscaled(q, k, v, rows, keys):
     """A walked sum of local products that takes no rescale: each key's score times its value, summed."""
     del rows, keys
@@ -262,10 +259,6 @@ def unshifted(q, k, v, rows, keys):
     return (p @ v) / jnp.sum(p, axis=-1)[:, None]
 
 
-"""A process that derives a declaration's forms at a shape twice, registers a rule set, and asks for them
-again."""
-
-
 def peaks(q, k, v, rows, keys):
     """Each query's largest logit over the keys it sees, -inf for a query that sees none."""
     del v
@@ -313,10 +306,3 @@ def gradients(q, k, v):
     out = jnp.exp(s - lse[:, None]) @ v
     do = jnp.cos(out)
     return q, k, v, do, lse, jnp.sum(do * out, axis=-1)
-
-
-"""The zero-mass covariance witnesses' values: `2^70` beside zero, `2^127` and float32's largest whose
-signs cancel, `2^63`, `1.25 * 2^63` (its square's boundary) and `2^64` (whose square overflows) beside them,
-`2^-45` (a small entry beside large ones) and the minimum normal `2^-126` (a weight direction)."""
-
-

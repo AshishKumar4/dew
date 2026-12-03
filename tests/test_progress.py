@@ -64,5 +64,3 @@ def test_a_custom_training_step_refuses_a_module_that_reads_the_progress_it_does
     trained = Trainer(plain, optax.sgd(0.0), key=0,
                       advanced=TrainerAdvanced(step=stepping(nn.Dense(1)))).fit(data(), steps=1)
     assert int(trained.step) == 1
-
-

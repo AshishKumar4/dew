@@ -61,5 +61,3 @@ def _inverted(raw, feature):
 
 
 inverted = tfds.decode.make_decoder()(_inverted)
-
-

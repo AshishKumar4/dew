@@ -721,5 +721,3 @@ def test_every_shape_fact_is_the_shape_its_term_computes(name, index, rule):
 
 
 READS = [(name, index, rule) for name, index, rule in RULES if name == "carrying"]
-
-

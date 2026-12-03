@@ -81,5 +81,3 @@ def gone_within(pid: int, seconds: float) -> bool:
         return bool(select.select([ended], [], [], seconds)[0])
     finally:
         os.close(ended)
-
-
