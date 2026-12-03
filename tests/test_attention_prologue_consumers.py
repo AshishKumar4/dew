@@ -168,9 +168,14 @@ def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
     """A bfloat16 Qwen3 layer's uncached call at a head width no consumer holds its prologue at (256), traced
     for an H100 on the template: the call takes its prologues before it as its model's eager program does
     (`template.prologued` running `rope.rotation_prologue`'s whole form, its norm module's own call), so it
-    routes the eager call's kernels, its norm's among them (taken by XLA as plain jnp, GH200's compiled
-    forward held 32 MiB more and ran 10% longer than the eager one, M-NA-104)."""
+    routes the eager call's kernels, its norm's among them, each launched on the eager call's operands
+    (taken by XLA as plain jnp, GH200's compiled forward held 32 MiB more and ran 10% longer than the eager
+    one, M-NA-104; its norm's weight handed `[1, D]`, the norm kernel weighed none and the step held 74 MB
+    more, M-NA-105)."""
+    from jax.experimental.pallas import pallas_call_p
     from jax.sharding import Mesh
+
+    from dew.nn.programs import equations
 
     context = _context(norm_eps=1e-6, scale_after_cast=True)
     layer = CausalSelfAttention(dataclasses.replace(context, head_dim=256))
@@ -181,7 +186,9 @@ def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
     def routed(call):
         with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
               generation.chosen(attention="template"), generation.routes() as routes):
-            jax.eval_shape(call, params, x)
-        return sorted(repr((route.choice, route.kernel)) for route in routes)
+            traced = jax.make_jaxpr(call)(params, x)
+        launched = [tuple(str(v.aval) for v in eqn.invars) for eqn in equations(traced.jaxpr)
+                    if eqn.primitive is pallas_call_p]
+        return sorted(repr((route.choice, route.kernel)) for route in routes), sorted(map(repr, launched))
 
     assert routed(layer.apply) == routed(_probed(layer))
