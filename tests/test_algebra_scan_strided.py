@@ -409,9 +409,12 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
             def step(state, token):
                 h, own = state
                 t, qt, kt, vt, gt, bt = token
-                h, own = before(t, h, own)
+                # The replay's hooks (`before(t, h, step, carried)`, `after(t, h, out, carried)`), the step
+                # unread here.
+                h, _, own = before(t, h, None, own)
                 h = gated_delta(h, qt, kt, vt, gt, bt)
-                return (h, after(t, h, own)), gated_readout(h, qt, kt, vt, gt, bt)
+                out, own = after(t, h, gated_readout(h, qt, kt, vt, gt, bt), own)
+                return (h, own), out
 
             (h_end, own_end), outs = jax.lax.scan(
                 step, (h_in, carried_in), (jnp.arange(chunk), q_in, k_in, v_in, g_in, beta_in))
