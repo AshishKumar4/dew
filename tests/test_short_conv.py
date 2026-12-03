@@ -6,6 +6,7 @@ tier runs them on the GPU, with the training shapes' tests: there each output's 
 distance is held to XLA's own by tests/reference_error.py's rule.
 """
 
+
 import functools
 
 import jax
@@ -20,12 +21,17 @@ from dew.nn.kernels.short_conv import xla_conv1d
 
 pytestmark = pytest.mark.kernel
 
+
 DELTA = ((128, 128), (128, 128), (128, None))
 """A delta rule's pieces at a warpgroup's widths (`templates.recurrence.conv.fits`): queries and keys of one
 128-wide head each, l2-normalised, and values."""
+
+
 SHARDED_SEEDS = 8
 """The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`), sized by
 `seeds_for`: the fewest for which one device compared with itself resolves the factor."""
+
+
 """A delta rule's queries, keys and values on two 16-wide heads: the keys and queries normalised."""
 
 
@@ -187,3 +193,6 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
 
 
+FORKED_GRADIENT_SEEDS = {"permuted": 32, "one token each": 32, "tree": 32}
+"""Check 1's declared seeds for LFM2's gated short convolution's gradients over forks by layout
+(`forks_support`), sized by `seeds_for` on armada."""

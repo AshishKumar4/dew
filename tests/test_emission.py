@@ -149,6 +149,7 @@ SCALAR_PREDICATES = [
 """Integer and boolean predicates on a warpgroup's index, each with the exponentials each of two warpgroups'
 programs prices where its row is exponentiated as it holds (`emission.emitted`)."""
 
+
 SCALAR_IDS = ["truncated-quotient", "negative-divisor", "remainder-sign", "int8-wrap", "logical-shift",
         "shift-past-width", "arithmetic-shift-past-width", "int4-shift", "float-unknown",
         "quotient-by-zero-unknown",
@@ -387,5 +388,3 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     reductions = ("global_reductions", "pair_reductions", "quad_reductions")
     assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
     assert any(getattr(plain, name) for name in reductions)
-
-

@@ -3,6 +3,7 @@
 exact products (check 2's native GEMM contract, tests/native_certificates.py); the MoE dispatcher's
 implementations; and the cost model (`dew.nn.kernels.templates.cost`) on analytic launches."""
 
+
 import dataclasses
 import functools
 import itertools
@@ -34,11 +35,16 @@ from dew.nn.moe import expert_projection
 
 pytestmark = pytest.mark.kernel
 
+
 SIZES = {"ragged": [0, 70, 1, 100, 0], "one-group": [200], "all-empty": [0, 0, 0], "aligned": [64, 64, 64, 8],
          "unrouted-tail": [3, 0, 120], "tile-boundaries": [100, 0, 128, 129, 3, 40]}
+
+
 ROWS, DEPTH, WIDTH = 200, 128, 256
 """The rows a draw holds at least (`operands`): its groups' rows where they are more (`tile-boundaries`: 400,
 groups that start inside a 128-row tile, end past one, and an empty one between)."""
+
+
 SEEDS = 8
 """Each site's declared draws (`reference_error.seeds_for` of the plain program on them)."""
 

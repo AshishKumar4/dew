@@ -39,7 +39,6 @@ from dew.mesh import LayoutRefused
 from dew.nn.activations import logistic, silu
 from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
-from dew.nn.derivatives import portable_formed
 from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels.recurrence import Hooks, skip_added
@@ -50,7 +49,7 @@ from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step
 from dew.nn.mixers.mamba2 import MambaRMSNormGated
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import at_least_fp32, float32_dot_general, softplus
+from dew.nn.precision import at_least_fp32, biased, float32_dot_general, softplus
 from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.scatter import gather_positions
 
@@ -65,15 +64,6 @@ gate (mamba_ssm's strictly lower scores and `gamma q . k` apart, `mamba3_siso_fw
 R > j // R`, `mamba3_mimo_fwd.py`): read whole, the op weighed them at the folded gate and its rank terms
 took the next token's share back off, which cancelled at a document's first token, its output there 22
 times the recurrence's worst row from float64 (row 7402)."""
-
-
-def _biased(value, bias):
-    """`value` plus the parameter `bias` (broadcast against it) through the rule
-    (`derivatives.portable_formed`): its reverse mode returns `value`'s cotangent only with the bias's
-    gradient formed, so XLA puts no layer's bias gradient off to the step's end with the cotangents it sums
-    (row 6471's guard: a Mamba-3 step's `B` and `C` biases' gradients, put off so, held every layer's rotated
-    keys' and queries' cotangents and the rotation's sines to the end)."""
-    return portable_formed(jnp.add)(value, bias)
 
 
 def _per_head(t, heads: int):
@@ -487,8 +477,8 @@ class Mamba3(nn.Module):
         for t, norm, bias in ((B, self.B_norm, self.B_bias), (C, self.C_norm, self.C_bias)):
             ranked = t.reshape(batch, length, self.mimo_rank, self.n_groups, self.state_size)
             normed = _per_head(norm(ranked).astype(wide), self.num_heads)
-            keys.append(_biased(normed, jnp.swapaxes(bias, 0, 1)).astype(projected.dtype))
-        step = softplus(_biased(dt.astype(wide), self.dt_bias))
+            keys.append(biased(normed, jnp.swapaxes(bias, 0, 1)).astype(projected.dtype))
+        step = softplus(biased(dt.astype(wide), self.dt_bias))
         decay = jnp.minimum(-_heavy_tail(A.astype(wide)), -self.A_floor)
         rates = (jnp.tanh(angles.astype(wide)) * jnp.pi)[:, :, None]
         x, z = (t.reshape(batch, length, 1, self.num_heads, self.head_dim) for t in (x, z))

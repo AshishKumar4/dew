@@ -83,6 +83,74 @@ def test_a_launchs_kernels_are_named_alike_on_every_part_of_one_generation_and_s
 
 
 @COMPILES_ON_CPU
+def test_a_launch_two_builds_judge_compiles_alone_once_and_takes_each_judges_verdict(tmp_path):
+    """Within `report.judged_alike`, an H100 forward certified under one build's judge and then another's (a
+    compile gate's two CUDA builds, `report.judging`, each its own verdicts' store) is compiled alone once,
+    the second judge remaking its own copy of that compile's kernels: each verdict its own judge's, the
+    second holding where the first refused every kernel in place. In a process of its own, whose Mosaic
+    compiles are the H100's alone."""
+    from process_support import fresh
+
+    found = fresh(JUDGED_ALIKE, cache_dir=tmp_path / "cache")
+    assert found["verdicts"][0] and set(found["verdicts"][0]) == {1} and found["verdicts"][1] == [], found
+    assert found["compiles"][0] >= 1 and found["compiles"][1] == 0, found
+
+
+JUDGED_ALIKE = """
+import contextlib
+import dataclasses
+import json
+import tempfile
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report
+
+
+class Judged:
+    # A certification's judge (`report.Judge`): each kernel kept as compiled, or where `refusing` refused
+    # (`Binary.blocked`) in the dict it is handed.
+    def __init__(self, *, refusing):
+        self.refusing = refusing
+
+    @contextlib.contextmanager
+    def compiling(self):
+        yield
+
+    def __call__(self, kernels):
+        for name, (module, binary) in list(kernels.items()):
+            if self.refusing:
+                kernels[name] = (module, dataclasses.replace(binary, blocked=1))
+        return kernels
+
+
+compiles = []
+jax.monitoring.register_event_duration_secs_listener(
+    lambda event, duration, **_: compiles.append(event)
+    if event == "/jax/core/compile/backend_compile_duration" else None)
+device = generation.compile_only_gpus("sm90")[0]
+placed = NamedSharding(Mesh([device], ("x",)), PartitionSpec())
+q, k = [jax.ShapeDtypeStruct((1, 640, heads, 128), jnp.bfloat16, sharding=placed) for heads in (4, 2)]
+verdicts, counts = [], []
+with generation.assumed("sm90"), report.certifying(device):
+    op, args = am._forward_call(q, k, k, a.spans(640, 640, 1, causal=True), None, scale=None,
+                                natural=am.NATURAL, bounded=True)
+    ba = op.bind(*args, interpret=False, residuals=a.Kept.NONE)
+    config = op.derived(ba, generation.gpu_target())
+    with report.judged_alike():
+        for build, judge in (("cuda13", Judged(refusing=True)), ("cuda12", Judged(refusing=False))):
+            before = len(compiles)
+            with (tempfile.TemporaryDirectory() as kept, tuning.verdicts_kept_in(kept), report.refusals(),
+                  report.judging(build, judge)):
+                refused = report.certified(op, ba, config)
+            verdicts.append([binary.blocked for binary in refused])
+            counts.append(len(compiles) - before)
+print(json.dumps({"verdicts": verdicts, "compiles": counts}))
+"""
+
+
+@COMPILES_ON_CPU
 def test_a_launch_is_certified_once_a_machine(tmp_path):
     """A launch certified by one process (`report.certified`: compiled alone, its verdict stored with the
     kernel picks) is certified in the next on the same machine by its stored verdict, nothing compiled, the

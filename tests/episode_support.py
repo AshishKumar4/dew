@@ -25,12 +25,22 @@ from tool_policy import (
     SIXTEEN,
     START,
     TURNS,
+    VOCAB,
     WRONG,
     ToolPolicy,
 )
 
 from dew.inference import Draw, TextGeneration
-from dew.objectives.rl import GRPOObjective, RolloutScheduler, Snapshot, Synchronous, Task
+from dew.objectives.rl import (
+    GRPOObjective,
+    PPOObjective,
+    PPORollout,
+    RolloutScheduler,
+    Snapshot,
+    Synchronous,
+    Task,
+    ValueHead,
+)
 from dew.objectives.rl.episodes import EpisodeCollector, EpisodeId, EpisodeStatus, Observation
 from dew.rl.sandbox import SandboxLimits, SubprocessEnvironment
 from dew.sampling import Sampling
@@ -130,6 +140,27 @@ def build(harness=None, *, record=None, accumulation=1, **changes):
         record=record,
     )
     return trainer, replace(collector, **changes)
+
+
+class TokenFeatures(nn.Module):
+    """A critic's features: each token's one-hot row, scaled by a weight of each vocabulary id."""
+
+    @nn.compact
+    def hidden_states(self, tokens, train=False, *, coordinates=None):
+        scale = self.param("scale", nn.initializers.ones, (VOCAB,))
+        return jax.nn.one_hot(tokens, VOCAB) * scale
+
+
+def build_ppo(verifier=verify, gamma=.97, *, lam=.9, split="auto", **policy_options):
+    """A PPO trainer over the tool policy, its critic a `TokenFeatures` value head, and its rollout."""
+    objective = PPOObjective(ToolPolicy(), PROMPT + RESPONSE - 1,
+                             critic=ValueHead(TokenFeatures()), beta=.03, **policy_options)
+    trainer = Trainer(objective, optax.sgd(.05), key=jax.random.key(19), split=split)
+    episodes = EpisodeCollector(objective.policy(objective.init(jax.random.key(19))), Harness(), verifier,
+                                PROMPT, RESPONSE, TURNS, sampling=SAMPLING)
+    rollout = PPORollout(objective, episodes, groups=GROUPS, gamma=gamma, lam=lam)
+    trainer.rollout = rollout
+    return trainer, rollout
 
 
 def episode_scheduler(collector, objective, **changes) -> RolloutScheduler:

@@ -1,6 +1,7 @@
 """Check 1's arms beside Dew's and its reference (`assert_as_exact`'s `library_fn` and `also`): each is held
 as the reference is."""
 
+
 import itertools
 
 import jax
@@ -114,5 +115,3 @@ def test_an_arm_whose_launch_takes_a_local_hook_runs_from_its_store(tmp_path):
             found = np.asarray(ahead_arm(doubled, "a doubled product, stored")(x, w))
     assert not (tmp_path / UNPREPARED).exists(), (tmp_path / UNPREPARED).read_text()
     np.testing.assert_array_equal(found, expected)
-
-

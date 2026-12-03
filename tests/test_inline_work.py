@@ -1,6 +1,7 @@
 """An inlined Mosaic GPU body's work as a kernel's emission counts it: read from the code the body emits
 (`dew.nn.kernels.templates.inline_work`), each op over a warpgroup's lanes (row 12466)."""
 
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -17,6 +18,7 @@ from dew.nn.kernels.templates import emission, inline_work
 from dew.nn.kernels.templates.cost import Work
 
 ADD = gpu_primitives.AtomicOpType.ADD
+
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
 
@@ -188,31 +190,34 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
 
 @pytest.mark.parametrize(("origin", "sectors"), [(0, 8), (8, 9)])
 def test_an_atomic_stores_requests_read_its_views_origin_in_a_sector(origin, sectors):
-    """Two adjacent fp32 words a lane (the strided layout a load of 256 takes), added a word a scalar
-    instruction: each warp instruction's lanes' words 8 bytes apart reach eight sectors from a sector's
-    start, nine from 8 bytes into one (a view's origin, `emission._view`; row 14289's review)."""
+    """One `.v2.f32` instruction per warp on sm90: each lane's adjacent pair covers eight bytes. A warp
+    covers eight sectors from a sector's start and nine from eight bytes into one (`emission._view`)."""
     with generation.assumed("sm90"):
         work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=2), (256,),
                                              jnp.float32, (256,), (1,), origin, ADD, optimized=False)
-    assert work.global_reductions == 2 * 4 * sectors
+    assert work == Work(pair_reductions=4 * sectors, device_bytes=256 * 4, control=128)
 
 
-@pytest.mark.parametrize(("name", "dtype", "requests"), [
-    ("sm90", jnp.float32, 2048), ("sm80", jnp.float32, 2048), ("sm90", jnp.bfloat16, 1024)])
-def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, requests):
+@pytest.mark.parametrize(("name", "dtype", "lane_bytes"), [
+    ("sm90", jnp.float32, 8), ("sm80", jnp.float32, 4), ("sm90", jnp.bfloat16, 4)])
+def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, lane_bytes):
     """Mosaic GPU's atomic add of a 64 x 128 accumulator (a wgmma's on sm90, an mma.sync's on sm80) into a
     strided view of its buffer, read from the code the fork emits (`inline_work.atomic_store_work`): each
-    warp instruction reaches eight sectors, a row's four lanes' words half of one (M-NA-66r-gh200's eight a
-    instruction, its 35.7 GB's 2.23G requests), an fp32 element a lane, a bf16 pair a lane (one `.v2.bf16`
-    of 32 bits); its bytes once, an issue slot a lane an instruction (row 14289)."""
+    warp instruction reaches eight sectors. An sm90 fp32 add moves two adjacent words per lane in
+    `.v2.f32`, filling each sector where the scalar reference (M-NA-66r-gh200) fills half.
+    sm80 fp32 add moves a scalar and a bf16 add moves a pair in 32 bits. Each byte moves once, with one issue
+    slot per lane per instruction (row 14289).
+    """
     with generation.assumed(name):
         layout = (fragmented_array.WGMMA_LAYOUT if name == "sm90"
                   else MMALayouts.for_shape(jnp.dtype(jnp.float32), 64, 128).acc)
         work = inline_work.atomic_store_work(layout, (64, 128), dtype, (64, 128), (1024, 1), 0, ADD,
                                              optimized=False)
-    pairs = 2 if dtype == jnp.bfloat16 else 1
-    assert work == Work(global_reductions=requests, device_bytes=64 * 128 * jnp.dtype(dtype).itemsize,
-                        control=64 * 128 / pairs)
+    moved = 64 * 128 * jnp.dtype(dtype).itemsize
+    lane_issues = moved // lane_bytes
+    requests = lane_issues // mgpu_utils.WARP_SIZE * 8
+    reductions = {"pair_reductions" if lane_bytes == 8 else "global_reductions": requests}
+    assert work == Work(device_bytes=moved, control=lane_issues, **reductions)
 
 
 def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():
@@ -337,5 +342,3 @@ def test_element_pointers_of_mixed_widths_cancel_by_their_bytes_and_a_narrow_ind
         llvm.load(f32, mgpu_utils.getelementptr(word, [back], i8))
 
     assert _counted(body).shared_bytes == 4
-
-

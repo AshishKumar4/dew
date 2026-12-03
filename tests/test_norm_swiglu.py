@@ -12,9 +12,11 @@ distance from float64, not bitwise XLA agreement. Forwards retain each
 model's cast sites.
 """
 
+
 import functools
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -94,6 +96,13 @@ def fused_packed(*, axes=None):
 def traced(fn, *args):
     """The equations of `fn`'s traced program, its sub-programs' in turn."""
     return list(equations(jax.make_jaxpr(fn)(*args)))
+
+
+def resharded(graph) -> list:
+    """The equations of `graph` (`traced`'s) that move an array between placements: every reshard but a
+    literal's, which JAX 0.12.1 places on the mesh (an unplaced 0.0) moving nothing."""
+    return [eq for eq in graph if eq.primitive is jax.extend.core.primitives.reshard_p
+            and not isinstance(eq.invars[0], jax.extend.core.Literal)]
 
 
 SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24576, 17): 8,
@@ -350,9 +359,3 @@ def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_o
     with jax.set_mesh(Mesh(np.array([cpu]), ("data",))):
         jitted = jax.jit(jax.value_and_grad(seams))(x)
     assert {device for value in (*eager, *jitted) for device in value.devices()} == {cpu}
-
-
-# Same-session c53, A100-SXM4-40GB, Liger 0.8.4 / torch 2.11.0+cu130:
-# dew-aux-c53-norm-swiglu-20261010-job-1, result.json, accuracy shape [257,127].
-
-

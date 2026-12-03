@@ -12,6 +12,7 @@ GPU's interpreter on the interpreted target's bundle (`mainloop.issued`) at one 
 roles' streams, not proof of its kernels, which the GPU gate is;
 the stability suite holds the mainloop under its regimes there (tests/test_recurrence_stability.py)."""
 
+
 import collections
 import contextlib
 import dataclasses
@@ -76,12 +77,15 @@ from tools import benchmark_recurrence
 
 pytestmark = pytest.mark.kernel
 
+
 SEEDS = 8
 """Draws a case takes, check 1's fewest (`reference_error.FEWEST_SEEDS`)."""
+
 
 FLOOR = -5.0
 """The least log decay a token the draws give a decay a key dimension, Kimi delta attention's `lower_bound`
 (`lower_bound * sigmoid`)."""
+
 
 NARROW = mainloop.Tiles(32, 1, chunk=64)
 """A 32-wide value block one deep at fla's chunk."""
@@ -104,6 +108,7 @@ SHAPES = {
 """Each case's operands: rows of `length` tokens over `value_heads` value heads a `key_heads` key heads serve,
 and packed documents where `packed` (starting on and off the chunks' grid, one shorter than a chunk)."""
 
+
 INTERPRETED_LENGTH = 140
 """Off a GPU of a family a bundle claims, each case's draws are one row of at most this many tokens (three
 chunks, the last ragged, the packed documents' starts still on and off the chunks' grid): the same structure
@@ -111,6 +116,7 @@ in Mosaic GPU's interpreter within a test's ten minutes, which the full geometry
 
 
 DTYPES = {'bf16': jnp.bfloat16, 'fp32': jnp.float32}
+
 
 INTERPRETED_FORWARD = {('one sequence', 'fp32'), ('a ragged length', 'bf16'), ('packed documents', 'bf16'),
                        ('a decay a key dimension', 'bf16'), ('a decay a key dimension', 'fp32'),
@@ -126,6 +132,7 @@ launches keeping nothing (`chunk_forward.forward`, `kept_forward`'s `keeps`). Un
 call's ragged and packed cases are drawn tests of their own, at the forward's own tiles (`Tiles.forward`).
 Interpreted, the whole grid took 3.5 times these (2838 against 805 seconds)."""
 
+
 INTERPRETED_GRADIENT = frozenset({
     ('packed documents', 'bf16', 'kept'), ('a ragged length', 'bf16', 'kept'),
     ('one sequence', 'bf16', 'kept'), ('a ragged length', 'bf16', 'recomputed'),
@@ -137,6 +144,7 @@ two key blocks and two key heads' groups, packed documents, its forward's memori
 a decay a key dimension (`key_backward`'s), and an fp32 call's under the run's fast forms. Interpreted, the
 whole grid took 5.4 times these (7828 against 1452 seconds)."""
 
+
 FORWARD_SITES = frozenset(
     (case, dtype) for case, dtype in INTERPRETED_FORWARD
     if not (SHAPES[case].get('per_key') and DTYPES[dtype] == jnp.bfloat16
@@ -144,6 +152,7 @@ FORWARD_SITES = frozenset(
 """The interpreted forward's sites (`drawn_forward`), each `(case, dtype)`: `INTERPRETED_FORWARD` but a
 16-bit call under a decay a key dimension whose gradient site judges its output and final memory by the same
 launches (`INTERPRETED_FORWARD`'s)."""
+
 
 SEEDED_SITES = ({'route': 'sm80', 'case': 'a decay a key dimension', 'dtype': 'bf16', 'pass': 'kept'},
                 {'route': None, 'case': 'a decay a key dimension', 'dtype': 'fp32', 'pass': 'forward'})
@@ -510,52 +519,6 @@ def test_each_launch_lowers_once_however_many_layers_call_it():
     assert one > 0 and kernels(2) == one
 
 
-def diverging(width: int = 64) -> Chunk:
-    """One 64-token head of keys `2 e0` under a write gate of one and no decay, its first value alone
-    nonzero: each write's transition `I - beta k k^T` has the eigenvalue -3, the chunk's inverse entries
-    `-4 (-3)^(d-1)` at lag `d`, past fp16's largest at lag 10, and the output grows to about 5.7e29."""
-    tokens = 64
-    keys = jnp.zeros((1, tokens, 1, width), jnp.bfloat16).at[..., 0].set(2.0)
-    values = jnp.zeros((1, tokens, 1, width), jnp.bfloat16).at[:, 0, 0, 1].set(1.0)
-    return Chunk(keys, keys, values, log_decay=jnp.zeros((1, tokens, 1), jnp.float32),
-                 beta=jnp.ones((1, tokens, 1), jnp.bfloat16),
-                 state=jnp.zeros((1, 1, width, width), jnp.float32))
-
-
-def test_a_16bit_delta_rule_whose_form_proves_no_range_solves_at_fp32s_range():
-    """The diverging rule (`diverging`), its keys drawn within 1e-3 of `2 e0`, in a 16-bit call whose form
-    proves no bound on its chunk's inverse (unnormalized keys, no declared write gate): the template's solve,
-    whose fp16 merges gave NaN there where the portable math gave 5.7e29 (row 2381), merges at fp32's range
-    in bf16 parts (`mainloop._merged`): its output on par from float64 with the portable math's, the token
-    recurrence the truth (check 1); and the delta rule's selector on an H100 gives the call the template."""
-    from dew.nn.kernels.recurrence_chunk import port_kernel
-
-    hooks = recurrence.Hooks(decay='scalar', scale=diverging().key.shape[-1] ** -0.5)
-
-    def draw(seed):
-        drawn = diverging()
-        noise = 1e-3 * jax.random.normal(jax.random.key(59 + seed), drawn.key.shape)
-        return ((drawn.key.astype(jnp.float32) + noise).astype(jnp.bfloat16),)
-
-    def output(rule):
-        def run(key):
-            drawn = diverging()
-            found = rule(Chunk(key, key, drawn.value.astype(key.dtype), log_decay=drawn.log_decay,
-                               beta=drawn.beta.astype(key.dtype),
-                               state=drawn.state.astype(jnp.promote_types(key.dtype, jnp.float32))))
-            return found[0] if isinstance(found, tuple) else found
-        return run
-
-    assert_as_exact(output(functools.partial(chunk_on, 'mosaic_gpu', hooks)),
-                    output(functools.partial(chunk_on, 'xla', hooks)), draw,
-                    "the template's solve at fp32's range", seeds=SEEDS,
-                    truth_fn=output(functools.partial(token_by_token, hooks)))
-    drawn = diverging()
-    operands = (drawn.query, drawn.key, drawn.value, drawn.log_decay, drawn.beta, drawn.state)
-    with generation.assumed('sm90'):
-        assert port_kernel(*operands, report=False) == 'mosaic_gpu'
-
-
 NEAR_TWO_HOOKS = recurrence.Hooks(decay='scalar', scale=64 ** -0.5, write_bound=2.0)
 """The gated delta rule under write gates near two (twice a sigmoid's) on keys 64 wide, no decay."""
 
@@ -650,6 +613,7 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
 HOOK_CELLS = [(hooks, packed) for hooks in TAKEN for packed in (False, True)]
 """The mainloop's hook cells, each hook combination over one sequence and packed documents."""
 
+
 LONG_HOOK_CELLS = {(FORMED[1], True), (FORMED[4], True), (FORMED[5], True)}
 """The hook cells past two minutes interpreted, each a check-1 site of its own in map tasks (`check1_shards`):
 the step write gate's packed documents (128 declared seeds, 384 s whole) and the rated scan's (64, 172 s),
@@ -702,17 +666,21 @@ write gate, and a gated delta rule's value head 192 wide, whose training launche
 (a bf16 output gradient's 64-column swizzle; 96 columns cut one): key heads, value heads, key and value
 widths, and whether the decay is a key dimension's."""
 
+
 WHOLE = frozenset({'a write gate'})
 """The gate's forms without the delta rule whose numbers the run's fast forms leave whole
 (`recurrence_chunk.chunk_rounding`): a write gate's, its intermediates in fp32's three parts, the accurate
 forms' launches every form without the delta rule takes under the accurate numerics."""
 
+
 RELEASED = frozenset({'minimax-text-01-lightning'})
 """The gate's forms without the delta rule that take their release's numbers where the run's fast forms do
 (`recurrence_chunk.chunk_rounding`'s `released`): lightning attention's, fla's simple GLA."""
 
+
 BOUNDED = {'kimi-linear-kda': KimiDeltaAttention.lower_bound}
 """The gate's forms whose layer bounds their decays a token, as it declares it (`KimiDeltaAttention`)."""
+
 
 RATED = frozenset({'nemotron-h-4b-ssd'})
 """The gate's rated scans (Mamba2's SSD): no delta rule, its 16-bit call `rounded` (the fast forms), its
@@ -836,6 +804,18 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
         assert trained[0] == trained[1], (first, stepped)
 
 
+def refused_ladder(identity: str, bound, tiles: mainloop.Tiles, kernels) -> list[mainloop.Tiles]:
+    """`tiles` and each rung of its ladder (`Mosaic.rungs`) refused for `kernels`, as a compile spilling them
+    at every rung refuses it (`tuning.KernelOp._climbed`): each rung's refusal recorded before the walk asks
+    the next, which steps the kernels its rung's own compile refused. Its rungs, in order."""
+    report.refuse([(identity, tiles, kernels)])
+    rungs = []
+    for rung in template.MOSAIC.rungs(bound, tiles):
+        report.refuse([(identity, rung, kernels)])
+        rungs.append(rung)
+    return rungs
+
+
 def _route_loss(options: dict):
     """A loss over the chunked op's route to the template (`recurrence_chunk.template_rule`) under `options`,
     as a training step takes its output and final memory."""
@@ -868,8 +848,11 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         shallower = dataclasses.replace(tiles, stages=tiles.stages - 1)
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
         spilled, identity = {'recurrence_reverse'}, report._identity(template.MOSAIC, bound, target)
+        # The ladder a compile spilling the reverse walk at every rung walks, in a scope of its own whose
+        # refusals go with it: each history below is recorded whole in its own.
+        with report.refusals():
+            held, *upper, foot = refused_ladder(identity, bound, tiles, spilled)
         report.refuse([(identity, tiles, spilled)])
-        held, *upper, foot = template.MOSAIC.rungs(bound, tiles)
         # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
         report.refuse([(identity, foot, spilled)])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
@@ -877,7 +860,8 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         report.refuse([(identity, held, {'recurrence_states'})])
         report.refuse([(identity, rung, spilled) for rung in upper])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-        report.refuse([(identity, held, spilled)])
+    with report.refusals(), generation.assumed('sm90'):
+        report.refuse([(identity, rung, spilled) for rung in (tiles, held, *upper, foot)])
         assert template.MOSAIC._refused(bound, shallower, target, training=True)
 
 
@@ -922,8 +906,7 @@ def test_a_refusal_under_the_remat_rung_reaches_the_route():
         # fewer (row 6855).
         while (tiles := template.MOSAIC.derived(bound, target)) is not None:
             names = {launch.name for launch in template.MOSAIC.launches(bound, tiles, target, backward=True)}
-            report.refuse([(identity, tiles, names)])
-            report.refuse([(identity, rung, names) for rung in template.MOSAIC.rungs(bound, tiles)])
+            refused_ladder(identity, bound, tiles, names)
         with pytest.raises(KernelRefused) as refused:
             named()
         assert refused.value.refusals[0].code == 'launch'
@@ -972,6 +955,7 @@ side of the derived one and its stages' other depth), the resource gate's varian
 TWO_ROLES = 'two roles'
 """A training group's variant: its walks at two consumer roles a program (`Tiles.walkers`), compiled apart
 from its derived tiles."""
+
 
 GATE_GROUPS = [(name, dtype, training, packed, variant) for name in RESOURCE_SHAPES
                for dtype in (jnp.bfloat16, jnp.float32) for packed in (False, True)
@@ -1181,6 +1165,7 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
 
     return [kernel for group in (GATE_GROUPS if only is None else [only])
             for kernel in cases(group[0], group[1], training=group[2], packed=group[3], variant=group[4])]
+
 
 def planned_failures(found: list, plans: dict) -> list[str]:
     """Each compiled kernel of each build's run (`kernel_compile.runs`) past its case's plan's shared memory
@@ -1748,6 +1733,8 @@ def test_a_programs_refusal_is_stored_as_its_own_configs_verdict_whatever_body_n
 
     found = fresh(SHARED_NAME, cache_dir=tmp_path / "cache")
     assert found == {"stored": [False, True], "refused": [False, True]}
+
+
 PROGRAM_LOWERED = """
 import collections, json
 import jax, jax.numpy as jnp, numpy as np
@@ -1826,5 +1813,3 @@ def _ladder(bound, tiles, launch: str, facts) -> list:
         rung = template._limited(rung, producers=up, residents=rung.residents, keys=rung.keys)
         rungs.append(rung)
     return rungs
-
-

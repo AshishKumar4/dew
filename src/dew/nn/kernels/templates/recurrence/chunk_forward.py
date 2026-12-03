@@ -27,13 +27,13 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     _parts,
     _solved,
     _solves_apart,
-    _states,
     _weighted,
     family_of,
     padded_widths,
     per_key_refusal,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
+from dew.nn.kernels.templates.recurrence.states import _states
 from dew.nn.kernels.templates.recurrence.table import Table, turning_rows
 
 _OBSERVED: contextvars.ContextVar[list[Call] | None] = contextvars.ContextVar(
@@ -334,7 +334,7 @@ class _Run:
     """The dtype the output launches land the output in (`prepared`'s)."""
     stored: jax.Array | None = None
     """A forked call's stored slots, the finals its storing documents left `[B * held * HV * Dk, Dv]` fp32
-    (`mainloop._states`'), where its table holds any."""
+    (`states._states`'), where its table holds any."""
     reads: jax.Array | None = None
     """The reads the delta rule's keys erase along, laid as the keys are (`forward`'s `reads`), where the
     call takes them."""
