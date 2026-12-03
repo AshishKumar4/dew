@@ -72,3 +72,22 @@ def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(widt
         found = compile_mosaic_kernels([case], "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+def test_a_pinned_schedule_leaves_its_natural_rewalk_its_own():
+    """An H100's forward pinned to defer its weighted values (`Tiles.ahead`) rewalks at the tiles the same
+    config unpinned does: the rewalk's candidates are judged at their own schedule, as `Tiles.relaunch`
+    launches them, not the main walk's (row 15201)."""
+    spans = template.spans(8192, 8192, 2, causal=True)
+    query = jnp.zeros((2, 8192, 32, 128), jnp.bfloat16)
+    key = jnp.zeros((2, 8192, 8, 128), jnp.bfloat16)
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        walks = [op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=ahead))
+                 for ahead in (None, True, False)]
+    rewalks = {(walk.relaunch_k, walk.relaunch_consumers, walk.relaunch_columns) for walk in walks}
+    assert len(rewalks) == 1 and walks[0].relaunch_k is not None, walks
+

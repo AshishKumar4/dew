@@ -1086,8 +1086,9 @@ class MosaicForward(_Mainloop[Tiles]):
         col_blocks = _column_blocks_of(family, query.dtype, value.shape[-1])
         if config.columns is not None:
             col_blocks = [c for c in col_blocks if c is not None and c <= config.columns]
+        # Each candidate the rewalk as it launches (`Tiles.relaunch`), its schedule its own, not the pin's.
         relaunches = (dataclasses.replace(config, block_k=block, consumers=consumers, natural_form=True,
-                                          columns=columns)
+                                          columns=columns, ahead=None, turns=None)
                       for columns in col_blocks
                       for consumers in range(config.consumers, 0, -1)
                       for block in walked_extents(family, query.dtype, config.block_k, parts=self.parts)
@@ -1122,7 +1123,7 @@ class MosaicForward(_Mainloop[Tiles]):
         refused: set[Tiles] = set()
         while (fallback := self._tiles(ba, target, skip=family, refused=refused, priced=priced)) is not None:
             relaunch = fallback.relaunch if fallback.relaunch_k is not None else dataclasses.replace(
-                fallback, natural_form=True)
+                fallback, natural_form=True, ahead=None, turns=None)
             if not (self._launch_legal(ba, relaunch, target) and self.proposes(ba, relaunch, target)):
                 return None
             launched = dataclasses.replace(config, relaunch_family=relaunch.family,
