@@ -234,8 +234,8 @@ class NvFp4(_Packed):
         the product of it is those columns of its own product, exactly (row 15047: a packed projection's
         members read apart, `dew.nn.dense.column_product`)."""
         scale = columns_of(self.scale, spans, -1) if self.columned else self.scale
-        return NvFp4(columns_of(self.words, spans, -2), columns_of(self.scales, spans, -2), scale,
-                     form=self.form)
+        return dataclasses.replace(self, words=columns_of(self.words, spans, -2),
+                                   scales=columns_of(self.scales, spans, -2), scale=scale)
 
     def layer(self, index: jax.Array) -> "NvFp4":
         """A stack of banks' bank at layer `index` (a traced index): its fields led by a layers axis before
@@ -701,9 +701,11 @@ class TernaryWeights(_Packed):
         `[groups, 1, width]`), else its own whole (one a matrix or a group, an absmean over the whole matrix
         never taken again), its form its own. Each column's codes are its own alone, so the product of it is
         those columns of its own product, exactly (row 15047)."""
-        width = self.shape[-1]
-        held = jnp.shape(self.scale)
-        scale = columns_of(self.scale, spans, -1) if held and held[-1] == width != 1 else self.scale
+        *groups, _, width = self.shape
+        # The forms `scale_checked` reads as one a column (a bank's leading its groups or one), no other.
+        columned = {(width,), (1, width)} if not groups else {(width,), (1, 1, width), (*groups, 1, width)}
+        held = tuple(jnp.shape(self.scale))
+        scale = columns_of(self.scale, spans, -1) if held in columned and width != 1 else self.scale
         return dataclasses.replace(self, words=columns_of(self.words, spans, -2), scale=scale)
 
     def unscaled(self, dtype=jnp.bfloat16) -> jax.Array:
@@ -932,7 +934,6 @@ class Bf16Window(_Packed):
         halves = jnp.stack([meta & 0xFFFF, meta >> 16], axis=-1).astype(jnp.uint16)
         return halves.reshape(*meta.shape[:-1], 2 * meta.shape[-1])
 
-
     def columns(self, spans: Sequence[tuple[int, int]]) -> "Bf16Window":
         """Its output columns in `spans` (`[start, end)` each, side by side) as a window of their own: each
         column's words and meta (its width's axis), its form its own. Each column's groups, bases and escapes
@@ -940,6 +941,7 @@ class Bf16Window(_Packed):
         product, exactly (row 15047)."""
         return dataclasses.replace(self, words=columns_of(self.words, spans, -2),
                                    meta=columns_of(self.meta, spans, -2))
+
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
         """The matrix `[..., depth, width]` in `dtype`, each weight its stored bits again (a bit operation a
