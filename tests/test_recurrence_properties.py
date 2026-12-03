@@ -3,9 +3,10 @@ output and final memory unchanged, judged by check 1 (tests/reference_error.py) 
 against the untransformed one, the float64 token recurrence the truth: never bitwise, so a property holds of
 whatever form the route runs. Hypothesis draws each transformation (the suite's derandomized profile,
 docs/design/testing.md): the chunk size the portable math walks, and a sequence split into two calls, the
-second entering the first's final memory. Every hook combination the chunked op takes runs the properties on
-its portable math, one row and packed documents; the template's split runs interpreted, as an H100 runs it,
-on the forms it takes, at fixed splits where Hypothesis's draws do not fit a group's time."""
+second entering the first's final memory. The portable math's distinguishing forms run the properties over
+packed documents; the template's split runs interpreted, as an H100 runs it, on its three kernel paths (the
+gated delta rule, Kimi delta attention, the rated scan), at a fixed split where Hypothesis's draws do not fit
+a group's time."""
 
 import dataclasses
 import functools
@@ -29,8 +30,11 @@ PORTABLE = hypothesis.settings(max_examples=2, deadline=None)
 case at four draws on armada's CPU (props at f3cf82c98), every form one row and packed."""
 
 
-FORMS = HOOKS + FORMED
-"""Every hook combination the chunked op takes (test_recurrence_chunk's)."""
+FORMS = [HOOKS[0], HOOKS[3], HOOKS[8], FORMED[4], FORMED[9], FORMED[12]]
+"""The portable math's distinguishing forms (test_recurrence_chunk's): the delta rule without a decay, a decay
+a head with a write gate and the skip, the delta rule under a decay a key dimension, Mamba2's rated scan, a
+readout before its token's write and one apart from it. The prologue's and epilogue's other hooks act on each
+token alone and take no chunk or split (test_recurrence_chunk's token-by-token site covers them)."""
 
 TEMPLATE_SPLIT = 30
 """Where the template's call is split: inside a chunk and inside a document of either row, the second call
@@ -42,7 +46,7 @@ LENGTHS = st.integers(49, 100)
 
 def ids(forms) -> list[str]:
     """Each form's test id: its place among `FORMS`."""
-    return [f"form{FORMS.index(hooks)}" for hooks in forms]
+    return [f"form{index}" for index, _ in enumerate(forms)]
 
 
 def _drawn(hooks, packed: bool, length: int, narrow: bool = False):
@@ -67,16 +71,15 @@ def _timed(operands: Chunk, length: int, span: slice) -> Chunk:
         and value.shape[:2] == (ROWS, length)})
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=["one sequence", "packed"])
 @pytest.mark.parametrize("hooks", FORMS, ids=ids(FORMS))
 @PORTABLE
 @hypothesis.given(length=LENGTHS, chunk_size=st.sampled_from([4, 8, 16, 32, 64, 128]))
-def test_the_portable_math_is_the_same_recurrence_at_any_chunk_size(hooks, packed, length, chunk_size):
+def test_the_portable_math_is_the_same_recurrence_at_any_chunk_size(hooks, length, chunk_size):
     """The portable math's output and final memory walking chunks of `chunk_size` tokens, on par with the same
     call at the default chunk."""
     walked = functools.partial(chunk_on, "xla", hooks, chunk_size=chunk_size)
     assert_as_exact(jax.jit(walked), jax.jit(functools.partial(chunk_on, "xla", hooks)),
-                    _drawn(hooks, packed, length), f"{hooks}, {length} tokens in chunks of {chunk_size}",
+                    _drawn(hooks, True, length), f"{hooks}, {length} tokens in chunks of {chunk_size}",
                     seeds=SEEDS, truth_fn=functools.partial(token_by_token, hooks))
 
 
@@ -92,16 +95,15 @@ def split(kernel: str, hooks, at: int, length: int):
     return run
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=["one sequence", "packed"])
 @pytest.mark.parametrize("hooks", FORMS, ids=ids(FORMS))
 @PORTABLE
 @hypothesis.given(length=LENGTHS, cut=st.floats(0.0, 1.0))
-def test_the_portable_math_carried_across_a_split_is_the_whole_recurrence(hooks, packed, length, cut):
-    """The call split at a drawn token into two, the second entering the first's final memory: its output
-    and final memory on par with the call whole."""
+def test_the_portable_math_carried_across_a_split_is_the_whole_recurrence(hooks, length, cut):
+    """The call over packed documents split at a drawn token into two, the second entering the first's final
+    memory: its output and final memory on par with the call whole."""
     at = 1 + int(cut * (length - 2))
     whole = functools.partial(chunk_on, "xla", hooks)
-    assert_as_exact(jax.jit(split("xla", hooks, at, length)), jax.jit(whole), _drawn(hooks, packed, length),
+    assert_as_exact(jax.jit(split("xla", hooks, at, length)), jax.jit(whole), _drawn(hooks, True, length),
                     f"{hooks}, {length} tokens split at {at}", seeds=SEEDS,
                     truth_fn=functools.partial(token_by_token, hooks))
 
@@ -127,12 +129,6 @@ def test_the_gated_delta_nets_split_on_the_template_is_its_whole_call_interprete
     """`the_template_carried_across_a_split_is_the_whole_recurrence`: the gated delta net's gates and l2
     norm."""
     the_template_carried_across_a_split_is_the_whole_recurrence(FORMED[0])
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_the_delta_rules_split_on_the_template_is_its_whole_call_interpreted():
-    """`the_template_carried_across_a_split_is_the_whole_recurrence`: the delta rule with a decay a head."""
-    the_template_carried_across_a_split_is_the_whole_recurrence(HOOKS[4])
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=2)
