@@ -101,7 +101,9 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             accumulators=1 if ba.arguments.get('paired') is None else 2)
         if self.name in ('mosaic', 'triton') and (stated.prologue is not None or stated.epilogue is not None):
             from .templates.gemm.locality import bound
-            stated = bound(stated, ba.arguments, epilogue=self.binds_epilogue(ba))
+            # Its epilogue bound too, a grouped call's alike (row 15311): eligibility, derivation, tuning and
+            # emission all read the restricted program it emits, a handed-off call's its whole one.
+            stated = bound(stated, ba.arguments, epilogue=True)
             return type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
         return ba if stated == hooks else type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
 

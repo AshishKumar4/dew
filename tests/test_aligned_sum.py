@@ -150,52 +150,21 @@ def test_an_aligned_sums_subnormal_direction_widens_exactly():
     assert tangent.dtype == jnp.float64 and float(tangent) == 1.0
 
 
-@pytest.mark.parametrize("axis", [None, 0], ids=["elementwise", "along the rows"])
-def test_aligned_cotangents_are_the_aligned_sums_vjp(axis):
-    """`aligned.aligned_cotangents` of an entry write's three-factor term (a weight near 2^60, keys and
-    values) and a two-factor term of factors of their own, elementwise and summed along an axis: each
-    distinct factor's cotangent bit for bit what `jax.vjp` of `aligned_sum` gives it, compiled, so a
-    backward that takes no autodiff (a Pallas TPU kernel's) forms an aligned sum's transpose as its reverse
-    mode does (row 8666)."""
-    from dew.nn.aligned import aligned_cotangents
-
-    rng = np.random.default_rng(8666)
-    weight, key, value, left, right = (jnp.asarray(rng.standard_normal(shape) * scale, jnp.float32)
-                                       for shape, scale in (((2, 1, 1), 2.0 ** 60), ((2, 6, 1), 1.0),
-                                                            ((2, 1, 5), 1.0), ((2, 6, 5), 2.0 ** 40),
-                                                            ((2, 6, 5), 2.0 ** 30)))
-    shape = aligned_sum([(weight, key, value), (left, right)], axis).shape
-    cotangent = jnp.asarray(rng.standard_normal(shape), jnp.float32)
-
-    def summed(*factors):
-        return aligned_sum([factors[:3], factors[3:]], axis)
-
-    _, pullback = jax.vjp(summed, weight, key, value, left, right)
-    want = jax.jit(pullback)(cotangent)
-    found = jax.jit(lambda *factors: aligned_cotangents([factors[:3], factors[3:]], cotangent, axis))(
-        weight, key, value, left, right)
-    for got, wanted in zip(found, want, strict=True):
-        assert got.dtype == wanted.dtype and got.shape == wanted.shape
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
-
-
-def test_aligned_cotangents_sum_a_shared_factors_terms_before_they_round():
-    """`aligned_cotangents` of terms `(w, 2^70, 2^70)`, `(w, -2^70, 2^70)` and `(w, 1, 1)` sharing one
-    float32 `w` (an entry write's weight) at a cotangent of one: `w`'s one cotangent, 1, as `jax.vjp` gives
-    it, its terms' products summed together before they round, where each term's rounded alone was
-    `+inf`, `-inf` and 1, summed NaN (review of bba02dcf8 F2); and a float64 factor's beside a float32 one
-    under x64 at a weak cotangent of `2^100`: `2^200`, the cotangent in the sum's float64, where taken
-    against the float32 factor it overflowed (F4)."""
-    from dew.nn.aligned import aligned_cotangents
-
+def test_aligned_sum_vjp_sums_a_shared_factors_terms_before_they_round():
+    """`jax.vjp` of `aligned_sum` over terms `(w, 2^70, 2^70)`, `(w, -2^70, 2^70)` and `(w, 1, 1)` sharing
+    one float32 `w` (an entry write's weight) at a cotangent of one: `w`'s one cotangent is 1, its terms'
+    products summed together before they round, where each term's rounded alone was `+inf`, `-inf` and 1,
+    summed NaN (review of bba02dcf8 F2); and a float64 factor's beside a float32 one under x64 at a weak
+    cotangent of `2^100`: `2^200`, the cotangent in the sum's float64, where taken against the float32
+    factor it overflowed (F4)."""
     w, big, one = jnp.float32(3.0), jnp.float32(2.0 ** 70), jnp.float32(1.0)
     terms = [(w, big, big), (w, -big, big), (w, one, one)]
-    (shared, *_) = jax.jit(lambda w: aligned_cotangents([(w, *term[1:]) for term in terms], one))(w)
-    _, pullback = jax.vjp(lambda w: aligned_sum([(w, *term[1:]) for term in terms]), w)
-    assert float(shared) == float(pullback(one)[0]) == 1.0
+    _, pullback = jax.vjp(lambda weight: aligned_sum([(weight, *term[1:]) for term in terms]), w)
+    assert float(jax.jit(pullback)(one)[0]) == 1.0
     with jax.enable_x64(new_val=True):
         a, b = jnp.float32(2.0 ** 100), jnp.float64(1.0)
-        _, of_b = aligned_cotangents([(a, b)], 2.0 ** 100)
+        _, pull_wide = jax.vjp(lambda left, right: aligned_sum([(left, right)]), a, b)
+        _, of_b = pull_wide(jnp.float64(2.0 ** 100))
     assert of_b.dtype == jnp.float64 and float(of_b) == 2.0 ** 200
 
 
@@ -803,17 +772,15 @@ def test_a_replicated_factors_cotangent_pools_its_digits_over_the_axis_before_it
 
 @pytest.mark.mesh(devices=2)
 def test_a_replicated_factors_pooled_cotangent_is_differentiated_as_it_is_pooled():
-    """A replicated `a`'s cotangent (`aligned_cotangents`) of `aligned_sum([(a, b)])` at `w`, `b` and `w`
-    split over two devices in a checked `shard_map`, pooled over the axis (train 1461's review), and its
-    tangent along `b`: `[1]` beside `b = w = [1, 1]` gives `[2]`, and along `[1, 1]` `[2]`, its pooled sum
-    differentiated by its declared rule (train 1470's review: the pooled sum taken bare had no tangent, 0)."""
-    from dew.nn.aligned import aligned_cotangents
-
+    """A replicated `a`'s cotangent (`jax.vjp` of `aligned_sum([(a, b)])`) at `w`, `b` and `w` split over
+    two devices in a checked `shard_map`, pooled over the axis (train 1461's review), and its tangent along
+    `b`: `[1]` beside `b = w = [1, 1]` gives `[2]`, and along `[1, 1]` `[2]`, its pooled sum differentiated
+    by its declared rule (train 1470's review: the pooled sum taken bare had no tangent, 0)."""
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
     split, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
 
     def local(a, b, w, along):
-        return jax.jvp(lambda b: aligned_cotangents([(a, b)], w)[0], (b,), (along,))
+        return jax.jvp(lambda b: jax.vjp(lambda a: aligned_sum([(a, b)]), a)[1](w)[0], (b,), (along,))
 
     run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split, split, split), out_specs=(whole, whole),
                         check_vma=True)
@@ -825,18 +792,19 @@ def test_a_replicated_factors_pooled_cotangent_is_differentiated_as_it_is_pooled
 
 @pytest.mark.mesh(devices=2)
 def test_a_pooled_cotangents_pullback_to_a_split_factor_beside_a_replicated_weight_is_split():
-    """The pullback along a split `b` of a replicated `a`'s pooled cotangent (`aligned_cotangents`) of
-    `aligned_sum([(a, b)])` at a replicated `w = [1]`, `b = [1, 1]` split over two devices in a checked
-    `shard_map`: the value `[2]`, and `b`'s cotangent of `[1]` each shard's own, `[1, 1]` split, as the
-    pooled sum's transpose gives a factor varying where its terms do not (train 1470's review: an invariant
-    cotangent handed to a varying accumulator was refused)."""
-    from dew.nn.aligned import aligned_cotangents
-
+    """The pullback along a split `b` of a replicated `a`'s pooled cotangent (`jax.grad` of `aligned_sum`)
+    at a replicated `w = [1]`, `b = [1, 1]` split over two devices in a checked `shard_map`: the value
+    `[2]`, and `b`'s cotangent of `[1]` each shard's own, `[1, 1]` split, as the pooled sum's transpose
+    gives a factor varying where its terms do not (train 1470's review: an invariant cotangent handed to a
+    varying accumulator was refused)."""
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
     split, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
 
     def local(a, b, w):
-        value, pullback = jax.vjp(lambda b: aligned_cotangents([(a, b)], w)[0], b)
+        def cotangent_of_a(b):
+            return jax.grad(lambda a: jax.lax.psum(jnp.sum(aligned_sum([(a, b)]) * w), "data"))(a)
+
+        value, pullback = jax.vjp(cotangent_of_a, b)
         return value, pullback(jnp.ones_like(value))[0]
 
     run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split, whole), out_specs=(whole, split),
@@ -849,18 +817,19 @@ def test_a_pooled_cotangents_pullback_to_a_split_factor_beside_a_replicated_weig
 
 @pytest.mark.mesh(devices=2)
 def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exactly():
-    """Reverse over reverse through a split `b`'s cotangent (`aligned_cotangents`) of `aligned_sum([(a, b)],
-    0)` at a replicated `w`, in a checked `shard_map` over two devices, its terms `w a` replicated and varied
-    to `b`'s placement: pulled back to `w` along `[2^127, -2^127]` on each device, exactly 0, its transpose
+    """Reverse over reverse through a split `b`'s cotangent (`jax.grad` of `aligned_sum([(a, b)], 0)`) at a
+    replicated `w`, in a checked `shard_map` over two devices, its terms `w a` replicated and varied to
+    `b`'s placement: pulled back to `w` along `[2^127, -2^127]` on each device, exactly 0, its transpose
     pooling the products' digits over the axis before its one rounding (train 1473's review: a cast to vary
     outside the declared rule transposed to an elementwise float sum over the devices, `[inf, -inf]`)."""
-    from dew.nn.aligned import aligned_cotangents
-
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
     split, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
 
     def local(a, b, w, along):
-        _, pullback = jax.vjp(lambda w: aligned_cotangents([(a, b)], w, 0)[1], w)
+        def cotangent_of_b(w):
+            return jax.grad(lambda b: jax.lax.psum(jnp.sum(aligned_sum([(a, b)], 0) * w), "data"))(b)
+
+        _, pullback = jax.vjp(cotangent_of_b, w)
         return pullback(along)[0]
 
     run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split, whole, split), out_specs=whole,
