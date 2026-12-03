@@ -684,11 +684,6 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         return None
     whole = bias
     inputs, kernel, bias = _promoted(layer, inputs, kernel, bias)
-    if bias is not None and _rounded_once_in_epilogue(layer, inputs, kernel, bias, whole):
-        # The whole call's launch rounds its fp32 bias once with its product, where the columns' product
-        # would round twice: the columns read as its whole call reads them. A bias of the output's dtype
-        # rounds twice either way (flax's order), so its columns take their own product.
-        return None
     stored = None if whole is None else columns(whole)
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
     kept = None if bias is None else columns(bias)
@@ -702,16 +697,6 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         recorded(layer, 'amax_history', inputs)
     return _biased(layer, inputs, kernel, dimensions, kept, lambda bias: bias, stored, tensor_scale=scale,
                    columns=columns)
-
-
-def _rounded_once_in_epilogue(layer: nn.Dense, inputs: Array, kernel: Array, bias: Array,
-                              stored: Array) -> bool:
-    """Whether `layer`'s whole product of its promoted `inputs` and `kernel` rounds its bias (`bias`
-    promoted, `stored` as it holds it) once with it in the template launch's epilogue: a bias rounded once
-    (`_rounds_once`, its stored fp32 one) that the decision its dispatch takes joins to the launch
-    (`projections.bias_hook`)."""
-    return _rounds_once(layer, inputs, kernel, bias, stored) and projections.bias_hook(
-        inputs, kernel, stored, inputs.dtype, layer.precision, rounded_once=True) is not None
 
 
 def _held(leaf: jax.Array | np.ndarray | None, shape: tuple[int, ...]) -> bool:
