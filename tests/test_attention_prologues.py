@@ -437,3 +437,33 @@ def test_the_mosaic_forward_reads_a_query_prologues_row_angles_interpreted():
         return drawing(jnp.bfloat16, width)(seed)[:4]
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward angled", seeds=SEEDS)
+
+
+def gated(out, gate):
+    """Qwen3.5's output gate: the output times its gate's sigmoid, in fp32 at least, in the output's dtype."""
+    wide = jnp.promote_types(out.dtype, jnp.float32)
+    return (out.astype(wide) * jax.nn.sigmoid(gate.astype(wide))).astype(out.dtype)
+
+
+@pytest.mark.parametrize("implementation", ["template", "reference", "xla"])
+def test_a_public_call_takes_its_output_hook_alike_on_every_route(implementation):
+    """`scaled_dot_product_attention` under an output gate (`gated`, a `Kind.OUTPUT` side `[B, S, H, Dv]`):
+    each route's output and its gradients of the query, key, value and the gate on par with the gate written
+    out in plain JAX after the reference (check 1): the template's route differentiates through its hook."""
+    width = 32
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+
+    def ours(query, key, value, gate):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation=implementation,
+                                            output_hook=Hook(gated, (Side(gate, template.Kind.OUTPUT),)))
+
+    def written(query, key, value, gate):
+        return gated(template.reference(query, key, value, spans), gate)
+
+    def draw(seed):
+        query, key, value, _, _, dout = drawing(jnp.float32, width)(seed)
+        gate = jax.random.normal(jax.random.key(seed + 1000), query.shape, jnp.float32)
+        return query, key, value, gate, dout
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written)), draw,
+                    f"public gated {implementation}", seeds=SEEDS)
