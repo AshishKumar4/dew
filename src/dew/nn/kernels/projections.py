@@ -875,17 +875,21 @@ def _once_rounded_value(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Ar
 def _once_rounded_tangent(out_dtype, precision, widened, primals, tangents):
     """`_once_rounded`'s tangent: the caller's widened product's (`widened`, `dew.nn.dense._widened`: each
     direction's product in the operands' dtype, widened) with the bias's direction added and rounded to the
-    output's dtype, as the layer's XLA route linearizes it (row 13701)."""
+    output's dtype, as the layer's XLA route linearizes it (row 13701); an operand no direction moves held
+    still (`generation.symbolic_tangent`), so a bias's direction alone never meets a held kernel's
+    infinity as a zero times it."""
     def summed(lhs, rhs, bias):
         return biased(widened(lhs, rhs), bias).astype(out_dtype)
 
-    return _once_rounded_value(out_dtype, precision, widened, *primals), jax.jvp(summed, primals, tangents)[1]
+    value = _once_rounded_value(out_dtype, precision, widened, *primals)
+    return value, generation.symbolic_tangent(summed, primals, tangents, value)
 
 
 # A 16-bit layer's fp32 bias rounded once with its product in the template launch's epilogue: its value the
 # launch's, its tangent the widened product's, so the layer is linearized as one whichever route computes it.
 _once_rounded = contracted("test_a_once_rounded_biased_layer_holds_every_order")(
-    declared_tangent(KernelGlue(), _once_rounded_value, _once_rounded_tangent, nondiff_argnums=(0, 1, 2)))
+    declared_tangent(KernelGlue(), _once_rounded_value, _once_rounded_tangent, nondiff_argnums=(0, 1, 2),
+                     symbolic_zeros=True))
 
 
 def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.Array | None:
@@ -1022,33 +1026,51 @@ def _bias_added(acc: jax.Array, bias: jax.Array) -> jax.Array:
     return acc + bias.astype(acc.dtype)
 
 
-@functools.cache
-def _rounded_then_biased(dtype: str) -> Callable[[jax.Array, jax.Array], jax.Array]:
-    """A bias of the output's `dtype` added in the GEMM's epilogue as flax adds it to its product
-    (`precision.biased`): the accumulator rounded to `dtype`, the bias added in it, the sum rounded, the
-    layer's values unchanged (kernel-templates.md, `dew.nn.dense`); one function a dtype, so a call's hooks
-    compare equal where their arithmetic is one."""
-    def added(acc: jax.Array, bias: jax.Array) -> jax.Array:
-        # The rounded product and the side (`bias_epilogue`'s, at least fp32) summed at the side's width:
-        # two values of `dtype`, whose fp32 sum rounded to `dtype` is their sum in `dtype` (fp32's 24 bits
-        # are at least 2p + 2 of bfloat16's and float16's p, so the second rounding is innocuous), flax's
-        # value; spread at fp32, the bias's gradient, JAX's derivative of the epilogue, sums the rows at
-        # fp32 and rounds once to the bias's dtype, as the layer's own rule sums it.
-        return (acc.astype(dtype).astype(bias.dtype) + bias).astype(dtype)
-    return added
+def _rounded_then_added(acc: jax.Array, bias: jax.Array, dtype) -> jax.Array:
+    """A bias of the output's `dtype` added to its product as flax adds it (`precision.biased`): the
+    accumulator rounded to `dtype`, the side (`bias_epilogue`'s, at least fp32) added at the side's width,
+    the sum rounded to `dtype`. The two are values of `dtype`, whose fp32 sum rounded to `dtype` is their sum
+    in `dtype` (fp32's 24 bits are at least 2p + 2 of bfloat16's and float16's p, so the second rounding is
+    innocuous): the layer's values unchanged (kernel-templates.md, `dew.nn.dense`). Spread at fp32, the
+    bias's gradient, JAX's derivative of the epilogue, sums the rows at fp32 and rounds once to the bias's
+    dtype, as the layer's own rule sums it."""
+    return (acc.astype(dtype).astype(bias.dtype) + bias).astype(dtype)
+
+
+def _bfloat16_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
+    """`_rounded_then_added` in bfloat16."""
+    return _rounded_then_added(acc, bias, jnp.bfloat16)
+
+
+def _float16_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
+    """`_rounded_then_added` in float16."""
+    return _rounded_then_added(acc, bias, jnp.float16)
+
+
+def _float32_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
+    """`_rounded_then_added` in float32."""
+    return _rounded_then_added(acc, bias, jnp.float32)
+
+
+_ROUNDED_THEN_BIASED = {jnp.dtype(jnp.bfloat16): _bfloat16_biased, jnp.dtype(jnp.float16): _float16_biased,
+                        jnp.dtype(jnp.float32): _float32_biased}
+"""The epilogue adding a bias of the output's dtype to its product (`_rounded_then_added`), by that dtype: a
+module's own function each, closing over nothing, so a call's hooks compare equal where their arithmetic is
+one and a launch's decision on one is held by it (`gemm.epilogue_capable`)."""
 
 
 def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool = False) -> Hook | None:
     """The template's epilogue adding `bias` to a dense product of `width` columns in `out_dtype`: the
-    contract's arithmetic exactly (`_rounded_then_biased`; `_bias_added` where the caller rounds the bias
+    contract's arithmetic exactly (`_ROUNDED_THEN_BIASED`; `_bias_added` where the caller rounds the bias
     once with the product, `rounded_once`), the bias one value a column (`[width]`, or a DenseGeneral's
     `[1, ..., width]`) as a rank-equal `[1, N]` side over the columns (`(None, 'columns')`, folded to
     `('groups', 'columns')` `[B, N]` under vmap), held at least fp32, so its gradient sums at fp32 as the
-    bias's own rule sums it (`precision.broadcast_summed`); None for one of other axes."""
-    if jnp.size(bias) != width or jnp.shape(bias)[-1] != width:
+    bias's own rule sums it (`precision.broadcast_summed`); None for one of other axes or none (a scalar),
+    and for an output of a dtype no epilogue adds in."""
+    added = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
+    if added is None or jnp.ndim(bias) == 0 or jnp.size(bias) != width or jnp.shape(bias)[-1] != width:
         return None
     held = jnp.reshape(bias, (1, width))
-    added = _bias_added if rounded_once else _rounded_then_biased(jnp.dtype(out_dtype).name)
     return Hook(added, (Side(held.astype(at_least_fp32(held.dtype)), (None, "columns")),))
 
 
@@ -1056,13 +1078,13 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
               rounded_once: bool = False) -> Hook | None:
     """The epilogue a whole dense product `lhs @ rhs` adds `bias` in, the one decision `dot_general`'s
     dispatch and a read of its columns (`dew.nn.dense.column_product`) both take: its hook (`bias_epilogue`)
-    where the product launches (`launches`) on a kernel taking an epilogue (`gemm.epilogue_capable`: not a
-    named CUTLASS, nor XLA's route, where the bias is added after the product as before). None where the
-    run's low-precision recipe takes the
-    product (it adds its bias by its own rule, a once-rounded one in the caller's fp32 sums that quantize), a
-    mesh splits the bias or the operands (a launch refuses a split side, `launched_whole`), or the bias is
-    of another dtype than the output but the caller rounds it once with the product (`rounded_once`,
-    `dew.nn.dense._rounds_once`), as flax's addition would promote it."""
+    where the product's launch takes it (`gemm.epilogue_capable` of the hook itself: not a named CUTLASS, nor
+    a named kernel refusing the product, nor XLA's route, where the bias is added after the product as
+    before). None where the run's low-precision recipe takes the product (it adds its bias by its own rule,
+    a once-rounded one in the caller's fp32 sums that quantize), a mesh splits the bias or the operands (a
+    launch refuses a split side, `launched_whole`), or the bias is of another dtype than the output but the
+    caller rounds it once with the product (`rounded_once`, `dew.nn.dense._rounds_once`), as flax's
+    addition would promote it."""
     if bias is None or lhs.size == 0 or rhs.size == 0 or jnp.ndim(rhs) != 2 or lhs.dtype != rhs.dtype:
         return None
     if not rounded_once and jnp.dtype(bias.dtype) != jnp.dtype(out_dtype):
@@ -1072,12 +1094,13 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
     hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
     if hook is None:
         return None
-    # The rows and kernel as the launch reads them: whole (`launched_whole`), so placed nowhere, as
-    # `launches` decides on them; a mesh's placement of the whole operands is no launch's.
+    # The rows, kernel and side as the launch reads them: whole (`launched_whole`), so placed nowhere; a
+    # mesh's placement of the whole operands is no launch's.
     rows, kernel = (jax.ShapeDtypeStruct(shape, each.dtype)
                     for shape, each in (((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs), (rhs.shape, rhs)))
-    if not (launches(rows, kernel, out_dtype, precision, whole=True)
-            and epilogue_capable(rows, kernel, out_dtype=out_dtype, precision=precision)):
+    probe = Hook(hook.fn, tuple(Side(jax.ShapeDtypeStruct(side.value.shape, side.value.dtype), side.axes)
+                                for side in hook.sides))
+    if not epilogue_capable(rows, kernel, out_dtype=out_dtype, precision=precision, epilogue=probe):
         return None
     return hook
 
