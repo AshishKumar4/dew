@@ -204,14 +204,9 @@ class FluxTransformer(TextStream, nn.Module):
 
         `train` is part of the objective's standard call; the published
         transformer has no dropout, so it changes nothing here. Raises
-        `ValueError` for latents that are not NHWC or do not pack into 2x2
-        patches, and for a condition without `pooled`.
+        `ValueError` for a condition without `pooled`.
         """
-        if x.ndim != 4:
-            raise ValueError(f"Flux takes NHWC latents, got shape {x.shape}")
         rows, columns = x.shape[1] // 2, x.shape[2] // 2
-        if rows * 2 != x.shape[1] or columns * 2 != x.shape[2]:
-            raise ValueError(f"A {x.shape[1]}x{x.shape[2]} latent does not pack into 2x2 patches")
         if conditioning.pooled is None:
             raise ValueError("Flux conditioning needs the pooled text vector")
         dense = {"dtype": self.dtype, "precision": self.precision}

@@ -1025,8 +1025,6 @@ class OpenAIRolloutServer(_RequestServer):
             assert self._decode is not None
             kept = through_stop(tokens, self._decode, self._sampling.stop)
             tokens, probabilities = tokens[:kept], probabilities[:kept]
-        if len(probabilities) != len(tokens):
-            raise ValueError(f"SGLang streamed {len(tokens)} ids and {len(probabilities)} log-probabilities")
         return Draw(prompt, tuple(tokens), tuple(probabilities), "stop" if terminated else "length",
                     version).checked(self._sampling)
 

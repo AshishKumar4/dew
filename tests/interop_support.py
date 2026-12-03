@@ -22,7 +22,6 @@ from reference_error import (
     recording,
     torch_with_gradients,
     widened,
-    with_gradients,
 )
 
 
@@ -217,37 +216,6 @@ def torch_coder_walk(model, call, dtype, inputs) -> dict:
             "parameters": {name.removeprefix("model."): gradient for name, gradient in grad_weights.items()}}
 
 
-def coder_walk(call, params, layouts):
-    """Dew's arm of a source autoencoder's vector-Jacobian product (`torch_coder_walk`), run as given:
-    `call(params, operand)`'s outputs, a tuple, over a draw's channel-first `operand` moved channels last,
-    under its probes (`reference_error.with_gradients`), each of `layouts`' parameters' gradient written
-    into its source tensor's layout as an export writes it, by the source tensor's name."""
-    pulled = jax.jit(with_gradients(call))
-
-    @as_given
-    def walked(inputs):
-        probes = tuple(channels_last(probe) for probe in inputs["probes"])
-        outputs, grad_params, grad_operand = pulled(params, channels_last(inputs["operand"]), probes)
-        exported = {"autoencoder": grad_params}
-        return {"outputs": tuple(np.asarray(output) for output in outputs),
-                "operand": np.asarray(grad_operand),
-                "parameters": {layout.name.removeprefix("vae/"): np.asarray(layout.export(exported))
-                               for layout in layouts}}
-    return walked
-
-
-def coder_draw(salt: int, operand: tuple[int, ...], outputs: tuple[tuple[int, ...], ...], *, uniform: bool):
-    """Check 1's draw of a coder walk (`coder_walk`): a channel-first operand of shape `operand`, pixels
-    uniform in [-1, 1] where `uniform` else a standard normal code, and a standard normal probe of each of
-    `outputs`' shapes, a stream of its own by `salt`."""
-    def draw(seed):
-        generator = np.random.default_rng([salt, seed])
-        given = (generator.uniform(-1, 1, operand) if uniform else generator.standard_normal(operand))
-        return ({"operand": given.astype(np.float32),
-                 "probes": tuple(generator.standard_normal(shape).astype(np.float32) for shape in outputs)},)
-    return draw
-
-
 def transformers_arms(model, run, *, source=None, twin=None):
     """Check 1's reference and truth over the transformers `model` (`torch_arms`): `run(model, *inputs)` on
     a draw's inputs as torch tensors (integers as int64), by `model` and by the float64 twin
@@ -358,6 +326,14 @@ def without_config_field(source: Path, directory: Path, *path: str) -> Path:
         del section[path[-1]]
         return config
     return respelled(source, directory, dropped)
+
+
+def vae_tree(tensors: dict[str, np.ndarray]) -> dict:
+    """A Diffusers AutoencoderKL's tensors as the KL VAE binds them (`_vae_path`), read whole."""
+    from dew.interop.autoencoders.vae import _vae_path
+    from dew.interop.weights import placed
+
+    return placed(tensors, lambda name: _vae_path(name, np.ndim(tensors[name])))[0]
 
 
 def fixture_arrays(path: Path) -> dict[str, np.ndarray]:
@@ -493,15 +469,6 @@ def assert_transformer_exports(source: Path, name: str, layouts, params) -> None
 def channels_last(array) -> np.ndarray:
     """A channels-first source array `[B, C, ...]` channels last `[B, ..., C]`."""
     return np.moveaxis(np.asarray(array), 1, -1)
-
-
-def posterior_of(moments) -> tuple[jax.Array, jax.Array]:
-    """The posterior's mean and standard deviation, split from an encoder's stacked moments as
-    Diffusers' `DiagonalGaussianDistribution` splits them."""
-    from dew.nn.autoencoders.kl import posterior_moments
-
-    mean, log_variance = posterior_moments(moments)
-    return mean, jnp.exp(0.5 * log_variance)
 
 
 def scaled_gap(actual, expected) -> float:
