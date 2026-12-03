@@ -226,7 +226,8 @@ def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Arr
 @overload
 def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                  hooks: Hooks | None = None, *, scale: float | None = None, residuals: Literal[True],
-                 natural: bool = NATURAL, out_dtype=None) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
+                 natural: bool = NATURAL, out_dtype=None
+                 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
     ...
 
 

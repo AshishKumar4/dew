@@ -670,7 +670,7 @@ def _output_hooked(out: jax.Array, hooks: Hooks, hooked: _Hooked) -> jax.Array:
 def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
                    scale: float, natural: bool, tiles: Tiles, interpret: bool, scaled: bool = False,
                    counts: bool = True, registered: ForwardRegisters | None = None,
-                   tmem_columns: int | None = None, out_dtype=None):
+                   tmem_columns: int | None = None, out_dtype):
     """`MosaicForward`'s training launches at `tiles`, two a form: a walk of the logits alone for each row's
     anchor, its first key at the keys' largest logit (`_peak_consumer`), then the algebra's training step
     at that anchor and maximum (`algebra.anchored_step`) taken in place, the split sums `B` and the rows'
@@ -678,8 +678,8 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     denominator (`algebra.split_output`, `output_of`), its value row gathered in XLA. A `scaled` walk's
     sums are at each row's scale (`algebra.SCALED_WALK`, the op a call some row of which can be scaled
     launches, `MosaicForward.scaled`), the split sums and rows' weights of its column blocks joined at the
-    largest of their rows' shifts. The output in `out_dtype`, the query's where None. Returns
-    `(spec, launch, finished)` as `_inference_walk` does."""
+    largest of their rows' shifts, the output in `out_dtype`. Returns `(spec, launch, finished)` as
+    `_inference_walk` does."""
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
@@ -736,11 +736,10 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         dropped, divisor = algebra.dropped_total(form, acc, total)
         out = algebra.output_of(dropped, divisor, guarded=form.guarded or hooks.initial is not None,
                                 held=form.largest)
-        dtype = q.dtype if out_dtype is None else out_dtype
-        stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(dtype), registered=False)
+        stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(out_dtype), registered=False)
         out = algebra.settled_store(stored, out, dropped, divisor, hooked=hooks.output.fn is not None)
         out = _output_hooked(jnp.swapaxes(out, 1, 2), hooks, hooked)
-        return (out.astype(dtype), rows[0], rows[1], anchors, split), status[0], None
+        return (out.astype(out_dtype), rows[0], rows[1], anchors, split), status[0], None
 
     def finished(walked):
         out, maximum, total, anchors, split = walked

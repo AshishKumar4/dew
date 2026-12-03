@@ -1506,9 +1506,10 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         if hooks.initial is None or hooks.initial.valueless:
             normalized = held_mean(acc, total, rounded_to, functools.partial(
                 _scaled_mean, logits, value, m0, total0, acc0, rounded_to))
-        if hooks.output.fn is None and jnp.dtype(query.dtype).itemsize == 2:
+        stored = query.dtype if out_dtype is None else out_dtype
+        if hooks.output.fn is None and jnp.dtype(stored).itemsize == 2:
             # Rounded to odd for its narrowing, as the kernels' quotients outside a register epilogue are.
-            normalized = narrowing_settled(normalized, acc, total, query.dtype)
+            normalized = narrowing_settled(normalized, acc, total, stored)
         normalized = nan_massless(normalized, acc)
     else:
         # Normalized before the draw's multiplier narrows them, as the kernels take them: a kept weight's z

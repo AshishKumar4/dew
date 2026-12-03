@@ -24,6 +24,7 @@ import numpy as np
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.derivatives import KernelGlue, contracted, straight_through, with_gradients_formed
+from dew.nn.float_bits import binade_of
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.attention import (
     ACCURATE,
@@ -42,6 +43,7 @@ from dew.nn.kernels.templates.attention import (
     prologued,
     prologues_taken,
     reference,
+    shifted,
     takes_output_residuals,
     walked_initial,
 )
@@ -331,7 +333,8 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         kept = Kept.SPLIT
     elif not residuals:
         kept = Kept.NONE
-    elif takes_output_residuals(hooks, query.dtype, accurate=config.accurate):
+    elif config.out_dtype is None and takes_output_residuals(hooks, query.dtype, accurate=config.accurate):
+        # A call whose output a hook takes past it (`out_dtype`) keeps its split sums, as a hooked call does.
         kept = Kept.OUTPUT
     else:
         kept = Kept.SPLIT
@@ -360,7 +363,8 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     def unfitted(**check):
         from dew.nn.kernels.templates import attention_triton
 
-        return attention_triton.unfitted(query, key, value, spans, hooks, residuals=kept, **form, **check)
+        return attention_triton.unfitted(query, key, value, spans, hooks, residuals=kept,
+                                         out_dtype=config.out_dtype, **form, **check)
 
     mainloop = _mainloop(mosaic, spans, hooks, unfitted)
     if mainloop == 'mosaic':
@@ -396,9 +400,15 @@ def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: j
     query, key, value, spans, hooks = operands
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     query_only = live == (0,)
-    grads = _backward(narrow_query, narrow_key, narrow_value, spans, hooks, dout, residuals=saved,
+    lift = None if config.out_dtype is None else _hook_lift(dout, narrow_query.dtype)
+    grads = _backward(narrow_query, narrow_key, narrow_value, spans, hooks,
+                      dout if lift is None else shifted(dout, -lift), residuals=saved,
                       scale=config.scale, natural=config.natural, accurate=config.accurate,
                       rounded=config.operand_dtypes is None, query_only=query_only, interpret=False)
+    if lift is not None:
+        # Every gradient is linear in the cotangent: each raised by the power it was taken beneath.
+        grads = jax.tree.map(lambda grad: shifted(grad, lift) if jnp.issubdtype(grad.dtype, jnp.floating)
+                             else grad, grads)
     if query_only:
         dq = grads.query if isinstance(grads, Gradients) else grads
         # Only q is live: no parameter gradient (including key prologue or initial state) may depend
@@ -421,6 +431,15 @@ def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: j
         _hooks_cotangent(hooks, grads, query_params, key_params))
     leaves = jax.tree.leaves((*inputs, zero_from_primal(spans), hooked))
     return tuple(leaves[index] for index in live)
+
+
+def _hook_lift(dout: jax.Array, dtype) -> jax.Array:
+    """The power of two, int32, a hooked call's cotangent (fp32, its hook's, `_Config.out_dtype`) is taken
+    beneath so its largest finite entry holds in the operands' `dtype`, at which every launch takes it
+    (`launch_cotangent`): 0 unless it reaches that dtype's largest binade (an fp16 call's past 2^15, where a
+    hook's derivative of 2^20 read inf and the reference's gradients are finite)."""
+    largest = jnp.max(jnp.where(jnp.isfinite(dout), jnp.abs(dout), 0), initial=0)
+    return jax.lax.stop_gradient(jnp.maximum(binade_of(largest) - binade_of(jnp.finfo(dtype).max) + 1, 0))
 
 
 def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Array
