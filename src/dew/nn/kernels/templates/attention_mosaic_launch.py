@@ -63,6 +63,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
 from dew.nn.kernels.templates.cost import estimate
+from dew.nn.kernels.templates.ring_family import RingFamily
 
 
 def _key_views(family: mosaic.Family, named: dict, row, head, sources, table, *, page: int | None,
@@ -612,12 +613,18 @@ def _persisted(program: _Program, streams, located: Callable, spans: _Spans | No
 def persists(program: _Program, *, peaks: bool, training: bool, certified: bool, decides: bool, flags: bool,
              splits: int, page: int | None, into, walk_rows: int | None, spans: _Spans | None, coded: bool,
              relayed: bool, riding_keys: bool, turns: bool) -> bool:
-    """Whether a launch pinned `Tiles.persistent` runs so (`_persisted`): a register family's plain inference
-    walk of one slice of a dense call's query tiles, its consumers taking no turns and its key views its
-    own."""
+    """Whether a launch pinned `Tiles.persistent` runs so (`_persisted`): a ring family's plain inference walk
+    (`RingFamily`, whose `persist` takes the walk's products, deferred steps and drain; mma.sync's and a TPU
+    core's take none) of one slice of a dense call's query tiles, its consumers taking no turns and its key
+    views its own, its tiles after the walk none of its rings' slots (`Family.stages_over_rings`: a
+    persistent consumer primes its next tile's loads into slots its partner's stores still read,
+    `after_walk.over_rings_scoped`)."""
+    family = program.family
+    if not isinstance(family, RingFamily) or family.stages_over_rings:
+        return False
     return not (peaks or training or certified or decides or flags or splits > 1 or page is not None
                 or into is not None or walk_rows is not None or spans is not None or coded or relayed
-                or riding_keys or turns or program.parts > 1 or scopes_products(program.family)
+                or riding_keys or turns or program.parts > 1 or scopes_products(family)
                 or program.value_columns is not None)
 
 
