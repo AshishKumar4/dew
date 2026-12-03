@@ -433,8 +433,10 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
 
 def _escapes(ours, truth) -> bool:
-    """Whether a leaf of `ours` is not finite where `truth`'s is."""
-    return any(bool(np.any(np.isfinite(np.asarray(true)) & ~np.isfinite(np.asarray(mine))))
+    """Whether a leaf of `ours` is not finite where `truth`'s is, rounded to that leaf's dtype: a truth past
+    the dtype's largest is no value a form of it holds."""
+    return any(bool(np.any(np.isfinite(np.asarray(jnp.asarray(true).astype(jnp.asarray(mine).dtype)))
+                           & ~np.isfinite(np.asarray(mine))))
                for mine, true in zip(jax.tree.leaves(ours), jax.tree.leaves(truth), strict=True))
 
 
