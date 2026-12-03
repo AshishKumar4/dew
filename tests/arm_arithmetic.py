@@ -1,10 +1,13 @@
 """The arithmetic a check's arms and truths run in (tests/reference_error.py): the scope each arm runs in
-(`summed_as_run`), the programs a reference and a truth run (`unrewritten`), the device a draw makes its
-arrays on (`drawn_on_the_host`) and a float64 truth computes on (`float64_host`), its inputs (`widened`)
-and its compiled program (`Truth`)."""
+(`summed_as_run`), the programs a reference and a truth run (`unrewritten`, one a process for each identity,
+`shared`), the device a draw makes its arrays on (`drawn_on_the_host`) and a float64 truth computes on
+(`float64_host`), its inputs (`widened`) and its compiled program (`Truth`)."""
 
+import collections
 import contextlib
 import functools
+import json
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 
 import jax
@@ -297,6 +300,57 @@ def _products_held(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
             continue
         equations.append(equation)
     return jaxpr.replace(eqns=equations) if changed else jaxpr
+
+
+SHARED = 32
+"""The identities of the references, truths and float64 terms a process keeps one function for (`shared`): a
+site's labels run one after another, so the last few sites' suffice."""
+
+_SHARED: collections.OrderedDict[str, Callable] = collections.OrderedDict()
+
+
+def shared(fn):
+    """`fn`, or the function a check handed earlier whose identity is the same (`dew._stated.stated`: its code
+    and every value it reads, its spans, hooks and direction among them), so the gate's compile of it is the
+    program JAX already traced, lowered and compiled for those shapes: a site that loops a form or a family
+    over one reference builds the reference again for each label, a closure of none of what they change,
+    and each was lowered and read back from the cache again (the attention hook site's map task: 30 of its 40
+    reference compiles, 39% of the HLO it lowered). One whose identity no statement states (`Unestablished`),
+    or of a type no identity reads (an arm's wrapper of the gate's), is its own, as is one whose marks (its
+    public attributes: `as_given`, `recorded`, `dew_programs`; a jit's options its identity states) no
+    statement states."""
+    from dew._stated import Unestablished, stated
+
+    marks = {name: value for name, value in getattr(fn, "__dict__", {}).items() if not name.startswith("_")}
+    try:
+        key = json.dumps([stated(fn, "a check's reference"), stated(marks, "a check's reference's marks")],
+                         sort_keys=True)
+    except Unestablished:
+        return fn
+    held = _SHARED.setdefault(key, fn)
+    _SHARED.move_to_end(key)
+    while len(_SHARED) > SHARED:
+        _SHARED.popitem(last=False)
+    return held
+
+
+_ONCE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def once(make: Callable, fn, *options):
+    """`make(fn, *options)` (a jit of `fn`, its twin as written, its truth), made once a process for each
+    function and hashable `options`, so a reference `shared` hands every label is traced and lowered by one
+    jit, never by one made again a label (JAX keys a trace by the jit that runs it); made afresh for a
+    function no weak reference holds."""
+    key = (make, *options)
+    try:
+        made = _ONCE.setdefault(fn, {})
+        held = made.get(key)
+    except TypeError:  # no weak reference to `fn`, or an option no hash keys
+        return make(fn, *options)
+    if held is None:
+        held = made[key] = make(fn, *options)
+    return held
 
 
 def unrewritten(fn):
