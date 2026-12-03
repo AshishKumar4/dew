@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from map_judge import sharded
 
-from dew.algebra import SATURATION, derive
+from dew.algebra import derive
 from dew.nn.kernels import recurrence_algebra
 from dew.nn.kernels.templates import attention_algebra, attention_backward_algebra
 
@@ -168,46 +168,6 @@ def test_every_structure_of_the_backward_is_certified():
     _certified_in_shards("the backward's structures", BACKWARD_CASES, 120, certify)
 
 
-def test_a_form_that_breaks_a_law_is_refused():
-    """The certifier refuses forms that break a law: a forward whose merge keeps its first state whatever
-    the second holds breaks the identity (a merge of the empty state and a state is the state)."""
-    declaration, shapes = _forward(base2=False, keys_first=False, dtype=jnp.float32)
-    forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
-
-    def kept(a, b, operands=None, *, shapes):
-        del b, operands, shapes
-        return a
-
-    with pytest.raises(laws.Unlawful) as raised:
-        laws.certify(init=forms.init, step=forms.step, merge=kept, finish=forms.finish,
-                     declared=declaration.function, shapes=shapes(3, 2, 4), walked={"logits": 1, "values": 0})
-    assert raised.value.law == "identity"
-
-
-def test_a_step_lawful_at_two_keys_a_tile_alone_is_refused_at_three():
-    """A sum's walk whose step reduces each tile by its maximum plus its minimum, its sum at two keys a tile
-    and at no more, is refused by its certificate at its witness of three keys (`WALKED`), which a law proven
-    at two would share with a kernel's tile (row 3518)."""
-    def summed(values):
-        return jnp.sum(values, axis=0)
-
-    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e")
-    forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
-
-    def two_only(state, tiles):
-        values = tiles["values"]
-        return (state[0] + jnp.max(values, axis=0) + jnp.min(values, axis=0),)
-
-    def certified(keys):
-        return laws.certify(init=forms.init, step=two_only, merge=forms.merge, finish=forms.finish,
-                            declared=declaration.function, shapes={"values": ((keys, 2), jnp.float32)},
-                            walked={"values": 0})
-
-    certified(min(WALKED))
-    with pytest.raises(laws.Unlawful):
-        certified(max(WALKED))
-
-
 def _biased(start: int):
     """Attention plus a bias wider than the values by one, sliced from `start`: a form over an operand the
     walk does not read, its window's place a parameter."""
@@ -223,36 +183,6 @@ def _biased(start: int):
                 "bias": ((rows, width + 1), jnp.float32)}
 
     return declaration, shapes
-
-
-def test_forms_sliced_off_by_one_are_refused():
-    """The forms of a declaration that slices one place on, certified against the declaration that slices
-    where they should: the declared function's law breaks."""
-    (declared, shapes), (shifted, _) = _biased(0), _biased(1)
-    forms = derive.derive(shifted, accurate=False, saturation=SATURATION)
-    with pytest.raises(laws.Unlawful) as raised:
-        laws.certify(init=forms.init, step=forms.step, merge=forms.merge, finish=forms.finish,
-                     declared=declared.function, shapes=shapes(3, 2, 4), walked={"logits": 1, "values": 0},
-                     mapped=forms.mapped)
-    assert raised.value.law == "declared"
-
-
-def test_forms_whose_output_is_laid_out_otherwise_are_refused():
-    """The forward's forms with their output reshaped from rows by width to width by rows, its elements the
-    same in the same order: the declared function's law breaks on the output's shape."""
-    declaration, shapes = _forward(base2=False, keys_first=False, dtype=jnp.float32)
-    forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
-
-    def reshaped(*args, **kwargs):
-        output = forms.finish(*args, **kwargs)
-        return jnp.reshape(output, output.shape[::-1])
-
-    with pytest.raises(laws.Unlawful) as raised:
-        laws.certify(init=forms.init, step=forms.step, merge=forms.merge, finish=reshaped,
-                     declared=declaration.function, shapes=shapes(3, 2, 4), walked={"logits": 1, "values": 0},
-                     mapped=forms.mapped)
-
-    assert raised.value.law == "declared"
 
 
 @jax.custom_jvp

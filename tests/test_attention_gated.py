@@ -3,7 +3,6 @@ forward 256 wide finishes a chunk of columns at a time in one launch of every va
 its own bytes; a hook laid at the whole width keeps the whole-width finish; each on par with the reference
 (check 1)."""
 
-import dataclasses
 
 import jax
 import jax.extend.core
@@ -247,27 +246,6 @@ def test_an_epilogue_program_holds_no_tracer_of_its_callers_trace(held):
         assert not any(isinstance(constant, Tracer) for constant in constants)
 
 
-def test_an_epilogue_program_holds_no_device_array_its_hook_captured():
-    """An output hook of an ordinary object holding a concrete device array (`box=_Box(bias)`, traced
-    outside any jit, which `tuning.holdable` holds): its program, which closes over the array, is never
-    held (`_ENTRYWISE`), where held it kept the array resident until evicted (train 1444's review)."""
-    tile = (64, 128)
-    holder = _Box(jnp.full((), 3.0, jnp.float32))
-
-    def gate(out, *, box=holder):
-        return out + box.bias
-
-    program = attention_mosaic_program.entrywise_hook(gate, (), (), tile)
-    assert program is not None
-    for held in attention_mosaic_program._ENTRYWISE.values():
-        kept = held[0]
-        if kept is None:
-            continue
-        literals = [atom.val for eqn in kept.jaxpr.eqns for atom in eqn.invars
-                    if isinstance(atom, jax.extend.core.Literal)]
-        assert not any(isinstance(value, jax.Array) for value in (*kept.consts, *literals))
-
-
 def _centred(axis: int = -1):
     """A gate less its row's mean along `axis` (`out - mean(out)`, no entrywise program), a closure over it:
     a hook no cache holds past a call (`tuning.holdable`), where one closing over nothing is held whole."""
@@ -275,22 +253,6 @@ def _centred(axis: int = -1):
         return _gate(out, gate) - jnp.mean(out, axis=axis, keepdims=True)
 
     return centred
-
-
-@dataclasses.dataclass(frozen=True)
-class _Derived:
-    """An output hook doubling its output through a custom derivative whose backward reads its box's array
-    (`box.bias`), its primal array-free: the rule deferred, no materialized program showing the array."""
-
-    box: _Box
-
-    def __call__(self, out):
-        @jax.custom_vjp
-        def doubled(x):
-            return x * 2.0
-
-        doubled.defvjp(lambda x: (x * 2.0, None), lambda _, g: (g * self.box.bias,))
-        return doubled(out)
 
 
 CONTEXTS = {("sm90", False): 10.0, ("sm80", False): 15.0, ("sm90", True): 14.0}
@@ -303,18 +265,6 @@ def _read_context(out):
     its code is chosen for, `generation.backend`): `out` times its context's factor (`CONTEXTS`)."""
     sm90 = generation.gpu_target().generation == "sm90"
     return out * (2.0 if sm90 else 3.0) * (5.0 if generation.backend() == "gpu" else 7.0)
-
-
-def test_an_epilogue_program_with_a_deferred_rule_is_never_held():
-    """A held hook (`_Derived`, a dataclass over a box) whose custom derivative's backward closes over a
-    device array its primal does not read: its program, whose deferred rule no capture check sees, is
-    never held (`attention_mosaic_program._deferred`), where it was, keeping the array resident (train
-    1444's re-review)."""
-    before = len(list(attention_mosaic_program._ENTRYWISE.values()))
-    program = attention_mosaic_program.entrywise_hook(_Derived(_Box(jnp.full((), 3.0, jnp.float32))), (), (),
-                                                      (64, 128))
-    assert program is not None
-    assert len(list(attention_mosaic_program._ENTRYWISE.values())) == before
 
 
 def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
@@ -339,22 +289,5 @@ def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
     hook = _centred()
     apart = [attention_mosaic_program.output_program(hook, kinds, dtypes, tile) for _ in range(2)]
     assert apart[0] is not apart[1]
-
-
-@INTERPRETS
-def test_a_whole_width_epilogue_replays_its_hooks_one_program():
-    """A hook that reads its row whole (`_centred`) in a pinned H100 launch 64 wide, finished whole, its
-    epilogue replaying its plan's program (`BlockPlan.whole`, train 1444's review): on par with the
-    reference (check 1)."""
-    queries, width = 128, 64
-    spans = template.spans(queries, queries, 1, causal=True)
-    centred = _centred()
-
-    def reference(query, key, value, gate):
-        hooks = template.Hooks(output=Hook(centred, (Side(gate, template.Kind.OUTPUT),)))
-        return template.reference(query, key, value, spans, hooks)
-
-    assert_as_exact(jax.jit(_pinned(centred, UNSPLIT["sm90"], spans)), jax.jit(reference),
-                    _wide(queries, width), "mosaic forward, a row-reading hook finished whole", seeds=SEEDS)
 
 

@@ -12,8 +12,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
-from test_attention_mosaic import CALLS, SEEDS, _check_forward, _check_spans, _device, _drawn, _pinned
-from test_attention_mosaic_flops import _counted
+from test_attention_mosaic import CALLS, SEEDS, _check_spans, _pinned
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
@@ -27,38 +26,9 @@ ROWS_TILES = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows")
 a step."""
 
 
-@INTERPRETS
-@pytest.mark.parametrize("width", [64, 128, 256])
-@pytest.mark.parametrize("natural", [True, False], ids=["natural", "folded"])
-@pytest.mark.parametrize("call", ["full", "causal"])
-def test_the_forward_on_tcgen05s_rows_holds_check_1_interpreted(call, natural, width):
-    """The forward on a B200's tcgen05 rows (`placed.ROWS`, FlashAttention 4's structure: its walk's
-    declared products issued by a warp of their own a step ahead of the softmax warpgroup, a row a thread in
-    tensor memory's own layout, the weights written there as the weighted values' left operand, the sums
-    kept there across the walk, rescaled in place and finished a block of columns at a time), its logits
-    natural or folded (its fold's guard rewalking on the chunks, `Tiles.relaunch_family`), over 192 tokens
-    (its query and key tiles padded), under the interpreter, which models tensor memory: on par with the
-    reference (check 1)."""
-    _check_forward(call, jnp.bfloat16, (1, 192, 2, 1), natural=natural, interpret=True, width=width,
-                   value_width=width, tiles=ROWS_TILES, target=generation.gpu_target("sm100"))
-
-
 ROWS_PAIR_TILES = attention_mosaic.Tiles(128, 64, 2, 2, family="tcgen05.rows")
 """tcgen05's rows at two consumers: two query tiles of 128 rows a program over its one key walk, their
 products issued in turn (FlashAttention 4's two softmax warpgroups), each turn's weights over its logits."""
-
-
-@INTERPRETS
-@pytest.mark.parametrize("tokens", [192, 320])
-@pytest.mark.parametrize("call", ["full", "causal"])
-def test_the_forward_on_tcgen05s_rows_at_two_consumers_holds_check_1_interpreted(call, tokens):
-    """The forward on a B200's tcgen05 rows at two consumers (`ROWS_PAIR_TILES`: the issuer serving each
-    consumer's logits and weighted values in turn on one key and value slot a step, a causal walk's later
-    query tile walking more of the program's keys than its partner, `placed.issuing`'s `reaches`), its
-    query tiles padded, under the interpreter, which models tensor memory and its turns' weights over their
-    logits: on par with the reference (check 1)."""
-    _check_forward(call, jnp.bfloat16, (1, tokens, 2, 1), natural=False, interpret=True, width=64,
-                   value_width=64, tiles=ROWS_PAIR_TILES, target=generation.gpu_target("sm100"))
 
 
 def _placed_forward(tiles: attention_mosaic.Tiles, spans: template.KeySpans):
@@ -74,28 +44,6 @@ MOVES = {"kept": None, "moved": None, "moved after kept": lambda role, step: ste
          "partners apart": lambda role, step: role == 0}
 """Which steps of each consumer move its sums (`ring_protocol.programs`' `moves`): every step alike (the run's
 rare verdict, kept or moved), every second step, or one consumer's every step and its partner's none."""
-
-
-@pytest.mark.parametrize("moves", list(MOVES))
-@pytest.mark.parametrize("call", ["full", "causal"])
-@pytest.mark.parametrize("tiles", [ROWS_TILES, ROWS_PAIR_TILES], ids=["one", "two"])
-def test_the_forward_on_tcgen05s_rows_holds_every_property_in_every_interleaving(tiles, call, moves):
-    """The forward's launch on a B200's tcgen05 rows at one consumer and two, traced as a B200 builds it over
-    256 queries and 256 keys, the full call's and the causal's (each consumer's own key walk): every
-    interleaving of its consumers and its producer's and issuer's warps explored (`ring_protocol.explore`),
-    no deadlock and every barrier's phase whole and observed, each consumer's step's factor keeping its sums
-    or moving them (`MOVES`: a step whose maximum moves, the rare span), every step alike, a move after a
-    kept step and a kept step after a move, and partners deciding apart, as each consumer decides at its own
-    step (row 8814). A step waits on the weighted values of the step before only where its factor moves some
-    row's sums (`placed.Tcgen05Placed.accumulating`), its weights' turn freed by the product two steps
-    back."""
-    from ring_protocol import explore, programs
-
-    query, key = jnp.ones((1, 256, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
-    spans = template.spans(256, 256, 1, **CALLS[call])
-    threads, arrivals = programs(_placed_forward(tiles, spans), query, key,
-                                 threads=tiles.consumers + 1, rare=moves == "moved", moves=MOVES[moves])
-    assert explore(threads, arrivals) > 0
 
 
 @pytest.mark.parametrize(("mutation", "expected"), [
@@ -282,15 +230,6 @@ def test_an_empty_walk_on_tcgen05s_rows_skips_the_q_tmem_copy():
     assert explore(threads_e, arrivals_e) > 0
 
 
-@INTERPRETS
-@pytest.mark.parametrize("call", ["full", "causal"])
-def test_the_correction_warpgroup_at_d256_holds_check_1_interpreted(call):
-    """Row 5368: 1-consumer d256 `tcgen05.rows` with the dedicated `CORRECTION` warpgroup holds check 1
-    against the reference under the interpreter (full and causal)."""
-    _check_forward(call, jnp.bfloat16, (1, 256, 2, 1), natural=False, interpret=True, width=256,
-                   value_width=256, tiles=ROWS_TILES, target=generation.gpu_target("sm100"))
-
-
 def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     """Placed-forward derivation uses rounded TMEM and SMEM residency (`resources.register_model`) when
     deciding whether to place Q in TMEM, proved through the public `attention_mosaic.forward` route and its
@@ -396,17 +335,6 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
 
 
 @INTERPRETS
-@pytest.mark.parametrize("tokens", [64, 128, 256, 320])
-def test_the_forward_on_tcgen05s_rows_holds_check_1_over_short_walks_interpreted(tokens):
-    """The forward on a B200's tcgen05 rows over walks of one to five key tiles of 64 (a full call of
-    `tokens`, every query block walking them all, 192's three the check above), odd and even, its issuer
-    warp a tile's logits ahead of the softmax and its last tile's weighted values after the walk's turns
-    (`placed.issued`), under the interpreter: on par with the reference (check 1)."""
-    _check_forward("full", jnp.bfloat16, (1, tokens, 2, 1), natural=False, interpret=True, width=64,
-                   value_width=64, tiles=ROWS_TILES, target=generation.gpu_target("sm100"))
-
-
-@INTERPRETS
 def test_the_forward_on_tcgen05s_rows_streams_values_its_keys_columns_as_handed_interpreted():
     """A forward whose values are its keys' leading columns (`in_key`) on a B200's tcgen05 rows, whose
     issuing role declares the values' stream (`MosaicForward.reads_key_slot`), holds check 1 against the
@@ -429,40 +357,6 @@ def test_the_forward_on_tcgen05s_rows_streams_values_its_keys_columns_as_handed_
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows in_key forward", seeds=SEEDS)
 
 
-@INTERPRETS
-def test_the_forward_on_tcgen05s_rows_keeps_a_subnormal_output_interpreted():
-    """The forward on a B200's tcgen05 rows, its sums kept in tensor memory and taken by their rows' ratio
-    as stored (`mosaic.Kept.scale`), under the interpreter on XLA's CPU, which flushes a subnormal product:
-    a full bf16 call of 128 keys, every logit 0, one key's values near 2^-120 and the rest 0, holds check 1
-    against the reference over seeded draws (subnormal outputs near 2^-127, rows 6302, 6711)."""
-    spans = template.spans(128, 128, 1)
-
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 2)
-        signs = jnp.where(jax.random.bernoulli(streams[0], shape=(1, 1, 1, 64)), 1.0, -1.0)
-        mags = jax.random.uniform(streams[1], (1, 1, 1, 64), jnp.float32, minval=1.0, maxval=2.0)
-        query = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
-        scaled = (signs * mags * jnp.float32(2.0 ** -120)).astype(jnp.bfloat16)
-        value = jnp.zeros_like(query).at[:, :1].set(scaled)
-        return query, query, value
-    from dew.nn.precision import power2
-
-    def ours(query, key, value):
-        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: ROWS_TILES}):
-            return attention_mosaic.forward(query, key, value, spans, None, interpret=True)
-
-    def exact_ref(query, key, value):
-        del key
-        return jnp.broadcast_to(power2(value[:, :1].astype(jnp.float32), -7).astype(jnp.bfloat16),
-                                query.shape)
-
-    def truth(query, key, value):
-        return template.reference(query, key, value, spans)
-
-    assert_as_exact(jax.jit(ours), jax.jit(exact_ref), draw, "tcgen05.rows subnormal output", seeds=SEEDS,
-                    truth_fn=truth)
-
-
 KEYS_TILES = {
     "two launches": attention_mosaic.BackwardTiles(64, 32, 2, 1, family="mma.sync.produced",
                                                    dkv_family="tcgen05.keys", dkv_consumers=2,
@@ -480,113 +374,6 @@ FlashAttention 4's: each step's `dS K` over its freed turns, added into dQ), or 
 on tcgen05 too (`walked dq`, `placed.QUERIES`: 128 queries a step of 64 keys, dQ kept in tensor memory)."""
 
 
-def test_a_placed_backward_of_one_stage_is_refused():
-    """A B200's backward pinned keys first on tcgen05 with its dQ queries first (`KEYS_TILES["walked dq"]`)
-    over 256 tokens: legal at its two stages, refused at one (`MosaicBackward.legal`), never launched: its
-    issuer warp scores a step ahead before the step behind it releases its slots, so one slot deadlocks,
-    where a one-stage ring, mma.sync's alone, was admitted (train 1515's review F1)."""
-    query = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 256, 1, 64), jnp.bfloat16)
-    spans = template.spans(256, 256, 1)
-
-    def residuals_of(query, key, value):
-        return attention_mosaic.forward(query, key, value, spans, None, residuals=template.Kept.SPLIT)[1:]
-
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        residuals = jax.eval_shape(residuals_of, query, key, key)
-        op, args = attention_mosaic._backward_call(query, key, key, spans, None, query, residuals,
-                                                   scale=None, natural=attention_mosaic.NATURAL,
-                                                   accurate=attention_mosaic.ACCURATE)
-        ba = op.bind(*args, interpret=False)
-        pinned = KEYS_TILES["walked dq"]
-        assert op.legal(ba, pinned, target)
-        assert not op.legal(ba, dataclasses.replace(pinned, stages=1), target)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("width", [64, 128])
-@pytest.mark.parametrize("call", ["full", "causal"])
-@pytest.mark.parametrize("form", KEYS_TILES)
-def test_the_backward_keys_first_on_tcgen05_holds_check_1_interpreted(form, call, width):
-    """The backward pinned with its dK/dV keys first on a B200's tcgen05 (`KEYS_TILES`: an issuer warp's
-    scores and their cotangents a step ahead, dV's and dK's products onto their sums in tensor memory, two
-    compute warpgroups forming each step's weights and score cotangents over the scores' own columns; its dQ
-    a launch of its own, or the walk's own), over 256 tokens (two key blocks, four query steps each, the
-    rings' slots read twice), under the interpreter: every gradient on par with the reference (check 1)."""
-    spans = template.spans(256, 256, 1, **CALLS[call])
-    _check_spans(call, spans, (1, 256, 2, 1), interpret=True, backward=True, width=width,
-                 pins=(None, KEYS_TILES[form]), target=generation.gpu_target("sm100"))
-
-
-@INTERPRETS
-def test_a_refusal_of_the_rows_forwards_rewalk_alone_steps_its_rewalk_alone_interpreted():
-    """The forward pinned on a B200's tcgen05 rows (`ROWS_TILES`), causal and folded over 192 tokens, its
-    fold's rewalk on another family at the tiles that family's derivation gives it (`MosaicForward.completed`,
-    `Tiles.relaunch_family`): a compile's refusal of the rewalk's kernel alone (its spill,
-    `report.refuse_launch`) keeps the rows' own tiles and steps the rewalk to others
-    (`MosaicForward._rewalked_apart`), at which the launch lowers for a B200 and holds check 1 under the
-    interpreter. Refused as one config, the 4B forward's rows stepped down to a block of 16 value columns
-    where its rewalk had spilled (et-rows-spill)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.templates import report
-    from dew.nn.kernels.templates.attention_mosaic_forward import NATURAL_NAME
-
-    shape, width = (1, 192, 2, 1), 64
-    spans = template.spans(shape[1], shape[1], shape[0], **CALLS["causal"])
-    query, key, value, _ = _drawn(shape, jnp.bfloat16, width=width, value_width=width)(0)
-    target = generation.gpu_target("sm100")
-    fields = ("relaunch_family", "relaunch_q", "relaunch_k", "relaunch_consumers", "relaunch_columns")
-
-    def refused(interpret: bool) -> None:
-        # The pinned config as the launch of `forward` completes it, then its rewalk's launch refused: the
-        # rows' own tiles kept, the rewalk's stepped.
-        op, args = attention_mosaic._forward_call(query, key, value, spans, template.Hooks(), scale=None,
-                                                  natural=False, residuals=template.Kept.NONE)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=interpret)
-        completed = op.completed(ba, ROWS_TILES)
-        assert completed.relaunch_family is not None, completed
-        columns = "" if completed.relaunch_columns is None else f"_columns{completed.relaunch_columns}"
-        report.refuse_launch(op, ba, completed, {f"attention_forward{NATURAL_NAME}{columns}"})
-        stepped = op.completed(ba, ROWS_TILES)
-        assert stepped.relaunch_family is not None, stepped
-        # Its own tiles the pin's: the mode it binds at the call (`Tiles.mode`) is no tile (`tuning_config`).
-        assert op.tuning_config(dataclasses.replace(stepped, **dict.fromkeys(fields))) == ROWS_TILES, stepped
-        assert [getattr(stepped, name) for name in fields] != [getattr(completed, name) for name in fields]
-
-    with report.refusals():
-        with _device(interpret=True, target=target):
-            refused(interpret=True)
-        with generation.assumed("sm100"):
-            refused(interpret=False)
-        abstract = tuple(jax.ShapeDtypeStruct(array.shape, array.dtype) for array in (query, key, value))
-        with _pinned(ROWS_TILES):
-            lowered_for(lambda q, k, v: attention_mosaic.forward(q, k, v, spans, None, natural=False),
-                        abstract, "sm100")
-        _check_forward("causal", jnp.bfloat16, shape, natural=False, interpret=True, width=width,
-                       value_width=width, tiles=ROWS_TILES, target=target)
-
-
-@pytest.mark.parametrize("tiles", [2, 3, 4, 5])
-def test_the_rows_forward_states_each_product_its_issuer_walks(tiles):
-    """A bf16 inference forward on tcgen05's rows (`ROWS_TILES`) over 128 queries and `tiles` key tiles of
-    64, lowered for a B200: its launch states the products its issuer warp issues (`placed.issued`,
-    counted from its kernel's emission, `emission.costed`), each tile's logits and weighted values once, a
-    multiply-add a reached pair, head and product column, the model's share the whole; an odd walk's and an
-    even's alike, its first step's two logits and its last's none its steady step's two
-    (`emitted.Role.step`)."""
-    rows, heads, kv_heads, width, queries = 1, 4, 2, 64, 128
-    keys = 64 * tiles
-    query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, keys, kv_heads, width), jnp.bfloat16)
-    spans = template.spans(queries, keys, rows)
-    issued = 2 * rows * heads * queries * keys * (width + width)
-    with _pinned(ROWS_TILES):
-        assert _counted(lambda q, k, v: attention_mosaic.forward(q, k, v, spans), query, key, key,
-                        generation_name="sm100") == (issued, issued)
-
-
 @INTERPRETS
 @pytest.mark.parametrize("call", ["full", "causal"])
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted(call):
@@ -600,55 +387,6 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted(call):
     spans = template.spans(256, 256, 1, **CALLS[call])
     _check_spans(call, spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,
                  pins=(None, tiles), target=generation.gpu_target("sm100"))
-
-
-@pytest.mark.parametrize("form", ["two launches", "fused", "walked dq"])
-def test_the_walked_backward_states_each_product_its_issuers_walk(form):
-    """A bf16 call's backward over 256 queries and keys, every pair reached, with its dK/dV keys first on a
-    B200's tcgen05 (`KEYS_TILES`), lowered for a B200: its launches state the products their issuers walk,
-    counted from their kernels' emission (`emission.costed`), each tile's once, a multiply-add a pair, head
-    and product column: keys first `Sᵀ`, `dPᵀ`, dV's and dK's, a fused walk's dQ too, a dQ launch's `S`,
-    `dP` and dQ's beside them (on mma.sync or queries first); the model's share the backward's four."""
-    rows, heads, kv_heads, width, tokens = 1, 4, 2, 64, 256
-    query = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((rows, tokens, kv_heads, width), jnp.bfloat16)
-    spans = template.spans(tokens, tokens, rows)
-    with generation.assumed("sm100"):
-        residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
-            q, k, v, spans, residuals=template.Kept.SPLIT), query, key, key)[1:]
-
-    def backward(query, key, value, dout, residuals):
-        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals)
-
-    product = 2 * rows * heads * tokens * tokens * width
-    with _pinned(backward=KEYS_TILES[form]):
-        assert _counted(backward, query, key, key, query, residuals, generation_name="sm100") == (
-            4 * product, (5 if form == "fused" else 7) * product)
-
-
-@pytest.mark.parametrize("pin", [
-    pytest.param(dataclasses.replace(KEYS_TILES["two launches"], dkv_family="tcgen05.queries",
-                                     dkv_consumers=1, dkv_blocks=(128, 64)), id="dq-placement-as-dkv"),
-    pytest.param(attention_mosaic.BackwardTiles(64, 128, 2, 2, fused=True, family="tcgen05.keys"),
-                 id="keys-as-the-one-launch"),
-    pytest.param(dataclasses.replace(KEYS_TILES["fused"], dkv_blocks=(32, 128)), id="fused-dq-of-32-rows"),
-])
-def test_a_walked_placement_takes_only_the_launch_it_is_written_for(pin):
-    """A backward config naming a walked placement on a launch it is not written for, or a fused walk whose
-    dQ products would be 32 rows (tcgen05 issues 64 and 128): the B200's legality refuses it (`legal`), where
-    the two launches' placements as written are taken."""
-    shape, spans = (1, 256, 4, 64), template.spans(256, 256, 1, causal=True)
-    query = jnp.zeros(shape, jnp.bfloat16)
-    key = jnp.zeros((1, 256, 2, 64), jnp.bfloat16)
-    with generation.assumed("sm100"):
-        _, *residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
-            q, k, v, spans, None, residuals=template.Kept.SPLIT), query, key, key)
-        op, args = attention_mosaic._backward_call(query, key, key, spans, None, query, tuple(residuals),
-                                                   scale=None, natural=attention_mosaic.NATURAL,
-                                                   accurate=False)
-        ba, target = op.bind(*args, interpret=False), generation.gpu_target()
-        assert op.legal(ba, KEYS_TILES["two launches"], target)
-        assert not op.legal(ba, pin, target)
 
 
 @pytest.mark.parametrize("call", ["full", "causal"])

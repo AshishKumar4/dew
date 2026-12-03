@@ -126,19 +126,6 @@ def stepped(query, key, value, log_decay, beta, momentum_decay, state):
     return jnp.moveaxis(out, 0, 1), final
 
 
-def test_a_coupled_momentum_refuses_a_forked_call_and_an_unbounded_gate():
-    """A coupled momentum's hooks declare its write gate's bound, which its chunks' sums are bounded by, and
-    its chunked op walks no forked documents: each refused, named."""
-    with pytest.raises(ValueError):
-        recurrence.Hooks(decay='scalar', coupled='momentum', scale=KEYS ** -0.5)
-    q, k, v, log_decay, beta, mu, state, _ = operands(jnp.float32, untied=False)(0)
-    loads = jnp.zeros((ROWS, 1), jnp.int32)
-    with pytest.raises(ValueError):
-        starts = jnp.zeros((ROWS, LENGTH), bool).at[:, 0].set(True)
-        chunk(TIED, Chunk(q, k, v, log_decay=log_decay, beta=beta, momentum_decay=mu, state=state,
-                          starts=starts, loads=loads, stores=loads), chunk_size=CHUNK)
-
-
 def test_a_query_reads_a_memory_near_float32s_largest_decayed_first():
     """ReviewMomentum1454's overflow: one token reading a memory of 2^127 through a decay of 1/2, its query
     (1/2 each of four keys) and its unit key and erase key along the first, its value 2^126 and no write

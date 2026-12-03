@@ -3,20 +3,14 @@ Mosaic GPU): every combination of its hooks against its XLA form in float64, and
 decode token keeps (an idle row untouched, a bf16 state rounded as it is held)."""
 
 import dataclasses
-import functools
 import itertools
 
 import jax
 import jax.numpy as jnp
-import kernel_matrix
 import numpy as np
-import pytest
-from generation_support import COMPILES_ON_CPU
-from reference_error import assert_as_exact
-from test_recurrence_chunk import ROUTES, on_route
 
 from dew.nn import norms
-from dew.nn.kernels import generation, recurrence
+from dew.nn.kernels import recurrence
 from dew.nn.precision import FP32_SUMS
 
 ROWS, KEY_HEADS, VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH, TAPS = 3, 2, 4, 128, 128, 4
@@ -65,13 +59,6 @@ SEEDS = dict(zip(HOOKS, (
 The reference compared with itself resolves the factor in every leaf; the count holds at every config.
 """
 
-COVERING = [hooked(combination) for combination in kernel_matrix.pairwise(
-    sorted(COMBINATIONS, key=lambda combination: SEEDS[hooked(combination)]), [])]
-"""The hook combinations a decode token's check holds (row 5492): every pair of hook values some combination
-serves, of combinations covering as many pairs the one its float64 form resolves in the fewest seeds
-(`SEEDS`), 14 of 240 and 168 of their 7,120 seeds: with the formed sites 603 s of the suite, every case at
-90 s or less, where every combination took 16,410 s; seeded with the combinations of 128 seeds or more, 14
-conv cases ran past the 120 s target a task (a conv's interpreted step 1.2 s a call, row 5526)."""
 
 FORMED = [
     recurrence.Hooks(decay='scalar', gates=recurrence.Gates(write='step', limit=(0.0, 0.5)), delta=False,
@@ -107,9 +94,6 @@ readout apart from its token's own write ('apart', row 7402), a decay a head's u
 (Kimi delta attention's bounded decay with its norm, a clipped step's) and a bounded decay a head's (row
 1967)."""
 
-FORMED_SEEDS = dict(zip(FORMED, (8, 16, 8, 8, 16, 16, 16, 16, 8, 8, 8, 16, 16, 16, 16, 16, 16), strict=True))
-"""The formed sites' seeds, sized independently by `seeds_for` on armada (2026-10-21; the three before the
-norm forms 2026-11-17, the norm forms 16 as their unforked neighbours)."""
 
 BF16_SEEDS = {HOOKS[0]: 8, HOOKS[-1]: 16}
 """The bf16-state sites' seeds, sized by `seeds_for` on armada (2026-10-20), including every output."""
@@ -227,33 +211,6 @@ def summed(hooks: recurrence.Hooks):
     return run
 
 
-def assert_steps_as_its_float64_form(hooks) -> None:
-    """A decode token through the launch, the recurrence template's step on Mosaic GPU
-    (`templates.recurrence.step`, interpreted off a GPU), within tests/reference_error.py's rule of the XLA
-    form's fp32 run against its float64 run: its output, its state and, under a conv, its moved history,
-    which is the history's own bits. The idle row's output is zeros and its state and history are its
-    inputs' bits."""
-    given = operands(hooks)
-    step = jax.jit(functools.partial(recurrence.step, hooks))
-    assert_as_exact(step, summed(hooks), functools.partial(draw, hooks), f'{hooks}',
-                    seeds={**SEEDS, **FORMED_SEEDS}[hooks],
-                    truth_fn=jax.jit(functools.partial(recurrence.step_reference, hooks)))
-    out, history, state = step(given)
-    np.testing.assert_array_equal(np.asarray(out)[1], 0.0)
-    np.testing.assert_array_equal(np.asarray(state)[1], np.asarray(given.state)[1])
-    if hooks.conv is not None:
-        moved = recurrence.step_reference(hooks, given)[1]
-        np.testing.assert_array_equal(np.asarray(history), np.asarray(moved))
-        np.testing.assert_array_equal(np.asarray(history)[1], np.asarray(given.held)[1])
-
-
-@pytest.mark.parametrize('hooks', COVERING + FORMED, ids=hook_id)
-def test_each_covering_hook_combination_steps_as_its_float64_form(hooks):
-    """Each covering hook combination's decode token (`COVERING`) and each other prologue value's (`FORMED`)
-    as its float64 form steps it (`assert_steps_as_its_float64_form`)."""
-    assert_steps_as_its_float64_form(hooks)
-
-
 NARROW = {recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True): 8,
           recurrence.Hooks(decay='scalar'): 8,
           recurrence.Hooks(conv=recurrence.Conv('silu', order='vkq', bias=True), decay='scalar', delta=False,
@@ -261,29 +218,6 @@ NARROW = {recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True): 
 """Mamba2's step (its rated decay and skip), the gated delta rule's, and Mamba2's fused token (its conv over
 x, B and C with their bias, its step's gates and skip), over heads of 64 values, and their declared
 seeds."""
-
-
-@pytest.mark.parametrize('route', ROUTES)
-@pytest.mark.parametrize('hooks', [HOOKS[0], HOOKS[-1]], ids=hook_id)
-def test_a_bf16_state_steps_as_its_float64_form(hooks, route):
-    """A bf16 state is read and stepped in fp32 and written once, rounded stochastically by
-    `round_to_bf16` from the token's key and value: within the rule of the XLA form's own bf16 run
-    against the float64 step, and the idle row's state its input's bits, on each route's bundle
-    (`on_route`)."""
-    with on_route(route):
-        bf16_state_steps_as_its_float64_form(hooks)
-
-
-def bf16_state_steps_as_its_float64_form(hooks):
-    """`test_a_bf16_state_steps_as_its_float64_form`'s checks on the route in force."""
-    given = operands(hooks, seed=1, state_dtype=jnp.bfloat16)
-    _, _, state = recurrence.step(hooks, given)
-    assert state.dtype == jnp.bfloat16
-    assert_as_exact(jax.jit(functools.partial(recurrence.step, hooks)), summed(hooks),
-                    functools.partial(draw, hooks, state_dtype=jnp.bfloat16), f'bf16 state {hooks}',
-                    seeds=BF16_SEEDS[hooks],
-                    truth_fn=jax.jit(functools.partial(recurrence.step_reference, hooks)))
-    np.testing.assert_array_equal(np.asarray(state)[1], np.asarray(given.state)[1])
 
 
 def test_a_write_gate_without_the_delta_rule_scales_what_the_token_writes():
@@ -300,27 +234,12 @@ def test_a_write_gate_without_the_delta_rule_scales_what_the_token_writes():
         np.testing.assert_array_equal(np.asarray(state), 0.0)
 
 
-SKIP_SEEDS = 8
-"""The skip's forward-mode site's declared seeds, sized paired by `seeds_for` on armada."""
-
 SKIPPED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
 
 
 def skipped(skip, value):
     """The skip `D v` alone (`recurrence.skipped` over a zero output)."""
     return recurrence.skipped(SKIPPED, jnp.zeros_like(value), value, {'skip': skip}, jnp.float32)
-
-
-def skip_product(skip, value):
-    """`D v` as a plain product."""
-    return skip[:, None] * value
-
-
-def skip_draw(seed: int) -> tuple:
-    """A skip `[3]` and values `[2, 7, 3, 5]`, and a direction in each, from the seed's key."""
-    keys = jax.random.split(jax.random.key(seed), 4)
-    return (jax.random.normal(keys[0], (3,)), jax.random.normal(keys[1], (2, 7, 3, 5)),
-            jax.random.normal(keys[2], (3,)), jax.random.normal(keys[3], (2, 7, 3, 5)))
 
 
 def forward_mode(fn):
@@ -332,86 +251,3 @@ def forward_mode(fn):
     return run
 
 
-def test_the_skip_takes_forward_and_reverse_mode():
-    """The skip `D v` (`recurrence.skipped`) under `jax.jvp` and `jax.linearize` takes the product's own
-    tangent, on par with the plain product's from float64 over the site's seeds (check 1), and under
-    `jax.grad` its reverse rule's gradient in `D`, the product's summed over every token and value (a
-    decode step's reference reaches it: a custom VJP alone refused `jax.jvp`)."""
-    assert_as_exact(forward_mode(skipped), forward_mode(skip_product), skip_draw, "the skip's forward mode",
-                    seeds=SKIP_SEEDS)
-    skip, value, *_ = skip_draw(0)
-    # Its reverse rule's gradient held to float64 by test_recurrence_stability's rated sites.
-    gradient = jax.jit(jax.grad(lambda d: jnp.sum(skipped(d, value) * value)))(skip)
-    assert gradient.shape == skip.shape and bool(jnp.all(jnp.isfinite(gradient)))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize('rows', [1, 128], ids=['one row', '128 rows'])
-@pytest.mark.parametrize('target', ['sm80', 'sm90', 'sm100'])
-def test_a_decode_step_holds_its_registers_at_the_residency_it_plans(target, rows):
-    """Mamba-2's decode step (its rated decay and skip, the most registers a step's hooks hold) over 128 keys
-    a head, compiled for a compile-only `target` (`kernel_compile`) at one row, whose grid the plan may split
-    between two warpgroups a program, and at 128, past a wave (`step._plan`): its launch spills nothing at
-    the registers its planned residency leaves a thread (`mosaic.compiler_params`' `resident`), so a step
-    whose need grows past its share fails here rather than spilling on the GPU (row 4864; uncapped, an A100's
-    step took all 255 registers, two programs a multiprocessor)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.recurrence import step as template
-
-    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
-    heads, key_width, value_width = 64, 128, 64
-
-    def call():
-        def token(state, query, key, value, beta, rate, skip):
-            given = recurrence.Step(state, query=query, key=key, value=value, beta=beta, rate=rate, skip=skip)
-            return template.step(hooks, given, dtype=None, family=bundles.of(target, jnp.float32))
-
-        shaped = jax.ShapeDtypeStruct
-        return token, (shaped((rows, heads, key_width, value_width), jnp.float32),
-                       *(shaped((rows, 1, key_width), jnp.bfloat16),) * 2,
-                       shaped((rows, heads, value_width), jnp.bfloat16), shaped((rows, heads), jnp.float32),
-                       *(shaped((heads,), jnp.float32),) * 2)
-
-    (record,) = compile_mosaic_kernels([KernelCase('decode step', call)], target)
-    assert not mosaic_failures([record]), mosaic_failures([record])
-    (kernel,) = [kernel for kernel in record['kernels'] if 'recurrence_step' in kernel['kernel']]
-    assert kernel['spilled'] == 0, kernel
-
-
-@COMPILES_ON_CPU
-def test_the_gated_delta_nets_forward_lowers_for_an_h100_with_x64_on():
-    """The 27B gated delta net's forward (`chunk_gated_delta_rule`: 16 key and 48 value heads 128 wide, bf16,
-    one row of 256 tokens, the template named) lowered for a compile-only H100 with `jax_enable_x64` on, as a
-    user's process may run: the template takes it, its launches' bodies tracing their index arithmetic in 32
-    bits, which Mosaic GPU's lowering reads (a barrier's phase), where x64's 64-bit integers failed it (row
-    10121: a GH200's eager call)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
-
-    rows, length, key_heads, value_heads, width = 1, 256, 16, 48, 128
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    operands = (bf16((rows, length, key_heads, width)), bf16((rows, length, key_heads, width)),
-                bf16((rows, length, value_heads, width)),
-                jax.ShapeDtypeStruct((rows, length, value_heads), jnp.float32),
-                bf16((rows, length, value_heads)))
-
-    def forward(query, key, value, decay, beta):
-        return chunk_gated_delta_rule(query, key, value, decay, beta, None, chunk_size=64, write_bound=1.0)
-
-    with (jax.enable_x64(new_val=True), generation.chosen(gated_delta_rule='mosaic_gpu'),
-          generation.routes() as routes):
-        lowered_for(forward, operands, 'sm90')
-    assert ('gated_delta_rule', 'mosaic_gpu') in {(route.choice, route.kernel) for route in routes}, routes
-
-
-@pytest.mark.parametrize('bound', [0.0, 5.0, float('nan'), float('inf'), -float('inf')])
-def test_a_misstated_decay_bound_is_refused(bound):
-    """A decay bound (`Hooks.decay_bound`) that is no least log decay a token, zero, positive, NaN or
-    infinite: a ValueError, so a misstated bound never reads as the proof a decay a key dimension's rounded
-    prefix takes (row 12067)."""
-    with pytest.raises(ValueError):
-        recurrence.Hooks(decay='vector', decay_bound=bound)

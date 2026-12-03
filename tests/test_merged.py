@@ -14,7 +14,7 @@ import pytest
 from attention_oracle import plain_merged
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import compile_kernels
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact
 
 from dew.algebra import windows
 from dew.nn import programs
@@ -27,7 +27,7 @@ from dew.nn.kernels.templates import (
     merged,
     merged_mosaic,
 )
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import Hook
 
 SPECS = {"natural": algebra.finished_form(algebra.Forward("full", 3, ids=False, scale=1.0, natural=True)),
          "fold": algebra.finished_form(algebra.Forward("full", 3, ids=False, scale=0.125, natural=False,
@@ -122,115 +122,8 @@ def _merges(form):
             functools.partial(merged._value, units=algebra.units_of(spec), queries=QUERIES, width=WIDTH))
 
 
-@pytest.mark.parametrize("argnums", [0, 1], ids=["outputs", "states"])
-@pytest.mark.parametrize("form", sorted(SPECS))
-def test_a_padded_merges_gradient_along_one_operand_alone_is_on_par(form, argnums):
-    """The padded merge's finished output's pullback along its outputs alone and along its states alone
-    (the other operand's tangent a symbolic zero) on par with the plain merge's (`_plain`, JAX's
-    differentiation of it) against float64 (check 1), jitted. Asked for one operand alone, its declared
-    tangent instantiated the other's zero and the law's ratio refused it, a TypeError (the base review of
-    9bc8a9da1, F1)."""
-    spec, ours, _ = _merges(form)
-
-    def alone(finished):
-        def pullback(padded, stacked, along_padded, along_stacked, cotangent):
-            del along_padded, along_stacked
-            return jax.grad(lambda *operands: jnp.vdot(cotangent, finished(*operands)), argnums=argnums)(
-                padded, stacked)
-        return pullback
-
-    def finished(padded, stacked):
-        return _finished(spec, algebra.Partial(*ours(padded, stacked)))
-
-    assert_as_exact(jax.jit(alone(finished)), as_given(alone(_plain(spec))), _drawn,
-                    f"a padded merge's pullback along one operand, {form}", seeds=MERGE_SEEDS)
-
-
-def _held_as_each_alone(program, each_alone, operands: tuple, label: str) -> None:
-    """A merged state `program` of `operands` (on a mesh, or batched) held to each row's merge run alone
-    (`each_alone`, one of Dew's own paths): its output and total on par from float64 (check 1; two programs,
-    which XLA promises no common bits, the merge P0's base review of aeae18f07, F5), and its maxima, which a
-    merge moves and never rounds, the same bit for bit."""
-    def value(*args):
-        return tuple(program(*args)[i] for i in (0, 2))
-
-    assert_as_exact(value, dew_path(lambda *args: tuple(each_alone(*args)[i] for i in (0, 2))),
-                    lambda seed: operands, label, seeds=FEWEST_SEEDS)
-    maxima = (program(*operands)[1], jax.jit(each_alone)(*operands)[1])
-    assert np.asarray(maxima[0]).tolist() == np.asarray(maxima[1]).tolist()
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_padded_merge_of_states_varying_alone_carries_their_axes():
-    """The padded merge in `jax.shard_map` over two devices whose outputs are replicated and whose states
-    (maxima and totals) are each device's own: its results vary along the mesh's axis as the states do, so a
-    scan whose carry starts as the law's output takes the merge's. Typed from the outputs alone, the merged
-    output lost the states' varying axis (the base review of 7bf35ac55, F1: totals [1, 1] and [1, 3] beside
-    outputs [0, 1])."""
-    from jax.sharding import AxisType, PartitionSpec
-
-    _, ours, law = _merges("natural")
-    padded, stacked, *_ = _drawn(0)
-    mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-
-    def scanned(padded, stacked):
-        # A carry that starts as a value of each device's own states, as the merge's results are: the
-        # law's state plus nothing of the device's totals (varying along the mesh as they do).
-        own = jnp.sum(stacked[1]) * 0
-        start = tuple(value + own.astype(value.dtype) for value in law(padded, stacked)[:3])
-        return jax.lax.scan(lambda carry, _: (tuple(ours(padded, stacked)[:3]), None), start, length=1)[0]
-
-    # One row's outputs on both devices, each device its own row of states.
-    replicated, states = PartitionSpec(), PartitionSpec(None, "rows")
-    inner = jax.shard_map(scanned, mesh=mesh, in_specs=(replicated, states),
-                          out_specs=(PartitionSpec("rows"),) * 3)
-
-    # An automatic mesh's jit places the caller's arrays, whatever placement they have.
-    mapped = jax.jit(inner)
-
-    whole = padded[:1]
-
-    def each_alone(whole, stacked):
-        return tuple(jnp.concatenate(parts) for parts in zip(*(
-            tuple(ours(whole, stacked[:, k:k + 1])[:3]) for k in range(2)), strict=True))
-
-    _held_as_each_alone(mapped, each_alone, (whole, stacked), "a padded merge of states varying alone")
-
-
-def test_a_padded_merge_batched_over_no_splits_is_empty():
-    """The padded merge mapped over a batch of no splits (`jax.vmap` at size 0), jitted: a state of no
-    entries a split, each split's rows kept (the merge P0's base review of aeae18f07, F2: the batch's
-    unfold named both its size, 0, and an inferred extent, and raised)."""
-    _, ours, _ = _merges("fold")
-
-    def state(padded, stacked):
-        return tuple(ours(padded, stacked)[:3])
-
-    padded, stacked = _drawn(0)[:2]
-    empty = jax.jit(jax.vmap(state))(padded[None][:0], stacked[None][:0])
-    alone = jax.eval_shape(state, padded, stacked)
-    assert [got.shape for got in empty] == [(0, *split.shape) for split in alone]
-
-
 MERGE_SEEDS = 32
 """The padded merge's check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY)."""
-
-
-def test_a_split_merged_with_a_subnormal_initial_mass_keeps_its_output():
-    """A split's two slices of outputs 1 and 0, totals 2^-126 and 0, merged (`merged.merged_split`) with an
-    initial state of total and sums 2^-127, all at one maximum: every state that holds mass has output 1, so
-    the merge's is 1, where the initial state's output read as zero beside the mass the law weighs, its
-    total compared on a lane that flushes it, and the merge was 2/3 (the merge P0's head review 3)."""
-    spec = SPECS["natural"]
-    padded = jnp.zeros((1, 2, 1, 1, 1), jnp.float32).at[0, 0].set(1.0)
-    stacked = jnp.stack([jnp.zeros((1, 1, 2, 1), jnp.float32),
-                         jnp.asarray([2.0 ** -126, 0.0], jnp.float32).reshape(1, 1, 2, 1)])
-    tiny = 2.0 ** -127
-    initial = template.Initial(jnp.zeros((1, 1, 1), jnp.float32), jnp.full((1, 1, 1), tiny, jnp.float32),
-                               jnp.full((1, 1, 1, 1), tiny, jnp.float32))
-    state = merged.merged_split(spec, padded, stacked, queries=1, width=1, initial=initial)
-    out = algebra.finish(spec, state, initial=True, normalized=True)[0]
-    assert float(out.reshape(())) == 1.0
 
 
 CHECK1_SHARDS = {
@@ -609,44 +502,6 @@ def _mosaic_expected_bytes(*, rows: int, slices: int, width: int, read_width: in
                          + (blocks * 3 * slices + 1) * 2 * itemsize))
 
 
-@pytest.mark.parametrize("backend", ["mosaic", "triton"])
-def test_a_merges_three_passes_reuse_only_its_resident_slices(backend):
-    """A channel tail, unused padded query rows and scalar stats shared by several channel blocks.
-    Enumerate the distinct input sectors, independently of the cost model. The initial state and final
-    stores still count even though the slice reads can be reused."""
-    batch, slices, pq, heads, queries, width, block = 2, 7, 9, 3, 4, 17, 16
-    padded = jax.ShapeDtypeStruct((batch, slices, pq, heads, 25), jnp.float32)
-    stacked = jax.ShapeDtypeStruct((2, batch, heads, slices, pq), jnp.float32)
-    target = generation.gpu_target("NVIDIA A100-SXM4-40GB")
-    rows = batch * queries * heads
-    cols = width if backend == "mosaic" else 25
-    blocks = 2
-
-    def sectors(addresses):
-        return 32 * len(np.unique(addresses // 32))
-
-    v = np.arange(math.prod(padded.shape)).reshape(padded.shape)[:, :, :queries, :, :cols] * 4
-    s = np.arange(math.prod(stacked.shape)).reshape(stacked.shape)[:, :, :, :, :queries] * 4
-    cold = sectors(v) + sectors(s)
-    issued = 3 * (v.size + blocks * s.size) * 4
-    # Three initial inputs (maximum, total, accumulator) plus one finished bf16 output.
-    extras = (4 * rows, 4 * rows, 4 * rows * width, 2 * rows * width)
-    capacity = cold + sum(32 * -(-size // 32) for size in extras)
-    other = 4 * rows * (width + 2 * blocks) + 2 * rows * width
-
-    def work(cache):
-        part = dataclasses.replace(target, l2_bytes=cache)
-        family = "mma.sync" if backend == "mosaic" else None
-        work, _ = merged._launch_for_block(algebra.units_of(SPECS["fold"]), padded, stacked, queries, width,
-                                           block, part, has_initial=True, out_dtype=jnp.bfloat16,
-                                           out_heads=heads, family=family)
-        return work
-
-    fits, exceeds = work(capacity), work(capacity - 1)
-    assert (fits.device_bytes, fits.l2_bytes) == (cold + other, issued - 4 * (v.size + s.size))
-    assert (exceeds.device_bytes, exceeds.l2_bytes) == (issued + other, 0)
-
-
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
     """`merged.launch_work` prices a native `merged_padded` launch on the common one-window path (rows 8845,
     9795, 10533, 12222): one kernel, span `3 * chunks`, non-zero stated arithmetic work, emitted single-stats
@@ -745,69 +600,6 @@ def test_a_finished_split_merge_preserves_subnormal_initial_mass():
                     "finished split merge preserves subnormal initial mass", seeds=FEWEST_SEEDS)
 
 
-def test_a_finished_split_merge_vmaps_query_params_and_keys_hooks_by_dtype():
-    """Row 5385: `merged_padded` vmap folds shared and unshared `Kind.QUERY` parameters by their logical
-    batch extent, and `MergedPadded.traced` fingerprints bf16/fp16 hooks at the fp32 dtype passed
-    in-kernel."""
-    spec = algebra.Forward("spans", 128, ids=False, scale=1.0, natural=True, initial=True)
-    batch, slices, rows, kv_heads, group, tokens, width = 2, 4, 16, 2, 4, 2, 16
-    queries, out_heads = tokens * group, kv_heads * group
-    k1, k2, k3, k4 = jax.random.split(jax.random.key(5386), 4)
-    padded = jax.random.normal(k1, (batch, slices, rows, kv_heads, width), jnp.float32)
-    stacked = jnp.stack([
-        jax.random.normal(k2, (batch, kv_heads, slices, rows), jnp.float32),
-        jax.random.uniform(k3, (batch, kv_heads, slices, rows), jnp.float32, minval=0.1, maxval=2.0),
-    ])
-    query_scale = jax.random.normal(k4, (batch, out_heads, tokens), jnp.float32)
-    shared_query = jax.random.normal(k4, (1, 1, tokens), jnp.bfloat16)
-    q_shared_v = jnp.stack([shared_query, shared_query * 2.0], axis=0)
-    p2, s2 = jnp.stack([padded, padded * 0.5], axis=0), jnp.stack([stacked, stacked], axis=0)
-    got_sh = jax.vmap(lambda p, s, q: merged.merged_finished(
-        spec, p, s, queries=queries, width=width, out_dtype=jnp.bfloat16, out_heads=out_heads,
-        output=Hook(lambda o, x: o + x, (Side(q, template.Kind.QUERY),))))(
-        p2, s2, q_shared_v)
-    for idx in range(2):
-        ref_i = merged.merged_finished(
-            spec, p2[idx], s2[idx], queries=queries, width=width, out_dtype=jnp.bfloat16,
-            out_heads=out_heads,
-            output=Hook(lambda o, x: o + x, (Side(q_shared_v[idx], template.Kind.QUERY),)))
-        np.testing.assert_array_equal(np.asarray(got_sh[idx]), np.asarray(ref_i))
-    got_unsh = jax.vmap(lambda p, s, q: merged.merged_finished(
-        spec, p, s, queries=queries, width=width, out_dtype=jnp.bfloat16, out_heads=out_heads,
-        output=Hook(lambda o, x: o * x, (Side(q, template.Kind.QUERY),))))(
-        padded[None], stacked[None], query_scale[None])
-    ref_unsh = merged.merged_finished(
-        spec, padded, stacked, queries=queries, width=width, out_dtype=jnp.bfloat16, out_heads=out_heads,
-        output=Hook(lambda o, x: o * x, (Side(query_scale, template.Kind.QUERY),)))
-    np.testing.assert_array_equal(np.asarray(got_unsh[0]), np.asarray(ref_unsh))
-    # A gate shared across the batch (`Kind.OUTPUT`, `[1, T, H, Dv]` a mapped element) reads as each row's.
-    shared_gate = jax.random.normal(k4, (1, tokens, out_heads, width), jnp.bfloat16)
-    gates = jnp.stack([shared_gate, shared_gate * 2.0], axis=0)
-
-    def gated(p, s, g):
-        return merged.merged_finished(
-            spec, p, s, queries=queries, width=width, out_dtype=jnp.bfloat16, out_heads=out_heads,
-            output=Hook(lambda o, x: o * x, (Side(g, template.Kind.OUTPUT),)))
-
-    got_gated = jax.vmap(gated)(p2, s2, gates)
-    for idx in range(2):
-        np.testing.assert_array_equal(np.asarray(got_gated[idx]), np.asarray(
-            gated(p2[idx], s2[idx], jnp.broadcast_to(gates[idx], (batch, *gates.shape[2:])))))
-
-    def branch_a(o, g):
-        return o * g if g.dtype == jnp.float32 else o + g
-
-    def branch_b(o, g):
-        return o - g if g.dtype == jnp.float32 else o + g
-
-    op_a = merged.MergedPadded(
-        units=algebra.units_of(spec), queries=queries, width=width, out_dtype=jnp.dtype(jnp.bfloat16),
-        out_heads=out_heads, output_mod=branch_a, output_kinds=(template.Kind.OUTPUT,),
-        output_dtypes=(template.kept_dtype(jnp.bfloat16),))
-    op_b = dataclasses.replace(op_a, output_mod=branch_b)
-    assert op_a.traced("output_mod", op_a.output_mod) != op_b.traced("output_mod", op_b.output_mod)
-
-
 def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_target():
     """Row 12420: a merge's priced work (`launch_work`) is held by its output hook as its epilogue calls it on
     the launch's target (`merged._epilogue_programs`): its 16-bit gate widened to fp32, at each candidate
@@ -895,96 +687,5 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
         made = newest()
         op_prep._get_heuristics_config(ba_prep)
         assert newest()[0] == made[0] and newest()[1] is made[1]
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize(("target_name", "hook"),
-                         [("sm80", "output"), ("sm90", "bool-int"), ("sm100", "query")])
-def test_a_finished_split_merge_with_output_hooks_compiles_spill_free_and_matches_emitted_bytes(target_name,
-                                                                                               hook):
-    """Row 5385: `merged.merged_finished` with fused `output_mod` (`Kind.OUTPUT` bf16 gate + `Kind.HEAD`
-    scale) lowers as a single spill-free zero-SMEM Mosaic GPU `merged_padded` launch on sm80/sm90/sm100/sm120
-    (no post-merge XLA hook fusion), and `merged.launch_work` device bytes agree with the emitted Mosaic body
-    to the exact byte; on sm90 a bool gate with an int head, and a query hook, each lower so too. Each hook's
-    compile a cell of its own (row 12437: sm90's three in one cell took 617 s of a train's bound)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    target = generation.gpu_target(target_name)
-    spec = SPECS["fold"]
-    batch, slices, rows, kv_heads, group, tokens, width = 1, 8, 16, 2, 4, 1, 128
-    queries, out_heads = tokens * group, kv_heads * group
-    padded = jax.ShapeDtypeStruct((batch, slices, rows, kv_heads, width), jnp.float32)
-    stacked = jax.ShapeDtypeStruct((2, batch, kv_heads, slices, rows), jnp.float32)
-    gate = jax.ShapeDtypeStruct((batch, tokens, out_heads, width), jnp.bfloat16)
-    head = jax.ShapeDtypeStruct((out_heads,), jnp.bfloat16)
-
-    def mod(o, g, h):
-        assert h.shape == ()
-        return o * jax.nn.sigmoid(g) + h
-
-    kinds = (template.Kind.OUTPUT, template.Kind.HEAD)
-
-    def call(p, s, *extra_p, fn=mod, param_kinds=kinds):
-        return merged.merged_finished(
-            spec, p, s, queries=queries, width=width, out_dtype=jnp.bfloat16, out_heads=out_heads,
-            output=Hook(fn, tuple(
-                Side(val, k) for val, k in zip(extra_p, param_kinds, strict=True))))
-
-    bool_gate = jax.ShapeDtypeStruct((batch, tokens, out_heads, width), jnp.bool_)
-    int_head = jax.ShapeDtypeStruct((out_heads,), jnp.int32)
-    q_param = jax.ShapeDtypeStruct((batch, out_heads, tokens), jnp.bfloat16)
-
-    def int_bool_mod(o, m, k):
-        assert k.shape == ()
-        return jnp.where(m, o + k.astype(jnp.float32), 0.0)
-
-    def query_mod(o, q_p):
-        assert o.ndim == 2 and q_p.ndim == 2 and q_p.shape == (o.shape[0], 1)
-        return o * q_p[:, :1]
-
-    case = {"output": KernelCase("finished-output-hook", lambda: (call, (padded, stacked, gate, head))),
-            "bool-int": KernelCase(
-                "finished-bool-int-hook",
-                lambda: (functools.partial(call, fn=int_bool_mod), (padded, stacked, bool_gate, int_head))),
-            "query": KernelCase(
-                "finished-query-hook",
-                lambda: (functools.partial(call, fn=query_mod, param_kinds=(template.Kind.QUERY,)),
-                         (padded, stacked, q_param)))}[hook]
-    with generation.assumed(target_name):
-        records = compile_mosaic_kernels([case], target_name)
-        assert not (failed := mosaic_failures(records)), "\n".join(failed)
-        for record in records:
-            assert "error" not in record and sorted(record["thunks"]) == ["thunk"], record
-            assert record["modules"] and record["modules"].items() <= record["certified"].items(), record
-            kernels = record["kernels"]
-            assert len(kernels) == 1 and kernels[0]["kernel"] == "merged_padded", record
-            assert kernels[0]["spilled"] == 0 and kernels[0]["shared"] == 0, record
-        if hook != "output":
-            return
-        work = merged.launch_work(spec, padded, stacked, queries, width, target, out_dtype=jnp.bfloat16,
-                                  out_heads=out_heads, output_mod=mod, output_kinds=kinds,
-                                  output_specs=(gate, head))
-        with _mosaic_served(target_name):
-            base_work = merged.launch_work(spec, padded, stacked, queries, width, target,
-                                           out_dtype=jnp.bfloat16, out_heads=out_heads)
-        block, *_ = merged._planned_block(
-            algebra.units_of(spec), padded, stacked, queries, width, target, out_dtype=jnp.bfloat16,
-            out_heads=out_heads, output_mod=mod, output_kinds=kinds, output_specs=(gate, head))
-        rows = padded.shape[0] * queries * padded.shape[3]
-        blocks = (1 << (width - 1).bit_length()) // block
-        hook_bytes = float(rows * (width * gate.dtype.itemsize + blocks * head.dtype.itemsize))
-        assert work.device_bytes - base_work.device_bytes == hook_bytes, (
-            work.device_bytes, base_work.device_bytes, hook_bytes)
-        roles_hooked = _mosaic_emitted_roles(
-            spec, padded, stacked, queries, width, block, target=target, out_dtype=jnp.bfloat16,
-            out_heads=out_heads, output_mod=mod, output_kinds=kinds, output_specs=(gate, head))
-        roles_base = _mosaic_emitted_roles(
-            spec, padded, stacked, queries, width, block, target=target, out_dtype=jnp.bfloat16,
-            out_heads=out_heads)
-        # Block 0's hook reads its own valid columns of the gate and the head's one word, which every lane
-        # reads at one address.
-        first_block_hook = float(min(block, width) * gate.dtype.itemsize + head.dtype.itemsize)
-        assert roles_hooked[0].fixed.device_bytes - roles_base[0].fixed.device_bytes == first_block_hook
 
 

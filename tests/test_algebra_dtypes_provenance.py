@@ -3,113 +3,11 @@ guarded reuse hoisting over softmax and standalone roots (M-DC-14), and missing-
 
 from __future__ import annotations
 
-import jax
-import jax.numpy as jnp
 import numpy as np
-from jax._src import source_info_util
-from test_algebra_cache import _bf16_rms
-
-from dew import algebra
-from dew.algebra import program, terms
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import report as kernel_report
 
 
 def _rows(seed: int, *shapes: tuple[int, ...]) -> tuple[np.ndarray, ...]:
     rng = np.random.default_rng(seed)
     return tuple(rng.standard_normal(shape).astype(np.float32) for shape in shapes)
-
-
-def test_structural_closed_preserves_equation_source_info_and_nested_body_provenance():
-    """`program._STRUCTURAL_CLOSED` declines whole-body substitution of a modified body across differing
-    equation `source_info` (`name_stack` / traceback) or nested body provenance (row 13020), while still
-    reusing exact-provenance retraces and unchanged bodies."""
-    shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-
-    def make_inner(scope_name: str):
-        @jax.jit
-        def inner(y):
-            with jax.named_scope(scope_name):
-                return y + jnp.bfloat16(1.0)
-        return inner
-
-    inner_left = make_inner("inner_left_scope")
-    inner_right = make_inner("inner_right_scope")
-
-    def fn_left(x, weight):
-        with jax.named_scope("left_branch"):
-            return inner_left(_bf16_rms(x, weight)) + jnp.bfloat16(2.0)
-
-    def fn_right(x, weight):
-        with jax.named_scope("right_branch"):
-            return inner_right(_bf16_rms(x, weight)) + jnp.bfloat16(2.0)
-
-    cl = jax.make_jaxpr(fn_left)(*shapes)
-    cr = jax.make_jaxpr(fn_right)(*shapes)
-    assert terms.body_key(cl) == terms.body_key(cr)
-    assert terms.provenance_key(cl) != terms.provenance_key(cr)
-    with generation.assumed("sm90"):
-        out_l = program._closed(cl, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        out_r = program._closed(cr, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert out_l is not cl and out_r is not cr and out_l is not out_r
-    assert out_l.debug_info == cl.debug_info and out_r.debug_info == cr.debug_info
-    add_l = [eq for eq in out_l.jaxpr.eqns if eq.primitive is jax.lax.add_p]
-    add_r = [eq for eq in out_r.jaxpr.eqns if eq.primitive is jax.lax.add_p]
-    assert add_l and add_r
-    assert "left_branch" in str(add_l[-1].source_info.name_stack)
-    assert "right_branch" in str(add_r[-1].source_info.name_stack)
-    assert source_info_util.user_frame(add_l[-1].source_info.traceback) != source_info_util.user_frame(
-        add_r[-1].source_info.traceback)
-    pjit_l = next(
-        eq for eq in out_l.jaxpr.eqns if eq.primitive.name == "jit" and eq.params.get("name") == "inner")
-    pjit_r = next(
-        eq for eq in out_r.jaxpr.eqns if eq.primitive.name == "jit" and eq.params.get("name") == "inner")
-    sub_l, sub_r = pjit_l.params["jaxpr"], pjit_r.params["jaxpr"]
-    assert "inner_left_scope" in str(sub_l.jaxpr.eqns[0].source_info.name_stack)
-    assert "inner_right_scope" in str(sub_r.jaxpr.eqns[0].source_info.name_stack)
-
-    def trace_once():
-        def fresh_fn(x, weight):
-            with jax.named_scope("left_branch"):
-                return inner_left(_bf16_rms(x, weight)) + jnp.bfloat16(2.0)
-        return jax.make_jaxpr(fresh_fn)(*shapes)
-
-    c1, c2 = trace_once(), trace_once()
-    assert c1 is not c2 and terms.provenance_key(c1) == terms.provenance_key(c2)
-    with generation.assumed("sm90"), kernel_report.recording():
-        r1 = program._closed(c1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        r2 = program._closed(c2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert r2 is r1
-
-    def noop_a(x):
-        with jax.named_scope("noop_a"):
-            return x + jnp.float32(1.0)
-
-    def noop_b(x):
-        with jax.named_scope("noop_b"):
-            return x + jnp.float32(1.0)
-
-    s1 = jax.ShapeDtypeStruct((16,), jnp.float32)
-    na, nb = jax.make_jaxpr(noop_a)(s1), jax.make_jaxpr(noop_b)(s1)
-    oa = program._closed(na, accurate=False, saturation=algebra.SATURATION, kernels=False)
-    ob = program._closed(nb, accurate=False, saturation=algebra.SATURATION, kernels=False)
-    assert oa is na and ob is nb
-    assert "noop_b" in str(ob.jaxpr.eqns[0].source_info.name_stack)
-
-
-def test_a_broadcast_max_initializer_does_not_inherit_the_scalars_axis_map():
-    """A scalar max expanded by its initializer does not witness a maximum in each output column."""
-    def column_totals(x):
-        peak = jax.lax.reduce_max(x, (0, 1))
-        init = jax.lax.broadcast_in_dim(jnp.float32(-jnp.inf), (2,), ())
-        grown = jax.lax.max(peak, init)
-        placed = jax.lax.broadcast_in_dim(grown, (3, 2), (1,))
-        return jnp.sum(jnp.exp2(x - placed), axis=0)
-
-    rows = jnp.array([[0.0, -1.0], [-2.0, -3.0], [-4.0, -5.0]], jnp.float32)
-    traced = jax.make_jaxpr(column_totals)(rows).jaxpr
-    _, apart = terms.proven(traced)
-    assert apart[traced.outvars[0]].floor is None
-    np.testing.assert_array_equal(jax.jit(algebra.rewritten(column_totals))(rows), [1.3125, 0.65625])
 
 

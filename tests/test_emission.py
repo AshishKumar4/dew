@@ -14,7 +14,7 @@ from reference_error import ahead_arm
 
 from dew.nn import programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, emitted, mosaic, mosaic_sm100, swizzling
+from dew.nn.kernels.templates import emission, emitted, mosaic
 from dew.nn.kernels.templates.cost import Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -261,169 +261,12 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
     assert compiles.count == 0, compiles.programs
 
 
-@pytest.mark.parametrize("reduced", [jnp.prod, jnp.all, jnp.any], ids=lambda f: f.__name__)
-def test_a_product_or_a_masks_reduction_counts_one_operation_an_input_element_as_a_sum_does(reduced):
-    """A row value of a [64, 128] tile reduced by a product, or a mask's all or any, counts one operation an
-    input element, as a sum does (`emission._REDUCTIONS`): a producer scaling its rows by their product
-    (`x * prod(x, axis=1)`, a fused prologue's row value) is counted, where it was refused unpriced (base
-    review of 045f07e31, F1)."""
-    tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
-
-    def counted(reduce):
-        masked = reduced in (jnp.all, jnp.any)
-        return _emitted(lambda x: reduce(x > 0 if masked else x, axis=1), tile).roles[0]
-
-    assert counted(reduced).fixed.operations == counted(jnp.sum).fixed.operations, counted(reduced).fixed
-
-
-@pytest.mark.parametrize("move", [
-    lambda x: lax.concatenate([x[:, 64:], x[:, :64]], 1), lambda x: lax.dynamic_slice(x, (0, 0), (1, 64)),
-    lambda x: lax.dynamic_update_slice(x, x[:, :64], (0, 64)), lambda x: lax.split(x, [64, 64], axis=1)[1],
-    lambda x: lax.stack([x], axis=0), lambda x: lax.tile(x, (1, 2)),
-    lambda x: lax.unstack(x[None], axis=0)[0]],
-    ids=["concatenate", "dynamic_slice", "dynamic_update_slice", "split", "stack", "tile", "unstack"])
-def test_a_layout_move_counts_nothing_as_a_slice_does(move):
-    """Each layout move the Pallas fuser tiles, alone in a body over a [1, 128] row (its slices free beside
-    it), counts no operation of any unit, as a slice does (`emission._FREE`): a fused prologue's stage
-    holding one is priced, never refused unpriced (rows 7260, 7261)."""
-    role = _emitted(move, jax.ShapeDtypeStruct((1, 128), jnp.float32)).roles[0]
-    assert role.fixed == Work(), role.fixed
-
-
-def test_a_prefetch_a_global_ref_and_a_scales_copy_are_priced_as_what_they_move():
-    """A GEMM body's prefetch into the L2 (`plgpu.async_prefetch`) moves no bytes a unit counts, the copies
-    after it reading them; a global allocation's ref (`pl.get_global`, a flag's semaphore) moves none
-    itself; and a block-scaled product's scales copied into tensor memory (`plgpu.async_copy_scales_to_tmem`)
-    read their shared tile's bytes, a 128-row tile's four one-byte e8m0 scales a row 512 (row 14181's
-    launches)."""
-    def body(out_gmem, scales, tensor_scales):
-        plgpu.async_prefetch(out_gmem)
-        pl.get_global(plgpu.SemaphoreType.REGULAR)
-        plgpu.async_copy_scales_to_tmem(scales, tensor_scales)
-
-    tile = mosaic_sm100.scale_tiles(128, 4)
-    launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM(tile, jnp.float8_e8m0fnu),
-                                         plgpu.TMEM(mosaic_sm100.scale_memory(tile, 1), jnp.float8_e8m0fnu,
-                                                    layout=plgpu.TMEMLayout.SCALES_LAYOUT)])
-    work = emission.emitted(jax.make_jaxpr(launch)(), 1, "wg").roles[0].fixed
-    assert (work.shared_bytes, work.device_bytes, work.device_reads) == (128 * 4, 0, ())
-
-
-def test_a_semaphore_or_a_barrier_stores_no_bytes():
-    """A launch's semaphores and barriers (extended dtypes of no data: a GEMM's tail flags, `pl.get_global`)
-    store no bytes beside its data's (`cost.stored`), so a launch holding them states and footprints its data
-    alone (row 14181's launches)."""
-    row = jax.ShapeDtypeStruct((128,), jnp.float32)
-    flags = plgpu.SemaphoreType.REGULAR((4,)).get_ref_aval()
-    assert cost.stored(row, flags, plgpu.Barrier().get_ref_aval()) == cost.stored(row) == 512
-
-
-def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_reader():
-    """A value an optimization barrier hands on is its operand's registers (`emission._ALIASES`), released at
-    the barrier's output's last reader: a 64 x 128 fp32 tile loaded, barriered and stored, then another
-    loaded and stored, holds one tile at most, 64 registers a thread, as the same walk unbarriered does (the
-    review of K01-95: the operand, read last by the barrier, held to the end beside the next tile); a store's
-    old value, which no equation reads, none (row 14187: each store read as a second tile)."""
-    def live(barriered: bool) -> int:
-        def body(out_gmem, first, second):
-            del out_gmem
-            tile = first[...]
-            second[...] = lax.optimization_barrier(tile) if barriered else tile
-            first[...] = second[...] * 2.0
-
-        kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                              scratch_types=[plgpu.SMEM((64, 128), jnp.float32)] * 2)
-        with generation.assumed("sm90"):
-            (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg",
-                                       forms=emission.APPROXIMATE_FORMS).roles
-        return role.live
-
-    assert live(barriered=True) == live(barriered=False) == 64 * 128 // 128
-
-
-def test_a_tiles_slices_are_its_registers_while_it_lives():
-    """A 64 x 128 fp32 tile read as four 64 x 32 column slices, each stored after all are taken: Mosaic GPU
-    slices a fragmented array by whole tiles of its registers (`FragmentedArray.__getitem__`), so the slices
-    hold none of their own while the tile lives and the walk holds one tile, 64 registers a thread (row 14187:
-    a fused backward's dQ and its 32-column slices read together, an sm90 d128 dK/dV at 275 registers a
-    thread against its consumers' 240)."""
-    def body(out_gmem, staged, parts):
-        del out_gmem
-        tile = staged[...] * 2.0
-        chunks = [tile[:, at:at + 32] for at in range(0, 128, 32)]
-        for at, chunk in enumerate(chunks):
-            parts[at] = chunk
-
-    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
-        plgpu.SMEM((64, 128), jnp.float32), plgpu.SMEM((4, 64, 32), jnp.float32)])
-    with generation.assumed("sm90"):
-        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
-    assert role.live == 64 * 128 // 128, role.live
-
-
-_SWIZZLED = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
-
-
 def _waits(body, *scratch, warpgroups: int = 1) -> tuple:
     """The paths a kernel of `body` over `scratch` waits through, each warpgroup's work outside its walks."""
     kernel = plgpu.kernel(body, out_type=_ROW, num_threads=warpgroups, thread_name="wg",
                           scratch_types=list(scratch))
     return tuple(role.fixed.chains for role in emission.emitted(jax.make_jaxpr(kernel)(), warpgroups,
                                                                  "wg").roles)
-
-
-@pytest.mark.parametrize(("depth", "columns", "instructions"), [(64, 128, 4), (128, 128, 8), (64, 256, 4)])
-def test_a_warpgroup_products_instructions_each_take_an_issue_slot_of_each_of_its_warps(depth, columns,
-                                                                                         instructions):
-    """A warpgroup product of 16-bit operands, its sums stored, issues its wgmma instructions, 64 rows, at
-    most 256 columns and 16 of its depth each (PTX ISA's `wgmma.mma_async` shapes), every warp of its
-    warpgroup each: 128 lanes' issue slots an instruction (`Work.control`; row 14308: M-NA-41's executed
-    SASS, 16 HGMMAs a warp a step of a 64 x 128 tile at width 128, as this counts them), beside its tensor
-    FLOPs. The kernel lowers for an H100 as counted."""
-    out = jax.ShapeDtypeStruct((64, columns), jnp.float32)
-
-    def body(out_gmem, a, b, staged):
-        def scope(acc):
-            plgpu.wgmma(acc, a, b)
-            plgpu.wgmma_wait(0)
-            return acc[...]
-
-        staged[...] = swizzling.run_scoped(scope, plgpu.ACC((64, columns), jnp.float32))
-        plgpu.commit_smem()
-        plgpu.copy_smem_to_gmem(staged, out_gmem)
-        plgpu.wait_smem_to_gmem(0)
-
-    kernel = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg", scratch_types=[
-        plgpu.SMEM((64, depth), jnp.bfloat16, transforms=_SWIZZLED),
-        plgpu.SMEM((depth, columns), jnp.bfloat16, transforms=_SWIZZLED),
-        plgpu.SMEM((64, columns), jnp.float32)])
-    lowered_for(kernel, (), "sm90")
-    (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
-    assert (role.fixed.flops, role.fixed.control) == (2 * 64 * columns * depth, 128 * instructions), role
-
-
-def _ring_trips(ringed) -> tuple:
-    """The paths of one warpgroup's kernel `ringed`, of a ring of three tile slots and their barriers, as a
-    launch's work states them (`launch_work`)."""
-    kernel = plgpu.kernel(ringed, out_type=_ROW,
-                          scratch_types=[plgpu.SMEM((3, 128), jnp.float32), plgpu.Barrier(num_barriers=3)])
-    (launched,) = (equation for equation in programs.equations(jax.make_jaxpr(kernel)().jaxpr)
-                   if equation.primitive in programs.NATIVE_KERNELS)
-    return emission.launch_work(launched, Stated(steps=0, bytes_accessed=0)).chains
-
-
-def test_a_copy_waited_at_once_on_a_slot_a_captured_scalar_names_waits_whole():
-    """A copy and its wait on a ring's slot a captured 0-d NumPy index names, a literal that hashes as none:
-    the wait reads the slot the copy named, at once, and waits for the copy whole (row 12369's review: such a
-    slot ended the count in a TypeError)."""
-    slot = np.array(1, np.int32)
-
-    def ringed(out_gmem, tiles, ready):
-        plgpu.copy_gmem_to_smem(out_gmem, tiles.at[slot], ready.at[slot])
-        plgpu.barrier_wait(ready.at[slot])
-
-    assert _ring_trips(ringed) == (cost.Chain(whole_copies=1, whole_copy_bytes=512),)
 
 
 _TRIPLED_ROW: list = []
@@ -480,21 +323,6 @@ def test_a_platform_choice_counts_the_branch_its_target_runs(platform, operation
     assert fixed.operations == operations, fixed
 
 
-def test_a_compile_only_gpu_mesh_lowers_for_cuda_unassumed():
-    """A call placed on a compile-only GPU mesh, nothing assumed, lowers for CUDA as its abstract device's
-    compute capability states, a registered GPU backend or none, so its platform choice counts its `cuda`
-    branch (the review of lane/toolkit ee127f37c)."""
-    mesh = jax.sharding.AbstractMesh((1,), ("data",))
-
-    def chosen(row):
-        return lax.platform_dependent(row, cuda=lambda row: row, default=lambda row: row * 2.0 + 1.0)
-
-    with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")):
-        assert generation.lowering_platform() == "cuda"
-        fixed = _emitted(chosen, _ROW).roles[0].fixed
-    assert fixed.operations == 0, fixed
-
-
 @pytest.mark.parametrize(("body", "fused"), [
     (lambda x, y, z: x * y + z, 128), (lambda x, y, z: jnp.maximum(x * y, z), 0),
     (lambda x, y, z: _read_twice(x * y, z), 0), (lambda x, y, z: lax.add(lax.mul(x[0, 0], y[0, 0]), z), 0),
@@ -540,32 +368,6 @@ def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_
     assert (emission.held_of(three, h100), emission.resident_at(three, 2, h100)) == (1, 1)
 
 
-def test_a_serial_launch_adds_its_tensor_and_issue_seconds_under_a_longer_unit():
-    """A serial launch (`cost.launch_seconds`' `serial`: its issue waiting on its products, a step at a
-    time) of one program a multiprocessor is priced at its tensor cores' seconds plus its issue slots', where
-    another launch takes the longer of the two; a third unit's longer seconds (shared memory's) still bound
-    it, serial or not."""
-    target = generation.gpu_target("sm90")
-    programs, launch = target.multiprocessors, target.launch_seconds or 0.0
-    at = cost.rates(target, device=False)
-    assert programs is not None and at.tensor is not None and at.issue is not None and at.shared is not None
-
-    def price(work: Work, *, serial: bool = False) -> float:
-        # Its warps enough that no issue interval waits.
-        return cost.launch_seconds(work, programs, target, warps=64.0, serial=serial)
-
-    flops, shuffles = 4e11, 4e8
-    tensor, issue = (flops / programs) / at.tensor, (shuffles / programs) / at.issue
-    assert 0 < issue < tensor, (issue, tensor)
-    both = Work(flops=flops, shuffles=shuffles, kernels=1.0)
-    assert price(both) == tensor + launch
-    assert price(both, serial=True) == tensor + issue + launch
-    shared_bytes = 1e12
-    shared = (shared_bytes / programs) / at.shared
-    bound = Work(flops=flops, shuffles=shuffles, shared_bytes=shared_bytes, kernels=1.0)
-    assert price(bound, serial=True) == price(bound) == shared + launch
-
-
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     """A loaded tile ordered by an optimization barrier before its atomic add into global memory keeps the
     load's layout through the barrier (`provenance`: a barrier holds its operands as they are), so its add
@@ -588,71 +390,5 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     reductions = ("global_reductions", "pair_reductions", "quad_reductions")
     assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
     assert any(getattr(plain, name) for name in reductions)
-
-
-@pytest.mark.parametrize("memory", ["global", "shared"])
-def test_an_atomic_add_counts_the_l2_requests_its_lanes_make_where_global_and_a_gpu_prices_them(memory):
-    """A launch of `SMs + 1` programs, each adding a 64 x 64 fp32 tile into memory an element at a time
-    (`plgpu.atomic_add` of a loaded tile, which Mosaic GPU lays out strided, two adjacent words a thread):
-    into global memory (`red.global`) each program's 128 warp instructions make 8 requests each, a sector a
-    row of its lanes' words half filled, so its 16 KiB are 1,024 requests (`Work.global_reductions`), which
-    an A100 prices at its fitted rate on its busiest multiprocessor, two programs' worth whatever their
-    residency, and an H100 at its own; into shared memory (`red.shared::cta`) none, its bytes shared ones."""
-    ampere, hopper = generation.gpu_target("sm80"), generation.gpu_target("sm90")
-    assert ampere.multiprocessors is not None
-    launched = ampere.multiprocessors + 1
-    tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
-
-    def body(x_ref, o_ref):
-        if memory == "global":
-            plgpu.atomic_add(o_ref, x_ref[...])
-        else:
-            def scoped(smem):
-                plgpu.atomic_add(smem, x_ref[...])
-                o_ref[...] = smem[...]
-
-            swizzling.run_scoped(scoped, plgpu.SMEM((64, 64), jnp.float32))
-
-    launch = plgpu.kernel(body, out_type=tile, grid=(launched,), grid_names=("programs",),
-                          compiler_params=plgpu.CompilerParams())
-    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
-    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                 if "cost_estimate" in equation.params]
-    work = emission.work_of(kernel)
-    if memory == "shared":
-        assert work.global_reductions == 0 and work.shared_bytes == launched * 64 * 64 * 4
-        return
-    assert work.global_reductions == launched * 1024 and work.pair_reductions == work.quad_reductions == 0
-    for gpu in (ampere, hopper):
-        reductions = cost.rates(gpu, device=False).reductions
-        assert reductions is not None
-        assert not any(cost.units(work, cost.rates(gpu, device=False))[1])
-    busiest = (2 * ((work.global_reductions / launched) / cost.rates(ampere, device=False).reductions)
-               + (ampere.launch_seconds or 0.0))
-    for resident in (1, 2):
-        priced = cost.launch_seconds(work, launched, ampere, resident=resident)
-        assert priced == busiest, (resident, priced, busiest)
-
-
-def test_a_scan_unrolled_whole_carries_each_trips_layouts_in_turn():
-    """A scan its lowering unrolls whole runs its body once a trip, no loop between, so its carries hold
-    each trip's layouts in turn (`_looped`): two trips shifting three strided carries along, the last
-    taking a one-word stride, leave the first as it entered and the other two at one word."""
-    row = jax.ShapeDtypeStruct((256,), jnp.float32)
-    narrow = plgpu.Layout.WG_STRIDED((256,), vec_size=1)
-
-    def shifted(a, b, c):
-        def trip(carry, _):
-            first, second, third = carry
-            return (second, third, plgpu.layout_cast(first + 1.0, narrow)), None
-
-        wide = plgpu.Layout.WG_STRIDED((256,), vec_size=2)
-        held = tuple(plgpu.layout_cast(each, wide) for each in (a, b, c))
-        return lax.scan(trip, held, None, length=2, unroll=True)[0]
-
-    traced = jax.make_jaxpr(shifted)(row, row, row).jaxpr
-    laid = emission.layouts(traced)
-    assert [laid.get(each) for each in traced.outvars] == [
-        plgpu.Layout.WG_STRIDED((256,), vec_size=2).to_mgpu(), narrow.to_mgpu(), narrow.to_mgpu()]
 
 

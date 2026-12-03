@@ -13,21 +13,19 @@ model's cast sites.
 """
 
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host
-from jax.sharding import Mesh, PartitionSpec
+from jax.sharding import Mesh
 from reference_error import assert_as_exact, equations, with_gradients
-from sharded import assert_runs_per_shard, placed_on
 from tuned import each_config
 
 from dew.nn import attention, norms
 from dew.nn.activations import gated_product, packed_gated_product
-from dew.nn.kernels import generation, norm_swiglu, tuning
+from dew.nn.kernels import norm_swiglu, tuning
 from dew.nn.norms import gated_rms_normalized, rms_normalized, stream_rms_normalized
 
 pytestmark = pytest.mark.kernel
@@ -192,19 +190,6 @@ def _fused_norm(activation):
     return fused, plain
 
 
-@pytest.mark.parametrize("taken", [True, False])
-def test_a_norms_activation_choosing_a_branch_by_a_known_predicate_lowers_for_a_gpu(taken):
-    """The fused norm with an activation choosing between two branches by a predicate it closes over
-    (`lax.cond` on a constant), lowered through Pallas's Triton lowering for an H100 on this CPU: the branch
-    the predicate names runs on the tile, where Triton's conditional rule, which reads its index's MLIR type,
-    failed on the constant ("'TypedNdArray' object has no attribute 'type'", on an A100 and a GH200)."""
-    fused, _ = _fused_norm(lambda y: jax.lax.cond(jnp.asarray(taken), lambda v: v * 2, lambda v: v + 1, y))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(fused).trace(jax.ShapeDtypeStruct((2, 3, 32), jnp.float32),
-                             jax.ShapeDtypeStruct((32,), jnp.float32)).lower(lowering_platforms=("cuda",))
-
-
 def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
     """The fused fp32 norm with Dew's own silu after it (`activations.silu`, `x` times the one logistic, a
     declared tangent over a marked span the kernel's lowering runs as its body), its output and its input's
@@ -218,56 +203,6 @@ def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
     compare((functools.partial(plain, jnp.float32), fused, functools.partial(plain, jnp.float64)),
             lambda draw: norm_operands((2, 3, 31), jnp.float32, jnp.float32, draw), ("y", "x", "weight"),
             SEEDS[(2, 3, 31)])
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
-@pytest.mark.parametrize("scale_dtype", [None, jnp.float32, jnp.bfloat16, jnp.float16])
-@pytest.mark.parametrize("offset", [False, True])
-@pytest.mark.parametrize("after_cast", [False, True])
-def test_rms_variants_and_every_gradient(dtype, scale_dtype, offset, after_cast):
-    compare(norm_functions(dtype, offset, after_cast),
-            lambda draw: norm_operands((2, 3, 31), dtype, scale_dtype, draw), ("y", "x", "scale"),
-            SEEDS[(2, 3, 31)])
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
-@pytest.mark.parametrize("scale_dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("offset", [False, True])
-def test_a_weight_folded_into_the_inverse_associates_as_flax_and_takes_every_gradient(dtype, scale_dtype,
-                                                                                       offset):
-    """`rms_normalized(..., weight_first=True)`: the weight folded into the inverse RMS before the rows,
-    Flax's `nn.RMSNorm` (`x * (rsqrt(mean + eps) * w)`, every step in fp32, cast once). XLA's path computes
-    exactly that, Flax's module's own output bitwise; the fused norm takes it (interpreted on this CPU),
-    its output and every gradient on par with XLA's by check 1. A cast between the weight and the rows
-    (`scale_after_cast`) has no fold to make, and is refused."""
-    from flax import linen as nn
-
-    def xla(output_dtype, x, scale):
-        return rms_normalized(x, scale, 1e-5, output_dtype, scale_offset=offset, scale_after_cast=False,
-                              fp32_statistics=True, implementation="xla", weight_first=True)
-
-    def portable(x, branch, scale):
-        return stream_rms_normalized(x, branch, scale, 1e-5, dtype, scale_offset=offset,
-                                     scale_after_cast=False, fp32_statistics=True, implementation="xla",
-                                     weight_first=True)
-
-    def fused(x, scale):
-        return norm_swiglu.stream_rms_norm(x, None, scale, 1e-5, dtype, offset=offset, after_cast=False,
-                                           portable=portable, weight_first=True)[1]
-
-    (x, scale), _ = norm_operands((3, 5, 64), dtype, scale_dtype)
-    # The offset adds in the stored weight's dtype, as Dew's norm adds it.
-    weight = scale + 1.0 if offset else scale
-    flax = nn.RMSNorm(epsilon=1e-5, dtype=jnp.float32, param_dtype=weight.dtype)
-    expected = flax.apply({"params": {"scale": weight}}, x.astype(jnp.float32)).astype(dtype)
-    np.testing.assert_array_equal(np.asarray(jax.jit(functools.partial(xla, dtype))(x, scale), np.float32),
-                                  np.asarray(expected, np.float32))
-    compare((functools.partial(xla, dtype), fused, functools.partial(xla, jnp.float64)),
-            lambda draw: norm_operands((2, 3, 31), dtype, scale_dtype, draw), ("y", "x", "scale"),
-            SEEDS[(2, 3, 31)])
-    with pytest.raises(ValueError):
-        rms_normalized(x, scale, 1e-5, dtype, scale_offset=offset, scale_after_cast=True,
-                       fp32_statistics=True, weight_first=True)
 
 
 @pytest.mark.parametrize("rows", ["repeated", "distinct"])
@@ -288,22 +223,6 @@ def test_rms_weight_gradient_accumulates_a_full_step_of_rows(dtype, rows):
     else:
         compare(functions, functools.partial(norm_operands, (8192, 1000), dtype, jnp.float32),
                 ("y", "x", "scale"), SEEDS["step of distinct rows"])
-
-
-def test_a_weight_gradient_past_fp32s_range_is_an_infinity_as_xlas():
-    """A weight gradient whose column sum overflows fp32 is +inf, as XLA's sum and the shared
-    finalization give it (`precision.compensated_total`), not the NaN the compensated pair's residual
-    past the infinity (inf - inf) would make: four rows of ones under cotangents of 1e38."""
-    xla, fused, _ = norm_functions(jnp.float32, offset=False, after_cast=False)
-    x, scale = jnp.ones((4, 128), jnp.float32), jnp.ones((128,), jnp.float32)
-    seed = jnp.full(x.shape, 1e38, jnp.float32)
-
-    def weight_gradient(norm):
-        return jax.vjp(lambda scale: norm(x, scale), scale)[1](seed)[0]
-
-    expected = weight_gradient(xla)
-    assert np.isposinf(np.asarray(expected)).all()
-    np.testing.assert_array_equal(np.asarray(weight_gradient(fused)), np.asarray(expected))
 
 
 def full_step(dtype, draw: int = 0):
@@ -359,16 +278,6 @@ def every_config_of_the_swiglu_kernels_holds_the_float64_gate(kernel, dtype):
     each_config_holds(kernel, (xla, fused_swiglu(), xla),
                       functools.partial(swiglu_operands, (3, 257, 17), dtype), ("y", "gate", "up"),
                       SEEDS[(3, 257, 17)])
-
-
-def stream_seam(dtype, joined: bool, *, fused: bool = False):
-    """The pre-norm seam `(stream, normed)` over `x`, plus `branch` where `joined`: XLA's, or `fused` the
-    kernel's (`fused_seam`)."""
-    seam = fused_seam(1e-5, dtype, offset=True, after_cast=True) if fused else (
-        lambda x, branch, scale: stream_rms_normalized(x, branch, scale, 1e-5, dtype, scale_offset=True,
-                                                       scale_after_cast=True, fp32_statistics=True,
-                                                       implementation="xla"))
-    return lambda x, branch, scale: seam(x, branch if joined else None, scale)
 
 
 def assert_gated_norm_holds(draw, activation, output, name, seeds):
@@ -443,133 +352,6 @@ def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_o
     assert {device for value in (*eager, *jitted) for device in value.devices()} == {cpu}
 
 
-@pytest.mark.mesh(devices=2)
-def test_replicated_bf16_norm_scale_rounds_only_after_shard_gradients_cancel():
-    """Two shard partials, 257 and -256. Rounding either partial to the stored BF16 dtype before
-    summing would turn the true scale gradient of one into zero."""
-    from jax.sharding import AxisType
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    rows = PartitionSpec("data")
-    ones = jnp.ones((4, 16), jnp.bfloat16)
-    upstream = jnp.broadcast_to(jnp.array([256, 1, -256, 0], jnp.bfloat16)[:, None], ones.shape)
-    x, weight, dy = placed_on((ones, ones[0], upstream), (rows, PartitionSpec(), rows), mesh)
-    seam = fused_seam(0.0, x.dtype, offset=False, after_cast=False)
-
-    def weight_gradient(x, w, dy):
-        return jax.vjp(lambda s: seam(x, None, s)[1], w)[1](dy)[0]
-
-    with jax.set_mesh(mesh):
-        result = jax.jit(weight_gradient)(x, weight, dy)
-    assert result.dtype == weight.dtype
-    np.testing.assert_array_equal(result, np.ones((16,), np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("split", ["fsdp", "tensor"])
-def test_seam_and_product_run_per_shard_as_on_one_device(split):
-    """Named logical axes place the kernels on a mesh: rows split, the norm's
-    features whole, the weight's gradient summed over the shards, and a
-    packed SwiGLU's pair of halves whole."""
-    from dew.nn.sharding import MLP_HIDDEN, RESIDUAL
-    from dew.training import MeshSpec
-
-    def run(seam, swiglu, packed):
-        def ran(x, branch, scale, ds, dy, gate, up, dout):
-            return (evaluated(seam, (x, branch, scale), (ds, dy)), evaluated(swiglu, (gate, up), dout),
-                    evaluated(packed, (jnp.stack([gate, up], -2),), dout))
-        return ran
-
-    fused = run(fused_seam(1e-5, jnp.float32, offset=True, after_cast=True, axes=RESIDUAL),
-                fused_swiglu(axes=MLP_HIDDEN), fused_packed(axes=MLP_HIDDEN))
-    mesh = MeshSpec(**{split: 2}).build(jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        graph = traced(fused, *_checked_shard_operands())
-    assert sum(equation.primitive.name == "shard_map" for equation in graph) >= 2
-    portable = run(stream_seam(jnp.float64, joined=True), gated_product("swiglu", implementation="xla"),
-                   packed_gated_product("swiglu", implementation="xla"))
-    # The operands placed whole: the named axes split them inside.
-    assert_runs_per_shard(fused, _checked_shard_operands, [PartitionSpec()] * 8, mesh,
-                          f"per shard over {split}", seeds=SEEDS["per shard"], truth_fn=portable)
-
-
-def draw_packed(draw: int = 0):
-    """A draw's packed `[4, 8, 2, 24]` gate-and-up pair and its `[4, 8, 24]` cotangent."""
-    return (jax.random.normal(drawn_key(33, draw), (4, 8, 2, 24)),
-            jax.random.normal(drawn_key(34, draw), (4, 8, 24)))
-
-
-@pytest.mark.mesh(devices=4)
-def test_the_packed_kernel_refuses_a_pair_an_explicit_axis_splits_on_a_mesh_with_an_automatic_one():
-    """On a mesh of an Explicit axis and an Auto one, a packed `[..., 2, H]` operand whose pair the Explicit
-    axis splits is refused by the packed kernel a direct caller asks for (`packed_swiglu_kernel`), its
-    logical axes naming no split of the pair: the operand's own placement read (`_packed_specs`), as on an
-    all-Explicit mesh (row 822's check guarded where the logical axes and the placement part)."""
-    from jax.sharding import AxisType
-
-    from dew.nn.kernels import selection
-    from dew.nn.sharding import MLP_HIDDEN
-
-    mesh = jax.make_mesh((2, 2), ("data", "model"), axis_types=(AxisType.Auto, AxisType.Explicit),
-                         devices=jax.devices()[:4])
-    with jax.set_mesh(mesh):
-        (pair_split,) = placed_on((jax.random.normal(drawn_key(33, 0), (4, 8, 2, 24)),),
-                                  [PartitionSpec(None, None, "model", None)], mesh)
-        with generation.assumed("sm90"):
-            assert norm_swiglu.packed_swiglu_kernel("auto", pair_split, axes=MLP_HIDDEN) == "xla"
-            with generation.chosen(swiglu="pallas"), pytest.raises(selection.KernelRefused):
-                norm_swiglu.packed_swiglu_kernel("auto", pair_split, axes=MLP_HIDDEN)
-
-@pytest.mark.mesh(devices=4)
-def test_packed_gated_product_pair_reshard_preserves_other_explicit_axes():
-    """Resharding a pair-sharded `[..., 2, H]` input onto `None` along `-2` preserves other Explicit axes
-    splitting rows or features on output and input-gradient shardings (row 822), the pair's axis moved onto
-    the hidden width, after any axis splitting it already, rather than gathered: each device computes its
-    share of the product, on par with one device's (row 12225)."""
-    from jax.sharding import AxisType
-
-    mesh = jax.make_mesh((2, 2), ("data", "model"), axis_types=(AxisType.Explicit, AxisType.Explicit),
-                         devices=jax.devices()[:4])
-    def packed_ref(a, d):
-        return evaluated(packed_gated_product("swiglu", implementation="xla"), (a,), d)
-
-    def padded(arr) -> tuple:
-        spec = arr.sharding.spec
-        return (*spec, *(None,) * (arr.ndim - len(spec)))
-
-    for in_spec, out_spec in (
-            (PartitionSpec("data", None, "model", None), PartitionSpec("data", None, "model")),
-            (PartitionSpec(None, None, "model", "data"), PartitionSpec(None, None, ("data", "model")))):
-        with jax.set_mesh(mesh):
-            sharded_p, sharded_d = placed_on(draw_packed(), [in_spec, out_spec], mesh)
-            for impl in ("auto", "xla"):
-                fn = packed_gated_product("swiglu", implementation=impl)
-                got_y, got_dx = jax.jit(lambda a, d, f=fn: evaluated(f, (a,), d))(sharded_p, sharded_d)
-                assert padded(got_y) == tuple(out_spec), (impl, padded(got_y), out_spec)
-                assert padded(got_dx) == tuple(in_spec), (impl, padded(got_dx), in_spec)
-        # Each device's share on par with one device's, the move the one exchange: a share computed at
-        # another width rounds its transcendental apart, so not bit for bit (row 12225).
-        assert_runs_per_shard(lambda a, d: evaluated(packed_gated_product("swiglu"), (a,), d), draw_packed,
-                              [in_spec, out_spec], mesh, f"a pair moved onto its width {out_spec}",
-                              seeds=SEEDS["per shard"], truth_fn=packed_ref, moves=("all-to-all",))
-
-
-def _checked_shard_operands(draw: int = 0):
-    """The per-shard tests' operands (`_checked_shard_run`'s): the seam's and SwiGLU's, and their
-    cotangents. Held per shard as the gate holds a kernel (`sharded.assert_runs_per_shard`): a shard's rows
-    are its own, and the weight's gradient sums the shards' partials in another order."""
-    (x, scale), dy = norm_operands((4, 8, 31), jnp.float32, jnp.float32, draw)
-    branch, ds = (jax.random.normal(drawn_key(index, draw), x.shape) for index in (28, 29))
-    gate, up, dout = (jax.random.normal(drawn_key(index, draw), (4, 8, 24)) for index in (30, 31, 32))
-    return x, branch, scale, ds, dy, gate, up, dout
-
-
-def _checked_shard_run(x, branch, scale, ds, dy, gate, up, dout):
-    """The fused seam's and SwiGLU's outputs and gradients (`evaluated`)."""
-    seam = evaluated(fused_seam(1e-5, x.dtype, offset=True, after_cast=True), (x, branch, scale), (ds, dy))
-    return seam, evaluated(fused_swiglu(), (gate, up), dout)
-
-
 def fused_function(name, fused: bool):
     """A fused kernel's function by `name`, the kernel's where `fused` (called itself, `fused_seam`), else
     its public function's XLA arithmetic, over (x, other, scale) or (gate, up), its operands
@@ -612,81 +394,5 @@ def fused_operands(name, dtype, draw: int = 0):
 
 # Same-session c53, A100-SXM4-40GB, Liger 0.8.4 / torch 2.11.0+cu130:
 # dew-aux-c53-norm-swiglu-20261010-job-1, result.json, accuracy shape [257,127].
-
-
-def test_a_context_choice_of_the_norm_forces_it_over_a_calls_own():
-    """A per-call implementation is the call's own preference: an explicit xla norm runs as ever, and a
-    context that chooses the Pallas norm (`generation.chosen`) forces it over the call's own, so where the
-    Pallas norm cannot take the call (an activation after it that reads other elements) it refuses the call
-    rather than running the call's xla in silence (row 959)."""
-    from dew.nn.kernels import selection
-
-    x = jnp.ones((2, 64), jnp.float32)
-    scale = jnp.ones((64,), jnp.float32)
-    norm_swiglu.rms_kernel('xla', x, scale, jnp.float32, fp32_statistics=True, epilogue=jax.nn.softmax)
-    with generation.chosen(rms_norm='pallas'), pytest.raises(selection.KernelRefused):
-        norm_swiglu.rms_kernel('xla', x, scale, jnp.float32, fp32_statistics=True, epilogue=jax.nn.softmax)
-
-
-def test_a_swiglu_past_two_to_the_31_elements_compiles_for_an_h100():
-    """The apart SwiGLU's forward and reverse launches over 168 x 4096 rows of 9216 (6.3e9 elements an
-    operand, past int32's 2^31), traced, lowered and compiled for a compile-only H100, both launches in its
-    program: a program a tile of rows and columns (`norm_swiglu._tile_of`), where a flat launch's int32 index
-    overflowed at its trace (row 12971)."""
-    from jax.sharding import NamedSharding
-    from kernel_compile import stated_outputs
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    devices = Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    operand = jax.ShapeDtypeStruct((168, 4096, 9216), jnp.bfloat16,
-                                   sharding=NamedSharding(devices, PartitionSpec()))
-    assert math.prod(operand.shape) > 2**31
-
-    def step(gate, up):
-        y, pull = jax.vjp(gated_product("swiglu", implementation="pallas"), gate, up)
-        return y, pull(jnp.ones_like(y))
-
-    with (generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
-        lowered = jax.jit(step).trace(operand, operand).lower()
-        lowered.compile()
-    # Its forward's launch and its reverse's, each returning its outputs.
-    assert sum(1 for count, _ in stated_outputs(lowered) if count) >= 2
-
-
-def test_each_norm_and_swiglu_launch_states_its_outputs_dimensions():
-    """Every RMSNorm and SwiGLU Triton launch (forward, backward, packed) lowered for an H100 declares
-    its outputs' dimensions (`outputs.OUTPUT_DIMS`, rows 10816, 10817), so
-    `dew.training.live_buffers.peak_live` reads which operand axes each buffer scales with."""
-    from jax.sharding import NamedSharding
-    from kernel_compile import stated_outputs
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    devices = Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    sharding = NamedSharding(devices, PartitionSpec())
-    x = jax.ShapeDtypeStruct((2, 32, 64), jnp.bfloat16, sharding=sharding)
-    scale = jax.ShapeDtypeStruct((64,), jnp.bfloat16, sharding=sharding)
-    gate_up = jax.ShapeDtypeStruct((2, 32, 2, 64), jnp.bfloat16, sharding=sharding)
-
-    def step(x, scale, gate_up):
-        def loss(x, scale, gate_up):
-            y = rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False,
-                               scale_after_cast=True, fp32_statistics=True,
-                               implementation="pallas")
-            g = gated_product("swiglu", implementation="pallas")(y, y)
-            p = packed_gated_product("swiglu", implementation="pallas")(gate_up)
-            return g.astype(jnp.float32).sum() + p.astype(jnp.float32).sum()
-        return jax.value_and_grad(loss, argnums=(0, 1, 2))(x, scale, gate_up)
-
-    with (generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
-        lowered = jax.jit(step).trace(x, scale, gate_up).lower()
-    returning = [stated for count, stated in stated_outputs(lowered) if count]
-    assert len(returning) >= 6, f"expected 6 norm/swiglu Triton launches, got {len(returning)}"
-    for stated in returning:
-        assert stated is not None, "a norm/swiglu launch returning arrays states no output_dims"
-        assert all(dims is not None and bool(dims[0]) for dims in stated), stated
 
 

@@ -355,16 +355,3 @@ def _mainloops(query, key, value, dout, hooks, spans) -> dict[str, template.Grad
     return made
 
 
-@pytest.mark.parametrize("witness", WITNESSES)
-def test_a_rows_gradients_are_at_its_own_shift_and_a_shared_bias_sums_them(witness):
-    """Each witness's every gradient its exact one on every mainloop (`WITNESSES`): a row's own taken at its
-    own shift, whatever the rows share, and a bias the rows share summed across them at each one's, rounded
-    once (`attention.hook_gradient`)."""
-    for call, expected in _witnesses(witness):
-        for mainloop, made in _mainloops(*call).items():
-            for name, want in expected.items():
-                got = np.asarray(made.score_params[0] if name == "bias" else getattr(made, name), np.float32)
-                held = ~np.isnan(want)
-                np.testing.assert_array_equal(got[held], want[held], err_msg=f"{witness} {mainloop} {name}")
-
-

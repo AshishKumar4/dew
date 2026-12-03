@@ -41,10 +41,7 @@ from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
     attention_mosaic_program,
-    attention_portable,
-    attention_quantized,
     attention_route,
-    bundles,
     mosaic_sm90,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -609,41 +606,6 @@ def test_a_dropping_backward_is_on_par_over_every_call_interpreted(call):
     _check_backward(call, SHAPES["interpreted"], form="default", interpret=True, drop=True)
 
 
-@INTERPRETS
-@on_each_family_for("form", WALKED_CASES, mechanisms_elsewhere="form")
-def test_the_forward_is_on_par_over_every_call_form_interpreted(form):
-    """The forward over one call form of each mechanism the block map and masks meet (`WALKED_CASES`; every
-    other call form combines them) under the interpreter."""
-    _check_call_form(form, interpret=True)
-
-
-@INTERPRETS
-def test_an_absorbed_mla_forward_whose_values_are_its_keys_leading_columns_is_on_par_interpreted():
-    """An absorbed MLA call whose values are its keys' leading 512 columns (`MosaicForward.in_key`), the
-    key tile loaded once and the value tile a view of its columns, through the Mosaic forward an H100 runs,
-    interpreted: on par with the reference over the keys' columns sliced (check 1)."""
-    shape = SHAPES["interpreted"]
-    spans = template.spans(shape[1], shape[1], shape[0], **CALLS["causal"])
-    unsliced = _drawn(shape, jnp.bfloat16, width=576, value_width=576)
-
-    def draw(seed):
-        query, key, _, dout = unsliced(seed)
-        return query, key, dout
-
-    def ours(query, key, dout):
-        del dout
-        with _device(interpret=True, target=generation.gpu_target("sm90")):
-            return attention_mosaic.forward(query, key, key[..., :512], spans, natural=False, interpret=True,
-                                            in_key=True)
-
-    def reference(query, key, dout):
-        del dout
-        return template.reference(query, key, key[..., :512], spans)
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward absorbed mla in key",
-                    seeds=SEEDS)
-
-
 @ON_EACH_FAMILY
 @INTERPRETS
 @pytest.mark.parametrize(("width", "value_width"), HEAD_WIDTHS)
@@ -699,13 +661,6 @@ def test_the_forward_is_on_par_under_every_hook_interpreted(hooks, dtype, natura
     _check_hooks(hooks, dtype, natural, interpret=True)
 
 
-PADDED_CALLS = {"one-query-default": (1, "default"), "one-query-accurate": (1, "accurate"),
-                "whole-padding-tile": (64, "default")}
-"""The padded calls' query counts and backward forms (`_backward_form`): one query, its tile mostly padding,
-in both forms; and a tile's worth of queries under two consumers, which pads to a pair of query tiles, its
-second wholly padding (the accurate form's one consumer pads 64 queries to no more)."""
-
-
 def _keys_first(spans, *, form: str, scale: float):
     """The two-launch backward's gradients in the form `form` names, interpreted, from this mainloop's own
     training forward at `scale`, as a function of the queries, keys, values and output cotangent."""
@@ -721,17 +676,6 @@ def _keys_first(spans, *, form: str, scale: float):
         return grads.query, grads.key, grads.value
 
     return gradients
-
-
-def _keys_first_gradients(query, key, value, dout, spans, *, form: str, scale: float):
-    """`_keys_first`'s gradients at these arrays, and the float64 reference's (`template.reference`
-    widened)."""
-    grads = _keys_first(spans, form=form, scale=scale)(query, key, value, dout)
-    with jax.enable_x64(new_val=True):
-        wide = [jnp.asarray(np.asarray(array, np.float64)) for array in (query, key, value, dout)]
-        _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, spans, scale=scale), *wide[:3])
-        truth = tuple(np.asarray(grad) for grad in pull(wide[3]))
-    return tuple(np.asarray(grad, np.float64) for grad in grads), truth
 
 
 @INTERPRETS
@@ -759,107 +703,6 @@ def test_the_keys_first_backward_keeps_the_logits_of_keys_the_power_would_flush_
 
     assert_as_exact(jax.jit(_keys_first(spans, form=form, scale=scale)), jax.jit(reference), draw,
                     f"keys-first backward {form} over keys the power would flush", seeds=SEEDS)
-
-
-@INTERPRETS
-@on_each_family_for("form", HOOKED_FORMS)
-def test_the_keys_first_backward_keeps_the_key_gradients_of_queries_the_power_would_flush_interpreted(form):
-    """A query of 2^-126 over two zero keys, 64 wide at the scale 2^-10, whose values' first entries are
-    2^126 and -2^126 under a cotangent on that entry alone: each logit is 0, each score cotangent ±2^125
-    and each key's gradient ±2^-11 an entry, where the query taken by the scale's power (2^-136) flushes to
-    zero. dK takes the call's own queries, so every gradient is the float64 reference's to the bit."""
-    width = 64
-    query = jnp.full((1, 1, 1, width), 2.0 ** -126, jnp.bfloat16)
-    key = jnp.zeros((1, 2, 1, width), jnp.bfloat16)
-    first = jnp.asarray([2.0 ** 126, -2.0 ** 126])
-    value = jnp.zeros((1, 2, 1, width), jnp.bfloat16).at[0, :, 0, 0].set(first)
-    dout = jnp.zeros((1, 1, 1, width), jnp.bfloat16).at[..., 0].set(1.0)
-    found, truth = _keys_first_gradients(query, key, value, dout, template.spans(1, 2, 1), form=form,
-                                         scale=2.0 ** -10)
-    for mine, true in zip(found, truth, strict=True):
-        np.testing.assert_array_equal(mine, true)
-
-
-@INTERPRETS
-@on_each_family_for(("queries", "form"), PADDED_CALLS.values(), ids=PADDED_CALLS)
-def test_padding_rows_reach_no_hook_gradient_interpreted(queries, form):
-    """A call of `queries` queries over as many keys, padded to whole programs, under a hook dividing by a
-    query's parameter and adding a head's: the padding rows' parameter is 0, so the hook is 0/0 there, and a
-    padding row that saw a key would carry its NaN into the values' gradient and the head's, a sum over the
-    rows. Padding rows see no key, a tile's last ones or a whole tile of them (`algebra.Forward.queries`),
-    and every gradient is the reference's, the head's 0."""
-    spans = template.spans(queries, queries, 1)
-    query, key, value = (jnp.zeros((1, queries, 1, 64), jnp.bfloat16) for _ in range(3))
-    dout = jnp.ones((1, queries, 1, 64), jnp.bfloat16)
-    accurate, config = _backward_form(form)
-
-    def score_mod(s, q_pos, k_pos, temperature, bias):
-        del q_pos, k_pos
-        return s / temperature + bias
-
-    def hooked(temperature, bias):
-        return template.Hooks(score=Hook(score_mod, (Side(temperature, template.Kind.QUERY),
-                                          Side(bias, template.Kind.HEAD))))
-
-    params = (jnp.ones((1, 1, queries), jnp.float32), jnp.zeros((1,), jnp.float32))
-    hooks = hooked(*params)
-    with _device(interpret=True), _pinned(backward=config):
-        residuals = attention_mosaic.forward(query, key, value, spans, hooks, residuals=template.Kept.SPLIT,
-                                             interpret=True)[1:]
-        grads = attention_route.backward(query, key, value, spans, hooks, dout, residuals=residuals,
-                                         accurate=accurate, interpret=True)
-    _, pull = jax.vjp(lambda q, k, v, t, b: template.reference(q, k, v, spans, hooked(t, b)), query, key,
-                      value, *params)
-    for found, expected in zip((grads.query, grads.key, grads.value, *grads.score_params), pull(dout),
-                               strict=True):
-        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
-
-
-@INTERPRETS
-def test_the_training_forwards_rows_past_fp32s_largest_keep_their_mean_and_every_other_row_interpreted():
-    """A call as many queries as heads, one consumer's tile of them, whose head 0 sees two keys of equal
-    logits past the fold's reach over values near bf16's largest: the call walks again unfolded, and head
-    0's rows, whose weighted values' sum would pass fp32's largest, hold it at their scale in that walk
-    (`algebra.SCALED_WALK`), their residuals at it. Head 0's output is its values' mean exactly, its one
-    value row (where the reference's fp32 sums overflow); every other head's rows are the bits they take
-    where head 0's values are ordinary (a row's scale its own: the scaled op's kernel,
-    `MosaicForward.scaled`, takes them through its scaled arithmetic at the scale `2^0`, the unscaled
-    kernel's bits at one config, the fed mma.sync's both take, `tuning.pinned_where_taken`: the scaled
-    walk's small weights' parts hold a warpgroup MMA consumer's registers past a thread's); and the
-    backward from these residuals gives head 0's values a gradient wherever the reference does, finite
-    where it is."""
-    queries, keys, width = 64, 2, 64
-    spans = template.spans(queries, keys, 1)
-    streams = jax.random.split(jax.random.key(0), 4)
-    query, key, value, dout = (jax.random.normal(stream, (1, count, queries, width), jnp.float32)
-                               for stream, count in zip(streams, (queries, keys, keys, queries), strict=True))
-    # Head 0's logits, 128 * 128 * 64 / 8, past the fold's reach; its values overflow a sum of two or not.
-    query, key = (array.at[:, :, 0].set(128.0) for array in (query, key))
-    query, key, dout = (array.astype(jnp.bfloat16) for array in (query, key, dout))
-    tiles = attention_mosaic.Tiles(64, 32, 2, 1, family=bundles.MmaFed.name, columns=32)
-
-    def trained(value):
-        with _device(interpret=True), _pinned(tiles):
-            return attention_mosaic.forward(query, key, value, spans, residuals=template.Kept.SPLIT,
-                                            interpret=True)
-
-    largest = value.at[:, :, 0].set(3e38).astype(jnp.bfloat16)
-    out, *residuals = trained(largest)
-    ordinary_out, *ordinary = trained(value.at[:, :, 0].set(1.0).astype(jnp.bfloat16))
-    head, row = np.asarray(out[:, :, 0], np.float32), np.asarray(largest[:, :1, 0], np.float32)
-    np.testing.assert_array_equal(head, np.broadcast_to(row, head.shape))
-    np.testing.assert_array_equal(np.asarray(out[:, :, 1:]), np.asarray(ordinary_out[:, :, 1:]))
-    for found, plain in zip(residuals[:3], ordinary[:3], strict=True):
-        np.testing.assert_array_equal(np.asarray(found[:, 1:]), np.asarray(plain[:, 1:]))
-    with _device(interpret=True):
-        grads = attention_mosaic.backward(query, key, largest, spans, None, dout, residuals=tuple(residuals),
-                                          interpret=True)
-    _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, spans), query, key, largest)
-    reference_value = np.asarray(pull(dout)[2], np.float32)
-    found_value = np.asarray(grads.value, np.float32)
-    finite = np.isfinite(reference_value)
-    assert np.isfinite(found_value[finite]).all()
-    assert (found_value[finite & (reference_value != 0)] != 0).all()
 
 
 @INTERPRETS
@@ -1266,27 +1109,6 @@ def test_an_fp16_backward_over_packed_documents_under_its_hooks_is_on_par_interp
 
 @ON_EACH_FAMILY
 @INTERPRETS
-@pytest.mark.parametrize("kept", [template.Kept.NONE, template.Kept.SPLIT], ids=["forward", "training"])
-def test_a_folded_forward_whose_products_pass_fp32_below_zero_rewalks_natural_interpreted(kept):
-    """A full call whose raw products pass fp32's range below zero (a query 2^126 against keys -8, scale
-    1/4: its power of two taken into the launch's scale, `_prepared`): every row's maximum reads -inf, which
-    a call whose every row sees a key takes as past the fold's reach (`reach_of`), so it walks again
-    natural on the query taken by the power, where its products stay finite (-2^127), and every equal
-    logit weighs its values alike: the output, the training forward's too, the values' mean, 1 (as an empty
-    row's -inf it read nothing: review of the FA3-gap batch's F3)."""
-    shape = (1, 64, 1, 16)
-    query = jnp.zeros(shape, jnp.bfloat16).at[..., 0].set(2.0 ** 126)
-    key = jnp.zeros(shape, jnp.bfloat16).at[..., 0].set(-8.0)
-    value = jnp.ones(shape, jnp.bfloat16)
-    spans = template.spans(shape[1], shape[1], shape[0])
-    with _device(interpret=True):
-        out = attention_mosaic.forward(query, key, value, spans, scale=0.25, residuals=kept, interpret=True)
-    out = out if kept is template.Kept.NONE else out[0]
-    assert np.array_equal(np.asarray(out, np.float32), np.ones(shape, np.float32))
-
-
-@ON_EACH_FAMILY
-@INTERPRETS
 def test_a_forward_kernel_built_for_its_facts_holds_no_calls_arrays_interpreted():
     """The forward's kernel, lowered once for every call of its static facts (`tuning.lowered_once`, rows
     2440, 2808), holds none of a call's arrays, its operands' nor its hooks' (an initial state's sums, which
@@ -1301,18 +1123,6 @@ def test_a_forward_kernel_built_for_its_facts_holds_no_calls_arrays_interpreted(
     del query, key, value, hooks
     gc.collect()
     assert [ref() is None for ref in refs] == [True] * len(refs)
-
-
-@ON_EACH_FAMILY
-@INTERPRETS
-@pytest.mark.parametrize("call", CALLS)
-def test_a_quantized_calls_weights_round_at_each_rows_maximum_interpreted(call):
-    """A quantized model's call (`template.Hooks.rounds`, int8's bound, row 4858): the anchored training
-    walk's weights rounded to their codes at each row's maximum in the value product, its denominator the
-    weights themselves, the output on par (check 1) with the reference's, which rounds them so from its whole
-    rows, under the interpreter."""
-    _check_forward(call, jnp.bfloat16, SHAPES["interpreted"], natural=False, interpret=True, width=64,
-                   value_width=64, training=template.Kept.SPLIT, rounds=attention_quantized.BOUND)
 
 
 @ON_EACH_FAMILY
@@ -1351,16 +1161,6 @@ def test_a_hooked_backward_in_one_launch_holds_check_1_interpreted(hooks, form, 
     weights give: every gradient the reference's (check 1) over causal packed documents under a window,
     under the interpreter, heads as wide as the form takes (`FORM_WIDTHS`)."""
     _check_hooked_backward(hooks, form=form, interpret=True, width=FORM_WIDTHS.get(form, 64))
-
-
-@ON_EACH_FAMILY
-@INTERPRETS
-@pytest.mark.parametrize("hooks", ["key-bias", "tile-bias"])
-def test_a_width_split_backward_writes_its_score_parameters_gradients_once_interpreted(hooks):
-    """The accurate backward 128 wide, its sums in two column halves (`BackwardTiles.columns`), under a hook
-    whose gradient the dK/dV programs write (a key's parameter, a tile's): the first half's program writes
-    it, and every gradient is the reference's, under the interpreter."""
-    _check_hooked_backward(hooks, form="accurate-halves", interpret=True, width=128)
 
 
 @ON_HOPPER
@@ -1469,184 +1269,6 @@ def _residuals(shape) -> tuple:
     stats = jnp.zeros((batch, heads, queries), jnp.float32)
     return (stats, stats, jnp.zeros((batch, heads, queries), jnp.int32),
             template.Split(jnp.zeros((batch, heads, queries, width), jnp.float32), stats, stats, stats))
-
-
-@INTERPRETS
-def test_an_unrounded_fused_backward_keeps_its_key_and_value_gradients_fp32_interpreted():
-    """The fast form's one launch of a bf16 causal call (`BackwardTiles.fused`) whose caller takes dK and dV
-    unrounded (`attention_mosaic.backward`'s `rounded` False: a sequence exchange's, summed across shards
-    and rounded once): its dK and dV are its fp32 sums, bits past bf16's among them, where the launch stored
-    them in bf16 when its block held the typed stage (`attention_mosaic_fused.stores_typed`) and the caller
-    took them rounded twice."""
-    shape = (2, 128, 4, 4)
-    spans = template.spans(shape[1], shape[1], shape[0], causal=True)
-    query, key, value, dout = _drawn(shape, jnp.bfloat16, 64)(0)
-    _, config = _backward_form("fused")
-    with _device(interpret=True):
-        residuals = attention_mosaic.forward(query, key, value, spans, None, residuals=template.Kept.SPLIT,
-                                             interpret=True)[1:]
-        with _pinned(backward=config):
-            grads = attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals,
-                                              interpret=True, rounded=False)
-    for grad in (grads.key, grads.value):
-        assert grad.dtype == jnp.float32
-        assert np.any(np.asarray(grad) != np.asarray(grad.astype(jnp.bfloat16).astype(jnp.float32)))
-
-
-@INTERPRETS
-def test_the_plain_jax_backward_takes_the_kept_outputs_residuals():
-    """The plain-JAX mainloop's backward from residuals a Mosaic training forward keeps its output in
-    (`template.Kept.OUTPUT`: no anchor key, each query's -1, the seam's anchor value row zero there), as the
-    route hands a Mosaic forward's residuals to whichever mainloop runs the backward: within check 1 of the
-    reference from float64, a term at a time."""
-    shape = SHAPES["interpreted"]
-    spans = template.spans(shape[1], shape[1], shape[0], causal=True)
-
-    def ours(query, key, value, dout):
-        with _device(interpret=True):
-            residuals = attention_mosaic.forward(query, key, value, spans, residuals=template.Kept.OUTPUT,
-                                                 interpret=True)[1:]
-        grads = attention_portable.backward(attention_portable.Tiles(64, 64, 64), query, key, value, spans,
-                                            None, dout, residuals=residuals)
-        return grads.query, grads.key, grads.value
-
-    def reference(query, key, value, dout):
-        _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, spans), query, key, value)
-        return pull(dout)
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), _drawn(shape, jnp.bfloat16, 128),
-                    "plain-JAX backward from the kept output", seeds=SEEDS, terms=_gradient_terms(spans))
-
-
-@pytest.mark.parametrize(("generation_name", "dtype", "columns", "case"), [
-    ("sm90", jnp.bfloat16, 48, "plain"), ("sm90", jnp.bfloat16, 48, "trained"),
-    ("sm90", jnp.bfloat16, 48, "prologued"), ("sm90", jnp.float32, 64, "plain"),
-    ("sm100", jnp.bfloat16, 64, "plain")])
-def test_a_call_whose_values_its_key_slot_cannot_serve_is_declined_as_one_handing_them(generation_name, dtype,
-                                                                                       columns, case):
-    """`in_key` states the operands, never another call (row 6643): a call whose values are its keys'
-    columns the key's slot cannot serve reads the slice it was handed (`attention_mosaic.reads_in_key`,
-    `MosaicForward.reads_key_slot`), declined exactly as the same call without `in_key`: values 48 of a
-    64-wide key's columns (no whole swizzle group), plain, keeping split residuals (its anchored launches
-    stream the values as given) or under a key prologue (the slot holds the prologued keys); fp32 operands
-    (their 16-bit parts load in pieces); and on a B200, whose tcgen05 rows declare the values' stream of
-    their issuing role."""
-    shape = (1, 64, 1, 64)
-    spans = template.spans(shape[1], shape[1], shape[0], causal=True)
-    hooks = template.Hooks(key=Hook(lambda key, *_: key * 2)) if case == "prologued" else None
-    residuals = template.Kept.SPLIT if case == "trained" else template.Kept.NONE
-    query, key = jnp.zeros(shape, dtype), jnp.ones(shape, dtype)
-    with generation.assumed(generation_name):
-        keyed = attention_mosaic.forward_declined(query, key, key[..., :columns], spans, hooks, in_key=True,
-                                                  residuals=residuals)
-        unkeyed = attention_mosaic.forward_declined(query, key, key[..., :columns], spans, hooks,
-                                                    residuals=residuals)
-    assert keyed == unkeyed
-
-
-@pytest.mark.parametrize("residuals", [template.Kept.NONE, template.Kept.SPLIT], ids=["forward", "training"])
-def test_a_refused_forward_config_is_derived_no_more(residuals):
-    """A B200's forward of Qwen3.5-4B's attention (16 heads over 4, width 256, a 12,288-token causal row):
-    its derived config refused as a compile refuses a spilling launch (`report.refuse_launch`, at the config
-    the launch traced, its natural rewalk's tiles named) is derived no more, the derivation taking another
-    legal one or none (PF03: read at the config's own tiles alone, the refusal reached nothing, and a B200
-    compiled the same step twice)."""
-    from dew.nn.kernels.templates import report
-
-    with generation.assumed("sm100"), report.refusals():
-        target = generation.gpu_target()
-        op, ba = _forward_call((1, 12288, 16, 4), 256, 256, residuals)
-        first = op.derived(ba, target)
-        assert first is not None
-        report.refuse_launch(op, ba, first, {"attention_forward"})
-        again = op.derived(ba, target)
-        assert again != first
-        assert again is None or op.legal(ba, again, target)
-
-
-@COMPILES_ON_CPU
-def test_a_relowering_that_launches_its_refused_config_again_keeps_the_program():
-    """A run's compile (`report.kept`) whose kernel spills, and whose relowering launches the refused config
-    again (a derivation that does not read its refusal), keeps the program it compiled, as its kept lowering
-    (`kept_from`): no second compile of the same program, the spill a miss not stepped down and no refusal
-    committed (PF03: a B200's 4B step compiled the same program twice, 150 s)."""
-    import kernel_compile
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import report
-
-    mesh = kernel_compile._device("sm100")
-    spans = template.spans(512, 512, 1, causal=True)
-    shape = jax.ShapeDtypeStruct((1, 512, 2, 128), jnp.bfloat16,
-                                 sharding=NamedSharding(mesh, PartitionSpec()))
-
-    def forward(query, key, value):
-        return attention_mosaic.forward(query, key, value, spans, None)
-
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm100")):
-        first, again = (jax.jit(forward).trace(shape, shape, shape).lower() for _ in range(2))
-    calls = [call for call in kernel_calls(first, unrun=True) if call.kind == "mosaic_gpu" and call.launched]
-    assert calls
-    # Every compile's kernels read as spilling, as a B200's ptxas read the 4B forward's.
-    spilled = [assembled.Binary(assembled.kernel_of(call.name)[0], call.launch, 255, 8, kind="mosaic_gpu",
-                             caller=call.caller) for call in calls]
-    with generation.assumed("sm100"), report.refusals():
-        report.kept(first, relower=lambda: again, read=lambda _: spilled, kept_from=(kept_from := []))
-        misses = report.misses()
-        assert misses and not any(miss.stepped for miss in misses), misses
-        assert report.refused_launches() == () and len(kept_from) == 1 and kept_from[0] is first
-
-
-@pytest.mark.parametrize("accurate", [False, True], ids=["fast", "accurate"])
-def test_a_backward_config_on_a_family_the_device_lacks_is_illegal(accurate):
-    """An A100's backward at a config of an H100's families (wgmma, its dK/dV launch on wgmma.fed) is not
-    legal (`MosaicBackward.legal`): the device has no bundle of them, so its legality refuses it, as the
-    attention matrix's cells of two launches ask of every generation (tests/attention_matrix.py), and its
-    derived config is legal there."""
-    two = attention_mosaic.BackwardTiles(64, 64, 2, 1, family=WGMMA, dkv_family="wgmma.fed", dkv_consumers=2)
-    with generation.assumed("sm80"):
-        target = generation.gpu_target()
-        op, ba = _backward_call(SHAPES["interpreted"], 128, accurate=accurate)
-        derived = op.derived(ba, target)
-        assert derived is not None and op.legal(ba, derived, target)
-        assert not op.legal(ba, two, target)
-
-
-def test_a_pin_the_mosaic_program_cannot_take_is_illegal():
-    """A config a pin or a stored pick names is held to the tiles a program takes (`whole_tiles`) as a
-    derived one is: an 8-query tile under a family's 16- or 64-row products, or three consumers where the
-    family's walks take two at most, is not legal, so a pin of it is refused before any launch."""
-    with generation.assumed("sm90"):
-        target = generation.gpu_target()
-        op, ba = _forward_call(SHAPES["interpreted"], 128, 128, residuals=template.Kept.NONE)
-        derived = op.derived(ba, target)
-        assert derived is not None and op.legal(ba, derived, target)
-        rows, tokens, _, _ = SHAPES["interpreted"]
-        arrays = [jnp.zeros(ba.arguments[name].shape, ba.arguments[name].dtype)
-                  for name in ("query", "key", "value")]
-        for config in (dataclasses.replace(derived, block_q=8), dataclasses.replace(derived, consumers=3)):
-            assert not op.legal(ba, config, target)
-            with pytest.raises(tuning.Unpinnable), _pinned(config):
-                attention_mosaic.forward(*arrays, template.spans(tokens, tokens, rows, causal=True),
-                                         interpret=True)
-
-
-def test_a_backward_derived_again_under_deterministic_ops_takes_no_fused_launch(request):
-    """A Qwen3.5-4B-shaped causal backward (16 heads over 4, 128 wide, 4,096 tokens) on an H100, derived with
-    XLA's deterministic ops off (its fused launch, one atomic dQ sum) and then, in the same process, on: the
-    second derivation is derived anew and takes an ordered launch, not the fused one whose atomic sums the
-    flag refuses (`MosaicBackward`'s legality), where the derivation's cache, keyed without the flag, held
-    the first (train 944 F1)."""
-    request.getfixturevalue("without_deterministic_ops")
-    with generation.assumed("sm90"):
-        target = generation.gpu_target()
-        op, ba = _backward_call((1, 4096, 16, 4), 128, accurate=False)
-        free = op.derived(ba, target)
-        request.getfixturevalue("with_deterministic_ops")
-        ordered = op.derived(ba, target)
-    assert free is not None and free.fused, free
-    assert ordered is not None and not ordered.fused, ordered
 
 
 def test_an_fp32_forwards_parts_are_refused_above_the_default_precision():

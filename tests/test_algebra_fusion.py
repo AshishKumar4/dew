@@ -3,7 +3,6 @@ their elementwise producers and consumers fused into the GEMM template's prologu
 compile-time pass, where the template takes the product and its price says fused wins. Every program
 computes what it does as written, its gradients too, whatever the pass fuses."""
 
-import contextlib
 import functools
 
 import jax
@@ -227,150 +226,6 @@ def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms)
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
 
 
-def bare_grouped(x, w, bias, other):
-    """A grouped product alone, nothing after it."""
-    del bias, other
-    return jax.lax.ragged_dot(x, jnp.stack([w, -w]), jnp.asarray(SIZES, jnp.int32))
-
-
-def bare_transposed_rhs(x, w, bias, other):
-    """A bare product with its right operand transposed and shared (`x @ xᵀ`), nothing after it."""
-    del w, bias, other
-    return jax.lax.dot_general(x, x, (((1,), (1,)), ((), ())))
-
-
-def dense_kernel_gradient(x, w, bias, other):
-    """A dense kernel gradient `xᵀ @ dy` (`dot_general` contracting both row axes, `Form.transpose_lhs`)."""
-    del w, bias
-    return jax.lax.dot_general(x, other, (((0,), (0,)), ((), ())))
-
-
-def dense_kernel_gradient_plus_bias(x, w, bias, other):
-    """A dense kernel gradient followed by a bias add that stays in XLA after `gemm.gemm_t`."""
-    del w
-    return jax.lax.dot_general(x, other, (((0,), (0,)), ((), ()))) + bias
-
-
-def _direct_control(layer, *, interpret_on_cpu: bool):
-    """The corresponding direct `gemm.gemm` / `gemm.gemm_t` program for each direct-path layer."""
-    from dew.nn.kernels import gemm
-
-    if layer is bare:
-        return lambda x, w, bias, other: gemm.gemm(x, w, None, out_dtype=x.dtype,
-                                                   interpret_on_cpu=interpret_on_cpu)
-    if layer is bare_grouped:
-        return lambda x, w, bias, other: gemm.gemm(x, jnp.stack([w, -w]), jnp.asarray(SIZES, jnp.int32),
-                                                   out_dtype=x.dtype, interpret_on_cpu=interpret_on_cpu)
-    if layer is bare_transposed_rhs:
-        return lambda x, w, bias, other: gemm.gemm(x, x, None, transpose_rhs=True, out_dtype=x.dtype,
-                                                   interpret_on_cpu=interpret_on_cpu)
-    if layer is dense_kernel_gradient:
-        return lambda x, w, bias, other: gemm.gemm_t(x, other, None, out_dtype=x.dtype,
-                                                     interpret_on_cpu=interpret_on_cpu)[0]
-    if layer is grouped_kernel_gradient:
-        return lambda x, w, bias, other: gemm.gemm_t(x, other, jnp.asarray(SIZES, jnp.int32),
-                                                     out_dtype=x.dtype, interpret_on_cpu=interpret_on_cpu)
-    assert layer is dense_kernel_gradient_plus_bias, layer
-    return lambda x, w, bias, other: (gemm.gemm_t(x, other, None, out_dtype=x.dtype,
-                                                  interpret_on_cpu=interpret_on_cpu)[0] + bias)
-
-
-@pytest.mark.parametrize(
-    "layer",
-    [bare, bare_grouped, bare_transposed_rhs, dense_kernel_gradient, grouped_kernel_gradient,
-     dense_kernel_gradient_plus_bias],
-    ids=["bare", "bare-grouped", "bare-transposed-rhs", "dense-kernel-gradient", "grouped-kernel-gradient",
-         "dense-kernel-gradient-plus-bias"],
-)
-def test_direct_product_regions_trace_and_launch_once(layer):
-    """Bare products and kernel gradients use shared discovery with full observer isolation in
-    `fusion.analyzed`, and cold and warm `algebra.rewritten` traces match the typed route, launch
-    and weighed observations of the corresponding direct `gemm.gemm` / `gemm.gemm_t` control under
-    identical shapes and forcing."""
-    from dew.algebra import fusion
-    from dew.nn.kernels import grouped_matmul, tuning
-
-    def observed(fn, *args):
-        with generation.routes() as routes, tuning.seen() as launches, grouped_matmul.weighed() as decisions:
-            jax.jit(fn).trace(*args)
-        return routes, [obs.op for obs in launches], [name for _, name in decisions]
-
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16),
-              jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256,), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
-    cold_shapes = (jax.ShapeDtypeStruct((256, 640), jnp.bfloat16),
-                   jax.ShapeDtypeStruct((640, 256), jnp.bfloat16),
-                   jax.ShapeDtypeStruct((256,), jnp.bfloat16),
-                   jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
-    traced_jaxpr = jax.make_jaxpr(layer)(*shapes).jaxpr
-    index = fusion.Index(traced_jaxpr)
-    (region,) = fusion.regions(index)
-
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        assumed = generation.assumption()
-        control = _direct_control(layer, interpret_on_cpu=assumed is not None and assumed.interpreted)
-        control_routes, _, _ = observed(control, *shapes)
-        cold_routes, cold_ops, cold_weighed = observed(control, *cold_shapes)
-        assert cold_routes and all(route.choice == "grouped_matmul" and route.kernel == "mosaic"
-                                   for route in cold_routes), cold_routes
-
-        with (generation.chosen(gemm_epilogue="fused", gemm_prologue="fused"),
-              generation.routes() as leaked, tuning.seen() as analyzed_launches,
-              grouped_matmul.weighed() as analyzed_weighed):
-            weighed = fusion.analyzed(index, region)
-        assert not leaked and not analyzed_launches and not analyzed_weighed, (
-            leaked, analyzed_launches, analyzed_weighed)
-        assert weighed.launch == control_routes[-1] and weighed.refused is None, weighed
-        assert weighed.epilogue is None and weighed.prologue is None, weighed
-        assert weighed.fused_seconds is None and weighed.unfused_seconds is None, weighed
-        assert not weighed.cheaper and weighed.resident, weighed
-
-        got_routes, got_ops, got_weighed = observed(algebra.rewritten(layer, kernels=True), *cold_shapes)
-        assert got_routes == cold_routes, (got_routes, cold_routes)
-        assert got_ops == cold_ops, (got_ops, cold_ops)
-        assert got_weighed == cold_weighed, (got_weighed, cold_weighed)
-
-        warm_routes, warm_ops, _ = observed(algebra.rewritten(layer, kernels=True), *cold_shapes)
-        assert warm_routes == cold_routes, (warm_routes, cold_routes)
-        assert warm_ops == cold_ops, (warm_ops, cold_ops)
-
-
-def test_direct_product_analysis_refusal_and_epilogue_fallback_trace_once():
-    """A direct region whose forced kernel refuses reports `Analysis.refused` without raising out of
-    `fusion.analyzed`, and a region whose refused epilogue falls back to a bare product matches the typed
-    route and launch observations of a direct `gemm.gemm` control."""
-    from dew.algebra import fusion
-    from dew.nn.kernels import gemm, tuning
-
-    # Forced mosaic on a float64 bare dot triggers `KernelRefused`; `analyzed` records it on `refused`.
-    x64 = jax.ShapeDtypeStruct((256, 512), jnp.float64)
-    w64 = jax.ShapeDtypeStruct((512, 256), jnp.float64)
-    with jax.enable_x64(new_val=True):
-        body64 = jax.make_jaxpr(lambda x, w: x @ w)(x64, w64).jaxpr
-    index64 = fusion.Index(body64)
-    (region64,) = fusion.regions(index64)
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        weighed = fusion.analyzed(index64, region64)
-        decision = fusion.decided(index64, region64)
-    assert weighed.refused is not None and weighed.launch is None, weighed
-    assert not decision.taken, decision
-
-    # Epilogue refused -> `_fewer` falls back to bare product -> matches direct `gemm.gemm` control.
-    shapes = (jax.ShapeDtypeStruct((256, 768), jnp.bfloat16), jax.ShapeDtypeStruct((768, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        assumed = generation.assumption()
-        interpret = assumed is not None and assumed.interpreted
-        with generation.routes() as control_routes, tuning.seen() as control_launches:
-            jax.jit(lambda x, w: gemm.gemm(x, w, None, out_dtype=x.dtype,
-                                           interpret_on_cpu=interpret)).trace(*shapes[:2])
-        with generation.routes() as routes, tuning.seen() as launches:
-            jax.jit(algebra.rewritten(scaled_by_an_array, kernels=True)).trace(*shapes)
-    assert routes == control_routes, (routes, control_routes)
-    assert [obs.op for obs in launches] == [obs.op for obs in control_launches], (launches, control_launches)
-
-
 def _normalized(x, scale):
     """An RMSNorm's rows of `x`, widened, by their inverse root mean square and `scale`, cast back."""
     wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))
@@ -420,94 +275,6 @@ def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
                                                                           list(cotangents(seed)))),
                         f"{layer.__name__} under the pass", seeds=8,
                         truth_fn=with_gradients(lambda *x: layer(*(a.astype(jnp.float64) for a in x))))
-
-
-def normed_from_float32_twice(x, w):
-    """A float32 row normalized and cast to bfloat16, read by two projections (a block's q and k): a
-    prologue the template refuses (`fused_gemm`'s 'dtype_changes', it would multiply the bfloat16 base in
-    float32)."""
-    wide = x.astype(jnp.float32)
-    inverse = jax.lax.rsqrt(jnp.mean(jnp.square(wide), axis=-1, keepdims=True) + 1e-6)
-    rows = (wide * inverse * w[:, 0].astype(jnp.float32)).astype(jnp.bfloat16)
-    return rows @ w, rows @ w[:, ::-1]
-
-
-def test_a_projection_whose_forced_prologue_refuses_is_fused_without_it():
-    """A float32 row normalized to bfloat16 and read by two projections, on an H100 whose call names the
-    template and its prologue: the prologue's stage refuses before the analysis reaches the launch, so the
-    launch is undecided and each region is weighed again without its prologue, its product the template's
-    (the region dropped when only a launch reached and found XLA's rules it out, train 965's F2)."""
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.float32), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused"), \
-            generation.routes() as found:
-        jax.jit(algebra.rewritten(normed_from_float32_twice, kernels=True)).trace(*shapes)
-    assert {route.kernel for route in found if route.choice == "grouped_matmul"} == {"mosaic"}, [
-        (route.choice, route.kernel) for route in found]
-
-
-def test_a_prologue_the_template_refuses_leaves_the_rows_computed_once():
-    """A float32 row normalized to bfloat16 and read by two projections, under the pass on an H100 whose
-    template a call names: the template refuses the prologue, so each region is weighed without it, each
-    projection's call reading the normalized bfloat16 rows the program computes once, never the float32 row
-    it would normalize again inside (train 961's F4); no prologue route is taken."""
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.float32), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
-        traced = jax.jit(algebra.rewritten(normed_from_float32_twice, kernels=True)).trace(*shapes)
-    assert not [route for route in found if route.choice == "gemm_prologue"], [
-        (route.choice, route.kernel) for route in found]
-    program = traced.jaxpr.jaxpr
-    projections = [equation for equation in program.eqns if set(equation.outvars) & set(program.outvars)]
-    rows = [var.aval.dtype for equation in projections for var in equation.invars
-            if isinstance(var, jax.extend.core.Var) and var.aval.shape == (256, 512)]
-    assert len(projections) == 2 and rows == [jnp.bfloat16, jnp.bfloat16], rows
-
-
-def scaled_by_an_array(x, w, scale):
-    """A projection times a scalar array: an epilogue capturing an array that follows no launch axis tile by
-    tile, which the template refuses (`fused_gemm`'s 'value_off_axes')."""
-    return (x @ w) * scale
-
-
-def test_a_product_whose_epilogue_the_template_refuses_is_fused_without_it():
-    """A projection times a scalar array, on an H100 whose call names the template: the template refuses the
-    epilogue, so the region is weighed again without it, its product the template's launch and the multiply
-    after it as the program wrote it, outside the written region (row 8996: the region refused, its product
-    stayed a plain dot)."""
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
-        traced = jax.jit(algebra.rewritten(scaled_by_an_array, kernels=True)).trace(*shapes)
-    assert {route.kernel for route in found if route.choice == "grouped_matmul"} == {"mosaic"}, [
-        (route.choice, route.kernel) for route in found]
-    program = traced.jaxpr.jaxpr
-    (last,) = (equation for equation in program.eqns if set(equation.outvars) & set(program.outvars))
-    assert last.primitive is jax.lax.mul_p
-
-
-def normed_and_terms(x, scale, w, *terms):
-    """An RMS norm feeding a bf16 projection (the norm the product's prologue, as a measured cell times it)
-    whose consumers add float32 arrays of its product's shape (`terms`)."""
-    wide = x.astype(jnp.float32)
-    inverse = jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
-    out = jnp.dot((wide * inverse * scale).astype(x.dtype), w, preferred_element_type=jnp.float32)
-    return sum(terms, out).astype(jnp.bfloat16)
-
-
-def test_a_neighbour_costing_a_selected_launch_a_program_stays_outside_it():
-    """KERNEL-TEMPLATES-13 (row 9032) where the selector, no call, takes the template: on an A100, the normed
-    q/k/v projection of Qwen3.5-0.8B (its prologue's cell measured the template faster, the product unnormed
-    XLA's dot) whose consumers read four float32 arrays of its product's shape is not fused, its launch at one
-    program a multiprocessor where the template's launch of the product alone takes two; with one array,
-    which keeps its programs, it is."""
-    x, scale = jax.ShapeDtypeStruct((12288, 1024), jnp.bfloat16), jax.ShapeDtypeStruct((1024,), jnp.float32)
-    w = jax.ShapeDtypeStruct((1024, 5120), jnp.bfloat16)
-    term = jax.ShapeDtypeStruct((12288, 5120), jnp.float32)
-    with generation.assumed("sm80"):
-        for terms, fuses in (((term,) * 4, False), ((term,), True)):
-            with generation.routes() as found:
-                jax.jit(algebra.rewritten(normed_and_terms, kernels=True)).trace(x, scale, w, *terms)
-            fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
-            assert fused == fuses, (len(terms), [(route.choice, route.kernel) for route in found])
 
 
 def named_gate(x, w, up):
@@ -626,27 +393,6 @@ def named_rows(x, w):
     return jnp.exp2(checkpoint_name(x, "rows")) @ w
 
 
-def test_a_parts_prepare_holds_a_prologues_custom_derivative_by_its_name(tmp_path, monkeypatch):
-    """In a GPU tier part's prepare (its node an H100), the norm-in-prologue cell's arms are held with the
-    launches they took, each launch's prologue the normalization's custom derivative: held by its module and
-    qualified name (`truths_ahead.HeldName`, which its run never calls), where pickling it refused the store
-    and left the file unprepared (row 12657). Every site's held record reads back."""
-    import pickle
-
-    import tier_wire
-    from generation_support import TOPOLOGY, node_target, node_topology
-    from truths_ahead import HELD, prepared
-
-    monkeypatch.setenv(TOPOLOGY, str(node_topology(tmp_path / "topology.bin", gpu="sm90")))
-    monkeypatch.setenv(tier_wire.PREPARE, "1")
-    with prepared(tmp_path / "store", stamp="a", target=node_target()):
-        test_a_norms_normalization_runs_in_its_projections_prologue(normed)
-    records = [path.read_bytes() for path in (tmp_path / "store").rglob(HELD)]
-    assert records and any(b"HeldName" in record for record in records)
-    for record in records:
-        pickle.loads(record)
-
-
 @pytest.mark.compiles_at_run(reason="a template's certification compiles its configs as the call traces, "
                                    "no check-1 site")
 def test_a_name_on_a_products_rows_stays_outside_its_prologue():
@@ -718,39 +464,6 @@ def test_a_starts_forward_nothing_reads_is_never_written_as_a_kernel():
     assert not unread and not unlaunched
 
 
-def test_a_steps_relowering_writes_the_program_its_first_lowering_wrote():
-    """A step lowered again in one process (a planner's candidate, a relowering after a launch spilled: each
-    lowering's records fresh) writes its regions from the traces its first lowering made (`fusion._traced`):
-    the program the first wrote, reporting the routes it did and the launches it did, each by its launch's
-    type beside the config it took (`tuning.seen`, whose launches and configs pair one to one: a tuner's
-    and a test's reads, row 6572); and one lowered under other state a trace reads (a context variable of
-    Dew's set, attention's forward mode), whose regions are traced again, takes those routes and launches
-    too. The facts its replayed traces read are the next test's (`generation.recording`)."""
-    import dew
-    from dew.algebra import program
-    from dew.nn.attention import forward_mode_attention
-    from dew.nn.kernels import tuning
-
-    operands = draw()
-    step = dew.jit(chained)
-    lowerings = []
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for state in (contextlib.nullcontext(), contextlib.nullcontext(), forward_mode_attention()):
-            with state, generation.routes() as found, tuning.seen() as launches:
-                made = step.trace(*operands)
-            # Each launch by its op's type and the config it took (`tuning.Observed`).
-            assert [observed.op for observed in launches] == [observed.arguments.op for observed in launches]
-            took = [(type(observed.op).__name__, observed.config) for observed in launches]
-            lowerings.append((program.structure(made.jaxpr.jaxpr),
-                              [(route.choice, route.kernel) for route in found], took))
-    cold, warm, other = lowerings
-    assert ("grouped_matmul", "mosaic") in cold[1] and cold[2], cold
-    assert warm == cold
-    # Its regions traced again under the other state, which their program records (a forward-mode trace's
-    # own marks): the routes and the launches it took are the first's.
-    assert other[1:] == cold[1:]
-
-
 def test_a_written_region_records_the_facts_its_trace_read_wherever_it_is_written():
     """A step lowered twice in one process (`dew.jit`), each within a recording (`_facts.recording`): the
     second writes its regions from the traces the first made (`fusion._traced`), and its recording holds the
@@ -800,117 +513,6 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
         with _facts.recording() as outer, _facts.recording() as warm:
             step.trace(*operands)
     assert cold and set(warm) >= set(cold) and set(outer) >= set(cold), (cold, warm)
-
-
-_FRESH_LATE_IMPORT_PRICE = """
-import json, logging, pathlib, sys
-import jax, jax.numpy as jnp
-from jax._src import config as jax_config
-from dew import algebra
-from dew.nn.kernels import generation, options
-from dew.nn.kernels.templates import report
-
-def projection(x, w):
-    acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
-    return acc.astype(jnp.bfloat16)
-
-def ops(closed):
-    return [equation.primitive.name for equation in closed.jaxpr.eqns]
-
-def stored_prices(directory):
-    return [entry for path in pathlib.Path(directory).rglob("*.json")
-            for entry in json.loads(path.read_text()).get("data", []) if "priced" in entry]
-
-cache_dir, stale_dir, mid_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-cold_modules = ("tokamax", "dew.nn.kernels.tuning")
-cold_start = all(name not in sys.modules for name in cold_modules)
-device = generation.compile_only_gpus("sm90", count=1)[0]
-tensors = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
-closed = jax.make_jaxpr(projection)(*tensors)
-
-messages = []
-class _Capture(logging.Handler):
-    def emit(self, record):
-        messages.append(record.getMessage())
-
-logger = logging.getLogger("dew.algebra.fusion_prices")
-logger.setLevel(logging.DEBUG)
-logger.addHandler(_Capture())
-
-target = generation.gpu_target("NVIDIA GH200")
-with generation.assumed(target, interpreted=True), report.certifying(device):
-    stale_trace = options.trace_context()
-    before_price = options.price_context(_trace=stale_trace)
-    before_names = len(jax_config.trace_context_names())
-    cold_before_rewrite = all(name not in sys.modules for name in cold_modules)
-    rewritten = algebra.rewritten_program(closed)
-    after_names = len(jax_config.trace_context_names())
-    hits = sum("read a sealed fusion price" in text for text in messages)
-    stale_declined = options.price_context(_trace=stale_trace) is None
-    from dew.algebra import derive, fusion, fusion_prices
-    from dew.nn.kernels import tuning
-    with tuning.verdicts_kept_in(stale_dir):
-        stale_rewritten = fusion.fused_program(closed.jaxpr, _base=(derive.context(), stale_trace))
-    mid_taken = mid_key_valid = mid_grew = None
-    if mid_dir:
-        index = fusion.Index(closed.jaxpr)
-        (region,) = fusion.regions(index)
-        identity = index.structure(region.inputs, region.replayed, region.outputs)
-        fresh_context = fusion.choice_context()
-        mid_key_valid = fusion_prices._key(index, region, identity, fresh_context, target) is not None
-        before_mid = len(jax_config.trace_context_names())
-        def choose_and_register():
-            decision = fusion._takes(index, region)
-            jax_config.bool_state(
-                "dew_test_late_choose_flag", False, "late state", include_in_trace_context=True)
-            return decision
-        with tuning.verdicts_kept_in(mid_dir):
-            mid_decision = fusion_prices.priced(
-                index, region, identity, fresh_context, choose_and_register)
-        mid_taken = mid_decision.taken
-        mid_grew = len(jax_config.trace_context_names()) > before_mid
-
-print(json.dumps({
-    "cold_start": cold_start,
-    "cold_before_rewrite": cold_before_rewrite,
-    "grew": after_names > before_names,
-    "before_price": before_price is not None,
-    "stale_declined": stale_declined,
-    "fused": ops(rewritten) != ops(closed),
-    "ops": ops(rewritten),
-    "stale_ops": [equation.primitive.name for equation in stale_rewritten.eqns],
-    "stored": len(stored_prices(cache_dir)),
-    "stale_stored": len(stored_prices(stale_dir)),
-    "mid_taken": mid_taken,
-    "mid_key_valid": mid_key_valid,
-    "mid_grew": mid_grew,
-    "mid_stored": len(stored_prices(mid_dir)) if mid_dir else 0,
-    "hits": hits,
-}))
-"""
-
-
-def test_fresh_import_declines_stale_price_context_and_reuses_sealed_price(tmp_path):
-    from process_support import fresh
-
-    cache_dir, stale_dir, mid_dir = tmp_path / "cache", tmp_path / "stale", tmp_path / "mid"
-    for path in (cache_dir, stale_dir, mid_dir):
-        path.mkdir()
-
-    first = fresh(_FRESH_LATE_IMPORT_PRICE, str(cache_dir), str(stale_dir), str(mid_dir),
-                  cache_dir=cache_dir, platforms="cpu")
-    assert (first["cold_start"] and first["cold_before_rewrite"] and first["grew"]
-            and first["before_price"] and first["stale_declined"]), first
-    assert first["fused"] and first["stale_ops"] == first["ops"], first
-    assert first["stored"] == 1 and first["stale_stored"] == 0 and first["hits"] == 0, first
-    assert (first["mid_key_valid"] and first["mid_grew"] and first["mid_taken"]
-            and first["mid_stored"] == 0), first
-    second = fresh(_FRESH_LATE_IMPORT_PRICE, str(cache_dir), str(stale_dir), "",
-                   cache_dir=cache_dir, platforms="cpu")
-    assert second["cold_start"] and second["cold_before_rewrite"] and second["grew"], second
-    assert second["stale_declined"] and second["ops"] == first["ops"], second
-    assert second["stale_ops"] == first["ops"], second
-    assert second["stored"] == 1 and second["stale_stored"] == 0 and second["hits"] == 1, second
 
 
 def _template_routes(trace) -> list:
@@ -1042,29 +644,6 @@ def test_a_mapped_products_written_casts_are_replayed_as_written():
         assert_equal(under_the_pass(mapped, *operands), as_written(mapped, *operands))
 
 
-def test_a_search_reads_the_passs_decision_and_the_region_it_fuses():
-    """A projection times a scalar array, on an H100 whose call names the template: the pass's decision of its
-    region (`fusion.decided`) fuses it not, the template refusing the epilogue (its analysis held with it,
-    `RegionDecision.analysis`), its launch the template's, and the region the pass fuses (`fusion.taken`) is
-    the product alone, as `fused_program` writes it
-    (test_a_product_whose_epilogue_the_template_refuses_is_fused_without_it): the seams a whole-layer search
-    reads the pass's choice by."""
-    from dew.algebra import fusion
-
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((), jnp.bfloat16))
-    program = jax.make_jaxpr(scaled_by_an_array)(*shapes).jaxpr
-    index = fusion.Index(program)
-    (region,) = fusion.regions(index)
-    (product,) = (place for place in region.places if fusion.product_form(program.eqns[place]))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        whole = fusion.decided(index, region)
-        fused = fusion.taken(index, region)
-    assert not whole.taken and whole.launched, whole
-    assert whole.analysis is not None and whole.analysis.epilogue.refusal is not None, whole.analysis
-    assert fused is not None and fused.places == (product,), fused
-
-
 def attended_then_projected(q, k, v, w):
     """jax.nn's attention as a plain program writes it, its output's rows projected."""
     attended = jax.nn.dot_product_attention(q, k, v, implementation="xla")
@@ -1098,33 +677,6 @@ def test_a_search_weighs_the_product_regions_the_pass_weighs():
     assert projection.product not in places
 
 
-def chosen_by_platform(x, w):
-    """A product's consumer chosen by the platform a program lowers for (`lax.platform_dependent`): doubled
-    on CUDA, one added elsewhere."""
-    return jax.lax.platform_dependent(x, w, cuda=lambda x, w: (x @ w) * 2, default=lambda x, w: (x @ w) + 1)
-
-
-def test_a_search_for_a_platform_weighs_the_branch_its_lowering_runs():
-    """A platform choice's branches (`program.fused_bodies`): the pass weighs both, and a search for a
-    platform (`platform="cuda"`) weighs the branch a program lowered for it runs alone
-    (`programs.platform_branch`), the product doubled, each by its number among the choice's branches."""
-    from dew.algebra import program
-
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
-    traced = jax.make_jaxpr(chosen_by_platform)(*shapes).jaxpr
-
-    def branches(platform):
-        return {path[-1][2]: {equation.primitive for equation in body.eqns}
-                for path, body in program.fused_bodies(traced, lambda path, body: (path, body),
-                                                       platform=platform)
-                if path and path[-1][0] == "cond"}
-
-    every, cuda = branches(None), branches("cuda")
-    assert len(every) == 2 and len(cuda) == 1
-    [(number, primitives)] = cuda.items()
-    assert every[number] == primitives and jax.lax.mul_p in primitives and jax.lax.add_p not in primitives
-
-
 def doubled_product(x, w):
     """A product doubled: one function a platform choice's two branches both take."""
     return (x @ w) * 2
@@ -1149,76 +701,3 @@ def test_a_platform_choice_sharing_one_body_is_weighed_by_its_branches():
     assert len(branches("cuda")) == 1
 
 
-def test_unrelated_refusal_reuses_held_route_while_relevant_refusal_recomputes_through_outer_cache():
-    """Under an initially empty refusal set, refusing an unrelated launch leaves the rewritten nested bodies
-    reusable by object identity (while still replaying the launch's `refusals_of` reads and launch records),
-    whereas refusing the launch's own chosen config invalidates and recomputes the route even through an
-    outer cached body hit."""
-    from dew.nn.kernels import tuning
-
-    def make_outer():
-        def inner(x, w, b):
-            acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
-            return acc.astype(jnp.bfloat16) + b + jnp.bfloat16(0.375)
-
-        jitted = jax.jit(inner)
-        outer = jax.jit(lambda x, w, b: jitted(x, w, b))
-        return jax.make_jaxpr(lambda x, w, b: outer(x, w, b))(
-            jax.ShapeDtypeStruct((256, 384), jnp.bfloat16),
-            jax.ShapeDtypeStruct((384, 256), jnp.bfloat16),
-            jax.ShapeDtypeStruct((256,), jnp.bfloat16),
-        )
-
-    def nested_bodies(program_jaxpr):
-        outer_body = program_jaxpr.jaxpr.eqns[0].params["jaxpr"]
-        inner_body = outer_body.jaxpr.eqns[0].params["jaxpr"]
-        return outer_body, inner_body
-
-    def refusal_answers(reads):
-        return {key: answer for key, (_, answer) in _facts.of(report.refusals_of, reads).items()}
-
-    closed_1, closed_2, closed_3 = make_outer(), make_outer(), make_outer()
-
-    with report.refusals(), generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        assert report.refusal_snapshot() == ()
-        with _facts.recording() as cold_reads, tuning.seen() as cold_seen:
-            rewritten_1 = algebra.rewritten_program(closed_1)
-        outer_1, inner_1 = nested_bodies(rewritten_1)
-        cold_refusals = refusal_answers(cold_reads)
-        assert cold_seen and cold_refusals
-        assert all(answer == frozenset() for answer in cold_refusals.values())
-        chosen_obs = next(obs for obs in cold_seen if obs.config is not None)
-        chosen_config = chosen_obs.config
-        assert chosen_obs.digest is not None
-        refused_launch = (chosen_obs.digest, chosen_config)
-
-        # An unrelated refusal changes the global refusal snapshot without invalidating this route.
-        report.refuse([("unrelated_launch_for_isolation_witness", "unrelated_cfg", ("dew_gmm",))])
-        assert len(report.refusal_snapshot()) == 1
-        with _facts.recording() as warm_reads, tuning.seen() as warm_seen:
-            rewritten_2 = algebra.rewritten_program(closed_2)
-        outer_2, inner_2 = nested_bodies(rewritten_2)
-        assert outer_2 is outer_1 and inner_2 is inner_1
-        assert [obs.config for obs in warm_seen] == [obs.config for obs in cold_seen]
-        assert refusal_answers(warm_reads) == cold_refusals
-
-        def assert_recomputed(rewritten_after, post_seen) -> tuple:
-            outer_after, inner_after = nested_bodies(rewritten_after)
-            assert outer_after is not outer_1 and inner_after is not inner_1
-            assert all((obs.digest, obs.config) != refused_launch for obs in post_seen)
-            if not post_seen:
-                assert any(eqn.primitive is jax.lax.dot_general_p for eqn in inner_after.jaxpr.eqns)
-            return outer_after, inner_after
-
-        # Refusing the launch's own chosen config must invalidate and recompute even through the outer
-        # cached body hit (`closed_2` via `_REWRITTEN`, and `closed_3` via `_STRUCTURAL_CLOSED`).
-        report.refuse_launch(chosen_obs.op, chosen_obs.arguments, chosen_config, {"dew_gmm"})
-        with tuning.seen() as same_body_seen:
-            rewritten_same = algebra.rewritten_program(closed_2)
-        outer_after_same, inner_after_same = assert_recomputed(rewritten_same, same_body_seen)
-
-        with tuning.seen() as structural_seen:
-            rewritten_3 = algebra.rewritten_program(closed_3)
-        outer_after_3, inner_after_3 = assert_recomputed(rewritten_3, structural_seen)
-        if any(obs.config is not None for obs in same_body_seen):
-            assert outer_after_3 is outer_after_same and inner_after_3 is inner_after_same

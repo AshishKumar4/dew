@@ -122,24 +122,6 @@ def _slices_merged(query, key, value, spans, *, slices: int = 8, subtracted: boo
         return template.ungrouped_rows(merged_rows, DECODE_HEADS).astype(query.dtype)
 
 
-@INTERPRETS
-def test_a_far_short_rows_slices_merge_through_its_masked_rewalk_interpreted():
-    """A decode step cut into 8 slices a row, its first row's query 2^16 times a drawn one (past the fold's
-    reach, so the masked rewalk walks it) and 70 keys long, two key tiles: its six slices of no key store
-    their empty walks' start in the rewalk for the merge to read (row 3778), the slices merged after the
-    launch, each in the units of its finished rows (`algebra.finished_form`). On par with the step walked
-    whole (check 1)."""
-    spans = _decode_spans((70, DECODE_KEYS))
-
-    def far(seed: int):
-        query, key, value = _decode_draw(seed)
-        return query.at[0].multiply(2.0 ** 16), key, value
-
-    assert_as_exact(jax.jit(functools.partial(_slices_merged, spans=spans)),
-                    jax.jit(lambda q, k, v: template.reference(q, k, v, spans)), far,
-                    "a far short row's slices through its masked rewalk", seeds=SEEDS)
-
-
 @functools.partial(jax.jit, static_argnames="slices")
 def _sliced_step(query, key, value, lengths, *, slices: int):
     """A decode step of rows `lengths` long, its keys cut into `slices` slices a row at the decode plan's

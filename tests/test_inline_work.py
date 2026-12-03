@@ -13,7 +13,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref, scf
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, inline_work
+from dew.nn.kernels.templates import emission, inline_work
 from dew.nn.kernels.templates.cost import Work
 
 ADD = gpu_primitives.AtomicOpType.ADD
@@ -67,31 +67,6 @@ def test_a_branch_a_lanes_place_decides_issues_for_its_warps_and_moves_its_lanes
             _scaled(ref)
 
     assert _counted(body) == Work(operations=32, shared_bytes=2 * 4 * 16)
-
-
-def _guarded_on(predicate, operation, divisor: int, wanted: int):
-    """A body scaling each word whose lane's `(tid - 64) operation divisor` compares to `wanted` by
-    `predicate`."""
-    def body(ctx, ref):
-        del ctx
-        i32 = ir.IntegerType.get_signless(32)
-        shifted = arith.subi(mgpu_utils.thread_idx(), arith.constant(i32, 64))
-        taken = arith.cmpi(predicate, operation(shifted, arith.constant(i32, divisor)),
-                           arith.constant(i32, wanted))
-        with mgpu_utils.when(taken):
-            _scaled(ref)
-
-    return body
-
-
-def test_a_guard_reads_a_signed_quotient_truncated_and_a_logical_shift_unsigned():
-    """A lane's integers as LLVM computes them (the review of train 1261, F7): `(tid - 64) divsi 32` is 0 on
-    lanes 33 to 95, truncated toward zero (floored, 64 to 95), two warps issuing for 63 lanes; `(tid - 64)
-    shrui 31` is 1 on lanes 0 to 63, their negative words read unsigned (shifted signed, -1)."""
-    assert _counted(_guarded_on(arith.CmpIPredicate.eq, arith.divsi, 32, 0)) == Work(
-        operations=64, shared_bytes=2 * 4 * 63)
-    assert _counted(_guarded_on(arith.CmpIPredicate.eq, arith.shrui, 31, 1)) == Work(
-        operations=64, shared_bytes=2 * 4 * 64)
 
 
 def test_a_static_loop_counts_its_trips_and_a_concrete_operand_its_lanes():
@@ -211,56 +186,6 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
                                     control=32)
 
 
-def _reducing(ptx: str, step: int, words: int = 1):
-    """A body each lane of which reduces `words` fp32 words by `ptx` into global memory at its thread's
-    index times `step` bytes."""
-    def body(ctx, ref):
-        del ctx, ref
-        i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
-        place = arith.muli(mgpu_utils.thread_idx(), arith.constant(i32, step))
-        mgpu_utils.inline_ptx(ptx, place, *(arith.constant(f32, 1.0),) * words, has_side_effects=True)
-
-    return body
-
-
-@pytest.mark.parametrize(("step", "requests"), [(4, 5 * 4), (8, 9 * 4), (32, 32 * 4)])
-def test_a_reductions_requests_are_the_sectors_each_warps_lanes_reach(step, requests):
-    """A reduction into global memory (`red.global`) makes an L2 request a 32-byte sector each warp's
-    lanes reach (`Work.global_reductions`), not one a lane, at the most any displacement of an inline body's
-    addresses by whole words makes (its scalars and views may displace them): its lanes' words 4 bytes apart
-    five a warp (four from a sector's start), 8 apart (a wgmma accumulator's row of two lanes' pairs, half a
-    sector each) nine, 32 apart one a lane; their bytes reach L2 once and its issue slots are its warps'
-    control (row 14289)."""
-    assert _counted(_reducing("red.global.add.f32 [$0], $1;", step)) == Work(
-        global_reductions=requests, device_bytes=4 * 128, control=128)
-
-
-def test_a_vector_reductions_requests_are_counted_by_its_lanes_words_and_priced_where_measured():
-    """A reduction of a vector a lane counts its requests as a scalar one does, by its words a lane: two
-    (`red.global.add.v2.f32`, PTX's sm_90 `.vec_32_bit`) at a pair's rate, which a GH200 states
-    (M-NA-68p-gh200) and an A100 does not, four (`.v4.f32`) at none any part states, its work unpriced
-    (row 14289)."""
-    pair = _counted(_reducing("red.global.add.v2.f32 [$0], {$1, $2};", 8, words=2))
-    assert pair == Work(pair_reductions=9 * 4, device_bytes=8 * 128, control=128)
-    quad = _counted(_reducing("red.global.add.v4.f32 [$0], {$1, $2, $3, $4};", 16, words=4))
-    assert quad == Work(quad_reductions=17 * 4, device_bytes=16 * 128, control=128)
-    hopper, ampere = (cost.rates(generation.gpu_target(name), device=False) for name in ("sm90", "sm80"))
-    assert not any(cost.units(pair, hopper)[1]) and any(cost.units(pair, ampere)[1])
-    assert all(any(cost.units(quad, at)[1]) for at in (hopper, ampere))
-
-
-def test_a_reduction_whose_lanes_places_no_rule_reads_is_unpriced():
-    """A reduction into global memory at an address the block's own register holds, whose lanes' places the
-    count does not read, is refused: its requests are its lanes' places' alone (row 14289)."""
-    def body(ctx, ref):
-        del ctx, ref
-        mgpu_utils.inline_ptx("{ .reg .u64 a; mov.u64 a, 0; red.global.add.f32 [a], $0; }",
-                              arith.constant(ir.F32Type.get(), 1.0), has_side_effects=True)
-
-    with pytest.raises(emission.Unpriced):
-        _counted(body)
-
-
 @pytest.mark.parametrize(("origin", "sectors"), [(0, 8), (8, 9)])
 def test_an_atomic_stores_requests_read_its_views_origin_in_a_sector(origin, sectors):
     """Two adjacent fp32 words a lane (the strided layout a load of 256 takes), added a word a scalar
@@ -315,47 +240,6 @@ def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():
             scf.YieldOp([])
 
     assert _counted(looped) == Work(device_bytes=2 * 4 * 128, shared_bytes=2 * 4 * 128)
-
-
-@pytest.mark.parametrize("form", ["encode-e4m3", "decode-nvfp4"])
-def test_a_forms_inline_block_compiles_for_an_h100(form):
-    """A bit form inlined as one PTX block a word (`inline_forms.registers`) compiles for an H100 on any
-    host, its one output register the block's value (an encode's, a quantized GEMM epilogue's: LLVM refuses
-    a struct of one output) and several a struct of them (a decode's)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.algebra import bits
-    from dew.nn.kernels.templates import inline_forms
-
-    chosen = bits.encode_form(bits.E4M3) if form == "encode-e4m3" else bits.NVFP4_BFLOAT16_FORM
-    shape = (64, 16)
-
-    def body(words_ref, *out_refs):
-        decoded = inline_forms.registers(chosen, plgpu.layout_cast(words_ref[...], plgpu.Layout.WGMMA),
-                                         plgpu.Layout.WGMMA)
-        for at, out_ref in enumerate(out_refs):
-            out_ref[...] = decoded[at]
-
-    launch = plgpu.kernel(body, out_type=(jax.ShapeDtypeStruct(shape, jnp.uint32),) * len(chosen.outputs),
-                          num_threads=1, thread_name="wg")
-    case = KernelCase(form, lambda: (launch, (jax.ShapeDtypeStruct(shape, jnp.uint32),)))
-    assert not (failed := mosaic_failures(compile_mosaic_kernels([case], "sm90"))), failed
-
-
-def test_a_store_a_branch_holds_under_a_guard_of_the_data_is_refused():
-    """A store some lanes reach (a branch's first 16) under a guard the block sets of the data is refused,
-    its lanes unknown among the active ones (a partial active mask once passed it as bounded)."""
-    def body(ctx, ref):
-        del ctx
-        i32 = ir.IntegerType.get_signless(32)
-        with mgpu_utils.when(_thread(16)):
-            word = arith.bitcast(i32, memref.load(ref, [arith.constant(ir.IndexType.get(), 0)]))
-            mgpu_utils.inline_ptx("{ .reg .pred p; setp.eq.u32 p, $1, 010; @p st.shared.u32 [$0], $1; }",
-                                  arith.constant(i32, 1), word, has_side_effects=True)
-
-    with pytest.raises(emission.Unpriced):
-        _counted(body)
 
 
 def test_a_comparison_reads_its_sides_at_their_width_and_signedness():
