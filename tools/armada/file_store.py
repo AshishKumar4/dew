@@ -35,6 +35,18 @@ KEPT = 2
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
+STAMP_SECONDS = 3600
+"""How stale a read finds its version's last use before it stamps it now (`read`): one metadata write a key an
+hour at most, which the age trim reads as the key's last use (`trimmed`)."""
+TRIM_ABOVE = int(1.8 * 2**40)
+"""The store's used bytes past which it is trimmed (`trimmed`): its filesystem's ceiling is 2 TiB (Main,
+2026-12-03)."""
+TRIM_TO = int(1.6 * 2**40)
+"""The used bytes a trim brings the store down to."""
+HELD_SECONDS = 3 * 3600
+"""How recently used a key is never trimmed: past any task that may hold it (a read's stamp is up to
+`STAMP_SECONDS` old, a task runs 30 minutes at most), with room. The store has no lock, as a shared filesystem
+honours none across nodes: this fence is the trim's (Main, 2026-12-03)."""
 
 
 class FileBody:
@@ -83,14 +95,24 @@ class FileStore:
             version = self.newest(key)
             if not version:
                 return 0, None
+            path = self.versions(key) / f"{version:0{WIDTH}d}"
             try:
-                data = (self.versions(key) / f"{version:0{WIDTH}d}").read_bytes()
+                data = path.read_bytes()
             except FileNotFoundError:
                 continue
             # Emptied by a writer past it (`linked`): no write is empty, so it is read again.
             if data:
+                self.stamped(path)
                 return version, data
         raise r2.Unavailable(f"{key}: its versions changed under every read")
+
+    @staticmethod
+    def stamped(path: Path) -> None:
+        """Version `path`'s last use made now where it is older than `STAMP_SECONDS` (its mtime, which a trim
+        reads); one a writer emptied or removed meanwhile is past stamping."""
+        with contextlib.suppress(FileNotFoundError):
+            if time.time() - path.stat().st_mtime > STAMP_SECONDS:
+                os.utime(path)
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
         """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
@@ -200,3 +222,63 @@ class FileStore:
 
     def keys(self, prefix: str, until: float | None = None) -> Iterator[str]:
         yield from self.listed(prefix)
+
+
+def used_bytes(root: Path) -> int:
+    """The bytes the filesystem holding `root` has in use, as its own accounting says (statvfs)."""
+    found = os.statvfs(root)
+    return (found.f_blocks - found.f_bfree) * found.f_frsize
+
+
+def trimmed(root: Path, families: tuple[str, ...], above: int = TRIM_ABOVE, to: int = TRIM_TO,
+            held: float = HELD_SECONDS, used: int | None = None) -> dict:
+    """The store at `root` trimmed where its filesystem uses more than `above` bytes (`used`, measured where
+    not given): keys of `families` alone (each a prefix of the names it may remove: payloads no write ever
+    names conditionally, as a key removed begins its versions anew and a stale If-Match could hold again)
+    removed whole, the least recently used first (each key's newest version's mtime, which writes set and
+    reads stamp, `FileStore.stamped`), until the bytes they held bring it to `to`. A key used within `held`
+    seconds is never removed. A trim, `{"used", "removed", "freed", "left"}`: the bytes in use measured, the keys removed and the
+    bytes they held, and the bytes in use after."""
+    measured = used_bytes(root) if used is None else used
+    if measured <= above:
+        return {"used": measured, "removed": 0, "freed": 0, "left": measured}
+    fence = time.time() - held
+    candidates = []
+    for directory, names, _ in os.walk(root):
+        for name in list(names):
+            if not name.endswith(VERSIONS):
+                continue
+            names.remove(name)
+            versions = Path(directory) / name
+            key = os.path.relpath(versions, root)[:-len(VERSIONS)]
+            if not key.startswith(families):
+                continue
+            last, size = 0.0, 0
+            with contextlib.suppress(FileNotFoundError):
+                for entry in os.scandir(versions):
+                    found = entry.stat(follow_symlinks=False)
+                    size += found.st_blocks * 512
+                    if entry.name.isdigit():
+                        last = max(last, found.st_mtime)
+            if last and last < fence:
+                candidates.append((last, size, versions))
+    removed = freed = 0
+    for _, size, versions in sorted(candidates):
+        if measured - freed <= to:
+            break
+        shutil.rmtree(versions, ignore_errors=True)
+        removed, freed = removed + 1, freed + size
+    left = used_bytes(root) if used is None else measured - freed
+    return {"used": measured, "removed": removed, "freed": freed, "left": left}
+
+
+if __name__ == "__main__":
+    import sys
+
+    from tools.armada import records
+
+    # python3 -m tools.armada.file_store trim ROOT: the store at ROOT trimmed of its test records' payloads
+    # (records.PAYLOADS), what it did said as JSON.
+    if sys.argv[1:2] != ["trim"] or len(sys.argv) != 3:
+        sys.exit("usage: python3 -m tools.armada.file_store trim ROOT")
+    print(json.dumps(trimmed(Path(sys.argv[2]), records.PAYLOADS)))
