@@ -308,10 +308,10 @@ def _scaled_rows(acc, s):
 
 
 @pytest.mark.parametrize("site", ["epilogue", "prologue"])
-def test_a_folded_vmap_calls_its_hook_at_each_calls_own_rows(site):
+def test_a_vmapped_hook_is_called_at_each_calls_own_rows(site):
     """A product vmapped over its rows and a side of its rows, its matrix shared, its hook branching on its
-    rows' count: folded into one launch, the hook mapped over the calls at each call's own 64 rows, so each
-    value and gradient is its unmapped call's exactly over small integers (row 15226)."""
+    rows' count: unfolded, the hook called at each call's own 64 rows, so each value and gradient is its
+    unmapped call's exactly over small integers (row 15226)."""
     draw = np.random.default_rng(47)
     x = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.bfloat16)
     w = jnp.asarray(draw.integers(-3, 4, (64, 64)), jnp.bfloat16)
@@ -333,3 +333,63 @@ def test_a_folded_vmap_calls_its_hook_at_each_calls_own_rows(site):
         each_grads = [jax.vjp(hooked, x[i], side[i])[1](jnp.ones((64, 64), jnp.float32)) for i in range(3)]
     for got, want in zip(grads, zip(*each_grads, strict=True), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.stack([np.asarray(g) for g in want]))
+
+
+def _plus(acc, s):
+    return acc + s
+
+
+def test_a_vmapped_declared_local_hook_folds_with_its_rows_side():
+    """A product vmapped over its rows and a side of its rows, its epilogue declared row- and column-local
+    (`ColumnLocal(rows_local=True)`, reading no extent): folded into one launch on the template, each value
+    its unmapped call's exactly."""
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    draw = np.random.default_rng(53)
+    x = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (64, 64)), jnp.bfloat16)
+    side = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
+
+    def hooked(x, side):
+        epilogue = Hook(ColumnLocal(_plus, rows_local=True), (Side(side, ("rows", "columns")),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        mapped = jax.vmap(hooked)(x, side)
+        each = jnp.stack([hooked(x[i], side[i]) for i in range(3)])
+    np.testing.assert_array_equal(np.asarray(mapped), np.asarray(each))
+
+
+def test_a_vmapped_call_with_a_shared_row_of_one_side_runs_as_its_calls():
+    """A product vmapped over its rows, its matrix and a `[1, width]` side declared on `('rows', 'columns')`
+    shared (a row of one, broadcast): each value its unmapped call's, the side never folded as rows."""
+    draw = np.random.default_rng(59)
+    x = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (64, 64)), jnp.bfloat16)
+    side = jnp.asarray(draw.integers(-3, 4, (1, 64)), jnp.float32)
+
+    def hooked(x):
+        epilogue = Hook(_plus, (Side(side, ("rows", "columns")),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
+        mapped = jax.vmap(hooked)(x)
+        each = jnp.stack([hooked(x[i]) for i in range(3)])
+    np.testing.assert_array_equal(np.asarray(mapped), np.asarray(each))
+
+
+def test_a_hooked_product_mapped_over_its_matrix_then_its_rows_runs_as_its_calls():
+    """A hooked product vmapped over its matrices inside and its rows outside, each shared across the other
+    map: each value its unmapped call's (a grouped call no portable ragged dot batches over one operand
+    alone, mapped a call at a time)."""
+    draw = np.random.default_rng(61)
+    x = jnp.asarray(draw.integers(-3, 4, (2, 64, 64)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.bfloat16)
+
+    def hooked(x, w):
+        return gemm.gemm(x, w, epilogue=Hook(lambda a: a + 1), out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"):
+        nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(0, None))(x, w)
+        each = jnp.stack([jnp.stack([hooked(x[i], w[j]) for j in range(3)]) for i in range(2)])
+    np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))
