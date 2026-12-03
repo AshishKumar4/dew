@@ -9,13 +9,14 @@ import contextvars
 import dataclasses
 import functools
 import os
+import time
 import weakref
 from collections.abc import Callable, Mapping
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from arm_arithmetic import Unrewritten, Written, as_written, unrewritten
+from arm_arithmetic import Unrewritten, Written, as_written, once, shared, unrewritten
 from check1_judge import SWITCHED
 from check1_wire import CENSUS
 
@@ -398,6 +399,8 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     `_written_twin`), a `without_ynn`
     program from its own function; else with them, as Dew's arm is."""
     run = unrewritten if reference and not _declared(fn) else _as_is
+    # One program for each reference identity, however many labels built it (`shared`).
+    fn = shared(fn) if reference else fn
     if isinstance(fn, _RunToRun):
         return _RunToRun(_compiled(fn.fn, compile, pairing, reference=reference, written=written), fn.why)
     own = own_options(fn) if written else None
@@ -415,9 +418,18 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     if isinstance(fn, _Windowed):
         return _Windowed(_compiled(fn.fn, compile, pairing, reference=reference, written=written))
     if written:
-        return run(Written(fn, own_options=own)) if compile is jax.jit else _Paired(
-            pairing, run(Written(fn, compile, own_options=own)), run(Written(fn, own_options=own)))
-    return run(compile(fn)) if compile is jax.jit else _Paired(pairing, run(compile(fn)), run(jax.jit(fn)))
+        owned = None if own is None else tuple(sorted(own.items()))
+        return run(once(_twin, fn, jax.jit, owned)) if compile is jax.jit else _Paired(
+            pairing, run(once(_twin, fn, compile, owned)), run(once(_twin, fn, jax.jit, owned)))
+    # Each jit made once a function (`once`), so a reference every label shares is traced once.
+    return run(once(compile, fn)) if compile is jax.jit else _Paired(
+        pairing, run(once(compile, fn)), run(once(jax.jit, fn)))
+
+
+def _twin(fn, compile, owned: tuple | None) -> Written:
+    """`fn`'s twin as written (`Written`) by `compile`, with the compiler options its caller gave it
+    (`owned`, `own_options`' items)."""
+    return Written(fn, compile, own_options=None if owned is None else dict(owned))
 
 
 def _own_function(fn):
@@ -724,3 +736,31 @@ def _holds_program(fn) -> bool:
     while isinstance(fn, (_RunToRun, _Windowed)):
         fn = fn.fn
     return not (_given(fn) or getattr(fn, "dew_programs", False))
+
+
+class ArmClock:
+    """The seconds a map task's draws spent in each of check 1's arms (reference_error's `_drawn`): the
+    float64 truth, Dew's arm, the reference, the further references and the library arm, each to its
+    results' readiness, over its first draw and over every draw (its record's `arms` and `arms_first`,
+    reference_error's `_phases`, beside its `first`, map_judge's `record_units`): what a train recomputes of
+    each arm, which one train measures before any arm is reused across trains."""
+
+    def __init__(self):
+        self.every: dict[str, float] = {}
+        self.first: dict[str, float] = {}
+        self.drawing_first = False
+
+    def timed[T](self, name: str, call: Callable[[], T]) -> T:
+        """`call()`, its seconds to its result's readiness counted to arm `name`."""
+        began = time.perf_counter()
+        result = jax.block_until_ready(call())
+        spent = time.perf_counter() - began
+        self.every[name] = self.every.get(name, 0.0) + spent
+        if self.drawing_first:
+            self.first[name] = self.first.get(name, 0.0) + spent
+        return result
+
+    @staticmethod
+    def kind(arm, reference_fn, library_fn) -> str:
+        """Which of check 1's arms `arm` is, beside the reference and the library arm."""
+        return "reference" if arm is reference_fn else "library" if arm is library_fn else "further"

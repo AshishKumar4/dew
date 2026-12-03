@@ -13,7 +13,7 @@ from typing import Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from arm_arithmetic import on_float64_device, on_float64_host, unrewritten
+from arm_arithmetic import on_float64_device, on_float64_host, shared, unrewritten
 from jax.extend.core import primitives
 from jax.interpreters import partial_eval as pe
 from store_wire import COMPILED as STORE, running
@@ -104,7 +104,8 @@ def float64_terms(fn, *args):
     steps between its branches and loops is one (`_span`), the
     branches and loops walked as their values pick. The operations and their
     order are the walk's, compiled where the walk dispatched each alone."""
-    tree, values, squares = _termed(fn, args, power=2)
+    # One trace for each identity of `fn`, however many labels built it (`shared`).
+    tree, values, squares = _termed(shared(fn), args, power=2)
     root = jnp.sqrt if _traced_values(jax.tree.leaves(args)) else np.sqrt
     return tree.unflatten(values), tree.unflatten([root(square) for square in squares])
 
@@ -120,7 +121,7 @@ def float64_magnitudes(fn, *args):
     derivative contracts hold a value finite by (tests/contract_support.py). A value any other operation
     makes is its own size, and is added at it where a sum's terms meet it (a bias added to a sum, a
     carry's start)."""
-    tree, values, sizes = _termed(fn, args, power=1)
+    tree, values, sizes = _termed(shared(fn), args, power=1)
     return tree.unflatten(values), tree.unflatten(sizes)
 
 

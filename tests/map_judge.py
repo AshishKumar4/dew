@@ -17,7 +17,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 import psutil
-from check1_wire import DRAWN_ON, DRAWS, LATER, POOL, RECORDS
+from check1_wire import DRAWS, LATER, POOL, RECORDS
+from remote_cache import HOST
 
 
 class PoolRefused(AssertionError):
@@ -103,7 +104,8 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     it, the plan's span its task draws (`task_start`, `task_stop`, DRAWS's), the seconds from the task's
     process's start to its units (`before`: its imports, collection, the site's setup and compiles) and those
     its units took (`draws`), so a run's map tasks say what each paid
-    before any draw (Main, 2026-11-02: the map task's fixed cost measured before it is cut), and the
+    before any draw (Main, 2026-11-02: the map task's fixed cost measured before it is cut), the CPU class
+    it ran on (`host`: the plan reports how much longer a slower class takes, `costs.slowest`), and the
     seconds of each named phase within its units' (`phases`, read once they are done): what a task pays
     once inside its draws, whatever it draws, which the plan counts with its setup (a check-1 site's
     `first` draw with the compiles within it, and its `weighing`; tools/armada/costs.py's `timed`). Each
@@ -129,12 +131,11 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     found = payload(start, stop)
     # Beside its own units, the plan's span its task draws (DRAWS), which a weighed check's units sit past.
     task_start, task_stop = (int(part) for part in span.split(":"))
-    # The CPU class its units were drawn on (DRAWN_ON, its task's), which its judge says of the draws it
-    # pooled (ci.py's `site_classes`): a check-1 verdict is its draws' class's, never its judge's own host's.
+    # The CPU class its units were drawn on (`host`), which its judge says of the draws it pooled (ci.py's
+    # `site_classes`): a check-1 verdict is its draws' class's, never its judge's own host's.
     seconds = {"site": site, "start": start, "stop": stop, "task_start": task_start, "task_stop": task_stop,
                "draws": time.perf_counter() - drawing, "before": began - psutil.Process().create_time(),
-               **({"cpu_class": os.environ[DRAWN_ON]} if os.environ.get(DRAWN_ON) else {}),
-               **(phases() if phases else {})}
+               "host": HOST.cpu_class(), **(phases() if phases else {})}
     path = Path(records) / f"{_file(site)}.{start}-{stop}.pkl"
     path.parent.mkdir(parents=True, exist_ok=True)
     _published(path.with_suffix(".seconds.json"), json.dumps(seconds).encode())
