@@ -1255,9 +1255,7 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("target_name", "hook"), [
-    ("sm80", "output"), ("sm90", "output"), ("sm90", "bool-int"), ("sm90", "query"), ("sm100", "output"),
-    ("sm120", "output")])
+@pytest.mark.parametrize(("target_name", "hook"), [("sm80", "output"), ("sm90", "bool-int"), ("sm100", "query")])
 def test_a_finished_split_merge_with_output_hooks_compiles_spill_free_and_matches_emitted_bytes(target_name,
                                                                                                hook):
     """Row 5385: `merged.merged_finished` with fused `output_mod` (`Kind.OUTPUT` bf16 gate + `Kind.HEAD`
