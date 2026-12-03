@@ -66,8 +66,8 @@ from checkpoint_cases import (
     FIXTURES,
     LENGTH,
     OWN,
-    PATHS,
     ROWS,
+    WITNESSED,
     code_path,
     loaded,
     reads,
@@ -122,18 +122,6 @@ def gradient(model, variables, tokens, cotangent, **apply) -> dict:
 
 dtypes = pytest.mark.parametrize("dtype", DTYPES)
 
-WITNESSES = ("diffusion-gemma-workflow", "mimo-v2-flash-tiny", "phi-tiny", "gpt-bigcode-tiny",
-             "gemma3-native-tiny", "deepseek-v3-tiny", "deepseek-v4-tiny", "mixtral-tiny", "qwen38-moe-tiny",
-             "kimi-linear-tiny", "nemotron-h-tiny", "qwen35-tiny", "lfm3-tiny", "gemma4-tiny-mm",
-             "gemma3n-vision-tiny", "modernbert-tiny", "llada2-tiny", "dory-tiny")
-"""The code paths the per-path reads are held on: the two whose reads went red (DiffusionGemma's workflow
-bundle, MiMo's decode), and one of each kind a path distinguishes: a biased head, multi-query attention, a
-local and global decoder, latent attention with routed experts, compressed attention, sparse experts (two
-routers), each linear mixer (Kimi's delta attention, Mamba 2, a gated delta net, short convolutions), a
-multimodal wrapper of each tower, a bidirectional encoder, a masked diffusion LM and a looped stack."""
-
-WITNESSED = [name for name in PATHS if name in WITNESSES]
-"""`WITNESSES` among the paths the checkpoints declare."""
 
 
 @attending("reference")
