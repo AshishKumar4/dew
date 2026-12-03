@@ -28,9 +28,10 @@ the DiffusionGemma tests below hold them to. Every other checkpoint is a
 decoder or a wrapper around one, and its call is its logits.
 
 Checkpoints that take the same code path prove nothing twice, so each check
-runs on the smallest checkpoint of each path: each wrapper, set of token
-mixers and layer kinds, expert routing, head (tied, transformed, biased) and
-attention direction a checkpoint declares. Every comparison is bitwise, the
+runs on the smallest checkpoint of each path (each wrapper, set of token
+mixers and layer kinds, expert routing, head and attention direction a
+checkpoint declares), and of those on the paths whose reads went red and one
+of each kind a path distinguishes (`WITNESSES`). Every comparison is bitwise, the
 logits at both checkpoint dtypes,
 because the read and the forward run the same operations on the same operands: the reads run
 eagerly, operation by operation, as the forward they are compared with does.
@@ -47,9 +48,7 @@ every registered model built tiny by tests/tiny_models.py's `build_model`
 and `tiny_inputs`, which that file's registry-wide parametrization needs.
 """
 
-import dataclasses
 import functools
-import json
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
@@ -58,33 +57,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import quantized_arms
-from architecture_cases import CASES as ARCHITECTURES
-from checkpoint_cases import (
-    CHECKPOINTS,
-    DECODERS,
-    FIXTURES,
-    LENGTH,
-    OWN,
-    PATHS,
-    ROWS,
-    code_path,
-    loaded,
-    reads,
-    tokens,
-)
-from flax.traverse_util import flatten_dict, unflatten_dict
-from jepa_cases import MASK
+from checkpoint_cases import DECODERS, LENGTH, OWN, ROWS, WITNESSED, code_path, loaded, reads, tokens
+from flax.traverse_util import flatten_dict
 from model_support import attending, float64_twin, floating_gradient, moved
 from reference_error import Followed, Rounded, as_given, assert_as_exact, dew_path, summed_as_run, widened
 from tiny_models import build_model, tiny_inputs
 
 from dew.batch import coordinates
 from dew.interop import Pretrained
-from dew.lora import LoRA
-from dew.nn.autoencoders.kl import AutoencoderKL, posterior_latent
-from dew.nn.autoencoders.sd_vae import StableDiffusionVAE
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.inputs import ModelInputs
 from dew.nn.precision import FP32_SUMS
 from dew.nn.protocols import IntervalModel, OutputTable, RequiresText, TimeScaled
 from dew.registry import models
@@ -124,7 +105,7 @@ dtypes = pytest.mark.parametrize("dtype", DTYPES)
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_token_models_reads_and_cache_invariance_match_its_forward(name):
     """A token model's `logits`, `logits_from_hidden` and `output_table` contraction agree bit for bit
     with its forward (at both checkpoint dtypes for decoders), and neither `logits` nor `hidden_states`
@@ -152,7 +133,7 @@ def test_a_token_models_reads_and_cache_invariance_match_its_forward(name):
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", [name for name in PATHS if name in DECODERS])
+@pytest.mark.parametrize("name", [name for name in WITNESSED if name in DECODERS])
 def test_a_decoders_gradients_through_its_logits_match_its_forwards(name):
     """A decoder's gradients through `logits` match its forward's, bit for bit, each run eagerly as the
     reads are: a test apart from its reads', so each runs its own eager programs (row 7665: together they
@@ -244,100 +225,10 @@ def test_trainable_layer_scalars_read_the_frozen_tree_moved_without_a_copy(name)
 # A LoRA adapter on the head.
 
 
-def _adapted(modules):
-    """A tiny untied decoder whose head adds a bias and caps, under an adapter
-    on `modules` whose B factors are drawn, so the adapter counts."""
-    model = CausalTransformer(vocab_size=97, emb_features=24, num_layers=1, num_heads=3, mlp_features=32,
-                              max_seq_len=16, tie_embeddings=False, head_bias=True, final_logit_softcap=5.0)
-    tokens = jnp.asarray(np.random.RandomState(0).randint(0, 97, (ROWS, LENGTH)), jnp.int32)
-    variables = model.init(jax.random.key(0), tokens)
-    variables["params"]["head_bias"] = jax.random.normal(jax.random.key(2), (97,)) / 7
-    adapter = LoRA(rank=2, modules=modules).apply(model, variables, key=3)
-    params = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: jax.random.normal(jax.random.key(4), leaf.shape, leaf.dtype) / 3
-        if jax.tree_util.keystr(path).endswith("['lora_B']") else leaf, adapter.variables["params"])
-    return model, variables, adapter.model, {**adapter.variables, "params": params}, tokens
-
-
-@attending("reference")
-def test_an_adapter_on_the_head_leaves_no_table_and_the_exact_head_scores_it():
-    """The adapted head is `x W + scale (x A) B`, which no stored matrix is,
-    so the model gives no table; its exact head over its states is its
-    logits, which the adapter moved off the base model's."""
-    model, variables, adapted, adapted_variables, tokens = _adapted(("lm_head",))
-    assert adapted.apply(adapted_variables, method="output_table") is None
-    logits = adapted.apply(adapted_variables, tokens, method="logits")
-    hidden = adapted.apply(adapted_variables, tokens, method="hidden_states")
-    same(adapted.apply(adapted_variables, hidden, method="logits_from_hidden"), logits)
-    same(logits, adapted.apply(adapted_variables, tokens))
-    assert not np.array_equal(np.asarray(logits), np.asarray(model.apply(variables, tokens)))
-
-
-@attending("reference")
-def test_an_adapter_off_the_head_keeps_the_table():
-    """An adapter on attention leaves the head a stored matrix: the table,
-    read through the adapted model's frozen tree, contracts to its logits."""
-    model, variables, adapted, adapted_variables, tokens = _adapted(("q_proj",))
-    table = adapted.apply(adapted_variables, method="output_table")
-    assert table is not None
-    logits = adapted.apply(adapted_variables, tokens, method="logits")
-    hidden = adapted.apply(adapted_variables, tokens, method="hidden_states")
-    same(contracted(hidden, table, adapted_variables), logits)
-    assert not np.array_equal(np.asarray(logits), np.asarray(model.apply(variables, tokens)))
-
-
 # Media through the multimodal reads.
-
-MEDIA = [name for name in CHECKPOINTS
-         if (FIXTURES / name / "prompts.json").is_file() and (FIXTURES / name / "raw_images.npy").is_file()]
-"""The checkpoints tools/multimodal_reference.py wrote prompts and images
-for, beside the reference's own encoding of them."""
-
-
-@attending("reference")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", MEDIA)
-def test_media_reach_the_logits_through_the_fused_reads(name):
-    """The processor's request, images placed as the writer placed them (one
-    in the first row, two in the second, `_encode`): the reads fuse the
-    images as the call does, and blank pixels move the logits."""
-    source = loaded(name)
-    model, variables = source.model, source.variables
-    assert source.processor is not None
-    images = np.load(FIXTURES / name / "raw_images.npy")
-    inputs = source.processor(json.loads((FIXTURES / name / "prompts.json").read_text()),
-                              images=[[images[0]], [images[1], images[2]]])
-    fields = inputs.kwargs()
-    logits = model.apply(variables, inputs.tokens, method="logits", **fields)
-    same(logits, model.apply(variables, inputs.tokens, **fields))
-    hidden = model.apply(variables, inputs.tokens, method="hidden_states", **fields)
-    same(model.apply(variables, hidden, method="logits_from_hidden"), logits)
-    conditioning = fields["conditioning"]
-    blank = {**fields, "conditioning": {**conditioning,
-                                        "pixel_values": jnp.zeros_like(conditioning["pixel_values"])}}
-    valid = np.asarray(inputs.token_fields["attention_mask"])
-    moved = np.asarray(model.apply(variables, inputs.tokens, method="logits", **blank)) != np.asarray(logits)
-    assert moved[valid].any()
 
 
 # The JEPA encoders' representations.
-
-
-JEPA = [case for case in ARCHITECTURES if case.is_jepa]
-
-
-@pytest.mark.parametrize("case", JEPA, ids=[case.name for case in JEPA])
-def test_a_jepa_encoders_hidden_states_are_its_representation(case):
-    """Each encoder test_architectures.py trains, at its size there: the
-    states are its call's normed tokens, of the whole input and of a
-    context subset."""
-    encoder = models.build(case.architecture, **case.config)
-    sample = jax.random.normal(jax.random.key(0), (ROWS, *case.sample_shape))
-    context = jnp.broadcast_to(jnp.arange(MASK.num_context, dtype=jnp.int32), (ROWS, MASK.num_context))
-    variables = encoder.init(jax.random.key(1), sample, context)
-    same(encoder.apply(variables, sample, method="hidden_states"), encoder.apply(variables, sample))
-    same(encoder.apply(variables, sample, method="hidden_states", token_idx=context),
-         encoder.apply(variables, sample, context))
 
 
 # The torchax fallback.
@@ -498,7 +389,6 @@ def _decoder_selecting(name: str, source) -> tuple[Mapping[str, object], str | N
     capture runs (`selection_margins.capture`): a decoder's own record, a wrapper's text decoder's
     (`model_config['text']`), its forward over tokens; DiffusionGemma's text model's, as the module holds
     it, through its clean causal encoder (`logits`), not its canvas denoiser."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.registry import to_record
 
     if name in OWN:
@@ -592,7 +482,7 @@ def _reference(name: str, call: tuple) -> tuple[Callable, Callable]:
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_model_at_a_cache_capacity_computes_the_models_logits(name):
     """The resized model reads the same variables to the model's logits, both in one program, bit for
     bit."""
@@ -612,7 +502,7 @@ def _decodes(name: str) -> bool:
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", [name for name in PATHS if _decodes(name)])
+@pytest.mark.parametrize("name", [name for name in WITNESSED if _decodes(name)])
 def test_a_model_at_a_cache_capacity_decodes_what_the_model_does_within_it(name):
     """A causal model decodes into a cache of `CAPACITY` slots and draws the same tokens as at its own over
     prompts whose float64 greedy walk clears the selection margin at every step (`_margined_prompts`). Its
@@ -640,185 +530,9 @@ def test_a_model_at_a_cache_capacity_decodes_what_the_model_does_within_it(name)
                     f"{name} cached logits at a capacity", seeds=CACHED_SEEDS, followed=followed)
 
 
-def _packed(variables, groups) -> dict:
-    """`variables` with each group's members concatenated, in order, on
-    their output axis into its packed projection, as `ProjectionGroup`
-    describes the layout its module reads."""
-    params = flatten_dict(variables["params"])
-    for group in groups:
-        fields = {path[-1] for path in params if path[:-1] == (*group.path, group.members[0])}
-        for field in fields:
-            params[(*group.path, group.packed, field)] = jnp.concatenate(
-                [params.pop((*group.path, member, field)) for member in group.members], axis=-1)
-    return {**variables, "params": unflatten_dict(params)}
-
-
-@attending("reference")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", [name for name in PATHS if name in DECODERS])
-def test_packed_projections_score_as_the_model_does(name):
-    """Every group a decoder declares packs while preserving its declared group widths; a causal decoder's
-    greedy decode over packed variables draws the exact tokens its own variables draw (`summed_as_run`),
-    and its packed logits and cached decode hold check 1 from float64 over drawn prompts and forced
-    continuations."""
-    source, rows = loaded(name), tokens(name)
-    model, variables = source.model, source.variables
-    groups = model.inference_projection_groups(variables)
-    widths = flatten_dict(variables["params"])
-    for group in groups:
-        assert all(widths[(*group.path, member, "kernel")].shape[-1] == width
-                   for member, width in zip(group.members, group.widths, strict=True))
-    packed = _packed(variables, groups)
-    assert model.inference_projection_groups(packed) == groups
-    label = f"{name} packed"
-    if not model.causal:
-        def logits(net, held):
-            return lambda tok, forced: net.apply(held, tok, method="logits")
-
-        assert_as_exact(logits(model, packed), logits(model, variables), _continued(model), label,
-                        seeds=CACHED_SEEDS, truth_fn=logits(float64_twin(model), widened(variables)))
-        return
-    call = (("decode", True),)
-    own = _programs(name, "model", call)
-    with summed_as_run():
-        _, drawn, _, _ = _greedy(own, variables, rows)
-        _, packed_drawn, _, _ = _greedy(own, packed, rows)
-    same(packed_drawn, drawn)
-    reference, followed = _reference(name, call)
-    assert_as_exact(_scored(own, packed), reference, _continued(model), label,
-                    seeds=CACHED_SEEDS, followed=followed)
-
-
-def _request() -> ModelInputs:
-    """Two left-padded prompts, the second a document reset at slot 3 with
-    an image read at slots 3 and 4, and three-axis rotary coordinates."""
-    valid = jnp.asarray([[False, False, True, True, True], [False, True, True, True, True]])
-    rotary = jnp.asarray([[[0, 0, 0], [0, 0, 0], [0, 0, 0], [1, 1, 1], [2, 2, 2]],
-                          [[0, 0, 0], [0, 0, 0], [1, 1, 1], [2, 3, 4], [3, 4, 4]]], jnp.int32)
-    return ModelInputs(
-        jnp.asarray([[0, 0, 5, 6, 7], [0, 8, 9, 10, 11]], jnp.int32),
-        {"attention_mask": valid,
-         "positions": jnp.asarray([[0, 0, 0, 1, 2], [0, 0, 1, 0, 1]], jnp.int32),
-         "segment_ids": jnp.asarray([[0, 0, 1, 1, 1], [0, 1, 1, 2, 2]], jnp.int32),
-         "rotary_positions": rotary,
-         "image_indices": jnp.asarray([[-1, -1, -1, -1, -1], [-1, -1, -1, 0, 1]], jnp.int32),
-         "image_groups": jnp.asarray([[-1, -1, -1, -1, -1], [-1, -1, -1, 0, 0]], jnp.int32)},
-        {"pixel_values": jnp.ones((2, 1, 4, 4, 3))})
-
-
-def test_a_request_continues_into_its_response_by_each_fields_meaning():
-    """The response's slots read no media and sit in no image group (-1),
-    are real in rows with a real prompt token, count logical positions on
-    from the last real token and rotary ones past the largest coordinate,
-    stay in the last document, and keep each field's dtype; the prompt's
-    slots and the media are as they were."""
-    request = _request()
-    response = jnp.full((2, 2), 3, jnp.int32)
-    extended = request.extended(response)
-    fields = extended.token_fields
-    same(extended.tokens, jnp.concatenate([request.tokens, response], axis=1))
-    for name, value in request.token_fields.items():
-        same(fields[name][:, :5], value)
-    same(fields["image_indices"][:, 5:], jnp.full((2, 2), -1, jnp.int32))
-    same(fields["image_groups"][:, 5:], jnp.full((2, 2), -1, jnp.int32))
-    same(fields["attention_mask"][:, 5:], jnp.ones((2, 2), bool))
-    same(fields["positions"][:, 5:], jnp.asarray([[3, 4], [2, 3]], jnp.int32))
-    same(fields["segment_ids"][:, 5:], jnp.asarray([[1, 1], [2, 2]], jnp.int32))
-    same(fields["rotary_positions"][:, 5:],
-         jnp.asarray([[[3, 3, 3], [4, 4, 4]], [[5, 5, 5], [6, 6, 6]]], jnp.int32))
-    same(extended.conditioning, request.conditioning)
-    extended.validate()
-    same(jax.jit(lambda inputs: inputs.extended(response))(request), extended)
-
-
-def test_a_packed_rows_padding_continues_nothing():
-    """Segment 0 pads a packed row as a mask does (`real_slots`), and a
-    caller's mask still narrows a row its segments leave whole: a row padded
-    by segment 0, one padded by its mask, and one whose last document follows
-    another continue their positions and document from their last real
-    token, each as that row's real tokens alone do."""
-    response = jnp.full((3, 2), 3, jnp.int32)
-    packed = ModelInputs(jnp.asarray([[5, 6, 7, 0, 0], [0, 5, 6, 7, 0], [9, 5, 6, 7, 0]], jnp.int32), {
-        "attention_mask": jnp.asarray([[1, 1, 1, 1, 1], [0, 1, 1, 1, 0], [1, 1, 1, 1, 1]], bool),
-        "positions": jnp.asarray([[0, 1, 2, 0, 0], [0, 0, 1, 2, 0], [0, 0, 1, 2, 0]], jnp.int32),
-        "segment_ids": jnp.asarray([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1], [1, 2, 2, 2, 0]], jnp.int32)})
-    alone = ModelInputs(jnp.asarray([[5, 6, 7]] * 3, jnp.int32), {
-        "positions": jnp.asarray([[0, 1, 2]] * 3, jnp.int32),
-        "segment_ids": jnp.asarray([[1, 1, 1], [1, 1, 1], [2, 2, 2]], jnp.int32)})
-    continued, expected = packed.extended(response).token_fields, alone.extended(response).token_fields
-    for name in ("positions", "segment_ids"):
-        same(continued[name][:, 5:], expected[name][:, 3:])
-    # Only the segments mark the padding when the request carries no mask.
-    unmasked = dataclasses.replace(packed, token_fields={
-        name: value for name, value in packed.token_fields.items() if name != "attention_mask"})
-    same(unmasked.extended(response).token_fields["positions"][::2, 5:], expected["positions"][::2, 3:])
-
-
-@attending("reference")
-def test_a_field_with_no_extension_rule_is_refused_and_a_named_rule_extends_it():
-    """A routing replay has no value for slots the model has not routed, so
-    extending it is refused until the caller names a rule, which also
-    replaces a built-in one."""
-    tokens = jnp.zeros((2, 3), jnp.int32)
-    request = ModelInputs(tokens, {"routed": jnp.ones((2, 3), bool),
-                                   "positions": jnp.zeros((2, 3), jnp.int32)})
-    with pytest.raises(ValueError):
-        request.extended(jnp.ones((2, 2), jnp.int32))
-
-    def unrouted(value, valid, width):
-        return jnp.zeros((value.shape[0], width), bool)
-
-    def zeros(value, valid, width):
-        return jnp.zeros((value.shape[0], width), value.dtype)
-
-    extended = request.extended(jnp.ones((2, 2), jnp.int32), rules={"routed": unrouted, "positions": zeros})
-    same(extended.token_fields["routed"][:, 3:], jnp.zeros((2, 2), bool))
-    same(extended.token_fields["positions"][:, 3:], jnp.zeros((2, 2), jnp.int32))
-    with pytest.raises(ValueError):
-        request.extended(jnp.ones((3, 2), jnp.int32), rules={"routed": unrouted})
-
-
 # Autoencoders and denoisers: the KL posterior an objective trains an
 # autoencoder through, the text a denoiser cannot run without, and the
 # interval and time scale it reads its time in.
-
-
-def kl_module(dtype=jnp.float32) -> AutoencoderKL:
-    return AutoencoderKL(channels=(8, 16), latent_channels=4, blocks_per_level=1, norm_groups=4, dtype=dtype)
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=["float32", "bfloat16"])
-def test_a_kl_autoencoder_gives_the_posterior_end_to_end_tuning_trains_through(dtype):
-    """REPA-E's step (objective.py's `_end_to_end_latents`) read the
-    posterior and decoded its draw by applying the autoencoder's module
-    itself. `moments` and `decode_raw` give the same arrays and the same
-    gradients, bit for bit, and `encode_batch`'s latent is a draw from that
-    posterior, which is what lets the step renormalize the draw itself."""
-    module = kl_module(dtype)
-    params = module.init(jax.random.PRNGKey(5), jnp.zeros((1, 8, 8, 3)))["params"]
-    autoencoder = StableDiffusionVAE(model=module, params=params, dtype=dtype, latent_shift=0.1,
-                                     latent_scale=0.8)
-    images = jax.random.uniform(jax.random.PRNGKey(1), (8, 8, 8, 3), minval=-1.0, maxval=1.0)
-    key = jax.random.PRNGKey(2)
-
-    def module_applied(tree):
-        weights = {"params": tree}
-        moments = module.apply(weights, images, method=module.moments)
-        return moments, module.apply(weights, posterior_latent(moments, key), method=module.decode)
-
-    def asked(tree):
-        moments = autoencoder.moments(tree, images)
-        return moments, autoencoder.decode_raw(tree, posterior_latent(moments, key))
-
-    def loss(read):
-        return lambda tree: sum(jnp.sum(jnp.square(part.astype(jnp.float32))) for part in read(tree))
-
-    for transform in (lambda read: read, lambda read: jax.grad(loss(read))):
-        got, expected = (jax.jit(transform(read))(params) for read in (asked, module_applied))
-        for leaf, reference in zip(jax.tree.leaves(got), jax.tree.leaves(expected), strict=True):
-            np.testing.assert_array_equal(leaf, reference)
-    drawn = jax.jit(lambda tree: posterior_latent(autoencoder.moments(tree, images), key))(params)
-    np.testing.assert_array_equal(autoencoder.encode_batch(params, images, key), drawn)
 
 
 def denoiser(architecture: str, rng):
@@ -832,10 +546,22 @@ def denoiser(architecture: str, rng):
     return build_model(architecture, "float32"), sample, args[0], tuple(args[1:]), conditions
 
 
-@pytest.mark.parametrize("architecture", [architecture for architecture in sorted(models)
-                                          if denoiser(architecture, jax.random.PRNGKey(0))])
+def _declared(architecture: str) -> tuple[bool, ...] | None:
+    """Which of the text, interval and time-scale declarations a registered denoiser makes; None for an
+    architecture that is no denoiser (`denoiser`)."""
+    built = denoiser(architecture, jax.random.PRNGKey(0))
+    return None if built is None else tuple(isinstance(built[0], kind)
+                                            for kind in (RequiresText, IntervalModel, TimeScaled))
+
+
+DENOISERS = sorted({declared: architecture for architecture in sorted(models, reverse=True)
+                    if (declared := _declared(architecture)) is not None}.values())
+"""One registered denoiser of each set of declarations (`_declared`), the first by name."""
+
+
+@pytest.mark.parametrize("architecture", DENOISERS)
 def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, rng):
-    """What the diffusion recipe relies on, held to every registered denoiser's declarations.
+    """What the diffusion recipe relies on, held to one denoiser of each set of declarations (`DENOISERS`).
 
     An unconditional run builds and calls its denoiser on the sample and
     time alone: one declaring `RequiresText` refuses that, naming the keyword

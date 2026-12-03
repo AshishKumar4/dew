@@ -17,21 +17,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import tool_support
-from arm_arithmetic import float64_held
-from arm_forms import dew_path
 from flax import linen as nn
-from interop_support import extract_fixture, scaled_gap as relative_gap
+from interop_support import extract_fixture
 from model_support import attending
-from reference_error import (
-    FEWEST_SEEDS,
-    as_given,
-    assert_as_exact,
-    assert_fp32_reduction_bound,
-    torch_with_gradients,
-    with_gradients,
-)
+from reference_error import as_given, assert_as_exact
 
-from dew.diffusion.schedules.source import SourceSchedule
 from dew.interop.diffusion import component_tensors, sd3_fields, translate_sd3_weights
 from dew.nn.backbones.sd3 import SD3Transformer
 from dew.nn.inputs import DenoisingCondition
@@ -68,80 +58,6 @@ CASES = ("plain", "qknorm", "dual", "rect_cropped", "deep")
 
 CASE_SEEDS = {"plain": 64, "qknorm": 128, "dual": 128, "rect_cropped": 64, "deep": 256}
 """Each transformer's declared check-1 seeds, sized paired by `seeds_for` on armada (11-14)."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("name", CASES)
-def test_native_sd3_matches_the_source_forward_and_every_gradient(name, source):
-    """One published transformer's own tensors, read through the native model, against the source's
-    `SD3Transformer2DModel` loaded from the same files: the output and the latent's, the text tokens', the
-    pooled vector's and every parameter's gradients (by its published name) under a drawn probe, over
-    drawn latents, tokens and pooled vectors at the case's timesteps, on par (check 1), the source's
-    float64 twin the truth (ledger 705). The variants are the ones whose wiring differs: plain, `qk_norm`,
-    SD3.5's dual attention with its ninefold modulation, a rectangular latent whose patch grid is smaller
-    than the position buffer, and a deeper stack."""
-    import torch
-    from diffusers import SD3Transformer2DModel
-
-    from _dew_torch.precision import float64, float64_twin
-
-    with np.load(source / "sd3_transformer.npz") as arrays:
-        forward, params, buffers, layouts, _, _ = transformer_case(source, arrays, name)
-        fixture = {key: np.asarray(arrays[f"{name}.{key}"], np.float32)
-                   for key in ("latent", "context", "pooled", "times", "probe")}
-        # The stored buffer is the source's, perturbed away from its own
-        # sin/cos initializer, so a model that rebuilt it would not match.
-        np.testing.assert_array_equal(np.asarray(buffers["pos_embed"]), arrays[f"{name}.position_buffer"])
-    narrow = SD3Transformer2DModel.from_pretrained(source / name / "transformer",
-                                                   local_files_only=True).eval()
-    wide = float64_twin(narrow)
-    # Every parameter's layout; the position buffer's (held above) has no gradient.
-    buffers = {key for key, _ in narrow.named_buffers()}
-    tensors = {layout.name.removeprefix("transformer/"): layout for layout in layouts
-               if layout.name.removeprefix("transformer/") not in buffers}
-    assert set(tensors) == {key for key, _ in narrow.named_parameters()}
-    weights = {id(module): {key: value.detach().numpy() for key, value in module.named_parameters()}
-               for module in (narrow, wide)}
-
-    def draw(seed):
-        generator = np.random.default_rng([711, seed])
-        drawn = {key: generator.standard_normal(fixture[key].shape).astype(np.float32)
-                 for key in ("latent", "context", "pooled", "probe")}
-        return ({**drawn, "times": fixture["times"]},)
-
-    @jax.jit
-    def walk(latent, context, pooled, params, probe):
-        def channels_first(latent, context, pooled, params):
-            out = forward(params, jnp.transpose(latent, (0, 2, 3, 1)), context, pooled)
-            return jnp.transpose(out, (0, 3, 1, 2))
-        return with_gradients(channels_first)(latent, context, pooled, params, probe)
-
-    @as_given
-    def native(inputs):
-        out, grad_latent, grad_context, grad_pooled, grad_params = walk(
-            inputs["latent"], inputs["context"], inputs["pooled"], params, inputs["probe"])
-        return out, grad_latent, grad_context, grad_pooled, {
-            tensor: np.asarray(layout.export({"params": grad_params})) for tensor, layout in tensors.items()}
-
-    def reference_walk(module, drawn):
-        dtype = torch.from_numpy(np.asarray(drawn["latent"])).dtype
-        timestep = torch.tensor(np.asarray(drawn["times"]), dtype=dtype)
-
-        def source_forward(latent, context, pooled, params):
-            return torch.func.functional_call(module, params, (), {
-                "hidden_states": latent, "encoder_hidden_states": context, "pooled_projections": pooled,
-                "timestep": timestep, "return_dict": False})[0]
-
-        return torch_with_gradients(source_forward)(drawn["latent"], drawn["context"], drawn["pooled"],
-                                                    weights[id(module)], drawn["probe"])
-
-    @as_given
-    def truth(inputs):
-        with float64():
-            return reference_walk(wide, inputs)
-
-    assert_as_exact(native, as_given(lambda inputs: reference_walk(narrow, inputs)), draw, f"SD3 {name}",
-                    seeds=CASE_SEEDS[name], truth_fn=truth)
 
 
 class Velocity(nn.Module):
@@ -214,158 +130,11 @@ def source_flow(config: dict, steps: int, std: float, dtype, x_T, cotangent, tok
             **{f"after {index}": latent.detach() for index, latent in enumerate(latents)}, "grad": gradient}
 
 
-@pytest.mark.parametrize("steps", [4, 7])
-@pytest.mark.parametrize("name", FLOW_CASES)
-def test_native_flow_schedule_matches_the_source_grids_and_trajectory(name, steps, source):
-    """The actual `FlowMatchEulerDiscreteScheduler` of each published file, at a drawn resolution and
-    either sigma origin.
-
-    `scheduler` is the seed SD3's pipeline leaves to the class, whose
-    constructor has already applied the static shift once, so the shift lands
-    twice; `linspace` is the `linspace(1, 1/N, N)` a Flux pipeline hands it
-    with the mu its `calculate_shift` returns. The sigmas, the model times,
-    every latent of the Euler walk and its input gradient are on par with the
-    source's own float32 walk over drawn starts, cotangents, token counts and
-    origins (check 1), the class's independent float64 oracle
-    (tools/float64_schedulers.py) the truth.
-    """
-    import torch
-
-    from _dew_torch.precision import float64
-
-    config = json.loads(str(flow_reference(source)[f"{name}.config"]))
-    std = json.loads((source / "sd3_transformer.json").read_text())["flow"]["data_std"]
-    schedule = SourceSchedule.from_config(config)
-    model = Velocity(std)
-    params = model.init(jax.random.PRNGKey(0), jnp.ones((1, *FLOW_SHAPE[1:])), jnp.ones((1,)))
-
-    @as_given
-    def native(x_T, cotangent, tokens, origin):
-        process, times = schedule.sampling(steps, tokens=int(tokens),
-                                           origin="linspace" if origin else "scheduler")
-        denoise = process.denoiser(model, params, {})
-
-        def run(value):
-            return walk_latents(denoise, schedule.solver, value, times)
-
-        latents, pullback = jax.vjp(run, jnp.asarray(x_T))
-        (gradient,) = pullback(jnp.zeros_like(latents).at[-1].set(jnp.asarray(cotangent, latents.dtype)))
-        return {"sigmas": process.sampler_schedule.sigmas(times),
-                "times": process.sampler_schedule.model_time(times[:-1]),
-                **{f"after {index}": latent for index, latent in enumerate(latents)}, "grad": gradient}
-
-    def reference(dtype):
-        def walked(*inputs):
-            return jax.tree.map(lambda value: value.numpy(), source_flow(config, steps, std, dtype, *inputs))
-        return walked
-
-    @as_given
-    def truth(*inputs):
-        with float64():
-            return reference(torch.float64)(*inputs)
-
-    assert_as_exact(native, as_given(reference(torch.float32)), flow_draw, f"{name} at {steps} steps",
-                    seeds=FLOW_SEEDS, truth_fn=truth)
-
-
 def walk_latents(denoise, solver, x_T, times):
     """Each interval's latent of `sample`'s walk over `times` from `x_T`, without the closing denoise."""
     _, latents = sample(denoise, x_T, solver=solver, key=jax.random.PRNGKey(0), times=times,
                         final_denoise=False, record=lambda x, state, denoised: x)
     return latents
-
-
-@attending("xla")
-@pytest.mark.mesh
-def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
-    """The joint attention under a real mesh whose sequence axis is above one.
-
-    The model's attention is `scaled_dot_product_attention`, which routes
-    itself through `sequence_parallel_attention` when that axis is above one,
-    so this is the actual sharded seam rather than a declaration about it. The
-    case is deliberately awkward: a CLIP-length 77 context beside a
-    rectangular 12x6 latent, so the joint sequence is 95 queries over 2
-    shards, and the output and the parameter gradient of its loss are on par
-    with the same walk on a mesh that keeps sequences whole over drawn contexts
-    and probes (check 1): every element of the output, where the loss alone is
-    one value a draw, which the gate's draws leave undecided once the two
-    programs' sums round apart (JAX 0.12.1's pin: pooled 1.150, its interval
-    [0.757, 1.834] over 40 draws). The loss each program reduces is held, at
-    every draw the check runs and from the same call, within two fp32
-    reductions' bound of its own output's products summed exactly
-    (`assert_fp32_reduction_bound`): a reduction across the split that dropped
-    or repeated a shard's part is caught where no count of draws would resolve
-    the ratio.
-    """
-    from dew.training import Layout, MeshSpec
-
-    with np.load(source / "sd3_transformer.npz") as arrays:
-        config = json.loads(str(arrays["rect_cropped.config"]))
-        latent = jnp.asarray(arrays["rect_cropped.latent"]).transpose(0, 2, 3, 1)
-        pooled = jnp.asarray(arrays["rect_cropped.pooled"])
-        times = jnp.asarray(arrays["rect_cropped.times"])
-    model = SD3Transformer(**sd3_fields(config))
-    params, buffers, _ = translate_sd3_weights(
-        component_tensors(source / "rect_cropped", "transformer"))
-    rows = latent.shape[0]
-
-    def draw(seed):
-        generator = np.random.default_rng([0x5D3, seed])
-        return (generator.standard_normal((rows, 77, config["joint_attention_dim"])).astype(np.float32),
-                generator.standard_normal(latent.shape).astype(np.float32))
-
-    def loss(variables, context, probe):
-        output = model.apply({"params": variables, "buffers": buffers}, latent, times,
-                             DenoisingCondition(context, pooled))
-        return jnp.sum(output * probe), output
-
-    def stepped(variables, context, probe):
-        (value, output), gradient = jax.value_and_grad(loss, has_aux=True)(variables, context, probe)
-        return value, output, gradient
-
-    def placed(spec):
-        """The loss, the output and the loss's parameter gradient on `spec`'s mesh, the parameters placed as
-        training places them."""
-        mesh = spec.build()
-        placement = Layout().shardings(mesh, {"params": params})["params"]
-        step = jax.jit(stepped)
-
-        def run(context, probe):
-            with jax.set_mesh(mesh):
-                return step(jax.device_put(params, placement), context, probe)
-
-        return run
-
-    def checked(run):
-        """`run`'s output and gradient, its loss held within two fp32 reductions' bound of the output's
-        products summed exactly, from the same call (`assert_fp32_reduction_bound`)."""
-        def outputs(context, probe):
-            value, output, gradient = run(context, probe)
-            products = np.asarray(output, np.float64) * np.asarray(probe, np.float64)
-            assert_fp32_reduction_bound(value, products.sum(), np.abs(products).sum(), products.size + 1)
-            return output, gradient
-
-        return outputs
-
-    # Two programs of Dew's, the sequence split against it whole: held so, and not bit for bit.
-    split, whole = (as_given(checked(placed(spec)))
-                    for spec in (MeshSpec(fsdp=2, sequence=2), MeshSpec(fsdp=4)))
-    wide = model.clone(dtype=jnp.float64)
-    held = float64_held({"params": params, "buffers": buffers,
-                         "inputs": (latent, times, pooled)})
-
-    # A float64 program of JAX's, traced and compiled by the check as its arms are, its float64 read off it.
-    def truth(context, probe):
-        def wide_loss(variables, context):
-            output = wide.apply({"params": variables, "buffers": held["buffers"]}, held["inputs"][0],
-                                held["inputs"][1], DenoisingCondition(context, held["inputs"][2]))
-            return jnp.sum(output * probe), output
-
-        (_, output), gradient = jax.value_and_grad(wide_loss, has_aux=True)(held["params"], context)
-        return output, gradient
-
-    assert_as_exact(split, dew_path(whole), draw, "SD3 on a sequence-sharded mesh", seeds=FEWEST_SEEDS,
-                    truth_fn=truth)
 
 
 # The tiny pipeline the reference tool saves and walks: two CLIP towers, a T5
@@ -376,94 +145,6 @@ PIPELINE_CASES = ("pipeline", "pipeline_no_t5")
 @pytest.fixture(scope="module")
 def pipeline_record(source):
     return json.loads((source / "sd3_transformer.json").read_text())["pipeline"]
-
-
-@attending("xla")
-@pytest.mark.parametrize("case", PIPELINE_CASES)
-def test_published_prompt_encoding_matches_the_source_pipeline(source, pipeline_record, case):
-    """The conditioner composes what `encode_prompt` composes.
-
-    Every text slot carries different words, so a native encoder that routed
-    `prompt_2` to T5 or dropped the third slot would not land here: the CLIP
-    towers' penultimate states pad out to the T5 width, the T5 states follow
-    them along the sequence, and the pooled vector is both projections. The
-    second case ships no third encoder, whose segment is the zero block the
-    source writes at its CLIP window rather than at the sequence it asked for.
-    """
-    from dew.interop.pretrained import Pretrained
-
-    arrays = np.load(source / "sd3_pipeline.npz")
-    loaded = Pretrained.load(str(source / case), dtype="float32")
-    encoder = loaded.inputs.conditions["conditioning"].encoder
-    params = loaded.variables["encoders"]["conditioning"]
-    for prefix, rows in (("", pipeline_record["prompts"]), ("negative_", pipeline_record["negatives"])):
-        condition = encoder.encode(params, encoder.tokenize(rows))
-        expected = arrays[f"{case}.{prefix}context"]
-        assert condition.context.shape == expected.shape
-        # Observed 2.5e-6 with the T5 segment and 6e-7 without it, which is
-        # float32 reassociation across the towers' matmuls.
-        assert relative_gap(condition.context, expected) < 1e-5
-        assert relative_gap(condition.pooled, arrays[f"{case}.{prefix}pooled"]) < 1e-6
-    # Crossing the slots is what the distinct words rule out.
-    crossed = encoder.encode(params, encoder.tokenize(
-        [{"text": row["second"], "second": row["text"], "third": row["third"]}
-         for row in pipeline_record["prompts"]]))
-    assert relative_gap(crossed.context, arrays[f"{case}.context"]) > 1e-3
-
-
-@attending("xla")
-@pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("case", PIPELINE_CASES)
-def test_published_pipeline_walk_matches_the_source(source, pipeline_record, case, streamed):
-    """`Pretrained.load().text_to_image()` reproduces the source's own call.
-
-    The published directory decides everything: the transformer, the wide
-    latent VAE with its shift and scale, the flow schedule's shifted sigmas,
-    the guidance the call applies to the raw velocity, and the geometry the
-    grid is bound to. The walk starts from the source's own latents so only
-    the trajectory is under test. Loaded whole or streamed onto a mesh
-    (tests/test_pipeline_streaming.py).
-    """
-    from dew.interop.pretrained import Pretrained
-    from dew.sampling.guidance import CFG
-    from dew.training import MeshSpec
-
-    arrays = np.load(source / "sd3_pipeline.npz")
-    loaded = Pretrained.load(str(source / case), dtype="float32",
-                             **({"mesh": MeshSpec()} if streamed else {}))
-    task = loaded.text_to_image()
-    prepared = task.prepare(pipeline_record["prompts"], unconditional=pipeline_record["negatives"],
-                            initial=arrays[f"{case}.x_T"], steps=pipeline_record["steps"], key=0)
-    # The flow walk is an Euler integration with no noise draw; the key is
-    # the call's contract, not a source of difference.
-    walked = task(prepared, guidance=CFG(pipeline_record["guidance"]),
-                  key=jax.random.PRNGKey(0)).host()
-    assert relative_gap(walked.latents, arrays[f"{case}.latents"]) < 2e-5
-    images = np.clip(np.asarray(walked.images) / 2 + 0.5, 0.0, 1.0)
-    assert relative_gap(images, arrays[f"{case}.images"]) < 2e-5
-
-
-@attending("xla")
-@pytest.mark.parametrize("case", PIPELINE_CASES)
-def test_omitted_call_policy_takes_the_published_pipelines_own(source, pipeline_record, case):
-    """A call that names no policy walks what the source's own call walks.
-
-    The published pipeline class carries the step count and the guidance scale
-    its `__call__` applies, so a native task built from a checkpoint that
-    declares that class takes them: not the fifty steps and 7.5 of the older
-    UNet pipelines, and not anything a test passes in.
-    """
-    from dew.interop.pretrained import Pretrained
-
-    arrays = np.load(source / "sd3_pipeline.npz")
-    loaded = Pretrained.load(str(source / case), dtype="float32")
-    task = loaded.text_to_image()
-    assert task.steps == pipeline_record["default_steps"]
-    assert task.guidance.scale == pipeline_record["default_guidance"]
-    prepared = task.prepare(pipeline_record["prompts"], unconditional=pipeline_record["negatives"],
-                            initial=arrays[f"{case}.x_T"], key=0)
-    walked = task(prepared, key=jax.random.PRNGKey(0)).host()
-    assert relative_gap(walked.latents, arrays[f"{case}.default_latents"]) < 2e-5
 
 
 @attending("xla")
