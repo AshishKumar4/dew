@@ -56,7 +56,7 @@ def test_metadata_inspection_and_restore_share_the_committed_snapshot(tmp_path, 
     checkpoints.save(3, first, None)
     checkpoints.wait()
     stored = checkpoints.stored()
-    placement = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    placement = jax.sharding.make_single_device_sharding(jax.devices()[0])
     template = {"variables": jax.tree.map(
         lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placement), stored["variables"])}
 

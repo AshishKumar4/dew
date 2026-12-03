@@ -219,7 +219,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Consumer live set (`resources.tile_registers`) beside max non-overlapping phase (staged/prologue/
         # merge/epilogue); compile gate tests actual launch/residency caps (`report.compiled`).
         from .templates import across, resources, stores, swizzling
-        from .templates.gemm import pricing
+        from .templates.gemm import pricing, quantized
+        from .templates.gemm.hooks import column_local
 
         dtype = ba.arguments['tokens'].dtype
         family = pricing.family_of(config, dtype, target)
@@ -252,14 +253,37 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             staged = max(0, words - family.scalar_registers()) + rewritten
         prologue = self._prologue_registers(ba, config, target)
         prologue += rewritten if prologue else 0
+        if (prologue and config.warpgroups == 1 and self.STAGED_ROWS and not family.operands_in_registers
+                and not family.rewrites_in_persist and not self.unstaged(ba)):
+            # One consumer prepares each step whole (`mosaic_gpu._staged_halves`): beside its rewrite it
+            # zeroes the neighbouring groups' rows of the cotangent's every atom, no other consumer to meet
+            # halfway (`_zero_neighbours_of`'s aligned skip), the cotangent stage held with the prologue's.
+            # Under JAX 0.12.1.post4 an H100's gated kernel gradient at 64 x 256 so spilled 40 bytes at its
+            # 248 registers (its model 226), where 64 x 128 one consumer, the unhooked 64 x 256 and two
+            # consumers' 128 x 256 (each the same share of rows) compiled spill-free (row 14297,
+            # probe/gemm-pin4e).
+            cotangent = jnp.dtype(ba.arguments['cotangent'].dtype).itemsize
+            prologue += -(-config.block_k * config.block_n * cotangent // (4 * resources.THREADS))
         merged = min(accumulator, across.MERGED_REGISTERS) if merging else 0
         rewrite_role = self._prologue_rewritten(ba, family)
         phases = [staged, 0 if rewrite_role else prologue, merged,
                   self._epilogue_registers(ba, config, stored, target)]
         rewrite_need = family.scalar_registers() + prologue if rewrite_role else 0
-        held_second = -(-config.share * family.chunk_columns(config.block_n) // resources.THREADS)
-        second = held_second if ba.arguments.get('paired') is not None else 0
-        plain += second
+        hooks = ba.arguments['hooks']
+        # The columns its epilogue reads out at once (`pricing.read_out_columns`, its kernel's `read_out`).
+        read = pricing.read_out_columns(family, columns, config.staging,
+                                        quantized.forms_of(hooks.out_forms, stored),
+                                        local=hooks.epilogue is not None and column_local(hooks.after()))
+        held_second = -(-config.share * min(family.chunk_columns(config.block_n), read) // resources.THREADS)
+        paired = ba.arguments.get('paired') is not None
+        second = held_second if paired else 0
+        # A paired hook read out of tensor memory a chunk at a time (`Tcgen05Issuer.chunks`) runs on one chunk
+        # of both accumulators while the next chunk's are loaded: under JAX 0.12.1.post4's ptxas an sm100
+        # SwiGLU pair at 128 x 128 (two chunks of 64) spilled 28 bytes at its 248 registers, its model 176,
+        # where one chunk (128 x 64), the unhooked pair at two and the pair read out 32 columns at a time
+        # (`pricing.hook_staging`) compiled spill-free (pin4e, pin5).
+        loading = 2 * held_second if paired and hooks.epilogue is not None and read < columns else 0
+        plain += second + loading
         if ba.arguments.get('exact_sums') and family.sums_in_persist:
             chunk = -(-config.share * family.chunk_columns(columns) // resources.THREADS)
             return max(2 * chunk + resources.CONTROL_REGISTERS, plain + max(phases), rewrite_need)
@@ -424,18 +448,39 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         `derivation.derived` reads them."""
 
     def derived(self, ba, target) -> tiling.Tiles | None:
-        from .templates.gemm import producers, quantized
+        from .templates.gemm import producers
         tile = self._tile(ba, target)
         if tile is None:
             return None
-        if (forms := ba.arguments['hooks'].out_forms):
-            # Outputs a form reduces staged a block a chunk (`quantized.formed`), the tile taken so where it
-            # holds them (`candidate`'s `quantized.forms_refusal`: a transposed one a dense call's).
-            tile = quantized.formed(tile, forms)
-            if not self._admits(ba, tile, target):
+        if (staged := self._staged(ba, tile, target)) != tile:
+            # Its outputs staged as its epilogue reads them out (`_staged`), the tile taken so where it holds
+            # them (`candidate`'s `quantized.forms_refusal`: a transposed output a dense call's) and its
+            # hooks' geometry (`dense_hook_geometry`).
+            if not self._admits(ba, staged, target):
                 return None
+            tile = staged
         with generation.as_target(target):
             return producers.settled(self, ba, tile, target)
+
+    def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
+        """`tile` staging its outputs as its epilogue reads them out: a column-local hook
+        (`hooks.ColumnLocal`) reading tensor memory a narrower chunk of each tile it holds
+        (`pricing.hook_staging`: its accumulators and its side tiles of the tile's shape), where the call
+        takes the tile so (`candidate`: a grouped call's rows stored from its group's first take whole
+        128-byte rows, row 14182); then outputs a form reduces a block a chunk (`quantized.formed`)."""
+        from .templates.axes import held as held_axes
+        from .templates.gemm import pricing, quantized
+        from .templates.gemm.hooks import column_local
+
+        hooks = ba.arguments['hooks']
+        if hooks.epilogue is not None and column_local(hooks.epilogue):
+            held = hooks.accumulators + sum(len(held_axes(axes)) > 1 for axes in hooks.epilogue_axes)
+            family = pricing.family_of(tile, ba.arguments['tokens'].dtype, target)
+            forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
+            if ((staging := pricing.hook_staging(tile, family, held, forms)) is not None
+                    and self.candidate(ba, narrowed := dataclasses.replace(tile, staging=staging), target)):
+                tile = narrowed
+        return quantized.formed(tile, hooks.out_forms)
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
         return self._derived(ba, target)
@@ -523,7 +568,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def completed(self, ba, config):
         from .templates.gemm import producers
-        return producers.started(self, ba, config) if isinstance(config, tiling.Tiles) else config
+        if not isinstance(config, tiling.Tiles):
+            return config
+        # A tile stating no staging takes its derived tile's (`_staged`), judged on the call as the launch
+        # runs it at that tile (`_ran`, as its legality judges it).
+        if config.staging is None:
+            target = self.launch_target()
+            config = self._staged(self._ran(ba, config, target)[0], config, target)
+        return producers.started(self, ba, config)
 
     def rungs(self, ba, config):
         from .templates.gemm import producers
@@ -563,16 +615,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tiles (`_aligned` given no tile): the tile a launch runs whether its depth and width are padded or
         run partial (`_partial_axes`); its tiles priced by `operands` where given (a swapped binding's by
         the call's own swapped walk: `MosaicGmm._tile`), else `ba`'s (`_priced_operands`)."""
-        from .templates.gemm import derivation, hooks, quantized
+        from .templates.gemm import derivation, hooks
 
         candidate = self._admits if candidate is None else candidate
         # A compile's refusals are the call's own (`report.refuse_launch` of its bound arguments), read so
         # beside the padded call's sizing and legality (row 12972: a gathered depth of 511, padded to 512).
         call, ba = ba, self._aligned(ba, target, config=None)
         rows, depth, width = self._generated_extents(ba)
-        # A call storing an output a form reduces stages each output a block of the form's at a time
-        # (`quantized.formed`), each tile planned and taken so.
-        formed = functools.partial(quantized.formed, out_forms=ba.arguments['hooks'].out_forms)
+        # Each tile planned and taken staging its outputs as its epilogue reads them out (`_staged`).
+        formed = functools.partial(self._staged, ba, target=target)
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
         # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken.
         for tried in (tried for layouts in self._groups(ba, target)

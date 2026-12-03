@@ -25,7 +25,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, NamedTuple, Self
+from typing import Any, Self
 
 import jax
 from jax import lax, numpy as jnp
@@ -58,7 +58,7 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
-from dew.nn.kernels.templates.rings import CLUSTER, Ref, Turn, besides, drain, loaded_once, released_once
+from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, released_once
 from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
@@ -225,127 +225,6 @@ def per_role(index: int | jax.Array, roles: int, run: Callable[[int, int | jax.A
         pl.when(index == role)(functools.partial(built, role))
 
 
-def rotated(turned: Callable, lo, hi, first, stages: int) -> tuple:
-    """Steps `lo` to `hi` of a ring of `stages` slots (its counters from `first`) as a loop takes them,
-    `(run, start, stop)`: a rotation of the ring a trip, `run(rotation, *state) -> state` its `stages`
-    steps unrolled, each at its slot, a constant, and the trip's one parity (`Turn`), so no step forms a
-    slot's address or tests a barrier's phase. `turned(index, turn, *state) -> state` takes each step the
-    range holds: a trip's steps outside it (its first and last trips', where the range is not whole
-    rotations) are another walk's turns, which it skips (`taken`). It serves where no warpgroup accumulator
-    is carried (`rotations`: a Blackwell product warp's loop); a walk that carries one takes `stepping`, whose
-    loops leave no cond between its products, which ptxas serializes them for."""
-    def run(rotation, *state):
-        for slot in range(stages):
-            counter = rotation * stages + slot
-            index = counter + first
-            step = functools.partial(turned, index, Turn(counter, slot, rotation))
-            state = taken((index >= lo) & (index < hi), step, *state)
-        return state
-
-    return run, (lo - first) // stages, (hi - first + stages - 1) // stages
-
-
-class Loop(NamedTuple):
-    """A loop a walk runs in turn (`Family.accumulated`): `step(index, carry, accumulators)` from `lo` to
-    `hi`, then, where given, `finish(carry, accumulators) -> (carry, accumulators)` (a deferred walk's
-    drain) and `then()` inside the walk's scope (a segment's products done and slots given back,
-    `ring_family.RingFamily._walked`)."""
-
-    step: Callable
-    lo: Any
-    hi: Any
-    then: Callable[[], None] | None = None
-    finish: Callable | None = None
-
-
-def looped[C](segments, start: C, accumulators: tuple) -> C:
-    """A walk's `segments` (`Loop`s) in turn over `accumulators` its issuer holds out of the loops' carries
-    (wgmma's scoped refs, tcgen05's tensor memory), each loop carrying `start` alone, then its `then()`
-    (`Issuer.accumulated`). Returns the carry."""
-    carry = start
-    for loop in segments:
-        def stepped(index, carry, step=loop.step):
-            return step(index, carry, accumulators)[0]
-
-        carry = lax.fori_loop(loop.lo, loop.hi, stepped, carry)
-        if loop.finish is not None:
-            carry = loop.finish(carry, accumulators)[0]  # its accumulators refs, issued into in place
-        if loop.then is not None:
-            loop.then()
-    return carry
-
-
-def stepping(turned: Callable, lo, hi, first, stages: int, *, unrolled: bool) -> tuple[Loop, ...]:
-    """Steps `lo` to `hi` of a ring of `stages` slots (its counters from `first`) as the loops a walk runs in
-    turn (`Loop`); `turned(index, turn, *state, before=0) -> state` takes each step at
-    its `Turn`, `before` the steps of its trip's, in its range, known to precede it. A loop of a step a trip,
-    its slot traced (`Turn.of`); or, `unrolled`, of a rotation of the ring a trip, its `stages` steps each at
-    its slot, a constant, and the trip's one parity, so no step of it forms a slot's address by arithmetic
-    or tests a barrier's phase (an H100's 128 x 256 GEMM mainloop took 15.5 instructions an HGMMA with a slot
-    formed each step, against CUTLASS's 13.5 and this form's 10.4, K40's SASS), the fewer than `stages`
-    steps before the range's whole rotations and after them one a trip. No step of a rotation is skipped by a
-    guard (`taken`): a cond between a warpgroup's products is one ptxas serializes them for (note C7514: a
-    wait after each HGMMA, 16 for 16, where the unguarded walk waits once a step, a dense 128 x 256 GEMM's
-    mainloop, whose 10.7 instructions an HGMMA were so a serialized loop's).
-
-    Unrolled only where a step is small beside its waits (a GEMM's: its products), as the copies multiply a
-    step's code: an attention or recurrence step's `stages` of them spilled 20 to 210 bytes with every slot
-    opaque (`opaque`), and 60 to 540 without, where a step a trip spilled none (K40-RING2)."""
-    def single(index, *state):
-        return turned(index, Turn.of(index - first, stages), *state)
-
-    if not unrolled:
-        return (Loop(single, lo, hi),)
-
-    def whole(rotation, *state):
-        for slot in range(stages):
-            counter = rotation * stages + slot
-            state = turned(counter + first, Turn(counter, slot, rotation), *state, before=slot)
-        return state
-
-    # The first rotation's start at or after `lo` and the last's end at or before `hi`, the first not past
-    # `hi` and the last not before the first (a range inside one rotation takes its steps one at a time).
-    begin = jnp.minimum(lo + (first - lo) % stages, hi)
-    end = jnp.maximum(hi - (hi - first) % stages, begin)
-    return (Loop(single, lo, begin), Loop(whole, (begin - first) // stages, (end - first) // stages),
-            Loop(single, end, hi))
-
-
-def rotations(lo, hi, first, stages: int, step: Callable[[jax.Array, "Turn"], None]) -> None:
-    """`step(index, turn)` for each step `lo` to `hi` of a ring of `stages` slots (counters from `first`),
-    a rotation of the ring a trip (`rotated`): a loop that carries nothing (a Blackwell product warp's)."""
-    def turned(index, turn):
-        step(index, turn)
-        return ()
-
-    run, start, stop = rotated(turned, lo, hi, first, stages)
-
-    @pl.loop(start, stop)
-    def _(rotation):
-        run(rotation)
-
-
-def taken(active, step: Callable, *state):
-    """`step(*state)` where `active`, `state` as it is otherwise (`lax.cond`): its arrays carried through the
-    branch, its refs (a warpgroup accumulator's) read where they are; `step` returns `state`'s structure,
-    its refs the same."""
-    leaves, tree = jax.tree.flatten(state)
-    refs = [isinstance(leaf, state_types.TransformedRef)
-            or isinstance(jax.typeof(leaf), state_types.AbstractRef) for leaf in leaves]
-
-    def rebuilt(values):
-        values = iter(values)
-        return jax.tree.unflatten(tree, [leaf if ref else next(values)
-                                         for leaf, ref in zip(leaves, refs, strict=True)])
-
-    def stepped(*values):
-        stepped = jax.tree.leaves(step(*rebuilt(values)))
-        return [leaf for leaf, ref in zip(stepped, refs, strict=True) if not ref]
-
-    carried = [leaf for leaf, ref in zip(leaves, refs, strict=True) if not ref]
-    return rebuilt(lax.cond(active, stepped, lambda *values: list(values), *carried))
-
-
 ACCUMULATOR_COLUMNS = 8
 """The columns an MMA accumulator's register fragment holds together (mma.sync's n8, a warpgroup MMA's
 8-column tiles): a slice of the accumulator takes whole fragments (`Issuer.sliced_columns`), so an fp32
@@ -482,6 +361,13 @@ class WarpgroupBarrier:
     def __call__(self, ctx) -> None:
         del ctx
         mgpu_utils.warpgroup_barrier(collective=True)
+
+
+READ = plgpu.RefType(write=False)
+"""An inline body's (`plgpu.inline_mgpu`'s) argument type for a ref it reads alone: the one every launch's
+lane-level code takes a launch's input by (its tokens, a gather's or a scatter's table, a merge's partials),
+which JAX 0.12.1's kernel effects refuse a body may write unless the launch aliases it, where a `RefType`
+states a write by default (`pallas.mpmd`'s check of a written input)."""
 
 
 def synced(interpret: bool) -> None:
@@ -1223,6 +1109,14 @@ class Issuer[Accumulator](abc.ABC):
         """The columns of a tile's accumulator an epilogue's hook takes at once (`chunks`' `columns`, the
         hook's temporaries one chunk's, as `pricing.epilogue_registers` counts them): its read-out chunk
         (`chunk_columns`) where the issuer reads out no fewer."""
+        return self.chunk_columns(columns)
+
+    def shared_chunk(self, columns: int, held: int) -> int:
+        """The columns of a `columns`-wide tile's accumulators a consumer reads out at once where a hook
+        holds `held` fp32 tiles of each chunk beside each other (its accumulators and its side tiles of the
+        tile's shape, `gemm.pricing.hook_staging`): its read-out chunk (`chunk_columns`), whatever it holds,
+        where its accumulators are in registers whole or read out so."""
+        del held
         return self.chunk_columns(columns)
 
     def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
@@ -2045,7 +1939,7 @@ class Transport[Allocated, Opened](abc.ABC):
         or their `initial` values (in the accumulator's layout; None, zero). `in_flight` steps' products stay
         running past their step (0 or 1): their slots go back once they are done, a step later, so the next
         step's operands are waited for while they run. A ring's `unrolled` walk takes a rotation of its
-        slots a trip, each step at a slot it knows (`mosaic.stepping`): for a step small beside its waits (a
+        slots a trip, each step at a slot it knows (`rings.stepping`): for a step small beside its waits (a
         GEMM's), where a ring's slots are few. Its steps' declared `products` (`Product`) the family places:
         the right stream of each it issues `ahead` a step read early (`Slots.following`, `ahead_streams`), a
         product issued for the next step while this one's runs (tcgen05's logits in flight, row 5368), the

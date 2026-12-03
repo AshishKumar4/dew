@@ -1268,7 +1268,7 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
 
 
 def _unrolled(prologue, packed_rows: bool, exact_sums: bool) -> bool:
-    """Dew: whether a `gmm` walk takes a rotation of its ring a trip (`mosaic.stepping`): where its step is
+    """Dew: whether a `gmm` walk takes a rotation of its ring a trip (`rings.stepping`): where its step is
     its products and its waits, small enough that a rotation unrolled takes fewer instructions an HGMMA;
     not a step that rewrites its rows (a `prologue`'s, a packed matrix's decode, `packed_rows`), nor an
     exactly
@@ -1931,7 +1931,7 @@ def rewrites(family: mosaic.Family, k_major: bool, unstaged: bool) -> bool:
 
 
 def _gradient_unrolled(family: mosaic.Family, *, unstaged: bool, exact_sums: bool, scaled: bool) -> bool:
-    """Dew: whether a `tgmm` walk takes a rotation of its ring a trip (`mosaic.stepping`, `_unrolled`'s
+    """Dew: whether a `tgmm` walk takes a rotation of its ring a trip (`rings.stepping`, `_unrolled`'s
     reason): where its step is its products, a stage read as loaded (`rows_unstaged`) summed by the tensor
     cores or by its family's persist (`mosaic.Family.sums_in_persist`). Not a stage its consumers zero
     (`_staged_halves`), nor a step's partial summed apart or a window's (`_walked_gradient`), nor a

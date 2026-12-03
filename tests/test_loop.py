@@ -20,15 +20,17 @@ from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
+    assert_forwards_alike,
     attending,
     compiled_apply,
     decode_steps,
+    float64_twin,
     model_draw,
     prefixes_forward,
     unrolled as layer_at_a_time,
     with_logit_cotangent,
 )
-from reference_error import as_given, assert_as_exact, dew_path, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
 
 from dew.batch import leaves_by_path
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -313,17 +315,22 @@ def test_a_looped_router_moves_its_bias_by_the_load_of_every_pass(rng, shared_ca
     assert any(not np.array_equal(moved[1][path], by_layer(variables['moe'])[1][path]) for path in moved[1])
 
 
+QK_CLIP_SEEDS = 64
+"""A looped stack's logit maxima against its unrolled calls': one function in two programs, sized by
+`seeds_for` paired on armada (ig10-qualify)."""
+
+
 @attending("reference")
 def test_qk_clip_bounds_a_looped_layer_by_the_largest_logit_of_every_pass(rng):
     """QK-Clip rescales a looped layer's queries and keys by the largest attention logit any of its passes
-    reads: from a looped stack's sows its factors are, bit for bit, those of the unrolled stack's logit
-    maxima maxed over each layer's calls, and at a threshold between a head's first pass's maximum and
-    its second's, larger, the head is clipped otherwise than the first pass's alone clips it (row 7885)."""
+    reads: a looped stack sows the unrolled stack's logit maxima maxed over each layer's calls (on par,
+    check 1: two programs), the factors one function of them, and at a threshold between a head's first
+    pass's maximum and its second's, larger, the head is clipped otherwise than the first pass's alone clips
+    it (row 7885)."""
     looped = tiny(num_layers=4, qk_norm=False, loop=Loop(2, step_norm=False, layers=(1, 3)))
     deep = tiny(num_layers=6, qk_norm=False, loop=None)
     ids = tokens(rng)
     variables = nn.unbox(looped.init(rng, ids))
-    ours = compiled_apply(looped, variables, ids, mutable=[QK])[1][QK]
     theirs = compiled_apply(deep, repeated(variables), ids, mutable=[QK])[1][QK]
 
     def called(layers: list[int]) -> dict:
@@ -353,12 +360,34 @@ def test_qk_clip_bounds_a_looped_layer_by_the_largest_logit_of_every_pass(rng):
         return state.rescales
 
     expected = rescales(every)
-    jax.tree.map(np.testing.assert_array_equal, rescales(ours), expected)
+    # Each looped layer's maxima against its unrolled calls' largest: two programs of one function, held by
+    # check 1 from the unrolled stack's float64 twin (the factors are one function of them).
+    def maxima(sows, calls) -> dict:
+        """Each looped layer's largest logits over every call of it `sows` hold (`calls` its layers there),
+        a looped layer's a pass each."""
+        return {index: jnp.max(jnp.stack([held for call in calls(index) for held in jax.tree.leaves(
+            sows[f'layers_{call}']['self_attn']['max_logits'])]), axis=0) for index in range(4)}
+
+    def sown(model, held):
+        return lambda ids: model.apply(held, ids, mutable=[QK])[1][QK]
+
+    unrolled_variables = repeated(variables)
+    wide, wide_variables = float64_twin(deep), widened(unrolled_variables)
+    assert_as_exact(jax.jit(lambda ids: maxima(sown(looped, variables)(ids), lambda index: [index])),
+                    dew_path(jax.jit(lambda ids: maxima(sown(deep, unrolled_variables)(ids), copies))),
+                    lambda seed: (tokens(jax.random.key(seed)),), "a looped layer's logit maxima",
+                    seeds=QK_CLIP_SEEDS,
+                    truth_fn=jax.jit(lambda ids: maxima(sown(wide, wide_variables)(ids), copies)))
     clipped = [key for key, factor in expected.items()
                if f"'layers_{layer}'" in key and bool(jnp.any(factor < 1))]
     assert clipped, "the second pass's logit clips its layer"
     alone = rescales(first_only)
     assert any(not np.array_equal(alone[key], expected[key]) for key in clipped)
+
+
+ONE_PASS_SEEDS = 8
+"""A loop of one pass against the decoder without it: one function in two programs, whose errors from
+float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
 
 
 @attending("reference")
@@ -368,7 +397,9 @@ def test_a_decoder_gains_a_loop_over_its_own_block_that_one_pass_leaves_as_it_wa
     params = nn.unbox(plain.init(rng, ids))
     once, twice = plain.with_passes(1, (1, 3)), plain.with_passes(2, (1, 3))
     assert twice.loop == Loop(2, step_norm=False, layers=(1, 3))
-    np.testing.assert_array_equal(compiled_apply(once, params, ids), compiled_apply(plain, params, ids))
+    assert_forwards_alike(lambda tokens: once.apply(params, tokens), (plain, params),
+                          lambda seed: (tokens(jax.random.key(seed)),), "a loop of one pass",
+                          seeds=ONE_PASS_SEEDS)
     assert not np.array_equal(twice.apply(params, ids), plain.apply(params, ids))
     assert plain.with_passes(2) is None and plain.with_passes(None, (1, 3)) is None
     assert twice.with_passes(4).loop == Loop(4, step_norm=False, layers=(1, 3))

@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import SingleDeviceSharding
+from jax.sharding import Sharding, make_single_device_sharding
 
 from dew._coordination import agreed, byte_groups, reading_home
 from dew._devices import primary_context
@@ -327,8 +327,8 @@ class NCCLPush:
                 nbytes=lambda spec: int(np.prod(spec.shape)) * np.dtype(spec.dtype).itemsize)] or [[]]
             self.timings["export"] = time.perf_counter() - began
             agreed("weight push", lambda: self._push(
-                exported, specs, chunks, SingleDeviceSharding(sender), sender.local_hardware_id, version)
-                if sending else _read_along(exported, chunks))
+                exported, specs, chunks, make_single_device_sharding(sender), sender.local_hardware_id,
+                version) if sending else _read_along(exported, chunks))
         self.timings["total"] = time.perf_counter() - began
 
     def close(self) -> None:
@@ -346,7 +346,7 @@ class NCCLPush:
         self._groups.clear()
 
     def _push(self, exported: Mapping[str, np.ndarray], specs: Mapping[str, jax.ShapeDtypeStruct],
-              chunks: Sequence[Sequence[str]], target: SingleDeviceSharding, ordinal: int,
+              chunks: Sequence[Sequence[str]], target: Sharding, ordinal: int,
               version: int) -> None:
         library = self._opened(target, ordinal)
         began = time.perf_counter()
@@ -359,7 +359,7 @@ class NCCLPush:
                           stamped=True)
         self.timings["send"] = time.perf_counter() - began
 
-    def _deliver(self, library: Collectives, target: SingleDeviceSharding, exported: Mapping[str, np.ndarray],
+    def _deliver(self, library: Collectives, target: Sharding, exported: Mapping[str, np.ndarray],
                  specs: Mapping[str, jax.ShapeDtypeStruct], chunks: Sequence[Sequence[str]],
                  first: list[list[jax.Array]], version: int) -> Mapping[str, BaseException]:
         """Load `tensors` into every paused replica over its group and finish the update under `version`.
@@ -402,7 +402,7 @@ class NCCLPush:
             return failures
         return _on_every(self.engines, finish)
 
-    def _opened(self, target: SingleDeviceSharding, ordinal: int) -> Collectives:
+    def _opened(self, target: Sharding, ordinal: int) -> Collectives:
         """The library bound to the sending device, CUDA `ordinal`, with a group open to every replica."""
         if self._library is None:
             made = self.library
@@ -433,7 +433,7 @@ class NCCLPush:
         return library
 
     def _broadcast(
-        self, library: Collectives, target: SingleDeviceSharding, exported: Mapping[str, np.ndarray],
+        self, library: Collectives, target: Sharding, exported: Mapping[str, np.ndarray],
         chunks: Sequence[Sequence[str]], first: list[list[jax.Array]],
         receives: Sequence[Future[httpx.Response]],
     ) -> None:
