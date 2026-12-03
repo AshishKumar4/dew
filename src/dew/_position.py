@@ -21,7 +21,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from dew._records import JSON, integer, json_value, listed, record, text
 
@@ -166,7 +166,7 @@ def replicated(position: bytes) -> Mapping[str, object] | None:
 
 
 RAMPED = "dew_ramped_position"
-"""The key a batch ramp over an elastic read writes its position under (`dew.data.dataset.RampedStream`):
+"""The key a batch ramp over an elastic read writes its position under (`dew.data.ramp.RampedStream`):
 the read's own position where the ramp last read (`source`, an elastic read's, `REPLICATED`), the
 records of that read its steps had handed over (`skip`), and every record they had (`records`), all
 counted over the one order every reader reads, so every process writes the same one and any process
@@ -234,8 +234,22 @@ reader's position (`position`, base64), which is what a process count reads."""
 def per_share(position: bytes) -> Mapping[str, object]:
     """A per-share read's saved position (`dew.data.readers`): its data plan's record (`PLAN`) and its
     iterator, under an elastic read's envelope (`REPLICATED`) or bare, as the share wrote it."""
-    held = replicated(position)
-    return record(json.loads(position), "saved per-share position") if held is None else held
+    return per_share_read(position)[1]()
+
+
+def per_share_read(position: bytes) -> tuple[bool, Callable[[], Mapping[str, object]]]:
+    """Whether a per-share read's saved `position` is an elastic read's (`REPLICATED`), and what it holds
+    (`per_share`), its bytes parsed once for both: bytes that are not JSON, or JSON of no object, refused
+    as `per_share` refuses them where what it holds is asked, after a reader of the other kind is refused
+    its topology (`dew.data.readers`)."""
+    try:
+        stored = json.loads(position)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False, lambda: record(json.loads(position), "saved per-share position")
+    held = stored.get(REPLICATED) if isinstance(stored, dict) else None
+    if isinstance(held, dict):
+        return True, lambda: held
+    return False, lambda: record(stored, "saved per-share position")
 
 
 def saved_plan(position: bytes) -> Mapping[str, object] | None:
@@ -250,11 +264,20 @@ def saved_plan(position: bytes) -> Mapping[str, object] | None:
 
 def phase_position(position: bytes) -> bytes | None:
     """The position of the phase's own reader inside a read of phases' `position` (`STEP_PHASES`), or None
-    for any other kind."""
+    for any other kind, and for one standing in a phase it has read nothing of, whose reader it holds none
+    of (`dew.data.dataset.StepPhases.get_state`)."""
     held = _enveloped(position, STEP_PHASES)
-    if held is None:
+    if held is None or held.get("position") is None:
         return None
     return base64.b64decode(text(held["position"], "the saved phase's position"))
+
+
+def phase_of(place: bytes | Cursor) -> int:
+    """The phase a read of phases' `place` stands in: the saved phase of phases each on its own stream
+    (`STEP_PHASES`), else the phases a global place completed (`global_of`)."""
+    if not isinstance(place, (Global, Ramped)) and (held := _enveloped(place, STEP_PHASES)) is not None:
+        return integer(held["phase"], "the saved phase")
+    return len(global_of(place).completed)
 
 
 def unplaced(order: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> JSON:
@@ -274,8 +297,9 @@ def place(position: bytes) -> Mapping[str, object]:
     that mount one dataset at different paths read one order (`dew.data.plan.Plan.identity`) to one
     place, and save positions whose bytes differ only there; a ramp's read and a read of phases' own
     reader's position are read the same way."""
-    if (phased := phase_position(position)) is not None:
-        return {STEP_PHASES: {**_held(position, STEP_PHASES), "position": place(phased)}}
+    if (held := _enveloped(position, STEP_PHASES)) is not None:
+        phased = phase_position(position)
+        return {STEP_PHASES: {**held, "position": None if phased is None else place(phased)}}
     if (globally := decode(position)) is not None:
         completed = [[unplaced(json.loads(order)), end] for order, end in globally.completed]
         return {ENVELOPE: {**dataclasses.asdict(globally), "order": unplaced(json.loads(globally.order)),
@@ -325,9 +349,14 @@ def translates(position: bytes) -> bool:
     """Whether a process count other than the one that wrote `position` can
     read it: true for a global position, an elastic read's and a ramp's over
     one, false for one shard's own offset; a read of phases' as its phase's
-    own reader's (`phase_position`)."""
-    if (phased := phase_position(position)) is not None:
-        return translates(phased)
+    own reader's (`phase_position`) where the draws it carries for later phases are the pool's, and not
+    where a phase read per share left any of them (`apart`), which hold that share's alone; one standing in
+    a phase it has read nothing of, whose reader it holds none of, as the reader of the phase it read last
+    said (`translates`)."""
+    if (held := _enveloped(position, STEP_PHASES)) is not None:
+        phased = phase_position(position)
+        read = bool(held.get("translates")) if phased is None else translates(phased)
+        return read and not held.get("apart")
     # A global position by its envelope alone: one a reader refuses (`decode`) still translates.
     return (_enveloped(position, ENVELOPE) is not None or replicated(position) is not None
             or ramped(position) is not None)

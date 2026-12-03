@@ -2004,8 +2004,8 @@ class _Build:
             stage = self.ordered(stage)
         if record_stage_of(stage):
             return self.record_stage(rows, (stage,), pipeline, partition, at)
-        if isinstance(stage, Shuffle) and stage.block_shards is not None:
-            return self.block_shuffle(rows, stage, pipeline, partition)
+        if isinstance(stage, Shuffle) and (blocks := stage.block_shards) is not None:
+            return self.block_shuffle(rows, stage, blocks, pipeline, partition)
         if isinstance(stage, Repeat):
             # A stream's passes replay its first (`PassesIterator`), its shuffles and its share's cut alike:
             # only a step that varies (`_varies`) may make another row on a later pass.
@@ -2098,15 +2098,15 @@ class _Build:
         return self.accepted(windows, _name(pipeline), _label(pipeline), tokens=ValidTargets(field),
                         rows=_counts_rows(pipeline, at), members=self.counted_members(pipeline))
 
-    def block_shuffle(self, rows: Rows, stage: Shuffle, pipeline: Pipeline, partition: DataPartition) -> Rows:
+    def block_shuffle(self, rows: Rows, stage: Shuffle, blocks: int, pipeline: Pipeline,
+                      partition: DataPartition) -> Rows:
+        """`stage`'s shuffle of `rows` by blocks of `blocks` physical shards (`Shuffle.block_shards`)."""
         from dew.data.ordering import BlockShuffle
 
         if not isinstance(rows, pygrain.MapDataset) or not isinstance(pipeline.source, _Locality):
             raise ValueError(
                 f"block shuffle of {_name(pipeline)} needs an indexed source with physical shard counts"
             )
-        if stage.block_shards is None:
-            raise ValueError("block shuffle needs a block_shards size")
         sizes, _ = pipeline.source.locality()
         if not self.global_order and self.training:
             # Each shard's records this share holds: every count-th from its index on.
@@ -2119,7 +2119,7 @@ class _Build:
                 )
                 for index, size in enumerate(sizes)
             )
-        return BlockShuffle(rows, sizes, stage.block_shards, stage.seed)
+        return BlockShuffle(rows, sizes, blocks, stage.seed)
 
     def viewed(self, rows: Rows, pipeline: Pipeline, partition: DataPartition, cache: int) -> Rows:
         """`rows`, a cache's inputs, through the views of them written before the cache

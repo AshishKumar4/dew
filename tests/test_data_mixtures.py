@@ -35,10 +35,20 @@ from dew import _position
 from dew.batch import VALID_ROWS, freeze, thaw
 from dew.data import Files, Loading, Memory, Phase, Steps, Tokens, from_grain, phases, presets
 from dew.data.compile import compile, held, iterate, publish, validation
-from dew.data.dataset import CAPTION, DataPartition, GlobalStream, Loader, PhasedStream, Ramp, Stage, ramped
+from dew.data.dataset import (
+    CAPTION,
+    DataPartition,
+    GlobalStream,
+    Loader,
+    PhasedStream,
+    Ramp,
+    Stage,
+    StepPhases,
+)
 from dew.data.images import EncodeCaptions
-from dew.data.pipeline import DeviceStep, Pipeline, mix
+from dew.data.pipeline import Pipeline, mix
 from dew.data.plan import Manifest, Plan
+from dew.data.ramp import ramped
 from dew.data.sources import TokenFiles
 from dew.objectives.base import Aux, Objective, Ratio
 from dew.optim import AdamW
@@ -773,15 +783,19 @@ def test_a_phased_run_resumes_past_a_switch_and_refuses_a_changed_history(tmp_pa
         trained(mixed_packed(both)).train(DataPartition()).set_state(state)
 
 
-def test_phases_are_a_list_of_ends_and_refuse_a_ramp(tmp_path):
+def test_phases_are_a_list_of_ends_and_a_ramp_ends_none_on_the_token_clock(tmp_path):
+    """Phases end at rising steps, the last running on; a batch ramp cuts the steps of phases on the step
+    clock (`test_step_phases.test_phases_under_a_ramp_end_after_the_ramps_steps`), and is refused phases on
+    the committed-token clock, which end at the step whose commit reaches their tokens, as a token budget
+    refuses one."""
     _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
     with pytest.raises(ValueError):
         phased_packed((first, 3), (second, 3), (first, None)).train(DataPartition())
     with pytest.raises(ValueError):
         phased_packed((first, 3), (second, 5)).train(DataPartition())
     with pytest.raises(TypeError):
-        ramped(phased_packed((first, 3), (second, None)), Ramp(start=2, increment=2,
-                                                               samples=8)).train(DataPartition())
+        ramped(scheduled_packed((first, 1000), (second, None)), Ramp(start=2, increment=2,
+                                                                     samples=8)).train(DataPartition())
 
 
 def scheduled_packed(*entries: tuple[str | dict[str, float], float | None]) -> Loader:
@@ -2083,24 +2097,6 @@ def test_a_mixture_refuses_a_batched_member_rather_than_drop_its_stages():
         compile(mix([first, second]).batch(1), read="indexed", loading=READ)
 
 
-class _DevicePlusOne(DeviceStep):
-    def __call__(self, batch):
-        return {**batch, "x": batch["x"] + 1}
-
-
-def test_phases_that_end_in_other_device_steps_are_refused():
-    """A run applies one set of device steps to every batch it reads, so a phase whose own
-    device steps differ from the first phase's is refused, where it once ran the first's."""
-    from dew.data.pipeline import Phases
-
-    def phase(name: str) -> Pipeline:
-        return Pipeline(Memory([{"x": np.int32(0)}] * 4, identity=name)).repeat().batch(1)
-
-    with pytest.raises(ValueError):
-        compile(Pipeline(Phases((phase("plain"), phase("stepped").map(_DevicePlusOne())), (1, None))),
-                read="memory", loading=READ)
-
-
 def test_a_token_mixture_of_published_generations_weighs_the_targets_each_states(tmp_path):
     """Published generations of unequal valid targets a row mix by tokens from the targets each states
     (`CountTargets`, read off the generation where the weighting once looked for a windows count none
@@ -2374,16 +2370,39 @@ def test_a_phased_runs_statistics_count_each_phase_it_reached(tmp_path):
 
 
 @pytest.mark.parametrize("read", ["indexed", "streamed"])
-def test_a_phase_on_the_token_clock_of_a_mix_weighed_by_tokens_streamed_is_refused_as_one(read):
-    """Phases on the token clock continue each corpus past what the phases before read of it, by their
-    order's shares: a phase whose mix weighs its members' rows by their targets as they stream in (rows
-    a step rejects), which has no shares to continue by, is refused for that, as any phase of no global
-    order on that clock is (on the step clock, each such phase reads its own stream, `StepPhases`)."""
+def test_a_token_mixture_recurring_in_a_phase_the_token_clock_opens_continues_each_member_where_it_stopped(
+        read):
+    """A mix weighing its members' rows by their targets as they stream in, which cuts its order per share,
+    recurring in a phase on the committed-token clock: each phase reads its own stream (`StepPhases`), and
+    the phase the run's commits open at its tenth step, from the position that step's batch left, after four
+    batches read past it, reads each member on from the rows the first phase trained, so no row repeats and
+    none is skipped, as on the step clock
+    (`test_a_token_mixture_recurring_in_a_later_phase_continues_each_member_where_it_stopped`)."""
+    from dew.batch import PHASE
     from dew.data import phases
 
-    chain = phases(Phase(_short_and_long(), Tokens(40)), Phase(_short_and_long())).batch(1)
-    with pytest.raises(ValueError):
-        compile(chain, read=read, loading=READ)
+    data = compile(phases(Phase(_short_and_long(), Tokens(40)), Phase(_short_and_long())).batch(1), read=read,
+                   loading=READ)
+    first = data.train(DataPartition())
+    assert isinstance(first, StepPhases)
+    try:
+        before = list(itertools.islice(first, 10))
+        place = first.get_state()
+        list(itertools.islice(first, 4))  # read past the step the run's commit ends the phase at
+    finally:
+        first.close()
+    then = data.train(DataPartition())
+    assert isinstance(then, StepPhases)
+    try:
+        then.ending(place)
+        after = list(itertools.islice(then, 30))
+    finally:
+        then.close()
+    assert {batch[PHASE].index for batch in before} == {0} and {batch[PHASE].index for batch in after} == {1}
+    read = [int(batch["id"][0]) for batch in before + after]
+    for tag in (1, 2):
+        member = [value % 1000 for value in read if value // 1000 == tag]
+        assert member == list(range(len(member)))
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])

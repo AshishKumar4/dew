@@ -2192,7 +2192,7 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
     """What a kernel equation's count reads (`_launched`): its kernel by the name `report.named` gave it in
     this process (`report.named_here`: its launch's identity, the config its emission reads and its form,
     the one name a kernel's module goes by, which the lowering cache and Mosaic's compile key it by too and
-    `report.kernel_bodies` refuses two bodies of), the launch's buffers its operands view (`_buffers`, whole
+    `lowered.kernel_bodies` refuses two bodies of), the launch's buffers its operands view (`_buffers`, whole
     and aliased), its grid, cluster, threads and their axis, its special functions' forms
     (`_effective_forms`),
     the platform, the architecture and the target it counts for (`generation.lowering_platform`,

@@ -1196,6 +1196,103 @@ def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept(
     assert misses and not any(miss.stepped for miss in misses), misses
 
 
+class Reoffered(Uncounted):
+    """`Uncounted` whose derivation reads none of its refusals, as a block no refusal is read for
+    (`norm_swiglu._Rows`'): past its first tile's refusal it offers that tile again
+    (`tuning.KernelOp.keeps`)."""
+
+    def remaining(self, ba):
+        # Its offer read under no refusal: the first, spilling tile, whatever a compile refused.
+        with report.reading(()):
+            return super().remaining(ba)
+
+    def keeps(self, ba, config):
+        # Its tiles derived from its operands' shapes alone, as a row block's are.
+        return self.offered_again(ba, config)
+
+
+class ReofferedUntilAnother(Uncounted):
+    """`Reoffered` until a compile has refused it at a second tile: its derivation then reads its refusals,
+    stepping past both, as one whose offer reads its refusals together does."""
+
+    def remaining(self, ba):
+        if len(report.refused_launches()) < 2:
+            with report.reading(()):
+                return super().remaining(ba)
+        return super().remaining(ba)
+
+    def keeps(self, ba, config):
+        return self.offered_again(ba, config)
+
+
+@COMPILE_ONLY
+@lowers("sm90")
+def test_a_kept_refusal_is_kept_no_longer_once_its_launch_is_refused_at_another_tile():
+    """A program whose launch's first tile spills and whose derivation offers it again
+    (`ReofferedUntilAnother`), lowered with its launches certified aside on a compile-only H100: the refusal
+    is kept, so the program is not lowered afresh past it (`report.refused_in`); once the launch is refused
+    at another tile too (a handed plan's refusal, `report.refuse`), after which its derivation steps past
+    both, the program launching the first tile is lowered afresh past it again (Toolkit's review of row
+    5556: a kept refusal went stale)."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    devices, lowered = _paired_step(ReofferedUntilAnother())
+    with (tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store), report.refusals(),
+          generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        program = report.lowered_aside(lowered, lowered, lambda value: value)
+        [(identity, tile, kernels)] = report.refusal_snapshot()
+        assert not report.refused_in(program)
+        report.refuse([(identity, dataclasses.replace(tile, block_n=128), kernels)])
+        assert report.refused_in(program) == {(identity, tile)}
+
+
+class UncountedOwned(Uncounted):
+    """`Uncounted` as a launch of its own identity, certified first by its own test."""
+
+
+@COMPILE_ONLY
+@lowers("sm90")
+@pytest.mark.parametrize("launch", [Reoffered(), UncountedOwned()], ids=["offered-again", "stepping"])
+def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_program_once(launch, caplog):
+    """A program through a launch whose first tile spills, compiled for a compile-only H100 through Dew's
+    compile point (`options.owned_program`), its launch certified aside as it traces. Where its derivation
+    offers that tile again past its refusal (`Reoffered`), the refusal is kept (`report.keep_refusal`): its
+    function is traced once, never afresh by the settle, the relowering or the compile, and its spill is the
+    kept program's one miss, not stepped, no refusal named as not taken (row 5556: a 4B step's SwiGLU
+    backward traced and lowered its step afresh twice or three times a compile, 350 of a cold start's
+    1126 s). Where its derivation steps past it (`Uncounted`), its trace afresh takes the next tile, its miss
+    stepped."""
+    import logging
+
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    devices, made, operands = _paired(launch)
+    stepped, traced = made(), []
+
+    def counted(x, gate, up):
+        traced.append(1)
+        return stepped(x, gate, up)
+
+    caplog.set_level(logging.WARNING)
+    with (tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store), report.refusals(),
+          generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+        owned_program(counted).compiled(*operands)
+        misses = report.misses()
+    # The first tile's misses alone, each spilling.
+    assert misses and len({repr(miss.config) for miss in misses}) == 1, misses
+    assert all(miss.spilled for miss in misses), misses
+    untaken = [record for record in caplog.records if "did not take" in record.getMessage()]
+    if isinstance(launch, Reoffered):
+        assert len(traced) == 1 and not any(miss.stepped for miss in misses) and not untaken, (
+            traced, misses, untaken)
+    else:
+        assert len(traced) > 1 and all(miss.stepped for miss in misses), (traced, misses)
+
+
 class TwoKernels(grouped_matmul.MosaicGmm):
     """The grouped forward launching its kernel again over half its rows: one launch of two Mosaic GPU
     kernels of the one name its launch gives them (`report.named`)."""
@@ -1217,9 +1314,9 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
     so a start certifying it on a compile-only H100 reads each kernel's evidence on its own
     (`report.certified`, whose read of one, the names alike, missed the other's 8-byte spill) and a step-down
-    compiles each alone (`report.compiled_alone`)."""
+    compiles each alone (`lowered.compiled_alone`)."""
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import compiled_alone, kernel_calls
 
     op = TwoKernels()
     devices, lowered = _paired_step(op)
@@ -1228,7 +1325,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
             program = lowered()
         names = [assembled.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
                  if call.kind == "mosaic_gpu"]
-        alone = report.compiled_alone(program, None, lambda call: True)
+        alone = compiled_alone(program, None, lambda call: True)
     # Certification lowers the launch in a program of its own, whose launch it names by its own placement.
     [certified] = [each for each in report.certifications() if each.op == type(op).__name__]
     assert len(set(names)) == len(names) == len(certified.kernels) == 2, (names, certified.kernels)
@@ -1357,16 +1454,16 @@ def test_a_launch_certified_aside_reads_its_own_refusals_alone():
 def test_two_kernels_of_one_name_and_launch_are_refused_not_read_as_one():
     """Two Mosaic GPU calls of one name and launch whose kernels differ (a kernel whose body reads what its
     name holds not, neither its launch's config nor its form) are refused wherever a kernel's evidence is
-    read by its name (`report.kernel_bodies`), as each record would hold one kernel's evidence for both; one
+    read by its name (`lowered.kernel_bodies`), as each record would hold one kernel's evidence for both; one
     kernel called twice is one."""
-    from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.lowered import KernelCall, KernelsOfOneName, kernel_bodies
 
     def call(kernel_hash: str) -> KernelCall:
         return KernelCall("mosaic_gpu", "dew_gmm", b"", kernel_hash, None, launch="0123456789")
 
-    assert set(report.kernel_bodies([call("a"), call("a")])) == {"dew_gmm__l0123456789"}
-    with pytest.raises(report.KernelsOfOneName):
-        report.kernel_bodies([call("a"), call("b")])
+    assert set(kernel_bodies([call("a"), call("a")])) == {"dew_gmm__l0123456789"}
+    with pytest.raises(KernelsOfOneName):
+        kernel_bodies([call("a"), call("b")])
 
 
 @COMPILE_ONLY
@@ -1374,13 +1471,14 @@ def test_two_kernels_of_one_name_and_launch_are_refused_not_read_as_one():
 def test_one_kernel_called_from_two_places_compiles_alone_once():
     """A Mosaic GPU kernel and a Pallas-Triton kernel each called from two places under two name scopes, its
     calls located apart, are each one kernel of its name: a step-down compiles each alone once
-    (`report.compiled_alone`), refusing neither."""
+    (`lowered.compiled_alone`), refusing neither."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
     from jax.sharding import NamedSharding, PartitionSpec
     from kernel_compile import staged_copy
 
     from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import compiled_alone
 
     def added(x_ref, y_ref, o_ref):
         o_ref[...] = x_ref[...] + y_ref[...]
@@ -1402,7 +1500,7 @@ def test_one_kernel_called_from_two_places_compiles_alone_once():
     spec = jax.ShapeDtypeStruct((128, 128), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
         lowered = jax.jit(program).trace(spec, spec).lower()
-        alone = report.compiled_alone(lowered, None, lambda call: True)
+        alone = compiled_alone(lowered, None, lambda call: True)
     assert alone is not None and len(alone) == 2 and all(found.error is None for found in alone.values())
 
 
