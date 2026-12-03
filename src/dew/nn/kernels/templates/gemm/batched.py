@@ -36,7 +36,8 @@ def _fold_sides(arrays: tuple, axes_of: tuple, batched_flags, axis_size: int, ro
 
     Normalizes singleton `('groups', ...)` axes on dense sides (squeezing `(B, 1, ...)` -> `(B, ...)` when
     mapped and preserving `(1, ...)` for `_expand_groups` when unmapped). Returns
-    `(folded_arrays, folded_axes, needs_grouped)` or `None` if an axis ordering cannot be folded."""
+    `(folded_arrays, folded_axes, needs_grouped)` or `None` if an axis ordering cannot be folded, or a mapped
+    side has no groups' axis (its hook would read it at another signature)."""
     flags = tuple(batched_flags) if arrays else ()
     folded_arrays = []
     folded_axes = []
@@ -58,16 +59,10 @@ def _fold_sides(arrays: tuple, axes_of: tuple, batched_flags, axis_size: int, ro
                 return None
             folded_arrays.append(_broadcast_rows(array, axis_size, rows_each, batched))
             folded_axes.append(axes)
-        elif batched and axes and axes[0] is None:
-            # A side broadcast along the rows (a bias `[1, width]`, `[B, 1, width]` batched): each batch's
-            # value its group's, the rows' singleton the groups' axis, so a group's rows read it rank-equal.
-            needs_grouped = True
-            folded_arrays.append(array[:, 0])
-            folded_axes.append((GROUPS, *axes[1:]))
         elif batched:
-            needs_grouped = True
-            folded_arrays.append(array)
-            folded_axes.append((GROUPS, *axes))
+            # A mapped side of no groups' axis: as a groups' one each group's rows would read it at a rank its
+            # hook was not called at (row 15221), so the call is unfolded, its hook at its own signature.
+            return None
         else:
             folded_arrays.append(array)
             folded_axes.append(axes)

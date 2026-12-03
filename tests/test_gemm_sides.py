@@ -292,11 +292,19 @@ def _bias_added(acc, bias):
     return acc + bias.astype(acc.dtype)
 
 
+def _spread_bias(acc, bias):
+    """A Dense layer's bias epilogue: the bias spread over the accumulator's rows by its own rule
+    (`precision.broadcast_summed`), so its gradient sums them at fp32 or wider and rounds once."""
+    from dew.nn import precision
+
+    return acc + precision.broadcast_summed(bias, acc.shape, tuple(range(bias.ndim)), dtype=acc.dtype)
+
+
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
 def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
-    """A `[1, width]` side broadcast along the rows (a Dense layer's bias riding the product's epilogue) has
-    its gradient summed over the rows as `precision.biased` sums a layer's (fp32 or wider, rounded once to
-    the bias's dtype): equal to the bias rule's, on the route the call selects."""
+    """A `[1, width]` bias riding the product's epilogue, its hook spreading it by the bias's own rule: its
+    gradient, differentiated by JAX at the hook's own signature, equals `precision.biased`'s, on the route
+    the call selects."""
     from dew.nn import precision
 
     rng = np.random.default_rng(29)
@@ -306,14 +314,14 @@ def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
     dy = jnp.asarray(rng.normal(size=(ROWS, WIDTH)), dtype)
 
     def hooked(bias):
-        return gemm.gemm(x, w, epilogue=Hook(_bias_added, (Side(bias, (None, 'columns')),)), out_dtype=dtype)
+        return gemm.gemm(x, w, epilogue=Hook(_spread_bias, (Side(bias, (None, 'columns')),)), out_dtype=dtype)
 
     def ruled(bias):
         return precision.biased(gemm.gemm(x, w, out_dtype=dtype), bias[0])
 
     (got,) = jax.vjp(hooked, bias)[1](dy)
     (want,) = jax.vjp(ruled, bias)[1](dy)
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(want, np.float64))
+    np.testing.assert_array_equal(np.asarray(got[0], np.float64), np.asarray(want, np.float64))
 
 
 @pytest.mark.parametrize(("kernel", "taken"), [("cutlass", False), ("xla", False), ("mosaic", True)])
@@ -364,3 +372,30 @@ def test_a_side_the_epilogue_branches_on_keeps_its_own_shape_and_gradient():
 
     (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
     np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 2.0, np.float32))
+
+
+@jax.custom_jvp
+def _doubled(b):
+    return 2 * b
+
+
+@_doubled.defjvp
+def _doubled_jvp(primals, tangents):
+    (b,), (db,) = primals, tangents
+    return 2 * b, 2 * db
+
+
+def test_a_hook_with_a_custom_derivative_differentiates_in_reverse_mode():
+    """An epilogue adding a side through a function of its own derivative (`jax.custom_jvp`): the reverse
+    pass differentiates the hook by JAX at its own signature, the side's gradient each column's two rows'
+    unit cotangents doubled, 4 (row 15222: a staged replay bound its equations without their parameters)."""
+    x = jnp.ones((2, 8), jnp.float32)
+    w = jnp.ones((8, 4), jnp.float32)
+    bias = jnp.zeros((1, 4), jnp.float32)
+
+    def hooked(bias):
+        epilogue = Hook(lambda acc, b: acc + _doubled(b), (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 4.0, np.float32))
