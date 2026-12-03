@@ -1654,21 +1654,17 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
 
 
 def _spread_along_rows(sides: tuple, axes_of: tuple, acc: jax.Array) -> tuple:
-    """Each epilogue side as its reverse pass reads it: a floating side broadcast along the rows (no `rows`
-    nor `GROUPS` among its axes: a bias `[width]`, or `[1, width]` with `None` at the rows') spread to the
-    accumulator's rows at its width (`precision.broadcast_summed`), so its cotangent sums over them at fp32
-    or wider and rounds once to the side's dtype, as `precision.biased` sums a layer's bias (float64 on a CPU
-    running Dew's wide arithmetic); its values the side's own, every other side as it is."""
+    """Each epilogue side as its reverse pass reads it: a floating side broadcast along the rows (its axes
+    rank-equal to the accumulator's, `None` at the rows', no `rows` among them: a bias `[1, width]`) spread
+    to the accumulator's rows at its width (`precision.broadcast_summed`), so its cotangent sums over them
+    at fp32 or wider and rounds once to the side's dtype, as `precision.biased` sums a layer's bias (float64
+    on a CPU running Dew's wide arithmetic); its values the side's own, every other side as it is."""
     def read(side, axes):
-        if 'rows' in axes or GROUPS in axes or not jnp.issubdtype(side.dtype, jnp.inexact):
+        if (len(axes) != acc.ndim or axes[0] is not None or 'rows' in axes
+                or not jnp.issubdtype(side.dtype, jnp.inexact)):
             return side
-        if len(axes) == acc.ndim and axes[0] is None:
-            shape, dimensions = (acc.shape[0], *side.shape[1:]), tuple(range(side.ndim))
-        elif len(axes) == acc.ndim - 1:
-            shape, dimensions = (acc.shape[0], *side.shape), tuple(range(1, acc.ndim))
-        else:
-            return side
-        return broadcast_summed(side, shape, dimensions, dtype=acc.dtype)
+        shape = (acc.shape[0], *side.shape[1:])
+        return broadcast_summed(side, shape, tuple(range(side.ndim)), dtype=acc.dtype)
 
     return tuple(read(side, axes) for side, axes in zip(sides, axes_of, strict=True))
 

@@ -292,13 +292,11 @@ def _bias_added(acc, bias):
     return acc + bias.astype(acc.dtype)
 
 
-@pytest.mark.parametrize("held", ["rank-equal", "columns"])
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype, held):
-    """A side broadcast along the rows (a Dense layer's bias riding the product's epilogue, `[1, width]` on
-    `(None, 'columns')` or `[width]` on `('columns',)`) has its gradient summed over the rows as
-    `precision.biased` sums a layer's (fp32 or wider, rounded once to the bias's dtype): equal to the bias
-    rule's, on the route the call selects."""
+def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
+    """A `[1, width]` side broadcast along the rows (a Dense layer's bias riding the product's epilogue) has
+    its gradient summed over the rows as `precision.biased` sums a layer's (fp32 or wider, rounded once to
+    the bias's dtype): equal to the bias rule's, on the route the call selects."""
     from dew.nn import precision
 
     rng = np.random.default_rng(29)
@@ -308,8 +306,7 @@ def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype, held):
     dy = jnp.asarray(rng.normal(size=(ROWS, WIDTH)), dtype)
 
     def hooked(bias):
-        side = Side(bias, (None, 'columns')) if held == "rank-equal" else Side(bias[0], ('columns',))
-        return gemm.gemm(x, w, epilogue=Hook(_bias_added, (side,)), out_dtype=dtype)
+        return gemm.gemm(x, w, epilogue=Hook(_bias_added, (Side(bias, (None, 'columns')),)), out_dtype=dtype)
 
     def ruled(bias):
         return precision.biased(gemm.gemm(x, w, out_dtype=dtype), bias[0])
