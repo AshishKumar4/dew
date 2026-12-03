@@ -34,9 +34,14 @@ def drawing(tokens: int, width: int):
 
 
 def _grids(fn, *args) -> list[tuple]:
-    """The grids of the Pallas launches `fn` traces."""
-    return [tuple(eqn.params["grid_mapping"].grid) for eqn in equations(jax.make_jaxpr(fn)(*args).jaxpr)
-            if eqn.primitive.name == "pallas_call"]
+    """The grids of the launches `fn` traces: a Pallas call's, or an interpreted Mosaic GPU kernel's mesh."""
+    found = []
+    for eqn in equations(jax.make_jaxpr(fn)(*args).jaxpr):
+        if eqn.primitive.name == "pallas_call":
+            found.append(tuple(eqn.params["grid_mapping"].grid))
+        elif eqn.primitive.name == "mpmd_map":
+            found.extend(tuple(mesh.grid) for mesh in eqn.params["meshes"])
+    return found
 
 
 @INTERPRETS
