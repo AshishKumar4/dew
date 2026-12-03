@@ -1028,6 +1028,117 @@ def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path)
     assert hits == 0 and path.is_symlink()
 
 
+_FRESH_LATE_IMPORT_PRICE = """
+import json, logging, pathlib, sys
+import jax, jax.numpy as jnp
+from jax._src import config as jax_config
+from dew import algebra
+from dew.nn.kernels import generation, options
+from dew.nn.kernels.templates import report
+
+def projection(x, w):
+    acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return acc.astype(jnp.bfloat16)
+
+def ops(closed):
+    return [equation.primitive.name for equation in closed.jaxpr.eqns]
+
+def stored_prices(directory):
+    return [entry for path in pathlib.Path(directory).rglob("*.json")
+            for entry in json.loads(path.read_text()).get("data", []) if "priced" in entry]
+
+cache_dir, stale_dir, mid_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+cold_modules = ("tokamax", "dew.nn.kernels.tuning")
+cold_start = all(name not in sys.modules for name in cold_modules)
+device = generation.compile_only_gpus("sm90", count=1)[0]
+tensors = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
+closed = jax.make_jaxpr(projection)(*tensors)
+
+messages = []
+class _Capture(logging.Handler):
+    def emit(self, record):
+        messages.append(record.getMessage())
+
+logger = logging.getLogger("dew.algebra.fusion_prices")
+logger.setLevel(logging.DEBUG)
+logger.addHandler(_Capture())
+
+target = generation.gpu_target("NVIDIA GH200")
+with generation.assumed(target, interpreted=True), report.certifying(device):
+    stale_trace = options.trace_context()
+    before_price = options.price_context(_trace=stale_trace)
+    before_names = len(jax_config.trace_context_names())
+    cold_before_rewrite = all(name not in sys.modules for name in cold_modules)
+    rewritten = algebra.rewritten_program(closed)
+    after_names = len(jax_config.trace_context_names())
+    hits = sum("read a sealed fusion price" in text for text in messages)
+    stale_declined = options.price_context(_trace=stale_trace) is None
+    from dew.algebra import derive, fusion, fusion_prices
+    from dew.nn.kernels import tuning
+    with tuning.verdicts_kept_in(stale_dir):
+        stale_rewritten = fusion.fused_program(closed.jaxpr, _base=(derive.context(), stale_trace))
+    mid_taken = mid_key_valid = mid_grew = None
+    if mid_dir:
+        index = fusion.Index(closed.jaxpr)
+        (region,) = fusion.regions(index)
+        identity = index.structure(region.inputs, region.replayed, region.outputs)
+        fresh_context = fusion.choice_context()
+        mid_key_valid = fusion_prices._key(index, region, identity, fresh_context, target) is not None
+        before_mid = len(jax_config.trace_context_names())
+        def choose_and_register():
+            decision = fusion._takes(index, region)
+            jax_config.bool_state(
+                "dew_test_late_choose_flag", False, "late state", include_in_trace_context=True)
+            return decision
+        with tuning.verdicts_kept_in(mid_dir):
+            mid_decision = fusion_prices.priced(
+                index, region, identity, fresh_context, choose_and_register)
+        mid_taken = mid_decision.taken
+        mid_grew = len(jax_config.trace_context_names()) > before_mid
+
+print(json.dumps({
+    "cold_start": cold_start,
+    "cold_before_rewrite": cold_before_rewrite,
+    "grew": after_names > before_names,
+    "before_price": before_price is not None,
+    "stale_declined": stale_declined,
+    "fused": ops(rewritten) != ops(closed),
+    "ops": ops(rewritten),
+    "stale_ops": [equation.primitive.name for equation in stale_rewritten.eqns],
+    "stored": len(stored_prices(cache_dir)),
+    "stale_stored": len(stored_prices(stale_dir)),
+    "mid_taken": mid_taken,
+    "mid_key_valid": mid_key_valid,
+    "mid_grew": mid_grew,
+    "mid_stored": len(stored_prices(mid_dir)) if mid_dir else 0,
+    "hits": hits,
+}))
+"""
+
+
+def test_fresh_import_declines_stale_price_context_and_reuses_sealed_price(tmp_path):
+    from process_support import fresh
+
+    cache_dir, stale_dir, mid_dir = tmp_path / "cache", tmp_path / "stale", tmp_path / "mid"
+    for path in (cache_dir, stale_dir, mid_dir):
+        path.mkdir()
+
+    first = fresh(_FRESH_LATE_IMPORT_PRICE, str(cache_dir), str(stale_dir), str(mid_dir),
+                  cache_dir=cache_dir, platforms="cpu")
+    assert (first["cold_start"] and first["cold_before_rewrite"] and first["grew"]
+            and first["before_price"] and first["stale_declined"]), first
+    assert first["fused"] and first["stale_ops"] == first["ops"], first
+    assert first["stored"] == 1 and first["stale_stored"] == 0 and first["hits"] == 0, first
+    assert (first["mid_key_valid"] and first["mid_grew"] and first["mid_taken"]
+            and first["mid_stored"] == 0), first
+    second = fresh(_FRESH_LATE_IMPORT_PRICE, str(cache_dir), str(stale_dir), "",
+                   cache_dir=cache_dir, platforms="cpu")
+    assert second["cold_start"] and second["cold_before_rewrite"] and second["grew"], second
+    assert second["stale_declined"] and second["ops"] == first["ops"], second
+    assert second["stale_ops"] == first["ops"], second
+    assert second["stored"] == 1 and second["stale_stored"] == 0 and second["hits"] == 1, second
+
+
 def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes():
     from dew.algebra import fusion, terms
 
