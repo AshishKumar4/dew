@@ -230,13 +230,17 @@ def test_a_vmapped_dense_products_bias_epilogue_reads_its_rows_rank_equal():
 
     def hooked(x, bias):
         return gemm.gemm(x, w, epilogue=Hook(lambda acc, b: acc + b.astype(acc.dtype),
-                                             (Side(bias, (None, "columns")),)), out_dtype=jnp.float32)
+                                             (Side(bias, (None, "columns")),)), out_dtype=jnp.float32,
+                         interpret_on_cpu=True)
 
     def plain(x, bias):
         return jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32)) + bias
 
-    got, pull = jax.vjp(jax.vmap(hooked), x, bias)
+    # Under strict rank promotion, as a layer's checks run: the grouped launch's tables broadcast explicitly.
+    with jax.numpy_rank_promotion("raise"):
+        got, pull = jax.vjp(jax.vmap(hooked), x, bias)
+        grads = pull(dy)
     want, pull_want = jax.vjp(jax.vmap(plain), x, bias)
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    for g_, w_ in zip(pull(dy), pull_want(dy), strict=True):
+    for g_, w_ in zip(grads, pull_want(dy), strict=True):
         np.testing.assert_array_equal(np.asarray(g_, np.float32), np.asarray(w_, np.float32))
