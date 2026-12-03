@@ -390,8 +390,18 @@ def tile_callable(hook) -> bool:
     if isinstance(hook, tuning.Prepared):
         hook = hook.source
     if isinstance(hook, functools.partial) and hook.func is _unsqueezed:
-        return _program(hook.args[0]) is not None
-    return _program(hook) is not None or _declared_local(hook)
+        hook = hook.args[0]
+        return _restricts(hook)
+    return _restricts(hook) or _declared_local(hook)
+
+
+def _restricts(hook) -> bool:
+    """Whether `hook` is Dew's restriction of a whole program to a fragment (`_program`): a cell of rows that
+    computes it, never a whole program handed off (`RowProgram.cell` None), which is called only whole."""
+    rule = _program(hook)
+    if isinstance(rule, RowProgram):
+        return rule.cell is not None
+    return rule is not None
 
 
 def _declared_local(hook) -> bool:
