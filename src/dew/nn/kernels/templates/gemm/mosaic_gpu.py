@@ -1984,9 +1984,9 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 mine_depth = pl.ds(tiles.share_row(wg), tiles.share)
                 mine_columns = (wg * atoms_each, atoms_each, atoms_each * consumers > block_n // atom)
                 fixed_refs = [smem.at[wg] for smem in fixed_smems]
-                # A dense call's one group: rows 0 to its rows, stated (`dense`).
-                bounds = (starts_gmem[g_i], ends_gmem[g_i]) if dense is None else (0, dense)
-                group = (head, *bounds, steps, block_k)
+                # A dense call's one group: rows 0 to its rows, its steps, stated (`dense`).
+                group = ((head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k) if dense is None
+                         else (0, 0, dense, -(-dense // block_k), block_k))
                 if active:
                     # A side operand by group at the tile's (`axes.at_group`).
                     family.loaded([(side_gmems[i].at[axes.named(prologue_axes[i], {'depth': depth} | (
@@ -2141,9 +2141,10 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
         head = pl.multiple_of(block_starts_gmem[g_i], origin)
         steps = jnp.where(sizes_gmem[g_i] > 0, blocks_gmem[g_i], 0)
     else:
-        head, steps = 0, dense_steps
+        # Stated where the walk counts its trips (its schedule's steps); its tile's values as traced ones.
+        head, steps = jnp.int32(0), jnp.int32(dense_steps)
     first = head + start * tiles.block_k
-    walks = steps if count is None else count
+    walks = (steps if dense_steps is None else dense_steps) if count is None else count
 
     def at(j):
         return stepped_rows(first, j, tiles.block_k, origin)
@@ -2191,7 +2192,8 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
                  side_gmems[i].at[axes.placed(prologue_axes[i], {'rows': axes.WHOLE}, depth)],
                  lambda j, side_axes=prologue_axes[i]: axes.placed(side_axes, {'rows': at(j)}, 0))
                 for position, i in enumerate(stepped)}}
-    return walks > 0, walks, views, (g_i, depth, columns, steps, start, gathered, index[-1], head)
+    tile = (g_i, depth, columns, steps, start, gathered, index[-1], head)
+    return jnp.asarray(walks > 0), walks, views, tile
 
 
 def _segmented(tail: tail_of.Tail | None, index, programs: int, tiles: int, order, groups: int) -> tuple:
