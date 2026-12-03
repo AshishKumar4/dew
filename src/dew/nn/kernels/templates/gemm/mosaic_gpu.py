@@ -2137,14 +2137,15 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     columns = pl.ds(n_i * width, width)
     # The program's first step's first row: its group's first step's (`boundaries.step_origin`), whole steps
     # on.
-    if dense_steps is None:
-        head = pl.multiple_of(block_starts_gmem[g_i], origin)
-        steps = jnp.where(sizes_gmem[g_i] > 0, blocks_gmem[g_i], 0)
-    else:
-        # Stated where the walk counts its trips (its schedule's steps); its tile's values as traced ones.
-        head, steps = jnp.int32(0), jnp.int32(dense_steps)
+    head = pl.multiple_of(block_starts_gmem[g_i], origin)
+    steps = jnp.where(sizes_gmem[g_i] > 0, blocks_gmem[g_i], 0)
     first = head + start * tiles.block_k
-    walks = (steps if dense_steps is None else dense_steps) if count is None else count
+    walks = steps if count is None else count
+    active = walks > 0
+    if dense_steps is not None and count is None:
+        # Stated where the walk counts its trips alone: a constant made in the kernel's trace (a
+        # `jnp.where` of constants) is a captured array, which the launch reads as a buffer, not a scalar.
+        walks = dense_steps
 
     def at(j):
         return stepped_rows(first, j, tiles.block_k, origin)
@@ -2193,7 +2194,7 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
                  lambda j, side_axes=prologue_axes[i]: axes.placed(side_axes, {'rows': at(j)}, 0))
                 for position, i in enumerate(stepped)}}
     tile = (g_i, depth, columns, steps, start, gathered, index[-1], head)
-    return jnp.asarray(walks > 0), walks, views, tile
+    return active, walks, views, tile
 
 
 def _segmented(tail: tail_of.Tail | None, index, programs: int, tiles: int, order, groups: int) -> tuple:
