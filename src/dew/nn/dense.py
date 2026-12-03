@@ -498,6 +498,33 @@ class Dense(_LinearEnvelope, nn.Dense):
         Qwix rule over its module path answers: what a parent joining it with others reads (`joined`)."""
         return intercepted()
 
+    def ruled(self) -> bool:
+        """Whether a Qwix rule matches this layer's product at its own path (`_ruled`), asked within its own
+        scope: a quantization's rule over it, beside a scope that rules none of its products
+        (`column_product`)."""
+        return _ruled()
+
+    def owned_columns(self, inputs: Array, spans: Sequence[tuple[int, int]]) -> jax.Array | None:
+        """`column_product` of a layer under a quantization's scope (`INTERCEPTED`, a direct Qwix
+        provider's), run within its own scope, so a rule over its path reads its path as its whole call's
+        does: each span's columns of its kernel (`quantization.kernel_columns`: a stored quantized kernel's
+        with its scales, each column's own) multiplied as its whole call multiplies its kernel (`_biased`:
+        the rule's product, or lax's accumulated one where none matches), its bias's columns added, side by
+        side. None where a span cuts a scale's tile."""
+        from dew.quantization import kernel_columns
+
+        parts = kernel_columns(nn.meta.unbox(self.get_variable("params", "kernel")), spans)
+        if parts is None:
+            return None
+        bias = nn.meta.unbox(self.get_variable("params", "bias")) if self.use_bias else None
+        outputs = []
+        for part, (start, end) in zip(parts, spans, strict=True):
+            stored = None if bias is None else bias[start:end]
+            rows, kernel, added = _promoted(self, inputs, part, stored)
+            dimensions = (((rows.ndim - 1,), (0,)), ((), ()))
+            outputs.append(_biased(self, rows, kernel, dimensions, added, lambda bias: bias, stored))
+        return outputs[0] if len(outputs) == 1 else jnp.concatenate(outputs, axis=-1)
+
     def _linear(self, inputs: Array) -> jax.Array:
         width = jnp.shape(inputs)[-1]
         axes = self.kernel_axes
@@ -576,17 +603,21 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
     call: a plain `Dense` (`_plain_dense`) promoting by flax's own `promote_dtype` on its default product, its
     bias the parameter it declares, held where it takes one, and its kernel its parameter, or a packed
     matrix over it (`packed_matrix`: its columns' codes and scales, `columns`, multiplied by its own product,
-    `Dense._packed`; a window the layer decodes, its decode's), no wrapper owning, intercepting or watching
-    its call (`watched_or_owned`, asked before any method of it is called; `Dense.product_owned`: a
-    quantizer's rule over its path), a low-precision recipe taking the columns as it takes the whole
-    (`projections.recipe_keeps`: each span on its blocks, an NVFP4 weight's tensor scale the whole kernel's),
-    and inputs to multiply. Its operands are promoted whole, its kernel placed as its whole product places it
-    (`projections.dot_general`'s `columns`), its product the recipe's or the template's over the columns,
-    a delayed recipe's rows at the layer's history's scale, this call's amax recorded once (`history_scale`,
-    `recorded`), as its whole call records it. None elsewhere: its caller then takes its whole call (row
-    15047: a user's interceptor's call is its own). What a packed group's member reads of its own input
-    (`dew.nn.joined.members_apart`)."""
-    if type(layer) is not Dense or watched_or_owned(layer) or jnp.size(inputs) == 0 or layer.product_owned():
+    `Dense._packed`; a window the layer decodes, its decode's; a window its launch multiplies, columns its
+    tiles take whole, `window.takes_width`), no interceptor or capture of a caller's watching its call
+    (`intercepting`, `observed`: its call is the watcher's), a low-precision recipe taking the columns as it
+    takes the whole (`projections.recipe_keeps`: each span on its blocks, an NVFP4 weight's tensor scale the
+    whole kernel's), and inputs to multiply. Under a quantization's scope (`INTERCEPTED`, a direct Qwix
+    provider's) its columns are its kernel's columns multiplied in its own scope (`Dense.owned_columns`: a
+    served quantized kernel's with its stored scales), but where a training rule owns its product (Qwix
+    finds a quantized-training rule's weight by its parameter's identity, which no column of it is, and a
+    backward quantization scales its transposed kernel across every column). Its operands are promoted
+    whole, its kernel placed as its whole product places it (`projections.dot_general`'s `columns`), its
+    product the recipe's or the template's over the columns, a delayed recipe's rows at the layer's history's
+    scale, this call's amax recorded once (`history_scale`, `recorded`), as its whole call records it. None
+    elsewhere: its caller then takes its whole call (row 15047). What a packed group's member reads of its own
+    input (`dew.nn.joined.members_apart`)."""
+    if type(layer) is not Dense or jnp.size(inputs) == 0 or intercepting(layer) or observed(layer):
         return None
     depth = jnp.shape(inputs)[-1]
     width = sum(end - start for start, end in spans)
@@ -605,7 +636,9 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         from .kernels.templates.gemm.window import takes_width
 
         matrix = layer.get_variable(QUANTIZATION, "kernel")
-        if not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, layer.features):
+        # A rule over a packed kernel its whole call refuses (`Dense._packed`).
+        if (not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, layer.features)
+                or layer.ruled()):
             return None
         if isinstance(matrix, Bf16Window) and _windowed(layer, depth, bias) and not takes_width(width):
             # A window's columns a launch tile takes no whole of run another route than its whole call's.
@@ -616,6 +649,13 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
             return layer._packed(inputs, matrix.columns(spans), kept, width)
         # A window the layer multiplies as its kernel (`_windowed`), decoded, as its whole call decodes it.
         kernel = matrix.admitted().decoded()
+    elif INTERCEPTED.value or providing():
+        from dew.quantization import Annotated
+
+        stored = nn.meta.unbox(layer.get_variable("params", "kernel"))
+        if layer.ruled() and not isinstance(stored, Annotated):
+            return None
+        return layer.owned_columns(inputs, spans)
     else:
         kernel = nn.meta.unbox(layer.get_variable("params", "kernel"))
         if not _held(kernel, (depth, layer.features)):

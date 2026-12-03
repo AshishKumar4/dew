@@ -1,8 +1,9 @@
 """A layer's output columns read apart (`dew.nn.dense.column_product`, row 15047), what a packed group's
 member reads of its own input (`dew.nn.joined.members_apart`): over a packed matrix (an NVFP4, ternary or
 bfloat16 window kernel) and under a low-precision recipe whose blocks hold the columns, those columns of the
-layer's whole call, bit for bit, forward and backward, its compiled program narrower; a recipe whose blocks a
-span cuts leaves the call whole."""
+layer's whole call, bit for bit, forward and backward, its compiled program narrower; and served under a
+post-training quantization, its stored kernel's columns with their scales. A recipe whose blocks a span cuts,
+and a quantized-training rule, leave the call whole."""
 
 import dataclasses
 
@@ -10,13 +11,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from low_precision_support import nvfp4
 
 from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, column_product
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 from dew.nn.kernels.generation import run_precision
 from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
-from dew.quantization import QUANTIZATION
+from dew.quantization import QUANTIZATION, Quantization, quantize_for_serving
 from dew.telemetry.instrumentation import hlo_flops
 
 SPANS = ((5, 70), (130, 161))
@@ -146,3 +148,41 @@ def test_a_delayed_nvfp4_layers_columns_read_apart_record_its_rows_once_at_its_h
     recorded = [jax.tree.leaves(tree[NVFP4_AMAX]) for tree in (sown, held)]
     assert len(recorded[0]) == len(recorded[1]) == 1
     np.testing.assert_array_equal(np.asarray(recorded[0][0]), np.asarray(recorded[1][0]))
+
+
+class _Reads(nn.Module):
+    """A layer's whole call or its columns read apart (`column_product`), from a parent's scope as a packed
+    group's member reads them (`joined.members_apart`)."""
+
+    spans: tuple[tuple[int, int], ...] | None = None
+
+    @nn.compact
+    def __call__(self, rows):
+        layer = Dense(96, name="proj")
+        if self.spans is None:
+            return layer(rows)
+        return column_product(layer, rows, self.spans)
+
+
+SERVED_SPANS = ((8, 40), (64, 96))
+"""A served layer's columns read apart: per-column scales, so any column holds its own."""
+
+
+@pytest.mark.parametrize("weight_only", [True, False], ids=["weights-alone", "weights-and-activations"])
+def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weight_only):
+    """A layer served under post-training quantization (`quantize_for_serving`: its kernel stored int8 a
+    column at a time, its activations quantized a row at a time where the rule asks) reads its columns apart
+    in its own scope (`Dense.owned_columns`): each span's columns of its stored kernel, scales and all
+    (`quantization.kernel_columns`), multiplied by its rule's product, its bias's columns added: those
+    columns of its whole served call, bit for bit. Under quantized training the rule finds its weight by its
+    parameter (a column of it is none) and the call stays whole (None)."""
+    rows = jnp.asarray(np.random.default_rng(15050).standard_normal((6, 64)), jnp.float32)
+    spec = Quantization(weight_only=weight_only)
+    whole = _Reads()
+    variables = whole.init(jax.random.key(0), rows)
+    served, stored = quantize_for_serving(whole, variables, spec, rows)
+    apart, _ = quantize_for_serving(_Reads(SERVED_SPANS), variables, spec, rows)
+    got = np.asarray(jax.jit(apart.apply)(stored, rows), np.float32)
+    want = _columns(np.asarray(jax.jit(served.apply)(stored, rows), np.float32), SERVED_SPANS)
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+    assert spec.apply(_Reads(SERVED_SPANS)).apply(variables, rows) is None
