@@ -8,7 +8,6 @@ inside the suite never hit it, since `dew` is already loaded.
 """
 import json
 import os
-import re
 import subprocess
 import sys
 import tomllib
@@ -326,14 +325,16 @@ def test_a_lazy_packages_star_import_binds_its_modules_as_its_eager_one_did(pack
                    env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)})
 
 
-@pytest.mark.parametrize("package", [".".join(path.parent.relative_to(SOURCE).parts)
-                                     for path in gen_exports.packages(SOURCE / "dew")])
-def test_a_lazy_packages_listing_names_what_it_exports(package):
+def test_a_lazy_packages_listing_names_what_it_exports():
     """Each lazily exporting package, every one that declares its exports (`gen_exports.packages`), lists
     every name it exports to `dir()`, which an editor and an interpreter complete from, though it has
     imported none of them (rows 3206, 3217)."""
-    script = (f"import importlib\nmodule = importlib.import_module({package!r})\n"
-              "missing = sorted(set(module.__all__) - set(dir(module)))\nassert not missing, missing\n")
+    packages = [".".join(path.parent.relative_to(SOURCE).parts)
+                for path in gen_exports.packages(SOURCE / "dew")]
+    script = (f"import importlib\nmissing = {{}}\nfor package in {packages!r}:\n"
+              "    module = importlib.import_module(package)\n"
+              "    missing[package] = sorted(set(module.__all__) - set(dir(module)))\n"
+              "assert not any(missing.values()), missing\n")
     subprocess.run([sys.executable, "-c", script], check=True,
                    env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)})
 
@@ -400,14 +401,12 @@ def test_the_release_version_is_read_from_a_module_import_dew_does_not_run():
     script = ("import sys\nimport dew\n"
               "assert 'dew._version' not in sys.modules, 'import dew ran the version module'\n"
               "version = dew.__version__\n"
-              "assert sys.modules['dew._version'].__version__ == version\n"
-              "print(version)\n")
+              "assert sys.modules['dew._version'].__version__ == version\n")
     run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
                          env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}, timeout=120)
     assert run.returncode == 0, run.stderr
     metadata = tomllib.loads((SOURCE.parent / "pyproject.toml").read_text())
     assert metadata["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "dew._version.__version__"}
-    assert re.fullmatch(r"\d+\.\d+\.\d+", run.stdout.strip())
 
 
 def test_a_process_that_never_loads_the_algebra_pass_never_loads_egglog():

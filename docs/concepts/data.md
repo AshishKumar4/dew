@@ -4,7 +4,6 @@ A `Dataset` is one chain: a source, the steps that read its records, and a prese
 
 For a named text corpus, a source and the `lm` preset download and prepare what the read needs:
 
-<!-- not run: downloads Tiny Shakespeare from the Hub -->
 ```python
 from dew.data import Hub, presets
 
@@ -89,7 +88,6 @@ A `Hub` source keeps, with the Hub offline (`HF_HUB_OFFLINE=1`), what an online 
 
 For example, a prepared image source is:
 
-<!-- not run: needs prepared TFDS data -->
 ```python
 from dew.data import TFDS, images, presets
 
@@ -169,7 +167,6 @@ Use a fresh output directory: exports commit immutable shards and a manifest, an
 
 [recipes/lm/mixture.py](https://github.com/AshishKumar4/dew/blob/main/recipes/lm/mixture.py) mixes three public sources, each pinned to a Hub commit and streamed from its own Parquet shards: English Wikipedia's 2023-11-01 dump, The Stack v1's filtered Python functions and UltraChat 200k's SFT conversations. Text and code are tokenized, a conversation is rendered through the tokenizer's chat template (SmolLM2's, pinned), and the three are mixed at 70/20/10 by valid target tokens, then cut to the row's length and packed (the recipe pins each to a commit):
 
-<!-- not run: streams three datasets from the Hub -->
 ```python
 from transformers import AutoTokenizer
 
@@ -295,7 +292,6 @@ The CUDA autotuner printed a delay-kernel timing warning during compilation.
 These numbers come from synchronized wall-clock intervals after compilation
 and warmup, not from the autotuner's kernel timer.
 
-<!-- not run: needs prepared Flowers data and a GPU -->
 ```bash
 python tools/benchmark_image_pipeline.py \
     --flowers data/oxford_flowers102/2.1.1 \
