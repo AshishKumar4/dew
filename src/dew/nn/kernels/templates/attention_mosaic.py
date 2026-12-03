@@ -131,6 +131,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     reducing,
     refused,
     scaled_drop,
+    scopes_products,
     score_places,
     split_queries,
     streams_operands,
@@ -638,7 +639,28 @@ class MosaicForward(_Mainloop[Tiles]):
         in_place = rewalks_in_place(family, args["query"], args["value"], masked=self.masked,
                                     has_output_mod=self.output_mod is not None,
                                     in_key=self.reads_key_slot(family), target=target)
+        config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
+
+    def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: generation.GpuTarget) -> Tiles:
+        """`config` with its register family's main walk deferring its weighted values a step
+        (`attention_mosaic_deferred`, FlashAttention 3's PV under the next softmax) where its pin names
+        neither and the step's weights carried across it fit the consumers' registers: an H100's derived 64 x
+        128 at width 128 defers, faster than taking turns alone (M-NA-91: 1.26 and 1.20 FA3's time against
+        1.35 and 1.33, causal and full); its 64 x 256 at width 64 holds two weights tiles and its logits
+        beside its sums, past 240 (ptxas spilled 192 bytes), and does not."""
+        if (config.ahead is not None or config.natural_form or scopes_products(family)
+                or ba.arguments.get("drop") is not None):
+            return config
+        if ring_stages(family, config, self.keys) < 3:
+            # Its values' slot is held a step longer: two slots left the ring refilling behind the walk (a
+            # GH200's 64 x 64 at width 256 on two stages ran 1.84 FA3's time deferred, 1.34 not, M-NA-94).
+            return config
+        deferring = dataclasses.replace(config, ahead=True)
+        ahead = self._ahead(ba, deferring, target)
+        registers = self.registers(ba, deferring, target=target) if ahead else None
+        fits = registers is not None and registers <= self.register_budget(config, target)
+        return deferring if fits else config
 
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> bool:
         """Its launch's (`_launch_legal`), and a fold's natural rewalk at the tiles the config names (the
@@ -1074,8 +1096,9 @@ class MosaicForward(_Mainloop[Tiles]):
         col_blocks = _column_blocks_of(family, query.dtype, value.shape[-1])
         if config.columns is not None:
             col_blocks = [c for c in col_blocks if c is not None and c <= config.columns]
+        # Each candidate the rewalk as it launches (`Tiles.relaunch`), its schedule its own, not the pin's.
         relaunches = (dataclasses.replace(config, block_k=block, consumers=consumers, natural_form=True,
-                                          columns=columns)
+                                          columns=columns, ahead=None, turns=None)
                       for columns in col_blocks
                       for consumers in range(config.consumers, 0, -1)
                       for block in walked_extents(family, query.dtype, config.block_k, parts=self.parts)
@@ -1110,7 +1133,7 @@ class MosaicForward(_Mainloop[Tiles]):
         refused: set[Tiles] = set()
         while (fallback := self._tiles(ba, target, skip=family, refused=refused, priced=priced)) is not None:
             relaunch = fallback.relaunch if fallback.relaunch_k is not None else dataclasses.replace(
-                fallback, natural_form=True)
+                fallback, natural_form=True, ahead=None, turns=None)
             if not (self._launch_legal(ba, relaunch, target) and self.proposes(ba, relaunch, target)):
                 return None
             launched = dataclasses.replace(config, relaunch_family=relaunch.family,

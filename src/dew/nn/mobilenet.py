@@ -20,6 +20,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.dropout import Dropout
+from dew.nn.precision import broadcast_summed
 
 from .activations import gelu_tanh
 from .attention import scaled_dot_product_attention
@@ -104,13 +105,18 @@ class MobileConvNormAct(nn.Module):
 
 
 class MobileLayerScale(nn.Module):
+    """A channel's learned scale of a block's output (timm's `LayerScale2d`, `gamma`), spread over the
+    positions as a bias is (`precision.broadcast_summed`): its gradient, each channel's sum over every
+    position, sums at fp32 in blocks on a CPU, where the plain broadcast's transpose, which XLA:CPU sums in
+    order, loses about a rounding a position (Gemma 3n's post-SGD logits, carried by these gradients, 2.02
+    times the reference's error from float64 on an AVX2 host)."""
     initial_value: float
 
     @nn.compact
     def __call__(self, x):
         gamma = self.param("gamma", declared(nn.initializers.constant(self.initial_value), ("embed",)),
                            (x.shape[-1],), jnp.float32)
-        return x * gamma.astype(x.dtype)
+        return x * broadcast_summed(gamma, x.shape, (x.ndim - 1,), dtype=x.dtype)
 
 
 @dataclasses.dataclass(frozen=True)

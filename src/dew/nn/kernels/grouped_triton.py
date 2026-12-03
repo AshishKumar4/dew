@@ -72,7 +72,16 @@ class _Triton(_GroupedLaunch[Tile]):
         # No output stored in a form of its own (`Hooks.out_forms`: the Mosaic template's staged stores
         # alone), a pin's or a direct call's as the selection's.
         formless = not ba.arguments['hooks'].out_forms
-        return formless and held and short and shared and super().legal(ba, config, target)
+        return (formless and held and short and shared and self.tiled_hooks(ba)
+                and self.dense_hook_geometry(ba, config, target) and super().legal(ba, config, target))
+
+    def dense_hook_geometry(self, ba, config: Tile, target) -> bool:
+        """Whether `config`'s fragment spans every axis its hooks need whole (`locality.dense_fits`)."""
+        del target
+        from .templates.gemm.locality import dense_fits
+        extents = self.extents(config)
+        return dense_fits(ba.arguments['hooks'], (extents['rows'], extents['depth']),
+                          (extents['rows'], extents.get('columns', config.block_n)))
 
     @staticmethod
     @abc.abstractmethod
@@ -161,6 +170,8 @@ def _gradient_sides(ba) -> tuple[int, int]:
 class Gmm(_Triton):
     """Each group's rows of `tokens` `[rows, in]` times its matrix of
     `kernel` `[groups, in, out]`, or of its transpose with `trans_rhs`."""
+
+    HANDED_EPILOGUE: ClassVar[bool] = True
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens',)
 

@@ -1,0 +1,95 @@
+"""FlashAttention 3's intra-warpgroup overlap on an H100's forward (`Tiles.ahead` on a register family,
+`attention_mosaic_deferred`): each step's weighted values issued under the next step's logits and softmax,
+on par with the reference interpreted, and its launch compiled unserialized and unspilled on a compile-only
+H100."""
+
+import jax
+import jax.numpy as jnp
+import pytest
+from generation_support import COMPILES_ON_CPU, INTERPRETS
+from reference_error import assert_as_exact
+from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
+
+from dew.nn.kernels import generation
+from dew.nn.kernels.templates import attention as template, attention_mosaic
+
+ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
+"""A call of two 64-key tiles a query block's walk reaches, so a step's deferred product runs under the
+next one's softmax, the first step's from its zero weights and the last's the drain's."""
+
+
+def drawing(width: int):
+    """A draw `(query, key, value)` by seed: unit Gaussians in bf16."""
+    def draw(seed):
+        streams = jax.random.split(jax.random.key(seed), 3)
+        return tuple(jax.random.normal(stream, (ROWS, TOKENS, heads, width), jnp.float32).astype(jnp.bfloat16)
+                     for stream, heads in zip(streams, (HEADS, KV_HEADS, KV_HEADS), strict=True))
+
+    return draw
+
+
+@INTERPRETS
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
+@pytest.mark.parametrize("width", [64, 128])
+def test_a_deferring_forward_is_on_par_interpreted(width, causal):
+    """The H100 forward pinned to defer its weighted values (`Tiles.ahead`) under the interpreter: its output
+    on par with the reference's (check 1)."""
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=causal)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA, ahead=True)
+    target = generation.gpu_target("sm90")
+
+    def ours(query, key, value):
+        with _device(interpret=True, target=target), _pinned(tiles):
+            return attention_mosaic.forward(query, key, value, spans, interpret=True)
+
+    def reference(query, key, value):
+        return template.reference(query, key, value, spans)
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), drawing(width), f"deferring forward {width}",
+                    seeds=SEEDS)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("width", [64, 128])
+def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(width):
+    """Qwen3-8B's 32 heads over 8, 8,192 causal tokens, an H100's forward deferring its weighted values at 64
+    x 128 on two consumers: every launch compiled by ptxas spilling nothing and certified, its warpgroup MMAs
+    not serialized (`mosaic_failures`), where issuing the next logits ahead serialized them at width 128
+    (C7514) and spilled at 64 (C7511)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    tokens, heads, kv_heads = 8192, 32, 8
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    with generation.assumed("sm90"):
+        query = jnp.zeros((1, tokens, heads, width), jnp.bfloat16)
+        key = jnp.zeros((1, tokens, kv_heads, width), jnp.bfloat16)
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        config = op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=True))
+        case = KernelCase("deferring forward", lambda: op.lowering(ba, config))
+        found = compile_mosaic_kernels([case], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("width, block_k", [(64, 256), (128, 128)])
+def test_a_pinned_schedule_leaves_its_natural_rewalk_its_own(width, block_k):
+    """An H100's forward pinned to defer its weighted values (`Tiles.ahead`) rewalks at the tiles the same
+    config unpinned does: the rewalk's candidates are judged at their own schedule, as `Tiles.relaunch`
+    launches them, not the main walk's (row 15201: at width 64 a 64 x 256 rewalk holding deferred weights
+    states 298 registers past 240, so the pin's schedule dropped it)."""
+    spans = template.spans(8192, 8192, 2, causal=True)
+    query = jnp.zeros((2, 8192, 32, width), jnp.bfloat16)
+    key = jnp.zeros((2, 8192, 8, width), jnp.bfloat16)
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        walks = [op.completed(ba, attention_mosaic.Tiles(64, block_k, 3, 2, family=WGMMA, ahead=ahead))
+                 for ahead in (None, True, False)]
+    tiles = [walk for walk in walks if isinstance(walk, attention_mosaic.Tiles)]
+    rewalks = {(walk.relaunch_k, walk.relaunch_consumers, walk.relaunch_columns) for walk in tiles}
+    assert len(tiles) == 3 and len(rewalks) == 1 and tiles[0].relaunch_k is not None, walks

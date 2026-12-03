@@ -172,7 +172,8 @@ def _packed(sizes: jax.Array, m: int, tile: int, tiles: int, unit: int, first: j
     owns = (before[None, None, :] <= slot) & (slot < through[None, None, :])
     column = jnp.arange(len(TileGroup._fields), dtype=jnp.int32)[None, :, None]
     entry = _columned(column, TileGroup(
-        group=group[None, None, :], block_start=first_rows + (slot - before[None, None, :]) * tile,
+        group=group[None, None, :],
+        block_start=first_rows[None, None, :] + (slot - before[None, None, :]) * tile,
         group_start=starts[None, None, :], group_end=ends[None, None, :],
         matrix=jnp.minimum(group, lengths.shape[0] - 2)[None, None, :] + first))
     return jnp.sum(jnp.where(owns, entry, 0), axis=2, dtype=jnp.int32)
