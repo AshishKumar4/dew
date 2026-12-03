@@ -19,6 +19,8 @@ its path, both before any environment exists to import Dew from."""
 import contextlib
 import http.client
 import json
+import os
+import uuid
 import re
 import socket
 import threading
@@ -396,7 +398,7 @@ class Reply:
 
     status: int
     headers: Mapping[str, str]
-    body: Body | None
+    body: 'Body | FileBody | None'
 
 
 @dataclass(frozen=True)
@@ -486,12 +488,188 @@ class Store:
                 return
 
 
+VERSIONS = ".v"
+"""The suffix of an object's directory of versions."""
+WIDTH = 12
+"""The digits a version's name holds, so a directory's names sort as their versions do."""
+KEPT = 2
+"""The newest versions an object keeps; older ones its writer removes."""
+TRIES = 32
+"""The reads an unconditional write or a read retries past versions another writer took or emptied."""
+
+
+class FileBody:
+    """A version's bytes as `Body` gives an answer's: at most `limit` read in all, past them a
+    ValueError."""
+
+    def __init__(self, data: bytes, limit: int, what: str):
+        if len(data) > limit:
+            raise ValueError(f"{what}: {len(data)} bytes, past the {limit} read")
+        self.data, self.at = data, 0
+
+    def read(self, size: int = -1) -> bytes:
+        end = len(self.data) if size < 0 else min(len(self.data), self.at + size)
+        chunk, self.at = self.data[self.at:end], end
+        return chunk
+
+    def whole(self) -> bytes:
+        return self.read()
+
+
+@dataclass(frozen=True)
+class FileStore:
+    """The store rooted at `root`, a directory every node shares. Immutable, so threads share one."""
+
+    root: Path
+
+    def versions(self, key: str) -> Path:
+        return self.root / f"{key}{VERSIONS}"
+
+    def newest(self, key: str) -> int:
+        """The newest version of `key`, 0 where it has none. A key with no directory yet is given one, empty
+        (no key, `listed`): a mount that cached its absence would read it absent long after another node wrote
+        it (dew-ci, 2026-12-03: 15 s and more), where it reads a directory it holds again as soon as it
+        changes (in 20 to 60 ms)."""
+        try:
+            names = os.listdir(self.versions(key))
+        except FileNotFoundError:
+            self.versions(key).mkdir(parents=True, exist_ok=True)
+            names = os.listdir(self.versions(key))
+        return max((int(name) for name in names if name.isdigit()), default=0)
+
+    def read(self, key: str) -> tuple[int, bytes | None]:
+        for _ in range(TRIES):
+            version = self.newest(key)
+            if not version:
+                return 0, None
+            path = self.versions(key) / f"{version:0{WIDTH}d}"
+            data = path.read_bytes()
+            if data or self.newest(key) == version:
+                return version, data or None
+        raise Unavailable(f"{key}: its versions changed under every read")
+
+    def linked(self, key: str, version: int, body: bytes) -> bool:
+        """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
+        another took it); its older versions past `KEPT` emptied. Whether it was."""
+        directory = self.versions(key)
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary = directory / f".{uuid.uuid4().hex}"
+        with open(temporary, "wb") as written:
+            written.write(body)
+            written.flush()
+            os.fsync(written.fileno())
+        try:
+            os.link(temporary, directory / f"{version:0{WIDTH}d}")
+        except FileExistsError:
+            return False
+        finally:
+            temporary.unlink()
+        for name in os.listdir(directory):
+            if name.isdigit() and int(name) <= version - KEPT:
+                with contextlib.suppress(FileNotFoundError):
+                    old = directory / name
+                    if old.stat(follow_symlinks=False).st_size:
+                        empty = directory / f".{uuid.uuid4().hex}"
+                        empty.touch()
+                        os.replace(empty, old)
+        return True
+
+    def written(self, key: str, body: bytes, headers: Mapping[str, str]) -> None:
+        """`body` written at `key`, on `headers`' condition (If-Match: an ETag; If-None-Match: *): `Conflict`
+        where it does not hold or another write took the version it would make."""
+        given = {name.lower(): value for name, value in headers.items()}
+        if "if-match" in given:
+            after = int(given["if-match"].strip('"'))
+            version, current = self.read(key)
+            if current is None or version != after or not self.linked(key, after + 1, body):
+                raise Conflict(f"{key}: not at version {after}")
+            return
+        if given.get("if-none-match") == "*":
+            version, current = self.read(key)
+            if current is not None or not self.linked(key, version + 1, body):
+                raise Conflict(f"{key}: written already")
+            return
+        for _ in range(TRIES):
+            if self.linked(key, self.newest(key) + 1, body):
+                return
+        raise Unavailable(f"{key}: every version it reached was taken")
+
+    def listed(self, prefix: str) -> list[str]:
+        """Every key under `prefix` (a string's prefix, as the Worker's listing takes it), without it,
+        sorted."""
+        base = self.root / prefix.rpartition("/")[0] if "/" in prefix else self.root
+        found = []
+        for directory, names, _ in os.walk(base):
+            for name in list(names):
+                if name.endswith(VERSIONS):
+                    key = os.path.relpath(Path(directory) / name, self.root)[:-len(VERSIONS)]
+                    # A directory a reader made (`newest`) holds no version: no key.
+                    versions = Path(directory) / name
+                    latest = max((n for n in os.listdir(versions) if n.isdigit()), default=None)
+                    if key.startswith(prefix) and latest and (versions / latest).stat().st_size:
+                        found.append(key[len(prefix):])
+                    names.remove(name)
+        return sorted(found)
+
+    @contextlib.contextmanager
+    def request(self, method: str, key: str = "", *, query: Mapping[str, str] | None = None,
+                headers: Mapping[str, str] | None = None, body: bytes | None = None,
+                limit: int = MAX_BYTES, until: float | None = None) -> Iterator[Reply]:
+        """`Store.request`'s answer to `method` on `key`, from the files: a key or a body the Worker would
+        refuse is a ValueError; a write whose condition fails `Conflict`; any other failure of the filesystem
+        `Unavailable`. A listing (`query`'s `list`) answers every key in one page."""
+        if key and not valid(key):
+            raise ValueError(f"the store takes no key {key!r}")
+        if body is not None and not CONTRACT["min_bytes"] <= len(body) <= MAX_BYTES:
+            raise ValueError(f"a body of {len(body)} bytes, outside the store's "
+                             f"{CONTRACT['min_bytes']} to "
+                             f"{MAX_BYTES}")
+        if until is not None and time.monotonic() >= until:
+            raise Unavailable(f"{method} {key}: no time left to ask")
+        try:
+            if method == "GET" and not key and query and "list" in query:
+                page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
+                yield Reply(200, {}, FileBody(page, len(page), "a listing"))
+            elif method in ("GET", "HEAD"):
+                version, data = self.read(key)
+                if data is None:
+                    yield Reply(404, {}, None)
+                else:
+                    tag = {"ETag": f'"{version}"', "Content-Length": str(len(data))}
+                    read = None if method == "HEAD" else FileBody(data, limit, f"GET {key}")
+                    yield Reply(200, tag, read)
+            elif method == "PUT":
+                self.written(key, body or b"", headers or {})
+                yield Reply(200, {}, None)
+            elif method == "DELETE":
+                self.written(key, b"", {})  # a tombstone keeps epochs monotonic across recreation
+                yield Reply(204, {}, None)
+            else:
+                raise Refused(f"the store answers no {method}")
+        except OSError as error:
+            raise Unavailable(f"{method} {key}: {error}") from error
+
+    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None) -> bytes | None:
+        with self.request("GET", key, limit=limit, until=until) as reply:
+            return None if reply.body is None else reply.body.whole()
+
+    def put(self, key: str, body: bytes, until: float | None = None) -> None:
+        with self.request("PUT", key, body=body, until=until):
+            pass
+
+    def delete(self, key: str) -> None:
+        with self.request("DELETE", key):
+            pass
+
+    def keys(self, prefix: str, until: float | None = None) -> Iterator[str]:
+        yield from self.listed(prefix)
+
+
 def opened(url: str, token: str, user_agent: str, timeout: float, send: Sender = urllib_send):
     """The store at `url`: the R2 Worker's (`Store`), or, for a file:// URL, the shared filesystem's under its
-    path (`file_store.FileStore`, the train CI's fleet's), which keeps the Worker's contract, so its callers
+    path (FileStore), which keeps the Worker's contract, so its callers
     move to it by the URL alone."""
     if url.startswith("file://"):
-        from tools.armada.file_store import FileStore
         return FileStore(Path(urllib.parse.urlparse(url).path))
     return Store(url, token, user_agent, timeout, send)
 

@@ -60,10 +60,6 @@ def store(token: str) -> Store:
     return r2.opened(os.environ["DEW_XLA_CACHE_URL"], token, "dew-ci-test-cache", timeout=10, send=SEND)
 
 
-PAYLOADS = tuple(f"{CACHE_PREFIX}{family}/"
-                 for family in ("", "-inputs", "-green", "-main", "-baseline", "-need"))
-"""The families of records' keys a store's age trim may remove (file_store.trimmed): every one but the epochs
-(`epoch_key`), the only ones written on a condition, whose metadata stays for good (Main, 2026-12-03)."""
 
 
 def record_key(python: str, row_name: str, held: str, inputs: str | None = None) -> str:

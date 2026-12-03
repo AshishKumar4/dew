@@ -4,13 +4,12 @@ the compare-and-swap records.py's epochs rest on, under writers racing in separa
 import json
 import multiprocessing
 import os
-import time
 from pathlib import Path
 
 import pytest
 
-from tools.armada import file_store, r2, records
-from tools.armada.file_store import FileStore
+from tools.armada import r2
+from tools.armada.r2 import FileStore
 
 
 def test_a_file_url_opens_the_filesystem_store_and_it_answers_as_the_worker_does(tmp_path):
@@ -95,30 +94,33 @@ def test_racing_writers_in_separate_processes_lose_no_swap_and_take_no_version_t
     assert not [name for name in kept if name.startswith(".")]
 
 
-def test_a_trim_past_its_ceiling_removes_the_least_used_payloads_to_its_mark_and_nothing_held_nor_an_epoch(
-        tmp_path):
-    """Past `above` bytes in use, a trim removes whole keys of the records' payloads alone, least recently
-    used first, until the bytes they held bring the store to `to`; a key used within `held` seconds stays,
-    and so do an epoch and any key of no payload family, however old. A read stamps a key it finds unused for
-    an hour, so a key read lately is not the oldest."""
+def test_an_old_etag_never_matches_after_delete_and_recreate(tmp_path):
     store = FileStore(tmp_path)
-    now = time.time()
-    payload = records.PAYLOADS[0]
-    ages = {f"{payload}a/old": 10, f"{payload}a/older": 20, f"{payload}a/read": 30, f"{payload}a/new": 0.5,
-            records.epoch_key("3.12", "3.12:tests/test_a.py", "c", "f" * 16): 40, "timings/old": 50}
-    for key, hours in ages.items():
-        store.put(key, b"x" * 8192)
-        version = store.versions(key) / f"{1:012d}"
-        os.utime(version, (now - hours * 3600, now - hours * 3600))
-    assert store.get(f"{payload}a/read") == b"x" * 8192  # read now: stamped, its last use now
-    size = sum(entry.stat().st_blocks * 512 for entry in os.scandir(store.versions(f"{payload}a/old")))
-    # At its ceiling, not past it: nothing trimmed.
-    held = file_store.trimmed(tmp_path, records.PAYLOADS, above=10 * size, to=8 * size, used=10 * size)
-    assert held == {"used": 10 * size, "removed": 0, "freed": 0, "left": 10 * size}
-    trim = file_store.trimmed(tmp_path, records.PAYLOADS, above=size, to=8 * size, held=3 * 3600,
-                              used=10 * size)
-    assert trim["removed"] == 2 and trim["left"] == 10 * size - trim["freed"] <= 8 * size, trim
-    assert [store.get(key) is not None for key in ages] == [False, False, True, True, True, True]
-    # Nothing past the fence of its families: a trim that cannot reach its mark stops short of it.
-    short = file_store.trimmed(tmp_path, records.PAYLOADS, above=size, to=0, held=3 * 3600, used=10 * size)
-    assert short["removed"] == 0 and all(store.get(key) is not None for key in list(ages)[2:])
+    store.put("row/key", b"first")
+    with store.request("GET", "row/key") as read:
+        etag = read.headers["ETag"]
+    store.delete("row/key")
+    with store.request("PUT", "row/key", body=b"second", headers={"If-None-Match": "*"}):
+        pass
+    with pytest.raises(r2.Conflict), store.request("PUT", "row/key", body=b"replay", headers={"If-Match": etag}):
+        pass
+    assert store.get("row/key") == b"second"
+
+
+def test_script_mode_uses_its_own_store_and_conditional_error_type(tmp_path):
+    import subprocess
+    import sys
+
+    module = Path(r2.__file__).parent
+    script = """import sys
+sys.path.insert(0, sys.argv[1])
+import r2
+s = r2.opened(sys.argv[2], '', '', 2)
+s.put('row/k', b'green')
+try:
+    with s.request('PUT', 'row/k', body=b'bad', headers={'If-None-Match': '*'}): pass
+except r2.Conflict: pass
+else: raise AssertionError('conflicting write accepted')
+assert s.get('row/k') == b'green'
+"""
+    subprocess.run([sys.executable, '-I', '-c', script, str(module), tmp_path.as_uri()], check=True)
