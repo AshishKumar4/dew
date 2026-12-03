@@ -36,6 +36,7 @@ from .attention_kernels import (
     DECODE,
     SPLASH_LANES,
     TPU_BACKEND,
+    VALUE_BLOCK,
     AttentionCase,
     cudnn_packs,
     decodes,
@@ -643,7 +644,9 @@ def weighted_values(equation, weights, value, *, precision=None) -> jax.Array:
     keys in blocks (row 13655). The one dot stays where its sum is already one
     float64 sum rounded once (`precision.sums_in_float64`), on an accelerator,
     for a 16-bit product, and where a mesh's Explicit axes split the keys (a
-    block of them need not divide the split).
+    block of them need not divide the split). jax.nn's xla attention, which
+    takes it in one dot, hands a CPU's fp32 call over more keys to the
+    reference path that forms it here (`attention_kernels.XLA_SUPPORTS`).
     """
     if equation != '...hqk,...khd->...qhd':
         raise ValueError(f"weighted_values takes flax's value product, got {equation!r}")
@@ -670,9 +673,6 @@ def weighted_values(equation, weights, value, *, precision=None) -> jax.Array:
     with committed_context((weights, value)):
         return jax.lax.platform_dependent(weights, value, cpu=blocked, default=whole)
 
-
-VALUE_BLOCK = 64
-"""The keys a CPU's fp32 probability-value product sums apart before it joins them (`weighted_values`)."""
 
 
 class Products(NamedTuple):

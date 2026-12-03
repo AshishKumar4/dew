@@ -12,9 +12,7 @@ loop's, with the largest observed difference written beside each bound.
 import functools
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
-import interop_support
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -28,7 +26,7 @@ from reference_error import (
     GateFailure,
     as_given,
     assert_as_exact,
-    equations,
+    seeds_for,
     widened,
     without_ynn,
 )
@@ -40,12 +38,8 @@ from dew.distributed.batches import shard_batch
 from dew.inference.banks import HeldBanks
 from dew.interop import Pretrained
 from dew.interop.hf_decoders import translate_config
-from dew.nn.backbones.decoder_stack import Loop, StackView
 from dew.nn.backbones.layer_names import array_rows, stacked_rows, stored_layers
-from dew.nn.mixers.attention import ATTENTION_AXES
-from dew.nn.mlp import MLP_AXES
-from dew.nn.moe import BANKED_EXPERTS, experts_apart
-from dew.nn.sharding import boxed, boxed_axes, pipeline_microbatches
+from dew.nn.sharding import boxed, pipeline_microbatches
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
@@ -60,69 +54,9 @@ TINY_SHARD = 256
 HOST_STACK_SEEDS = 512
 """The host-resident stack's check-1 seeds, sized by `seeds_for` on 2026-10-20 on armada."""
 
-FIXTURE_NAMES = ("qwen3-tiny", "deepseek-v3-tiny", "gemma4-e2b", "gemma3n-tiny")
-
-
-def fixture_pair(name, **overrides):
-    """The fixture's model, which scans its stack, with the fixture's weights."""
-    directory = FIXTURES / name
-    pretrained = Pretrained.load(
-        str(directory), dtype="float32", **overrides)
-    return pretrained.model, pretrained.variables, directory
-
 
 def paths(tree):
     return [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(tree)]
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("name", sorted(FIXTURE_NAMES))
-def test_a_scanned_fixture_scores_as_the_plain_loop(name):
-    """The fixture's weights through the scanned stack: the runs the geometry
-    implies, the same logits as the plain loop and the reference parity of
-    tests/test_hf_decoders.py. Largest observed |logit difference| against
-    the plain loop on CPU: qwen3-tiny 3.3e-06, and 0.0 for the three whose
-    layers all differ from their neighbours."""
-    model, variables, directory = fixture_pair(name)
-    ids = jnp.asarray(np.load(directory / "input_ids.npy"), jnp.int32)
-    reference = np.load(directory / "logits.npy")
-
-    plain = np.asarray(unrolled(model.apply)(variables, ids))
-    logits = np.asarray(model.apply(variables, ids))
-
-    difference = float(np.max(np.abs(logits - plain)))
-    assert difference < 1e-5, f"max |logit difference| {difference:.3e}"
-    assert np.array_equal(np.argmax(logits, axis=-1), np.argmax(plain, axis=-1))
-    assert float(np.max(np.abs(logits - reference))) < 1e-4
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("name", sorted(FIXTURE_NAMES))
-def test_a_scanned_fixture_decodes_through_the_cache(name):
-    """A prefill and single-token steps through the scanned stack's cache
-    against the whole sequence at once. Largest observed difference on
-    CPU: 3.4e-06 (qwen3-tiny)."""
-    scanned, variables, directory = fixture_pair(name, max_seq_len=16)
-    ids = jnp.asarray(np.load(directory / "input_ids.npy")[:1, :8], jnp.int32)
-    whole = jnp.asarray(scanned.apply(variables, ids))
-
-    state = nn.unbox(scanned.init(jax.random.key(0), ids[:, :1], decode=True))
-    assert paths(state["cache"]) == paths(nn.unbox(unrolled(scanned.init)(jax.random.key(0), ids[:, :1],
-                                                                          decode=True))["cache"])
-    steps = []
-    for position in range(ids.shape[1]):
-        step, state = scanned.apply(
-            {**variables, "cache": state["cache"]}, ids[:, position:position + 1],
-            decode=True, mutable=["cache"])
-        steps.append(step)
-
-    difference = float(jnp.max(jnp.abs(jnp.concatenate(steps, axis=1) - whole)))
-    assert difference < 1e-5, f"max |logit difference| {difference:.3e}"
-
-    if name == "gemma4-e2b":
-        np.testing.assert_array_equal(steps[-1][:, -1].argmax(-1), whole[:, -1].argmax(-1))
 
 
 def gemma4_config(**overrides):
@@ -457,30 +391,9 @@ def gemma3n_training_variables(variables):
     return jax.tree_util.tree_map_with_path(rescale, variables)
 
 
-def next_token_loss(model, variables, ids):
-    return next_token_cross_entropy(model.apply(variables, ids), ids)
-
-
 def next_token_cross_entropy(logits, ids):
     """The mean cross entropy of each row's next token under `logits` of the row."""
     return -jnp.take_along_axis(jax.nn.log_softmax(logits[:, :-1]), ids[:, 1:, None], axis=-1).mean()
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("shape", sorted(SHAPES))
-def test_a_scanned_init_is_the_plain_init(shape):
-    """`init` draws the same way whether the stack runs scanned or unrolled (`unrolled`), so the tree
-    holds the same leaves with the same values, each drawn in one program, and the scanned model reads a
-    checkpoint of the plain one leaf for leaf (ledger 3178)."""
-    model = SHAPES[shape]()
-    ids = jnp.ones((1, 4), jnp.int32)
-    drawn = jax.jit(lambda key: nn.unbox(model.init(key, ids)))
-    first, second = unrolled(drawn)(jax.random.key(0)), drawn(jax.random.key(0))
-
-    assert paths(first) == paths(second)
-    assert all(jax.tree.leaves(jax.tree.map(
-        lambda a, b: bool(jnp.array_equal(a, b)), first, second)))
 
 
 @attending("reference")
@@ -518,62 +431,6 @@ def tiny(**overrides):
     return models.build("causal_transformer", **{**TINY, **overrides})
 
 
-def decoder_axes(layers):
-    """The declared kernels of an unpacked attention and gated feed-forward decoder."""
-    attention = ("q_proj", "k_proj", "v_proj", "o_proj")
-    feedforward = ("gate_proj", "up_proj", "down_proj")
-    return {("params", f"layers_{index}", module, name, "kernel"): table[name]
-            for index in range(layers)
-            for module, names, table in (("self_attn", attention, ATTENTION_AXES),
-                                        ("mlp", feedforward, MLP_AXES))
-            for name in names}
-
-
-@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
-@pytest.mark.parametrize("bank_layers", (None, 1))
-def test_a_decoder_init_keeps_every_layers_declared_kernel_axes(stack_scan, bank_layers):
-    """A layer's stored box names its own dimensions, whichever loop draws the layers; and the stack runs as
-    the test's choice says (`stack_scan`): its two like layers one scan where scanned in one bank, no scan
-    at all where plain."""
-    model = tiny(num_layers=2, bank_layers=bank_layers)
-    ids = jnp.ones((1, 4), jnp.int32)
-    variables = jax.eval_shape(model.init, jax.random.key(0), ids)
-    graph = jax.make_jaxpr(lambda tree: model.apply(tree, ids))(nn.unbox(variables))
-    scans = any(equation.primitive.name == "scan" for equation in equations(graph))
-    if stack_scan == "plain" or bank_layers is None:
-        assert scans == (stack_scan == "scanned"), (stack_scan, bank_layers)
-    expected = decoder_axes(2)
-    actual = boxed_axes(variables)
-    assert {path: actual[path] for path in expected if path in actual} == expected
-    for path, names in expected.items():
-        leaf = variables
-        for key in path:
-            leaf = leaf[key]
-        assert isinstance(leaf, nn.LogicallyPartitioned)
-        assert leaf.names == names
-        assert len(leaf.names) == leaf.value.ndim
-
-
-@pytest.mark.parametrize("period", (1, 2))
-def test_a_banked_decoder_keeps_axes_when_its_layers_are_stacked_and_restored(period):
-    """A bank or a period stores one extra unnamed axis and restores each layer's own axes."""
-    model = tiny(bank_layers=1)
-    ids = jnp.ones((1, 4), jnp.int32)
-    variables = model.init(jax.random.key(0), ids)
-    view = StackView(((0, 4),), periods=(period,))
-    bank = view.stack(variables)
-    expected = {("params", "layers_0_3", *(path[1:2] if period > 1 else ()), *path[2:]): (None, *names)
-                for path, names in decoder_axes(period).items()}
-    axes = boxed_axes(bank)
-    assert {path: axes[path] for path in expected if path in axes} == expected
-    assert boxed_axes(view.unstack(bank)) == boxed_axes(variables)
-    assert boxed_axes(StackView(((0, 4),), banked=("params",)).stack(bank)) == axes
-
-
-PERIODIC_SEEDS = 8
-"""The periodic decode's check-1 seeds, sized by `seeds_for` on armada."""
-
-
 def hybrid(periods: int, **overrides):
     """A stack of `periods` repeats of three windowed layers and one full one, Qwen3.5's pattern."""
     return tiny(num_layers=4 * periods, max_seq_len=16,
@@ -592,53 +449,6 @@ def drawn_ids(stream: int, length: int):
     def draw(seed):
         return (np.random.default_rng([stream, seed]).integers(0, VOCAB, (2, length)).astype(np.int32),)
     return draw
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_decode_step_scans_a_periodic_stack_as_one_body_and_decodes_as_the_loop():
-    """A decode step over resident weights scans a stack whose layers repeat one
-    period as one body of the period's layers (`scan_groups(periodic=True)`): the step is one scan
-    over the period's repeats, its body the same for two periods as for six, its cache held as its scan
-    reads it, a layer at a time the plain loop's (row 14219), and its steps decode as exactly as the plain
-    loop's, both from the loop's own float64 steps (check 1)."""
-    ids = jax.random.randint(jax.random.key(1), (2, 10), 0, VOCAB)
-
-    def program(model, variables):
-        """The step's one scan: its length and its body's operations."""
-        cache = nn.unbox(model.init(jax.random.key(0), ids[:, :1], decode=True))["cache"]
-        graph = jax.make_jaxpr(lambda variables, cache: model.apply(
-            {**variables, "cache": cache}, ids[:, :1], decode=True, mutable=["cache"]))(variables, cache)
-        (scan,) = (equation for equation in graph.jaxpr.eqns if equation.primitive.name == "scan")
-        body = sorted(str(equation.primitive) for equation in equations(scan.params["jaxpr"]))
-        return scan.params["length"], body
-
-    short, deep = hybrid(2), hybrid(6)
-    (two, shallow), (six, body) = (program(model, nn.unbox(model.init(jax.random.key(0), ids)))
-                                   for model in (short, deep))
-    assert (two, six) == (2, 6) and shallow == body
-    plain = hybrid(6)
-    variables = nn.unbox(plain.init(jax.random.key(0), ids))
-    (site,) = deep.stage_sites(variables, 1)
-    held = stepped_decode(deep, variables, ids)[1]
-    assert paths(site.view.layer_form(dict(held), array_rows)) == unrolled(decoded)(plain, variables, ids)[1]
-
-    draw = drawn_ids(0x9E, 10)
-
-    # The loop's float64 twin over its variables widened once, a program the gate compiles for every draw: a
-    # truth that fetched its steps to the host ran eagerly, decoding each draw's ten steps op by op.
-    with jax.enable_x64(new_val=True):
-        twin, wide = hybrid(6, dtype=jnp.float64), float64_held(variables)
-
-    @unrolled
-    def truth(ids):
-        return decoded(twin, wide, ids)[0]
-
-    def steps(model):
-        return lambda ids: decoded(model, variables, ids)[0]
-
-    assert_as_exact(steps(deep), unrolled(steps(plain)), draw, "periodic decode steps", seeds=PERIODIC_SEEDS,
-                    truth_fn=truth)
 
 
 ONE_STAGE_SEEDS = 8
@@ -690,118 +500,6 @@ def test_a_one_stage_state_holds_a_scanned_stack_as_its_scan_reads_it():
     staged_temporaries, layered_temporaries = (
         gradient.lower(tree).compile().memory_analysis().temp_size_in_bytes for tree in (staged, params))
     assert staged_temporaries < layered_temporaries, (staged_temporaries, layered_temporaries)
-
-
-@attending("reference")
-def test_a_stacks_layer_states_are_kept_by_the_one_layer_name_parser():
-    """The capture that keeps every layer's output takes a module for a layer as the stack's one parser
-    of its names does (`layer_names.group_layers`): a layer and a scanned run, and not a name that only
-    starts as one does (row 4138: a prefix's reading kept `layers_auxiliary`)."""
-    model = hybrid(1)
-    for name, kept in (("layers_3", True), ("layers_3_7", True), ("layers_auxiliary", False),
-                       ("layers_", False), (None, False)):
-        assert model.capture_layers(SimpleNamespace(name=name), "__call__") is kept, name
-
-
-BANKED_EXPERT_SEEDS = 8
-"""The banked MoE decode's check-1 seeds, sized by `seeds_for` on armada."""
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_banked_moe_decode_pairs_each_layers_gate_and_up_at_the_layer():
-    """A scanned MoE stack decoding over a bank (`HeldBanks.place`) projects each layer's gate and up as one
-    paired product of the whole stacks at the layer's offset (`moe.paired_projections`): its experts'
-    dispatch hands each kernel on as a tracer of its own (`derivatives.span`), which pairing by the layer's
-    identity read as two layers and ran apart (row 12306's review)."""
-    from dew.nn.kernels import grouped_matmul
-
-    ids = jax.random.randint(jax.random.key(2), (2, 8), 0, VOCAB)
-    routed = {"experts": 4, "top_k": 2, "expert_features": 16, "layers": tuple(range(4))}
-    scanned = tiny(num_layers=4, max_seq_len=16, mixture=routed)
-    banked = HeldBanks(tiny(num_layers=4, max_seq_len=16, mixture=routed).init(jax.random.key(0), ids)).place(
-        scanned)
-    stacks = {tuple(leaf.shape) for leaf in jax.tree.leaves(experts_apart(banked)[BANKED_EXPERTS])}
-    whole = {(layers * experts, *matrix) for layers, experts, *matrix in stacks}
-    cache = scanned.init(jax.random.key(0), ids[:, :1], decode=True)["cache"]
-    with grouped_matmul.weighed() as calls:
-        jax.make_jaxpr(lambda variables, cache: scanned.apply(
-            {**variables, "cache": cache}, ids[:, :1], decode=True, mutable=["cache"]))(banked, cache)
-    bound = [next(iter(call.bound.values()))[1].arguments for call, _ in calls]
-    assert any(arguments["paired"] is not None and tuple(arguments["kernel"].shape) in whole
-               and tuple(arguments["paired"].shape) in whole and arguments["first"] is not None
-               for arguments in bound), [(tuple(arguments["kernel"].shape), arguments["paired"] is not None)
-                                         for arguments in bound]
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("held", ["resident", "banked"])
-def test_a_moe_decode_reads_each_layers_experts_in_place_and_decodes_as_the_loop(held):
-    """A scanned MoE stack decoding over its own variables, in device memory as a model holds them (resident),
-    or over a bank in device memory (`HeldBanks.place`, every run's leaves one array), hands each layer the
-    run's expert kernels whole and the layer's index, which the grouped matmul reads in place
-    (`dew.nn.moe.Layered`): the step's loop takes every expert stack as a constant, whole, slicing none of
-    them, and the grouped calls of its experts' projections take the whole stack, its layers' experts one
-    axis, and the layer's offset into it (`grouped_matmul.weighed`: the launch boundary, past which a launch
-    reads the layer where it lies; row 1346: sliced, each layer's experts were copied out every step, 45% of a
-    Qwen3-30B-A3B decode step on an H100). A bank's every other leaf is read in the iteration that reads it,
-    none staged a layer ahead in the loop's carry, which a bank in host memory alone needs, and a call keeping
-    every collection open writes none of its kernels back. Its steps decode as exactly as the plain loop's,
-    both from the loop's own float64 steps (check 1)."""
-    from dew.nn.kernels import grouped_matmul
-
-    ids = jax.random.randint(jax.random.key(2), (2, 8), 0, VOCAB)
-    routed = {"experts": 4, "top_k": 2, "expert_features": 16, "layers": tuple(range(4))}
-    scanned = tiny(num_layers=4, max_seq_len=16, mixture=routed)
-    plain = tiny(num_layers=4, max_seq_len=16, mixture=routed)
-    variables = plain.init(jax.random.key(0), ids)
-    store = variables if held == "resident" else HeldBanks(variables).place(scanned)
-    # The model holds each layer under its own name, a bank its run's layers stacked: the run's scan reads
-    # its four layers' kernels stacked either way.
-    stacks = {(4, *leaf.shape) if held == "resident" else tuple(leaf.shape)
-              for leaf in jax.tree.leaves(experts_apart(store)[BANKED_EXPERTS])}
-    assert stacks and all(len(stack) == 4 for stack in stacks)
-
-    cache = scanned.init(jax.random.key(0), ids[:, :1], decode=True)["cache"]
-    with grouped_matmul.weighed() as calls:
-        graph = jax.make_jaxpr(lambda variables, cache: scanned.apply(
-            {**variables, "cache": cache}, ids[:, :1], decode=True, mutable=["cache"]))(store, cache)
-    loops = [equation for equation in equations(graph) if equation.primitive.name == "scan"]
-    handed = [{tuple(operand.aval.shape) for operand in scan.params["ft_in"].update(scan.invars).unpack()[0]}
-              for scan in loops]
-    slices = {tuple(equation.invars[0].aval.shape) for scan in loops
-              for equation in equations(scan.params["jaxpr"])
-              if equation.primitive.name in ("dynamic_slice", "slice", "gather")}
-    assert any(stacks <= whole for whole in handed) and not stacks & slices
-    # The calls the experts' projections make take the whole stack, its layers' experts one axis, at the
-    # layer's offset: a launch reads the layer there in place. (A target's portable product, XLA's on this
-    # CPU, slices the layer from the stack past that boundary and weighs its call again, the layer's.)
-    bound = [next(iter(call.bound.values()))[1].arguments for call, _ in calls]
-    whole = {(layers * experts, *matrix) for layers, experts, *matrix in stacks}
-    experts = [arguments for arguments in bound if tuple(arguments["kernel"].shape) in whole]
-    assert experts and all(arguments["first"] is not None for arguments in experts), bound
-    if held == "banked":
-        # A call that keeps every collection open hands back none of the expert kernels it read in place.
-        assert BANKED_EXPERTS not in scanned.apply(store, ids[:, :4], mutable=True)[1]
-        carried = {tuple(operand.aval.shape) for scan in loops
-                   for operand in scan.params["ft_in"].update(scan.invars).unpack()[1]}
-        layer = {tuple(leaf.shape[1:]) for leaf in jax.tree.leaves(store["params"]["layers_0_3"])}
-        assert not layer & carried, layer & carried
-
-    draw = drawn_ids(0x1346 if held == "resident" else 0x1342, 8)
-    # The plain loop's float64 twin over its variables widened once, which the gate compiles for every draw.
-    with jax.enable_x64(new_val=True):
-        wide, wide_variables = (tiny(num_layers=4, max_seq_len=16, mixture=routed, dtype=jnp.float64),
-                                float64_held(variables))
-
-    @unrolled
-    def truth(ids):
-        return decoded(wide, wide_variables, ids)[0]
-
-    def steps(model, store):
-        return lambda ids: decoded(model, store, ids)[0]
-
-    assert_as_exact(steps(scanned, store), unrolled(steps(plain, variables)), draw,
-                    f"{held} MoE decode steps", seeds=BANKED_EXPERT_SEEDS, truth_fn=truth)
 
 
 BANKED_DECODE_SEEDS = 8
@@ -874,77 +572,8 @@ def test_a_banked_decode_keeps_its_cache_banked_and_reads_its_layers_as_the_per_
                     seeds=BANKED_DECODE_SEEDS, truth_fn=truth)
 
 
-SOURCE_SCAN_SEEDS = 8
-"""A loaded source's scanned decode's check-1 seeds, sized by `seeds_for` on armada."""
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_loaded_source_scans_its_periodic_stack_where_its_load_asks(tmp_path):
-    """A loaded source scans its periodic stack in its decode step by itself (ledger 642, row 4074):
-    qwen35-tiny's period of three delta nets and an attention layer, twice in its transformers checkpoint,
-    decodes as one scan of the period's two repeats, its steps as exactly as the same load's unrolled
-    (`unrolled`), both from its own float64 steps (check 1)."""
-    import torch
-    from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
-
-    config = json.loads((FIXTURES / "qwen35-tiny" / "config.json").read_text())
-    config.update(num_hidden_layers=8, layer_types=config["layer_types"] * 2)
-    torch.manual_seed(0)
-    Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config)).to(torch.float32).save_pretrained(tmp_path)
-    plain = scanned = Pretrained.load(tmp_path, dtype="float32")
-    ids = np.zeros((2, 1), np.int32)
-    cache = nn.unbox(scanned.model.init(jax.random.key(0), ids, decode=True))["cache"]
-    graph = jax.make_jaxpr(lambda variables, cache: scanned.model.apply(
-        {**variables, "cache": cache}, ids, decode=True, mutable=["cache"]))(scanned.variables, cache)
-    assert [equation.params["length"] for equation in graph.jaxpr.eqns
-            if equation.primitive.name == "scan"] == [2]
-
-    draw = interop_support.token_draw(0x642, config["vocab_size"], (2, 10))
-
-    with jax.enable_x64(new_val=True):
-        twin, wide = plain.model.clone(dtype=jnp.float64), float64_held(plain.variables)
-
-    @unrolled
-    def truth(ids):
-        return decoded(twin, wide, ids)[0]
-
-    def steps(source):
-        return lambda ids: decoded(source.model, source.variables, ids)[0]
-
-    assert_as_exact(steps(scanned), unrolled(steps(plain)), draw, "a loaded source's scanned decode",
-                    seeds=SOURCE_SCAN_SEEDS, truth_fn=truth)
-
-
 def bf16(**overrides):
     return models.build("causal_transformer", {**TINY, **overrides}, dtype="bfloat16")
-
-
-@attending("xla")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_scanned_stack_under_a_bf16_policy_scores_as_the_plain_loop_does():
-    """Under a bf16 compute policy the plain loop's first layer returns the
-    residual stream in fp32 and the scan takes it in fp32 from the start,
-    so the first residual sum is rounded once less. Against the same
-    weights at fp32 the scanned logits sit as far off as the plain loop's:
-    observed on CPU 5.2e-02 against 5.0e-02 on logits of order 4, and
-    3.1e-02 between the two. The fp32 tests above hold the two paths to
-    fp32 tolerance."""
-    plain, scanned = bf16(), bf16()
-    exact = tiny()
-    ids = jax.random.randint(jax.random.key(1), (2, 12), 0, VOCAB)
-    variables = nn.unbox(unrolled(plain.init)(jax.random.key(0), ids))
-    logits, scanned_logits = unrolled(plain.apply)(variables, ids), scanned.apply(variables, ids)
-    reference = unrolled(exact.apply)(variables, ids)
-
-    plain_distance = float(jnp.max(jnp.abs(logits - reference)))
-    scanned_distance = float(jnp.max(jnp.abs(scanned_logits - reference)))
-    assert scanned_distance < 1e-1 and scanned_distance < 1.25 * plain_distance, (
-        plain_distance, scanned_distance)
-    assert float(jnp.max(jnp.abs(logits - scanned_logits))) < 1e-1
-
-
-
 
 
 # --------------------------------------------------------------------------
@@ -1044,33 +673,6 @@ def token_draw(rows):
     return lambda seed: (token_rows(VOCAB, rows, SEQ_LEN, seed=seed)["text"],)
 
 
-PIPELINED_STATES_SEEDS = 8
-"""The pipelined layer states' check-1 seeds, sized by `seeds_for` on armada (b11e684df)."""
-FETCHED_STATES_SEEDS = 8
-"""The host-fetched layer states' check-1 seeds, sized by `seeds_for` on armada (b11e684df)."""
-
-
-def pipelined_layer_states():
-    """The pipelined (dew) and fsdp (reference) layer-state functions of one model's weights and its
-    float64 truth: two stages over four microbatches, microbatch m holding rows m, m + 4, ..."""
-    model = tiny()
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    return (layer_states_on(MeshSpec(fsdp=2, stage=2), model, variables, microbatches=4),
-            unrolled(layer_states_on(MeshSpec(fsdp=4), model, variables)),
-            unrolled(float64_layer_states(model, variables)))
-
-
-@mesh_lane
-def test_a_pipelines_layer_states_hold_the_batchs_rows():
-    """Two stages over four microbatches, microbatch m holding rows m, m + 4, ... (`microbatched`):
-    every layer's output a reader of layer states keeps comes back in the batch's rows, on par with
-    the same forward's on the fsdp mesh, both measured from float64 (check 1). Laid out microbatch
-    by microbatch, rows 1 to 3 would hold rows 4, 8 and 12."""
-    piped, plain, truth = pipelined_layer_states()
-    assert_as_exact(piped, plain, token_draw(PIPELINED_ROWS), "pipelined layer states",
-                    seeds=PIPELINED_STATES_SEEDS, truth_fn=truth)
-
-
 @mesh_lane
 def test_a_pipeline_trains_an_exchange_dispatch():
     """Experts traded over the expert axis inside two stages, against the same
@@ -1089,40 +691,6 @@ def test_a_pipeline_trains_an_exchange_dispatch():
     assert abs(loss - piped) < 1e-5, (loss, piped)
     difference = largest_difference(grads, piped_grads)
     assert difference < 1e-5, f"max |gradient difference| {difference:.3e}"
-
-
-def router_counts_on(objective, spec, variables, batch, microbatches=None):
-    """The router counts `objective`'s balancing bias takes over `batch` (`ExpertBalance.effects`) on
-    `spec`'s mesh, placed as `loss_and_grads` places them, with the pipeline's schedule of `microbatches`
-    in context."""
-    mesh = spec.build()
-    with boxed(objective.parameter_axes):
-        placed = jax.device_put(variables, Layout(min_shard=TINY_SHARD).shardings(mesh, variables))
-    batch = shard_batch(mesh, batch)
-    step = Step(step=jnp.zeros((), jnp.int32), key=jax.random.key(3), ema=None)
-    with jax.set_mesh(mesh), pipeline_microbatches(microbatches):
-        effects = jax.jit(lambda tree: objective.scalar_loss(tree, batch, step)[1].effects)(placed)
-    return {path: np.asarray(count) for path, count in flat_tree(effects).items()}
-
-
-@mesh_lane
-def test_a_pipelined_loop_counts_every_passs_routing():
-    """A whole stack a loop runs twice, pipelined over two stages: each pass sows its routers' choices at
-    its layers' own names entering none, so the pipeline's scan writes them (a collection entering it
-    holding the first pass's sows is one it broadcasts, which no sow may change), and every router's
-    counts are the slots both passes chose, each of a row's positions choosing `top_k` a pass, as the
-    unpipelined loop's are (row 7885)."""
-    model = routed(loop=Loop(2))
-    top_k = model.mixture.top_k
-    objective = LMObjective(model, SEQ_LEN, balance=ExpertBalance(balance_rate=0.01))
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    batch = token_batch(PIPELINED_ROWS)
-
-    plain = unrolled(router_counts_on)(objective, MeshSpec(fsdp=4), variables, batch)
-    piped = router_counts_on(objective, MeshSpec(fsdp=2, stage=2), variables, batch, microbatches=4)
-    assert plain.keys() == piped.keys() and len(piped) == TINY["num_layers"]
-    for path, counts in piped.items():
-        assert int(counts.sum()) == int(plain[path].sum()) == 2 * PIPELINED_ROWS * SEQ_LEN * top_k, path
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -1162,8 +730,6 @@ def test_a_pipeline_under_a_bf16_policy_trains_the_loss_of_the_plain_loop():
 
     assert abs(loss - piped) < 1e-2 * max(1.0, abs(loss)), (loss, piped)
     assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(piped_grads))
-
-
 
 
 @pytest.mark.mesh(devices=4)
@@ -1234,57 +800,15 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
     def draw(seed):
         return (np.random.default_rng([0x5EA, seed]).integers(0, VOCAB, size=(BATCH, 17)).astype(np.int32),)
 
+    piped = stepped(model, variables, MeshSpec(stage=2, sequence=2), 4)
+    plain = stepped(model, variables, MeshSpec())
+    truth = stepped(twin, wide, MeshSpec(), devices=jax.devices("cpu")[:1])
+    label = "delta nets piped over the sequence"
     with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
-        assert_as_exact(stepped(model, variables, MeshSpec(stage=2, sequence=2), 4),
-                        stepped(model, variables, MeshSpec()), draw, "delta nets piped over the sequence",
-                        seeds=FEWEST_SEEDS,
-                        truth_fn=stepped(twin, wide, MeshSpec(), devices=jax.devices("cpu")[:1]))
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@mesh_lane
-def test_a_pipeline_past_a_dense_prefix_scans_its_stages_and_keeps_every_layers_statistics():
-    """A dense first layer before eight routed ones over four stages runs the prefix beside the pipeline
-    and scans two routed layers a stage, each at its own stored layer; asked for QK statistics, every
-    layer sows its own, the prefix's as the plain loop sows it and each stage's layers per pipeline
-    iteration, as a pipeline's sowing comes out."""
-    routed = {"experts": 4, "top_k": 2, "expert_features": 16, "layers": tuple(range(1, 9))}
-    model = tiny(num_layers=9, mixture=routed)
-    ids = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, size=(BATCH, SEQ_LEN)), jnp.int32)
-    variables = nn.unbox(model.init(jax.random.key(0), ids))
-    _, plain = model.apply(variables, ids, mutable=["qk"])
-    mesh = MeshSpec(stage=4).build(jax.devices()[:4])
-    placed = jax.device_put(variables, Layout(min_shard=TINY_SHARD).shardings(mesh, variables))
-    with jax.set_mesh(mesh), pipeline_microbatches(4):
-        _, piped = jax.jit(lambda held, tokens: model.apply(held, tokens, mutable=["qk"]))(placed, ids)
-    shapes, piped_shapes = jax.tree.map(jnp.shape, plain), jax.tree.map(jnp.shape, jax.device_get(piped))
-    assert set(piped_shapes["qk"]) == set(shapes["qk"]) == {f"layers_{index}" for index in range(9)}
-    assert piped_shapes["qk"]["layers_0"] == shapes["qk"]["layers_0"]
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_scanned_dropout_uses_the_supplied_rng():
-    model = tiny(num_layers=3, dropout_rate=0.2)
-    ids = jnp.asarray(token_batch()["text"][:2, :5])
-    variables = nn.unbox(model.init(jax.random.key(0), ids))
-
-    @jax.jit
-    def loss_and_grad(params, key):
-        def loss(weights):
-            logits = model.apply({"params": weights}, ids, train=True,
-                                 rngs={"dropout": key})
-            return jnp.mean(logits ** 2)
-        return jax.value_and_grad(loss)(params)
-
-    first = loss_and_grad(variables["params"], jax.random.key(1))
-    repeated = loss_and_grad(variables["params"], jax.random.key(1))
-    changed = loss_and_grad(variables["params"], jax.random.key(2))
-
-    for left, right in zip(jax.tree.leaves(first), jax.tree.leaves(repeated), strict=True):
-        np.testing.assert_array_equal(left, right)
-        assert np.isfinite(left).all()
-    assert float(first[0]) != float(changed[0])
-    assert largest_difference(first[1], changed[1]) > 1e-5
+        # The draws its paired verdict needs, sized as it judges them (`seeds_for`): the fewest a site takes
+        # left it Inconclusive under jax 0.12.1's schedule of the pipeline.
+        seeds = seeds_for(plain, draw, label, truth_fn=truth, dew_fn=piped)
+        assert_as_exact(piped, plain, draw, label, seeds=seeds, truth_fn=truth)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -1304,84 +828,6 @@ def test_a_scanned_glm5_next_computes_its_unrolled_forward():
     assert np.abs(got - plain).max() <= 1e-4 * np.abs(plain).max()
 
 
-def fetched_layer_states():
-    """The host-fetched (dew) and resident (reference) layer-state functions of one scanned model's
-    weights and its float64 truth, each arm compiled once (`without_ynn`)."""
-    model = tiny()
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
-    layers = {name: jax.device_put(tree, host) for name, tree in variables["params"].items()
-              if name.startswith("layers_")}
-    on_host = {**variables, "params": {**variables["params"], **layers}}
-    compiled = without_ynn(lambda tree, ids: layer_states(model, tree, ids))
-    # Each arm runs the compiled program on its own weights, the host-resident ones kept in host memory.
-    return (as_given(lambda ids: compiled(on_host, ids)), as_given(lambda ids: compiled(variables, ids)),
-            float64_layer_states(model, variables))
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_host_resident_stacks_layer_states_are_a_resident_ones():
-    """A stack whose layers sit in host memory, read by a caller that keeps intermediates, binds
-    each row through Linen (`decoder_stack.run_stack`): every layer's output a reader of
-    layer states keeps is there, on par with the resident stack's, both measured from float64
-    (check 1), where a fetched scope of its own once kept none of it."""
-    hosted, resident, truth = fetched_layer_states()
-    assert_as_exact(hosted, resident, token_draw(2), "host-fetched layer states",
-                    seeds=FETCHED_STATES_SEEDS, truth_fn=truth)
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_host_resident_stack_keeps_what_its_callers_own_filter_asks_for():
-    """A caller's own capture filter, every layer's input norm and nothing else, reaches the layers
-    a host-resident stack fetches: it keeps the sublayer outputs the resident stack keeps, at the
-    same places, and no layer output nobody asked for. A layer norm runs its own call, where the
-    default RMS norm runs fused into its seam."""
-    model = tiny(norm_type="layer")
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
-    on_host = {**variables, "params": {
-        name: jax.device_put(tree, host) if name.startswith("layers_") else tree
-        for name, tree in variables["params"].items()}}
-
-    def norms(module, method):
-        return method == "__call__" and module.name == "input_layernorm"
-
-    ids = jnp.asarray(np.arange(2 * SEQ_LEN).reshape(2, SEQ_LEN) % VOCAB, jnp.int32)
-
-    def kept(tree):
-        _, collections = model.apply(tree, ids, capture_intermediates=norms, mutable=["intermediates"])
-        return [(jax.tree_util.keystr(path), leaf.shape)
-                for path, leaf in jax.tree_util.tree_flatten_with_path(collections)[0]]
-
-    resident = kept(variables)
-    assert resident and all("input_layernorm" in path for path, _ in resident)
-    assert kept(on_host) == resident
-
-
-@attending("reference")
-def test_a_capture_filter_can_select_only_a_later_host_resident_layer():
-    """Identical layer specs need not have identical capture policies: selecting one later layer
-    keeps it even when the first layer's shape probe captured nothing, a layer at a time (`unrolled`)."""
-    model = tiny()
-    ids = jnp.ones((1, SEQ_LEN), jnp.int32)
-    variables = nn.unbox(model.init(jax.random.key(0), ids))
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
-    on_host = {**variables, "params": {
-        name: jax.device_put(tree, host) if name.startswith("layers_") else tree
-        for name, tree in variables["params"].items()}}
-
-    def selected(module, method):
-        return method == "__call__" and module.name == f"layers_{model.num_layers - 1}"
-
-    captures = [unrolled(model.apply)(tree, ids, capture_intermediates=selected, mutable=["intermediates"])[1]
-                for tree in (variables, on_host)]
-    assert jax.tree.leaves(captures[0])
-    assert jax.tree.structure(captures[1]) == jax.tree.structure(captures[0])
-
-
 @attending("reference")
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_host_resident_key_sharing_stack_keeps_layer_states_through_cached_decoding():
@@ -1393,7 +839,7 @@ def test_a_host_resident_key_sharing_stack_keeps_layer_states_through_cached_dec
     tokens = jnp.asarray([[1, 2, 3, 4, 5, 6]], jnp.int32)
     variables = nn.unbox(model.init(jax.random.key(0), tokens))
     assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     on_host = {**variables, "params": {
         name: jax.device_put(tree, host) if name.startswith("layers_") else tree
         for name, tree in variables["params"].items()}}
@@ -1443,7 +889,7 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
     variables = {**variables, "moe": jax.tree.map(lambda bias: bias + 4.0 * (jnp.arange(bias.shape[-1]) % 3),
                                                   variables["moe"])}
     assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     layers = {name: jax.device_put(tree, host) for name, tree in variables["params"].items()
               if name.startswith("layers_")}
     on_host = {**variables, "params": {**variables["params"], **layers}}

@@ -3,6 +3,7 @@ fold of the old Blackwell GEMM mainloop into it, template push piece 7, and its 
 `mosaic_sm100.PAIR`): interpreted as an sm100 on a CPU, compiled for a compile-only B200, and run on a B200 or
 a B300 itself (tests/test_gpu_gemm.py's cells)."""
 
+
 import dataclasses
 import functools
 
@@ -11,27 +12,34 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import Hook
 
 TILE = tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05')
 """A legal tcgen05 tile of every product `_on_tcgen05` pins (`tuning.pinned`): a CTA's 128 rows by 128
 columns, four 64-deep stages."""
+
+
 TILES = (tiling.Tiles(128, 128, 64, 2, 1, family='tcgen05'),
          tiling.Tiles(128, 256, 64, 3, 2, family='tcgen05'))
 """A tile of each accumulator width, its accumulators within the 512 columns of tensor memory, its ring within
 a B200's shared memory beside two outputs' staging (four stages asked 245,900 of its 232,448 bytes,
 gate-2738-gemm-b200, row 4449)."""
+
+
 DEEP = (tiling.Tiles(128, 128, 64, 6, 1, family='tcgen05'),
         tiling.Tiles(128, 64, 64, 8, 1, family='tcgen05'))
 """The compile-ahead step's two spilling pins (row 5358): the deepest ring a 128-column tile's shared memory
 holds, which spilled 56 bytes at 248 registers while its epilogue read every tensor-memory chunk at once, and
 an eight-slot ring, whose kernel gradient spilled the predicate file (P2R, STL) holding a predicate a slot
 past a thread's seven (`test_an_eight_slot_kernel_gradient_compiles_within_its_predicates`)."""
+
+
 PAIRED = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family='tcgen05.pair')
 """A pair of CTAs' tile (`mosaic_sm100.PAIR`: 256 x 256, each CTA's accumulators its 128 rows by the pair's
 256 columns). Mosaic GPU's interpreter models no collective tcgen05 product, so it is compiled here and run
@@ -116,9 +124,17 @@ EPILOGUES = {
 """Each case's epilogue side operands (drawn by name, with their launch axes), its epilogue and its output
 dtypes: a column bias, a per-row scale and a mixed-dtype pair of outputs, which the fold's old Blackwell
 mainloop's tests held."""
+
+
 SIZES = (0, 70, 1, 129, 100, 0)
+
+
 ROWS, DEPTH, WIDTH = 307, 128, 512
+
+
 DRAWN = ("x", "w", "bias", "scale")
+
+
 SEEDS = 8
 """Each site's declared draws (`reference_error.seeds_for` of the plain program on them)."""
 
@@ -248,17 +264,19 @@ def a_pairs_partial_extents_hold_check_1_on_blackwell(rows, depth, width, transp
                     seeds=SEEDS, truth_fn=plain(truth=True))
 
 
+@ColumnLocal
 def _gated(gate, up):
-    """A gated MLP's SwiGLU of its two accumulators."""
+    """A gated MLP's SwiGLU of its two accumulators, entrywise (declared column-local, as
+    `activations.gated_hook` is)."""
     return jax.nn.silu(gate) * up
 
 
-def _gated_product(tile):
+def _gated_product(tile, hook=_gated):
     """The 4B's gated MLP as one paired product (gate and up over 12,288 rows of 2560, 9216 wide, SwiGLU in
-    the epilogue, bf16 out), pinned at `tile`."""
+    the epilogue, `hook`, bf16 out), pinned at `tile`."""
     def product(x, gate, up):
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-            return gemm.gemm(x, gate, None, paired=up, epilogue=Hook(_gated), out_dtype=jnp.bfloat16)
+            return gemm.gemm(x, gate, None, paired=up, epilogue=Hook(hook), out_dtype=jnp.bfloat16)
 
     shapes = (jax.ShapeDtypeStruct((12288, 2560), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16) for _ in range(2)))
@@ -282,3 +300,49 @@ def test_a_gated_mlp_runs_as_one_paired_product_on_tcgen05_within_its_resources(
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
+@INTERPRETS
+def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_plain_program():
+    """The 4B's gated MLP as one dense paired product at 128 x 128 on one CTA, its column-local SwiGLU
+    holding a chunk of both accumulators read out 32 columns at a time (`pricing.hook_staging`: two tiles
+    sharing tcgen05's 64-column chunk), interpreted as a B200: as exact as the plain program from float64
+    truth, every chunk's columns where the plain program's are."""
+    tile = dataclasses.replace(TILE, block_n=128)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 256)), jnp.bfloat16),
+                *(jnp.asarray(rng.normal(size=(256, 256)) / 16, jnp.bfloat16) for _ in range(2)))
+
+    def launched(x, gate, up):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, gate, None, paired=up, epilogue=Hook(_gated), out_dtype=jnp.bfloat16,
+                             interpret_on_cpu=True)
+
+    def plain(*, truth: bool = False):
+        def run(x, gate, up):
+            wide = jnp.float64 if truth else jnp.float32
+            products = (jnp.dot(x.astype(wide), matrix.astype(wide)) for matrix in (gate, up))
+            out = _gated(*products)
+            return out.astype(jnp.float64 if truth else jnp.bfloat16)
+        return run
+
+    with generation.assumed("sm100"):
+        assert_as_exact(jax.jit(launched), jax.jit(plain()), draw,
+                        "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
+
+
+@COMPILES_ON_CPU
+def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_its_resources():
+    """The 4B's gated MLP as one paired product on one CTA at 128 x 128, its SwiGLU rounded as a gated MLP
+    rounds it (`test_gemm_paired.swiglu`) and declared column-local as `activations.gated_hook` is, read out
+    32 columns at a time (`pricing.hook_staging`), compiled by Mosaic for a compile-only B200 through ptxas:
+    within its shared and tensor memory, no register spilled, where read out 64 at a time it spilled 28
+    bytes under JAX 0.12.1.post4 (probe/gemm-pin5)."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from test_gemm_paired import swiglu
+
+    tile = dataclasses.replace(TILE, block_n=128)
+    case = support.KernelCase("tcgen05 rounded gated mlp", lambda: _gated_product(tile, ColumnLocal(swiglu)))
+    found = compile_mosaic_kernels([case], "sm100")
+    assert found and all(record.get("kernels") for record in found), found
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))

@@ -73,6 +73,51 @@ def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(target, route
         np.testing.assert_array_equal(o, w)
 
 
+def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
+    """An exact pin taken for a bare grouped call's Triton launch, illegal on a Hopper (16-row tiles), never
+    reaches the same call with an epilogue no fragment computes (`a + a[:1]`), which hands its whole output
+    to XLA (row 15324: bound with no epilogue, it read the bare call's key and raised `Unpinnable`)."""
+    import dataclasses
+
+    from dew.nn.kernels import tuning
+
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    w = jnp.ones((2, 128, 64), x.dtype)
+    sizes = jnp.array([64, 64])
+
+    def run(x, w, **hooked):
+        return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True, **hooked)
+
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='triton'):
+        with tuning.seen() as emitted:
+            jax.jit(run)(x, w)
+        pins = {tuning._launch_key(obs.keyed): dataclasses.replace(obs.config, block_m=16) for obs in emitted}
+        assert pins
+        with tuning.pinned(pins):
+            got = jax.jit(lambda x, w: run(x, w, epilogue=Hook(lambda a: a + a[:1])))(x, w)
+    np.testing.assert_array_equal(np.asarray(got), np.full((128, 64), 256.0, np.float32))
+
+
+def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():
+    """A grouped blockwise FP8 product named to the template, its epilogue one no fragment computes
+    (`a + a[:1]`): the epilogue takes its whole sums (row 15323: the template's scaled launch hands no
+    epilogue off, and ran the bare product, 512 an entry)."""
+    rows, depth, width, groups = 256, 512, 256, 4
+    codes = jnp.ones((rows, depth), jnp.float8_e4m3fn)
+    bank = jnp.ones((groups, width, depth), jnp.float8_e4m3fn)
+    row_scales = jnp.ones((depth // 128, rows), jnp.float32)
+    column_scales = jnp.ones((groups, depth // 128, width // 128), jnp.float32)
+
+    def run(x, w):
+        return gemm.blockwise_fp8_finished(x, w, jnp.full((groups,), rows // groups, jnp.int32), row_scales,
+                                           column_scales, epilogue=Hook(lambda a: a + a[:1]),
+                                           out_dtypes=(jnp.float32,), interpret_on_cpu=True)
+
+    with generation.assumed('sm90'), generation.chosen(blockwise_fp8='mosaic'):
+        (got,) = jax.jit(run)(codes, bank)
+    np.testing.assert_array_equal(np.asarray(got), np.full((rows, width), 2.0 * depth, np.float32))
+
+
 def test_two_hooks_of_one_call_shape_derive_apart():
     """Two grouped calls of the same operands, their epilogues `a + 1` and `2 a`: each launch's derivation
     reads its own restricted epilogue (`report.derivation_inputs`' identity), never one shared by their

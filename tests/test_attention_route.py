@@ -750,6 +750,36 @@ def test_an_output_hooks_cotangent_past_float16_holds(form):
                     f"an output hook's cotangent past a {form} float16 call", seeds=FEWEST_SEEDS)
 
 
+@pytest.mark.parametrize("form", attention_route.FORMS)
+def test_an_output_hooks_small_cotangents_hold_beside_large_ones(form):
+    """A float16 call's output hook raising one column by 2^32, its cotangent there past float16's largest,
+    beside another column's cotangent of 2^-13: the value's gradient in that column `2^-15`, a float16
+    subnormal, as the reference's (the whole cotangent taken beneath the large column's power read it 0, row
+    15326). Its value gradient past the raised column on par with the reference (check 1)."""
+    shape, keys = (1, 1, 1, 16), 4
+    spans = template.spans(shape[1], keys, shape[0], causal=False)
+    hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].multiply(2.0 ** 32)))
+
+    def value_gradient(call):
+        def gradient(query, key, value, cotangent):
+            _, pull = jax.vjp(lambda value: call(query, key, value, spans, hooks), value)
+            return pull(cotangent)[0][..., 1:]
+        return gradient
+
+    def ours(query, key, value, spans, hooks):
+        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
+
+    def draw(seed):
+        width = (shape[0], keys, 1, shape[3])
+        value = jax.random.normal(jax.random.key(seed), width, jnp.float16).at[0, :, 0, 0].set(2 ** -24)
+        cotangent = jnp.zeros(shape, jnp.float16).at[0, 0, 0, 0].set(1).at[0, 0, 0, 1].set(2 ** -13)
+        return jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value, cotangent
+
+    assert_as_exact(jax.jit(value_gradient(ours)), jax.jit(value_gradient(template.reference)), draw,
+                    f"an output hook's small cotangents beside large ones in a {form} float16 call",
+                    seeds=FEWEST_SEEDS)
+
+
 def test_a_pass_the_mosaic_mainloop_declines_reports_its_reason_under_its_row():
     """A pass the Mosaic mainloop declines on a GPU is taken by a later mainloop, and its route reports
     Mosaic's own reason (the analysis's code and detail) under the row its requirement declares, so the

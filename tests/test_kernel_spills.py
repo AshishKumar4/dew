@@ -528,7 +528,7 @@ def test_a_program_donates_its_state_and_places_it_by_a_tree_of_formats():
     (`donate_argnums`, `donate_argnames`), the state's arrays deleted once it ran, and places its arguments
     and results by a tree of formats of the state's own structure, each array in the layout its format
     names."""
-    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
     formats = Slots(Format(Layout((0, 1)), sharding), Format(Layout((1, 0)), sharding))
 
     def stepped(slots: Slots, scale):
@@ -573,7 +573,7 @@ def test_a_program_is_its_jit_within_another_trace_and_keys_its_statics_as_jit_d
     np.testing.assert_array_equal(keyed(x, 1), x * 3)
     np.testing.assert_array_equal(named(x, 2.0), x * 3)
     # An array in another layout is another program's argument, as jit keys it.
-    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
     rows, columns = (jax.device_put(jnp.arange(6.0).reshape(2, 3), Format(Layout(order), sharding))
                      for order in ((0, 1), (1, 0)))
     doubled = program(lambda x: x * 2)

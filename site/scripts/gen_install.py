@@ -71,21 +71,20 @@ def agreed(requirements: list[str], names: tuple[str, ...]) -> str:
 def builds_sentence(project: dict) -> list[str]:
     """Which of Dew's builds of JAX's native packages each install takes, as pyproject.toml pins them: the
     CUDA and PJRT plugins of the `cuda12` and `cuda13` extras and of `kernel-compile`, and jaxlib, Dew's on
-    Linux x86_64 and aarch64, the release's elsewhere (train 1111's review: the page named post114's and
-    post111's while the pins were post117's)."""
+    every machine it is built for, as no JAX release has its version (train 1111's review: the page named
+    post114's and post111's while the pins were post117's)."""
     optional, dependencies = project["optional-dependencies"], project["dependencies"]
     plugins = agreed(optional["cuda12"] + optional["cuda13"], tuple(
         f"jax-cuda{cuda}-{part}" for cuda in (12, 13) for part in ("plugin", "pjrt"))).rpartition(".")[2]
     compiling = agreed(optional["kernel-compile"],
                        ("jax-cuda12-plugin", "jax-cuda12-pjrt")).rpartition(".")[2]
-    dews = agreed([each for each in dependencies if "sys_platform == 'linux'" in each], ("jaxlib",))
-    stock = agreed([each for each in dependencies if "sys_platform != 'linux'" in each], ("jaxlib",))
+    dews = agreed(dependencies, ("jaxlib",))
     libtpu = agreed(optional["tpu"], ("libtpu",)).removesuffix(".*")
     return [f"Dew's CUDA and PJRT plugins are {plugins}'s on x86_64 and aarch64 (a GH200's Grace) alike, "
-            f"and the `kernel-compile` extra's (x86_64 only) are {compiling}'s. On Linux x86_64 and aarch64 "
-            f"jaxlib is Dew's build too, `jaxlib=={dews}`, whose client of a plugin reads that metadata, and "
-            f"libtpu {libtpu} loads into it as into the stock one; elsewhere it is the stock "
-            f"`jaxlib=={stock}`."]
+            f"and the `kernel-compile` extra's (x86_64 only) are {compiling}'s. jaxlib is Dew's build too, "
+            f"`jaxlib=={dews}`, on Linux x86_64 and aarch64, macOS arm64 and Windows x86_64, as no JAX release "
+            f"has its version: its client of a plugin reads that metadata, and libtpu {libtpu} loads into it as "
+            f"into the stock one."]
 
 
 def documented_extras(text: str) -> set[str]:
