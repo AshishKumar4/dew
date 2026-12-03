@@ -1957,11 +1957,13 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
     if not jnp.issubdtype(values.dtype, jnp.floating):
         value = jnp.sum(values, axes)
         return value if residual is None else value + jnp.sum(residual, axes)
-    return _compensated_sum(values, tuple(axes), residual)
+    if residual is None:
+        return _compensated_alone(tuple(axes), values)
+    return _compensated_pair(tuple(axes), values, residual)
 
 
-def _compensated(values: jax.Array, axes: tuple[int, ...], residual: jax.Array | None) -> jax.Array:
-    """The pair's rounded sum, protected by `dew.nn.derivatives.declared_tangent` so the algebra pass
+def _compensated(axes: tuple[int, ...], values: jax.Array, residual: jax.Array | None = None) -> jax.Array:
+    """The pair's rounded sum, protected (`dew.nn.derivatives.declared_tangent`) so the algebra pass
     cannot cancel its residual."""
     wide = values.astype(at_least_fp32(values.dtype))
     low = jnp.zeros_like(wide) if residual is None else residual.astype(wide.dtype)
@@ -2106,15 +2108,17 @@ def compensated_total(pair: tuple[jax.Array, jax.Array], plain: jax.Array) -> ja
     return jnp.where(jnp.isfinite(plain), pair[0] + pair[1], plain)
 
 
-def _compensated_sum_jvp(axes: tuple[int, ...], primals: tuple[jax.Array, jax.Array | None],
-                         tangents: tuple[jax.Array, jax.Array | None]) -> tuple[jax.Array, jax.Array]:
-    values, residual = primals
-    high, low = tangents
-    return _compensated_sum(values, axes, residual), jnp.sum(high if low is None else high + low, axes)
+_compensated_alone = contracted("test_the_precision_seams_hold_every_order")(
+    tangents.derived(_compensated, "compensated_sum", layout="rows", axes=lambda axes: axes,
+                     nondiff_argnums=(0,)))
+"""A compensated sum of one word, its derivative the engine's (`dew.algebra.tangent_cases`'
+`compensated_sum`): the plain sum's."""
 
-
-_compensated_sum = contracted("test_the_precision_seams_hold_every_order")(
-    declared_tangent(Protected(), _compensated, _compensated_sum_jvp, nondiff_argnums=(1,)))
+_compensated_pair = contracted("test_the_precision_seams_hold_every_order")(
+    tangents.derived(_compensated, "compensated_pair_sum", layout="rows", axes=lambda axes: axes,
+                     nondiff_argnums=(0,)))
+"""A compensated sum of a pair of words, its derivative the engine's (`compensated_pair_sum`): the plain sum
+of both."""
 
 
 def summed_once(values: Sequence[jax.Array], products: Sequence[tuple[jax.Array, jax.Array]] = ()

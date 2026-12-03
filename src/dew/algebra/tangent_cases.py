@@ -79,6 +79,18 @@ def largest_peak(x):
     return jnp.max(jnp.abs(x), axis=-1)
 
 
+def compensated_sum(x):
+    """A row's sum in at least float32, rounded once to its dtype: `precision.compensated_sum`'s meaning,
+    its compensated arithmetic the value."""
+    return jnp.sum(_wide(x), axis=-1).astype(x.dtype)
+
+
+def compensated_pair_sum(high, low):
+    """A row's sum of a pair of words in at least float32, rounded once to the high word's dtype:
+    `precision.compensated_sum`'s meaning with its residual."""
+    return jnp.sum(_wide(high) + _wide(low), axis=-1).astype(high.dtype)
+
+
 def exp(x):
     """`e^x`: `precision.accurate_exp`'s meaning."""
     return jnp.exp(x)
@@ -119,3 +131,8 @@ declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
     "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))
 declare(__name__, "largest_peak", _rows(largest_peak, FLOATS, _normal(1.0), {
     "tied maxima": _tied, "wide ranges": _normal(2.0 ** 60)}))
+declare(__name__, "compensated_sum", _rows(compensated_sum, FLOATS, _normal(1.0), {
+    "wide ranges": _normal(2.0 ** 60)}))
+declare(__name__, "compensated_pair_sum", TangentForm(compensated_pair_sum, Cases(
+    tuple((jax.ShapeDtypeStruct((ROWS, WIDTH), dtype),) * 2 for dtype in FLOATS), _normal(1.0), seeds=16,
+    families={"wide ranges": _normal(2.0 ** 60)}), layout="rows"))
