@@ -401,7 +401,7 @@ def _reach_registers(family: mosaic.Family, block_q: int, positions: int, per_sp
 
 
 def peaks_registers(family: mosaic.Family, tiles: Tiles, dtype, *, params: tuple, width: int) -> int:
-    """The registers a peak walk's consumer holds (`attention_mosaic_forward._launch`'s `peaks`, a training
+    """The registers a peak walk's consumer holds (`attention_mosaic_launch._launch`'s `peaks`, a training
     call's first walk): it reads the keys alone for each row's largest logit, so it carries a row's maximum
     and holds a step's logits fp32 and its score hook's parameters (`_hook_live`), its masks' places where
     the keys' indices do not fold, and its logits' product's fragments where its family reads operands from
