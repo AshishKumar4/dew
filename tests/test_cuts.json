@@ -3731,7 +3731,7 @@
 "tests/test_remat_rungs.py::test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does[causal_transformer+moe]",
 "tests/test_remat_rungs.py::test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does[causal_transformer]",
 "tests/test_remat_rungs.py::test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does[simple_dit]",
-"tests/test_remat_rungs.py::test_a_covering_checkpoints_top_rung_steps_its_release_setting_finitely",
+"tests/test_remat_rungs.py::test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does",
 "tests/test_remat_rungs.py::test_an_architectures_remat_rungs_climb_and_restore[causal_transformer+deepseek_v2]",
 "tests/test_remat_rungs.py::test_an_architectures_remat_rungs_climb_and_restore[causal_transformer+gemma4_moe]",
 "tests/test_remat_rungs.py::test_an_architectures_remat_rungs_climb_and_restore[causal_transformer+glm4_moe]",

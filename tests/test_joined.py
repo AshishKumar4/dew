@@ -157,6 +157,31 @@ def test_joined_projections_round_a_16bit_product_and_its_fp32_bias_once_as_each
     np.testing.assert_array_equal(np.asarray(joined, np.float32), np.asarray(apart, np.float32))
 
 
+def test_joined_projections_whose_biases_round_differently_are_each_its_own_call():
+    """Two bf16 projections joined, one bias stored at fp32 (rounded once with its product,
+    `dense._rounds_once`) and one at bf16 (added after the product's rounding): each is its own call's,
+    bit for bit, where stacking the stored biases widened the bf16 one to fp32 and rounded it once too
+    (an input of ones, a kernel column of 1 and 1/256 and a bias of 1/256: 1 + 1/128 once rounded, 1
+    rounded first); and their join case is not uniform, so the selector leaves them apart."""
+    from dew.nn.joined import join_case
+
+    class Pair(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            projections = [Dense(1, dtype=jnp.bfloat16, name=name) for name in ("gate", "up")]
+            apart = jnp.stack([projection(x) for projection in projections], axis=-2)
+            return apart, joined_dense(x, projections, axis=-2), join_case(projections).uniform
+
+    x = jnp.ones((1, 2), jnp.bfloat16)
+    kernel = jnp.asarray([[1.0], [1 / 256]], jnp.float32)
+    params = {"params": {"gate": {"kernel": kernel, "bias": jnp.asarray([1 / 256], jnp.float32)},
+                         "up": {"kernel": kernel, "bias": jnp.asarray([1 / 256], jnp.bfloat16)}}}
+    apart, joined, uniform = Pair().apply(params, x)
+    assert (float(apart[0, 0, 0]), float(apart[0, 1, 0])) == (1 + 1 / 128, 1.0)
+    np.testing.assert_array_equal(np.asarray(joined, np.float32), np.asarray(apart, np.float32))
+    assert not uniform
+
+
 def test_projections_of_two_products_do_not_join():
     """Two projections whose products differ (one lax's own, one `float32_dot_general`) do not join: the
     join takes the first projection's product for all of them (`JoinCase.uniform`)."""
