@@ -6,7 +6,6 @@ import contextlib
 import dataclasses
 import functools
 import gc
-import json
 import os
 
 import jax
@@ -24,7 +23,6 @@ from dew.batch import FROZEN, freeze
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
 from dew.data.pipeline import DeviceStep
-from dew.distributed.host import companion_mesh
 from dew.inference.banks import spread
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
@@ -342,6 +340,7 @@ def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_
     """A LoRA run whose frozen base the CPU owns stores it banked; a fresh
     process loads it through `dew.pipeline` with its layers spread back, its
     logits those of the trained state, and generates from it."""
+    import json
     import subprocess
     import sys
 
@@ -811,6 +810,7 @@ def memory_streamed_arguments(trainer: Trainer, state):
 
 
 def streamed_program(trainer: Trainer, state, variables, step):
+    from dew.distributed.host import companion_mesh
     from dew.training.execution import HostExecution, stack_sites
 
     mesh = trainer.device_mesh

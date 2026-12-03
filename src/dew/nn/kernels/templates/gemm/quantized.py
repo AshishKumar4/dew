@@ -246,8 +246,12 @@ class QuantizedRows:
 
     def fragment(self, rows, columns, inputs):
         """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""
+        from .hooks import column_local
         from .locality import DenseProgram, RowProgram
-        if self.activation is None:
+        if self.activation is None or column_local(self.activation):
+            # A declared column-local activation (a gated MLP's SwiGLU) computes any fragment of its own
+            # tiles as it is, so the codec stays column-local through its binding (`hooks.column_local`): a
+            # tcgen05 launch reads it out a narrower chunk (`pricing.hook_staging`, the pin's 32 columns).
             return self
         n = len(inputs)-1 if self.scale_vectors_after is None else self.scale_vectors_after
         sides = inputs[1:1+n]
@@ -285,7 +289,9 @@ def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16):
     E2M1 codes one a byte (uint8) and E4M3 block scales broadcast over each block's 16 columns
     (`_nvfp4_quantize_epilogue`), bitwise `formats.NvFp4Block.quantized` of that activation at the scale,
     which a separate pass formed from the stored products. Its product the fp32 sums a caller has scaled
-    (`gemm.nvfp4_block_finished`: its operands' two tensor scales)."""
+    (`gemm.nvfp4_block_finished`: its operands' two tensor scales). Column-local (`hooks.column_local`)
+    where `activation` is none or declared so: its 16-column blocks whole at every read-out a launch takes
+    (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or 64)."""
     _read_in_fp32(out_dtype)
 
     return QuantizedRows(activation, out_dtype, nvfp4=True)

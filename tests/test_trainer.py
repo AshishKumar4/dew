@@ -22,10 +22,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import orbax.checkpoint as ocp
 import pytest
 from affine_run import BATCH, FEATURES, Counting, Features, Regression, dataset, raw_leaf, val_batches
-from flax.core import FrozenDict, freeze as frozen_dict
+from flax.core import freeze as frozen_dict
 from recording import RecordingTracker, preempting
 from reference_error import as_given, assert_as_exact
 from token_support import write_token_corpus
@@ -206,6 +205,7 @@ def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
     """A FrozenDict of variables, Flax's own container, trains, saves and
     resumes as the same tree of dicts does, to the same numbers, and a
     supplied state holding one fits: the trainer holds every tree as dicts."""
+    from flax.core import FrozenDict
 
     batch = {"text": jnp.tile(jnp.arange(1, 6, dtype=jnp.int32)[None], (jax.device_count(), 1))}
 
@@ -238,6 +238,7 @@ def test_a_runs_checkpoint_opens_with_orbax_alone(tmp_path):
     state's fields by name, the PRNG key as its key data, which the implementation the step records
     (`custom["keys"]`) wraps back into the run's key, and an EMA leaf the metadata lists as byte
     planes decodes to the run's average bit for bit, as the checkpoint guide says."""
+    import orbax.checkpoint as ocp
 
     trainer, _, _ = held_lm_trainer(checkpoints=Checkpoints(str(tmp_path)))
     state, _, _ = trainer.place()

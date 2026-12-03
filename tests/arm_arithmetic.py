@@ -312,13 +312,15 @@ _SHARED: collections.OrderedDict[str, Callable] = collections.OrderedDict()
 def shared(fn):
     """`fn`, or the function a check handed earlier whose identity is the same (`dew._stated.stated`: its code
     and every value it reads, its spans, hooks and direction among them), so the gate's compile of it is the
-    program JAX already traced, lowered and compiled for those shapes: a site that loops a form or a family
-    over one reference builds the reference again for each label, a closure of none of what they change,
-    and each was lowered and read back from the cache again (the attention hook site's map task: 30 of its 40
-    reference compiles, 39% of the HLO it lowered). One whose identity no statement states (`Unestablished`),
-    or of a type no identity reads (an arm's wrapper of the gate's), is its own, as is one whose marks (its
-    public attributes: `as_given`, `recorded`, `dew_programs`; a jit's options its identity states) no
-    statement states."""
+    program JAX already traced, lowered and compiled for those shapes, an arm of Dew's or a reference's: a
+    site that loops a form or a family over one reference builds the reference again for each label, a closure
+    of none of what they change, and each was lowered and read back from the cache again (the attention hook
+    site's map task: 30 of its 40 reference compiles, 39% of the HLO it lowered). What JAX keys a trace on
+    keeps a program traced under one context from another's (`dew.nn.kernels.options .trace_context`: Dew's
+    contexts among JAX's traced states). One whose identity no statement states (`Unestablished`), or of a
+    type no identity reads (an arm's wrapper of the gate's), is its own, as is one whose marks (its public
+    attributes: `as_given`, `recorded`, `dew_programs`; a jit's options its identity states) no statement
+    states."""
     from dew._stated import Unestablished, stated
 
     marks = {name: value for name, value in getattr(fn, "__dict__", {}).items() if not name.startswith("_")}

@@ -21,7 +21,6 @@ import numpy as np
 import optax
 import process_support
 import pytest
-from lane_environment import without_flags
 from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
@@ -253,7 +252,7 @@ def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_few
 
 
 @pytest.mark.shared_setup("sm90_full_tiled_needs")
-@pytest.mark.parametrize("several", [True], ids=["several"])
+@pytest.mark.parametrize("several", [False, True], ids=["one microbatch", "several"])
 def test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_fit(tmp_path, monkeypatch,
                                                                                     several, scanned_stacks):
     """A step whose plan is the remat ladder's top ('full') lists, past it, the sibling that keeps what
@@ -429,10 +428,8 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
 
 
 @pytest.mark.parametrize("implementation", ["auto", "template"])
-# The generation whose steps went red in CI (Nov 6 to Dec 3), Blackwell's, of those the gate takes.
-@pytest.mark.parametrize("generation", [generation for generation in gate_generations(
-    scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers)
-    if generation == "sm100"])
+@pytest.mark.parametrize("generation", gate_generations(
+    scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
 def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs(generation,
                                                                                     implementation):
     """A training step compiled ahead for a compile-only GPU of `generation` on this host, which has no GPU
@@ -523,6 +520,7 @@ def a_run_handed_an_untuned_file_by_its_command_compiles_its_own(tmp_path, monke
     program) and then handed the file (`--trainer.ahead`), its XLA_FLAGS leaving the autotuner on as a user's
     do, does not run the file's programs: it compiles its own step on the GPU and trains, said once as an
     untuned file (`AheadOfTime.runnable`, `UNTUNED`, UB-4792-AHEAD-TIME)."""
+    from lane_environment import without_flags
     from run_kinds import decision
 
     from dew._devices import xla_flag
@@ -753,7 +751,7 @@ def test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run
     other = {"tensor": Link(1.0, 1.0)}
     with caplog.at_level("WARNING", logger="dew.training.ahead"):
         assert stated.over(other) == stated.over(FAST) == stated.links
-    assert len(caplog.records) == 1
+    assert len([record for record in caplog.records if record.name == "dew.training.ahead"]) == 1
 
 
 def a_run_handed_a_step_compiled_ahead_traces_with_the_links_it_was_compiled_with(tmp_path):
@@ -814,7 +812,7 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
 
     host = jax.devices("cpu")
     x = np.arange(4.0, dtype=np.float32)
-    placed = jax.sharding.SingleDeviceSharding(host[0])
+    placed = jax.sharding.make_single_device_sharding(host[0])
     # Compiled here, as every program compiled ahead is (`compile_programs`): one XLA loaded from the
     # persistent cache serializes without its kernels, and loading it fails ("Function ... not found").
     with uncached():

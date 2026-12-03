@@ -122,7 +122,10 @@ def test_the_scale_and_bias_gradients_match_full_logits_under_the_float64_rule(d
     # a GPU's tile shape picks, can move a bf16 logit a whole bf16 step.
     def draw(seed):
         states, matrix, targets = inputs(vocab=37, features=16, tokens=(2, 5), dtype=dtype, seed=seed)
-        return (*columns(37, seed), *eighths(states, matrix), targets)
+        # Keep the affine logits exact too: dot products are multiples of 1/64, the column terms
+        # multiples of 1/256, so disabling CPU fusion cannot add a rounding before the softmax.
+        scale, bias = (jnp.round(term * 256) / 256 for term in columns(37, seed))
+        return (scale, bias, *eighths(states, matrix), targets)
 
     def full(scale, bias, states, matrix, targets):
         logits = OutputTable(matrix, vocab_major=False, bias=bias, scale=scale).logits(states)

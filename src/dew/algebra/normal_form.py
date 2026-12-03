@@ -23,7 +23,7 @@ from jax.extend import core as jcore
 from jax.extend.core import primitives
 
 from dew.algebra import terms
-from dew.algebra.forms import aval
+from dew.algebra.forms import aval, softmax_stopped
 from dew.nn.derivatives import marked_call_p, stated_operation
 from dew.nn.programs import SCALAR_FOLDED, called, entrywise, host_evaluated, live, on_host, own_preset
 
@@ -126,13 +126,14 @@ def _evaluated(jaxpr: jcore.Jaxpr, consts: Sequence, *values, forms: _Forms | No
         # A marked span stays as written: a boundary the algebra reads by its kind
         # (`dew.nn.derivatives.marked`, a protected span's inside no rule touches), so no region crosses it;
         # one that states the operation it computes is that operation (`_computed`).
-        body = None if equation.primitive is marked_call_p else called(equation)
+        body = None if equation.primitive is marked_call_p else softmax_stopped(equation) or called(equation)
         made = _computed(equation, operands)
         if made is not None:
             outputs = made
         elif body is not None:
             # What the call computes, the primal of a custom derivative's: its own derivative rule bars its
-            # region (`BARRIERS`); a declaration's is the call's, kept where the call is written.
+            # region (`BARRIERS`); a declaration's is the call's, kept where the call is written. JAX's
+            # softmax as JAX computed it before its custom derivative (`forms.softmax_stopped`).
             outputs = _evaluated(body, body.consts, *operands, forms=forms)
         else:
             # A value of constants alone is computed where it is made, so the program and a declaration
