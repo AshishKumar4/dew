@@ -1,12 +1,12 @@
 """Every model that climbs a remat ladder steps at its rungs as it steps without them.
 
 A model that recomputes (`dew.nn.protocols.Recomputing`) climbs a ladder of rungs (`recompute_more`), each
-keeping fewer of its forward's residuals for the backward than the rung below it, and a rung's record
-restores it (`recompute_record`, `restore_recompute`). These tests hold every rung to the model: each keeps
-fewer residual bytes, its record restores it from any rung below and moves none above, and its top rung's
-forward, and for one member of each architecture class its gradients, hold check 1 against the model's from
-the model's float64 twin, a rung's checkpoints making it another program, which a GPU rounds apart. The
-models are the registry-wide checkpoints (tests/checkpoint_cases.py's `PATHS`), every architecture
+keeping fewer of its forward's residuals for the backward than the rung below it, and a rung's record restores
+it (`recompute_record`, `restore_recompute`). These tests hold every rung to the model: each keeps fewer
+residual bytes, its record restores it from any rung below and moves none above, and its top rung's forward,
+and for one member of each architecture class its gradients, hold check 1 against the model's from the model's
+float64 twin, a rung's checkpoints making it another program, which a GPU rounds apart. The models are the
+registry-wide checkpoints' witness paths (tests/checkpoint_cases.py's `WITNESSED`), every architecture
 test_architectures.py trains that climbs a ladder, and a decoder with a continuum level scanned at its top
 rung."""
 
@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 from architecture_cases import CASES as ARCHITECTURES, LM, SEQ_LEN, TEXT_FEATURES, TEXT_TOKENS, VOCAB, Case
 from arm_arithmetic import float64_held
-from checkpoint_cases import LENGTH, PATHS, ROWS, loaded, tokens
+from checkpoint_cases import LENGTH, PATHS, ROWS, WITNESSED, loaded, tokens
 from flax import linen as nn
 from model_support import attending, float64_twin, floating_gradient, stacked, stepped_outputs
 from reference_error import assert_as_exact, dew_path
@@ -237,7 +237,7 @@ def _steps_its_gradient(name: str, model, variables, inputs, **apply) -> None:
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_checkpoints_remat_rungs_climb_and_restore(name):
     """A loaded checkpoint's stack a layer at a time (`stacked`) climbs the ladder and restores its rungs;
     scanned, its scanned twin's (`test_a_scanned_checkpoints_remat_rungs_climb`)."""
@@ -246,8 +246,9 @@ def test_a_checkpoints_remat_rungs_climb_and_restore(name):
         _climbs_and_restores(source.model, source.variables, (tokens(name),), method="logits")
 
 
-SCANNED = ("qwen35-tiny", "qwen35-native-tiny", "qwen35-blocks-tiny", "qwen38-moe-tiny")
-"""Hybrid checkpoints whose decoders scan by period, a gated delta net's rung read in the scan's body."""
+SCANNED = ("qwen35-blocks-tiny", "qwen38-moe-tiny")
+"""Hybrid checkpoints whose decoders scan by period, a gated delta net's rung read in the scan's body: one of
+blocks and one of routed experts (the native and plain Qwen 3.5 decoders scan as the blocks one does)."""
 
 
 @attending("reference")
@@ -264,7 +265,7 @@ def test_a_scanned_checkpoints_remat_rungs_climb(name):
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_checkpoints_top_rung_steps_its_forward_as_it_does(name):
     source = loaded(name)
     _steps_its_forward(source.model, source.variables, (tokens(name),), method="logits")

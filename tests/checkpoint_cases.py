@@ -89,6 +89,20 @@ def smallest_of_each(names) -> list[str]:
 PATHS = smallest_of_each(CHECKPOINTS)
 """One checkpoint per wrapper, mixer and layer set, routing, head and direction."""
 
+WITNESSES = ("diffusion-gemma-workflow", "mimo-v2-flash-tiny", "phi-tiny", "gpt-bigcode-tiny",
+             "gemma3-native-tiny", "deepseek-v3-tiny", "deepseek-v4-tiny", "mixtral-tiny", "qwen38-moe-tiny",
+             "kimi-linear-tiny", "nemotron-h-tiny", "qwen35-tiny", "lfm3-tiny", "gemma4-tiny-mm",
+             "gemma3n-vision-tiny", "modernbert-tiny", "llada2-tiny", "dory-tiny")
+"""The paths the per-path checks are held on (`WITNESSED`): those whose checks went red (DiffusionGemma's
+workflow bundle, MiMo's decode), and one of each kind a path distinguishes: a biased head, multi-query
+attention, a local and global decoder, latent attention with routed experts, compressed attention, sparse
+experts (two routers), each linear mixer (Kimi's delta attention, Mamba 2, a gated delta net, short
+convolutions), a multimodal wrapper of each tower, a bidirectional encoder, a masked diffusion LM and a looped
+stack."""
+
+WITNESSED = [name for name in PATHS if name in WITNESSES]
+"""`WITNESSES` among the paths the checkpoints declare."""
+
 
 @functools.cache
 def loaded(name: str, dtype: str = "float32") -> Pretrained:
