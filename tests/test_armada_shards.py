@@ -334,7 +334,10 @@ def test_a_map_tasks_record_says_its_first_draw_and_the_compiles_within_it(monke
     """A check-1 site run as a map task (tests/reference_error.py) writes, beside its draws, its first
     draw's seconds and the backend compiles JAX reported within it: its arms, compiled here by their first
     call, are compiled in that draw and no later one, so the site's cost from the record
-    (`costs.timed`, as CI's judge reads it) charges a unit less than the draws' seconds over its units."""
+    (`costs.timed`, as CI's judge reads it) charges a unit less than the draws' seconds over its units. It
+    writes each arm's seconds too, over its draws and over its first (`arms`, `arms_first`: the float64
+    truth, Dew's arm, the reference and its further ones), within its draws', which one train measures
+    before any arm is reused across trains."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -352,6 +355,9 @@ def test_a_map_tasks_record_says_its_first_draw_and_the_compiles_within_it(monke
                     draw, "a site compiled in its first draw", seeds=8)
     (record,) = (json.loads(path.read_text()) for path in tmp_path.rglob("*.seconds.json"))
     assert 0 < record["compiled"] <= record["first"] <= record["draws"]
+    assert set(record["arms"]) == set(record["arms_first"]) >= {"truth", "dew", "reference"}
+    assert sum(record["arms"].values()) <= record["draws"]
+    assert all(0 < record["arms_first"][arm] <= record["arms"][arm] for arm in record["arms"])
     costs = load("costs", "tools/armada")
     found = costs.timed("task", [costs.Drawn(**{word: record[word] for word in costs.Drawn.__annotations__
                                                 if word in record})], units=8)
