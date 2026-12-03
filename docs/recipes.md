@@ -58,7 +58,6 @@ python "$DEW_REPO/recipes/lm/train.py" --help
 
 The recipe's data is a chain, which it records with the run, and its model a `ModelConfig`; both are the recipe's `default`, which a run of your own states in a small run file, which `dew train` reads ([Python experiments](#python-experiments)). This one trains a small decoder on the store above and validates on a store of its own:
 
-<!-- not run: the file `dew train byte_demo.py` reads -->
 ```python
 # byte_demo.py
 import functools
@@ -187,7 +186,6 @@ A JEPA configuration adds predictor fields, target-mask settings and optional re
 
 `dew train` trains a run written in Python, with no recipe. The file builds a `RunConfig`, `run`, or a function `run` returning one, and the objective it names is built around its model:
 
-<!-- not run: the file `dew train experiment.py` imports; its MLP is recorded by that module's import path -->
 ```python
 import functools
 

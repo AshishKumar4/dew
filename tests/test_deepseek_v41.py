@@ -27,7 +27,7 @@ import pytest
 from deepseek_v41_support import ROOT, TINY
 from flax.traverse_util import flatten_dict, unflatten_dict
 from model_support import attending, decode_through, unrolled
-from quantized_arms import QUANTIZERS
+from quantized_arms import QUANTIZERS, fake_quant_fp4, fake_quant_fp8
 from quantized_basis import dequantized_in_own_basis
 from reference_error import FACTOR, as_given, assert_as_exact, distance
 
@@ -36,7 +36,7 @@ from dew.interop import Pretrained
 from dew.interop.hf_decoders import families, translate_config, translate_wrapper_config
 from dew.nn.deepseek_v4 import DRAFT_CONTEXT, DeepseekV4Attention, DeepseekV4Mixer, DSparkAttention
 from dew.nn.engram import Engram
-from dew.nn.fake_quant import E2M1, E2M1_MIDPOINTS, fake_quant_fp4, fake_quant_fp8
+from dew.nn.fake_quant import E2M1, E2M1_MIDPOINTS
 from dew.nn.inputs import MixerCall, ModelInputs
 from dew.nn.kv_cache import KVCache
 from dew.nn.precision import at_least_fp32

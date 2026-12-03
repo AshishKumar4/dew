@@ -1286,17 +1286,96 @@ def test_the_mosaic_mainloop_lowers_on_each_shards_own_rows_and_heads(axes, whol
     assert not moved, moved
 
 
-def test_the_route_takes_score_hooks_and_the_initial_state_and_refuses_an_output_hook():
-    """`attend` runs a score hook and the initial state, and refuses an output hook of its own: its backward
-    takes the output before one, so the caller applies it."""
+def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
+    """`attend` runs a score hook and the initial state, and an output hook on its output, its backward
+    differentiating through it: the hooked call on par with the hook of the unhooked one, its output and
+    every operand's gradient (check 1)."""
     query, key, value, sinks, _ = drawing(QUERIES, KEYS, jnp.float32, sinks=True)(0)
     assert sinks is not None
     spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
     hooks = template.Hooks(score=Hook(template.Capped(SOFTCAP)),
                            initial=template.sinks(sinks, ROWS, QUERIES, WIDTH))
     assert attention_route.attend(query, key, value, spans, hooks).shape == (ROWS, QUERIES, HEADS, WIDTH)
-    with pytest.raises(ValueError):
-        attention_route.attend(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    def hooked(query, key, value):
+        return attention_route.attend(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    def after(query, key, value):
+        return jnp.tanh(attention_route.attend(query, key, value, spans, template.Hooks()))
+
+    def draw(seed):
+        query, key, value, _, cotangent = drawing(QUERIES, KEYS, jnp.float32, sinks=False)(seed)
+        return query, key, value, cotangent
+
+    def truth(query, key, value):
+        return template.reference(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    assert_as_exact(jax.jit(with_gradients(hooked)), jax.jit(with_gradients(after)), draw,
+                    "the route's output hook", seeds=FEWEST_SEEDS, truth_fn=with_gradients(truth))
+
+
+@pytest.mark.parametrize("form", attention_route.FORMS)
+def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
+    """A bfloat16 call's output hook reads the normalized output in fp32 and the output narrows once after
+    it, as the template's contract takes it (`reference`): four keys of zero logits over values 1, 1, 1 and
+    1 + 2^-7 in one column, whose mean 1 + 2^-9 a bfloat16 reads as 1, under a hook taking that column to
+    its gate over `o - 1`: 512 times the gate where the mean is held, inf where the output narrowed first
+    (row 15224). Its output and its gradients of the query, key, value and gate on par with the reference
+    (check 1), in each form (the fast one keeps its output for the backward's D, the accurate one its
+    split sums). The gates are powers of two, so the hook's cotangent `-gate dO / (o - 1)^2` is a bfloat16's,
+    as the backward's launches take it."""
+    shape = (1, 4, 1, 16)
+    spans = template.spans(shape[1], shape[1], shape[0], causal=False)
+
+    def hook(out, gate):
+        return out.at[:, 0].set(gate[:, 0] / (out[:, 0] - 1))
+
+    def hooked(gate):
+        return template.Hooks(output=Hook(hook, (Side(gate, template.Kind.OUTPUT),)))
+
+    def ours(query, key, value, gate):
+        return attention_route.attend(query, key, value, spans, hooked(gate), accurate=form == "accurate")
+
+    def contract(query, key, value, gate):
+        return template.reference(query, key, value, spans, hooked(gate))
+
+    def draw(seed):
+        values, signs, powers, cotangent = jax.random.split(jax.random.key(seed), 4)
+        zeros = jnp.zeros(shape, jnp.bfloat16)
+        value = jax.random.normal(values, shape, jnp.bfloat16).at[0, :, 0, 0].set(1)
+        signed = jnp.where(jax.random.bernoulli(signs, 0.5, shape), 1.0, -1.0)
+        gate = (signed * 2.0 ** jax.random.randint(powers, shape, -2, 3)).astype(jnp.bfloat16)
+        return (zeros, zeros, value.at[0, 3, 0, 0].add(2 ** -7), gate,
+                jax.random.normal(cotangent, shape, jnp.bfloat16))
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
+                    f"an output hook past a {form} bfloat16 call", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("form", attention_route.FORMS)
+def test_an_output_hooks_cotangent_past_float16_holds(form):
+    """A float16 call's output hook whose cotangent passes float16's largest, which the backward's launches
+    take it at: 32 keys of zero logits over values of 1 + 2^-10 in one column under a hook of 1 / (o - 1)
+    there, a unit cotangent `-2^20` past it, each key's value gradient `-2^15`, finite as the reference's
+    (it read inf, row 15224's second review). Its output and gradients on par with the reference (check 1)."""
+    shape, keys = (1, 1, 1, 16), 32
+    spans = template.spans(shape[1], keys, shape[0], causal=False)
+    hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].set(1 / (out[:, 0] - 1))))
+
+    def ours(query, key, value):
+        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
+
+    def contract(query, key, value):
+        return template.reference(query, key, value, spans, hooks)
+
+    def draw(seed):
+        width = (shape[0], keys, 1, shape[3])
+        value = jax.random.normal(jax.random.key(seed), width, jnp.float16).at[0, :, 0, 0].set(1 + 2 ** -10)
+        return (jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value,
+                jnp.ones(shape, jnp.float16))
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
+                    f"an output hook's cotangent past a {form} float16 call", seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.parametrize("generation_name", ["sm86", "sm120"])
@@ -1763,6 +1842,35 @@ def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on
     given, sliced = keyed(given=True), keyed(given=False)
     assert given and all(given), given
     assert sliced and not any(sliced), sliced
+
+
+def test_a_value_of_its_keys_columns_under_a_key_prologue_taken_first_streams_the_keys_as_given():
+    """`KeyColumns(512)` of 576-wide keys under a key prologue whose side is each key head's own
+    (`Kind.HEAD`, which the template's kernels cannot place over the shards' query heads, so the call applies
+    it first, `_prologues_in`), lowered for an H100 on its Mosaic mainloop: no launch reads the key's slot as
+    its values, which are the keys as given, not as the prologue turned them (row 15208: the launch read
+    the prologued keys as its values, all-one values attending to twos)."""
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    query = jax.ShapeDtypeStruct((1, 256, 4, 576), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, 256, 2, 576), jnp.bfloat16)
+    scale = jax.ShapeDtypeStruct((2,), jnp.float32)
+
+    def scaled(tile, positions, factor):
+        del positions
+        return (tile.astype(jnp.float32) * factor).astype(tile.dtype)
+
+    def attend(query, key, scale):
+        return attention.scaled_dot_product_attention(
+            query, key, attention.KeyColumns(512), causal=True, implementation="template",
+            key_prologue=Hook(scaled, (Side(scale, template.Kind.HEAD),)))
+
+    with generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"):
+        lowered = jax.jit(attend).trace(query, key, scale).lower(lowering_platforms=("cuda",))
+    keyed = [call.operands[2] == call.operands[1] for call in custom_calls(lowered)
+             if call.target == "mosaic_gpu_v2"]
+    assert keyed and not any(keyed), keyed
 
 
 def test_a_value_given_as_its_keys_leading_columns_is_a_static_argument_of_a_jitted_call():

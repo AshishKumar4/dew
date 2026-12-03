@@ -45,7 +45,8 @@ CASES = json.loads((FIXTURES / "cases.json").read_text())
 @pytest.fixture(scope="module")
 @attending("xla")
 def decide() -> Decide:
-    return Decide.from_pretrained(TINY)
+    # Float32 masters, as a decision run trains (`DecisionObjective` keeps a task's weights as loaded).
+    return Decide.from_pretrained(TINY, param_dtype="float32")
 
 
 @attending("xla")
