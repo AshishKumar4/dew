@@ -31,3 +31,21 @@ test('a snapshot the registry no longer holds is absent, and nothing is deleted'
 	assert.equal(await deleteSnapshot({ account: 'acct', token: 't', id: 's1', fetch }), 'absent');
 	assert.ok(!calls.some(([method]) => method === 'DELETE'));
 });
+
+test('a retired or unknown option is refused before a credential is read or either Worker asked', async () => {
+	const { spawnSync } = await import('node:child_process');
+	const { existsSync, mkdtempSync } = await import('node:fs');
+	const { tmpdir } = await import('node:os');
+	const path = await import('node:path');
+	const scratch = mkdtempSync(path.join(tmpdir(), 'snapshots-'));
+	const asked = path.join(scratch, 'asked');
+	// Any request the script made would leave this mark: fetch replaced before it loads.
+	const preload = `data:text/javascript,import{writeFileSync}from'node:fs';globalThis.fetch=async(url)=>{writeFileSync(${JSON.stringify(asked)},String(url));throw new Error('asked')}`;
+	for (const flag of ['--preview', '--staging']) {
+		const done = spawnSync(process.execPath, ['--import', preload, new URL('../snapshots.mjs', import.meta.url).pathname,
+			'prune', flag, '--secrets-file', path.join(scratch, 'absent.json')], { encoding: 'utf8' });
+		assert.equal(done.status, 2, done.stderr);
+		assert.match(done.stderr, new RegExp(`no option ${flag}`));
+		assert.ok(!existsSync(asked), 'no Worker was asked');
+	}
+});

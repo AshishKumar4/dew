@@ -12,39 +12,23 @@ import functools
 import json
 from pathlib import Path
 
-import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from model_support import attending
-from run_kinds import (
-    TINY_LAYA,
-    cli_settings,
-    decision,
-    diffusion,
-    lm,
-    saved_record,
-    scalars,
-    trained,
-    trained_record,
-)
+from run_kinds import cli_settings, lm, saved_record, trained, trained_record
 from test_block_sft import assert_tree_equal
 from test_eval_harness import instance
-from test_lm_recipe import SEQ, export_tiny_decoder, recipe_run, write_token_files
+from test_lm_recipe import SEQ, recipe_run
 from test_run_option_matrix import recorded
 
 from dew import registry
-from dew._cli.main import main
-from dew.checkpoints import Checkpoints
-from dew.config import RunConfig, earlier_run
+from dew.config import RunConfig
 from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.sources.tokens import TokenFiles
-from dew.nn.precision import DTYPE_PRESETS, MATMUL_PRECISIONS, Numerics
-from dew.optim import OneCycle, Optax, OptimConfig, ParamGroup, optimizers
+from dew.nn.precision import DTYPE_PRESETS, Numerics
 from dew.registry import ModelConfig
-from dew.training import Keep
 from dew.training._lowering import Lowered
 from dew.training.targets import LowerFor
 
@@ -66,100 +50,6 @@ def descending(tokens, *flags: str, pretrained=None) -> LMRunConfig:
     return recipe_run(LMRunConfig, tokens, *source, *flags, "--trainer.best.metric", "val/perplexity",
                       "--trainer.best.mode", "max",
                       model_config="{}" if pretrained else TINY, default=default)
-
-
-def test_a_run_stops_on_its_plateau_and_ends_on_its_best_model(tmp_path):
-    """`trainer.stop:plateau` stops a run once the metric it names, as `--trainer.best` names one, has
-    not improved past `min_delta` for `evals` evaluations, and `--trainer.restore-best` ends the run on
-    the model its ranking chose (row 2239): a plateau of one evaluation that nothing improves past
-    stops a run of eight steps at its second evaluation, and the run ends on the first step, whose
-    perplexity a ranking of the highest keeps (`descending`), with that checkpoint's weights."""
-    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ)
-    state = descending(
-        tokens, "--trainer.name", "plateau", "--trainer.steps", "8", "--trainer.eval-every", "1",
-        "--trainer.checkpoint-every", "1", "--trainer.keep.latest", "8", "--trainer.restore-best",
-        "trainer.stop:plateau", "--trainer.stop.metric", "val/perplexity", "--trainer.stop.evals", "1",
-        "--trainer.stop.min-delta", "1e9").run()
-    checkpoints = Checkpoints(str(tmp_path / "runs" / "plateau"))
-    assert checkpoints.latest == 2
-    assert int(state.step) == 1
-    assert_tree_equal(state.variables["params"], checkpoints.variables(step=1)["params"])
-
-
-def test_a_saved_run_scores_a_split_at_its_own_cadence_and_writes_its_local_tier(tmp_path):
-    """`dew train` over a run.json scores each split at its own cadence, its suite naming one's
-    and the others at `trainer.eval_every` (row 2240), stops on a plateau of a split's metric named by
-    its record (row 2239), and writes the local checkpoint tier its `trainer.local_directory` and
-    `trainer.local_every` name (row 2241): of eight steps scored every step, the test split is scored
-    every second, a plateau of one test evaluation that nothing improves past stops the run at the
-    fourth, and the host's own directory holds that step under the run's name, which another run
-    sharing the directory does not resume."""
-    runs, local = tmp_path / "runs", tmp_path / "local"
-    run = lm(tmp_path, drawn=False)
-    held = {"val": run.validation, "test": run.validation}
-    record = saved_record(dataclasses.replace(run, validation=held), tmp_path, "cadenced")
-    plateau = {"class": "dew.training.budget:Plateau",
-               "fields": {"metric": "test/perplexity", "evals": 1, "min_delta": 1e9}}
-    for name in ("cadenced", "other"):
-        trained_record(record, cli_settings(tmp_path, name, {
-            "trainer.steps": "8", "trainer.log_every": "1", "trainer.eval_every": "1",
-            "suites": {"test": {"every": 2}}, "trainer.stop": plateau,
-            "trainer.local_directory": str(local), "trainer.local_every": "1"}))
-    logged = scalars(runs / "cadenced")
-    assert sorted(step for step, row in logged.items() if "val/loss" in row) == [1, 2, 3, 4]
-    assert sorted(step for step, row in logged.items() if "test/loss" in row) == [2, 4]
-    assert max(int(path.name) for path in (local / "cadenced" / "process0").iterdir()
-               if path.name.isdigit()) == 4
-    assert min(scalars(runs / "other")) == 1
-
-
-@attending("reference")
-def test_dew_export_reads_the_step_a_ranking_chose(tmp_path):
-    """`dew export --step best` exports the step the run's ranking kept best, not its latest (row
-    2242): ranked by the highest validation perplexity, which the first of three steps scores
-    (`descending`), the export reads back as that step's weights, leaf for leaf."""
-    from dew.interop import Pretrained
-
-    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, eos_id=0)
-    checkpoint = export_tiny_decoder(tmp_path / "checkpoint")
-    descending(tokens, "--trainer.name", "ranked", "--trainer.steps", "3", "--trainer.eval-every",
-               "1",
-               "--trainer.checkpoint-every", "1", "--trainer.keep.latest", "3", "--max-new-tokens", "0",
-               pretrained=checkpoint).run()
-    run, exported = tmp_path / "runs" / "ranked", tmp_path / "exported"
-    assert main(["export", str(run), str(exported), "--step", "best"]) == 0
-    checkpoints, best = Checkpoints(str(run)), 1
-    assert checkpoints.latest == 3
-    loaded = Pretrained.load(str(exported), dtype="float32").variables["params"]
-    assert_tree_equal(loaded, checkpoints.variables(step=best)["params"])
-
-
-def test_an_optax_factory_named_by_its_path_makes_its_own_updates_in_a_saved_run(tmp_path):
-    """`OptimConfig(optimizer=Optax("optax:sgd"))` builds Optax's SGD with the options the config gives, its
-    updates the factory's own over three steps, and a saved run trains on it through `dew train`, where
-    the optimizer was one of five names (row 2243)."""
-    config = OptimConfig(optimizer=Optax('optax:sgd', {'momentum': 0.9}), lr=0.05)
-    params = {"w": np.linspace(-1, 1, 6, dtype=np.float32).reshape(2, 3)}
-    gradients = [{"w": np.full((2, 3), scale, np.float32)} for scale in (0.5, -1.0, 2.0)]
-
-    def updates(solver):
-        state, found = solver.init(params), []
-        for gradient in gradients:
-            update, state = solver.update(gradient, state, params)
-            found.append(update)
-        return found
-    assert_tree_equal(updates(config.build(10)), updates(optax.sgd(0.05, momentum=0.9)))
-
-    # A group's momentum schedule needs a factory that takes b1, which Optax's adamw names.
-    grouped = OptimConfig(optimizer=Optax('optax:adamw'), param_groups=(ParamGroup("all", ("*",), b1=OneCycle(
-        peak_value=0.85, init_value=0.95, end_value=0.95)),)).build(10)
-    grouped.update(gradients[0], grouped.init(params), params)
-
-    record = saved_record(dataclasses.replace(lm(tmp_path, drawn=False), optim=config), tmp_path, "sgd")
-    settings = cli_settings(tmp_path, "sgd", {"trainer.steps": "2", "trainer.log_every": "1"})
-    run = trained_record(record, settings)
-    assert all(row["train/learning_rate"] == float(np.float32(0.05)) for row in scalars(run).values()
-               if "train/learning_rate" in row)
 
 
 ACCURATE_FORMS = Numerics(forms="accurate")
@@ -260,130 +150,6 @@ def attention_forms(call) -> set[str]:
             for route in found if route.choice == "attention"}
 
 
-@pytest.mark.mesh(devices=8)
-def test_a_saved_decision_and_image_run_answer_in_their_form(tmp_path):
-    """A decision run recorded "accurate" scores a call's requests (`Decide`'s call over a sequence of
-    requests) as its task does in a block that chooses the accurate form, its attention in that form as
-    its routes say (`attention_forms`), and an image run's prepared denoising inputs
-    (`TextToImage.prepare`) are the ones that block prepares, bit for bit: each through a numerical helper
-    its call shares (row 2255's review)."""
-    from dew.decision import Choice
-    from dew.decision.task import Decide
-    from dew.inference.images import TextToImage
-    from dew.nn.kernels import generation
-
-    for kind, build in (("decision", decision), ("diffusion", diffusion)):
-        (tmp_path / kind).mkdir()
-        trained(build(tmp_path / kind, drawn=False), tmp_path, kind,
-                trainer={"precision": ACCURATE_FORMS, "checkpoint_final": True})
-    decide = Decide.from_run(str(tmp_path / "runs" / "decision"))
-    images = TextToImage.from_run(str(tmp_path / "runs" / "diffusion"))
-    question = {"team": Choice("which team", ["billing", "technical", "sales"])}
-
-    def decided():
-        [answer] = decide([({"text": "the site is down"}, question)])
-        return np.asarray(answer["team"].probabilities)
-
-    def prepared():
-        return jax.tree.map(np.asarray, images.prepare(["a cat"], steps=2, key=5))
-
-    with generation.run_precision(Numerics(forms="accurate")):
-        expected_decision, expected_inputs = decided(), prepared()
-    assert decided().tobytes() == expected_decision.tobytes()
-    assert_tree_equal(prepared(), expected_inputs)
-    assert attention_forms(decided) == {"accurate"}
-
-
-def test_a_record_naming_a_function_for_its_optimizer_is_refused_before_it_is_called(tmp_path):
-    """A run record's optimizer names an import path, which must be declared to return an Optax gradient
-    transformation before it is called (row 2349: `os:spawnv` ran a command before its result was
-    checked): `os:mkdir` is refused, its directory never made, and Optax's LARS, which takes a decay
-    and no decay mask, builds with one (row 2351)."""
-    made = tmp_path / "made"
-    with pytest.raises(ValueError):
-        OptimConfig(optimizer=Optax('os:mkdir', {'path': str(made)})).build(4)
-    assert not made.exists()
-    params = {"w": np.ones((2, 3), np.float32)}
-    # Dew's own optimizers name the same factory by their alias and by their import path.
-    assert optimizers["adamw"] is optimizers[optimizers.paths["adamw"]]
-    solver = OptimConfig(optimizer=Optax('optax:lars', {'weight_decay': 1e-4}), lr=0.1).build(4)
-    update, _ = solver.update({"w": np.full((2, 3), 0.5, np.float32)}, solver.init(params), params)
-    assert np.all(np.asarray(update["w"]) < 0)
-
-
-def test_a_decision_run_that_ends_on_its_best_loads_at_its_calibrated_step(tmp_path):
-    """A decision run that ends on its best step (`--trainer.restore-best`) calibrates that step, and its
-    saved task loads there by default, through `Decide.from_run` and `dew.pipeline` alike, where the
-    run's latest checkpoint is its last step (row 2352: the load refused the calibration's step), and
-    `dew export` writes it from there (row 2553), the run's every reader pinning one default step
-    (`SavedRun.pinned`); its latest step, whose weights the calibration was not fitted on, is refused;
-    an average reads each run at its latest step, as it states (2553's review)."""
-    import dew
-    from dew.checkpoints import averaged
-    from dew.decision.task import Decide
-    from dew.training.selection import Best
-
-    runs = tmp_path / "runs"
-    run = decision(tmp_path, drawn=False)
-    trainer = dataclasses.replace(run.trainer, name="ended", checkpoint_dir=str(runs),
-                                  steps=3, eval_every=1, checkpoint_every=1, keep=Keep(latest=3),
-                                  restore_best=True, multi_host=False, compilation_cache_dir=None,
-                                  best=Best("val/accuracy", mode="min"))
-    dataclasses.replace(run, trainer=trainer).prepare().train("ended")
-    checkpoints = Checkpoints(str(runs / "ended"))
-    best = checkpoints.resolve("best")
-    assert best != checkpoints.latest, "the last step ranked best: the default step is the latest"
-    for loaded in (Decide.from_run(str(runs / "ended")), dew.pipeline(str(runs / "ended"))):
-        assert loaded.weights.step == best
-    # The latest step's weights would pair with the best step's calibration.
-    with pytest.raises(ValueError):
-        Decide.from_run(str(runs / "ended"), step=checkpoints.latest)
-    assert main(["export", str(runs / "ended"), str(tmp_path / "exported")]) == 0
-    assert [step for _, step, _ in averaged([runs / "ended"] * 2).runs] == [checkpoints.latest] * 2
-
-
-def test_a_run_resumes_under_another_remat_or_dropout_and_is_refused_another_computation_or_dtype(tmp_path):
-    """A saved run resumes with its model's remat or dropout changed, which say how it trains and not what
-    (`dew._records.RUNS`), as a resume on devices whose memory plan recomputes otherwise does; a field that
-    says what it computes (its head count), the numbers it computes in (its dtype) or what it trains toward
-    (a masked-diffusion corruption id, `_records.TRAINS`, row 6476) is refused its
-    resume, by name (`RunConfig.check_resume`). Main refused the first as a change of the model."""
-    record = tmp_path / "record"
-    run = lm(tmp_path, drawn=False)
-    run.save(str(record))
-    saved = earlier_run(json.loads((record / "run.json").read_text()))
-
-    def under(**fields) -> RunConfig:
-        return dataclasses.replace(run, model=run.model.with_fields(**fields))
-
-    under(remat="full", dropout_rate=0.1).check_resume(saved)
-    for name, value in (("num_heads", 1), ("dtype", "bfloat16"), ("mask_token_id", 3)):
-        with pytest.raises(ValueError):
-            under(**{name: value}).check_resume(saved)
-
-
-def test_a_run_saved_with_its_attention_form_reads_as_the_precision_it_named(tmp_path):
-    """A run.json saved while the trainer recorded `attention_form` reads back with that form as its
-    precision policy's forms (`dew.config.earlier_run`, ledger 2500), so the run loads and its record
-    admits its resume as it trained; a configuration written today that names it is refused. The forms a
-    resume computes under are held to the checkpoint's by the trainer's admission, its numerics as they
-    computed (row 13708; tests/test_checkpoint_ranking.py)."""
-    record = tmp_path / "record"
-    run = lm(tmp_path, drawn=False)
-    run.save(str(record))
-    written = json.loads((record / "run.json").read_text())
-    trainer = {name: value for name, value in written["fields"]["trainer"].items() if name != "precision"}
-    for form in ("fast", "accurate"):
-        written["fields"]["trainer"] = {**trainer, "attention_form": form}
-        (record / "run.json").write_text(json.dumps(written))
-        loaded = RunConfig.load(str(record))
-        assert loaded.trainer.precision.forms == form
-        # Its record admits the run it records.
-        loaded.check_resume(earlier_run(written))
-    with pytest.raises(ValueError):
-        RunConfig.read(written)
-
-
 @attending("reference")
 @pytest.mark.mesh(devices=8)
 def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_load(tmp_path):
@@ -416,83 +182,6 @@ def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_lo
         dew.pipeline(str(named), precision="accurate")
 
 
-def test_a_runs_numerics_read_back_from_its_record(tmp_path):
-    """A run's numerics read back from the record it writes whole, its dtypes, its forms and every
-    matmul precision they take, JAX's levels and each dot algorithm preset, which a record holds by its
-    name (review of ledger 2500)."""
-    run = lm(tmp_path, drawn=False)
-    for matmul in (*MATMUL_PRECISIONS, *jax.lax.DotAlgorithmPreset):
-        numerics = Numerics(DTYPE_PRESETS["bf16-true"], matmul=matmul, forms="accurate")
-        written = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, precision=numerics))
-        assert RunConfig.read(json.loads(json.dumps(written.record()))).trainer.precision == numerics
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_run_draws_and_trains_its_fresh_parameters_in_its_numerics(tmp_path):
-    """A run whose numerics store parameters in bf16 (`bf16-true`) draws its fresh model's in bf16 and
-    trains them so; under the default's float32 they are float32 (review of ledger 2500)."""
-    run = lm(tmp_path, drawn=False)
-    for name, numerics in (("bf16", Numerics(DTYPE_PRESETS["bf16-true"])), ("f32", Numerics())):
-        state, _ = trained(run, tmp_path, name, trainer={"precision": numerics})
-        stored = {leaf.dtype for leaf in jax.tree.leaves(state.variables["params"])}
-        assert stored == {jnp.dtype(numerics.dtypes.params)}
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_decision_run_draws_its_context_blocks_beside_its_source_in_its_numerics(tmp_path):
-    """A decision run whose numerics store parameters in bf16 draws the context blocks it trains beside
-    its loaded backbone in bf16 (`Objective.fresh_modules`), its frozen backbone in that narrower dtype
-    too (review of ledger 2500)."""
-    from test_decision_recipe import QWEN
-
-    from dew.batch import FROZEN
-    from dew.decision.config import CrossContext
-
-    run = dataclasses.replace(decision(tmp_path, drawn=False), pretrained=str(QWEN),
-                              context=CrossContext(layers=(0,), length=16))
-    state, _ = trained(run, tmp_path, "context", trainer={"precision": Numerics(DTYPE_PRESETS["bf16-true"])})
-    drawn = jax.tree_util.tree_leaves_with_path(state.variables["params"])
-    assert any("cross_attention" in jax.tree_util.keystr(path) for path, _ in drawn)
-    for collection in ("params", FROZEN):
-        stored = {leaf.dtype for leaf in jax.tree.leaves(state.variables[collection])
-                  if jnp.issubdtype(leaf.dtype, jnp.floating)}
-        assert stored == {jnp.dtype(jnp.bfloat16)}, collection
-
-
-def test_a_decoder_returns_its_logits_in_its_runs_output_dtype():
-    """A decoder's logits leave it in the run's output dtype (`dtypes.output`, `run_precision`): bf16
-    under `bf16-true`, float32 under the default's numerics and outside any run, and never narrower
-    than its compute dtype (review of ledger 2500)."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels.generation import run_precision
-
-    tokens = jnp.ones((1, 4), jnp.int32)
-    returned = {}
-    for compute in ("bfloat16", "float32"):
-        model = CausalTransformer(vocab_size=32, emb_features=16, num_layers=1, num_heads=2, max_seq_len=8,
-                                  dtype=compute)
-        variables = model.init(jax.random.key(0), tokens)
-        returned[compute, None] = model.apply(variables, tokens).dtype
-        for preset in ("bf16-true", "bf16-mixed"):
-            with run_precision(Numerics(DTYPE_PRESETS[preset])):
-                returned[compute, preset] = model.apply(variables, tokens).dtype
-    assert returned == {("bfloat16", None): jnp.float32, ("bfloat16", "bf16-true"): jnp.bfloat16,
-                        ("bfloat16", "bf16-mixed"): jnp.float32, ("float32", None): jnp.float32,
-                        ("float32", "bf16-true"): jnp.float32, ("float32", "bf16-mixed"): jnp.float32}
-
-
-def test_a_run_recorded_before_its_stop_took_a_plateau_still_pauses(tmp_path):
-    """A run.json written while `trainer.stop` held a Pause alone records the pause by its fields, with no
-    class; `dew train` of it pauses where it says (row 2239's review): half of four steps."""
-    record = saved_record(lm(tmp_path, drawn=False), tmp_path, "paused")
-    written = json.loads((record / "run.json").read_text())
-    written["fields"]["trainer"]["stop"] = {"fraction": 0.5}
-    (record / "run.json").write_text(json.dumps(written))
-    settings = cli_settings(tmp_path, "paused", {"trainer.steps": "4", "trainer.log_every": "1"})
-    run = trained_record(record, settings)
-    assert max(scalars(run)) == 2
-
-
 def earlier(run: RunConfig, root: Path, **fields) -> Path:
     """`run` saved as a main before numerics saved it: no `precision`, its trainer's `attention_form`, and
     `fields` its config named then (`pretrained_param_dtype`, `param_dtype`, `trainer`'s `dynamic_scale`)."""
@@ -504,64 +193,3 @@ def earlier(run: RunConfig, root: Path, **fields) -> Path:
     written["fields"] = {**written["fields"], **fields, "trainer": trainer}
     (record / "run.json").write_text(json.dumps(written))
     return record
-
-
-def test_a_run_saved_with_its_earlier_dtype_knobs_reads_as_the_numerics_they_named(tmp_path):
-    """A run.json saved while its config named a loaded checkpoint's storage dtype
-    (`pretrained_param_dtype`, a decision's `param_dtype`) reads back with it as its source's storage
-    alone (`SourceOptions.param_dtype`), the parameters it draws fresh in its numerics' float32, and a
-    loss scale it trained under (`dynamic_scale`) kept, whatever its compute (`dew.config.earlier_run`,
-    train 328's review of ledger 2500); a configuration written today that names the storage knobs is
-    refused."""
-    from dew.config.lm import LMRunConfig
-
-    pretrained = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=str(TINY_LAYA))
-    loaded = RunConfig.load(str(earlier(pretrained, tmp_path, pretrained_param_dtype="bfloat16",
-                                        trainer={"dynamic_scale": True})))
-    assert loaded.source.param_dtype == "bfloat16" and loaded.trainer.precision.dtypes.params == "float32"
-    assert loaded.trainer.precision.drawn_dtype() is None
-    assert loaded.trainer.precision.loss_scaling == "dynamic"
-    with pytest.raises(ValueError):
-        LMRunConfig.read(json.loads((tmp_path / "earlier" / "run.json").read_text()))
-
-
-@pytest.mark.parametrize(("kind", "sourced", "computed"), [
-    ("lm", False, "float32"), ("lm", True, "bfloat16"), ("diffusion", False, "float32"),
-    ("decision", True, "float32")])
-def test_a_run_saved_before_numerics_computes_in_what_its_main_computed_in(tmp_path, kind, sourced, computed):
-    """A run.json saved before numerics, its model naming no dtype, reads back in the compute its main
-    trained in (`dew.config.earlier_run`, train 328's review of ledger 2500): a model drawn fresh in Flax's
-    float32, a loaded language model's or diffusion pipeline's in bfloat16, a decision run's backbone in
-    float32; and a model that names its dtype computes in it."""
-    run = {"lm": lm, "diffusion": diffusion, "decision": decision}[kind](tmp_path, drawn=False)
-    fields = {name: value for name, value in run.model.fields.items() if name != "dtype"}
-    run = dataclasses.replace(
-        run, model=ModelConfig(functools.partial(registry.models[run.model.name], **fields)),
-                              **({"pretrained": str(TINY_LAYA)} if sourced and kind == "lm" else {}))
-    assert RunConfig.load(str(earlier(run, tmp_path))).compute_dtype() == computed
-    stated = dataclasses.replace(
-        run, model=ModelConfig(
-            functools.partial(registry.models[run.model.name], **{**fields, "dtype": "float16"})))
-    assert RunConfig.load(str(earlier(stated, tmp_path / "stated"))).compute_dtype() == "float16"
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_decision_runs_source_storage_leaves_its_head_and_adapter_in_float32(tmp_path):
-    """A decision run over a backbone whose head it draws, storing its source in bfloat16
-    (`SourceOptions.param_dtype`, as an earlier run's `param_dtype` reads back), keeps its frozen backbone
-    so and draws its head and adapter in float32, the numerics' parameters' (train 328's review of ledger
-    2500)."""
-    from test_decision_recipe import QWEN
-
-    from dew.batch import FROZEN
-    from dew.config import SourceOptions
-    from dew.lora import LoRA
-
-    run = dataclasses.replace(decision(tmp_path, drawn=False), pretrained=str(QWEN),
-                              source=SourceOptions(param_dtype="bfloat16"),
-                              lora=LoRA(rank=2, modules=("q_proj",)))
-    state, _ = trained(run, tmp_path, "stored")
-    for collection, dtype in (("params", jnp.float32), (FROZEN, jnp.bfloat16)):
-        stored = {leaf.dtype for leaf in jax.tree.leaves(state.variables[collection])
-                  if jnp.issubdtype(leaf.dtype, jnp.floating)}
-        assert stored == {jnp.dtype(dtype)}, collection

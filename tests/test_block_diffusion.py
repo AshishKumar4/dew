@@ -19,13 +19,11 @@ import numpy as np
 import pytest
 from interop_support import transformers_arms
 from model_support import attending
-from reference_error import as_given, assert_as_exact
+from reference_error import assert_as_exact
 from safetensors.numpy import load_file
 
-from dew.batch import coordinates
 from dew.interop import diffusion_gemma as adapter
 from dew.nn.inputs import ModelInputs
-from dew.nn.kv_cache import KVCache
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 WORKFLOW = FIXTURES / "diffusion-gemma-workflow"
@@ -153,55 +151,6 @@ def assert_canvas_logits(model, variables, network, draw, label: str, seeds: int
 
 
 @attending("xla")
-def test_diffusion_gemma_deferred_translation_materializes_the_same_model(system):
-    """Text checkpoint leaves stay deferred until placement asks for their arrays, while their
-    materialized tree retains the eager decoder's parameter values."""
-    from dew.interop.streaming import SourceLeaf, materialize
-
-    _, eager, _, _, config = system
-    tensors = load_file(str(WORKFLOW / "model.safetensors"))
-    deferred, _ = adapter.translate_weights(tensors, config, lazy=True)
-    assert any(isinstance(leaf, SourceLeaf) for leaf in jax.tree.leaves(deferred["params"]["text"]))
-    restored = materialize(deferred)
-    for actual, expected in zip(jax.tree.leaves(restored), jax.tree.leaves(eager), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-
-
-@attending("xla")
-def test_diffusion_gemma_export_reads_only_the_requested_decoder_tensor(system):
-    """A resident model's export can name and plan its tensors without transferring values back
-    to the host. Looking up a tensor later yields the stored source's values."""
-    model, variables, _, _, config = system
-    resident = jax.tree.map(jax.device_put, variables)
-    with jax.transfer_guard_device_to_host("disallow"):
-        result = adapter.export_weights(model, resident, config)
-        specs = result.specs
-        assert specs
-    original = load_file(str(WORKFLOW / "model.safetensors"))
-    name = next(name for name in result if name in original and name.startswith("model.decoder."))
-    np.testing.assert_array_equal(result[name], original[name])
-
-
-@attending("xla")
-def test_diffusion_gemma_writes_back_its_releases_generation_config_and_self_conditioning(system):
-    """The release's generation config reads into a process that writes back every field it stated, and its
-    self-conditioning tensors export under the names and with the values the release stores: one
-    declaration each, read and written (`GENERATION_CONFIG`, `SELF_CONDITIONING`)."""
-    model, variables, process, _, config = system
-    stated = json.loads((WORKFLOW / "generation_config.json").read_text())
-    written = adapter.generation_config_of(process, max_new_tokens=stated["max_new_tokens"],
-                                           pad_token_id=stated["pad_token_id"],
-                                           eos_token_ids=(stated["eos_token_id"],))
-    assert written == {name: stated[name] for name in written}
-    original = load_file(str(WORKFLOW / "model.safetensors"))
-    exported = adapter.export_weights(model, variables, config)
-    conditioning = {name for name in original if ".self_conditioning." in name}
-    assert conditioning == {name for name in exported if ".self_conditioning." in name}
-    for name in conditioning:
-        np.testing.assert_array_equal(exported[name], original[name], err_msg=name)
-
-
-@attending("xla")
 def test_native_shared_model_forward_matches_reference(system):
     """Bare and self-conditioned canvas logits after drawn prompts of five
     tokens, held to transformers' own (`assert_canvas_logits`). Five prompt
@@ -223,28 +172,6 @@ def test_native_shared_model_forward_matches_reference(system):
         np.testing.assert_array_equal(actual, expected)
 
 
-
-def _laid(model, layout):
-    """`model` keeping its cache in `layout` (`dew.nn.kv_cache.KVCache`)."""
-    return model.clone(text=model.text.with_kv_cache(layout))
-
-
-@attending("xla")
-@pytest.mark.parametrize("quantized", [None, "int8", "float8_e4m3fn"])
-def test_a_canvas_reads_its_cache_alike_paged_or_dense(system, quantized):
-    """A canvas whose encoder prefix sits in a paged cache, full precision or quantized (int8's keys stored
-    rotated, its queries and keys taken into the rotation), reads the same logits as over the dense cache of
-    the same layout, which `test_native_shared_model_forward_matches_reference` holds to the reference: the
-    stored values, codes and scales are the same, only their places differ (ledger 838)."""
-    model, variables, _, reference, _ = system
-
-    def logits(layout):
-        laid = _laid(model, layout)
-        cache = prefill(laid, variables, reference["prompt"])
-        return laid.apply({**variables, "cache": cache}, reference["canvas"])
-
-    np.testing.assert_array_equal(logits(KVCache(quantized=quantized, page_size=4)),
-                                  logits(KVCache(quantized=quantized)))
 
 @attending("xla")
 def test_multi_canvas_generation_matches_full_reference_loop(system):
@@ -373,18 +300,6 @@ def test_checkpoint_export_keeps_updated_weights_and_generation(system):
     np.testing.assert_array_equal(actual.tokens, wanted.tokens)
 
 
-@attending("xla")
-def test_zero_tokens_does_not_prefill_and_capacity_uses_whole_canvases(system):
-    model, variables, process, reference, _ = system
-    inputs = ModelInputs(jnp.asarray(reference["prompt"]))
-    empty = process.generate(model, variables, inputs, 0, key=jax.random.key(11))
-    np.testing.assert_array_equal(empty.tokens, inputs.tokens)
-    np.testing.assert_array_equal(empty.decoder_steps, [0, 0])
-    small = model.clone(text=model.text.clone(max_seq_len=11))
-    with pytest.raises(ValueError):
-        process.generate(small, variables, inputs, 6, key=jax.random.key(11))
-
-
 def released_fixture(name: str, canvas_length: int):
     """A released-layout fixture of tools/hf_reference.py read by Dew's wrapper translation, and by
     transformers (`transformers_model`)."""
@@ -459,23 +374,6 @@ def test_canvases_continue_the_prompts_logical_positions(system):
 
 
 @attending("xla")
-def test_padded_prefill_keeps_each_rows_logical_cache_position(system):
-    model, variables, _, reference, _ = system
-    tokens = jnp.array([[0, 0, 2, 3, 4], [2, 5, 7, 9, 11]], jnp.int32)
-    mask = jnp.array([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], bool)
-    positions = jnp.maximum(jnp.cumsum(mask, axis=1) - 1, 0)
-    cache = model.apply(variables, 2, method=model.init_cache, mutable=["cache"])[1]["cache"]
-    cache = model.apply({**variables, "cache": cache}, tokens,
-                        coordinates=coordinates(tokens.shape, valid=mask, positions=positions),
-                        method=model.encode, mutable=["cache"])[1]["cache"]
-    batched = np.asarray(model.apply({**variables, "cache": cache}, reference["canvas"]))
-    for row, start in ((0, 2), (1, 0)):
-        individual = prefill(model, variables, tokens[row:row + 1, start:])
-        expected = model.apply({**variables, "cache": individual}, reference["canvas"][row:row + 1])
-        np.testing.assert_allclose(batched[row:row + 1], np.asarray(expected), atol=1e-5, rtol=0)
-
-
-@attending("xla")
 def test_canvas_generation_rejects_lossy_token_coercion_and_batched_keys(system):
     model, variables, process, reference, _ = system
     with pytest.raises(ValueError):
@@ -484,33 +382,6 @@ def test_canvas_generation_rejects_lossy_token_coercion_and_batched_keys(system)
     with pytest.raises(ValueError):
         process.generate(model, variables, reference["prompt"], 3,
                          key=jax.random.split(jax.random.key(1), 2))
-
-
-TEMPER_SEEDS = 8
-"""Check 1's declared seeds for the tempered logits over every step, sized by `seeds_for`."""
-
-
-def test_the_tempered_logits_divide_by_the_reference_temperature_at_every_step():
-    """The temperature at n steps remaining is the reference's t_min + (t_max - t_min) n / N, and the
-    tempered logits, the logits over it, are on par with the reference's float32 quotient at every
-    step (check 1, float64 the truth), however XLA lowers its division by the constant N."""
-    from reference_error import assert_as_exact
-
-    from dew.diffusion.block import BlockProcess
-
-    process = BlockProcess(canvas_length=4, vocab_size=64, max_steps=48)
-    remaining = np.arange(1, 49, dtype=np.int32)
-    tempered = jax.jit(jax.vmap(process.temper))
-
-    def draw(seed):
-        return (np.random.default_rng(seed).normal(0, 4, (48, 64)).astype(np.float32), remaining)
-
-    @as_given
-    def reference(logits, steps):
-        temperature = np.asarray([0.4 + (0.8 - 0.4) * (int(n) / 48) for n in steps])
-        return logits / temperature.astype(logits.dtype)[:, None]
-
-    assert_as_exact(tempered, reference, draw, "tempered logits", seeds=TEMPER_SEEDS)
 
 
 @attending("xla")

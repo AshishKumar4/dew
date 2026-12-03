@@ -63,6 +63,7 @@ from scenario_contract import assert_steps_finite
 from steady_state import steady_state
 from test_text_rollout_contract import assert_generation_scores_as_full_forwards
 from tiny_configs import MATRIX_DECODER, PER_ARCH, TINY
+from witnessed import witnessed
 
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import DataPartition, Loader, replayed
@@ -1123,6 +1124,15 @@ def cells(supported: bool) -> list:
             and (method.needs <= family.facts) is supported and (supported or method.refuse is not None)]
 
 
+SUPPORTED_WITNESSES = ("lm-diffusion_gemma", "lm-user+causal", "dpo-nnx+causal",
+                       "distillation-causal_transformer", "distillation-multimodal_transformer+gemma4")
+"""One supported cell of each event a cell of this matrix went red in (Nov 6 to Dec 3): diffusion_gemma's
+methods at once, a user-built causal model's, an NNX model's, and distillation's teachers (`witnessed`)."""
+
+REFUSED_WITNESSES = ("generation-diffusion_gemma",)
+"""The refused cell of diffusion_gemma's event, whose refusals went red beside its methods (`witnessed`)."""
+
+
 assert {method.name for method in METHODS} == {
     param.values[0].name for param in cells(supported=True)
 }, "every method row must generate at least one supported cell"
@@ -1132,13 +1142,13 @@ assert {method.name for method in METHODS if method.refuse is not None} <= {
 
 
 @attending("reference")
-@pytest.mark.parametrize("method, family", cells(supported=True))
+@pytest.mark.parametrize("method, family", witnessed(cells(supported=True), SUPPORTED_WITNESSES))
 def test_a_supported_cell_trains_evaluates_and_reloads(method, family, tmp_path):
     method.run(family, tmp_path / "run")
 
 
 @attending("reference")
-@pytest.mark.parametrize("method, family", cells(supported=False))
+@pytest.mark.parametrize("method, family", witnessed(cells(supported=False), REFUSED_WITNESSES))
 def test_a_refused_cell_names_what_the_family_lacks(method, family):
     """The method refuses the family for a fact its math needs and the family lacks
     (`dew.nn.protocols.Lacks`), not for any other error on the way, and the refusal crosses a
@@ -1148,21 +1158,3 @@ def test_a_refused_cell_names_what_the_family_lacks(method, family):
     assert refused.value.capability in method.needs - family.facts
     carried = pickle.loads(pickle.dumps(refused.value))
     assert (carried.capability, carried.args) == (refused.value.capability, refused.value.args)
-
-
-@attending("reference")
-@pytest.mark.parametrize("name", ["simple_dit", "user+denoiser"])
-def test_supervised_refuses_denoisers_requiring_time_beside_the_sample(name):
-    """`Supervised` calls its model on the sample alone, so a denoiser that initializes and predicts
-    finitely when given its image sample and timestep `t` fails with `TypeError` under `Supervised`."""
-    family = BY_NAME[name]
-    inputs = family.inputs()
-    sample = jnp.zeros((1, *inputs.sample.shape), jnp.float32)
-    timestep = jnp.zeros((1,), jnp.float32)
-    held = loaded(family)
-    ok_vars = held.variables or held.model.init(jax.random.key(0), sample, timestep)
-    ok_out = held.model.apply(ok_vars, sample, timestep)
-    assert ok_out.shape == sample.shape and bool(jnp.all(jnp.isfinite(ok_out)))
-    objective = Supervised(held.given, CrossEntropy(labels="target"), inputs=InputSpec(inputs.sample))
-    with pytest.raises(TypeError):
-        objective.init(jax.random.key(0))

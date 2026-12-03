@@ -197,7 +197,9 @@ def rms_statistics(x: jax.Array, epsilon: float, *, axis=-1, keepdims: bool = Tr
     by the reciprocal count, as XLA's mean does. Callers own when the inverse, normalized values and
     learned scale round. The count's reciprocal is a Python float, where `jnp.reciprocal` of the count's
     array is an integer power, which a Pallas Triton kernel cannot lower on a folded constant."""
-    square = jnp.square(x.astype(at_least_fp32(x.dtype)))
+    wide = x.astype(at_least_fp32(x.dtype))
+    # A multiply carries the caller's mark; otherwise keep square's own JVP.
+    square = wide * wide if _MARKING.get() else jnp.square(wide)
     if count is None:
         mean = jnp.mean(square, axis=axis, keepdims=keepdims)
         return mean, jax.lax.rsqrt(mean + epsilon)
@@ -648,18 +650,18 @@ def softplus_series(x) -> jax.Array:
     float64 where this holds it at 1.4e-6 (row 7062). Its leading term `2 s` formed as `y / (1 + y / 2)`,
     normal wherever `y` is, the series in `s^2` alone: `s` itself, half of `y` near fp32's least normal
     (`x` near -87), is subnormal, which a target flushing them (a TPU's, a GPU's) made zero, and the softplus
-    with it, where `y` is the answer; `s^2` underflowing leaves the series its first term, one. Formed in at
-    least float32 and rounded once to `x`'s dtype; its derivative Dew's one logistic
-    (`activations.logistic`)."""
+    with it, where `y` is the answer; `s^2` underflowing leaves the series its first term, one. Summed as `y`
+    plus `2 s (s^2 / 3 + ...) - y^2 / (2 + y)`, its one large rounding the last, as exact as XLA's CPU `log1p`
+    (jax 0.12.1). In at least float32, rounded once to `x`'s dtype; derivative `activations.logistic`."""
     given = jnp.asarray(x)
     x = given.astype(at_least_fp32(given.dtype))
     y = accurate_exp(-jnp.abs(x))
     leading = y / (1.0 + 0.5 * y)
     square = 0.25 * (leading * leading)
-    series = jnp.zeros_like(y)
-    for odd in range(_series_terms(x.dtype), 0, -2):
-        series = series * square + 1.0 / odd
-    return (jnp.maximum(x, 0) + leading * series).astype(given.dtype)
+    tail = jnp.zeros_like(y)
+    for odd in range(_series_terms(x.dtype), 1, -2):
+        tail = (tail + 1.0 / odd) * square
+    return (jnp.maximum(x, 0) + (y + (leading * tail - y * y / (2.0 + y)))).astype(given.dtype)
 
 
 def _series_terms(dtype) -> int:
@@ -1626,8 +1628,8 @@ need no barrier (`uncontracted`)."""
 def no_contract() -> str | None:
     """The frontend attribute under which a compiler of `MARKED_BACKENDS` rounds a float add, subtract or
     multiply on its own, never contracted into a fused multiply-add (`jax.extend.backend
-    .no_contract_attribute`, the fork's from post112); None where the jaxlib marks nothing (a stock jaxlib),
-    or where the suite asks the barrier path (`dew._cache.BARRIERED`)."""
+    .no_contract_attribute`, the fork's from post112); None where the suite asks the barrier path
+    (`dew._cache.BARRIERED`)."""
     from jax.extend.backend import no_contract_attribute
 
     from dew import _cache

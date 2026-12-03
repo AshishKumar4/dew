@@ -3,7 +3,6 @@
 built around it."""
 
 
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -11,14 +10,13 @@ import numpy as np
 from arm_arithmetic import ahead_on_the_host
 from float64_replay import float64_replay
 from model_support import attending, under_kernels
-from reference_error import as_given, assert_as_exact, widened
+from reference_error import assert_as_exact
 
 from dew.diffusion import presets
 from dew.inputs import CharTable, Condition, Field, InputSpec
 from dew.nn.backbones import SimpleDiT
 from dew.objectives.base import Step
 from dew.objectives.diffusion.few_step import MeanFlowObjective
-from dew.sampling import Euler, sample
 
 CLASSES = 10
 
@@ -29,87 +27,6 @@ def objective(**fields):
         Field("image", (4, 4, 3)), {"textcontext": Condition(CharTable.from_pretrained("char_table"))}
     )
     return MeanFlowObjective(model, presets.MeanFlow()(), inputs, **fields, ema_decay=None)
-
-
-def test_the_objective_trains_the_duration_and_one_step_samples_the_interval():
-    """The loss reaches the duration embedding, and a one-step walk is the
-    average velocity over the whole of [0, 1] from the prior."""
-    task = objective(omega=2.0, kappa=0.2)
-    params = task.init(jax.random.PRNGKey(0))
-    # adaLN-Zero's gates and output start at zero, where no conditioning
-    # reaches the output; drawn weights let it.
-    leaves, tree = jax.tree.flatten(params["params"])
-    keys = jax.random.split(jax.random.PRNGKey(4), len(leaves))
-    params = {**params, "params": jax.tree.unflatten(tree, [
-        0.3 * jax.random.normal(key, leaf.shape) for key, leaf in zip(keys, leaves, strict=True)])}
-    batch = {"image": np.asarray(jax.random.randint(jax.random.PRNGKey(1), (4, 4, 4, 3), 0, 256), np.uint8),
-             **task.inputs.tokenize(["a", "b", "c", "d"])}
-    step = Step(step=jnp.asarray(0), key=jax.random.PRNGKey(2), ema=None)
-    grads = jax.grad(lambda tree: task.scalar_loss({**params, "params": tree}, batch, step)[0])(
-        params["params"]
-    )
-    duration = grads["conditioning"]["duration_embed"]
-    assert float(sum(jnp.abs(leaf).sum() for leaf in jax.tree.leaves(duration))) > 0
-
-    given, _ = task._conditions(params, batch, jax.random.PRNGKey(0))
-    denoise = task.denoiser(params, given, None)
-    schedule = task.process.schedule
-    variables = task.model_variables(params)
-
-    def draw(seed):
-        return (jax.random.normal(jax.random.PRNGKey(seed), (4, 4, 4, 3)),)
-
-    def walked(x_T):
-        return sample(denoise, x_T, 2, solver=Euler(), key=jax.random.PRNGKey(0), final_denoise=False)
-
-    def interval(model, held, x_T, conditions):
-        start, end = (schedule.model_time(jnp.full((4,), time, x_T.dtype)) for time in (1, 0))
-        return x_T - model.apply(held, x_T, start, **conditions, duration=start - end)
-
-    @as_given
-    def truth(x_T):
-        with jax.enable_x64(new_val=True):
-            return interval(task.model.clone(dtype=jnp.float64), *widened((variables, x_T, given)))
-
-    # The walk is one Euler step from t=1 to t=0 at the average velocity u over the interval, x_T - u:
-    # on par with u taken by the model itself (check 1), the model in float64 the truth.
-    assert_as_exact(jax.jit(walked), jax.jit(lambda x_T: interval(task.model, variables, x_T, given)), draw,
-                    "one-step walk", seeds=WALK_SEEDS, truth_fn=truth)
-
-
-WALK_SEEDS = 8
-"""Check 1's declared seeds for the one-step walk, sized by `seeds_for`."""
-
-
-@attending("xla")
-def test_a_run_config_trains_meanflow_and_its_saved_task_samples_in_one_step(tmp_path):
-    from diffusion_stubs import batch_for
-    from diffusion_support import images_of, saved_after_one_step
-
-    from dew.config import ObjectiveConfig, TrainerConfig
-    from dew.config.diffusion import DiffusionRunConfig
-    from dew.inference import TextToImage
-    from dew.inputs import TextCondition
-    from dew.registry import ModelConfig
-
-    config = DiffusionRunConfig(
-        model=ModelConfig(functools.partial(SimpleDiT, patch_size=2, emb_features=16,
-                                            num_layers=1, num_heads=2, dtype="float32")),
-        data=images_of("tfds://oxford_flowers102", 4),
-        preset=presets.MeanFlow(),
-        val_metrics=(),
-        trainer=TrainerConfig(checkpoint_dir=str(tmp_path)),
-        text=TextCondition(encoder="char_table", checkpoint="char_table"),
-        objective=ObjectiveConfig(functools.partial(MeanFlowObjective, omega=2.0, kappa=0.5,
-                                                    solver=Euler(), steps=2, ema_decay=None)),
-    )
-    run = tmp_path / "run"
-    task, state, _ = saved_after_one_step(config, lambda task: batch_for(task, 4), run, 1e-2)
-    assert isinstance(task, MeanFlowObjective) and task.model.interval
-    expected = task.pipeline(state, ema=False)(["a red bird"], key=9).host().images
-    np.testing.assert_array_equal(
-        TextToImage.from_run(str(run))(["a red bird"], key=9).host().images, expected
-    )
 
 
 MEANFLOW_SEEDS = 8

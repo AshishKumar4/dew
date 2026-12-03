@@ -28,7 +28,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-from jax._src import core as jax_core
 from jax._src.interpreters import partial_eval
 from jax.experimental import pallas as pl
 
@@ -110,6 +109,7 @@ from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Side
 from dew.nn.kernels.templates.rings import Ref
 from dew.nn.precision import power2
+from dew.nn.programs import on_first_read
 
 NATURAL_NAME = "_natural"
 """A natural walk's mark in its launch's kernel's name (`_launched`'s `name`): a fold's rewalk's, a compile's
@@ -1219,48 +1219,48 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
                power: float) -> None:
     """The query block in its stage under the query prologue (`Hooks.query`), once a tile where the
     consumer loads it: read in its family's tile layout (`Family.tile_of`), taken at its rows' indices
-    `[rows, 1]` with its parameters, a head's scalar and a width's and a query's as the tile's entries,
-    which the hook reads as it reads the reference's `[1, D]` and `[rows, 1]` (`attention.prologued`) where
-    it broadcasts them, rounded to its dtype as the reference rounds it, taken by
-    the launch's power of two (`attention.by_power`, its caller's `prescale`, exact), written back and
-    made visible to the products that read it (`Family.published`). Mosaic GPU lowers a norm's reduction
-    over the width and a rotation's halves so (sm90 and sm100, a 64 x 256 bf16 tile, et-prologue-lowers)."""
+    `[rows, 1]` with its parameters, each loaded where the hook first reads it (`programs.on_first_read`): a
+    head's scalar and a width's and a query's as the tile's entries, as the hook reads the reference's
+    `[1, D]` and `[rows, 1]` (`attention.prologued`), rounded to its dtype as the reference rounds it, taken
+    by the launch's power of two (`attention.by_power`, exact), written back and made visible to the
+    products that read it (`Family.published`). Mosaic GPU lowers a norm's reduction over the width and a
+    rotation's halves so (sm90 and sm100, a 64 x 256 bf16 tile, et-prologue-lowers)."""
     row, head = place[:2]
     rows = q_smem.shape[0]
     tile = family.tile_of(q_smem)
 
     def param(ref, kind: Kind):
-        # A width's and a query's parameter as the tile's entries, broadcast in its layout (`algebra.across`,
-        # `algebra.expand`): Mosaic GPU's layouts take no singleton axis of a vector read from global memory
-        # (an H100's `[1, 128]`: "Tiling rank different than broadcast result rank", et-a6-e).
+        # Its shape and its load, a width's and a query's broadcast in the tile's layout (`algebra.across`).
         if kind is Kind.HEAD:
-            return ref[head]
+            return jax.ShapeDtypeStruct((), ref.dtype), lambda: ref[head]
         if kind is Kind.WIDTH:
-            return algebra.across(family.columns_of(ref.at[head if ref.shape[0] > 1 else 0]), tile)
+            return jax.ShapeDtypeStruct(tile.shape, ref.dtype), lambda: algebra.across(
+                family.columns_of(ref.at[head if ref.shape[0] > 1 else 0]), tile)
         if kind is Kind.OUTPUT:
-            # A row's width entries (a rotation's angles `[B, T, H or 1, D]`), the tile's own block of them.
-            return family.tile_of(ref.at[row if ref.shape[0] > 1 else 0, pl.ds(first, rows),
-                                         head if ref.shape[2] > 1 else 0])
+            return jax.ShapeDtypeStruct((rows, ref.shape[-1]), ref.dtype), lambda: family.tile_of(
+                ref.at[row if ref.shape[0] > 1 else 0, pl.ds(first, rows), head if ref.shape[2] > 1 else 0])
         shared_row, shared_head = shared_place(ref.shape, row, head)
-        return algebra.expand(family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
+        return jax.ShapeDtypeStruct(tile.shape, ref.dtype), lambda: algebra.expand(
+            family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 
-    params = tuple(param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True))
-    # The prologue's program staged once and replayed (`_staged_prologue`): its rows' positions built only
-    # where it reads them, an unread iota leaving Mosaic GPU no layout to infer (row 15127).
-    program, reads_positions = _staged_prologue(mod, tile, params)
+    params = [param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
+    # Its program staged once (`_staged_prologue`), its rows' positions built only where it reads them (an
+    # unread iota left Mosaic GPU no layout to infer, row 15127).
+    program, reads_positions = _staged_prologue(mod, tile, [shape for shape, _ in params])
     positions = ((first + jnp.arange(rows, dtype=jnp.int32))[:, None] if reads_positions
                  else jnp.zeros((rows, 1), jnp.int32))
-    (taken,) = jax_core.eval_jaxpr(program.jaxpr, program.consts, tile, positions, *params)
+    taken = on_first_read(program.jaxpr, program.consts, (tile, positions), [load for _, load in params])[0]
     taken = taken.astype(q_smem.dtype)
     q_smem[...] = taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype)
     family.published()
 
 
-def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple):
-    """A query prologue `mod`'s program at `tile`'s and `params`' shapes, its dead equations dropped
-    (`dce_jaxpr`), and whether it reads its rows' positions (its second operand)."""
-    shaped = [jax.ShapeDtypeStruct(jnp.shape(value), jnp.result_type(value)) for value in (tile, *params)]
-    closed = jax.make_jaxpr(mod)(shaped[0], jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *shaped[1:])
+def _staged_prologue(mod: Callable, tile: jax.Array, params: list):
+    """A query prologue `mod`'s program at `params`' shapes, flat (a load where `peak_hook_tiles` prices it),
+    its dead equations dropped (`dce_jaxpr`), and whether it reads its rows' positions (its operand 2)."""
+    with jax.disable_jit():
+        closed = jax.make_jaxpr(mod)(jax.ShapeDtypeStruct(tile.shape, tile.dtype),
+                                     jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *params)
     body, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)
     _, used = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True)
     return closed.replace(jaxpr=body), used[1]
