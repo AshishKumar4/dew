@@ -230,36 +230,64 @@ def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None) ->
     """A producer's loads of one persistent tile (`persistent.tiled`'s visit of its `Scheduled`): its once
     streams' blocks first (`Scheduled.once`), each into its one-deep ring at the tile's turn (`done`, the
     active tiles before it), then each of its steps' blocks into its stream's ring at the step the rings are
-    at (`counter`), none where it streams nothing; a ring whose views read memory to address a step
-    (`reads_ahead`) given the next step's view (`Ahead`), so it reads that step's addresses under this one's
-    copies (an emulated B200's gathered kernel gradient waited 805 cycles of its load warps' 1,700-1,900 a
-    step for its table entries, its slot's release 72: em7x-3). A tile's once blocks load before its steps':
-    its consumers wait for them before their first step, and a once slot is free once every consumer has
-    walked the tile before."""
-    active, steps, views = scheduled.active, scheduled.steps, scheduled.views
+    at (`counter`, `step_loaded`), none where it streams nothing. A tile's once blocks load before its
+    steps': its consumers wait for them before their first step, and a once slot is free once every
+    consumer has walked the tile before."""
+    active, steps = scheduled.active, scheduled.steps
     if once:
         pl.when(active)(lambda: loaded_once(once, scheduled.once, done))
     walked = jnp.where(active, steps, 0)
+    pl.loop(0, walked)(lambda step: step_loaded(rings, scheduled.views, counter, step, walked))
+
+
+def step_loaded(rings: dict, views: Mapping, counter, step, walked) -> None:
+    """A tile's step `step` of `walked` loaded into `rings` at the step the rings are at (`counter`, the
+    tile's first), each from its view; a ring whose views read memory to address a step (`reads_ahead`) given
+    the next step's view (`Ahead`), so it reads that step's addresses under this one's copies (an emulated
+    B200's gathered kernel gradient waited 805 cycles of its load warps' 1,700-1,900 a step for its table
+    entries, its slot's release 72: em7x-3)."""
+    # Each view its rings load, its index map evaluated once at the step (base review ae8a242ed F5), its
+    # view fixed there; a view whose ring another warp loads is not evaluated here (row 8700).
+    fixed = {name: view if not isinstance(view := views[name], tuple) else
+             (view[0], functools.partial(lambda indices, _: indices, view[1](step)))
+             for name in rings}
+
+    def ahead(name, ring):
+        view = fixed[name]
+        if not (isinstance(view, tuple) and reads_ahead(indices := view[1](step))):
+            return None
+        # A tile's rows read at its first step and held for its others (base review ae8a242ed F6).
+        live, parity = ((False, 0) if indices.tiled
+                        else (step + 1 < walked, jnp.asarray(counter + step, jnp.int32) % 2))
+        return Ahead(functools.partial(ring.viewed, views[name], step + 1), live, step > 0, parity)
+
+    stepped_in(rings, lambda name, ring: ring.turn(counter + step),
+               lambda name, ring: ring.viewed(fixed[name], step), ahead)
+
+
+def loads_rewritten(rings: dict, masked: dict, prepared: Callable, counter, scheduled, done) -> None:
+    """A producer's loads of one persistent tile (`loads`, no once streams) with each step's slots rewritten
+    behind them by the same warpgroup (a register family's `persist`'s `prepared`, `step_rewritten`): step
+    `j`'s once step `j + lag` is issued, `lag` the rings' least slots less two, so its wait finds its loads
+    landed under the loads after it and a slot is published a step before its consumers reach it (a
+    slot's refill waits for its release, which its publish precedes: `lag` under the slots); the tile's last
+    `lag` steps' after its loads. A warpgroup more beside the consumers would hold its registers at the
+    program's launch share, which ptxas assembles every thread within: 128 at four warpgroups, where a
+    consumer's warpgroup MMA took 154 (C7602)."""
+    del done
+    active, steps, views = scheduled.active, scheduled.steps, scheduled.views
+    lag = max(0, min(ring.stages for ring in rings.values()) - 2)
+    walked = jnp.where(active, steps, 0)
+
+    def rewrite(index):
+        step_rewritten(rings, masked, prepared, scheduled.tile, counter, index)
 
     @pl.loop(0, walked)
     def _(step):
-        # Each view its rings load, its index map evaluated once at the step (base review ae8a242ed F5), its
-        # view fixed there; a view whose ring another warp loads is not evaluated here (row 8700).
-        fixed = {name: view if not isinstance(view := views[name], tuple) else
-                 (view[0], functools.partial(lambda indices, _: indices, view[1](step)))
-                 for name in rings}
+        step_loaded(rings, views, counter, step, walked)
+        pl.when(step >= lag)(lambda: rewrite(step - lag))
 
-        def ahead(name, ring):
-            view = fixed[name]
-            if not (isinstance(view, tuple) and reads_ahead(indices := view[1](step))):
-                return None
-            # A tile's rows read at its first step and held for its others (base review ae8a242ed F6).
-            live, parity = ((False, 0) if indices.tiled
-                            else (step + 1 < walked, jnp.asarray(counter + step, jnp.int32) % 2))
-            return Ahead(functools.partial(ring.viewed, views[name], step + 1), live, step > 0, parity)
-
-        stepped_in(rings, lambda name, ring: ring.turn(counter + step),
-                   lambda name, ring: ring.viewed(fixed[name], step), ahead)
+    pl.loop(jnp.maximum(walked - lag, 0), walked)(rewrite)
 
 
 def loaded_once(rings: dict, views: Mapping, counter=0) -> None:
@@ -511,6 +539,35 @@ class Ring:
     def release(self, turn: Turn) -> None:
         """A consumer's release of `turn`'s slot, whose reads (and MMAs) are done."""
         plgpu.barrier_arrive(self.consumed.at[opaque(turn.slot)])
+
+
+def publish_barriers(rewrites: tuple[int, ...]) -> tuple:
+    """Each rewritten ring's slots' publish barriers (a family's `persist`'s `prepared`), by its slot count:
+    the one statement `persist` scopes and its planner prices (`persist_scratch`)."""
+    return tuple(plgpu.Barrier(num_barriers=stages) for stages in rewrites)
+
+
+def rewritten(opened: dict, masked: dict, prepared: Callable, counter, scheduled, done) -> None:
+    """A rewriting role's visit of a persistent tile (tcgen05's `persist`'s `prepared`): each of its steps'
+    slots rewritten once loaded (`step_rewritten`); none where the tile streams nothing."""
+    del done
+    active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
+    pl.when(active)(lambda: pl.loop(0, steps)(
+        lambda index: step_rewritten(opened, masked, prepared, tile, counter, index)))
+
+
+def step_rewritten(opened: dict, masked: dict, prepared: Callable, tile, counter, index) -> None:
+    """A tile's step `index` (its rings at `counter` at its first) rewritten by a rewriting role: its slots,
+    once loaded, rewritten (`prepared(tile, index, slots)`), the writes published to the async proxy
+    (`plgpu.commit_smem`) and each ring's `masked` barrier of the step arrived at, which the products wait
+    for in the loads' place (a ring of three parties: the loads, the rewrite, the products). The role
+    releases no slot: the products do, once they have read it."""
+    turn = Turn.of(counter + index, min(ring.stages for ring in opened.values()))
+    slots = {name: ring.acquire(turn) for name, ring in opened.items()}
+    prepared(tile, index, slots)
+    plgpu.commit_smem()
+    for barriers in masked.values():
+        plgpu.barrier_arrive(barriers.at[opaque(turn.slot)])
 
 
 def _physical(smem) -> state_types.TransformedRef | None:
