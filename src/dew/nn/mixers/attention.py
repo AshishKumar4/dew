@@ -1242,26 +1242,9 @@ class CausalSelfAttention(nn.Module):
         rotary_positions = places
         if attention_metadata is not None and attention_metadata.rotary_positions is not None:
             rotary_positions = attention_metadata.rotary_positions
-        prologues = None
-        if deferred:
-            freqs_cos, freqs_sin = self._rotary_angles(rotary_positions, query, tokens, places)
-            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, S)
-        else:
-            query, freqs_cos, freqs_sin = self._placed_query(query, rotary_positions, places,
-                                                             None if decode else tokens)
         own_value = value
-        if not self.ctx.kv_shared:
-            if freqs_cos is not None and freqs_sin is not None and prologues is None:
-                key = rotate(self._turned(key), freqs_cos, freqs_sin, pairs=self.rotary_pairs)
-            if self.qk_norm_after_rotary:
-                key = self.k_norm(key, axes=KV_HEADS)
-            if self.ctx.ngpt is not None:
-                query, key = self._ngpt_rotated(self.ctx.ngpt, query, key)
-            if kv_store is not None and self.ctx.kv_store_key is not None:
-                # Post-norm, post-rope, the same tensors the reference hands
-                # its sharing layers (modeling_gemma4.py, Gemma4TextAttention).
-                kv_store[self.ctx.kv_store_key] = (key, value, positions, places, {})
-        query = self._tuned(query, places)
+        query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
+                                                   tokens, deferred, decode, kv_store)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             if self.relative_bias is not None or self.projected_sinks or self.short_convs is not None:
                 raise ValueError(f"{self.name}: a server's mixed step attends its rows' caches by pages, "
@@ -1290,32 +1273,67 @@ class CausalSelfAttention(nn.Module):
                                 prefix, kv_len, kv_store, segment_ids, attention_metadata, decode)
         if self.qsa is not None:
             masking = self._selected(masking, x, rotary_positions, counted, append, decode)
+        bias = self._logit_bias(x, masking, query, key, positions, places, counted, attention_metadata,
+                                decode, indexed)
+        # The gate taken by the attention call where nothing comes between it and the call (`_gated_here`).
+        taken = gate if self._gated_here(gate, own_value) else None
+        attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x,
+                                   prologues=prologues, gate=taken)
+        return self._output(attention, None if taken is not None else gate, B, S, own_value, progress)
+
+    def _placed_heads(self, query, key, value, positions, places, rotary_positions, tokens, deferred: bool,
+                      decode: bool, kv_store) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook] | None]:
+        """The call's query and keys rotated at their places and normed after it where the layer norms so,
+        with the prologues that take their norm and rotation where the call defers them (`_defers`,
+        `_prologues`); nGPT's rotated heads; the keys handed to a sharing layer's store post-norm and
+        post-rope, as the reference hands them (modeling_gemma4.py, Gemma4TextAttention); and the query
+        tuned (`_tuned`)."""
+        prologues = None
+        if deferred:
+            freqs_cos, freqs_sin = self._rotary_angles(rotary_positions, query, tokens, places)
+            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, query.shape[1])
+        else:
+            query, freqs_cos, freqs_sin = self._placed_query(query, rotary_positions, places,
+                                                             None if decode else tokens)
+        if not self.ctx.kv_shared:
+            if freqs_cos is not None and freqs_sin is not None and prologues is None:
+                key = rotate(self._turned(key), freqs_cos, freqs_sin, pairs=self.rotary_pairs)
+            if self.qk_norm_after_rotary:
+                key = self.k_norm(key, axes=KV_HEADS)
+            if self.ctx.ngpt is not None:
+                query, key = self._ngpt_rotated(self.ctx.ngpt, query, key)
+            if kv_store is not None and self.ctx.kv_store_key is not None:
+                kv_store[self.ctx.kv_store_key] = (key, value, positions, places, {})
+        return self._tuned(query, places), key, prologues
+
+    def _logit_bias(self, x, masking: _Masking, query, key, positions, places, counted,
+                    attention_metadata: AttentionMetadata | None, decode: bool, indexed: bool):
+        """The bias the call's logits take, or None: ALiBi's at its keys' places, the caller's position bias,
+        and a relative bias over the stream's slots, as the reference's (`get_relative_distance`): a cached
+        step's write slots against the cache's, a scored row's tokens counted within their documents
+        (`counted`) on both sides, whatever places the caller gives; banded where the call is `indexed` and
+        nothing else biases it (`RelativeTerms`), written out over the call's own `key`s beside another
+        bias."""
         bias = None
         if self.alibi:
             bias = alibi_bias(masking.key_places, self.ctx.num_heads, dtype=query.dtype)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
             position_bias = attention_metadata.position_bias
             bias = position_bias if bias is None else bias + position_bias
-        if self.relative_bias is not None:
-            # Its distances in the stream's slots, as the reference's (`get_relative_distance`): a cached
-            # step's write slots against the cache's, a scored row's tokens counted within their documents
-            # (`counted`) on both sides, whatever places the caller gives.
-            if decode:
-                query_slots, key_slots = positions, jnp.arange(masking.key.shape[-3])
-            elif masking.key.shape[-3] == S:
-                # A scored call's keys are its own tokens: the same counted slots, whatever places its
-                # visibility counts keys at (`attention_key_positions`).
-                query_slots = key_slots = counted
-            else:
-                raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
-                                 f"{masking.key.shape[-3]} keys are not its {S} tokens")
-            relative = self._relative_bias(x, places, query_slots, key_slots, banded=indexed and bias is None)
-            bias = relative if bias is None else bias + dense_bias(relative, key.shape[-3])
-        # The gate taken by the attention call where nothing comes between it and the call (`_gated_here`).
-        taken = gate if self._gated_here(gate, own_value) else None
-        attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x,
-                                   prologues=prologues, gate=taken)
-        return self._output(attention, None if taken is not None else gate, B, S, own_value, progress)
+        if self.relative_bias is None:
+            return bias
+        length, keys = x.shape[1], masking.key.shape[-3]
+        if decode:
+            query_slots, key_slots = positions, jnp.arange(keys)
+        elif keys == length:
+            # A scored call's keys are its own tokens: the same counted slots, whatever places its
+            # visibility counts keys at (`attention_key_positions`).
+            query_slots = key_slots = counted
+        else:
+            raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
+                             f"{keys} keys are not its {length} tokens")
+        relative = self._relative_bias(x, places, query_slots, key_slots, banded=indexed and bias is None)
+        return relative if bias is None else bias + dense_bias(relative, key.shape[-3])
 
     @property
     def _whole_norm(self) -> bool:
