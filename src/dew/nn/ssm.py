@@ -131,8 +131,7 @@ def diagonal_recurrence(pole: jax.Array, inputs: jax.Array, chunk: int = SCAN_CH
     powers `pole^(k - j)` with the chunk's inputs, at fp32's full precision,
     and across chunks `associative_scan` carries each chunk's last state
     forward by `pole^chunk`. The powers come by doubling (`_powers`), and
-    the states stay within the fp32 running-error bound of the recurrence
-    (tests/test_ssm.py).
+    the states stay within the fp32 running-error bound of the recurrence.
     """
     batch, steps, width = inputs.shape
     states = width // 2

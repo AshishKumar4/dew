@@ -18,7 +18,13 @@ from test_attention_template import CASES, arguments, geometry as core_geometry
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, swizzling
+from dew.nn.kernels.templates import (
+    assembled,
+    attention as template,
+    attention_mosaic,
+    attention_mosaic_certified,
+    swizzling,
+)
 from dew.nn.kernels.templates.hooks import Hook
 
 pytestmark = pytest.mark.kernel
@@ -517,7 +523,7 @@ def test_split_output_hook_forward_plans_and_emits_fp32_block_smem_residency():
         assert cfg_f16 is not None
         planned_regs = op_f16.registers(ba_f16, cfg_f16)
         with report.launching(op_f16, ba_f16, cfg_f16):
-            cert_traced = jax.make_jaxpr(lambda q, k, v: attention_mosaic.certified(
+            cert_traced = jax.make_jaxpr(lambda q, k, v: attention_mosaic_certified.certified(
                 q, k, v, drop_spans, drop_hooks, interpret=False)[1])(q_f16, k_f16, k_f16).jaxpr
     cert_models = [record.kernels[kernel]
                    for eq in programs.equations(cert_traced)
