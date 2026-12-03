@@ -180,6 +180,27 @@ def test_every_derived_tangent_holds_every_order(name):
                         f"the derived {name} {edge}", plain_fn=meaning)
 
 
+def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
+    """A derived tangent's form on an operand an explicit mesh splits (softplus's, whose form selects
+    between its operand and a broadcast zero, `printed.formed`'s `borrow_placement`): its forward and
+    reverse derivatives the same bits as unplaced."""
+    from dew.nn import precision
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    x = jnp.linspace(-4.0, 4.0, 8)
+
+    def derivatives(x):
+        _, tangent = jax.jvp(precision.softplus, (x,), (jnp.ones_like(x),))
+        return tangent, jax.grad(lambda x: precision.softplus(x).sum())(x)
+
+    unplaced = jax.jit(derivatives)(x)
+    with jax.sharding.use_mesh(mesh):
+        placed = jax.jit(derivatives)(jax.device_put(x, jax.NamedSharding(mesh, jax.P("data"))))
+    for mine, other in zip(placed, unplaced, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
+
+
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn])
 def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype):
     """A derived tangent of a float its forms are not generated for (`tangent_cases.FLOATS`): worked in
