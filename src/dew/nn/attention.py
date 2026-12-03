@@ -1319,7 +1319,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     """
     value, in_key = _value_of(key, value)
     shards = sequence_shards()
-    query, key, prologues = _prologues_of(query, key, query_prologue, key_prologue, shards > 1)
+    query, key, prologues, in_key = _prologues_of(query, key, query_prologue, key_prologue, shards > 1,
+                                                  in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
     dropping = _dropping(dropout_rate, deterministic, dropout_rng)
     segment_ids = _documents_of(segment_ids, key_segment_ids)
@@ -1643,7 +1644,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     if key_value_seq_lengths is not None and _grouped_step(
             query, key, causal, sliding_window, mask, bias, sinks, segment_ids, dropout_seed, key_valid,
             key_runs, block_groups, image_groups, places):
-        query, key, prologues = _prologues_kept(query, key, prologues)
+        query, key, prologues, in_key = _prologues_kept(query, key, prologues, in_key=in_key)
         # The grouped call carries key lengths and starts alone, so a call masking its keys otherwise
         # (key validity, runs, block or image groups, counted places) takes the whole path.
         # The key heads repeated as each shard would hold them (`on_attention_shards`), so the tensor axes
@@ -1665,7 +1666,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "range_safe": range_safe}
     if (resolved := _routed(implementation, query, key, value, facts, route, deciding)) is None:
         return varying_like(jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype), query, key, value)
-    query, key, prologues = _prologues_kept(query, key, prologues, resolved, causal=causal, fill=mask_fill)
+    query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
+                                                    fill=mask_fill, in_key=in_key)
     bias = _routed_bias(bias, resolved, key.shape[-3])
     call = functools.partial(
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
@@ -1769,25 +1771,34 @@ def _routed_bias(bias, resolved: str, keys: int):
     return bias.band() if isinstance(bias, RouteBias) else bias
 
 
-def _prologues_of(query, key, query_prologue: Hook | None, key_prologue: Hook | None, applied: bool):
+def _prologues_of(query, key, query_prologue: Hook | None, key_prologue: Hook | None, applied: bool, *,
+                  in_key: bool):
     """A public call's prologues as `attention_kernel` takes them (None for none), or applied to `query` and
     `key` before the call where it is `applied` (a sequence exchange's: its slices read their rows' places
-    apart)."""
+    apart); and whether its values are still its keys' leading columns (`in_key`, `_key_applied`)."""
     prologues = None if query_prologue is None and key_prologue is None else (
         query_prologue or template.NO_HOOK, key_prologue or template.NO_HOOK)
-    return (*_prologued(query, key, prologues), None) if prologues is not None and applied else (
-        query, key, prologues)
+    if prologues is not None and applied:
+        return *_prologued(query, key, prologues), None, _key_applied(prologues, in_key)
+    return query, key, prologues, in_key
 
 
 def _prologues_kept(query, key, prologues: tuple[Hook, Hook] | None, resolved: str | None = None, *,
-                    causal: bool = False, fill: float | None = None):
-    """`query`, `key` and `prologues` as the call runs them: the prologues kept for the template's kernels
-    where it takes the call whole on `resolved` (`_prologues_in`), else applied to `query` and `key` first
-    (`template.prologued`), a grouped decode step's (`resolved` None) among them."""
+                    causal: bool = False, fill: float | None = None, in_key: bool = False):
+    """`query`, `key`, `prologues` and `in_key` as the call runs them: the prologues kept for the template's
+    kernels where it takes the call whole on `resolved` (`_prologues_in`), else applied to `query` and `key`
+    first (`template.prologued`), a grouped decode step's (`resolved` None) among them (`_key_applied`)."""
     if prologues is None or (resolved is not None
                              and _prologues_in(resolved, prologues, query, causal, fill)):
-        return query, key, prologues
-    return *_prologued(query, key, prologues), None
+        return query, key, prologues, in_key
+    return *_prologued(query, key, prologues), None, _key_applied(prologues, in_key)
+
+
+def _key_applied(prologues: tuple[Hook, Hook], in_key: bool) -> bool:
+    """Whether a call's values are its keys' leading columns (`KeyColumns`, `in_key`) once its prologues are
+    applied before it: no longer where a key prologue is, its keys transformed and its values the keys as
+    given (row 15208: a template launch reading the key's slot read the prologued keys as its values)."""
+    return in_key and prologues[1].fn is None
 
 
 def _prologued(query: jax.Array, key: jax.Array, prologues: tuple[Hook, Hook]) -> tuple[jax.Array, jax.Array]:
