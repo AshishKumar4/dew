@@ -472,6 +472,11 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
     return held
 
 
+TANGENT_VARIANTS = 16
+"""A derived tangent's forms proposed a root (`error.choose`'s `variants`): its range filter reads more than
+a stable form's, one grouping of a product in range among others of one price (exact GELU's coefficient
+before its direction, row 15213)."""
+
 LEAST_NORMAL = "directions near the least normal"
 """An elementwise derived tangent's range family (`in_range`) of normal directions one to a few times its
 dtype's least normal, each candidate computed as an FTZ target computes it (`_flushing`): a normal tangent its
@@ -684,7 +689,8 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             def chose(held: Callable, policy=policy, gate=gate, own=own) -> error.Choice:
                 return error.choose(whole, operands, accurate=policy == "accurate",
                                     saturation=algebra.SATURATION, admits=gate,
-                                    in_range=functools.partial(own, held=held), equal=equal)
+                                    in_range=functools.partial(own, held=held), equal=equal,
+                                    variants=TANGENT_VARIANTS)
 
             with _generating(policy, target), _provisional(name, single, {**made, key: function}):
                 try:
