@@ -591,9 +591,11 @@ def _wide_packed_jvp(spec, primals, tangents):
         return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
 
     def dense(lhs, rhs):
-        summed = xla_dot(lhs, rhs.astype(lhs.dtype), precision=spec.precision,
-                         preferred_element_type=jnp.promote_types(jnp.float32, lhs.dtype))
-        return summed.astype(spec.dtype)
+        # The direction's product in the operands' dtype, as a 16-bit layer's (`dense._widened_tangent`):
+        # reverse mode transposes it into that dtype's products of the cotangent, where one summed in fp32
+        # and rounded transposed into fp32 products behind upcasts (an A100's wide training, two fp32
+        # GEMMs of 6.8 and 7.2 ms against the apart form's 16-bit 3.3 ms ones, row 1958).
+        return xla_dot(lhs, rhs.astype(lhs.dtype), precision=spec.precision).astype(spec.dtype)
 
     direction = symbolic_tangent(dense, primals, tangents, rounded)
     return hidden, symbolic_tangent(activate, (rounded,), (direction,), hidden)
