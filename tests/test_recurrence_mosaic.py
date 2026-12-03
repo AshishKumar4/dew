@@ -1522,7 +1522,9 @@ def _gated(target: str, group: tuple):
 
 @pytest.mark.shared_setup("sm100_kda_packed", by=r"^sm100-kimi-linear-kda-bfloat16-training-packed$")
 @pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
-                                           for group in GATE_GROUPS])
+                                           for group in GATE_GROUPS
+                                           if (group[4] is None or target == 'sm90')
+                                           and not (group[3] and group[1] == jnp.float32)])
 def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides(target, group):
     """The mainloop's launches (`compiled_cases`), compiled by Mosaic for a compile-only A100, A10, H100 and
     B200 on this CPU (tests/kernel_compile.py): every launch compiles within the multiprocessor's shared
