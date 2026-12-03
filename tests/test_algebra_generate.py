@@ -149,6 +149,7 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
     if isinstance(form, generate.TangentForm):
         _assert_tangent_on_par(name.rsplit(".", 1)[1], form, policy)
         return
+    assert isinstance(form, generate.StableForm | generate.ComponentForm)
     truth = form.truth if isinstance(form, generate.ComponentForm) else form.function
     for operands in form.cases.operands:
         for family, drawn in form.cases.judged():

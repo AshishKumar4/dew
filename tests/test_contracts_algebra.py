@@ -165,6 +165,7 @@ def test_every_derived_tangent_holds_every_order(name):
     from dew.algebra import generate, tangent_cases, tangents
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
+    assert isinstance(form, generate.TangentForm)
     (primals,) = [case for case in form.cases.operands
                   if all(p.dtype == jnp.float32 for p in case) and len(case[0].shape) <= 3][-1:]
     shapes = [(3, 5, *(extent + 1 for extent in primal.shape[1:])) for primal in primals]

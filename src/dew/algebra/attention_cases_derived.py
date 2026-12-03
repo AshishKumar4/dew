@@ -41,8 +41,8 @@ from dew.algebra.shared_derived import (
     shared_component_16,
     shared_component_22,
     shared_component_37,
-    shared_component_38,
     shared_component_39,
+    shared_component_40,
     shared_component_48,
 )
 
@@ -55,7 +55,7 @@ def _key_dropped_cotangents_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
 
 
 def _key_weights_0(x1, x2, x3):
-    v9, v15 = shared_component_38(
+    v9, v15 = shared_component_39(
         x2, x1, x3, (x1.shape[1],), (), (x1.shape[0], x1.shape[1]), (1,), (1, x1.shape[1]))
     return (v9, v15)
 
@@ -105,7 +105,7 @@ def _queries_cotangent_0(x1, x2, x3, x4, x5, x6, x7, x8):
         np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0], x1.shape[1]),
         broadcast_dimensions=(), sharding=None)
     v20 = lax.broadcast_in_dim_p.bind(x5, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
-    v26, = shared_component_39(x2, v20, x8, v19, x6, v17, v12, (x1.shape[0], 1), (0,))
+    v26, = shared_component_40(x2, v20, x8, v19, x6, v17, v12, (x1.shape[0], 1), (0,))
     v27 = lax.select_n_p.bind(x7, v19, v26)
     return (v12, v18, v27)
 
@@ -118,7 +118,7 @@ def _query_dropped_cotangents_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
 
 
 def _query_weights_0(x1, x2, x3):
-    v9, v15 = shared_component_38(
+    v9, v15 = shared_component_39(
         x2, x1, x3, (x1.shape[0],), (), (x1.shape[0], x1.shape[1]), (0,), (x1.shape[0], 1))
     return (v9, v15)
 
