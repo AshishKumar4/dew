@@ -80,7 +80,8 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     with program.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
         bundle, roots = program.graphed(region, graph)
         for output, operand in equal:
-            graph.register(union(roots[output]).with_(terms.Term.leaf(len(closed.consts) + operand)))
+            if (made := region.outputs[output]) is not None:
+                graph.register(union(made).with_(terms.Term.leaf(len(closed.consts) + operand)))
         _, written_seconds = extract.cheapest(graph, bundle, timed)
         program.saturate(graph, region, admitted, saturation, facts_settled=True)
         cheapest, _ = program.extracted(graph, bundle, timed)
