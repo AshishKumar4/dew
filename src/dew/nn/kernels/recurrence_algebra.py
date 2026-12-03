@@ -1360,7 +1360,7 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
 
 def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
                     blocks: int, gate, low, scale: float, dtype, summed: Callable[[list], jax.Array], *,
-                    laid: tuple | None = None, column_scale=None,
+                    laid: tuple | None = None, column_scale=None, value_issue: Issue | None = None,
                     apart: int = 0) -> tuple[jax.Array, jax.Array]:
     """A chunk and value head's scores' gradient under a decay a head, `ds = do v^T` over the value blocks
     `j` gated by its pairs' decays, causal and scaled, in `dtype` (which `memory_gradients`' `dq += ds k`
@@ -1378,7 +1378,13 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     pairs of later tokens alone, as `chunk_scores`' (the pairs' terms of a token's own are zero either way:
     within a token no decay)."""
     scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)])
-    ds = summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)])
+    # Where `value_issue` is given (an fp32 call's three parts), each value block's parts' products in
+    # accumulators of their own (`Issuer`'s), the smallest first: in one, the leading part's product
+    # accumulated onto the corrections lost their bits to a tensor core's truncation, the keys' gradient of
+    # an fp32 rated call 1.548 times the reference's distance from float64 on a GH200, 1.312 apart (row
+    # 15301, REC-15301-mechanism-gh200).
+    ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
+          else _summed(value_issue("values_ds", out_grads(j), values(j).T) for j in range(blocks)))
     if column_scale is not None:
         ds = ds * column_scale[None, :]
     column_gate, column_low = (gate, low) if laid is None else laid
