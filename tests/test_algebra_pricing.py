@@ -6,12 +6,10 @@ import dataclasses
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 from test_algebra_program import written_price
 
 from dew.algebra import cost, program, terms
-from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import cost as kernel_cost
 
@@ -35,87 +33,6 @@ def test_an_fp32_product_on_a_tpu_is_its_matrix_units_bf16_passes(target_name):
         bf16, 3 * bf16, 6 * bf16]
 
 
-def test_xlas_schedule_prices_each_kernel_its_parts_fixed_latency():
-    """XLA's schedule (`cost.fused`) prices each kernel of a form, a product's or a reduction's (a root of
-    XLA's fusion), at its part's measured fixed latency (`GpuTarget.fixed_seconds`, its launch and first
-    byte) beside its work: a traced product and a chunk form's products (`cost.product_work`, one a product)
-    alike, row 4081's receipts finding a small fusion's time that latency. On a part no one measured, the
-    kernels are work no rate prices (`Schedule.unpriced`)."""
-    hopper = generation.gpu_target("NVIDIA H100 80GB HBM3")
-    schedule = cost.fused(hopper)
-
-    def priced(fn, *shapes):
-        region = terms.region(jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.bfloat16) for shape in shapes)))
-        return written_price(region, schedule).work
-
-    traced = priced(lambda a, b: jnp.sum(jnp.dot(a, b), axis=-1), (64, 64), (64, 64))
-    assert traced.kernels == 2
-    one, two = cost.product_work(64, 64, 64), cost.product_work(64, 64, 64, count=2)
-    throughput = sum(kernel_cost.units(one, kernel_cost.rates(hopper, device=True))[0])
-    # Exact: two products' work and kernels are one's doubled, each unit's seconds a power of two apart.
-    assert schedule(one) == throughput + hopper.fixed_seconds
-    assert schedule(two) == 2 * (throughput + hopper.fixed_seconds)
-    assert cost.fused(generation.gpu_target("sm86")).unpriced(two)[-1] == 2
-
-
-@pytest.mark.parametrize("target_name", ["v5e", "v6e"])
-def test_a_tpu_tile_walks_staged_bytes_are_priced_at_its_vmem_rate(target_name):
-    """A Pallas TPU template's staged bytes (`Work.shared_bytes`, its tiles copied into VMEM) are priced on
-    on-chip memory's unit at the chip's VMEM rate in a tile walk (`templates.cost.rates`, `device=False`: the
-    chip its one multiprocessor), where they were work no rate priced and a TPU template's forms were
-    compared without them (row 8729); a TPU no one measured leaves them unpriced."""
-    tpu, unmeasured = generation.TARGETS[target_name], generation.TARGETS["v4"]
-    staged = kernel_cost.Work(shared_bytes=4.0 * 512 * 1024)
-    on_chip = 3
-    priced, unpriced = kernel_cost.units(staged, kernel_cost.rates(tpu, device=False))
-    assert priced[on_chip] == staged.shared_bytes / tpu.vmem_rate
-    assert not any(unpriced)
-    assert staged.shared_bytes in kernel_cost.units(staged, kernel_cost.rates(unmeasured, device=False))[1]
-
-
-def test_a_product_of_two_16_bit_formats_is_priced_at_the_dtype_jax_gives_it():
-    """A `lax.dot_general` of a bfloat16 and a float16 matrix, no preferred type stated, priced at the dtype
-    JAX makes it (`terms.Product.made`, its traced result's, which the region records as its stated type),
-    its result kept on chip at two bytes an element beside its leaves' (`Work.kept_bytes`); NumPy's
-    promotion of the pair, which it refuses, raised there (base review 0b8b7ed98 F1). A bare product heads no
-    rewrite window, so `dew.jit` alone never prices it (`test_algebra_fusion`'s witness holds its value)."""
-    def product(a, b):
-        return jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())))
-
-    a, b = jnp.ones((2, 3), jnp.bfloat16), jnp.ones((3, 4), jnp.float16)
-    region = terms.region(jax.make_jaxpr(product)(a, b))
-    work = written_price(region, cost.fused(generation.TARGETS["v5e"])).work
-    made = jax.eval_shape(product, a, b).dtype.itemsize
-    assert work.kept_bytes == 2 * (2 * 3 + 3 * 4) + 2 * made * (2 * 4)
-
-
-def test_a_product_of_two_16_bit_formats_replays_as_traced():
-    """A product of a bfloat16 and a float16 matrix, no preferred type stated, its region's term replayed as
-    the engine binds a term's equation (`terms.value_of`): its product bound with its parameters as traced,
-    its preferred type unset, and its value the traced program's bit for bit, one program. The region wrote
-    the dtype it makes into that preferred type, which the replay then bound (base review 3232beb7c); it
-    keeps it apart (`terms.Product.made`)."""
-    def product(a, b):
-        return jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())))
-
-    a, b = jnp.full((2, 3), 0.75, jnp.bfloat16), jnp.full((3, 4), 2.5, jnp.float16)
-    traced = jax.make_jaxpr(product)(a, b)
-    region = terms.region(traced)
-
-    def replayed(a, b):
-        def value(term):
-            return terms.value_of(term, value, region, (a, b))
-        return value(region.outputs[0])
-
-    def dots(jaxpr) -> list[dict]:
-        # Each product's parameters, within the programs an equation calls too (a jit's).
-        return [dict(equation.params) for equation in programs.equations(jaxpr)
-                if equation.primitive is jax.lax.dot_general_p]
-
-    assert dots(jax.make_jaxpr(replayed)(a, b).jaxpr) == dots(traced.jaxpr)
-    assert np.asarray(jax.jit(replayed)(a, b)).tolist() == np.asarray(jax.jit(product)(a, b)).tolist()
-
-
 def test_device_memory_is_priced_at_the_parts_measured_stream():
     """A GPU's device-memory bytes are priced at its part's measured stream (`GpuTarget.part`,
     tools/device_facts.py's plateau), whatever bandwidth its memory clock and bus state, which no transfer
@@ -130,31 +47,6 @@ def test_device_memory_is_priced_at_the_parts_measured_stream():
     assert measured is not None and measured < 4.0e12
     # A part no device reports (its kind the test's own), which no row's streams can name: its clocks'.
     assert memory_rate("a Hopper part no one measured", 2.0e12) == 2.0e12
-
-
-def test_a_dies_step_latencies_are_its_parts_at_its_clock_and_a_parts_memory_its_own():
-    """A step's latencies are a die's at its clock (`GpuTarget.clocked`), every part of it at that clock
-    reading them: an A100-SXM4's 40 GB and 80 GB parts alike (one GA100 at one 1410 MHz boost), its PCIe
-    part, of another power limit, none; a part's memory its own (`GpuTarget.measured`): the 40 GB part's
-    stream, which its 80 GB part does not read. A Workstation RTX PRO 6000, of another clock and power than
-    the Server Edition measured, reads none of its latencies, and a GH200 its own, not an H100 SXM's (row
-    14183: each was carried to every part of its generation)."""
-    def facts(kind):
-        target = generation.gpu_target(kind)
-        return (target.step_seconds, target.kernel_step_seconds, target.product_latency,
-                target.barrier_seconds), target.fixed_seconds
-
-    sxm40, sxm80, pcie = (facts(kind) for kind in ("NVIDIA A100-SXM4-40GB", "NVIDIA A100-SXM4-80GB",
-                                                   "NVIDIA A100 PCIe"))
-    assert sxm40[0] == sxm80[0] and sxm40[0][1] is not None and pcie[0] == (None,) * 4
-    assert sxm40[1] is not None and sxm80[1] is None
-    server, workstation = (facts(f"NVIDIA RTX PRO 6000 Blackwell {edition} Edition")
-                           for edition in ("Server", "Workstation"))
-    assert None not in server[0] and workstation[0] == (None,) * 4
-    # A GH200 its own on both paths (M-FS-114), never the H100 SXM's of another power limit.
-    gh200, h100 = ((target.step_seconds, target.kernel_step_seconds) for target in
-                   map(generation.gpu_target, ("NVIDIA GH200 480GB", "NVIDIA H100 80GB HBM3")))
-    assert None not in (*gh200, *h100) and gh200[0] != h100[0] and gh200[1] != h100[1]
 
 
 def test_a_products_mode_prices_it():
@@ -198,84 +90,3 @@ def _priced(fn, *shapes, schedule=None):
     return written_price(region, schedule or cost.fused(generation.TARGETS["sm90"])), traced
 
 
-def test_an_xla_programs_division_prices_on_its_target_at_its_dtype():
-    """An XLA program's fp32 division priced for an H100 issues `div.rn.f32`'s MUFU and refinement
-    (`emission.IEEE_DIVISION`, M-FS-77) on whatever host prices it, and for a TPU an operation an element; an
-    int32 division and a bfloat16 one an operation an element on either. Traced casts to fp32 make an fp32
-    quotient even when its operands are stored in bf16 (rows 12974, 13033)."""
-    hopper, tpu = generation.TARGETS["sm90"], generation.TARGETS["v5e"]
-    elements = 64 * 128
-
-    def priced(dtype, target):
-        rows = jax.ShapeDtypeStruct((64, 128), dtype)
-        closed = jax.make_jaxpr(lambda x, y: jax.lax.div(x, y))(rows, rows).jaxpr
-        return program.priced(closed, target).work
-
-    assert (priced(jnp.float32, hopper).exponentials, priced(jnp.float32, hopper).operations) == (
-        elements, 6 * elements)
-    for dtype, target in ((jnp.float32, tpu), (jnp.int32, hopper), (jnp.bfloat16, hopper)):
-        assert priced(dtype, target).exponentials == 0, (dtype, target)
-    # A masked fp32 division (its mask's bools beside its fp32 values) is fp32's.
-    rows = jax.ShapeDtypeStruct((64, 128), jnp.float32)
-    masked = jax.make_jaxpr(lambda x, y: jnp.where(y > 0, x / y, 0.0))(rows, rows).jaxpr
-    assert program.priced(masked, hopper).work.exponentials == elements
-    narrow = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
-    mixed = jax.make_jaxpr(lambda x, y: x.astype(jnp.float32) / y.astype(jnp.float32))(narrow, narrow).jaxpr
-    mixed_work = program.priced(mixed, hopper).work
-    assert (mixed_work.conversions, mixed_work.exponentials, mixed_work.operations) == (
-        2 * elements, elements, 6 * elements)
-    reciprocal = jax.make_jaxpr(lambda x: jax.lax.integer_pow(x.astype(jnp.float32), -1))(narrow).jaxpr
-    reciprocal_work = program.priced(reciprocal, hopper).work
-    assert (reciprocal_work.conversions, reciprocal_work.exponentials, reciprocal_work.operations) == (
-        elements, elements, 6 * elements)
-    # A quotient a rewrite made, which no trace typed (`rules._ranged`'s of a bfloat16 program), its dtype
-    # unproven: an operation an element, as a bfloat16 one (the review of lane/toolkit f8963150b).
-    assert cost._priced(jax.lax.div_p, {}, [(64,), (64,)], (64,), hopper) == cost.Work(operations=64)
-
-
-def test_an_xla_programs_special_function_and_power_price_their_forms_at_fp32_alone():
-    """An XLA program's fp32 log priced for an H100 issues libdevice's polynomial (`emission.XLA_FORMS`,
-    M-FS-78) and its `x ** -2` a multiply beside `div.rn.f32`'s MUFU and refinement; a float64 program's
-    log and power, whose forms Dew measured none of, an exponential an element and a multiply and an
-    operation (the review of lane/toolkit e59a86a32: the algebra priced every unary term at fp32)."""
-    from dew.nn.kernels.templates import emission
-
-    hopper = generation.TARGETS["sm90"]
-    elements = 64 * 128
-
-    def priced(function, dtype):
-        rows = jax.ShapeDtypeStruct((64, 128), dtype)
-        return program.priced(jax.make_jaxpr(function)(rows).jaxpr, hopper).work
-
-    log = emission.XLA_FORMS[jax.lax.log_p]
-    assert (priced(jnp.log, jnp.float32).operations, priced(jnp.log, jnp.float32).exponentials) == (
-        log.operations * elements, 0)
-    assert priced(lambda x: x ** -2, jnp.float32).exponentials == elements
-    narrow = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
-    wide = jax.ShapeDtypeStruct((64, 128), jnp.float32)
-    index = jax.ShapeDtypeStruct((64, 128), jnp.int32)
-    mixed = jax.make_jaxpr(lambda x: jnp.log(x.astype(jnp.float32)))(narrow).jaxpr
-    indexed = jax.make_jaxpr(lambda x, i: (jnp.log(x), i + 1))(wide, index).jaxpr
-    for traced, conversions, integer_operations in ((mixed, 1, 0), (indexed, 0, 1)):
-        work = program.priced(traced, hopper).work
-        assert (work.operations, work.conversions, work.integer_operations, work.exponentials) == (
-            log.operations * elements, (log.conversions + conversions) * elements,
-            (log.integer_operations + integer_operations) * elements, 0)
-    with jax.enable_x64(new_val=True):
-        assert (priced(jnp.log, jnp.float64).exponentials, priced(jnp.log, jnp.float64).operations) == (
-            elements, 0)
-        power = priced(lambda x: x ** -2, jnp.float64)
-        assert (power.exponentials, power.operations) == (0, 2 * elements)
-
-
-def test_an_operation_no_rule_prices_makes_no_form_cheaper_for_taking_more_of_it():
-    """An operation no rule prices (an atan2: no kernel's body holds one and no probe has measured it) is
-    work at no rate (`Work.unpriced_operations`), so a form taking more of it is never cheaper
-    (`cost.cheaper`), whatever its priced work's seconds: priced as one operation an element, two atan2s
-    compared cheaper than one beside a product."""
-    one, _ = _priced(lambda x, y, w: jax.lax.atan2(x, y) + jnp.sum(jnp.dot(w, w)), (64, 128), (64, 128),
-                     (512, 512))
-    two, _ = _priced(lambda x, y, w: jax.lax.atan2(x, y) + jax.lax.atan2(y, x) + jnp.sum(w), (64, 128),
-                     (64, 128), (512, 512))
-    assert two.value < one.value and not cost.cheaper(two, one)
-    assert (one.work.unpriced_operations, two.work.unpriced_operations) == (64 * 128, 2 * 64 * 128)

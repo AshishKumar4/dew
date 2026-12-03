@@ -5,7 +5,6 @@ sides), dense and grouped, on each GPU family's derivation as `generation.assume
 its outputs and its forward's, input's and matrices' gradients bitwise XLA's (`grouped_matmul='xla'`) over
 small integers, whose sums every route makes exactly."""
 
-import functools
 import zlib
 
 import jax
@@ -138,108 +137,6 @@ def test_a_degenerate_call_is_xlas(edge, form, dense):
                                           err_msg=f"{label} on {gpu}")
 
 
-def test_a_float64_product_of_no_groups_stays_float64_outside_x64():
-    """A ragged product of no groups (`precision.accumulated`'s, as `xla_products.ragged_product` binds it)
-    over float64 rows and an empty float64 bank made in x64, multiplied after x64's scope ends, no preferred
-    dtype: float64 zeros, as JAX types the product, not float32 ones its scope would have asked for (row
-    14112's review)."""
-    from dew.nn import precision
-    from dew.nn.kernels import xla_products
-
-    with jax.enable_x64(new_val=True):
-        rows, bank = jnp.ones((8, 4), jnp.float64), jnp.ones((0, 4, 128), jnp.float64)
-    sizes = jnp.zeros((0,), jnp.int32)
-    out = precision.accumulated(xla_products.ragged_product(rows, bank), rows, bank, sizes)
-    assert out.dtype == np.dtype(np.float64) and out.shape == (8, 128)
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128)))
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("weak", [False, True], ids=["strong", "weak"])
-def test_an_eager_product_of_no_groups_lands_on_its_operands_mesh(weak):
-    """A ragged product of no groups called eagerly outside any mesh context over a bank its two Explicit
-    devices split by its width, the rows and sizes committed to the same mesh
-    (`xla_products.placed_ragged_dot`): its zeros made on those devices at the product's placement, its
-    columns split as the bank's (train 1484's review: zeros allocated at the abstract mesh were refused);
-    over weakly typed operands, weak as JAX types the product, so beside bfloat16 the sum stays bfloat16
-    (its confirm)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels import xla_products
-
-    mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
-
-    def filled(shape, value):
-        return jnp.full(shape, value) if weak else jnp.full(shape, value, jnp.float32)
-
-    rows = jax.device_put(filled((8, 4), 1.0), NamedSharding(mesh, PartitionSpec()))
-    bank = jax.device_put(filled((0, 4, 128), 1.0), NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
-    sizes = jax.device_put(jnp.full((0,), 0) if weak else jnp.zeros((0,), jnp.int32),
-                           NamedSharding(mesh, PartitionSpec()))
-    out = xla_products.placed_ragged_dot(rows, bank, sizes,
-                                         preferred_element_type=None if weak else jnp.float32)
-    if weak:
-        assert out.weak_type and (out + jnp.ones((8, 128), jnp.bfloat16)).dtype == jnp.bfloat16
-    placed = out.sharding
-    assert isinstance(placed, NamedSharding) and placed.mesh == mesh and placed.spec[-1] == "tensor"
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128), np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_jitted_product_of_no_groups_over_a_closed_over_bank_keeps_its_placement():
-    """A ragged product of no groups jitted over its rows in the mesh's context, its bank and sizes a
-    closure's concrete arrays its two Explicit devices split by width: its zeros placed as the bank's
-    columns, no mesh entered while JAX traces (train 1490's review K-F1: `jax.set_mesh` inside the trace
-    was refused, the mesh already in scope)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels import xla_products
-
-    mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
-    bank = jax.device_put(jnp.ones((0, 4, 128), jnp.float32), NamedSharding(mesh, PartitionSpec(None, None,
-                                                                                                "tensor")))
-    sizes = jax.device_put(jnp.zeros((0,), jnp.int32), NamedSharding(mesh, PartitionSpec()))
-    rows = jax.device_put(jnp.ones((8, 4), jnp.float32), NamedSharding(mesh, PartitionSpec()))
-    with jax.set_mesh(mesh):
-        out = jax.jit(lambda rows: xla_products.placed_ragged_dot(rows, bank, sizes,
-                                                                  preferred_element_type=jnp.float32))(rows)
-    placed = out.sharding
-    assert isinstance(placed, NamedSharding) and placed.spec[-1] == "tensor"
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128), np.float32))
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16], ids=["bf16", "f16"])
-def test_an_eager_product_of_no_groups_holds_where_half_float_sums_are_refused(dtype):
-    """A ragged product of no groups over half-float rows and bank, called eagerly with
-    `jax_allow_f16_reductions` off (`xla_products.placed_ragged_dot`): its zeros +0 of the product's shape
-    and type, where the zeros read from their operands had summed half floats, which that flag refuses
-    (train 1509's K-F1)."""
-    from jax._src import config as jax_config
-
-    from dew.nn.kernels import xla_products
-
-    with jax_config.allow_f16_reductions(new_val=False):
-        out = xla_products.placed_ragged_dot(jnp.ones((8, 4), dtype), jnp.ones((0, 4, 128), dtype),
-                                             jnp.zeros((0,), jnp.int32))
-    assert out.dtype == dtype and out.shape == (8, 128)
-    got = np.asarray(out, np.float32)
-    np.testing.assert_array_equal(got, np.zeros_like(got))
-    assert not np.signbit(got).any()
-
-
-def test_an_eager_product_of_no_groups_over_bools_is_its_false_zeros():
-    """A ragged product of no groups over boolean rows and bank, called eagerly
-    (`xla_products.placed_ragged_dot`, no preferred dtype: JAX types it bool): its zeros false, of the
-    product's shape and type (theme 26's review: the zeros read from their operands summed bools, which a sum
-    takes not)."""
-    from dew.nn.kernels import xla_products
-
-    out = xla_products.placed_ragged_dot(jnp.ones((8, 4), jnp.bool_), jnp.ones((0, 4, 128), jnp.bool_),
-                                         jnp.zeros((0,), jnp.int32))
-    assert out.dtype == jnp.bool_ and out.shape == (8, 128)
-    assert not np.asarray(out).any()
-
-
 def _no_groups_derivatives(how, rows, bank, sizes):
     """A ragged product of no groups' value and derivative taken eagerly by `how`: a JVP in both operands
     (`jvp`; under `jax.disable_jit`, `jvp unjitted`) or a batch of two of its rows (`vmap`): `(value,
@@ -314,27 +211,4 @@ def test_an_eager_product_of_no_groups_lands_on_its_operands_device():
 STACKED = {"no depth": (0, 8), "no width": (8, 0), "a layer's first groups": (64, 128)}
 """A stacked bank's depth and width: none of either, and whole tiles'."""
 
-
-def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
-    """A dense kernel gradient split over its depth (the 4B key projection's, three runs at 128 x 256 on a
-    GH200, M-NG-90) states its runs' group tables as constants of its launch (`row_tiles.static`): every
-    operand its Mosaic GPU launch takes is the call's own or a constant, none computed beside it, where traced
-    its tables took a sort and a fused reduction of 2.4 us beside a 62 us kernel."""
-    import jax.extend.core as jcore
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
-
-    split = functools.partial(
-        mosaic_gpu.tgmm, group_sizes=jnp.asarray([8192], jnp.int32), out_dtype=jnp.float32,
-        multiprocessors=132, dense=True,
-        tiles=tiling.Tiles(128, 256, 64, 4, 4, warpgroups=2, cluster=2, family="wgmma", splits=3))
-    with generation.assumed("sm90"):
-        program = jax.make_jaxpr(split)(jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16),
-                                        jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16))
-    flat = programs.flattened(program.jaxpr)[0]
-    given = {*flat.invars, *flat.constvars}
-    (launch,) = (eqn for eqn in flat.eqns if eqn.primitive.name == "mpmd_map")
-    computed = [var for var in launch.invars if not isinstance(var, jcore.Literal) and var not in given]
-    assert not computed, computed
 

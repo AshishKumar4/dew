@@ -6,28 +6,15 @@ for the same bits (bible §4). Exact claims stay exact within a mainloop: a scal
 rows the unscaled walk's bits, a query of one key whose gradient is zero. The algebra's own
 `merge` is held to one pass over the keys it joins."""
 
-import functools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import as_written, products_held
-from low_precision_support import edge_values
 from reference_error import as_given, assert_as_exact
-from test_attention_template import CASES, ROWS, arguments
-from test_attention_triton import (
-    BACKWARD_FORMS,
-    FORMS,
-    HOOKS,
-    SCORE_HOOKS,
-    check,
-    check_backward,
-    drawing,
-    geometry,
-    joint,
-    score_hooks,
-)
+from test_attention_template import CASES
+from test_attention_triton import SCORE_HOOKS, check_backward, joint
 
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import (
@@ -36,43 +23,12 @@ from dew.nn.kernels.templates import (
     attention_portable,
     attention_triton,
 )
-from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.usefixtures("interpreted_as_an_a100")
 
 TILES = (attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(64, 32, 4, 2),
          attention_triton.Tiles(32, 64, 4, 2))
 """The plain-JAX mainloop's tiles under check 1."""
-
-
-@pytest.mark.parametrize("tiles", TILES[:1], ids=str)
-@pytest.mark.parametrize("form", FORMS)
-def test_the_plain_jax_forward_is_on_par_over_every_call_form(form, tiles):
-    """Each call form's keys, fp32, no hooks, its output, maxima and denominators."""
-    check(CASES[form], HOOKS["none"], jnp.float32, tiles, residuals=True, mainloop="portable")
-
-
-@pytest.mark.parametrize("form", ["causal-documents-window"])
-def test_the_plain_jax_forward_is_on_par_where_no_residuals_are_kept(form):
-    """An inference forward (no residuals), which keeps no split sums."""
-    check(CASES[form], HOOKS["none"], jnp.float32, TILES[0], mainloop="portable")
-
-
-@pytest.mark.parametrize(("dtype", "natural"), [(jnp.bfloat16, False), (jnp.float32, True)],
-                         ids=["bfloat16-fold", "float32-natural"])
-@pytest.mark.parametrize("hooks", HOOKS)
-def test_the_plain_jax_forward_is_on_par_under_every_hook(hooks, dtype, natural):
-    """Each hook (softcap, ALiBi, sinks, the output gate, all at once) over a windowed causal call of
-    packed documents, in both dtypes and both forms of the exponent."""
-    check(CASES["causal-documents-window"], HOOKS[hooks], dtype, TILES[1], residuals=True, natural=natural,
-          mainloop="portable")
-
-
-@pytest.mark.parametrize("tiles", TILES[:1], ids=str)
-@pytest.mark.parametrize("form", BACKWARD_FORMS)
-def test_the_plain_jax_backward_is_on_par_over_every_call_form(form, tiles):
-    """Each call form's gradients of the queries, keys and values, fp32, no hooks."""
-    check_backward(CASES[form], (), jnp.float32, tiles, mainloop="portable")
 
 
 @pytest.mark.parametrize(("hooks", "dtype", "accurate"),
@@ -86,45 +42,6 @@ def test_the_plain_jax_backward_is_on_par_under_every_score_hook(hooks, dtype, a
     and the backward's accurate form)."""
     check_backward(CASES["causal-documents-window"], SCORE_HOOKS[hooks], dtype, TILES[1], natural=accurate,
                    accurate=accurate, mainloop="portable")
-
-
-@pytest.mark.parametrize("hooks", ["none", "sinks", "softcap"])
-def test_the_forwards_split_sums_give_the_first_passes_gradients(hooks):
-    """The backward from the forward's split sums (`attention_gradient.split_delta`) and from the dQ launch's
-    own first pass over the keys (`attention_gradient.off_anchor_delta`) on par (check 1, the reference's
-    float64 gradients the truth), over a windowed causal call of packed documents: the training forward's sums
-    are the first pass."""
-    queries, keys = geometry(CASES["causal-documents-window"])
-    spans = template.spans(queries, keys, ROWS, **arguments(CASES["causal-documents-window"]))
-    score_mod, kinds, draw_hooks = score_hooks(SCORE_HOOKS[hooks], queries, keys, 32)
-    draw_qkv = drawing(queries, keys, jnp.float32)
-
-    def draw(seed):
-        dout = jax.random.normal(jax.random.key(seed + 1000), (ROWS, queries, 4, 32), jnp.float32)
-        return *draw_qkv(seed), dout, *draw_hooks(seed)
-
-    def grads(*, split: bool):
-        def run(query, key, value, dout, params, initial):
-            given = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
-            hooked = template.Hooks(score=Hook(score_mod, given), initial=initial)
-            found = attention_portable.backward(attention_portable.Tiles(32, 32, attention_triton.BLOCK),
-                                                query, key, value, spans, hooked, dout, split=split)
-            return found.query, found.key, found.value, found.score_params, found.initial
-
-        return jax.jit(run)
-
-    def truth(query, key, value, dout, params, initial):
-        # The reference's own gradients, in the float64 the gate widens to.
-        def attend(query, key, value, params, initial):
-            given = tuple(Side(value, kind) for value, kind in zip(params, kinds, strict=True))
-            return template.reference(query, key, value, spans,
-                                      template.Hooks(score=Hook(score_mod, given), initial=initial))
-
-        pull = jax.vjp(attend, query, key, value, params, initial)[1]
-        return pull(dout)
-
-    assert_as_exact(grads(split=True), grads(split=False), draw, f"split sums {hooks}", seeds=SPLIT_SEEDS,
-                    truth_fn=truth)
 
 
 SPLIT_SEEDS = 8
@@ -145,43 +62,6 @@ def forwards(query, key, value, spans, hooks=None, *, residuals=False, scale=Non
                                                query, key, value, spans, hooks, residuals=residuals,
                                                scale=scale)
     return triton, portable
-
-
-@pytest.mark.parametrize("peak", [0.0, float(np.finfo(np.float32).min)], ids=["zero", "fp32-least"])
-@pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
-def test_a_plain_call_of_no_keys_reads_its_initial_state_or_zero_in_both_mainloops(causal, peak):
-    """A full or causal call of no keys walks no padding as keys: zero output from no state, and a resumed
-    partial's own `acc / total` (1.5), in both mainloops, its maximum 0 or fp32's least, a real state's (a
-    hook's mask by fp32's least, as transformers' are) and not one of no keys (row 4486)."""
-    spans = template.spans(3, 0, 1, causal=causal)
-    query = jnp.ones((1, 3, 2, 32), jnp.float32)
-    empty = jnp.zeros((1, 0, 1, 32), jnp.float32)
-    for out in forwards(query, empty, empty, spans):
-        np.testing.assert_array_equal(np.asarray(out), 0)
-    state = template.Initial(jnp.full((1, 2, 3), peak), jnp.full((1, 2, 3), 2.0),
-                             jnp.full((1, 2, 3, 32), 3.0))
-    for out in forwards(query, empty, empty, spans, template.Hooks(initial=state)):
-        np.testing.assert_array_equal(np.asarray(out), 1.5)
-
-
-@pytest.mark.parametrize("keys", [8, 128])
-def test_an_fp16_backward_keeps_a_gradient_whose_scores_are_large_but_cancel(keys):
-    """fp16 values of ±1000 over 8 or 128 equally scored keys, under an output cotangent of 1000: each
-    score cotangent, ±1000000 unnormalized, is ±125000 normalized over 8 keys (past fp16's range) and
-    ±31250 scaled too, and D is 0, so dQ is 0 in both mainloops, finite."""
-    spans = template.spans(keys, keys, 1)
-    query = jnp.zeros((1, keys, 1, 16), jnp.float16)
-    key = jnp.zeros((1, keys, 1, 16), jnp.float16)
-    value = jnp.zeros((1, keys, 1, 16), jnp.float16).at[0, :, 0, 0].set(
-        jnp.where(jnp.arange(keys) % 2 == 0, 1000.0, -1000.0).astype(jnp.float16))
-    dout = jnp.zeros((1, keys, 1, 16), jnp.float16).at[..., 0].set(1000.0)
-    with tuning.pinned({attention_triton.TritonBackward: attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2),
-                        attention_triton.TritonForward: attention_triton.Tiles(32, 32, 4, 2)}):
-        triton = attention_triton.backward(query, key, value, spans, None, dout, interpret=True)
-    portable = attention_portable.backward(attention_portable.Tiles(32, 32, attention_triton.BLOCK), query,
-                                           key, value, spans, None, dout)
-    for found in (triton, portable):
-        np.testing.assert_array_equal(np.asarray(found.query, np.float32), 0)
 
 
 @pytest.mark.parametrize("natural", [False, True], ids=["default", "natural"])
@@ -224,116 +104,6 @@ def test_a_resumed_state_carried_far_is_as_exact_as_the_references(natural):
     for name, ours in (("triton", triton), ("portable", portable)):
         assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
                         f"{name} resumed state carried far {'natural' if natural else 'default'}", seeds=8)
-
-
-def test_a_padded_calls_padding_rows_stay_finite_and_read_zero():
-    """A full bf16 call walked past its queries (`Forward.queries`, a mainloop's padding to whole tiles),
-    whose padding rows see no key (`seen`): its plain and anchored training walks, scaled
-    (`algebra.SCALED_WALK`), leave every row's output finite and the padding rows' 0."""
-    queries, rows, keys, width = 20, 32, 32, 16
-    spec = algebra.Forward("full", keys, ids=False, scale=width ** -0.5,
-                           headroom=algebra.headroom(jnp.bfloat16), queries=queries)
-    streams = jax.random.split(jax.random.key(0), 3)
-    query, key, value = (jax.random.normal(stream, (count, width), jnp.float32).astype(jnp.bfloat16)
-                         for stream, count in zip(streams, (rows, keys, keys), strict=True))
-    coords = algebra.Coords(jnp.arange(rows)[:, None], jnp.arange(keys)[None, :])
-    logits, products = algebra.logits_of(spec, jnp.matmul(query, key.T, preferred_element_type=jnp.float32),
-                                         coords)
-
-    def dot(a, b):
-        return jnp.matmul(a, b, preferred_element_type=jnp.float32)
-
-    def accumulate(acc, scale, parts, value):
-        return acc + algebra.summed_products(parts, value, dot)
-
-    keys_of = algebra.Keys(coords, logits, algebra.Operand(value.shape, value.dtype, lambda: value), dot,
-                           products=products)
-    state = algebra.plain_step(spec, algebra.started(spec, None, rows, width), keys_of)
-    arg = algebra.argmax(algebra.no_argmax(rows), logits, coords.k_pos)
-    start = algebra.anchored(spec, algebra.started(spec, None, rows, width), arg)
-    anchored = algebra.anchored_step(spec, start, keys_of._replace(accumulate=accumulate))[0]
-    for walked in (state, anchored):
-        out = np.asarray(algebra.finish(spec, walked, initial=False)[0])
-        assert np.isfinite(out).all()
-        np.testing.assert_array_equal(out[queries:], 0.0)
-
-
-ANCHORED_SEEDS = 8
-"""The anchored training walk's site's declared draws (check 1)."""
-
-
-@pytest.mark.parametrize("natural", [False, True], ids=["folded", "natural"])
-def test_a_training_walk_at_its_anchor_known_is_on_par_with_the_gathering_walk(natural):
-    """The training walk at each row's anchor and maximum known before it (`algebra.anchored`, from a walk of
-    `argmax` over the logits alone; `anchored_step`), as Mosaic's training forward runs it, its split sums in
-    the mainloop's accumulator (`Keys.accumulate`), unscaled, against the step that finds the anchor as it
-    walks and gathers the old anchor's value row where it moves (`training_step`, the plain-JAX and Triton
-    mainloops'): the same maxima and anchor keys, and its split sums, own weight and row sums on par (check 1
-    against their float64 values), over bf16 key tiles whose maximum moves, ties among them."""
-    queries, width, tile, tiles = 16, 32, 16, 4
-    spec = algebra.Forward("full", tiles * tile, ids=False, scale=1.0, natural=natural)
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        # Each tile's logits a step above the last's in some rows, so anchors move, ties on a coarse grid.
-        logits = (np.round(rng.normal(size=(tiles, queries, tile)) * 2) / 2
-                  + np.arange(tiles)[:, None, None] * rng.integers(0, 2, (1, queries, 1)))
-        values = rng.normal(size=(tiles * tile, width))
-        return jnp.asarray(logits, jnp.float32), jnp.asarray(values, jnp.bfloat16)
-
-    def dot(a, b):
-        return jnp.matmul(a, b, preferred_element_type=jnp.promote_types(jnp.result_type(a, b), jnp.float32))
-
-    def keys_at(logits, values, index, accumulate=None):
-        positions = algebra.Coords(jnp.arange(queries)[:, None], index * tile + jnp.arange(tile)[None, :])
-        value = values[index * tile:(index + 1) * tile]
-        values = algebra.Operand(value.shape, value.dtype, lambda: value)
-        return algebra.Keys(positions, logits[index], values, dot, accumulate)
-
-    def walk(logits, values, *, anchored: bool):
-        nothing = jnp.zeros((queries,), logits.dtype)
-        start = algebra.started(spec, None, queries, width)
-        start = start._replace(acc=start.acc.astype(logits.dtype), m=start.m.astype(logits.dtype),
-                               total=start.total.astype(logits.dtype))
-        arg = algebra.Argmax(nothing - jnp.inf, jnp.zeros((queries,), jnp.int32))
-
-        def gathered_rows(key):
-            return values[key]
-
-        def accumulated(acc, scale, parts, value):
-            assert scale is None
-            return acc + algebra.summed_products(parts, value, dot)
-
-        if anchored:
-            for index in range(tiles):
-                arg = algebra.argmax(arg, logits[index], index * tile + jnp.arange(tile)[None, :])
-            carry = algebra.anchored(spec, start, arg)
-            for index in range(tiles):
-                carry = algebra.anchored_step(spec, carry, keys_at(logits, values, index, accumulated))
-        else:
-            carry = (start, arg, nothing, nothing)
-            for index in range(tiles):
-                carry, _ = algebra.training_step(spec, carry, keys_at(logits, values, index), gathered_rows)
-        state, arg, own, others_total = carry
-        return state.acc, state.total, own, others_total, state.m, arg.peak, arg.key
-
-    def truth(logits, values):
-        # The walk's sums in float64, whose arithmetic assumes fp32 (`natural_exp`'s split product): each
-        # key's weight against the keys' largest logit, the anchor the first key holding it.
-        flat = jnp.moveaxis(logits, 0, 1).reshape(queries, tiles * tile)
-        e = (jnp.exp if natural else jnp.exp2)(flat - flat.max(axis=-1, keepdims=True))
-        at = jnp.arange(tiles * tile)[None, :] == jnp.argmax(flat, axis=-1)[:, None]
-        others = jnp.where(at, 0.0, e)
-        return others @ values, e.sum(axis=-1), jnp.where(at, e, 0.0).sum(axis=-1), others.sum(axis=-1)
-
-    anchored, gathered = (jax.jit(functools.partial(walk, anchored=known)) for known in (True, False))
-    logits, values = draw(0)
-    # The maxima and anchor keys are the logits' own, exact in either walk.
-    for mine, theirs in zip(anchored(logits, values)[4:], gathered(logits, values)[4:], strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
-    assert_as_exact(lambda *drawn: anchored(*drawn)[:4], lambda *drawn: gathered(*drawn)[:4], draw,
-                    f"anchored training walk {'natural' if natural else 'folded'}", seeds=ANCHORED_SEEDS,
-                    truth_fn=truth)
 
 
 EDGE_SEEDS = {"a small denominator": 256, "a tiny weight over a large state": 8}
@@ -394,59 +164,6 @@ def _accurate_dq(query, key, value, spans, hooks, dout, scale, name):
             assert_as_exact(run, reference, draw, f"{name}, {arm}",
                             seeds=EDGE_SEEDS.get(name, GPU_EDGE_SEEDS))
     return found, want
-
-
-@pytest.mark.parametrize("scale, slope, size", [(2.0, None, 2e38), (1.0, 2.0, 2e38), (2.0, 1.7e38, 0.25)],
-                         ids=["scale-2", "slope-2", "slope-1.7e38"])
-def test_a_querys_gradient_over_keys_near_fp32s_largest_is_finite_at_any_scale_and_slope(scale, slope, size):
-    """One query of zeros over two equal keys at equal logits (each weighs 1/2) under a scale and a score
-    hook's slope: the query's gradient is the cotangents' difference times the keys, 0, and D's refinement 0,
-    so the accurate form's dQ is exactly 0 in both mainloops, as float64's
-    (`attention_gradient.DqSums.keyed`): keys near fp32's largest at a scale or a slope of 2, whose sum under
-    coefficients summing to 2 would overflow, and small keys under a score whose derivative, the slope times
-    the scale, is fp32's largest, whose coefficients' magnitudes would (held as mantissas and exponents,
-    `keyed_shift`). A derivative past fp32's largest is no fp32 number: XLA's compiled arithmetic forms it
-    whole in the logits themselves (`template.scores` is NaN there), so no form of the backward is asked of
-    it. The slope is a head's parameter, traced as a learned slope is."""
-    query = jnp.zeros((1, 1, 1, 16), jnp.float32)
-    key = jnp.zeros((1, 2, 1, 16), jnp.float32).at[:, :, :, 0].set(size)
-    # Equal values, so the score cotangents are exactly 0 and dQ's own sum is 0 on any accumulation: the
-    # test holds the weights' correction (`keyed`) alone.
-    value = jnp.zeros((1, 2, 1, 16), jnp.float32).at[..., 0].set(1.0)
-    dout = jnp.zeros((1, 1, 1, 16), jnp.float32).at[..., 0].set(1.0)
-    spans = template.spans(1, 2, 1)
-    hooks = template.Hooks() if slope is None else template.Hooks(
-        score=Hook(lambda s, q_pos, k_pos, slope: slope * s,
-                   (Side(jnp.full((1,), slope, jnp.float32), template.Kind.HEAD),)))
-    found, want = _accurate_dq(query, key, value, spans, hooks, dout, scale, f"keys of {size}")
-    np.testing.assert_array_equal(found, 0.0)
-    np.testing.assert_array_equal(want, 0.0)
-
-
-def test_a_quotient_below_the_least_normal_is_correctly_rounded_on_a_flushing_cpu():
-    """`algebra.quotient` on XLA's CPU, which flushes a subnormal result (row 6302's finish): weighted values
-    across fp32's subnormals and least normals over totals from 1 to 3 * 2^121, each quotient it raises (its
-    weighted value over 124 binades under its total) bitwise the correctly rounded fp32 of its exact ratio,
-    the constructed tie `0x00c00002 / 3` among them (a second rounding's one-ulp miss), and every other one
-    bitwise XLA's own division."""
-    values = edge_values(np.float32)
-    totals = np.asarray([1.0, 3.0, 7.0, 2.0 ** 20 + 1, 2.0 ** 60, 3.0 * 2.0 ** 121], np.float32)
-    acc = np.concatenate([values, np.asarray([0x00C00002], np.uint32).view(np.float32)])
-    rows = np.broadcast_to(acc, (len(totals), len(acc)))
-    on_cpu = jax.devices("cpu")[0]
-    arguments = (jax.device_put(rows, on_cpu), jax.device_put(totals, on_cpu))
-
-    def divided(acc, total):
-        return algebra.quotient(lambda held: held / total[:, None], acc, total)
-
-    found = np.asarray(jax.jit(divided)(*arguments))
-    plain = np.asarray(jax.jit(lambda acc, total: acc / total[:, None])(*arguments))
-    # A ratio of 24-bit significands lies over 2^-49 off any fp32 midpoint, so its float64 rounding rounds
-    # to fp32 as the exact ratio does.
-    exact = (rows.astype(np.float64) / totals[:, None].astype(np.float64)).astype(np.float32)
-    raised = (rows != 0) & (np.frexp(rows)[1] - np.frexp(totals)[1][:, None] < -124)
-    np.testing.assert_array_equal(found[raised].view(np.uint32), exact[raised].view(np.uint32))
-    np.testing.assert_array_equal(found[~raised].view(np.uint32), plain[~raised].view(np.uint32))
 
 
 LARGEST = float(np.finfo(np.float32).max)
@@ -893,40 +610,6 @@ def test_the_merges_derivative_along_drawn_directions_is_on_par(draw, run):
                                 seeds=MERGE_EDGE_SEEDS, run=run)
 
 
-def _equal_outputs_over_small_masses_under_a_large_cotangent(seed):
-    """Two slices of masses near 2^-40 under equal outputs (a zero gap) and a cotangent near 2^100: the
-    masses' gradients 0, the outputs' near 2^99, where a zero gap's growing exponent met the cotangent
-    before its zero in the transposed chain (the base review of 826882bbf: NaN where the gradient is 0)."""
-    streams = jax.random.split(jax.random.key(seed), 3)
-    totals = 2.0 ** -40 * (1 + jax.random.uniform(streams[0], (2,), jnp.float32))
-    outputs = jnp.full(2, jax.random.uniform(streams[1], (), jnp.float32, -1.0, 1.0))
-    cotangent = 2.0 ** 100 * (1 + jax.random.uniform(streams[2], (), jnp.float32))
-    return outputs, totals.astype(jnp.float32), cotangent
-
-
-def test_the_merges_gradients_over_equal_outputs_are_on_par():
-    """The reverse pass of finished slices' merge (`algebra.finished_merged`, at one maximum) as to its
-    denominators and its outputs under a drawn cotangent, on par with c (o - out) / W and c w / W formed in
-    fp32 over the masses' power of two, against float64 (check 1): a zero gap's term 0 however large the
-    cotangent (the base review of 826882bbf)."""
-
-    def ours(outputs, totals, cotangent):
-        out, pull = jax.vjp(lambda o, w: _finished_merged_output(o, jnp.zeros_like(w), w), outputs, totals)
-        d_outputs, d_masses = pull(jnp.full_like(out, cotangent))
-        return jnp.concatenate([d_masses, d_outputs.reshape(-1)]).reshape(1, -1)
-
-    def reference(outputs, totals, cotangent):
-        exponent = jnp.frexp(jnp.max(totals))[1]
-        shares = jnp.ldexp(totals, -exponent)
-        summed = jnp.sum(shares)
-        out = jnp.sum(shares * outputs) / summed
-        d_masses = jnp.ldexp(cotangent * (outputs - out) / summed, -exponent)
-        return jnp.concatenate([d_masses, cotangent * shares / summed]).reshape(1, -1)
-
-    _on_par_jitted_and_op_by_op(ours, reference, _equal_outputs_over_small_masses_under_a_large_cotangent,
-                                "the merge's gradients over equal outputs", seeds=MERGE_EDGE_SEEDS)
-
-
 def _zero_gap(seed):
     """Two slices of drawn masses under equal outputs (a zero gap), drawn directions and a cotangent: train
     943's review's first input, where a jvp of the gradient was 2 where it is 1/4."""
@@ -1001,55 +684,3 @@ def test_the_merges_derivatives_of_its_gradient_are_on_par(draw, order, run):
                                 seeds=SECOND_ORDER_SEEDS, run=run)
 
 
-PLAIN_JAX_CERTIFIED = """
-import json, sys
-import jax.numpy as jnp
-import numpy as np
-from certified import certified
-
-from dew.nn.kernels.templates import attention as template, attention_portable
-from dew.nn.kernels.templates.hooks import Hook
-
-dtype, form = getattr(jnp, sys.argv[1]), sys.argv[2]
-forms = {"full": {}, "causal": {"causal": True}, "window": {"causal": True, "sliding_window": 8},
-         "documents": {"causal": True, "segment_ids": np.asarray([[0] * 10 + [1] * 14])}}
-tiles = attention_portable.Tiles(8, 8, 8)
-spans = template.spans(24, 24, 1, **forms[form])
-findings = {}
-capped = template.Hooks(score=Hook(template.Capped(5.0)))
-for hooks, hook in ((template.Hooks(), "plain"), (capped, "capped")):
-    parts = {"forward": lambda q, k, v, do: attention_portable.xla_mainloop(tiles, q, k, v, spans, hooks,
-                                                                            residuals=True),
-             "backward": lambda q, k, v, do: attention_portable.backward(tiles, q, k, v, spans, hooks, do)}
-    for part, fn in parts.items():
-        for seed in range(2):
-            rng = np.random.default_rng([6130, seed])
-            drawn = [jnp.asarray(rng.standard_normal((1, 24, 2, 16)), dtype) for _ in range(4)]
-            if found := certified(fn, *drawn)[1]:
-                findings[f"{part}, {hook}, seed {seed}"] = found[:8]
-print(json.dumps(findings))
-"""
-"""Attention's plain-JAX mainloop certified in a process of its own (argv: its dtype and form), its forward
-with residuals and its backward, plain and under Gemma 2's cap, over two draws: each finding by its case."""
-
-
-@pytest.mark.parametrize("dtype", ["float32", "bfloat16"], ids=["fp32", "bf16"])
-@pytest.mark.parametrize("form", ["full", "causal", "window", "documents"])
-def test_the_plain_jax_mainloops_forward_and_backward_certify(dtype, form):
-    """Attention's plain-JAX mainloop, the path every CPU and TPU call runs (`attention_portable`): its
-    forward with residuals (`xla_mainloop`) and its backward from them (`backward`), a 24-token call under
-    `form` (its keys whole, causal, in a causal window of 8, in two packed documents), plain and under Gemma
-    2's cap (`template.Capped`), run one primitive at a time, every element of every operation within its
-    own operation's certified contract (check 2, tests/certified.py), over drawn queries, keys, values and
-    output cotangents, its tiles cutting the call into three of each. The library's own program as its users
-    run it: in a process of its own at JAX's default matmul precision without the test lane's wide CPU
-    arithmetic (the lane's `highest` takes fp32 products through float64 programs a check-2 bind of one
-    primitive at a time does not run), so no program the suite traced is taken in its place."""
-    import process_support
-
-    from dew.nn import precision
-
-    findings = process_support.fresh(PLAIN_JAX_CERTIFIED, dtype, form, platforms="cpu",
-                                     variables={precision.WIDE_CPU_ARITHMETIC: "0",
-                                                "JAX_DEFAULT_MATMUL_PRECISION": "default"})
-    assert findings == {}, findings

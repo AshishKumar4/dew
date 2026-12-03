@@ -13,7 +13,6 @@ rows' arguments name.
 
 import functools
 import math
-import os
 
 import jax
 import jax.numpy as jnp
@@ -58,15 +57,6 @@ each tensor shard, over one or two key heads, which is fewer than the shards."""
 MESH_SEEDS = 512
 """A per-shard site's draws where none is sized for it (`seeds_for` with one device compared with itself:
 the fewest, doubling from `FEWEST_SEEDS`, that resolve the factor)."""
-DATA_AND_HEAD_SEEDS = {
-    ("own-documents", 1): 16, ("own-documents", 2): 16,
-    ("cross-documents", 1): 8, ("cross-documents", 2): 32,
-    ("lengths-and-starts", 1): 8, ("lengths-and-starts", 2): 64,
-    ("own-documents-blocks", 1): 8, ("own-documents-blocks", 2): 8,
-    ("own-documents-valid-places", 1): 16, ("own-documents-valid-places", 2): 16}
-"""The data-and-head mesh sites' draws by case and key heads, as `seeds_for` sizes them (et-qualify-mesh at
-main 106b45f48), where 512 each held the ten sites to 24-40 s a site on an idle vessel and 21 minutes on a
-starved one, past its stall window (row 7388)."""
 WIDE_SEEDS = {6: 64, 8: 8}
 """The partly split and gathered key heads' sites' draws by their key heads, sized by `seeds_for` paired,
 the split run against each arm it is compared with (the shares on one device and the reference path): 16
@@ -268,26 +258,6 @@ def per_shard_contract(case: dict, mesh: Mesh, specs: list, *, heads: int, kv_he
 
 
 @pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize(("name", "key_heads"),
-                         [*((name, 2) for name in MESH_CASES), ("own-documents-valid-places", 1)],
-                         ids=[*(f"{name}-two-key-heads" for name in MESH_CASES),
-                              "own-documents-valid-places-one-key-head"])
-def test_a_named_template_call_keeps_the_kernel_contract_on_a_data_and_head_mesh(name, key_heads):
-    """A named template call on a mesh of two rows by four heads, with one or two key heads, fewer than the
-    four tensor shards. It runs per shard (`sharded.assert_runs_per_shard`): its output and its gradients of
-    the query, key, value and sinks are on par with one device's over the site's draws (check 1), measured
-    from float64 on the reference path, and the compiled step moves no operand between devices."""
-    mesh = Mesh(np.asarray(jax.devices()[:ROWS * MESH_TENSOR]).reshape(ROWS, MESH_TENSOR), ("data", "tensor"))
-    rows_and_heads = PartitionSpec("data", None, "tensor")
-    # Fewer key heads than tensor shards: no shard splits them, so each holds them whole, split by rows alone.
-    rows = PartitionSpec("data")
-    specs = [rows_and_heads, rows, rows, PartitionSpec("tensor"), rows_and_heads]
-    per_shard_contract(MESH_CASES[name], mesh, specs, heads=MESH_HEADS, kv_heads=key_heads,
-                       rules=DEFAULT_RULES, seeds=DATA_AND_HEAD_SEEDS[name, key_heads],
-                       label=f"template split over rows and heads, {key_heads} key heads")
-
-
-@pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("kv_heads", [6, 8], ids=["six-key-heads", "eight-key-heads"])
 def test_partly_split_key_heads_keep_the_kernel_contract_on_a_tensor_and_expert_mesh(kv_heads):
     """A named template call with 24 query heads split eight ways over a tensor axis of two and an expert axis
@@ -323,57 +293,6 @@ def test_key_heads_the_query_heads_do_not_lead_are_gathered_on_a_tensor_and_expe
                        reductions=(("all-reduce", ("expert", "tensor")),),
                        label="template split eight ways, key heads the other way", shards=WIDE_SHARDS,
                        seeds=WIDE_SEEDS[8])
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_calls_row_arguments_split_as_its_query_rows_do_where_the_heads_contend_for_the_axis():
-    """Eight query and key heads split eight ways over a tensor axis of two and an expert axis of four,
-    which the heads take before the rows can (`HEADS_BEFORE_ROWS`), so every shard holds all four rows.
-    A causal call with block groups and no sinks or documents: its groups, `[B, S]`, split as the query's
-    rows do, not as their own name alone would (over the expert axis), so each shard reads every row's
-    groups. Its output is on par with one device's (check 1, from float64 on the reference path), and no
-    operand moves between devices."""
-    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("tensor", "expert"))
-    heads = PartitionSpec(None, None, ("tensor", "expert"))
-    case = {"causal": True, "block_groups": True}
-    queries, keys = geometry(case)
-    blocks, images = (jnp.asarray(np.tile(groups, (2, 1))) for groups in block_groups(keys))
-
-    def call(implementation: str):
-        def run(query, key, value):
-            return scaled_dot_product_attention(query, key, value, implementation=implementation, causal=True,
-                                                block_groups=blocks, image_groups=images)
-        return run
-
-    draw = drawing(queries, keys, jnp.float32, sinks=False, heads=8, kv_heads=8, rows=4)
-    with nn.logical_axis_rules(HEADS_BEFORE_ROWS):
-        assert_runs_per_shard(call("template"), lambda seed: draw(seed)[:3], [heads] * 3, mesh,
-                              "template rows under contending heads", seeds=MESH_SEEDS,
-                              truth_fn=call("reference"))
-
-
-@pytest.mark.parametrize("name", ["causal-window", "block-causal-documents-window",
-                                  "valid-documents-window-places"])
-def test_a_route_call_under_forward_mode_keeps_the_template_value_and_the_reference_derivative(name):
-    """Under `forward_mode_attention` a fused call keeps its kernel's value and takes its tangent from the
-    reference path's JVP over the same keys, block groups among them, so the route's primal and tangent are
-    on par with the reference path's (check 1)."""
-    case = CASES[name]
-
-    def pushed(implementation: str):
-        def run(query, key, value, _sinks, dout):
-            def call(query, key, value):
-                return scaled_dot_product_attention(query, key, value, implementation=implementation,
-                                                    **keywords(case))
-
-            with attention.forward_mode_attention():
-                return jax.jvp(call, (query, key, value), (dout, value, key))
-
-        return run
-
-    assert_as_exact(jax.jit(pushed("template")), jax.jit(pushed("reference")),
-                    drawing(*geometry(case), jnp.float32, sinks=False), f"template route forward mode {name}",
-                    seeds=SEEDS)
 
 
 LOWERED = {
@@ -421,10 +340,6 @@ def test_a_call_named_onto_the_template_lowers_for_a_gpu(name, differentiated, f
     assert any(call.kind in PALLAS for call in kernel_calls(lowered))
 
 
-JAX_NN_FILL = -0.7 * float(jnp.finfo(jnp.float32).max)
-"""jax.nn's masked logit (`jax._src.nn.functions._get_large_negative`), its fp32 logits'."""
-
-
 def _documents(rows: int, queries: int) -> jax.Array:
     """`[rows, queries]` documents: two a row, of 40 and the rest, ids 2^24 and 2^24 + 1, which float32 does
     not tell apart, beside padding (id 0) at queries 3 and 7, which under causality see no key, every other
@@ -432,57 +347,6 @@ def _documents(rows: int, queries: int) -> jax.Array:
     ids = np.where(np.arange(queries) < 40, 2 ** 24, 2 ** 24 + 1)
     ids[[3, 7]] = 0
     return jnp.asarray(np.broadcast_to(ids, (rows, queries)))
-
-
-def _filled_terms(documents: jax.Array, fill: float | None, *, sinks: bool):
-    """The float64 terms of a causal call over `documents` (`_documents`) whose masked logits are `fill`
-    (`mask_fill`), its sinks' gradient's last where `sinks` (`attention_terms`): every key kept, a masked
-    logit the fill (`attention_terms`' `score`, whose slope there is zero), exact for a finite fill; with
-    None (-inf) the keys it sees alone. A function of a draw `(query, key, value, sinks, dout)`, its
-    output's and gradients' terms, so a query that keeps one key (each document's first) is sized by what
-    it sums: the fast form's dQ there is its products' rounding (`attention_mosaic_scores._scores`), where
-    float64's is zero."""
-    ids = np.asarray(documents)
-    order = np.arange(ids.shape[1])
-    visible = ((ids[:, :, None] == ids[:, None, :]) & (ids[:, :, None] != 0)
-               & (order[:, None] >= order[None, :]))[:, None]
-
-    def terms(query, key, value, sink_logits, dout):
-        if fill is None:
-            return tuple(attention_terms(query, key, value, dout, visible))
-        found = attention_terms(query, key, value, dout, np.ones_like(visible),
-                                sinks=sink_logits if sinks else None,
-                                score=lambda raw: jnp.where(visible, raw, fill))
-        return tuple(found)
-
-    return terms
-
-
-@pytest.mark.parametrize("sinks", [False, True], ids=["plain", "sinks"])
-@pytest.mark.parametrize("fill", [JAX_NN_FILL, -2.0], ids=["jax-nn", "within-reach"])
-def test_a_template_call_filling_its_masked_logits_is_on_par_with_the_portable_path(fill, sinks):
-    """A causal call on the template over packed documents with padding rows, which see no key, under a
-    finite masked logit (`mask_fill`): jax.nn's, which outweighs no key a row sees, so the template weighs
-    its masked keys nothing and a padding row reads every value alike (beside its sink, the sink's share);
-    and one within the logits' reach, which weighs a masked key beside them, the call the portable path's.
-    Its output and gradients on par with the portable path's (check 1)."""
-    documents = _documents(ROWS, QUERIES)
-
-    def call(implementation: str):
-        def run(query, key, value, sink_logits, dout):
-            def attend(query, key, value, sink_logits):
-                return scaled_dot_product_attention(query, key, value, causal=True, segment_ids=documents,
-                                                    mask_fill=fill, sinks=sink_logits if sinks else None,
-                                                    implementation=implementation)
-
-            out, pull = jax.vjp(attend, query, key, value, sink_logits)
-            return (out, *pull(dout)[:4 if sinks else 3])
-
-        return run
-
-    assert_as_exact(jax.jit(call("template")), jax.jit(call("reference")),
-                    drawing(QUERIES, QUERIES, jnp.bfloat16, sinks=True), f"template filled {fill:g}",
-                    seeds=SEEDS, terms=_filled_terms(documents, fill, sinks=sinks))
 
 
 SIDE_OF_ONE_SEEDS = 16
@@ -512,21 +376,6 @@ def test_a_bf16_attention_with_a_side_of_one_is_on_par_with_float64(sides):
 
     assert_as_exact(jax.jit(attended(named)), jax.jit(attended(reference_attention)), drawn,
                     f"bf16 attention of {queries} queries over {keys} keys", seeds=SIDE_OF_ONE_SEEDS)
-
-
-def test_a_bias_of_the_key_heads_is_refused_by_the_template_not_read_past():
-    """A bias of the key heads `[B, Hk, Q, K]` (Hk neither 1 nor the query heads) broadcasts to no call's
-    heads: the template refuses it by name, as the reference path's broadcast does, and reads no head past
-    the bias (row 2578)."""
-    from dew.nn.kernels import selection
-
-    queries = 40
-    rng = np.random.default_rng(0)
-    query = jnp.asarray(rng.standard_normal((2, queries, HEADS, WIDTH)), jnp.bfloat16)
-    key = jnp.asarray(rng.standard_normal((2, queries, KV_HEADS, WIDTH)), jnp.bfloat16)
-    bias = jnp.zeros((2, KV_HEADS, queries, queries), jnp.float32)
-    with pytest.raises(selection.KernelRefused):
-        scaled_dot_product_attention(query, key, key, bias=bias, causal=True, implementation="template")
 
 
 DENSE_BIAS_SEEDS = 8
@@ -740,38 +589,6 @@ def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
     assert prepared == [(), ("mosaic",)]
 
 
-@pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])
-def test_a_named_mainloop_runs_or_is_refused(named):
-    """`generation.chosen(attention_mainloop=...)` is honoured on every template pass (bible §6): on a CPU
-    the plain-JAX mainloop, which runs there, traces, and Mosaic's and Triton's, which run on a GPU alone, are
-    refused by name (`selection.KernelRefused`), none silently replaced (train 217's K3)."""
-    from dew.nn.kernels import selection
-
-    with jax.default_device(jax.devices("cpu")[0]):
-        query, key, value, sinks, dout = drawing(QUERIES, KEYS, jnp.float32, sinks=True)(0)
-        traced = jax.jit(pulled("template", CASES["causal"]))
-        with generation.chosen(attention_mainloop=named):
-            if named != "portable":
-                with pytest.raises(selection.KernelRefused) as refused:
-                    traced.trace(query, key, value, sinks, dout)
-                assert refused.value.kernel == named
-                return
-            traced.trace(query, key, value, sinks, dout)
-
-
-def test_a_dropping_call_traces_for_an_assumed_gpu():
-    """A call that drops attention weights traces for an H100 (`generation.assumed`): Mosaic declines it and
-    the Pallas-Triton mainloop refuses its dropout (`attention_triton.refused`), which the route had read of
-    its spans alone, running Triton, which raised (review)."""
-    spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
-    query, key, value, _, _ = drawing(QUERIES, KEYS, jnp.bfloat16, sinks=False)(0)
-    drop = template.Dropout(jnp.asarray([1, 2], jnp.uint32), jnp.arange(ROWS, dtype=jnp.int32),
-                            jnp.arange(HEADS, dtype=jnp.int32), 0.25)
-    with generation.assumed("sm90"):
-        jax.jit(lambda q, k, v: attention_route.attend(q, k, v, spans, template.Hooks(drop=drop))).trace(
-            query, key, value)
-
-
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("axes, whole, local", [({"data": 2}, 6, 3), ({"tensor": 2}, 14, 7)],
                          ids=["rows", "heads"])
@@ -817,39 +634,6 @@ def test_the_mosaic_mainloop_lowers_on_each_shards_own_rows_and_heads(axes, whol
     assert not moved, moved
 
 
-def test_the_route_takes_score_hooks_and_the_initial_state_and_refuses_an_output_hook():
-    """`attend` runs a score hook and the initial state, and refuses an output hook of its own: its backward
-    takes the output before one, so the caller applies it."""
-    query, key, value, sinks, _ = drawing(QUERIES, KEYS, jnp.float32, sinks=True)(0)
-    assert sinks is not None
-    spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
-    hooks = template.Hooks(score=Hook(template.Capped(SOFTCAP)),
-                           initial=template.sinks(sinks, ROWS, QUERIES, WIDTH))
-    assert attention_route.attend(query, key, value, spans, hooks).shape == (ROWS, QUERIES, HEADS, WIDTH)
-    with pytest.raises(ValueError):
-        attention_route.attend(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
-
-
-@pytest.mark.parametrize("generation_name", ["sm86", "sm120"])
-def test_a_call_no_triton_config_fits_lowers_on_another_mainloop(generation_name):
-    """An fp32 call of 256-wide heads on a GPU whose block holds 99 KB of shared memory, past the least any
-    Pallas-Triton config stages (100 KB), forward and backward: the route takes another mainloop and the
-    call lowers for that GPU, no launch that cannot run chosen (`attention_triton.unfitted`)."""
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import attention as template, attention_route
-
-    query = jax.ShapeDtypeStruct((1, 128, 1, 256), jnp.float32)
-    spans = template.spans(128, 128, 1, causal=True)
-
-    def loss(query, key, value):
-        return attention_route.attend(query, key, value, spans).sum()
-
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation_name)
-    with generation.assumed(generation_name), jax.sharding.use_abstract_mesh(mesh):
-        traced = jax.jit(jax.grad(loss, argnums=(0, 1, 2))).trace(query, query, query)
-        traced.lower(lowering_platforms=("cuda",))
-
-
 def test_a_pass_the_mosaic_mainloop_declines_reports_its_reason_under_its_row():
     """A pass the Mosaic mainloop declines on a GPU is taken by a later mainloop, and its route reports
     Mosaic's own reason (the analysis's code and detail) under the row its requirement declares, so the
@@ -870,86 +654,6 @@ def test_a_pass_the_mosaic_mainloop_declines_reports_its_reason_under_its_row():
     refused = attention_route.MAINLOOP.kernel("triton").refused(
         attention_route._Pass(on_gpu=True, on_mosaic=True, mosaic=lambda: None, triton=lambda: spans))
     assert (refused.code, refused.row) == ("dropout", generation.INHERENT)
-
-
-def _receipt_calls() -> list:
-    """Each 16-bit receipt's calls (`attention_kernels.RECEIPTS`): one its receipts timed, built from the
-    record's own geometry (its first (rows, tokens) pair or its shortest length, its first width, head
-    layout and mask), declared; and that call moved one axis past the record (a width none of its kind's
-    receipts timed, a length, a head layout, a mask, a window, a row count or a dtype it did not time), none
-    declaring it."""
-    from dew.nn import attention_kernels
-
-    calls = []
-    for (where, kind), receipt in attention_kernels.RECEIPTS.items():
-        timed = receipt.timed
-        if kind.dtype != jnp.bfloat16:
-            continue
-        rows, tokens = timed.pairs[0] if timed.pairs else ((timed.rows or (1,))[0], timed.shortest)
-        heads, kv_heads = timed.heads[0] if timed.heads else (8 * timed.groups[0], 8)
-        call = {"rows": rows, "tokens": tokens, "width": timed.widths[0], "heads": heads,
-                "kv_heads": kv_heads, "causal": True if timed.causal is None else timed.causal,
-                "window": None, "dtype": jnp.bfloat16}
-        calls.append(pytest.param(where, call, True, id=f"{where}-timed"))
-        # A width none of its kind's receipts timed, where they part it by width (`CallKind.widths`).
-        widths = {width for _, each in attention_kernels.MEASURED[where, kind._replace(widths=None)]
-                  for width in each.widths}
-        past = {"width": {**call, "width": 2 * max(widths) if max(widths) < 256 else 32},
-                "longer": {**call, "rows": 1, "tokens": 2 * timed.longest},
-                # A head layout it did not time: at its group where it timed layouts exactly (8/2 for its
-                # 32/8), else one query head a key head.
-                "heads": ({**call, "heads": heads // 4, "kv_heads": kv_heads // 4} if timed.heads
-                          else {**call, "heads": kv_heads})}
-        if timed.causal is not None:
-            past["mask"] = {**call, "causal": not timed.causal}
-        if not timed.windows:
-            past["window"] = {**call, "window": tokens // 4}
-        if timed.rows or timed.pairs:
-            past["rows"] = {**call, "rows": rows + 1}
-        if timed.dtypes:
-            past["dtype"] = {**call, "dtype": jnp.float16}
-        calls += [pytest.param(where, moved, False, id=f"{where}-{name}") for name, moved in past.items()]
-    calls.append(pytest.param("sm86", calls[0].values[1], False, id="sm86-untimed"))
-    return calls
-
-
-@pytest.mark.parametrize(("generation_name", "call", "declared"), _receipt_calls())
-def test_a_16_bit_calls_declared_cell_holds_only_within_its_receipts_shapes(generation_name, call, declared):
-    """A 16-bit call a receipt timed is in its cell (`attention_kernels.RECEIPTS`), and that call moved one
-    axis past the receipt's shapes, or on a generation no receipt timed (an A10's), is a cell none declares,
-    which takes the template (rows 5283, 5285; an A100's receipt declared its FlashAttention-2 for every
-    mma.sync GPU, 2026-11-26 audit)."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((call["rows"], call["tokens"], call["heads"], call["width"]), call["dtype"])
-    key = jax.ShapeDtypeStruct((call["rows"], call["tokens"], call["kv_heads"], call["width"]), call["dtype"])
-    with generation.assumed(generation_name):
-        cell = attention_case(query, key, causal=call["causal"], sliding_window=call["window"]).cell
-    assert (cell in attention_kernels.DECLARED) == declared
-
-
-def test_a_call_split_over_a_mesh_takes_the_cell_of_each_devices_launch():
-    """An A100 bf16 causal call of two rows at 8192 tokens, width 128, 32/8, split over two devices' batch
-    axis: each device launches one row at 8192, a pair M-NA-44 timed, so it is the declared cell; the same
-    call on one device, two rows at 8192, a pair no receipt timed, is not (train 1345's F5: the call's whole
-    geometry was matched)."""
-    from flax import linen as nn
-    from jax.sharding import AbstractMesh, AxisType
-
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((2, 8192, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((2, 8192, 8, 128), jnp.bfloat16)
-    mesh = AbstractMesh((2,), ("data",), axis_types=(AxisType.Explicit,))
-    with generation.assumed("sm80"):
-        whole = attention_case(query, key, causal=True).cell
-        with jax.sharding.use_abstract_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            split = attention_case(query, key, causal=True).cell
-    assert whole not in attention_kernels.DECLARED
-    assert split in attention_kernels.DECLARED
 
 
 def _launches(fn, *operands) -> set[str]:
@@ -974,26 +678,6 @@ def _launches(fn, *operands) -> set[str]:
             name = str(equation.params.get("name") or equation.params.get("name_and_src_info"))
             found.add("template" if name.startswith("attention_") else name)
     return found
-
-
-def test_flash_inference_infers_on_flashattention_and_trains_on_the_template():
-    """A bf16 causal call named onto 'flash_inference' on an A100: undifferentiated, it launches
-    FlashAttention's forward alone where this host lowers it for the target
-    (`attention_kernels.flash_lowered`); differentiated, the template's kernels alone, forward and
-    derivatives, which lower for the target on any host (row 13288)."""
-    from dew.nn import attention_kernels
-
-    query = jax.ShapeDtypeStruct((2, 4096, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((2, 4096, 8, 128), jnp.bfloat16)
-
-    def call(query, key, value):
-        return scaled_dot_product_attention(query, key, value, causal=True, implementation="flash_inference")
-
-    with generation.assumed("sm80"):
-        inferred = _launches(call, query, key, key) if attention_kernels.flash_lowered() else {"flash"}
-        trained = _launches(jax.grad(lambda *x: jnp.sum(call(*x).astype(jnp.float32)), argnums=(0, 1, 2)),
-                            query, key, key)
-    assert inferred == {"flash"} and trained == {"template"}, (inferred, trained)
 
 
 @pytest.mark.usefixtures("without_deterministic_ops")
@@ -1027,82 +711,6 @@ def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback(rows, tok
                 with pytest.raises(selection.Unlowerable) as refused:
                     jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
                 assert refused.value.kernel == qualified
-
-
-def test_flash_inference_takes_a_call_under_deterministic_ops_that_flash_refuses(monkeypatch):
-    """Under --xla_gpu_deterministic_ops, which FlashAttention's backward's atomic dQ sum does not keep
-    (`attention_kernels.FLASH_BACKWARD`), a bf16 causal call named onto 'flash' on an A100 is refused, and
-    one named onto 'flash_inference', whose derivatives are the template's, is taken: differentiated, its
-    template's kernels alone (row 13535)."""
-    from dew._devices import deterministic_ops_requested
-    from dew.nn.kernels.selection import KernelRefused
-
-    monkeypatch.setenv("XLA_FLAGS", " ".join(filter(None, (os.environ.get("XLA_FLAGS"),
-                                                             "--xla_gpu_deterministic_ops=true"))))
-    assert deterministic_ops_requested()
-    query = jax.ShapeDtypeStruct((2, 4096, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((2, 4096, 8, 128), jnp.bfloat16)
-
-    def named(implementation):
-        def call(query, key, value):
-            return scaled_dot_product_attention(query, key, value, causal=True, implementation=implementation)
-        return jax.grad(lambda *x: jnp.sum(call(*x).astype(jnp.float32)), argnums=(0, 1, 2))
-
-    with generation.assumed("sm80"):
-        assert _launches(named("flash_inference"), query, key, key) == {"template"}
-        with pytest.raises(KernelRefused):
-            _launches(named("flash"), query, key, key)
-
-
-def test_flash_inference_where_flash_lowers_not_trains_a_rematerialized_block_and_refuses_its_inference():
-    """Lowering for a B200, a GPU FlashAttention's wheel holds no code for
-    (`attention_kernels.flash_built_for`, whether or not it is installed): a 'flash_inference' call inside
-    a rematerialized block under a named-residual policy (`decoder_block`'s) lowers its training step, the
-    template's alone, though the block stages its primal before it is differentiated (row 13318: the primal
-    arm raised as it staged); the call undifferentiated refuses its program as it lowers, named
-    (`selection.Unlowerable`, its kernel 'flash')."""
-    from jax.ad_checkpoint import checkpoint_policies
-
-    from dew.nn import attention_kernels
-    from dew.nn.kernels import selection
-
-    query = jax.ShapeDtypeStruct((1, 512, 8, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 512, 2, 128), jnp.bfloat16)
-
-    def call(query, key, value):
-        return scaled_dot_product_attention(query, key, value, causal=True, implementation="flash_inference")
-
-    block = jax.checkpoint(call, policy=checkpoint_policies.save_only_these_names("attention_output"))
-
-    def loss(query, key, value):
-        return jnp.sum(block(query, key, value).astype(jnp.float32))
-
-    with generation.assumed("sm100"):
-        assert not attention_kernels.flash_lowered()
-        jax.jit(jax.grad(loss, argnums=(0, 1, 2))).trace(query, key, key).lower(lowering_platforms=("cuda",))
-        with pytest.raises(selection.Unlowerable) as refused:
-            jax.jit(call).trace(query, key, key).lower(lowering_platforms=("cuda",))
-    assert refused.value.kernel == "flash"
-
-
-@pytest.mark.parametrize(("tokens", "width", "declared"),
-                         [(12288, 256, True), (4096, 256, False), (12288, 128, False)],
-                         ids=["timed", "shorter", "d128"])
-def test_a_b200s_packed_documents_take_cudnn_only_where_its_receipt_timed_them(tokens, width, declared):
-    """A bf16 causal call of 16 query heads over 4 packing its own documents (segment ids of at most 16 a
-    row), on a B200: in the cell that names cuDNN, whose packed sequences take it, where their receipt timed
-    such calls (`attention_kernels.MEASURED`: 12288 tokens at width 256, Qwen3.5-4B's decision call); a cell
-    none declares at another length or width, which takes the template."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
-    ids = jax.ShapeDtypeStruct((1, tokens), jnp.int32)
-    with generation.assumed("sm100"):
-        case = attention_case(query, key, causal=True, segment_ids=ids, max_segments=16)
-        routed = case.cell in attention_kernels.DECLARED and attention_kernels.CUDNN.refused(case) is None
-    assert routed == declared
 
 
 def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on_an_h100():

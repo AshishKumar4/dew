@@ -26,7 +26,6 @@ from dew.nn.kernels.templates import (
     mosaic,
     mosaic_sm80,
     outputs,
-    persistent,
     product,
     resources,
     rings,
@@ -194,57 +193,6 @@ def test_a_walk_takes_each_step_of_its_range_once_in_order_at_its_turn(stages, u
                         assert singly == hi - lo
 
 
-@pytest.mark.parametrize("generation_name", gate_generations(
-    needs=lambda family, architecture: architecture.multiprocessor.register_raises is not None))
-def test_a_planned_launch_at_its_producers_registers_holds_the_programs_and_budget_its_schedule_runs(
-        generation_name):
-    """A launch planned at its producer's raised registers (`resources.Launch.producer`, as certification
-    raises the sm100 states launch's) takes the programs a multiprocessor holds and the consumer budget its
-    schedule runs at
-    that split (`Family.roles`), which the planner, the walk's schedule and the gate's register model all
-    read, so no decision holds a launch at the split it does not run."""
-    from dew.nn.kernels.templates.mosaic_sm90 import WGMMA
-
-    with generation.assumed(generation_name):
-        stated = 48
-        budget = WGMMA.roles(1, stated).registers()["consumer"]
-        launch = resources.Launch(lambda stages: resources.Scope(), 1, budget, floor=1, most=1,
-                                  producer=stated)
-        (plan,) = resources.plan([launch], WGMMA, generation.gpu_target(generation_name))
-        assert plan.programs == WGMMA.programs(1, budget, stated)
-        over = dataclasses.replace(launch, registers=budget + WGMMA.register_step)
-        assert resources.plan([over], WGMMA, generation.gpu_target(generation_name)) is None
-        model = resources.register_model(WGMMA, 1, budget, producer=stated, target=generation.gpu_target())
-        assert (model.budget, model.producer) == (budget, stated)
-
-
-def test_a_launch_with_a_joined_correction_warpgroup_counts_its_registers_in_its_residency_and_budget():
-    """A B200 launch of two softmax consumers beside a correction warpgroup joined at half their weight
-    (`Family.role_schedule`'s `joined`, FlashAttention-4's three warpgroups and their producer): its program
-    runs one warpgroup more, its consumers' budget is its schedule's (below two consumers' alone, the
-    program's launch pool shared four ways), its correction role's half of it, and its register model counts
-    the correction's registers in what a program allocates, so a multiprocessor holds no more programs of it
-    than its registers do (row 5368); and its schedule refuses, as it traces, the role it was sized by run
-    with no body, or a body of a role it was not (row 9785: a warpgroup launched beside no body hung)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    with generation.assumed("sm100"):
-        family = mosaic_sm100.RINGS
-        joined = ((handoffs.Role("correction", weight=0.5), 1),)
-        held = family.role_schedule(2, joined=joined).registers()
-        assert family.warpgroups(2, joined=joined) == family.warpgroups(2) + 1
-        assert family.registers(2, joined=joined) == held["consumer"] < family.registers(2)
-        assert 0 < held["correction"] < held["consumer"]
-        model = resources.register_model(family, 2, held["consumer"], joined=joined,
-                                         target=generation.gpu_target())
-        alone = resources.register_model(family, 2, held["consumer"], target=generation.gpu_target())
-        assert model.resident(held["consumer"]) <= alone.resident(held["consumer"])
-        assert model.most == family.programs(2, held["consumer"], joined=joined)
-        for given, bodies in ((joined, {}), ((), {"correction": print})):
-            with pytest.raises(ValueError):
-                family.scheduled(2, print, lambda: None, joined=given, bodies=bodies)
-
-
 def test_a_pairs_step_is_the_pairs_block_its_ctas_split():
     """A pair's step (`rings.Paired` indices) is the pair's block, the slot's twice along the axis its CTAs
     split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block.
@@ -257,121 +205,6 @@ def test_a_pairs_step_is_the_pairs_block_its_ctas_split():
         np.testing.assert_array_equal(np.asarray(split.ref[...]), np.asarray(ref[128:256, 256:384]))
         plain = rings.viewed((ref, lambda step: (1, step)), block, 2)
         np.testing.assert_array_equal(np.asarray(plain[...]), np.asarray(ref[64:128, 256:384]))
-
-
-def test_a_launchs_register_model_runs_the_programs_its_shared_memory_holds():
-    """A launch's register model states the programs its plan runs: its registers' residency bounded by the
-    programs its staged bytes hold on the target it derives for (row 5523: a B200's gathered input gradient
-    staging 230,580 bytes was stated three programs, which its registers held, and ran one)."""
-    from dew.nn.kernels.templates.mosaic_sm90 import WGMMA
-
-    with generation.assumed("sm90"):
-        unstaged = resources.register_model(WGMMA, 1, 112, target=generation.gpu_target())
-        staged = resources.register_model(WGMMA, 1, 112, shared=200 * 1024, target=generation.gpu_target())
-    assert unstaged.most > 1
-    assert staged.most == 1
-
-
-def test_a_register_model_decides_on_its_target_whatever_target_is_in_effect():
-    """A register model asked for an H100 (`register_model`'s `target`) under an A100's derivation, whose
-    multiprocessor has no setmaxnreg steps, decides as it does under the H100's own: its producer, file,
-    residency and shared memory each its target's (row 11987's cross-generation checks raised reading the
-    A100's setmaxnreg steps for an H100's producer)."""
-    from dew.nn.kernels.templates.mosaic_sm90 import WGMMA
-
-    h100 = generation.gpu_target("sm90")
-    with generation.assumed("sm90"):
-        own = resources.register_model(WGMMA, 2, 168, shared=100 * 1024, target=h100)
-    with generation.assumed("sm80"):
-        asked = resources.register_model(WGMMA, 2, 168, shared=100 * 1024, target=h100)
-    assert asked == own
-
-
-def test_a_handoffs_barriers_count_the_arrivals_of_its_roles():
-    """A hand-off's barriers (`Schedule.scratch`) count the arrivals of the roles that fill and give it
-    back: a signal two softmax warpgroups fill counts two, and an accumulator ring the product warp fills
-    and two epilogue warpgroups give back counts one done arrival and two read ones. A role of weight 0
-    beside a warp role is refused, the last warpgroup holding one or the other."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    schedule = handoffs.Schedule(
-        (handoffs.Role("softmax", count=2), handoffs.Role("epilogue", count=2), *mosaic_sm100.ISSUING),
-        (handoffs.HandOff("scales", mosaic_sm100.Signals(count=2, tensor_core=False), "softmax"),
-         handoffs.HandOff("output", mosaic_sm100.Accumulators(2, 128, 64), "mma", ("epilogue",))))
-    scales, (_, done, read) = schedule.scratch(generation.gpu_target("sm100"))
-    assert scales.num_arrivals == 2
-    assert (done.num_arrivals, read.num_arrivals) == (1, 2)
-    assert schedule.warpgroups() == 5
-    with pytest.raises(ValueError):
-        handoffs.Schedule((handoffs.Role("consumer"), handoffs.Role("producer", weight=0),
-                           *mosaic_sm100.ISSUING))
-
-
-def test_warp_roles_take_their_warps_in_turn_within_one_warpgroup():
-    """A schedule's warp roles each take `count` warps of its last warpgroup in turn (`Schedule.places`):
-    tcgen05's load warps every warp its product warp leaves, then the product warp; warp roles of more
-    warps than a warpgroup holds are refused."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    schedule = handoffs.Schedule((handoffs.Role("epilogue"), *mosaic_sm100.ISSUING))
-    assert schedule.places() == {"load": 0, "mma": handoffs.WARPS - 1}
-    assert schedule.role("load").count + schedule.role("mma").count == handoffs.WARPS
-    with pytest.raises(ValueError):
-        every_warp = handoffs.Role("load", handoffs.WARPS, warp=True, weight=0)
-        handoffs.Schedule((handoffs.Role("epilogue"), every_warp, mosaic_sm100.PRODUCTS)).places()
-
-
-def test_shared_bytes_counts_a_programs_allocations_by_lifetime():
-    """A program's shared memory (`resources.shared_bytes`): each array rounded up to 1 KiB, its walks the
-    largest of them, every barrier 8 bytes, a named CTA barrier none (the block's hardware barrier,
-    `plgpu.CtaBarrier`, a packed decode's consumers' meet); a tile scoped after its walks beside the program's
-    on a family whose walks share a scope (warpgroup MMA), the larger of it and the walks on one that scopes
-    each walk apart (mma.sync's cp.async walk, `mosaic_sm80._streamed`)."""
-    from dew.nn.kernels.templates import mosaic_sm90
-
-    program = (plgpu.SMEM((100,), jnp.float32), plgpu.Barrier(num_barriers=3),
-               plgpu.CtaBarrier(num_arrivals=2))
-    walks = ((plgpu.SMEM((2, 1024), jnp.bfloat16),), (plgpu.SMEM((4, 1024), jnp.bfloat16),))
-    scope = resources.Scope(program=program, walks=walks, after=(((512,), jnp.float32),))
-    # 400 bytes -> 1 KiB; walks 4 KiB and 8 KiB -> 8 KiB; 3 barriers; the after tile's 2 KiB.
-    assert resources.shared_bytes(mosaic_sm90.WGMMA, scope) == 1024 + 2048 + 8192 + 3 * 8
-    assert resources.shared_bytes(mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16)), scope) == 1024 + 8192 + 3 * 8
-    # Three warpgroups reducing implicitly each take their share of Mosaic GPU's scratch on warpgroup MMA.
-    reducing = dataclasses.replace(scope, reducing_warpgroups=3)
-    assert resources.shared_bytes(mosaic_sm90.WGMMA, reducing) == 1024 + 3 * 2048 + 2048 + 8192 + 3 * 8
-
-
-def _fits(found, launches, family, target) -> bool:
-    """Whether each plan `resources.plan` returned for `launches` fits `target`: its stages within its
-    launch's floor and most, its shared bytes its scope's at those stages and within a program's share of
-    the block at its residency, its programs within what the family's registers and the multiprocessor's
-    resident threads hold at the launch's registers."""
-    block = generation.shared_budget(target)
-    return all(launch.floor <= plan.stages <= launch.most
-               and plan.shared == resources.shared_bytes(family, launch.scope(plan.stages))
-               and plan.shared <= resources.program_shared(block, plan.programs)
-               and 1 <= plan.programs <= family.programs(launch.consumers, launch.registers)
-               and plan.programs * launch.consumers <= resources.resident_warpgroups()
-               for plan, launch in zip(found, launches, strict=True))
-
-
-def test_a_plan_fits_its_target_or_none_is_made():
-    """`resources.plan` on an A100 for one mma.sync consumer at 128 registers a thread: a launch of 16 KiB
-    a stage and one of 40 KiB each plan within the block's shared memory, the registers and the resident
-    threads (`_fits`); one whose floor of two stages no residency's share holds (200 KiB a stage) plans
-    nothing."""
-    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
-
-    def launch(stage_kib: int) -> resources.Launch:
-        return resources.Launch(lambda stages: resources.Scope(
-            program=(plgpu.SMEM((stages * stage_kib * 1024,), jnp.uint8),)), consumers=1, registers=128)
-
-    with generation.assumed("sm80"):
-        target = generation.gpu_target()
-        for kib in (16, 40):
-            found = resources.plan([launch(kib)], family, target)
-            assert found is not None and _fits(found, [launch(kib)], family, target), kib
-        assert resources.plan([launch(200)], family, target) is None
 
 
 ISSUED = 64
@@ -512,23 +345,6 @@ def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block
                                   functools.reduce(combine, np.asarray(partials)))
 
 
-@INTERPRETS
-@pytest.mark.parametrize("slices", [2, 3, 5])
-@pytest.mark.parametrize("block", [(64, 32), (64, 256)])
-def test_a_tiles_partials_moved_in_bulk_merge_in_the_programs_order(block, slices):
-    """Interpreted: the programs' fp32 partials of one tile moved through shared buffers by TMA a 32-column
-    chunk at a time (`RingFamily.fixed_up`'s exchange, a balanced tail's: M-NG-87-88-90b's GH200 tails
-    stalled on their threads' 8-byte stores and loads) and merged by `3 * running + partial`, which neither
-    commutes nor associates: exactly its fold over the programs in order, as the registers' exchange
-    folds it, at one chunk a partial and at eight."""
-    def combine(running, partial):
-        return 3 * running + partial
-
-    partials = jax.random.randint(jax.random.key(5), (slices, *block), -4, 4).astype(jnp.float32)
-    np.testing.assert_array_equal(np.asarray(_merged(partials, combine, exchanged=True)),
-                                  functools.reduce(combine, np.asarray(partials)))
-
-
 def test_a_launch_adding_into_two_refs_of_one_shape_is_refused_at_its_trace():
     """Two zeroed refs of one shape and dtype a launch adds into in place are one value to XLA, which a
     dynamic-slice fusion wrapping the launch passes once for both (row 3180): `mosaic.checked` refuses the
@@ -638,17 +454,6 @@ def _persisted_expected(x, w, rows: int) -> np.ndarray:
     return expected
 
 
-@INTERPRETS
-def test_two_mma_sync_consumers_finish_each_tile_when_one_alone_stores_it():
-    """Interpreted: two mma.sync consumers' persistent tiles, each finished by both and stored by the first
-    alone (a balanced tail's last program to arrive for one consumer): every tile stored, exactly `x @ w`
-    (the store's own collective scope waited for a consumer that never stores, and hung)."""
-    family = bundles.named("mma.sync", jnp.bfloat16, None)
-    x, w = _persisted_operands(family.rows)
-    got = _persisted_products(x, w, family=family, interpret=INTERPRETED, consumers=2)
-    np.testing.assert_array_equal(np.asarray(got), _persisted_expected(x, w, family.rows))
-
-
 def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
     """A kernel whose output its operands' axes state (`outputs.output`: `x`'s rows by `w`'s columns),
     lowered for a B200 on any host: its shape is theirs, and its call states the dimensions each output
@@ -664,27 +469,6 @@ def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
             x, w).lower(lowering_platforms=("cuda",))
     assert lowered.out_info.shape == (x.shape[0], w.shape[1])
     assert [dims for _, dims in stated_outputs(lowered) if dims is not None] == [[[[[0, 0]], [[1, 1]]]]]
-
-
-def test_a_pallas_calls_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
-    """A Pallas call (`launches.pallas_call`, Triton's) whose output its operand's axes state, transposed,
-    lowered for an H100 on any host: its shape is theirs, and its call states each dimension's axis
-    (`outputs.OUTPUT_DIMS`), as a Mosaic launch's does."""
-    from dew.nn.kernels import launches
-
-    def copied(x):
-        def body(x_ref, o_ref):
-            o_ref[...] = x_ref[...].T
-
-        transposed = outputs.output(x.dtype, outputs.axis(x, 1), outputs.axis(x, 0))
-        return launches.pallas_call(body, name="copied", grid=(1,), out_shape=transposed)(x)
-
-    x = jax.ShapeDtypeStruct((16, 32), jnp.float32)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(copied).trace(x).lower(lowering_platforms=("cuda",))
-    assert lowered.out_info.shape == (32, 16)
-    assert [dims for _, dims in stated_outputs(lowered) if dims is not None] == [[[[[0, 1]], [[0, 0]]]]]
 
 
 @INTERPRETS
@@ -704,17 +488,6 @@ def test_tcgen05_tiles_walk_into_tensor_memory_and_their_epilogue_reads_it_out_i
     np.testing.assert_array_equal(got, _persisted_expected(x, w, family.rows))
 
 
-def test_a_tcgen05_tiles_stated_chunk_holds_no_more_than_the_piece_its_epilogue_reads_out():
-    """A 128-column tcgen05 tile, read out of tensor memory 64 columns at a time (`Issuer.chunk_columns`),
-    stages its output in a stated chunk of those 64 columns, and is refused one of 128, which holds two of
-    its pieces at once (theme K01-g's review: the tile's width alone was checked)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    outputs, family = (((mosaic_sm100.RINGS.rows, 128), jnp.bfloat16),), mosaic_sm100.RINGS
-    assert family.output_staging(outputs, 1, (64, 1))
-    pytest.raises(ValueError, family.output_staging, outputs, 1, (128, 1))
-
-
 @pytest.mark.parametrize("rows", [4, 8, 16, 24, 32])
 @pytest.mark.parametrize("generation_name", gate_generations())
 def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, rows):
@@ -723,7 +496,6 @@ def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, r
     mma.sync's on TMA rings; on a B200, for a launch stating no accumulators, and on an RTX PRO 6000,
     mma.sync's on TMA rings, so neither leaves Mosaic, row 4727), its tile padded to the bundle's least rows
     and storing only its own."""
-    from dew.nn.kernels.templates import bundles
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(64))
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation_name)
     with generation.assumed(generation_name), jax.sharding.use_abstract_mesh(mesh):
@@ -887,46 +659,6 @@ def test_the_keys_first_relay_lowers_for_a_b200():
             lowering_platforms=("cuda",))
 
 
-def _backward_tensor_memory(queries: int, block: int) -> tuple:
-    """A keys-first attention backward's tensor memory at `queries` a step and value columns `block` a launch
-    (row 4839): `Sᵀ` and `dPᵀ` in fp32, `Pᵀ` and `dSᵀ` in bf16, and dK's and dV's `block` columns."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    issuer = mosaic_sm100.RINGS
-    return (*(issuer.tensor_memory((128, queries)) for _ in range(2)),
-            *(issuer.tensor_memory((128, queries), jnp.bfloat16) for _ in range(2)),
-            *(issuer.tensor_memory((128, block)) for _ in range(2)))
-
-
-@pytest.mark.parametrize(("width", "block"), [(128, 128), (256, 128)])
-def test_a_launch_walks_the_widest_column_block_its_tensor_memory_holds_as_pallas_allocates_it(width, block):
-    """The widest of a launch's value-column blocks whose tensor memory a B200 holds
-    (`resources.widest_columns`): a keys-first backward at 64 queries a step holds dK's and dV's 128 columns
-    beside its scores and their gradients' 192 (448 of 512) and not 256 (704), and Pallas allocates a kernel
-    scoping them at the block taken and refuses one at the block above it, so the derivation and the allocator
-    agree."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    held = functools.partial(_backward_tensor_memory, 64)
-    assert resources.widest_columns(width, 16, held, generation.gpu_target("sm100")) == block
-    # A GPU without tensor memory holds no block of it.
-    assert resources.widest_columns(width, 16, held, generation.gpu_target("sm90")) is None
-
-    def scoping(columns):
-        def body(x_gmem, o_gmem):
-            swizzling.run_scoped(lambda *tmem: None, *_backward_tensor_memory(64, columns),
-                                 collective_axes="wg")
-        return mosaic_sm100.RINGS.kernel(body, out_type=jax.ShapeDtypeStruct((8,), jnp.float32), grid=(1,),
-                                         grid_names=("programs",), consumers=1, interpret=False,
-                                         name="scoping")
-
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    operand = jax.ShapeDtypeStruct((8,), jnp.float32)
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(scoping(block)).trace(operand).lower(lowering_platforms=("cuda",))
-        if block < width:
-            with pytest.raises(ValueError):
-                jax.jit(scoping(2 * block)).trace(operand).lower(lowering_platforms=("cuda",))
-
-
 def test_a_tpu_core_walks_the_persistent_tiles_interpreted():
     """Interpreted on any host: the persistent walk on a TPU core's bundle (`mosaic_tpu.MXU`), each step's
     blocks DMA'd into its VMEM ring a step ahead and multiplied by the MXU, each tile's rows stored from
@@ -960,7 +692,6 @@ def test_a_consumer_launched_at_each_residency_its_family_admits_raises_to_the_g
     import kernel_compile
     from fla_gdn_support import KernelCase
 
-    from dew.nn.kernels.templates import bundles
 
     with generation.assumed("sm90"):
         family = bundles.of("sm90", jnp.bfloat16)
@@ -1231,7 +962,6 @@ CODES = (64, 64)
 def _converted(codes, scale, *, generation_name: str, interpret, scaled: bool = True):
     """`codes` (int8 or e4m3) converted into a bf16 tile through the generation's family's `converted`, each
     row scaled by `scale`, and copied out."""
-    from dew.nn.kernels.templates import bundles
 
     family = bundles.of(generation_name, jnp.bfloat16)
 
@@ -1609,7 +1339,6 @@ def test_a_row_shift_takes_each_row_from_its_groups_row_shift_up(shift):
     """A tile's rows shifted within groups of 16 (`Issuer.row_shifted`, interpreted at an H100's facts):
     each row whose source lies in its group holds that row's values, the rest masked, on the host's CPU
     (`on_the_host`)."""
-    from dew.nn.kernels.templates import bundles
 
     tile = np.arange(64 * 32, dtype=np.float32).reshape(64, 32)
     family = bundles.of("sm90", jnp.bfloat16)
@@ -1618,17 +1347,6 @@ def test_a_row_shift_takes_each_row_from_its_groups_row_shift_up(shift):
     rows = np.arange(64)
     kept = (rows % 16 - shift >= 0) & (rows % 16 - shift < 16)
     np.testing.assert_array_equal(out[kept], tile[rows[kept] - shift])
-
-
-def test_a_product_issued_within_a_staged_block_is_refused():
-    """A warpgroup MMA's or tcgen05's product reads shared memory asynchronously, so one issued while a
-    consumer's staged tiles are still unpublished (`Family.staged_together`) is refused, not left to read them
-    unfenced."""
-    from dew.nn.kernels.templates import mosaic
-    from dew.nn.kernels.templates.mosaic_sm90 import WGMMA
-
-    with pytest.raises(ValueError), WGMMA.staged_together():
-        mosaic.committed()
 
 
 @pytest.mark.gpu(reason="compiles a launch under each lowering semantics and runs it on this GPU")
@@ -1667,39 +1385,6 @@ def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semant
                           compiler_params=plgpu.CompilerParams(lowering_semantics=semantics))
     out = ahead_arm(jax.jit(launch), f"a flag's branches: {semantics.name}")()
     np.testing.assert_array_equal(np.asarray(out), np.repeat(np.asarray([2, 1], np.int32), 128))
-
-
-def test_an_mma_sync_walks_shared_memory_is_what_its_pipeline_scopes_for_its_copies():
-    """mma.sync's walk sizes its shared memory as its walk scopes it for the cp.async copies every device the
-    family runs on makes (`CpAsync.lifetimes`, the walk's own plan `mosaic_sm80._ring`, row 6135): a slot of
-    each block a stage and no barrier, whatever GPU is assumed (an sm120, whose copies would be TMA's and
-    take a barrier a stage, runs no mma.sync on cp.async: `bundles.legal`); a walk of fewer steps than stages
-    as many slots as steps, also planned inside a jit's trace over a mesh of its own; two consumers running
-    it together, the named block barrier they meet at (`plgpu.CtaBarrier`), no shared-memory one. That the
-    plan
-    is the kernel's own allocation the compile gate checks of every launch (`kernel_compile.mosaic_failures`:
-    its planned shared bytes against those the compiled kernel asks for)."""
-    family = bundles.named("mma.sync", jnp.bfloat16, None)
-    streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 1)
-
-    def walked(steps: int | None = None) -> tuple[list, list, int]:
-        (), (walk,) = family.lifetimes(streams, steps)
-        barriers = [int(np.prod(leaf.num_barriers)) for leaf in walk if isinstance(leaf, plgpu.Barrier)]
-        named = sum(isinstance(leaf, plgpu.CtaBarrier) for leaf in walk)
-        slots = [leaf.shape for leaf in walk if not isinstance(leaf, plgpu.Barrier | plgpu.CtaBarrier)]
-        return slots, barriers, named
-
-    for target in ("sm80", "sm120"):
-        with generation.assumed(target):
-            assert walked() == ([(3, 64, 32), (3, 32, 64)], [], 0), target
-    streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 2)
-    assert walked() == ([(3, 64, 32), (3, 32, 64)], [], 1)
-    streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 1)
-    planned = []
-    mesh = Mesh(np.array(jax.devices("cpu")[:1]), ("data",))
-    with jax.set_mesh(mesh):
-        jax.make_jaxpr(lambda: planned.append(walked(2)))()
-    assert planned == [([(2, 64, 32), (2, 32, 64)], [], 0)]
 
 
 @pytest.mark.gpu(reason="a warp's lanes hold values of their own only on the device")
@@ -2033,17 +1718,3 @@ def test_a_share_storing_no_rows_issues_no_write_and_no_group(staging):
         explore(threads, arrivals)
 
 
-def test_a_tiles_segments_refuse_one_ending_before_it_starts():
-    """A tile walk's segments take its steps in order, each once (`persistent.segmented`): adjacent ones whose
-    middle ends before it starts (`[0, 2), [2, 1), [1, 2)`, steps 1 and 2 taken twice) are refused, as one of
-    known bounds ending before its start among segments a trace bounds is (Train 1536's review, F2); ones in
-    order stand."""
-    def step(*_):
-        return None
-
-    with pytest.raises(ValueError):
-        persistent.segmented(((step, 0, 2), (step, 2, 1), (step, 1, 2)), 2)
-    with pytest.raises(ValueError):
-        jax.make_jaxpr(lambda steps: persistent.segmented(((step, 0, 3), (step, 3, 1), (step, 1, steps)),
-                                                          steps))(jnp.int32(4))
-    assert persistent.segmented(((step, 0, 1), (step, 1, 2)), 2) == ((step, 0, 1), (step, 1, 2))

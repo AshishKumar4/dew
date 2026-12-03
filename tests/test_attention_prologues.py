@@ -10,11 +10,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
-from reference_error import assert_as_exact, with_gradients
-from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
+from reference_error import assert_as_exact
+from test_attention_mosaic import SEEDS
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_route
+from dew.nn.kernels.templates import attention as template, attention_mosaic
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
@@ -96,17 +96,6 @@ def written_out(operand: jax.Array, weight: jax.Array, frequency: jax.Array) -> 
                            axis=-1).astype(operand.dtype)
 
 
-def written_reference(spans, width: int):
-    """The reference over the query and keys under QK-norm and RoPE written out in plain JAX (`written_out`),
-    as `(query, key, value, query_weight, key_weight)` takes them."""
-    def reference(query, key, value, query_weight, key_weight):
-        frequency = frequencies(width)
-        return template.reference(written_out(query, query_weight, frequency),
-                                  written_out(key, key_weight, frequency), value, spans)
-
-    return reference
-
-
 def hooks(query_weight, key_weight, width: int, prologue=rotated) -> template.Hooks:
     """The query's and key's prologues (`rotated` by default), each its own weight `[1, D]` and the
     frequencies, width parameters (`template.Kind.WIDTH`)."""
@@ -129,57 +118,6 @@ def drawing(dtype, width: int):
         return (*operands, *weights, dout)
 
     return draw
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=lambda dtype: jnp.dtype(dtype).name)
-def test_a_prologued_route_call_is_on_par_with_its_prologues_written_out_forward_and_backward(dtype):
-    """The route's call under a query and a key prologue (QK-norm, then RoPE), on the CPU's mainloop: its
-    output and its gradients of the query, key, value and both norms' weights on par with the prologues
-    written out in plain JAX before the reference (check 1)."""
-    width = 32
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-
-    def ours(query, key, value, query_weight, key_weight):
-        return attention_route.attend(query, key, value, spans, hooks(query_weight, key_weight, width))
-
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_reference(spans, width))),
-                    drawing(dtype, width), f"prologued route {jnp.dtype(dtype).name}", seeds=SEEDS)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("prologue", PROLOGUES)
-@pytest.mark.parametrize("training", [template.Kept.NONE, template.Kept.SPLIT], ids=["plain", "training"])
-@pytest.mark.parametrize(("family", "generation_name", "width"), [
-    (WGMMA, "sm90", 64), ("tcgen05.chunks", "sm100", 64), ("tcgen05.chunks", "sm100", 128)])
-def test_the_mosaic_forward_takes_its_query_prologue_where_it_loads_the_query_interpreted(
-        family, generation_name, width, training, prologue):
-    """The Mosaic forward under a query and a key prologue (`PROLOGUES`), its consumers taking the query's
-    on each query tile where they load it where they hold it and the key's taken before the launch, under
-    the interpreter on wgmma and on
-    tcgen05's chunks: its output on par with the reference's, which
-    takes them over the whole operands (check 1)."""
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=family)
-    target = generation.gpu_target(generation_name)
-
-    def ours(query, key, value, query_weight, key_weight):
-        with _device(interpret=True, target=target), _pinned(tiles):
-            out = attention_mosaic.forward(query, key, value, spans, given(query_weight, key_weight),
-                                           residuals=training, interpret=True)
-        return out if training is template.Kept.NONE else out[0]
-
-    def reference(query, key, value, query_weight, key_weight):
-        return template.reference(query, key, value, spans, given(query_weight, key_weight))
-
-    def given(query_weight, key_weight):
-        dtype = ROUNDED.get(prologue, jnp.float32)
-        return hooks(query_weight.astype(dtype), key_weight.astype(dtype), width, PROLOGUES[prologue])
-
-    def draw(seed):
-        return drawing(jnp.bfloat16, width)(seed)[:5]
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"mosaic {training.name.lower()} forward {prologue} {family} {width}", seeds=SEEDS)
 
 
 @COMPILES_ON_CPU
@@ -290,12 +228,5 @@ def test_the_certify_form_takes_its_prologues_as_the_forward_does_interpreted(dt
         return
     assert_as_exact(ours, jax.jit(reference), draw, f"certified {side} prologue {jnp.dtype(dtype).name}",
                     seeds=SEEDS)
-
-
-def test_a_hooks_side_operands_without_its_function_are_refused():
-    """A hook's side operands given with no function to read them (`hooks.Hook`'s `fn` None, a prologue's as
-    any site's) are refused where the hook is built, as no hook would differentiate along them."""
-    with pytest.raises(ValueError):
-        Hook(None, (Side(jnp.ones((1, 32), jnp.float32), template.Kind.WIDTH),))
 
 

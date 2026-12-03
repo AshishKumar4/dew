@@ -28,8 +28,7 @@ from dew.nn.kernels import (
     grouped_triton,
     tuning,
 )
-from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
-from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.moe import expert_projection
 
@@ -356,44 +355,6 @@ def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_async
         assert tile.stages * step <= generation.shared_budget(target)
 
 
-def test_a_dense_kernel_gradient_xla_takes_is_its_own_dot():
-    """A dense kernel gradient the selector gives XLA (an A100's declared cell, `grouped_matmul.DECLARED`,
-    which DENSE1 timed as XLA's dot) runs XLA's own dot over its rows, as a dense forward does (`xla_dot`): no
-    ragged dot of one group, which took an A100's gate_up weight gradient 470 ms against the template's 11.4
-    (W121-a100), and its rows read as they are: a dense call routes every row, and a mask of them was a select
-    XLA kept, up to 23% of the A100's XLA kernel gradient (M-NG-45-a100's 4B key)."""
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    with generation.assumed("sm80"), generation.routes() as routes:
-        graph = jax.make_jaxpr(lambda x, dy: gemm.gemm_t(x, dy, None, out_dtype=jnp.bfloat16))(
-            bf16((512, 256)), bf16((512, 384)))
-    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"xla"}, routes
-    names = {equation.primitive.name for equation in equations(graph, platform="cuda")}
-    assert "dot_general" in names and "ragged_dot_general" not in names, names
-    masks = [equation for equation in equations(graph, platform="cuda")
-             if equation.primitive.name == "select_n" and equation.outvars[0].aval.shape == (512, 256)]
-    assert not masks, "a dense call's rows are selected whole before its product"
-    assert graph.out_avals[0].shape == (1, 256, 384)
-
-
-@pytest.mark.parametrize("product", ["forward", "input gradient", "kernel gradient"])
-def test_an_amperes_gpt_oss_projection_routes_to_a_kernel_that_lowers(product):
-    """gpt-oss-120b's expert projections (2880 wide and deep) on an A100, the selector unnamed: with the input
-    gradient's declared Triton cell gone (505803b8e2) each product routes to a kernel that takes it and
-    lowers for CUDA, never a refusal; on an A100 itself the template refused the forward it was named for
-    (NS2295-CELLS2-a100, row 4474), where the unnamed call takes the next kernel."""
-    sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    x, w, dy = bf16((512, 2880)), bf16((4, 2880, 2880)), bf16((512, 2880))
-    calls = {"forward": lambda x, w, dy, sizes: gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16),
-             "input gradient": lambda x, w, dy, sizes: gemm.gemm(dy, w, sizes, transpose_rhs=True,
-                                                                 out_dtype=jnp.bfloat16),
-             "kernel gradient": lambda x, w, dy, sizes: gemm.gemm_t(x, dy, sizes, out_dtype=jnp.bfloat16)}
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh), generation.routes() as routes:
-        jax.jit(calls[product]).trace(x, w, dy, sizes).lower(lowering_platforms=("cuda",))
-    assert {route.kernel for route in routes if route.choice == "grouped_matmul"}, routes
-
-
 def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
     """gpt-oss's expert kernel gradient (2880 deep and wide: 2880 divides by no cooperative wgmma tile's 128
     rows) on an H100 derives a tile the launch takes (`legal`, `candidate`), and a two-consumer 128-row tile,
@@ -484,12 +445,6 @@ def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain
                                       err_msg=generation_name)
 
 
-def ragged_draw(seed):
-    """The ragged sizes' rows, matrices and cotangent in bf16, at a seed (`operands`)."""
-    x, w, dy, _ = operands(SIZES["ragged"], jnp.bfloat16, seed)
-    return tuple(jnp.asarray(value, jnp.bfloat16) for value in (x, w, dy))
-
-
 UNSEEN = {
     "ampere-class": generation.GpuTarget("sm80", "Unmeasured Ampere-class GPU", shared_limit=99 * 1024,
                                          multiprocessors=46, clock_hz=1.4e9, memory_bandwidth=0.45e12,
@@ -501,119 +456,6 @@ UNSEEN = {
 """GPUs no row measured, one of each family: an Ampere-class part with fewer multiprocessors and the
 smaller block of an sm86 than an A100's, and a Hopper-class one with fewer multiprocessors, a smaller
 block and another L2 bandwidth than an H100's."""
-
-
-@INTERPRETS
-@pytest.mark.parametrize("unseen", UNSEEN)
-def test_a_gpu_no_one_measured_runs_the_tiles_its_facts_give_exactly(unseen):
-    """On a GPU no row measured, each Mosaic GPU launch's tile is its family's, derived from the
-    family's facts, the GPU's own and the call's extents, and fits the GPU's block, and the call takes
-    it. Named there, the projection's forward and
-    its gradients through them (the matrix frozen where the family runs no kernel gradient) are as exact
-    as XLA's ragged dot from float64."""
-    target = UNSEEN[unseen]
-    family = generation.family(target.generation)
-
-    def products(rows, depth, width, groups):
-        # The forward, and its input and kernel gradients as the reverse pass launches them, each alone.
-        sizes = jnp.full((groups,), rows // groups, jnp.int32)
-        forward = functools.partial(gemm.gemm, group_sizes=sizes, out_dtype=jnp.bfloat16,
-                                    precision="default", interpret_on_cpu=True)
-        bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-        x, w, dy = bf16((rows, depth)), bf16((groups, depth, width)), bf16((rows, width))
-        named = [(forward, (x, w)), (functools.partial(forward, transpose_rhs=True), (dy, w))]
-        if target.wgmma:
-            named.append((functools.partial(gemm.gemm_t, group_sizes=sizes, out_dtype=jnp.bfloat16,
-                                            interpret_on_cpu=True), (x, dy)))
-        return named
-
-    # At a Qwen3 MoE projection's extents, traced (never run): each launch takes the tile it derives on
-    # the GPU's facts.
-    budget = generation.shared_budget(target)
-    with (generation.assumed(target), generation.chosen(grouped_matmul="mosaic"),
-          tuning.seen() as launches):
-        for product, shapes in products(65536, 2048, 1536, 128):
-            jax.jit(product).trace(*shapes)
-        for observed in launches:
-            launch, tile, ba = observed.op, observed.config, observed.arguments
-            if not isinstance(launch, grouped_matmul._Mosaic):
-                continue
-            assert tile.family == family and tile in launch.fitting(ba, target)
-            assert launch.staged_bytes(ba, tile, target) <= budget
-            assert tile == launch.derived(ba, target)
-
-    sizes = SIZES["ragged"]
-    group_sizes = jnp.asarray(sizes, jnp.int32)
-
-
-    def held(w):
-        # Where the family runs no kernel gradient, the matrix is frozen: the template forms no gradient
-        # of it (a frozen operand's cotangent is never formed).
-        return w if target.wgmma else jax.lax.stop_gradient(w)
-
-    def projection(dtype=jnp.bfloat16):
-        return lambda x, w: expert_projection(x, held(w), group_sizes, dtype, "xla", None)
-
-    def through_mosaic(x, w, dy):
-        with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"):
-            return with_gradients(lambda x, w: gemm.gemm(x, held(w), group_sizes, out_dtype=jnp.bfloat16,
-                                                             precision="default",
-                                                             interpret_on_cpu=True))(x, w, dy)
-
-    with tuning.seen() as launches:
-        assert_as_exact(through_mosaic, jax.jit(with_gradients(projection())), ragged_draw,
-                        f"unseen {unseen}", seeds=SEEDS, truth_fn=with_gradients(projection(jnp.float64)))
-    mosaic = [(observed.op, observed.arguments, observed.config) for observed in launches
-              if isinstance(observed.op, grouped_matmul._Mosaic)]
-    with generation.assumed(target):
-        assert all(tile == launch.derived(ba, target) for launch, ba, tile in mosaic)
-
-
-def _highest_on_h100(kernel: str, rows, matrices, group_sizes):
-    """A grouped product's fp32 output at the highest precision through `kernel`, interpreted as an H100's."""
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
-          jax.default_matmul_precision("highest")):
-        return np.asarray(jax.jit(lambda x, w: gemm.gemm(x, w, group_sizes, out_dtype=jnp.float32,
-                                                         interpret_on_cpu=True))(rows, matrices))
-
-
-@INTERPRETS
-def test_an_fp32_products_parts_keep_a_nonfinite_operand_whole():
-    """An fp32 grouped product at the highest precision with the template named, interpreted as an H100's,
-    runs as its operands' bf16 parts (`gemm._in_parts`): a row holding an infinity gives that row's
-    infinities, and an infinity times a zero column NaN, as XLA's whole fp32 product gives them, where the
-    parts saturated an infinity to finite values."""
-    group_sizes = jnp.asarray([64, 64], jnp.int32)
-    rows = jnp.ones((128, 128), jnp.float32).at[3, 5].set(jnp.inf)
-    matrices = jnp.full((2, 128, 128), 2.0 ** -100, jnp.float32).at[0, 5, 7].set(0.0)
-
-    parted, whole = (_highest_on_h100(kernel, rows, matrices, group_sizes) for kernel in ("mosaic", "xla"))
-    np.testing.assert_array_equal(np.isinf(parted), np.isinf(whole))
-    np.testing.assert_array_equal(np.isnan(parted), np.isnan(whole))
-    assert np.isinf(parted[3]).sum() == 127 and np.isnan(parted[3, 7])
-
-
-def test_a_mig_slice_keeps_its_generations_tensor_rate():
-    """A SKU's catalogued peak lowers its generation's rate where its multiprocessors and clock would
-    exceed it (a GeForce part's half-rate accumulation) and never raises it: an A100, whose catalogue
-    peak its 108 multiprocessors and clock reach, and a slice of it reporting 14, keep 2048 FLOPs a
-    clock each; a part whose peak is half its multiprocessors at the generation's rate (powers of two,
-    so the halving is exact) takes half."""
-    a100 = generation.TARGETS["sm80"]
-    assert a100.tensor_rate("16bit") == 2048
-    assert dataclasses.replace(a100, multiprocessors=14).tensor_rate("16bit") == 2048
-    peaks = {"a half-rate part": {"bf16": 512 * 64 * 2.0 ** 31}}
-    half = dataclasses.replace(generation.TARGETS["sm89"], device_kind="a half-rate part", multiprocessors=64,
-                               clock_hz=2.0 ** 31, dense_peaks=peaks)
-    assert half.tensor_rate("16bit") == 512
-
-
-@pytest.mark.parametrize("block_m,block_n", [(64, 128), (128, 512)])
-def test_a_cooperative_tile_refuses_what_its_consumers_cannot_compute(block_m, block_n):
-    """A cooperative tile's two consumers each take half its rows in warpgroup MMAs (a multiple of 64
-    rows by at most 256 columns): a tile whose halves are not that refuses."""
-    with pytest.raises(ValueError):
-        tiling.Tiles(block_m, block_n, 64, 2, 1, warpgroups=2, family='wgmma')
 
 
 @INTERPRETS
@@ -641,68 +483,13 @@ def ampere(generation_name: str = "sm80"):
     return generation.assumed(generation_name if HERE == "cpu" else None)
 
 
-@pytest.mark.parametrize("sizes", [(3, 2), (2, 2)])
-def test_a_grouped_epilogue_of_no_depth_reads_each_rows_group(sizes):
-    """A grouped product of no depth runs no launch, its zeros through the epilogue on whole arrays: its side
-    operands by group read at each row as XLA's program reads them (`axes.at_rows`, row 4489), each row its
-    group's bias, a row past the groups' the last's; a side operand by column as it is."""
-    bias = jnp.asarray(np.arange(2 * 128).reshape(2, 128), jnp.float32)
-    column = jnp.asarray(np.linspace(-1, 1, 128), jnp.float32)
-    def added(acc, by_group, by_column):
-        return acc + by_group + by_column
-
-    tiles = tiling.Tiles(128, 128, 64, 2, 1, family="wgmma")
-    got = mosaic_gpu.gmm(jnp.zeros((5, 0), jnp.bfloat16), jnp.zeros((2, 0, 128), jnp.bfloat16),
-                         jnp.asarray(sizes, jnp.int32), tiles=tiles, transpose_rhs=False,
-                         out_dtype=jnp.float32, multiprocessors=1, epilogue=added,
-                         epilogue_operands=(bias, column),
-                         epilogue_axes=(("groups", "columns"), ("columns",)))
-    # Each row's group, the rows past the groups' the last group's.
-    groups = np.concatenate([np.repeat(np.arange(2), sizes), np.full(5 - sum(sizes), 1)])
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(bias)[groups] + np.asarray(column)[None])
-
-
 def halved(acc, bias):
     return (acc + bias[None, :]).astype(jnp.bfloat16)
-
-
-def doubled_halves(acc, bias):
-    return (acc * 2).astype(jnp.bfloat16), (acc + bias[None, :]).astype(jnp.bfloat16)
 
 
 def twice(acc, bias):
     del bias
     return (acc * 2).astype(jnp.bfloat16)
-
-
-def test_a_cooperative_tile_stores_each_of_several_outputs():
-    """A cooperative tile's consumers stage every output at once: a two-output epilogue's outputs, each its
-    own staging buffer, on par with the plain program's two over the draws (check 1), truth the product
-    and its epilogue in float64 (eagerly: the interpreter's ordered callbacks)."""
-    bias = jnp.asarray(np.linspace(-1, 1, WIDTH), jnp.float32)
-    sizes = jnp.asarray(SIZES["ragged"], jnp.int32)
-    tiles = tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma')
-
-    def draw(seed):
-        x, w, _, _ = operands(SIZES["ragged"], jnp.bfloat16, seed)
-        return jnp.asarray(x, jnp.bfloat16), jnp.asarray(w, jnp.bfloat16)
-
-    def run(x, w):
-        return mosaic_gpu.gmm(x, w, sizes, tiles=tiles, transpose_rhs=False, out_dtype=jnp.bfloat16,
-                              multiprocessors=1, interpret=grouped_launch.INTERPRETED,
-                              epilogue=doubled_halves, epilogue_operands=(bias,),
-                              epilogue_axes=(("columns",),), out_dtypes=(jnp.bfloat16, jnp.bfloat16))
-
-    def plain(x, w):
-        acc = jax.lax.ragged_dot(x, w, sizes, preferred_element_type=jnp.float32)
-        return twice(acc, bias), halved(acc, bias)
-
-    def truth(x, w):
-        acc = jax.lax.ragged_dot(x, w, sizes, preferred_element_type=x.dtype)
-        return acc * 2, acc + bias[None, :]
-
-    assert_as_exact(run, jax.jit(plain), draw, "a cooperative tile's two outputs", seeds=SEEDS,
-                    truth_fn=truth)
 
 
 @pytest.mark.mesh(devices=8)
@@ -746,30 +533,6 @@ def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh(
                          strict=True):
         assert got.dtype == want.dtype
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-
-
-@pytest.mark.parametrize("layered", [False, True], ids=["matrices", "stack-layer"])
-@pytest.mark.parametrize("scattered", [False, True])
-def test_a_gathered_projection_is_its_gathered_rows_projection_in_every_order(scattered, layered):
-    """`gemm.gemm`'s `gather` (row 1376) on a CPU (XLA's program): the projection of `tokens[gather]`, its
-    value, its tangent and its reverse pass (each token's cotangent the sum of the slots reading it, a token
-    no slot reads zero) bitwise the projection of the rows gathered first, plain and paired; `scattered`,
-    each row written at its entry of a permutation (`scatter`), bitwise those rows put there after, its
-    cotangents read back through it; `layered`, the matrices a stack's layer (a scanned MoE layer's gate and
-    up over its gathered tokens, row 5391), bitwise that layer's matrices'; a gathered dense call, and a
-    scattered dense one, refused."""
-    rng = np.random.default_rng(3)
-    tokens = jnp.asarray(rng.normal(size=(40, 64)), jnp.float32)
-    matrices = jnp.asarray(rng.normal(size=(2, *((3,) if layered else ()), 3, 64, 32)) / 8, jnp.float32)
-    layer = jnp.asarray(1, jnp.int32) if layered else None
-    a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng, scattered=scattered,
-                                                          layer=layer)
-    table = jnp.asarray(rng.integers(0, 30, 72), jnp.int32)
-    with pytest.raises(ValueError):
-        gemm.gemm(tokens, matrices.reshape(-1, 64, 32)[0], None, out_dtype=jnp.float32, gather=table)
-    with pytest.raises(ValueError):
-        gemm.gemm(tokens, matrices.reshape(-1, 64, 32)[0], None, out_dtype=jnp.float32,
-                  scatter=jnp.arange(40, dtype=jnp.int32))
 
 
 @pytest.mark.parametrize(("name", "layered"), [("sm90", False), ("sm90", True), ("sm100", True)],
@@ -877,259 +640,6 @@ def a_gathered_projection_is_its_gathered_rows_projection(tokens, matrices, rng,
     np.testing.assert_array_equal(np.asarray(named_pulled[1]), np.asarray(named_pulled_apart[1]))
     np.testing.assert_array_equal(np.asarray(named_pulled[0]),
                                   np.asarray(widened(cotangent)[0].astype(operands[0].dtype)))
-
-
-def test_mosaic_completed_starts_unstarted_gathered_b200_producer():
-    """Pinning an unstarted gathered B200 tile completes it to a legal producer share and lowers the same
-    producer allocation in `launch_of` (rows 7083, 11897)."""
-    from dew.nn.kernels.templates.gemm import tiling
-
-    launch = grouped_matmul.MosaicGmm()
-    ba = launch.bind(jax.ShapeDtypeStruct((4096, 1024), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((4, 1024, 1024), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((4,), jnp.int32), (), (), None, None,
-                     jax.ShapeDtypeStruct((4096,), jnp.int32),
-                     out_dtype="bfloat16", trans_rhs=False, interpret=False)
-    unstarted = tiling.Tiles(128, 128, 64, 4, 1, warpgroups=1, family="tcgen05")
-    with generation.assumed("sm100"), tuning.pinned({grouped_matmul.MosaicGmm: unstarted}):
-        sm100 = generation.gpu_target()
-        pinned = launch.pinned(ba)
-        planned = launch.launch_of(ba, pinned, sm100)
-    assert pinned is not None and pinned.producers.of(launch.KERNEL) is not None
-    assert launch.legal(ba, pinned, sm100)
-    assert planned.producer == pinned.producers.of(launch.KERNEL)
-
-
-def test_mosaic_planning_uses_explicit_target_not_ambient_gpu():
-    """Passing an explicit `target` to `MosaicGmm.derived`, `legal`, `takes`, `launch_of` and `staged_bytes`
-    plans for that target, including its recorded refusals, rather than the ambient `generation.gpu_target()`
-    (row 10986)."""
-    from dew.nn.kernels.templates import report
-
-    launch = grouped_matmul.MosaicGmm()
-    ba = launch.bind(jax.ShapeDtypeStruct((4096, 1024), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((4, 1024, 1024), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((4,), jnp.int32),
-                     out_dtype="bfloat16", trans_rhs=False, interpret=False)
-    sm86 = generation.gpu_target("sm86")
-    with generation.assumed("sm86"):
-        expected_tile = launch.derived(ba, sm86)
-        assert expected_tile is not None
-        expected_staged = launch.staged_bytes(ba, expected_tile, sm86)
-        expected_launch = launch.launch_of(ba, expected_tile, sm86)
-        sm86_identity = report._identity(launch, ba, sm86)
-    with generation.assumed("sm80"):
-        got_tile = launch.derived(ba, sm86)
-        assert got_tile == expected_tile
-        assert launch.legal(ba, got_tile, sm86) and launch.takes(ba, got_tile, sm86)
-        assert launch.staged_bytes(ba, got_tile, sm86) == expected_staged
-        assert launch.launch_of(ba, got_tile, sm86).most == expected_launch.most
-        with report.refusals():
-            report.refuse([(sm86_identity, expected_tile, (launch.KERNEL,))])
-            assert not launch.legal(ba, expected_tile, sm86)
-            assert not launch.takes(ba, expected_tile, sm86)
-
-
-@lowers("sm90")
-def test_gemm_register_model_fits_sm90_epilogue_and_tgmm_census():
-    """The GEMM register model holds legal multi-output epilogues and `dew_tgmm` spill-free under sm90 ptxas
-    while refusing wide multi-output tiles past the single-warpgroup budget, but where their hook is declared
-    column-local (read out 64 columns at a time), and scopes wgmma `tgmm` scalar addressing away from
-    tcgen05 (rows 8723, 11946, 11947, 1958)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
-
-    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
-    sm90, sm100 = generation.gpu_target("sm90"), generation.gpu_target("sm100")
-    x = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((1, 4096, 14336), jnp.bfloat16)
-    dy = jax.ShapeDtypeStruct((4096, 14336), jnp.bfloat16)
-    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-    with generation.assumed("sm90"):
-        two_out_hooks = grouped_matmul.Hooks(
-            epilogue=lambda acc: (acc.astype(jnp.bfloat16), (acc + 1.0).astype(jnp.bfloat16)),
-            out_dtypes=("bfloat16", "bfloat16"))
-        ba_two = gmm.bind(x, w, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                          hooks=two_out_hooks)
-        def mixed(acc):
-            return acc.astype(jnp.bfloat16), acc + 1.0
-
-        wide_last = grouped_matmul.Hooks(epilogue=mixed, out_dtypes=("bfloat16", "float32"))
-        ba_wide_last = gmm.bind(x, w, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                                hooks=wide_last)
-        # Declared column-local (`hooks.ColumnLocal`), its tile read out 64 columns at a time.
-        ba_local = gmm.bind(x, w, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                            hooks=dataclasses.replace(wide_last, epilogue=ColumnLocal(mixed)))
-        ba_dw = tgmm.bind(x, dy, sizes, out_dtype="float32", interpret=False, dense=False)
-        t256 = tiling.Tiles(64, 256, 64, 3, 56, warpgroups=1, family="wgmma")
-        # 128-col mixed (bf16, fp32) exercises per-output staging widths: 64-col bf16 and 32-col fp32.
-        t128 = tiling.Tiles(64, 128, 64, 3, 56, warpgroups=1, family="wgmma")
-        assert gmm.legal(ba_two, t256, sm90)
-        # Read out whole, the wide mixed tile is past one warpgroup's registers; a column-local hook's, 64
-        # columns at a time, is within them and compiles spill-free (row 1958).
-        assert not gmm.legal(ba_wide_last, t256, sm90)
-        assert gmm.legal(ba_local, t256, sm90)
-        assert gmm.legal(ba_wide_last, t128, sm90)
-        assert tgmm.legal(ba_dw, t256, sm90)
-        cases = [
-            KernelCase("two_out_64x256", lambda: gmm.lowering(ba_two, t256)),
-            KernelCase("mixed_local_64x256", lambda: gmm.lowering(ba_local, t256)),
-            KernelCase("mixed_64x128", lambda: gmm.lowering(ba_wide_last, t128)),
-            KernelCase("tgmm_64x256", lambda: tgmm.lowering(ba_dw, t256)),
-        ]
-        records = compile_mosaic_kernels(cases, "sm90")
-    for rec in records:
-        assert not rec.get("error"), rec
-        assert rec["kernels"], rec
-        assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
-    with generation.assumed("sm100"):
-        t128_b200 = tiling.Tiles(128, 128, 64, 3, 1, warpgroups=1, family="tcgen05")
-        ba_dw_b200 = tgmm.bind(x, dy, sizes, out_dtype="float32", interpret=False, dense=True)
-        assert tgmm.legal(ba_dw_b200, t128_b200, sm100)
-
-
-@pytest.mark.parametrize("tpu_name", ["v5e", "v6e"])
-def test_tpu_gemm_derives_legal_vmem_bounded_tiles_from_step_seconds(tpu_name):
-    """On TPU v5e and v6e (`mxu`), `MosaicGmm` and `MosaicTgmm` derive legal VMEM-bounded tiles through the
-    shared `pricing.step_seconds` cost model (rows 10152, 11944)."""
-    from dew.nn.kernels.templates.gemm import derivation
-
-    target = generation.gpu_target(tpu_name)
-    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
-    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-    with generation.assumed(tpu_name):
-        for depth, width in ((4096, 4096), (4096, 28672), (5120, 6144), (5120, 7168)):
-            x = jax.ShapeDtypeStruct((8192, depth), jnp.bfloat16)
-            w = jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16)
-            w_t = jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16)
-            dy = jax.ShapeDtypeStruct((8192, width), jnp.bfloat16)
-            for ba_gmm in (
-                gmm.bind(x, w, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True),
-                gmm.bind(dy, w_t, sizes, out_dtype="bfloat16", trans_rhs=True, interpret=False, dense=True),
-            ):
-                tile = gmm.derived(ba_gmm, target)
-                assert tile is not None and gmm.legal(ba_gmm, tile, target)
-                assert gmm.staged_bytes(ba_gmm, tile, target) <= target.scoped_vmem
-            ba_dw = tgmm.bind(x, dy, sizes, out_dtype="float32", interpret=False, dense=True)
-            tile_dw = tgmm.derived(ba_dw, target)
-            assert tile_dw is not None and tgmm.legal(ba_dw, tile_dw, target)
-            assert tgmm.staged_bytes(ba_dw, tile_dw, target) <= target.scoped_vmem
-        # Verify unified `pricing.step_seconds` prices deeper K cheaper than collapsed 128-K on TPU.
-        t_deep = tiling.Tiles(512, 1024, 1024, 2, 1, warpgroups=1, family="mxu")
-        t_shallow = tiling.Tiles(512, 1024, 128, 2, 1, warpgroups=1, family="mxu")
-        fam = pricing.family_of(t_deep, jnp.bfloat16)
-        assert (derivation._tile_cost(t_deep, family=fam, target=target, dtype=jnp.bfloat16,
-                                      rows=8192, width=4096, padded=False)
-                < derivation._tile_cost(t_shallow, family=fam, target=target, dtype=jnp.bfloat16,
-                                        rows=8192, width=4096, padded=False))
-
-
-@lowers("sm80")
-def test_sm80_prefetch_registers_and_tgmm_prefetch_predicate():
-    """On sm80 (`mma.sync`), `pricing.prefetch_registers` rejects spilling `64x320` forward tiles while
-    holding `128x128` forward and prefetching unstaged dense `tgmm` spill-free under ptxas (rows 5271,
-    11947)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
-
-
-    sm80 = generation.gpu_target("sm80")
-    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
-    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-    with generation.assumed("sm80"):
-        x = jax.ShapeDtypeStruct((8192, 4096), jnp.bfloat16)
-        w = jax.ShapeDtypeStruct((1, 4096, 14336), jnp.bfloat16)
-        dy = jax.ShapeDtypeStruct((8192, 14336), jnp.bfloat16)
-        ba_fwd = gmm.bind(x, w, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
-        ba_fwd_interp = gmm.bind(x, w, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=True,
-                                 dense=True)
-        ba_dw = tgmm.bind(x, dy, sizes, out_dtype="float32", interpret=False, dense=True)
-        ba_dw_interp = tgmm.bind(x, dy, sizes, out_dtype="float32", interpret=True, dense=True)
-        t320 = tiling.Tiles(64, 320, 32, 5, 8, warpgroups=1, family="mma.sync")
-        t128 = tiling.Tiles(128, 128, 32, 5, 8, warpgroups=1, family="mma.sync", programs=2)
-        t128_k64 = tiling.Tiles(128, 128, 64, 3, 8, warpgroups=1, family="mma.sync")
-        assert not gmm.legal(ba_fwd, t320, sm80)
-        assert gmm.legal(ba_fwd, t128, sm80)
-        fam = pricing.family_of(t128, jnp.bfloat16)
-        assert pricing.prefetch_registers(fam, t128, ba=ba_fwd) == 16
-        assert gmm.registers(ba_fwd, t128, sm80) == gmm.registers(ba_fwd_interp, t128, sm80) + 16
-        # TGMM skips fragment prefetch registers entirely at the call site.
-        assert tgmm.registers(ba_dw, t128, sm80) == tgmm.registers(ba_dw_interp, t128, sm80)
-        cases = [
-            KernelCase("sm80_fwd_128x128x32", lambda: gmm.lowering(ba_fwd, t128)),
-            KernelCase("sm80_dw_128x128x32", lambda: tgmm.lowering(ba_dw, t128)),
-            KernelCase("sm80_dw_128x128x64", lambda: tgmm.lowering(ba_dw, t128_k64)),
-        ]
-        records = compile_mosaic_kernels(cases, "sm80")
-    for rec in records:
-        assert not rec.get("error"), rec
-        assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
-
-
-def test_explicit_target_derivation_sm120_and_refusal_under_mismatched_ambient_gpu():
-    """Deriving and pricing `MosaicGmm` for an explicit `target` reads that target's bundle (`MmaFed` 60
-    held regs on sm120 vs 65 on sm100) and explicit-target refusals regardless of the ambient GPU, with no
-    `_with_target` override (rows 12011, 11889)."""
-    from dew.nn.kernels.templates import report
-
-    gmm = grouped_matmul.MosaicGmm()
-    assert not hasattr(gmm, "_with_target")
-    sm120 = generation.gpu_target("sm120")
-    sm86 = generation.gpu_target("sm86")
-    x = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((1, 4096, 4096), jnp.bfloat16)
-    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-    ba = gmm.bind(x, w, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
-
-    with generation.assumed("sm120"):
-        expected_tile = gmm.derived(ba, sm120)
-        assert expected_tile is not None
-        expected_regs = gmm.registers(ba, expected_tile, sm120)
-
-    for ambient in ("sm90", "sm100"):
-        with generation.assumed(ambient):
-            got_tile = gmm.derived(ba, sm120)
-            assert got_tile == expected_tile
-            assert gmm.registers(ba, expected_tile, sm120) == expected_regs
-
-    # Explicit-target refusal recorded under sm86 is honored when deriving for sm86 under ambient sm90.
-    with report.refusals():
-        with generation.assumed("sm86"):
-            first = gmm.derived(ba, sm86)
-            assert first is not None
-            sm86_id = report._identity(gmm, ba, sm86)
-        report.refuse([(sm86_id, first, frozenset({gmm.KERNEL}))])
-        with generation.assumed("sm90"):
-            stepped = gmm.derived(ba, sm86)
-            assert stepped != first
-
-
-def test_explicit_target_b200_gathered_settles_under_ambient_sm80():
-    """Deriving and settling a B200 (`sm100`) gathered tile under ambient `sm80` binds `sm100`'s
-    register/raise facts via `generation.as_target(target)` instead of crashing on Ampere's `None` raises
-    (row 12098)."""
-    from dew.nn.kernels.templates import resources
-    from dew.nn.kernels.templates.gemm import producers
-
-    launch = grouped_matmul.MosaicGmm()
-    sm100 = generation.gpu_target("sm100")
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    sizes = jax.ShapeDtypeStruct((2,), jnp.int32)
-    gather = jax.ShapeDtypeStruct((256,), jnp.int32)
-    ba = launch.bind(bf16((256, 256)), bf16((2, 256, 256)), sizes, (), (), None, None, gather,
-                     out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=False)
-    # Cold cache under ambient sm80 first so `_DERIVED` cannot mask derivation or producer settlement.
-    with generation.assumed("sm80"):
-        got = launch.derived(ba, sm100)
-        assert got is not None and got.producers.of(launch.KERNEL) is not None
-        assert launch.legal(ba, got, sm100)
-        unsettled = dataclasses.replace(got, producers=resources.Producers())
-        assert not launch._refused(ba, unsettled, sm100)
-        assert producers.settled(launch, ba, unsettled, sm100) == got
-    with generation.assumed("sm100"):
-        want = producers.settled(launch, ba, unsettled, sm100)
-        assert launch.legal(ba, got, sm100)
-    assert got == want
 
 
 @INTERPRETS

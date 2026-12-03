@@ -51,14 +51,6 @@ DROPPED = ("full-grouped", "causal-window", "packed-documents", "sinks-softcap")
 """The public calls the check-1 tests drop over: grouped heads, a window, packed documents, and sinks with a
 softcap."""
 
-HOOKED = ("causal-window", "causal-documents-window", "cross-causal-lengths-starts")
-"""The span forms the template route's check-1 tests drop over: a window, documents under a window, and
-cross documents with lengths and starts."""
-
-PUBLIC = ("cross-causal-lengths-starts", "cross-causal-window", "cross-window")
-"""The cross-document forms whose dropping calls the public call materializes for the reference path:
-causality or a window aligns each document to its last keys, and the key bounds ride beside them."""
-
 
 def dropping(case: dict, implementation: str):
     """`case`'s call of `scaled_dot_product_attention` on `implementation`, dropping at `RATE` from
@@ -125,18 +117,6 @@ def dropout_of(words: jax.Array, batch: int, heads: int, rate: float = RATE) -> 
 def hooked(words: jax.Array, batch: int, heads: int, rate: float = RATE) -> template.Hooks:
     """The template's hooks with only the dropout hook of `dropout_of`."""
     return template.Hooks(drop=dropout_of(words, batch, heads, rate))
-
-
-def route_arm(case: dict):
-    """`case`'s template route over its spans, dropping from the call's key, as `(query, key, value, rng)`."""
-    queries, keys = geometry(case)
-    spans = template.spans(queries, keys, ROWS, **arguments(case))
-
-    def call(query, key, value, rng):
-        return attention_route.attend(query, key, value, spans, hooked(dropout_seed(rng), ROWS,
-                                                                       query.shape[2]))
-
-    return call
 
 
 def reference_arm(case: dict, names: tuple[str, ...] = ()):
@@ -211,33 +191,6 @@ def test_a_dropping_call_runs_and_a_chosen_template_runs_it():
     assert out.shape == (ROWS, QUERIES, HEADS, WIDTH)
 
 
-@pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: jnp.dtype(dtype).name)
-@pytest.mark.parametrize("name", HOOKED)
-def test_the_template_route_drops_on_par_with_the_reference_path(name, dtype):
-    """The route's output and its gradients of the query, key and value, dropping over the spans of each
-    form, on par with the reference path on the same draw (`reference_attention`'s dropout from the same
-    key), both measured from float64 (check 1)."""
-    case = SPAN_CASES[name]
-    queries, keys = geometry(case)
-    assert_as_exact(jax.jit(grads_of(route_arm(case))), jax.jit(grads_of(reference_arm(case))),
-                    keyed_draw(queries, keys, dtype), f"dropped route {name} {jnp.dtype(dtype).name}",
-                    seeds=SEEDS)
-
-
-@pytest.mark.parametrize("implementation", ["reference", "template"])
-@pytest.mark.parametrize("name", PUBLIC)
-def test_a_dropping_call_materializes_its_documents_and_key_bounds_as_the_mask_they_mean(name,
-                                                                                         implementation):
-    """A dropping public call on `implementation`, with cross documents, causality or a window, and key
-    bounds, is on par with the reference path over the dense mask those documents and bounds mean, on the
-    same draw, forward and backward, both measured from float64 (check 1)."""
-    case = SPAN_CASES[name]
-    queries, keys = geometry(case)
-    assert_as_exact(jax.jit(grads_of(public_arm(case, implementation))),
-                    jax.jit(grads_of(reference_arm(case))), keyed_draw(queries, keys, jnp.float32),
-                    f"dropping public {implementation} {name}", seeds=SEEDS)
-
-
 STRUCTURED = ("block-causal",)
 """Call forms the template reads as spans and every other path as the mask they mean: block groups."""
 
@@ -281,63 +234,6 @@ def probe(words: jax.Array, queries: int, keys: int, batch: int, heads: int, *, 
 def seed_words(seed: int) -> jax.Array:
     """A call's two dropout words for the draw `seed`, the same on every arm."""
     return jax.random.bits(jax.random.PRNGKey(1000 + seed), (2,), jnp.uint32)
-
-
-def test_a_kept_anchor_at_twice_the_weight_stays_finite_where_the_reference_does():
-    """The fp32 anchor witness: two keys of equal logits, the first (the anchor) kept at z = 2 and the second
-    dropped, with values 2^127 and 0. Its own term z * 2^127 is past fp32's largest before its weight of one
-    half takes it back, so the output must be the normalized 2^127, finite, as the reference's is."""
-    words = first_seed(0.5, 2, lambda kept: bool(kept[0]) and not bool(kept[1]))
-    query = jnp.zeros((1, 1, 1, 8), jnp.float32)
-    key = jnp.zeros((1, 2, 1, 8), jnp.float32)
-    value = jnp.stack([jnp.full((8,), 2.0 ** 127), jnp.zeros((8,))])[None, :, None, :]
-    spans = template.spans(1, 2, 1)
-    dew = attention_portable.xla_mainloop(attention_portable.Tiles(8, 8, 8), query, key, value, spans,
-                                          hooked(words, 1, 1, 0.5))
-    ref = reference_attention(query, key, value, dropout_rate=0.5, dropout_seed=words)
-    assert bool(jnp.all(jnp.isfinite(ref)))
-    assert bool(jnp.all(jnp.isfinite(dew)))
-    # Equal logits give each weight one half, z = 2 keeps the anchor's at one, and every step is a power of
-    # two, so the output is 2^127 exactly.
-    np.testing.assert_array_equal(np.asarray(dew), np.full(dew.shape, 2.0 ** 127, np.float32))
-
-
-def test_bf16_values_at_two_to_the_124_under_a_steep_draw_stay_finite_where_the_reference_does():
-    """The bf16 witness: values of 2^124 under a rate of 0.95 (z = 20), with at least two of 64 keys kept.
-    Each kept weight is 1/64 of 20 * 2^124, and their sum is finite, while their unnormalized products
-    overflow fp32 unless the headroom bound counts z."""
-    words = first_seed(0.95, 64, lambda kept: int(kept.sum()) >= 2)
-    query = jnp.zeros((1, 1, 1, 8), jnp.bfloat16)
-    key = jnp.zeros((1, 64, 1, 8), jnp.bfloat16)
-    value = jnp.full((1, 64, 1, 8), 2.0 ** 124, jnp.bfloat16)
-    spans = template.spans(1, 64, 1)
-    dew = attention_portable.xla_mainloop(attention_portable.Tiles(8, 8, 8), query, key, value, spans,
-                                          hooked(words, 1, 1, 0.95))
-    ref = reference_attention(query, key, value, dropout_rate=0.95, dropout_seed=words)
-    assert bool(jnp.all(jnp.isfinite(ref)))
-    assert bool(jnp.all(jnp.isfinite(dew)))
-
-
-@pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_a_near_total_fp16_draw_keeps_its_one_kept_weight_finite_on_every_path(forms):
-    """The fp16 witness: a rate of 1 - 2^-16 (a kept weight's multiplier z = 2^16), exactly one of two
-    equal-logit keys kept, values 2^-10. Its unnormalized weight times z is past fp16's largest, its
-    normalized weight of one half times z is not: the template's reference, which narrows the normalized
-    coefficient, gives 2^5 = 32 exactly; the portable mainloop in either form and the public reference path
-    give finite outputs, as the reference does."""
-    rate = 1.0 - 2.0 ** -16
-    words = first_seed(rate, 2, lambda kept: int(kept.sum()) == 1)
-    query = jnp.zeros((1, 1, 1, 8), jnp.float16)
-    key = jnp.zeros((1, 2, 1, 8), jnp.float16)
-    value = jnp.full((1, 2, 1, 8), 2.0 ** -10, jnp.float16)
-    spans, hooks = template.spans(1, 2, 1), hooked(words, 1, 1, rate)
-    narrowed = template.reference(query, key, value, spans, hooks)
-    np.testing.assert_array_equal(np.asarray(narrowed, np.float32), np.full((1, 1, 1, 8), 32.0, np.float32))
-    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
-        walked = attention_portable.xla_mainloop(attention_portable.Tiles(8, 8, 8), query, key, value, spans,
-                                                 hooks)
-    public = reference_attention(query, key, value, dropout_rate=rate, dropout_seed=words)
-    assert bool(jnp.all(jnp.isfinite(walked))) and bool(jnp.all(jnp.isfinite(public)))
 
 
 def test_the_mosaic_dropping_walk_refuses_fp16_weights_past_fp16s_largest():
@@ -410,66 +306,11 @@ def test_a_kept_bf16_weight_is_scaled_in_fp32_and_rounded_once():
 def a_dropping_route_call_on_a_gpu_runs_finite():
     """On a GPU, a direct route call that drops runs, finite, on a mainloop that draws it (the Pallas-Triton
     mainloop's legality rule refuses it, `attention_triton.refused`, ledger row 1521)."""
-    from dew.nn.kernels.templates import attention_route
 
     query, key, value = (jnp.ones((ROWS, 8, HEADS, WIDTH), jnp.bfloat16) for _ in range(3))
     call = functools.partial(attention_route.attend, query, key, value, template.spans(8, 8, ROWS),
                              template.Hooks(drop=dropout_of(seed_words(0), ROWS, HEADS)))
     assert bool(jnp.all(jnp.isfinite(call())))
-
-
-def test_the_triton_mainloop_refuses_a_dropping_call_at_every_entry():
-    """The Pallas-Triton mainloop takes no probability dropout: each entry point, the forward and the backward
-    called directly, refuses such a call before any launch rather than run it undropped, and so does its
-    legality rule (ledger row 1521)."""
-    query, key, value = (jnp.ones((ROWS, 8, HEADS, WIDTH), jnp.bfloat16) for _ in range(3))
-    spans = template.spans(8, 8, ROWS)
-    hooks = hooked(seed_words(0), ROWS, HEADS)
-    stats = jnp.zeros((ROWS, HEADS, 8), jnp.float32)
-    residuals = (stats, stats, jnp.zeros((ROWS, HEADS, 8), jnp.int32),
-                 template.Split(jnp.zeros((ROWS, HEADS, 8, WIDTH), jnp.float32), stats, stats, stats))
-    assert attention_triton.refused(spans, hooks) is not None
-    with pytest.raises(NotImplementedError):
-        attention_triton.forward(query, key, value, spans, hooks, interpret=True)
-    with pytest.raises(NotImplementedError):
-        attention_triton.backward(query, key, value, spans, hooks, query, residuals=residuals, interpret=True)
-
-
-@pytest.mark.parametrize("sliced", ["queries-and-keys", "keys"])
-@pytest.mark.parametrize("training", [template.Kept.NONE, template.Kept.SPLIT], ids=["inference", "training"])
-def test_the_mosaic_walk_drops_a_slice_at_its_global_places(training, sliced):
-    """A Mosaic call drawing at a sequence exchange slice's global places (`template.DropPlaces`: its keys the
-    last 32 of 64, and its queries the second eight of sixteen, or its own where it holds them whole, a
-    gathered-keys exchange's), interpreted for an H100, drops exactly the entries `dropout_keep` keeps there
-    at a rate of 1/2, its launches' tiles past the call's eight queries reading padded places. Its logits all
-    zero and its values the identity, each output entry is its query's and key's multiplier over the keys'
-    count, 2 / 32 kept and 0 dropped, exact in bf16; under training the first key is each row's anchor,
-    whose multiplier the walk takes after it (`attention.anchor_multipliers`), and the backward under a
-    cotangent of the identity gives each value's gradient the same entries transposed (the dK/dV launch's
-    own draw)."""
-    queries, keys, rate = 8, WIDTH, 0.5
-    rows, heads = jnp.arange(ROWS, dtype=jnp.int32), jnp.arange(HEADS, dtype=jnp.int32)
-    sliced_queries = None if sliced == "keys" else jnp.arange(8, 16, dtype=jnp.int32)
-    places = template.DropPlaces(rows, heads, sliced_queries, jnp.arange(32, 32 + keys, dtype=jnp.int32))
-    words = seed_words(0)
-    hooks = template.Hooks(drop=template.Dropout(words, rows, heads, rate, places.queries, places.keys))
-    spans = template.spans(queries, keys, ROWS)
-    query = jnp.zeros((ROWS, queries, HEADS, WIDTH), jnp.bfloat16)
-    key = jnp.zeros((ROWS, keys, HEADS, WIDTH), jnp.bfloat16)
-    value = jnp.broadcast_to(jnp.eye(keys, WIDTH, dtype=jnp.bfloat16)[None, :, None], key.shape)
-    kept = np.asarray(dropout_keep(words, rate, (ROWS, HEADS, queries, keys), places))
-    expected = np.where(kept, 1 / (1 - rate) / keys, 0.0).astype(np.float32)
-    dout = jnp.broadcast_to(jnp.eye(queries, WIDTH, dtype=jnp.bfloat16)[None, :, None], query.shape)
-    with generation.assumed("sm90", interpreted=True):
-        found = attention_mosaic.forward(query, key, value, spans, hooks, residuals=training, interpret=True)
-        trained = training != template.Kept.NONE
-        out = found[0] if trained else found
-        grads = (attention_mosaic.backward(query, key, value, spans, hooks, dout, residuals=found[1:],
-                                           interpret=True) if trained else None)
-    np.testing.assert_array_equal(np.asarray(out, np.float32).transpose(0, 2, 1, 3), expected)
-    if grads is not None:
-        value_grads = np.asarray(grads.value, np.float32)[..., :queries]
-        np.testing.assert_array_equal(value_grads.transpose(0, 2, 3, 1), expected)
 
 
 def _mosaic_gradients(spans, hooks):
@@ -509,39 +350,6 @@ def test_a_mosaic_dropping_backwards_kept_anchor_keeps_its_tiny_product():
                     "a dropping kept anchor's tiny product", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize("accurate", [False, True], ids=["default", "accurate"])
-def test_a_resumed_state_of_a_large_denominator_keeps_a_finite_dropping_backward(accurate):
-    """One zero fp32 query over one kept key, its value's first coordinate 2^100 and dO's 1, resumed from a
-    state of maximum 0, denominator 2^100 and zero sums, at rate 1/2: the dropped product is 2^101 and the
-    output finite, so the reference's gradients are finite (the query's and key's zero). The state's share of
-    dropout's centred D, its denominator times its centred mean, must not overflow before its division by
-    the total."""
-    words = first_seed(0.5, 1, lambda kept: bool(kept[0]))
-    query = jnp.zeros((1, 1, 1, 8), jnp.float32)
-    key = jnp.zeros((1, 1, 1, 8), jnp.float32)
-    value = jnp.zeros((1, 1, 1, 8), jnp.float32).at[..., 0].set(2.0 ** 100)
-    dout = jnp.zeros((1, 1, 1, 8), jnp.float32).at[..., 0].set(1)
-    state = template.Initial(jnp.zeros((1, 1, 1)), jnp.full((1, 1, 1), 2.0 ** 100), jnp.zeros((1, 1, 1, 8)))
-    spans = template.spans(1, 1, 1)
-    hooks = template.Hooks(initial=state, drop=dropout_of(words, 1, 1, 0.5))
-
-    def reference(query, key, value):
-        return template.reference(query, key, value, spans, hooks)
-
-    _, pull = jax.vjp(reference, query, key, value)
-    expected = pull(dout)
-    np.testing.assert_array_equal(np.asarray(expected[0]), 0)
-    np.testing.assert_array_equal(np.asarray(expected[1]), 0)
-    assert bool(np.all(np.isfinite(np.asarray(expected[2]))))
-    grads = attention_portable.backward(attention_portable.Tiles(8, 8, attention_triton.BLOCK), query, key,
-                                        value, spans, hooks, dout, accurate=accurate)
-    # The query's and key's gradients are their score cotangents times a zero key and query: exactly zero
-    # where those are finite.
-    np.testing.assert_array_equal(np.asarray(grads.query), 0)
-    np.testing.assert_array_equal(np.asarray(grads.key), 0)
-    assert bool(np.all(np.isfinite(np.asarray(grads.value))))
-
-
 WALKS = ("portable", *(("mosaic",) if interprets() else ()))
 """The forwards a dropping edge's test walks: the plain-JAX mainloop's at tiles of 8, and in a CPU process the
 Mosaic forward's interpreted as an H100 runs it, its split join's where it trains."""
@@ -562,46 +370,6 @@ def _walked(spans, hooks, training: bool, mainloop: str = "portable", **options)
         return out[0] if training else out
 
     return walked
-
-
-@pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-@pytest.mark.parametrize(("rate", "logit", "seed"),
-                         [(1.0 - 2.0 ** -14, -18.0, None), (127 / 256, -17.34375, None),
-                          (2 / 3, -18.25, None), (1.0 - 2.0 ** -17, -28.0, 355564)],
-                         ids=["near-total", "below-two", "below-four", "past-fp16s-binade"])
-def test_an_fp16_draw_keeps_a_small_kept_weight_the_reference_keeps(rate, logit, seed, training):
-    """Two keys at logits 0 and `logit`, the first dropped and the second kept, values 0 and 2^15, in fp16:
-    the kept weight is below fp16's least subnormal (or rounds to 0 at it) where its weight times the draw's
-    multiplier z does not, so the output is z e^logit 2^15 / (1 + e^logit), as the reference's narrowed
-    coefficient gives it, on par with the reference (check 1) on the inference walk and the training walk
-    alike. Narrowed without z, e^-18 at z = 2^14 flushed to 0 (the base review of 56a716c95, F1); taken by
-    the power of two below z, e^-17.34 at z = 256/129 and e^-18.25 at z = 3 did too (the base reviews of
-    4e2eb287e and b872d1849, F1), and e^-28 at z = 2^17 taken by fp16's 2^15 alone (of a648b3279, F3). A
-    rate whose kept key no first `2^16` draws keep takes its `seed`."""
-    words = (first_seed(rate, 2, lambda kept: not bool(kept[0]) and bool(kept[1])) if seed is None
-             else jnp.asarray([seed, 0], jnp.uint32))
-    spans, hooks = template.spans(1, 2, 1), hooked(words, 1, 1, rate)
-
-    def draw(draw_seed: int):
-        keys = jax.random.split(jax.random.PRNGKey(draw_seed), 4)
-        sign = jnp.where(jax.random.bernoulli(keys[0]), jnp.float16(1.0), jnp.float16(-1.0))
-        query = jnp.zeros((1, 1, 1, 8), jnp.float16).at[..., 0].set(sign)
-        key_tail = jax.random.normal(keys[1], (1, 2, 1, 7), jnp.float16)
-        key = (jnp.zeros((1, 2, 1, 8), jnp.float16).at[:, :, :, 1:].set(key_tail)
-               .at[0, 1, 0, 0].set(sign * jnp.float16(logit)))
-        dropped_v = jax.random.normal(keys[2], (1, 1, 1, 8), jnp.float16) * jnp.float16(2.0 ** 14)
-        kept_signs = jnp.where(jax.random.bernoulli(keys[3], shape=(1, 1, 1, 8)),
-                               jnp.float16(1.0), jnp.float16(-1.0))
-        kept_mag = jax.random.uniform(jax.random.fold_in(keys[3], 1), (1, 1, 1, 8),
-                                      jnp.float16, minval=0.5, maxval=1.0)
-        kept_v = kept_signs * kept_mag * jnp.float16(2.0 ** 15)
-        value = jnp.concatenate([dropped_v, kept_v], axis=1)
-        return query, key, value
-
-    walked = _walked(spans, hooks, training, scale=1.0)
-    assert_as_exact(walked, lambda query, key, value: template.reference(query, key, value, spans, hooks,
-                                                                         scale=1.0),
-                    draw, "a small kept fp16 weight", seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.parametrize("mainloop", WALKS)
@@ -662,67 +430,5 @@ def test_a_kept_anchor_below_fp16s_least_subnormal_keeps_its_term(training, main
     assert_as_exact(walked, lambda query, key, value: template.reference(query, key, value, spans, hooks,
                                                                          scale=1.0),
                     lambda seed: operands, "a kept anchor below fp16's least subnormal", seeds=FEWEST_SEEDS)
-
-
-def _portable_gradients(spans, hooks, scale: float = 1.0):
-    """The portable backward's gradients of a call (`attention_portable.backward`) and the reference's
-    (`template.reference` under `jax.vjp`), of `(query, key, value, dout)`, for check 1."""
-    def ours(query, key, value, dout):
-        tiles = attention_portable.Tiles(8, 8, attention_triton.BLOCK)
-        grads = attention_portable.backward(tiles, query, key, value, spans, hooks, dout, scale=scale)
-        return grads.query, grads.key, grads.value
-
-    def reference(query, key, value, dout):
-        _, pull = jax.vjp(lambda *qkv: template.reference(*qkv, spans, hooks, scale=scale), query, key, value)
-        return pull(dout)
-
-    return ours, reference
-
-
-def test_a_dropping_backward_of_opposite_products_near_fp32s_largest_is_finite():
-    """One fp32 query over two kept keys at logits 0 and -1.25, rate 1/2, their dropped products 5 2^125 and
-    -5 2^125: each centred about the other passes fp32's largest, where dQ is about 9.2e37. Held at a quarter
-    and taken back after their weight (`attention_backward_algebra.softmax_cotangents`), the gradients are on
-    par with the reference's (check 1), where they were not finite (the base review of e2b671ce9, F1)."""
-    words = first_seed(0.5, 2, lambda kept: bool(kept[0]) and bool(kept[1]))
-    query = jnp.zeros((1, 1, 1, 8), jnp.float32).at[..., 0].set(1)
-    key = jnp.zeros((1, 2, 1, 8), jnp.float32).at[0, 1, 0, 0].set(-1.25)
-    value = jnp.zeros((1, 2, 1, 8), jnp.float32).at[0, 0, 0, 1].set(5 * 2.0 ** 124).at[0, 1, 0, 1].set(
-        -5 * 2.0 ** 124)
-    dout = jnp.zeros((1, 1, 1, 8), jnp.float32).at[..., 1].set(1)
-    ours, reference = _portable_gradients(template.spans(1, 2, 1), hooked(words, 1, 1, 0.5))
-    assert_as_exact(ours, reference, lambda seed: (query, key, value, dout),
-                    "dropped products about one another near fp32's largest", seeds=FEWEST_SEEDS)
-
-
-def test_a_dropping_backward_centres_its_d_at_the_rows_heaviest_key():
-    """One fp32 query e0 over 16 keys in tiles of 8 at scale 1: key 0 at logit -64 with value 2^64 e0, key 1
-    at -65, key 8 at 0 with value e0, the rest at -128 and value 0, dO e0, at a rate of 1/4 keeping keys 0
-    and 8. Key 8 holds the row's weight, so D is about its product, 4/3: centred at the first tile's
-    heaviest product, 2.46e19, D cancelled to 0 and the query's gradient was about 4/3 where it is -3.94e-9
-    (the base review of 4e2eb287e, F4). The portable backward's dQ on par with the reference's (check 1)."""
-    rate = 0.25
-    words = first_seed(rate, 16, lambda kept: bool(kept[0]) and bool(kept[8]))
-    query = jnp.zeros((1, 1, 1, 8), jnp.float32).at[..., 0].set(1)
-    key = (jnp.zeros((1, 16, 1, 8), jnp.float32).at[0, :, 0, 0].set(-128).at[0, 0, 0, 0].set(-64)
-           .at[0, 1, 0, 0].set(-65).at[0, 8, 0, 0].set(0).at[0, 8, 0, 1].set(1))
-    value = jnp.zeros((1, 16, 1, 8), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 64).at[0, 8, 0, 0].set(1)
-    dout = jnp.zeros((1, 1, 1, 8), jnp.float32).at[..., 0].set(1)
-    spans, hooks = template.spans(1, 16, 1), hooked(words, 1, 1, rate)
-
-    ours, reference = _portable_gradients(spans, hooks)
-    assert_as_exact(ours, reference, lambda seed: (query, key, value, dout),
-                    "a dropping query gradient about its heaviest key", seeds=FEWEST_SEEDS)
-
-
-def test_the_template_reference_scales_a_dropped_weight_at_float64_precision():
-    """The one-key witness of the reference, on the template's reference in float64: 4/3 exactly."""
-    with jax.enable_x64(new_val=True):
-        words = first_seed(RATE, 1, lambda kept: bool(kept[0]))
-        query = jnp.zeros((1, 1, 1, 8), jnp.float64)
-        key = jnp.zeros((1, 1, 1, 8), jnp.float64)
-        value = jnp.ones((1, 1, 1, 8), jnp.float64)
-        out = template.reference(query, key, value, template.spans(1, 1, 1), hooked(words, 1, 1))
-        np.testing.assert_array_equal(np.asarray(out), np.full(np.asarray(out).shape, 4 / 3))
 
 

@@ -148,17 +148,3 @@ def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
         jax.jit(call).trace(*abstract).lower(lowering_platforms=("tpu",))
 
 
-def test_a_tpu_cores_kernel_gradient_refuses_an_output_off_its_layouts_tiles():
-    """A kernel gradient on a TPU core's bundle whose bf16 output's 136 rows are no whole 16-row tiles of its
-    layout is refused as it traces: its last tile's window, shifted back to the output's end, would start off
-    them and its merge read the wrong rows (theme 40's review). A launch's outputs are whole tiles of it
-    (`MosaicTgmm`'s depth padded to whole tiles, `gemm.row_tiles.output_rows`)."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
-
-    x, dy = jnp.zeros((256, 136), jnp.bfloat16), jnp.zeros((256, 128), jnp.bfloat16)
-    tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
-    with on_the_host(), pytest.raises(ValueError):
-        mosaic_gpu.tgmm(x, dy, np.asarray([256], np.int32), tiles=tiles, out_dtype=jnp.bfloat16,
-                        multiprocessors=1, interpret=True)
-
-

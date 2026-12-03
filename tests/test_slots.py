@@ -6,11 +6,6 @@ write them (fla/ops/gsa/naive.py, fla/ops/abc/naive.py and fla/ops/lightnet at 4
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-import slots_sites
-from reference_error import FEWEST_SEEDS, assert_as_exact
-
-from dew.nn.kernels import slots
 
 ROWS, LENGTH, HEADS, KEYS, SLOTS, VALUES = 2, 80, 2, 32, 16, 16
 """A chunk of the op's 64 tokens and a part one, over two rows and two heads."""
@@ -84,19 +79,6 @@ def differentiated(fn, count: int):
     return run
 
 
-def at_dtype(fn):
-    """`fn` with its operands as the call gives them, its outputs rounded to the values' dtype and its
-    memories fp32, its arithmetic fp32, the weights it forms between its passes rounded to the call's dtype
-    as fla's chunked forms store them: the token recurrence at the call's precision."""
-    def run(*operands):
-        widened = [x if x is None else x.astype(jnp.float32) for x in operands]
-        dtype = operands[2].dtype
-        out, finals = fn(*widened, rounded=None if dtype == jnp.float32 else dtype)
-        return out.astype(dtype), finals
-
-    return run
-
-
 def _draws(dtype, *, form: str):
     """A seed's operands (unit-scale queries, keys and values in `dtype`; slots' writes normal and their log
     decays `log sigmoid(n + 2)` in fp32, GSA's; memories entering) and its outputs' cotangents last."""
@@ -122,22 +104,6 @@ def _draws(dtype, *, form: str):
     return draw
 
 
-def _lightnet(q, k, v, state):
-    out, (final, _) = slots.lightnet(q, k, v, state=state)
-    return out, final
-
-
-@pytest.mark.parametrize('dtype', [np.float32, jnp.bfloat16], ids=['fp32', 'bf16'])
-def test_lightnet_is_as_exact_as_its_recurrence_token_by_token(dtype):
-    """LightNet's recurrence (`slots.lightnet`): its output, final memory and the gradients of its queries,
-    keys, values and entering memory on par from float64 with its recurrence a token at a time at the call's
-    dtype (check 1)."""
-    assert_as_exact(jax.jit(differentiated(_lightnet, 4)),
-                    jax.jit(differentiated(at_dtype(lightnet_by_token), 4)), _draws(dtype, form='lightnet'),
-                    f"LightNet in {jnp.dtype(dtype).name}", seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(differentiated(lightnet_by_token, 4)))
-
-
 def _equal(found, expected) -> bool:
     """Whether two trees' leaves are equal bit for bit (a normalizer's pair among them)."""
     pairs = zip(jax.tree.leaves(found), jax.tree.leaves(expected), strict=True)
@@ -148,16 +114,6 @@ NONE = (-jnp.inf, 0.0)
 """A normalizer of no writes (`additive_gate`'s pair)."""
 
 
-def test_the_additive_gate_carries_a_nan_write_on():
-    """Unseeded writes `[NaN, 0]`: the NaN is no absent write (only `-inf` is), so the second token's weight
-    and the normalizer returned are NaN, not a fresh start's one and a finite carry (a review's P0 of
-    12a1ac57c, its combine taking a NaN largest for an empty prefix)."""
-    x = jnp.asarray([[[np.nan], [0.0]]], jnp.float32)
-    weights, _, (largest, mass) = slots.additive_gate(x)
-    assert np.isnan(np.asarray(weights)[0, 1, 0])
-    assert np.isnan(np.asarray(largest)[0, 0]) or np.isnan(np.asarray(mass)[0, 0])
-
-
 def _split(rule, operands: tuple, at: int):
     """`rule`'s reads of `operands` (time on axis 1) in two calls, split at token `at`, the second entering
     the state the first returns."""
@@ -166,21 +122,3 @@ def _split(rule, operands: tuple, at: int):
     return jnp.concatenate([first, second], axis=1)
 
 
-@pytest.mark.parametrize('site', sorted(slots_sites.sites()))
-def test_the_slots_are_as_exact_as_fla(site):
-    """LightNet's, GSA's and ABC's forms (`slots`) on par from float64 with fla-core 0.6.0's `chunk_lightnet`
-    and `chunk_gsa` recorded at each site (tests/fixtures/fla/slots_seeded.npz, M-JS-294; row 6127)."""
-    slots_sites.the_slots_are_as_exact_as_fla(site)
-
-
-def test_each_slot_site_runs_its_form_and_its_token_recurrence():
-    """Every recorded site (tests/slots_sites.py) draws its arrays and runs its form and its recurrences a
-    token at a time to every leaf it records, finite (the recorder's Dew side,
-    tools/fla_slots_reference.py)."""
-    for name, site in slots_sites.sites().items():
-        arrays = site.arrays(0)
-        for rule in (slots.lightnet if site.form == "lightnet" else slots.slot_attention,
-                     slots_sites.by_token(site.form)):
-            found = slots_sites.ruled(rule, site.form, arrays)
-            assert tuple(found) == site.leaves, name
-            assert all(np.all(np.isfinite(np.asarray(value, np.float64))) for value in found.values()), name

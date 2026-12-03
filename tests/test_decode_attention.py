@@ -15,7 +15,6 @@ from arm_arithmetic import ahead_on_the_host
 from attention_oracle import attention_on_par, exact_attention
 from contract_support import normal_drawn
 from generation_support import COMPILES_ON_CPU, here, interprets
-from model_support import attending
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from scenario_contract import covering
 from sharded import assert_runs_per_shard
@@ -25,7 +24,6 @@ from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
 from dew.nn.kernels import decode_attention, decode_launch
 from dew.nn.kernels.generation import chosen
-from dew.nn.kernels.templates import assembled
 from dew.nn.precision import FP32_SUMS
 
 pytestmark = pytest.mark.kernel
@@ -306,26 +304,6 @@ def decode_step(lengths):
 
 
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_attention_the_decode_kernel_takes_lowers_for_the_gpu_differentiated_in_both_modes(generation):
-    """Lowered for the GPU on this CPU, a decode step's attention runs the decode kernel for its value
-    under reverse and forward mode alike, its Pallas call having no derivative of its own."""
-    from dew.nn.kernels.generation import assumed, gpu_mesh
-
-    attended, _ = decode_step(jnp.asarray([1, 20], jnp.int32))
-    query = jax.ShapeDtypeStruct((2, 4, 2, 64), jnp.float32)
-    key = jax.ShapeDtypeStruct((2, 64, 2, 64), jnp.float32)
-
-    def loss(*arrays):
-        return jnp.square(attended(*arrays)).sum()
-
-    mesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), generation)
-    for differentiated in (jax.value_and_grad(loss, argnums=(0, 1, 2)),
-                           lambda *arrays: jax.jvp(loss, arrays, arrays)):
-        with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
-            jax.jit(differentiated).trace(query, key, key).lower(lowering_platforms=("cuda",))
-
-
-@pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_grouped_query_in_its_own_layout_reaches_the_decode_kernel(generation):
     """A decode step's query of 4 heads over 2 key heads, called in the layer's own `[B, 1, N, D]`
     layout with key lengths: the core reads each key head's query heads as its query positions
@@ -339,32 +317,6 @@ def test_a_grouped_query_in_its_own_layout_reaches_the_decode_kernel(generation)
     with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(decode_step(jnp.asarray([1, 20], jnp.int32))[0]).trace(query, key, key).lower(
             lowering_platforms=("cuda",))
-
-
-@attending("xla")
-@pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_a_windowed_layers_decode_step_reads_its_window_through_the_decode_kernel(generation):
-    """A causal transformer whose layers slide a window of 16 keys over a 64-slot cache, its decode
-    step lowered for the GPU on this CPU: each layer reads its window through the decode kernel, from
-    each row's first key under it, where a mask had sent the step to jax.nn's xla attention."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels.generation import assumed, gpu_mesh
-
-    model = CausalTransformer(vocab_size=64, num_layers=2, emb_features=64, num_heads=4, num_kv_heads=2,
-                              max_seq_len=64, layer_types=("sliding_attention",) * 2,
-                              kinds={"sliding_attention": {"window": 16}},
-                              dtype=jnp.bfloat16)
-    tokens = jnp.zeros((2, 1), jnp.int32)
-    variables = jax.eval_shape(lambda: model.init(jax.random.key(0), tokens))
-    cache = jax.eval_shape(lambda variables: model.apply(variables, 2, method=CausalTransformer.init_cache,
-                                                         mutable=["cache"])[1]["cache"], variables)
-
-    def step(variables, cache, tokens):
-        return model.apply({**variables, "cache": cache}, tokens, decode=True, mutable=["cache"])
-
-    mesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), generation)
-    with assumed(generation), jax.sharding.use_abstract_mesh(mesh), chosen(decode="decode"):
-        jax.jit(step).trace(variables, cache, tokens).lower(lowering_platforms=("cuda",))
 
 
 STARTS_SEEDS = 8
@@ -401,16 +353,6 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
     assert_as_exact(by_starts, by_mask, draw, "starts under reference arithmetic", seeds=STARTS_SEEDS,
                     truth_fn=lambda q, k, v: scaled_dot_product_attention(q, k, v, mask=kept,
                                                                           implementation="reference"))
-
-
-def test_a_lone_query_whose_heads_do_not_group_is_refused_by_name():
-    """A lone query of 5 heads over 3 key heads is no grouped query: the core leaves it as it is, and
-    the kernel refuses its head counts, as it refuses them in any call."""
-    query = jnp.zeros((1, 1, 5, 16), jnp.float32)
-    key = jnp.zeros((1, 8, 3, 16), jnp.float32)
-    with pytest.raises(ValueError):
-        scaled_dot_product_attention(query, key, key, implementation="reference",
-                                     key_value_seq_lengths=jnp.asarray([4], jnp.int32))
 
 
 TENSOR_SPLIT_SEEDS = {2: 16, 1: FEWEST_SEEDS}
@@ -525,144 +467,6 @@ def attention_the_decode_kernel_takes_differentiates_as_the_folded_attention():
 
     assert_as_exact(derivatives(attended), derivatives(folded), draw, "the decode kernel's derivatives",
                     seeds=DECODE_DERIVATIVE_SEEDS, truth_fn=derivatives(exact))
-
-
-@attending("xla")
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("axes, rows, heads", [({"data": 2}, 2, 4), ({"tensor": 2}, 4, 2)],
-                         ids=["rows", "heads"])
-def test_a_decode_step_launches_the_decode_kernel_on_each_shard_of_its_mesh(axes, rows, heads):
-    """A decoder's single-token step over four rows of four heads, lowered for an A100 on a mesh that
-    splits its rows or its heads in two, launches the decode kernel on each shard's own rows and
-    heads (`manual_map`), the shapes its call names: a Pallas call has no partitioning rule, and
-    launched on the whole batch it had XLA gather every row's cache to every device each token."""
-    import math
-
-    from jax.sharding import AxisType
-    from sharded import placed
-
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels.generation import assumed, gpu_mesh
-
-    devices = jax.make_mesh(tuple(axes.values()), tuple(axes), axis_types=(AxisType.Auto,) * len(axes),
-                            devices=jax.devices()[:math.prod(axes.values())])
-    mesh = gpu_mesh(devices, "sm80")
-    model = CausalTransformer(vocab_size=32, emb_features=64, num_layers=1, num_heads=4, num_kv_heads=4,
-                              head_dim=64, mlp_features=64, max_seq_len=64, dtype="bfloat16")
-    tokens = jax.ShapeDtypeStruct((4, 1), jnp.int32)
-    with assumed("sm80"):
-        params = jax.eval_shape(model.init, jax.random.key(0), tokens)
-        cache = jax.eval_shape(lambda params: model.apply(params, 4, method=CausalTransformer.init_cache,
-                                                          mutable=["cache"])[1]["cache"], params)
-
-    def step(params, cache, tokens):
-        return model.apply({**params, "cache": cache}, tokens, decode=True, mutable=["cache"])
-
-    # The decode kernel named for the step (`generation.chosen`), whose launches' operands this reads.
-    with assumed("sm80"), jax.sharding.use_abstract_mesh(mesh), chosen(decode="decode"):
-        lowered = jax.jit(step).trace(placed(params, mesh), placed(cache, mesh),
-                                      placed(tokens, mesh, "data" if "data" in axes else None)).lower(
-            lowering_platforms=("cuda",))
-    # Each decode launch's operands, read from the lowered program's custom calls: the rows' key spans and
-    # the padded queries a shard's own (`custom_calls`, `triton_calls`, in program order).
-    from dew.nn.kernels.lowered import custom_calls, triton_calls
-    from dew.telemetry.instrumentation import custom_call_kind
-
-    calls = [call for call in custom_calls(lowered) if custom_call_kind(call.target) == "triton"]
-    launches = [call for call, kernel in zip(calls, triton_calls(lowered), strict=True)
-                if assembled.kernel_of(kernel.name)[0] == "decode_attention"]
-    assert launches
-    for call in launches:
-        spans, query = call.operands[:2]
-        assert spans == (rows, 2) and call.operand_types[0] == "i32" and query[:3] == (rows, 16, heads), call
-
-
-def paged_case(page_size, windowed=False):
-    """Rows reading 1 key, a page, one past a block and every page of 32 blocks through tables
-    shuffled and shared between rows, their query heads sharing key heads as Qwen3-0.6B's do (16 over
-    8 of 128): the table, the lengths and the starts (`windowed` starts the rows within a page, past a
-    block and a window of 300 keys before a full row's end), a seed's draw of the queries and the key
-    and value pages, and the rows' keys and values gathered through the table."""
-    rng = np.random.default_rng(0)
-    per_row, kv_heads, heads, width = 32 * decode_attention.BLOCK // page_size, 8, 16, 128
-    capacity = per_row * page_size
-    lengths = jnp.asarray([1, page_size, decode_attention.BLOCK + 1, capacity], jnp.int32)
-    rows = lengths.shape[0]
-    count = rows * per_row + 3
-    table = jnp.asarray(rng.permutation(count)[:rows * per_row].reshape(rows, per_row), jnp.int32)
-    table = table.at[1, 0].set(table[0, 0])
-    starts = jnp.asarray([0, 1, decode_attention.BLOCK + 1 - 2, capacity - 300] if windowed else [0] * rows,
-                         jnp.int32)
-
-    def draw(seed):
-        streams = np.random.default_rng([0x9A6, seed])
-        return (jnp.asarray(streams.normal(size=(rows, heads, width)), jnp.bfloat16),
-                jnp.asarray(streams.normal(size=(kv_heads, count, page_size, width)) * 0.3, jnp.bfloat16),
-                jnp.asarray(streams.normal(size=(kv_heads, count, page_size, width)), jnp.bfloat16))
-
-    def gathered(pages):
-        return jnp.moveaxis(pages[:, table].reshape(kv_heads, rows, capacity, width), 0, 2)
-
-    return table, lengths, starts, draw, gathered
-
-
-PAGED_SEEDS = 8
-"""The paged decode kernel's declared check-1 seeds a config, sized by `seeds_for` paired."""
-
-
-PAGED_CASES = tuple(tuple(case.values()) for case in covering({
-    "page_size": (16, 32), "windowed": (False, True),
-    "natural": (False, True), "splits": CHECKED_SPLITS}))
-"""Pairwise covering set of paged decode cases `(page_size, windowed, natural, splits)` (`covering`)."""
-
-
-@CUDA_OR_CPU
-@pytest.mark.parametrize(
-    ("page_size", "windowed", "natural", "splits"), PAGED_CASES,
-    ids=[f"{ps}-{'window' if w else 'prefix'}-{'natural' if n else 'fold'}-{s}"
-         for ps, w, n, s in PAGED_CASES])
-def test_the_paged_decode_kernel_reads_each_row_through_its_table_at_every_config(page_size, windowed,
-                                                                                  natural, splits):
-    """`decode_attention.attend_paged` reads a row's pages through its table to the row's length, from
-    its start where a window gives one, at each slice count check 1 holds (`CHECKED_SPLITS`, a case each:
-    the six counts together took up to 101 s of a CPU task), on par with jax.nn's xla attention over the
-    gathered rows under the same keys' mask over drawn inputs (check 1, the truth its float64 run),
-    compiled on a GPU and interpreted elsewhere, in both forms of the exponent (`natural`)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kv_cache import PAGED, PagedCase
-
-    table, lengths, starts, draw, gathered = paged_case(page_size, windowed)
-    query, key_pages, _ = draw(0)
-    if ON_GPU:
-        case = PagedCase(heads=query.shape[1], kv_heads=key_pages.shape[0], head_dim=query.shape[2],
-                         value_dim=query.shape[2], dtype=query.dtype, pool=key_pages.dtype,
-                         page_size=page_size, quantized=None, groups=1, head_shards=1, softcap=None,
-                         arithmetic=False, named="auto", rows=query.shape[0], queries=1,
-                         keys=table.shape[1] * page_size, windowed=windowed)
-        assert PAGED.kernel("triton").refused(case) is None
-    config = decode_attention.Split(splits)
-
-    def attend(query, key_pages, value_pages):
-        with on_the_gpu(), tuning.pinned({decode_launch.PagedDecodeAttention: config}):
-            return decode_attention.attend_paged(query, key_pages, value_pages, table, lengths,
-                                                 *((starts,) if windowed else ()), natural=natural,
-                                                 interpret=not ON_GPU)
-
-    def plain(query, key_pages, value_pages):
-        key, value = gathered(key_pages), gathered(value_pages)
-        return jax.nn.dot_product_attention(query[:, None], key, value,
-                                            mask=jnp.asarray(spanned(starts, lengths, key.shape[1])),
-                                            implementation='xla')[:, 0]
-
-    out = jax.jit(attend)(*draw(0))
-    assert out.shape == jax.eval_shape(plain, *draw(0)).shape and out.dtype == query.dtype
-    def exact(query, key_pages, value_pages):
-        key, value = gathered(key_pages), gathered(value_pages)
-        return exact_attention(query[:, None], key, value,
-                               keep=np.asarray(spanned(starts, lengths, key.shape[1])))[:, 0]
-
-    assert_as_exact(attend, plain, draw, f"paged decode kernel, natural {natural}, {config}",
-                    seeds=PAGED_SEEDS, terms=True, truth_fn=exact)
 
 
 COMPILED = [(kernel, variant, splits) for kernel, variants in

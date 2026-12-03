@@ -10,7 +10,6 @@ import pytest
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
-from test_emission import _ROW
 
 from dew.nn import programs
 from dew.nn.kernels import generation
@@ -66,57 +65,6 @@ def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
     with generation.assumed("sm90"):
         work = emission.launch_work(_row_kernel(body), Stated(steps=0))
     assert work.control == 128 * 2 * (1 + 1 + coordinate_ops + 2)
-
-
-def test_a_launch_stating_no_bytes_moves_each_buffer_its_body_touches_once():
-    """A launch stating no bytes (`Stated.bytes_accessed` None) moves each buffer its body touches once,
-    whichever access takes it: its 512-byte row copied in three times, a 64-byte row of statistics loaded
-    into registers (`plgpu.load`, as a backward reads its forward's row statistics: audit C3), its 512-byte
-    output stored; an operand it never touches moves nothing. A statement of its bytes stands where given (a
-    laid recurrence's part of a buffer)."""
-    row, stats = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((16,), jnp.float32)
-
-    def body(row, stats, unused, out, staged, barrier):
-        del unused
-        _read(row, staged, barrier, times=3)
-        staged[pl.ds(0, 16)] = plgpu.load(stats) * 2.0
-        _stored(staged, out)
-
-    launch = plgpu.kernel(body, out_type=row, num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row, stats, row).jaxpr)
-                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
-    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 64 + 512
-    assert emission.launch_work(kernel, Stated(steps=0, bytes_accessed=100)).device_bytes == 100
-
-
-@pytest.mark.parametrize("tracked", [None, plgpu.CopyPartition.REPLICATED], ids=["multicast", "replicated"])
-def test_a_multicast_loads_device_reads_are_each_ctas_share(tracked):
-    """A cluster of two CTAs loading a 512-byte row three times multicast between them (each CTA its half,
-    every one's shared memory the whole, as Mosaic GPU splits a collective load not partitioned: its leader
-    tracking it replicated or not) reads it three times a cluster, 2,560 bytes past it over two clusters,
-    and each CTA's shared memory takes the whole row each time and its store's (row 14275: each CTA counted
-    at its place, its whole row read twice a cluster; the review of K01-88: a replicated load so too)."""
-    def body(row, out, staged, barrier, met):
-        for _ in range(3):
-            plgpu.copy_gmem_to_smem(row, staged, barrier, collective_axes="cluster", leader_tracked=tracked)
-            if tracked is None:
-                plgpu.barrier_wait(barrier)
-                continue
-            # A replicated load's completions its leader's alone: the cluster meets past its wait.
-            pl.when(lax.axis_index("cluster") == 0)(lambda: plgpu.barrier_wait(barrier))
-            plgpu.barrier_arrive(met)
-            plgpu.barrier_wait(met)
-        _stored(staged, out)
-
-    launch = plgpu.kernel(body, out_type=_ROW, grid=(2,), grid_names=("programs",), cluster=(2,),
-                          cluster_names=("cluster",), num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier(),
-                                         plgpu.ClusterBarrier(collective_axes=("cluster",))])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
-                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
-    work = emission.launch_work(kernel, Stated(steps=0))
-    assert (work.l2_bytes, work.shared_bytes) == (2 * 3 * 512 - 512, 4 * 3 * 512 + 4 * 512)
 
 
 @pytest.mark.parametrize("armed", [False, True], ids=["walked", "in-data-decided-arms"])

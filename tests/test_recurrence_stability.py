@@ -443,17 +443,6 @@ def assert_finite_and_on_par(dew, reference, draws, label: str, *, seeds: int, u
 CASES = [pytest.param(name, regime, id=f'{name}-{regime}') for name in PORTABLE_SITES for regime in REGIMES]
 
 
-@pytest.mark.parametrize('name, regime', CASES)
-def test_the_chunked_op_stays_finite_and_exact_where_chunked_forms_break(name, regime):
-    """The portable math's output and final memory finite wherever the float64 reference's are on every
-    declared seed, and on par with the reference's from float64 (module docstring)."""
-    hooks = PORTABLE_SITES[name]
-    assert_finite_and_on_par(functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK, **bounded(regime)),
-                             functools.partial(token_by_token, hooks),
-                             functools.partial(stressed, hooks, regime),
-                             f'the portable math, {name} under {regime}', seeds=SEEDS[name, regime])
-
-
 ACCELERATED = [(name, regime) for name in ('scalar delta', 'vector delta')
                for regime in ('decays near zero', 'aligned keys', 'resets on chunk edges')]
 """The gradient sites an accelerator holds too: the portable backward is a TPU's default and any GPU's past

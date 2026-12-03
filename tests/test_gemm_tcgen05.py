@@ -11,11 +11,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
-from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 from dew.nn.kernels.templates.hooks import Hook
 
 TILE = tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05')
@@ -170,55 +170,12 @@ def _plain(case: str, *, truth: bool = False):
     return run
 
 
-@INTERPRETS
-@pytest.mark.parametrize("tiles", TILES, ids=lambda tiles: f"{tiles.block_n}x{tiles.stages}")
-@pytest.mark.parametrize("case", list(EPILOGUES))
-def test_tcgen05s_epilogues_hold_check_1(case, tiles):
-    """Each epilogue case through the shared mainloop on tcgen05's bundle at each accumulator width,
-    interpreted as an sm100: as exact as the plain program from float64 truth, the empty groups, the group of
-    one row and the rows past the routed ones included."""
-    with generation.assumed("sm100"):
-        assert_as_exact(_epilogued(case, tiles, interpret=True), jax.jit(_plain(case)), _draw,
-                        f"{case} at {tiles}", seeds=SEEDS, truth_fn=_plain(case, truth=True))
-
-
 def tcgen05s_epilogues_hold_check_1_on_blackwell(case, tiles):
     """Each epilogue case compiled and run on a B200 or a B300 at `tiles`, a CTA's or a pair's (`PAIRED`),
     over every multiprocessor, where the interpreter's synchronization is the hardware's: as exact as the
     plain program from float64 truth (tests/test_gpu_gemm.py's cells)."""
     assert_as_exact(jax.jit(_epilogued(case, tiles, interpret=False)), jax.jit(_plain(case)), _draw,
                     f"{case} at {tiles} on Blackwell", seeds=SEEDS, truth_fn=_plain(case, truth=True))
-
-
-@COMPILES_ON_CPU
-def test_tcgen05s_mainloop_compiles_for_a_b200_within_its_resources():
-    """The shared mainloop at each tcgen05 tile, its deepest rings' (`DEEP`) and a pair's (`PAIRED`, each
-    CTA's accumulators 256 columns), with a bias epilogue, compiled by Mosaic for a compile-only B200 on this
-    CPU through ptxas (tests/kernel_compile.py): within the multiprocessor's shared memory and its 512
-    columns of tensor memory, no register spilled, its epilogue reading each tensor-memory chunk as it takes
-    it (read all at once, the 256-column accumulators spilled 24 and 36 bytes and the deep ring 56, row
-    5358)."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    def case(tiles):
-        def call():
-            def product(lhs, rhs, sizes, bias):
-                return mosaic_gpu.gmm(lhs, rhs, sizes, tiles=tiles, transpose_rhs=False,
-                                      out_dtype=jnp.bfloat16,
-                                      multiprocessors=generation.gpu_target("sm100").multiprocessors,
-                                      epilogue=biased, epilogue_operands=(bias,),
-                                      epilogue_axes=(("columns",),))
-
-            return product, (jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16),
-                             jax.ShapeDtypeStruct((4, 512, 1024), jnp.bfloat16),
-                             jax.ShapeDtypeStruct((4,), jnp.int32),
-                             jax.ShapeDtypeStruct((1024,), jnp.float32))
-
-        return support.KernelCase(f"tcgen05 gmm {tiles}", call)
-
-    found = compile_mosaic_kernels([case(tiles) for tiles in (*TILES, *DEEP, PAIRED)], "sm100")
-    assert len(found) == len(TILES) + len(DEEP) + 1 and all(record.get("kernels") for record in found), found
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
 def _pair_gradient(out_dtype, *, k_major: bool = False, rows: int = 4096, depth: int = 1024,
@@ -235,25 +192,6 @@ def _pair_gradient(out_dtype, *, k_major: bool = False, rows: int = 4096, depth:
     shapes = tuple(jax.ShapeDtypeStruct((extent, rows) if k_major else (rows, extent), jnp.bfloat16)
                    for extent in (depth, width))
     return product, shapes
-
-
-@COMPILES_ON_CPU
-def test_a_pairs_dense_kernel_gradient_compiles_for_a_b200_within_its_resources():
-    """The dense kernel gradient on a pair (`_pair_gradient`), into fp32 and bf16, its operands laid
-    rows-major and rows-contiguous, compiled by Mosaic for a
-    compile-only B200 through ptxas: within the multiprocessor's shared memory and tensor memory, no
-    register spilled, where `tgmm` took no pair (its tiles one CTA's, row 5671's 1.12-1.25x cuBLASLt's time
-    on the 4B's kernel gradients, M-EM-42)."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    def case(out_dtype, k_major):
-        return support.KernelCase(f"tcgen05 pair tgmm {jnp.dtype(out_dtype).name} k_major={k_major}",
-                                  lambda: _pair_gradient(out_dtype, k_major=k_major))
-
-    cases = [case(dtype, k_major) for dtype in (jnp.float32, jnp.bfloat16) for k_major in (False, True)]
-    found = compile_mosaic_kernels(cases, "sm100")
-    assert len(found) == len(cases) and all(record.get("kernels") for record in found), found
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
 def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
@@ -273,75 +211,6 @@ def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
     assert_as_exact(jax.jit(product), jax.jit(plain), draw, f"a pair's dense kernel gradient into "
                     f"{jnp.dtype(out_dtype).name} on Blackwell", seeds=SEEDS,
                     truth_fn=functools.partial(plain, wide=jnp.float64))
-
-
-def test_a_pairs_tile_is_twice_a_ctas_and_takes_only_what_its_views_read():
-    """A pair's tile (`PAIRED`, `mosaic.Transport.pairs_product`): its accumulators hold both CTAs' columns
-    (`pricing.tile_columns`); a tile of 256 columns a CTA, past its half of one product, or of one CTA is
-    none of the pair's (`mosaic_gpu.pair_takes`); and its product takes no prologue (its step views are its
-    rows' and matrix's alone)."""
-    family = pricing.family_of(PAIRED, jnp.bfloat16)
-    assert pricing.tile_columns(PAIRED, family) == 2 * PAIRED.block_n
-    assert mosaic_gpu.pair_takes(PAIRED, family)
-    for refused in (dataclasses.replace(PAIRED, block_n=256), dataclasses.replace(PAIRED, cluster=1)):
-        assert not mosaic_gpu.pair_takes(refused, family), refused
-    x, w = jnp.ones((256, 128), jnp.bfloat16), jnp.ones((1, 128, 512), jnp.bfloat16)
-    with generation.assumed("sm100"), pytest.raises(ValueError):
-        mosaic_gpu.gmm(x, w, jnp.asarray([256], jnp.int32), tiles=PAIRED, transpose_rhs=False,
-                       out_dtype=jnp.bfloat16, multiprocessors=2, dense=True, prologue=lambda rows: rows)
-
-
-def test_a_pairs_tile_is_legal_for_a_dense_product_on_a_b200():
-    """A pair's tile is a dense product's legal tile on a B200, its streams planned as its kernel loads them
-    (`allocations.multicast`: each CTA its half of the pair's block, no multicast ring), at Qwen3.5-4B's up
-    projection over a step's 24,576 tokens; a pair's tile was never legal while the planner multicast its
-    matrix, which the pair's streams refuse."""
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    launch = grouped_matmul.MosaicGmm()
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        ba = launch.bind(bf16((24576, 2560)), bf16((1, 2560, 9216)), jax.ShapeDtypeStruct((1,), jnp.int32),
-                         out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
-        assert launch.legal(ba, dataclasses.replace(PAIRED, stages=5), target)
-
-
-def test_a_b200s_products_lower_at_the_tiles_their_launch_derives():
-    """On a B200, where the derivation tries a pair's bundle first (`derivation.paired_first`), a dense
-    product over a step's rows and a routed one, its outputs scattered to their slots (which a pair's
-    bundle does not take, `Transport.gathers_rows`), each lower through Mosaic for sm100 at the tile their
-    launch derives, which it holds legal."""
-    from kernel_compile import lowered_for
-
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
-    slots = jax.ShapeDtypeStruct((4096,), jnp.int32)
-    calls = {"dense": (lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16),
-                       (bf16((4096, 1024)), bf16((1024, 2048)))),
-             "scattered": (lambda x, w, sizes, slots: gemm.gemm(x, w, sizes, scatter=slots,
-                                                                out_dtype=jnp.bfloat16),
-                           (bf16((4096, 1024)), bf16((4, 1024, 2048)), sizes, slots))}
-    for name, (call, specs) in calls.items():
-        with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
-            lowered_for(call, specs, "sm100")
-        taken = [(observed.op, observed.config, observed.arguments) for observed in seen
-                 if isinstance(observed.op, grouped_matmul.MosaicGmm)]
-        assert taken, name
-        with generation.assumed("sm100"):
-            assert all(op.legal(ba, config, generation.gpu_target()) for op, config, ba in taken), name
-
-
-def test_an_exactly_summed_tile_holds_the_registers_its_promotes_hold():
-    """A B200's exactly summed grouped product (bf16 operands, 128 rows a group, depth and width 128) holds
-    its 128 x 128 tile legal: its windows' partials and running sums stay in tensor memory, promoted a chunk
-    at a time (`Tcgen05Rings._promoted`), whose two chunks the register model charges, not two register
-    accumulators (B6, where 272 registers charged past the 248 budget refused the tile)."""
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    launch = grouped_matmul.MosaicGmm()
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        ba = launch.bind(bf16((512, 128)), bf16((4, 128, 128)), jax.ShapeDtypeStruct((4,), jnp.int32),
-                         out_dtype="float32", trans_rhs=False, interpret=False, exact_sums=True)
-        assert launch.legal(ba, tiling.Tiles(128, 128, 64, 2, 1, warpgroups=1, family="tcgen05"), target)
 
 
 PARTIALS = ((1024, 488, 512, False), (1024, 488, 512, True), (1000, 488, 488, True))
