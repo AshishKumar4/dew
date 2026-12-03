@@ -522,24 +522,26 @@ def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
 
 def _coarse_reads(call: Call) -> bool:
     """Whether the reverse walk's read product takes a coarse leading term (`_coarse_read_issue`): a scalar
-    decay's 16-bit call whose memory is held in fp32's three parts, the decayed output gradient read in
-    as many."""
-    return not call.per_key and call.given.dtype == jnp.bfloat16 and call.held.parts > 2
+    decay's bf16 or fp32 call whose memory is held in fp32's three parts, the decayed output gradient read in
+    as many, its queries a bf16 part or fp32's three (an fp32 rated call's initial memory's gradient lay 2.295
+    times the portable math's distance from float64 on an EPYC 7713, 1.227 on a 9684X: train 1614's red)."""
+    return (not call.per_key and call.given.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
+            and call.held.parts > 2)
 
 
 def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs, *, scale: float) -> jax.Array:
-    """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]`, a 16-bit
-    tile in shared memory, against the decayed output gradient `[C, V]`) as two: a coarse leading term on one
-    fixed-point grid a value column, aligned to its largest finite term over the chunk, whose products with
-    the queries sum exactly in fp32 where `query_bits + fraction_bits + 1 + carries + query_spread <= 24`
-    (its terms within `fraction_bits` binades of the column's largest, the depth's `carries`), and the
-    remainder in its parts. A column whose largest read times the tile's largest query, summed over the
-    depth and taken by the read's `scale` (`algebra.reverse_carried`'s, after the product), could reach
-    2^127 takes no coarse term, nor does a nonfinite read: its reads are the walk's unsplit product's, so no
-    partial sum overflows, nor does the scaled read, where the walk's do not (the split rounds the read
-    where the walk's leading part sums it exactly: `2 - 2^-23` taken by `2^127`, fp32's largest, read as 2,
-    gave inf, row 15206)."""
-    if name != "reads" or not isinstance(lhs, Parts) or len(lhs.refs) != 1:
+    """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]`, a tile in
+    shared memory as a bf16 part or fp32's three, against the decayed output gradient `[C, V]`) as two: a
+    coarse leading term on one fixed-point grid a value column, aligned to its largest finite term over the
+    chunk, whose products with each of the queries' parts sum exactly in fp32 where
+    `query_bits + fraction_bits + 1 + carries + query_spread <= 24` (its terms within `fraction_bits`
+    binades of the column's largest, the depth's `carries`), and the remainder in its parts. A column whose
+    largest read times the tile's largest query, summed over the depth and taken by the read's `scale`
+    (`algebra.reverse_carried`'s, after the product), could reach 2^127 takes no coarse term, nor does a
+    nonfinite read: its reads are the walk's unsplit product's, so no partial sum overflows, nor does the
+    scaled read, where the walk's do not (the split rounds the read where the walk's leading part sums it
+    exactly: `2 - 2^-23` taken by `2^127`, fp32's largest, read as 2, gave inf, row 15206)."""
+    if name != "reads" or not isinstance(lhs, Parts):
         return issue(name, lhs, rhs)
     limits = jnp.finfo(jnp.float32)
     significand, query_bits = limits.nmant + 1, jnp.finfo(jnp.bfloat16).nmant + 1
