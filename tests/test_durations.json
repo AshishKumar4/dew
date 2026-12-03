@@ -188383,22 +188383,42 @@ null,
 null,
 1200906240
 ],
-"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_a_head[gate after rounded]": [
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate after rounded-a group a head": [
 0.026,
 null,
 1200906240
 ],
-"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_a_head[gate after wide]": [
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate after rounded-a group over two heads": [
+0.026,
+null,
+1200906240
+],
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate after wide-a group a head": [
 0.135,
 null,
 1200906240
 ],
-"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_a_head[gate first rounded]": [
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate after wide-a group over two heads": [
+0.135,
+null,
+1200906240
+],
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate first rounded-a group a head": [
 0.022,
 null,
 1200906240
 ],
-"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_a_head[gate first wide]": [
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate first rounded-a group over two heads": [
+0.022,
+null,
+1200906240
+],
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate first wide-a group a head": [
+0.017,
+null,
+1200906240
+],
+"tests/test_recurrence_epilogue.py::test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups[gate first wide-a group over two heads": [
 0.017,
 null,
 1200906240
@@ -188433,6 +188453,11 @@ null,
 null,
 875462656
 ],
+"tests/test_recurrence_epilogue.py::test_the_output_launchs_norm_is_on_par_with_the_norm_after_it[one value block-gate before norm over both heads, weight rounded]": [
+15.441,
+null,
+875462656
+],
 "tests/test_recurrence_epilogue.py::test_the_output_launchs_norm_is_on_par_with_the_norm_after_it[one value block-gate before norm, weight rounded]": [
 15.441,
 null,
@@ -188442,6 +188467,11 @@ null,
 23.2,
 null,
 875462656
+],
+"tests/test_recurrence_epilogue.py::test_the_output_launchs_norm_is_on_par_with_the_norm_after_it[two value blocks-gate before norm over both heads, weight rounded]": [
+21.119,
+null,
+886960128
 ],
 "tests/test_recurrence_epilogue.py::test_the_output_launchs_norm_is_on_par_with_the_norm_after_it[two value blocks-gate before norm, weight rounded]": [
 21.119,

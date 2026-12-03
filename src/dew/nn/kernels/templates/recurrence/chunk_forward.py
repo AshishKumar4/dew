@@ -104,8 +104,7 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
                                                          mode="drop")
 
     def laid(x):
-        # A host array taken as JAX's (a cotangent given as one), whose rows the traced index gathers.
-        flat = jnp.reshape(x, (tokens, *x.shape[2:]))
+        flat = x.reshape(tokens, *x.shape[2:])
         kept = real.reshape((-1,) + (1,) * (flat.ndim - 1))
         return jnp.where(kept, flat[jnp.minimum(index, tokens - 1)], jnp.zeros((), x.dtype))
 
@@ -198,7 +197,9 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
     memory's writes and the scores the keys' (`_solved`; under a decay a key dimension `_paired` and
     `_key_weighted`). Where `normed` (`norms.OutputNorm`) is given, the output leaves through the gated
     RMS norm in the output launch's epilogue (`output.Normed`), its gate `gate` `[B, T, HV, Dv]` and `weight`
-    `[Dv]`, in the operands' dtype."""
+    `[Dv]`, in the operands' dtype; a norm over several heads (`norms.OutputNorm.heads`) leaves the output
+    as computed beside each head's totals `[B, T, HV]` (`o` the pair), which `norms.grouped_finished` takes
+    up."""
     out, final, _ = kept_forward(q, k, v, g, beta, h0, starts=starts, firsts=firsts,
                                  max_segments=max_segments, scale=scale, delta=delta, tiles=tiles, wide=wide,
                                  family=family, interpret=interpret, keeps=False,
@@ -242,10 +243,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     # added to the output after it, landed fp32 (the output rounded once).
     fused = skip if call.gated_keys else None
     epilogue, sides = None, ()
-    # The epilogue normalizes a row whole across its value blocks; a chunk walked a block of rows at a time
-    # (`Call.pair`) stores its rows a block at a time, so there the layers' norm follows the launch.
-    after = normed if normed is not None and call.pair_blocks > 1 else None
-    if normed is not None and after is None:
+    if normed is not None:
         # The norm a row hook over the head's real values (`norms.norm_row_hook`): its gate laid as the
         # output's rows and heads are, its weight every head's, each padded to the launch's value width.
         columns = call.value_width
@@ -256,13 +254,9 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                                         zero_padded(weight, 0, columns).astype(jnp.float32))
         epilogue = Normed.of(hook, jnp.dtype(normed.read_in or jnp.float32).name)
         sides = tuple(side.value for side in hook.sides)
-    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
-    # Read back by the norm after the launch, its rows land in the norm's read dtype, as the epilogue reads
-    # the launch's fp32 sums.
-    landed = jnp.dtype(after.read_in or jnp.float32) if after is not None else out_dtype
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
-                      scale=run.scale, out_dtype=landed, scores=run.scores, skip=fused, normed=epilogue,
-                      sides=sides, turn_loads=turn_loads)
+                      scale=run.scale, out_dtype=out_dtype, scores=run.scores, skip=fused, normed=epilogue,
+                      sides=sides)
     final = run.final
 
     def unlaid(o):
@@ -270,12 +264,15 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
 
     if epilogue is not None:
         assert fused is not None or skip is None, "the epilogue follows the skip"
-        return unlaid(o), final, (run.a, (run.w, run.h, run.corrected, run.stored,
-                                          run.prefix if call.per_key else None))
-    if after is not None:
-        read = unlaid(o).astype(after.read_in or jnp.float32)
-        return norms.output_normed(after, read, gate, weight, out_dtype, jnp.float32), final, (
-            run.a, (run.w, run.h, run.corrected, run.stored, None))
+        if epilogue.emits:
+            # Each head's totals `[HV, R]` laid as its rows are, the output's beside them
+            # (`norms.grouped_finished` takes them up).
+            o, totals = o
+            o = (unlaid(o), run.unlaid(totals.T))
+        else:
+            o = unlaid(o)
+        return o, final, (run.a, (run.w, run.h, run.corrected, run.stored,
+                                  run.prefix if call.per_key else None))
     o = unlaid(o)
     if fused is None and skip is not None:
         o = recurrence.skip_added(o, skip, v, jnp.float32).astype(jnp.float32 if wide else run.dtype)
@@ -367,7 +364,7 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
         raise NotImplementedError(refused)
     if skipped and delta:
         raise NotImplementedError("the template takes the skip of a call without the delta rule alone, its "
-                                  "local backward the skip's gradient (`mainloop_backward._local_back`); the "
+                                  "reverse walk the skip's gradient (`mainloop_backward._reverse`); the "
                                   "delta rule's is added after it (`recurrence_chunk.chunk`)")
     return family
 
