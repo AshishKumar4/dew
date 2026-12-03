@@ -16,7 +16,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.nn.derivatives import straight_through
-from dew.nn.fake_quant import FakeQuantizing, fake_quant_fp4, fake_quant_fp8
+from dew.nn.fake_quant import FakeQuantizing, fp4_rounded, fp4_scaled_blocks, fp8_rounded, fp8_scaled_blocks
 from dew.nn.kernels import generation
 
 _SIGNATURES = {name: inspect.signature(getattr(FakeQuantizing, name)) for name in ("fp8", "fp4")}
@@ -55,6 +55,20 @@ class Roundings:
     def decisions(self) -> dict:
         """Every kind's outputs, the values its roundings decided, joined: what a following run takes."""
         return self._joined(self.outputs)
+
+
+def fake_quant_fp8(x, block: int):
+    """E4M3 per `block` channels under a power-of-two scale (act_quant with scale_fmt ue8m0,
+    kernel.py:40-124): amax floored at 1e-4, scale the ceiling power of two of amax / 448, value clamped
+    to +-448 and rounded."""
+    return fp8_rounded(x, *fp8_scaled_blocks(x, block))
+
+
+def fake_quant_fp4(x, block: int, e4m3_scale: bool):
+    """E2M1 per `block` channels (fp4_act_quant, kernel.py:127-204): under an E4M3 scale amax / 6 with amax
+    floored at 6 * 2**-9 (the compressed KV), or under the ceiling power of two of amax / 6 with amax floored
+    at 6 * 2**-126 (the indexer); the value clamped to +-6 and rounded."""
+    return fp4_rounded(x, *fp4_scaled_blocks(x, block, e4m3_scale), e4m3_scale)
 
 
 QUANTIZERS = {"window": lambda blocks: fake_quant_fp8(blocks, blocks.shape[-1]),

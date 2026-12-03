@@ -226,7 +226,7 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_gpt_oss.py": {
-   "comparisons": 3,
+   "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
   "tests/test_grpo.py": {
