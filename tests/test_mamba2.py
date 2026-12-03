@@ -208,6 +208,43 @@ def test_the_layers_gradient_on_a_tpu_is_as_exact_as_its_portable_math():
                     truth_fn=jax.jit(with_gradients(portable)))
 
 
+def test_a_grouped_norms_statistics_come_from_its_scans_output_launch():
+    """A bf16 Mamba-2 mixer whose gated norm spans groups of two heads (Nemotron-H's `norm_groups`), its scan
+    on the recurrence template, interpreted, no derivative taken: its output launch emits each head's sums of
+    squares of its rows (`output.Normed.emits`: a second output, fp32 `[heads, rows]`, each token's positive),
+    from which the norm is finished, the mixer's output on par (check 1) with the same mixer's norm after the
+    portable math's scan, the float64 mixer the truth (row 15329: the layer ran its norm after the scan, the
+    launch emitting nothing)."""
+    from kernel_outputs import launched_outputs
+
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.mamba2 import Mamba2
+
+    def layer(dtype):
+        return Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=64, n_groups=2, conv_kernel=4,
+                      chunk_size=64, norm_groups=2, dtype=dtype)
+
+    def draw(seed):
+        hidden = np.random.default_rng(np.random.SeedSequence([seed, 15329])).standard_normal((1, 128, 32))
+        hidden = jnp.asarray(hidden, jnp.float32)
+        return layer(jnp.float32).init(jax.random.key(seed), hidden), hidden
+
+    def on(kernel, compute):
+        def run(variables, hidden):
+            with generation.chosen(ssd=kernel):
+                return layer(compute).apply(variables, hidden.astype(compute)).astype(hidden.dtype)
+        return run
+
+    assert_as_exact(jax.jit(on("mosaic_gpu", jnp.bfloat16)), jax.jit(on("xla", jnp.bfloat16)), draw,
+                    "a grouped norm finished from its scan's output launch", seeds=16,
+                    truth_fn=jax.jit(on("xla", jnp.float64)))
+    totals = [outputs[1] for name, outputs in launched_outputs(on("mosaic_gpu", jnp.bfloat16), *draw(0))
+              if "output" in name and len(outputs) == 2]
+    # Its rows as the launch lays them, padding among them: the 128 tokens' positive, the padding's none.
+    assert len(totals) == 1 and totals[0].shape[0] == 4 and totals[0].dtype == np.float32, totals
+    assert np.all(totals[0] >= 0) and np.all((totals[0] > 0).sum(axis=1) == 128), totals[0]
+
+
 @attending("reference")
 def test_the_layer_in_bfloat16_matches_the_reference_in_bfloat16(seeded_reference):
     """Compute in bfloat16 with fp32 parameters, against the reference run in bfloat16 end to end; the scan
