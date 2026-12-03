@@ -102,8 +102,12 @@ def exp2(x):
 
 
 def softplus(x):
-    """`log(1 + e^x)` in at least float32, rounded once to `x`'s dtype: `precision.softplus`'s meaning."""
-    return jax.nn.softplus(_wide(x)).astype(x.dtype)
+    """`log(1 + e^x)` in at least float32, rounded once to `x`'s dtype, as its forward forms it
+    (`precision.softplus_series`): the larger part plus `log1p` of the smaller's exponential, whose
+    derivative reads no constant operand's (`jax.nn.softplus`'s log-sum-exp with zero carries that zero's
+    term)."""
+    wide = _wide(x)
+    return (jnp.maximum(wide, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(wide)))).astype(x.dtype)
 
 
 def logistic(x):
