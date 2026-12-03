@@ -77,7 +77,7 @@ from dew.training.memory import (
     step_fits,
     step_options,
 )
-from dew.training.model_flops import batch_consumed, batch_tokens, model_batch
+from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
 from dew.training.narrow import holds_copies, narrowing
 from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import (
@@ -404,16 +404,16 @@ class HostRun:
         return stepped
 
     def windowed(self, current: TrainState, batch: Batch) -> TrainState:
-        """`current` with the window its step reads: the one built with the step at a run's first, a
-        ramp's stage's built afresh where its window replays other shapes (`builds_window`)."""
+        """`current` with the window its step reads: the one built with the step at a run's first, one
+        built afresh where its window replays other shapes, a ramp's stage's or a phase's of other device
+        steps (`builds_window`)."""
         stepping, window, split = self.stepping, self.window, self.split
         if window > 1 and current.accumulation is None and self.empty is not None:
             empty, self.empty = self.empty, None
             return dataclasses.replace(current, accumulation=empty,
                                        window_size=jax.device_put(np.int32(window)))
-        if window > 1 and (current.accumulation is None or (
-                (stepping.shape.ramp or stepping.shape.stage_starts)
-                and not current.accumulation.replays(self.prepared.accumulation))):
+        if window > 1 and (current.accumulation is None
+                           or not current.accumulation.replays(self.prepared.accumulation)):
             # The window, and with it the split, the state's from here on, as a device step's.
             return dataclasses.replace(
                 stepping.initialize_accumulation(current, microbatch_shapes(batch, split), self.shapes,
@@ -430,7 +430,7 @@ class HostRun:
         current = moved(current, self.placement)
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
-        pooled = self.stepping.model_batch(batch) if has_batch_stats else None
+        pooled = model_inputs(self.stepping.device, batch) if has_batch_stats else None
         outputs = []
         # Each microbatch an attempt of its own, its device work the accelerator's forward
         # (`HostExecution`), the step counted at its last.
@@ -736,12 +736,12 @@ class StepCompiler[L, E]:
         self._counted: Interval | None = None
         # What a host step's startup compiled over its state's shapes (`_compile_host`), None before one.
         self.host_startup: HostStartup | None = None
-        # Where each step's plan stands, by the batch's layout and the pass count it runs (`_plan_key`): the
+        # Where each step's plan stands, by the batch's layout and what it runs beside it (`_plan_key`): the
         # rung and split this process's search found, which every later search of that step starts at
         # (`_planned`), so a process searches a step once; or the rung a resumed checkpoint recorded for
         # its layout (`resume_rung`, any pass count: `None`), which its first compile climbs to
         # (`at_base_rung`). A checkpoint records each layout's rung from it (`checkpoint_rung`).
-        self._plans: dict[tuple[str, int | None], Plan] = {}
+        self._plans: dict[tuple[str, Hashable], Plan] = {}
         # Whether the next compile plans a phase afresh at an update's end
         # (`dew.training.trainer.Trainer._compiled_for`): the empty window its state holds binds no split
         # (`resumed_stepping`), the new step's window built over it.
@@ -786,12 +786,18 @@ class StepCompiler[L, E]:
         """The rung a checkpoint records: the run's own, which every newly met
         shape starts from (`rung`'s fields as the first compile found them),
         and under `shapes` the rung each shape compiled at, by its layout
-        (`batch_layout`). The split is the state's (`window_size`), and its
-        link figures by placement (`link_figures`), a resume's own there."""
+        (`batch_layout`), and under `programs` that of each whose step runs a program its phases tell apart
+        (`PhasePasses.program`), with its layout and program, so an A/B/A run resumes A at A's rung, not
+        the last-saved B's. The split is the state's (`window_size`), and its link figures by placement
+        (`link_figures`), a resume's own there."""
         base = self.rung() if self._base_rung is None else self._base_rung[3]
         links = link_figures(self._bandwidths)
-        shapes: dict[str, JSON] = {layout: plan.rung for (layout, _), plan in self._plans.items()}
-        return {**base, 'shapes': shapes, **({'links': links} if links else {})}
+        shapes: dict[str, JSON] = {layout: plan.rung for (layout, program), plan in self._plans.items()
+                                   if program is None}
+        programs: list[JSON] = [[layout, json.loads(json.dumps(program)), plan.rung]
+                                for (layout, program), plan in self._plans.items() if program is not None]
+        return {**base, 'shapes': shapes, **({'programs': programs} if programs else {}),
+                **({'links': links} if links else {})}
 
     def resume_rung(self, rung: JSON) -> None:
         """Take a checkpoint's rung (`checkpoint_rung`): the objective climbs
@@ -804,16 +810,29 @@ class StepCompiler[L, E]:
             _log.warning("the checkpoint's rung recomputes otherwise than the run's remat %r asks; searching "
                          "its own", self.remat)
             rung = None
-        shapes = {} if rung is None else record(record(rung, 'rung').get('shapes', {}), 'rung shapes')
-        admitted = {name: json_value(shape, f'rung of {name}') for name, shape in shapes.items()
-                    if remat_admits(self.objective, record(shape, f'rung of {name}'), self.remat)}
+        held = {} if rung is None else record(rung, 'rung')
+        # Each shape's rung by its layout, any program's, and those of programs its phases told apart.
+        shapes: dict[tuple[str, Hashable], JSON] = {
+            (name, None): json_value(shape, f'rung of {name}')
+            for name, shape in record(held.get('shapes', {}), 'rung shapes').items()}
+        programs = listed(held.get('programs', []), 'rung programs', read=json_value, what="a list of rungs")
+        for entry in programs:
+            match entry:
+                case [str(layout), list() as program, dict() as shape]:
+                    shapes[(layout, tuple(program))] = shape
+                case [str(layout), int() as passes, dict() as shape]:
+                    shapes[(layout, passes)] = shape
+                case _:
+                    raise ValueError(f"a program's rung is its layout, program and rung, got {entry!r}")
+        admitted = {key: shape for key, shape in shapes.items()
+                    if remat_admits(self.objective, record(shape, f'rung of {key[0]}'), self.remat)}
         if len(admitted) < len(shapes):
+            refused = sorted({layout for layout, _ in set(shapes) - set(admitted)})
             _log.warning("the checkpoint's rungs of %s recompute otherwise than the run's remat %r asks; "
-                         "those shapes search their own", sorted(set(shapes) - set(admitted)), self.remat)
+                         "those shapes search their own", refused, self.remat)
         self.climb_to(rung)
         self._resumed_links = {} if rung is None else resumed_link_figures(rung)
-        self._plans.update({(name, None): Plan(shape, None, resumed=True)
-                            for name, shape in admitted.items()})
+        self._plans.update({key: Plan(shape, None, resumed=True) for key, shape in admitted.items()})
 
     def at_base_rung(self, batch: Batch) -> JSON:
         """Put the objective at the rung a newly met shape starts from, and
@@ -1295,13 +1314,13 @@ class StepCompiler[L, E]:
         if self.remat == "full":
             remat_topmost(objective)
 
-    def _plan_key(self, batch: Batch) -> tuple[str, int | None]:
+    def _plan_key(self, batch: Batch) -> tuple[str, Hashable]:
         """The step a plan is kept for (`_plans`): the layout of its batch as the run reads it, a sampled
         run's counts no field of it (`counted`), so a checkpoint's rung, recorded for the run's batch, is
-        the plan's; and the pass count it runs (`PhasePasses.current`), a phase of other passes another
-        program."""
+        the plan's; and what it runs beside it (`PhasePasses.program`: its pass count, with its device steps
+        where phases run others), a phase of other passes or device steps another program."""
         read = {name: value for name, value in batch.items() if name != LOOP_PASSES}
-        return batch_layout(read), self.phase_passes.current
+        return batch_layout(read), self.phase_passes.program
 
     def _plan_of(self, batch: Batch) -> Plan | None:
         """Where the step over `batch` stands (`_plans`): its own plan, or its layout's rung a resumed
@@ -1350,8 +1369,9 @@ class StepCompiler[L, E]:
 
     def loss_shaped(self, stepping: Stepping, schedule: Schedule) -> Stepping:
         """`stepping` whose loss's shape-only trace (`Trainer._loss_shape`) is made once for what decides
-        it: the window and split, the objective's rung, the trace's context (`options.trace_context`) and
-        the state's and batch's types; read again by the run's fit check and its plan's candidates (a
+        it: the window and split, the objective's rung, the device steps its batch runs (`Stepping.device`,
+        by their objects), the trace's context (`options.trace_context`) and the state's and batch's types;
+        read again by the run's fit check and its plan's candidates (a
         candidate lowered again past a spilled kernel, `Relowered`, or at its narrow copies). Kept until the
         next plan is made (`_planned`). Row 6320: nine identical traces, 61.6 s, of a 4B decision step's
         start (LF-PROMO3); the fit check's and the plan's were two of a CPU start's. Each trace is kept with
@@ -1362,8 +1382,8 @@ class StepCompiler[L, E]:
 
         def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
             rung = rung_record(self.objective, xla_defaults=False, narrow=True)
-            key = (window, split, json.dumps(rung, sort_keys=True), trace_context(), _shaped(view),
-                   _shaped(rows))
+            key = (window, split, json.dumps(rung, sort_keys=True), tuple(map(id, stepping.device)),
+                   trace_context(), _shaped(view), _shaped(rows))
             if key not in traced:
                 before, schedule.pipelined = schedule.pipelined, False
                 shapes = held(view, rows, window, split)
@@ -1612,7 +1632,7 @@ class StepCompiler[L, E]:
         cpu = settings.state_mesh
         sites = stack_sites(self.objective, state.variables)
         execution = HostExecution(self.objective, settings.layout, accelerator, cpu, sites,
-                                  device=stepping.shape.device,
+                                  device=stepping.device,
                                   gathered=layer_gathers(self.objective, state.variables, accelerator.size))
         # The batch read in the split the run states (no plan chooses one: the step is the host's), its window
         # that many microbatches an update times the run's accumulation, as a device step's (`step_program`).

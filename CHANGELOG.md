@@ -13,6 +13,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   full-width tile can still compute it; recipe quantizers run at their own complete block widths.
 - Muon's symmetric products, `symmetric_gram` and `symmetric_polynomial`, move from
   `dew.nn.kernels.gemm` to `dew.nn.kernels.symmetric` with their `SYRK` selector.
+- Removed `images.MaxAspect`, `images.NotFlat` and `text.MinChars`: a predicate of your own counts its drops
+  under the reason you give it (`Pipeline.filter(predicate, reason=...)`). `images.MinSide` stays.
+- A trainable parameter a run loads stored narrower than its params dtype (`TrainerAdvanced.param_dtype`, its
+  numerics' params dtype, float32 where neither is stated) is widened to it, so a bfloat16 release trains
+  float32 masters unless the run states `param_dtype="bfloat16"`; a wider one (float64, an adapter's
+  float32 factors) stays. Frozen trees stay as stored.
+
 - Restricting a grouped epilogue preserves an exact launch-key pin. A whole-program hook keeps its
   original gather and scatter tables instead of retrying on a second, untabled call.
 - A one-tile grouped GEMM builds its expert table from one prefix sum instead of materializing a

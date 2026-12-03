@@ -465,7 +465,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         def named(form: algebra.Forward) -> str:
             # Each form's launch named apart, as the Mosaic mainloop's are: the fold's natural rewalk
             # (`algebra.unfolded`) beside the call's own form, and a scaled walk beside its unscaled form
-            # (`scaled`), so no two bodies share a name (`report.kernel_bodies`).
+            # (`scaled`), so no two bodies share a name (`lowered.kernel_bodies`).
             rewalk = form.natural and not spec.natural
             return f"attention_forward{'_natural' if rewalk else ''}{'_scaled' if form.headroom else ''}"
 
