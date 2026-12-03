@@ -177,7 +177,8 @@ def test_a_sites_kept_row_a_task_did_not_find_is_stale_never_run_without_its_map
     kept = {"tests/test_site.py": ("AuthenticAMD-25-17", "abc")}
     runs, stale = ci.afforded("3.12", ["tests/test_site.py"], "test_site", kept, 1e9)
     assert runs == [] and [row["name"] for row in stale] == ["3.12:tests/test_site.py#test_site"]
-    assert ci.sited("test_site") and not ci.sited("2/4") and not ci.sited("")
+    assert ci.sited("test_site") and ci.sited("test_site[fp8]")
+    assert not any(ci.sited(group) for group in ("", "2/4", "2/4@prepare-sm90", "test_site.draws-0-64"))
 
 
 @KINDS

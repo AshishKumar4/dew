@@ -1084,9 +1084,11 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
 
 
 def sited(group: str) -> bool:
-    """Whether a row's `group` is a check-1 site's, its test's own: the plan's rows' groups are a file's whole
-    (""), a cut file's part (`k/n`) or a marked site's test (`plan`)."""
-    return bool(group) and re.fullmatch(r"[0-9]+/[0-9]+", group) is None
+    """Whether a row's `group` is a check-1 site's judge's (`session.SITE`, its test's own, not a map task's
+    draws span): never a file's whole (""), a cut file's part (`k/n`) or a dry prepare's variant
+    (`k/n@prepare-...`)."""
+    site = session.SITE.fullmatch(group)
+    return site is not None and site["start"] is None
 
 
 def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple[str, str]],
