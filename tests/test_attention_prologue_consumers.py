@@ -120,3 +120,18 @@ def test_a_loaded_wider_norm_scale_is_taken_before_the_call(implementation):
             eager = _probed(layer)(params, x)
     assert bool(jnp.all(jnp.isfinite(deferred))), "the deferred call's output is finite"
     np.testing.assert_array_equal(np.asarray(deferred), np.asarray(eager))
+
+
+def test_a_deferred_qk_norm_lowers_in_an_h100s_kernel():
+    """A bfloat16 Qwen3 layer's uncached call, its QK-norm (rounded to bf16 before its weight) and rotation
+    deferred to the template's prologues, lowered for a compile-only H100 with the template named: its
+    norm's body (`RowNorm`, the portable norm's own) traces into the Mosaic forward's prologue, no
+    checkpoint nor barrier there, and the kernel takes it."""
+    from dew.nn.kernels.lowered import custom_calls
+
+    layer = LAYERS["qwen3"]()
+    params, draw = _drawn(layer)
+    x = draw(0)[1]
+    with generation.assumed("sm90"), generation.chosen(attention="template", attention_mainloop="mosaic"):
+        lowered = jax.jit(layer.apply).trace(params, x).lower(lowering_platforms=("cuda",))
+    assert [call for call in custom_calls(lowered) if call.target == "mosaic_gpu_v2"], "no Mosaic launch"
