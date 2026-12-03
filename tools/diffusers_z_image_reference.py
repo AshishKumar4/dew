@@ -42,6 +42,7 @@ from diffusers_reference_helpers import (
     saved_pipeline,
     seeded,
     tiny_qwen3_encoder,
+    written,
 )
 from diffusers_wan_reference import float64_module
 from float64_schedulers import oracle_of
@@ -217,10 +218,7 @@ def main(destination: str) -> None:
                         for name, case in CASES.items()},
               "pipeline": {"config": PIPELINE, "vae": PIPELINE_VAE, "prompts": PROMPTS, "height": HEIGHT,
                            "width": WIDTH, "steps": STEPS, "guidance": GUIDANCE}}
-    np.savez_compressed(root / "z_image.npz", allow_pickle=False, **arrays)
-    (root / "z_image.json").write_text(json.dumps(record, indent=1) + "\n")
-    size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
-    print(f"{root}: {size / 1e6:.2f} MB, {len(CASES)} cases")
+    written(root, "z_image", arrays, record, len(CASES))
 
 
 if __name__ == "__main__":
