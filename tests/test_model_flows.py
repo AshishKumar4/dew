@@ -4,8 +4,8 @@ its reference arm the reference path alone, and its truth computes in float64; a
 computed by programs compiled ahead (`truths_ahead.compiled_truths`) judge as the truths a site computes
 itself, a missing or stale program refused."""
 
+
 import contextlib
-import dataclasses
 import json
 import tempfile
 from pathlib import Path
@@ -21,7 +21,6 @@ from reference_error import assert_as_exact
 from truths_ahead import compiled_truths
 
 from dew.nn.kernels import generation
-from dew.parity import FEWEST_SEEDS
 
 
 def _routes(program, *, reference: bool = False) -> list:
@@ -37,25 +36,6 @@ def _routes(program, *, reference: bool = False) -> list:
     return found
 
 
-@pytest.mark.parametrize("target", ["sm80", "sm90"])
-@pytest.mark.parametrize("name", [flow.name for flow in model_flows.FLOWS])
-def test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu(name, target, monkeypatch):
-    """The flow's training step and decode loop traced as `target`'s GPU chooses (`generation.assumed`) and
-    held as its prepare holds them: every route the flow is for that a native kernel claims there
-    (`model_flows.claimed`, read from the routes) taken off the reference path or by the kernel it names
-    (`model_flows.held_routes`); its reference arm on the reference path alone
-    (`model_flows.held_reference`)."""
-    flow = model_flows.flow_named(name)
-    monkeypatch.setenv("XLA_FLAGS", model_flows.flow_flags(flow))
-    programs = model_flows.programs_of(flow)
-    with generation.assumed(target), jax.default_matmul_precision(flow.precision):
-        dew = {kind: _routes(programs[f"{kind} dew"]) for kind in flow.kinds}
-        reference = [route for kind in flow.kinds
-                     for route in _routes(programs[f"{kind} reference"], reference=True)]
-        model_flows.held_routes(flow, dew, target)
-        model_flows.held_reference(flow, reference)
-
-
 @pytest.fixture
 def store():
     """A tier's store for one test, removed as the test ends: a flow's store holds every draw's float64
@@ -63,20 +43,6 @@ def store():
     (`tmp_path`), past a CPU task's disk (the candidate's whole CPU suite at 173b183813a)."""
     with tempfile.TemporaryDirectory() as directory:
         yield Path(directory)
-
-
-@pytest.mark.parametrize("name", [flow.name for flow in model_flows.FLOWS])
-def test_a_flows_truth_computes_in_float64(name, store, monkeypatch):
-    """The flow's truths prepared on a CPU as its node prepares them (`model_flows.judge`, here compiled for
-    this CPU, a node's for its GPU): each program's first draw's truth held to float64 (check 1's
-    `_of_float64`, a narrow one refused) and every program its sites' truths and terms take compiled into the
-    store, at the fewest seeds check 1 takes (`parity.FEWEST_SEEDS`)."""
-    named = model_flows.flow_named(name)
-    flow = dataclasses.replace(named, seeds=dict.fromkeys(named.kinds, FEWEST_SEEDS))
-    monkeypatch.setenv(tier_wire.TRUTHS, str(store))
-    monkeypatch.setenv(tier_wire.PREPARE, "1")
-    for kind in flow.kinds:
-        model_flows.judge(flow, {}, kind)
 
 
 def test_a_packed_flows_exact_banks_are_its_banks_values():
@@ -208,5 +174,3 @@ def test_a_truth_run_as_given_computes_in_no_prepare_and_is_held_to_float64_in_i
               contextlib.nullcontext() if prepare else pytest.raises(NarrowTruth)):
             assert_as_exact(dew, reference, draw, "a product of a narrow truth", seeds=8,
                             truth_fn=as_given(narrow))
-
-

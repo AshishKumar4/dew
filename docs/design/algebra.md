@@ -156,7 +156,11 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     neither flush nor overflow (row 13162); that move is not admitted today. A row or column scale
     can be lifted along the axis a product keeps (`(diag(s) X) Yᵀ ≡ diag(s) (X Yᵀ)`). An extremum
     stays over its written rounded products: scaling can collapse distinct values into a tie and
-    change how its cotangent is shared.
+    change how its cotangent is shared. A derivation whose forms nothing differentiates (a template's
+    own walk, `derive.Reduction.undifferentiated`) of the fast class takes a positive literal scale out of
+    it (`rules.UNDIFFERENTIATED`, the same bits): attention's forward takes its raw products' maximum and
+    scales it once a row, as FA3 does (M-NA-95b); an accurate form's scaled tile is formed anyway for the
+    comparison that holds its largest weight to one.
     The direct transposed byte product distinguishes the RHS kept axis. It lifts a positive dyadic
     scale only over exact byte casts and full float32 accumulation with at most 256 contracted entries
     (row 13172): every integer partial sum fits, and the shift stays normal for each nonzero term.

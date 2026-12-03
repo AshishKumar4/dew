@@ -11,6 +11,7 @@ partly, with key heads split in the other order from the query heads, or with he
 rows' arguments name.
 """
 
+
 import functools
 import math
 
@@ -22,7 +23,7 @@ from attention_oracle import attention_terms, kept, traced_attention_terms
 from flax import linen as nn
 from generation_support import here
 from jax.sharding import Mesh, PartitionSpec
-from reference_error import assert_as_exact, with_gradients
+from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 from sharded import MOVES, assert_runs_per_shard
 from test_attention_template import (
     DTYPES,
@@ -47,21 +48,28 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.inputs import counted_places
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_route
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import Numerics
 
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
+
+
 MESH_TENSOR, MESH_HEADS = 4, 8
 """The tensor shards of the per-shard test's mesh, beside its `ROWS` data shards, and its query heads: two on
 each tensor shard, over one or two key heads, which is fewer than the shards."""
+
+
 MESH_SEEDS = 512
 """A per-shard site's draws where none is sized for it (`seeds_for` with one device compared with itself:
 the fewest, doubling from `FEWEST_SEEDS`, that resolve the factor)."""
+
+
 WIDE_SEEDS = {6: 64, 8: 8}
 """The partly split and gathered key heads' sites' draws by their key heads, sized by `seeds_for` paired,
 the split run against each arm it is compared with (the shares on one device and the reference path): 16
 and 64 over six key heads, 8 and 8 over eight either way (ET-WIDESEEDS, row 2195: at 512 each site took
 117 to 120 s of a CPU task)."""
+
 
 CASES = {
     "full-grouped": {},
@@ -148,6 +156,8 @@ SINK_SITES = {"sinks-softcap": {"float32": 16, "bfloat16": 32},
 """The seeds of each case with sinks at `SINK_HEADS`, sized by `seeds_for` there (the reference against
 itself): a head's sink gradient is one value a draw, so at the site's `HEADS` the cache calls' did not
 resolve within 512 seeds (bf16) and needed 256 to 512 elsewhere; the other cases resolve at `SEEDS`."""
+
+
 SINK_HEADS = (32, 8)
 """The query and key heads of a case with sinks: enough sink gradients a draw to resolve in few seeds."""
 
@@ -180,14 +190,22 @@ MESH_CASES = {
 }
 """The calls the per-shard test takes, each with sinks: its ids, lengths, starts, block groups, key validity
 and places split with their rows."""
+
+
 WIDE_HEADS = 24
 """The query heads of the partly split mesh tests: eight ways over the tensor and expert axes, three on each
 shard."""
+
+
 WIDE_SHARDS = 8
 """The shards those query heads split over: a tensor axis of two and an expert axis of four."""
+
+
 QUERY_HEADS_EIGHT_WAYS = (("activation_heads", ("tensor", "expert")),)
 """The query heads' rule when they split over the tensor and expert axes together, as a trainer's layout may
 split them."""
+
+
 PARTLY_SPLIT_KEY_HEADS = {
     6: (*QUERY_HEADS_EIGHT_WAYS, ("activation_kv", ("tensor", "expert")), ("activation_kv", "tensor"),
         *DEFAULT_RULES),
@@ -195,12 +213,18 @@ PARTLY_SPLIT_KEY_HEADS = {
 }
 """Rules that split the key heads over the tensor axis alone: six, which the full split does not divide, and
 eight, which the tensor axis splits only in part of the query heads' eight ways."""
+
+
 KEY_HEADS_LEADING_THE_OTHER_WAY = (*QUERY_HEADS_EIGHT_WAYS, ("activation_kv", ("expert", "tensor")),
                                    *DEFAULT_RULES)
+
+
 HEADS_BEFORE_ROWS = (*QUERY_HEADS_EIGHT_WAYS, ("activation_kv", ("tensor", "expert")),
                      ("activation_batch", "expert"), *DEFAULT_RULES)
 """Rules under which the heads take the expert axis before the rows can: a query, its keys and its values
 keep every row on each shard, where a `[B, S]` argument alone would split its rows over the expert axis."""
+
+
 """Rules that split eight key heads over the expert and tensor axes, in the other order from the query
 heads."""
 
@@ -634,6 +658,98 @@ def test_the_mosaic_mainloop_lowers_on_each_shards_own_rows_and_heads(axes, whol
     assert not moved, moved
 
 
+def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
+    """`attend` runs a score hook and the initial state, and an output hook on its output, its backward
+    differentiating through it: the hooked call on par with the hook of the unhooked one, its output and
+    every operand's gradient (check 1)."""
+    query, key, value, sinks, _ = drawing(QUERIES, KEYS, jnp.float32, sinks=True)(0)
+    assert sinks is not None
+    spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
+    hooks = template.Hooks(score=Hook(template.Capped(SOFTCAP)),
+                           initial=template.sinks(sinks, ROWS, QUERIES, WIDTH))
+    assert attention_route.attend(query, key, value, spans, hooks).shape == (ROWS, QUERIES, HEADS, WIDTH)
+
+    def hooked(query, key, value):
+        return attention_route.attend(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    def after(query, key, value):
+        return jnp.tanh(attention_route.attend(query, key, value, spans, template.Hooks()))
+
+    def draw(seed):
+        query, key, value, _, cotangent = drawing(QUERIES, KEYS, jnp.float32, sinks=False)(seed)
+        return query, key, value, cotangent
+
+    def truth(query, key, value):
+        return template.reference(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    assert_as_exact(jax.jit(with_gradients(hooked)), jax.jit(with_gradients(after)), draw,
+                    "the route's output hook", seeds=FEWEST_SEEDS, truth_fn=with_gradients(truth))
+
+
+@pytest.mark.parametrize("form", attention_route.FORMS)
+def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
+    """A bfloat16 call's output hook reads the normalized output in fp32 and the output narrows once after
+    it, as the template's contract takes it (`reference`): four keys of zero logits over values 1, 1, 1 and
+    1 + 2^-7 in one column, whose mean 1 + 2^-9 a bfloat16 reads as 1, under a hook taking that column to
+    its gate over `o - 1`: 512 times the gate where the mean is held, inf where the output narrowed first
+    (row 15224). Its output and its gradients of the query, key, value and gate on par with the reference
+    (check 1), in each form (the fast one keeps its output for the backward's D, the accurate one its
+    split sums). The gates are powers of two, so the hook's cotangent `-gate dO / (o - 1)^2` is a bfloat16's,
+    as the backward's launches take it."""
+    shape = (1, 4, 1, 16)
+    spans = template.spans(shape[1], shape[1], shape[0], causal=False)
+
+    def hook(out, gate):
+        return out.at[:, 0].set(gate[:, 0] / (out[:, 0] - 1))
+
+    def hooked(gate):
+        return template.Hooks(output=Hook(hook, (Side(gate, template.Kind.OUTPUT),)))
+
+    def ours(query, key, value, gate):
+        return attention_route.attend(query, key, value, spans, hooked(gate), accurate=form == "accurate")
+
+    def contract(query, key, value, gate):
+        return template.reference(query, key, value, spans, hooked(gate))
+
+    def draw(seed):
+        values, signs, powers, cotangent = jax.random.split(jax.random.key(seed), 4)
+        zeros = jnp.zeros(shape, jnp.bfloat16)
+        value = jax.random.normal(values, shape, jnp.bfloat16).at[0, :, 0, 0].set(1)
+        signed = jnp.where(jax.random.bernoulli(signs, 0.5, shape), 1.0, -1.0)
+        gate = (signed * 2.0 ** jax.random.randint(powers, shape, -2, 3)).astype(jnp.bfloat16)
+        return (zeros, zeros, value.at[0, 3, 0, 0].add(2 ** -7), gate,
+                jax.random.normal(cotangent, shape, jnp.bfloat16))
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
+                    f"an output hook past a {form} bfloat16 call", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("form", attention_route.FORMS)
+def test_an_output_hooks_cotangent_past_float16_holds(form):
+    """A float16 call's output hook whose cotangent passes float16's largest, which the backward's launches
+    take it at: 32 keys of zero logits over values of 1 + 2^-10 in one column under a hook of 1 / (o - 1)
+    there, a unit cotangent `-2^20` past it, each key's value gradient `-2^15`, finite as the reference's
+    (it read inf, row 15224's second review). Its output and gradients on par with the reference (check 1)."""
+    shape, keys = (1, 1, 1, 16), 32
+    spans = template.spans(shape[1], keys, shape[0], causal=False)
+    hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].set(1 / (out[:, 0] - 1))))
+
+    def ours(query, key, value):
+        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
+
+    def contract(query, key, value):
+        return template.reference(query, key, value, spans, hooks)
+
+    def draw(seed):
+        width = (shape[0], keys, 1, shape[3])
+        value = jax.random.normal(jax.random.key(seed), width, jnp.float16).at[0, :, 0, 0].set(1 + 2 ** -10)
+        return (jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value,
+                jnp.ones(shape, jnp.float16))
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
+                    f"an output hook's cotangent past a {form} float16 call", seeds=FEWEST_SEEDS)
+
+
 def test_a_pass_the_mosaic_mainloop_declines_reports_its_reason_under_its_row():
     """A pass the Mosaic mainloop declines on a GPU is taken by a later mainloop, and its route reports
     Mosaic's own reason (the analysis's code and detail) under the row its requirement declares, so the
@@ -742,6 +858,35 @@ def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on
     assert sliced and not any(sliced), sliced
 
 
+def test_a_value_of_its_keys_columns_under_a_key_prologue_taken_first_streams_the_keys_as_given():
+    """`KeyColumns(512)` of 576-wide keys under a key prologue whose side is each key head's own
+    (`Kind.HEAD`, which the template's kernels cannot place over the shards' query heads, so the call applies
+    it first, `_prologues_in`), lowered for an H100 on its Mosaic mainloop: no launch reads the key's slot as
+    its values, which are the keys as given, not as the prologue turned them (row 15208: the launch read
+    the prologued keys as its values, all-one values attending to twos)."""
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    query = jax.ShapeDtypeStruct((1, 256, 4, 576), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, 256, 2, 576), jnp.bfloat16)
+    scale = jax.ShapeDtypeStruct((2,), jnp.float32)
+
+    def scaled(tile, positions, factor):
+        del positions
+        return (tile.astype(jnp.float32) * factor).astype(tile.dtype)
+
+    def attend(query, key, scale):
+        return attention.scaled_dot_product_attention(
+            query, key, attention.KeyColumns(512), causal=True, implementation="template",
+            key_prologue=Hook(scaled, (Side(scale, template.Kind.HEAD),)))
+
+    with generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"):
+        lowered = jax.jit(attend).trace(query, key, scale).lower(lowering_platforms=("cuda",))
+    keyed = [call.operands[2] == call.operands[1] for call in custom_calls(lowered)
+             if call.target == "mosaic_gpu_v2"]
+    assert keyed and not any(keyed), keyed
+
+
 def test_backward_route_declines_and_runs_with_its_rounded_flag():
     """Row 6729: `attention_mosaic.backward_declined` and `attention_route.backward` accept `rounded=False`
     consistently, matching `operand_dtypes`' unrounded key/value gradient execution."""
@@ -759,5 +904,3 @@ def test_backward_route_declines_and_runs_with_its_rounded_flag():
         grads = attention_route.backward(q, q, q, spans, template.Hooks(), q, residuals=residuals,
                                          rounded=False, interpret=True)
     assert grads.key.dtype == jnp.float32 and grads.value.dtype == jnp.float32
-
-

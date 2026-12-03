@@ -994,7 +994,7 @@ def test_a_runs_pytest_is_given_what_is_left_of_its_task_after_its_epochs(ci, tm
         raise Started
 
     faked = types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep)
-    monkeypatch.setattr(ci, "time", faked)
+    monkeypatch.setattr(ci.running, "time", faked)  # the clock a task's run reads (tools/armada/running.py)
     monkeypatch.setattr(ci, "epochs_of", slow)
     monkeypatch.setattr(ci, "watched_pytest", started)
     with pytest.raises(Started):

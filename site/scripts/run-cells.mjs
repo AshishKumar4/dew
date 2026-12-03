@@ -2,8 +2,8 @@
 // live pool, one after another as a visitor would: the hero, each pool cell of snippets/cells.json, text
 // generation and the sampler. Each must finish with output it produced, not its recording, and is
 // screenshotted at 1440 and 390 wide. Exits 1 if the page lacks one of them, or any stops with an error, shows
-// nothing new, or has not finished within its time. Use preview.dewml.dev: its Turnstile key always passes
-// for a headless browser, and it runs on the same pool as dewml.dev.
+// nothing new, or has not finished within its time. It runs on the deployed site, dewml.dev, against production's
+// live pool and Turnstile: there is no hosted preview (retired 2026-12-02).
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';

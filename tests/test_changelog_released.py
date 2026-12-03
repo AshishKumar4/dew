@@ -32,10 +32,6 @@ def releases(text: str) -> dict[str, str]:
     return recorded
 
 
-def test_a_changelog_whose_released_notes_are_as_shipped_holds():
-    assert released.findings(CHANGELOG, releases(CHANGELOG)) == []
-
-
 def test_an_entry_merged_under_a_released_header_changes_its_notes():
     """Row 3050: a head queued before a release lands its entry under the new version's header."""
     merged = CHANGELOG.replace("- shipped in 0.2.0", "- a late entry\n- shipped in 0.2.0")

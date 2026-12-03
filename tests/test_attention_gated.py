@@ -70,7 +70,7 @@ def test_epilogue_registers_follow_last_uses_across_a_nested_hook():
 
     serial, plan = price(chain)
     parallel, _ = price(branched)
-    chunk = plan.epilogue_chunk(family, width, jnp.bfloat16)
+    chunk = plan.epilogue_chunk(family, width, jnp.bfloat16, rows=rows)
     def required(*dtypes):
         return (resources.live_registers(family, carried, [(rows, chunk, dt) for dt in dtypes])
                 + 2 * family.row_registers(rows, jnp.float32))

@@ -4,6 +4,7 @@
 walk merged, and are held on par against the float64 truth (check 1). The derived forms replace the oracle
 only on par with it and no slower in the kernel."""
 
+
 import contextlib
 import dataclasses
 from pathlib import Path
@@ -12,17 +13,28 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import shaped, walked
 from generation_support import COMPILES_ON_CPU
+from jax.extend import core as jcore
 from reference_error import assert_as_exact
 
+from dew.algebra import SATURATION, derive
 from dew.nn.kernels import decode_launch, generation
-from dew.nn.kernels.templates import attention as template, attention_portable
+from dew.nn.kernels.templates import attention as template, attention_algebra as algebra, attention_portable
 from dew.nn.precision import float32_einsum
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
+
+
 ROWS, KEYS, WIDTH, TILE = 16, 96, 32, 32
+
+
 QUERY_PLACES = jnp.arange(ROWS) * (KEYS // ROWS)
+
+
 KEY_PLACES = jnp.arange(KEYS)
+
+
 MASKS = {
     "full": lambda: jnp.ones((ROWS, KEYS), bool),
     "causal": lambda: KEY_PLACES[None, :] <= QUERY_PLACES[:, None],
@@ -51,11 +63,111 @@ def attended(logits: jax.Array, seen: jax.Array, values: jax.Array) -> jax.Array
     return float32_einsum("qk,kd->qd", jax.nn.softmax(logits, axis=-1, where=seen), values)
 
 
+FACTOR = float(np.float32(0.0883883 * np.log2(np.e)))
+"""A d128 call's factor, its scale times log2(e) as the fold rounds it (`Forward.factor`)."""
+
+
+def _scaled_walk(*, undifferentiated: bool):
+    """The fold's derived forms over raw products times `FACTOR` (`declaration`'s `factor`), with the
+    rewrites only undifferentiated forms take or without them, each tile's maxima, totals and sums."""
+    declared = dataclasses.replace(algebra.declaration(base2=True, factor=FACTOR),
+                                   undifferentiated=undifferentiated)
+    forms = derive.derive(declared, accurate=False, saturation=SATURATION)
+
+    def run(products, value):
+        values = {"logits": products, "values": value}
+        states, state = [], forms.init(shaped(tiles(values, 0)))
+        for tile in range(KEYS // TILE):
+            state = forms.step(state, tiles(values, tile))
+            states.append(state)
+        return states
+
+    return run
+
+
+def _bits(value) -> np.ndarray:
+    """A float array's bits, so signed zeros and NaN payloads compare apart."""
+    held = np.asarray(value)
+    return held.view(np.dtype(f"uint{8 * held.dtype.itemsize}"))
+
+
+def _raw_peaks(program) -> list[bool]:
+    """For each tile maximum (a `reduce_max` over a `[ROWS, TILE]` tile) of `program`, whether it reads a
+    walk's input tile as it is, its products, and only a multiply by a literal reads its result."""
+    made = {out: equation for equation in program.eqns for out in equation.outvars}
+    readers: dict = {}
+    for equation in program.eqns:
+        for atom in equation.invars:
+            if isinstance(atom, jcore.Var):
+                readers.setdefault(atom, []).append(equation)
+
+    def sliced(atom) -> bool:
+        # The input itself, or a slice of it (a tile of the walk's products).
+        while (equation := made.get(atom)) is not None:
+            if equation.primitive.name not in ("slice", "dynamic_slice", "squeeze", "reshape"):
+                return False
+            atom = equation.invars[0]
+        return atom in program.invars
+
+    found = []
+    for equation in program.eqns:
+        if (equation.primitive is jax.lax.reduce_max_p
+                and getattr(equation.invars[0].aval, "shape", None) == (ROWS, TILE)):
+            raw = sliced(equation.invars[0])
+            scaled = list(readers.get(equation.outvars[0], []))
+            found.append(raw and bool(scaled) and all(
+                reader.primitive is jax.lax.mul_p and any(isinstance(atom, jcore.Literal)
+                                                           for atom in reader.invars) for reader in scaled))
+    return found
+
+
+def test_an_undifferentiated_fold_takes_its_tiles_maxima_once_a_row_to_the_same_bits():
+    """Attention's forward forms, which nothing differentiates, take a tile's maximum over its raw products
+    and scale it once a row (`rules.UNDIFFERENTIATED`, FA3's arithmetic), where without the rule the maximum
+    reads the scaled logits (M-NA-95b: a multiply a logit fed it alone); every state of the walk the same
+    bits as without it, masked keys at -inf, a row of no key, rows of zeros of either sign and a row whose
+    products pass float32's largest at the scale included."""
+    logits, value = draw(7)
+    seen = MASKS["padded"]() & MASKS["causal"]()
+    products = (jnp.where(seen, logits, -jnp.inf).at[3].set(-jnp.inf).at[4].set(-0.0).at[5].set(0.0)
+                .at[6].set(jnp.float32(3e38)))
+    once = jax.jit(_scaled_walk(undifferentiated=True))(products, value)
+    each = jax.jit(_scaled_walk(undifferentiated=False))(products, value)
+    for step, (ours, theirs) in enumerate(zip(once, each, strict=True)):
+        for mine, other in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
+            np.testing.assert_array_equal(_bits(mine), _bits(other), err_msg=f"step {step}")
+    rewritten = _raw_peaks(jax.make_jaxpr(_scaled_walk(undifferentiated=True))(products, value).jaxpr)
+    written = _raw_peaks(jax.make_jaxpr(_scaled_walk(undifferentiated=False))(products, value).jaxpr)
+    assert rewritten and all(rewritten), rewritten
+    assert written and not any(written), written
+
+
+def test_an_accurate_walk_over_raw_products_at_a_subnormal_scale_derives():
+    """Row 15214: the accurate form over raw products at a subnormal scale (float32's 2^-127, the
+    declaration's `raw`), its weights `exp((s - max s) c)`, derives (its walk reads the scale's positivity,
+    which no flushing extremum reads) and walks finite where the reference is: only the extremum's rewrite
+    needs a normal scale (`rules.normal_scale`)."""
+    raw = float(np.float32(2.0 ** -127))
+    forms = derive.derive(algebra.declaration(base2=False, natural=True, raw=raw), accurate=True,
+                          saturation=SATURATION)
+    logits, value = draw(3)
+    state = walked(forms, [tiles({"logits": logits, "values": value}, tile) for tile in range(KEYS // TILE)])
+    finished = forms.finish(state, {"logits": logits, "values": value}, shapes=shaped(tiles(
+        {"logits": logits, "values": value}, 0)))
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(finished))
+
+
 LENGTH, DEPTH, BLOCK = 64, 32, 16
+
+
 SCALE = DEPTH ** -0.5
+
+
 SPANS = {"full": {}, "causal": {"causal": True},
          # Its first queries before the keys' start: rows of no key.
          "started": {"causal": True, "starts": jnp.array([LENGTH // 8])}}
+
+
 TILES = attention_portable.Tiles(BLOCK, BLOCK, BLOCK)
 
 
@@ -216,5 +328,3 @@ def test_tcgen05_rows_prices_natural_exp_and_defers_same_residency_column_splits
         found = compile_mosaic_kernels(
             [KernelCase("natural-128x64", lambda: (natural_fwd, (q, k, k)))], "sm100")
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
-
-

@@ -7,6 +7,7 @@ below: no deadlock, no aliased parity, no early arrival, no read before its writ
 its read. And the checker catches each class it names: a flipped parity, a missing arrival, an early release,
 each a counterexample trace."""
 
+
 import functools
 
 import jax
@@ -18,9 +19,10 @@ from ring_protocol import Event, Violation, _Splat, explore, programs
 from test_mosaic_toolkit import _multiplying
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import mosaic_sm90, rings, swizzling
+from dew.nn.kernels.templates import mosaic, mosaic_sm90, rings, swizzling
 
 BLOCK = (64, 64)
+
 
 BOUNDS = {"stages": (1, 2, 3, 4), "consumers": (1, 2, 3), "tiles": ((3,), (2, 0, 3), (1, 4)),
           "in_flight": (0, 1), "unrolled": (False, True)}
@@ -28,8 +30,10 @@ BOUNDS = {"stages": (1, 2, 3, 4), "consumers": (1, 2, 3), "tiles": ((3,), (2, 0,
 persistent tile's steps (an empty tile among them, its walk inactive), a step's products in flight past it,
 and a rotation unrolled or a step a trip."""
 
+
 CASES = [case for case in ring_protocol.configurations(**BOUNDS) if case["in_flight"] < case["stages"]]
 """Every configuration of `BOUNDS` a walk takes: fewer steps in flight than its ring's slots."""
+
 
 STREAMS = ("a", "b")
 """The streams a two-ring walk reads, each step a slot of each (a GEMM's operands), drained together
@@ -40,7 +44,7 @@ STREAMS = ("a", "b")
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
            among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
-           products: bool = False):
+           products: bool = False, deferred: bool = False):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
@@ -50,8 +54,10 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
     first consumer loading every ring where `fed` (`mosaic_sm90.FED`: no producer), each tile's steps two
     adjacent segments cut at `split` where given (`PersistentWalk`'s segments, their bounds traced), each
     step a warpgroup product of its first two streams' slots into its accumulator where `products` (its
-    reads the product's, asynchronous until a wait retires it): each warpgroup's program and the barriers'
-    arrivals (`ring_protocol.programs`)."""
+    reads the product's, asynchronous until a wait retires it), and where `deferred` a second product, of
+    its first stream's slot and its last stream's slot of the step before, issued at the step's start and
+    the last step's drained after the walk (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV): each
+    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
     family = mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
@@ -81,6 +87,23 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
 
                 stepped = _multiplying(family, *names[:2], interpret=False) if products else step
                 shapes = (BLOCK,) if products else ()
+                if deferred:
+                    def stepped(index, slots, carry, accumulators):
+                        del index
+                        fresh, summed = accumulators
+                        fresh = family.products(fresh, slots[names[0]], slots[names[1]], accumulate=False)
+                        summed = family.products(summed, slots[names[0]], slots.previous(names[-1]))
+                        family.read(fresh, pending=1)
+                        return carry, (fresh, summed)
+
+                    def drain(slots, carry, accumulators):
+                        # No stream's slot of its own past the walk's last step: the last step's alone.
+                        fresh, summed = accumulators
+                        before = slots.previous(names[-1])
+                        return carry, (fresh, family.products(summed, before, before))
+
+                    walk(stepped, None, (BLOCK, BLOCK), deferred=(names[-1],), drain=drain)
+                    return
                 if split is None:
                     walk(stepped, None, shapes)
                     return
@@ -105,6 +128,95 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                            grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
     rows = max(sum(tiles), 1) * BLOCK[0]
     return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + (not fed))
+
+
+LOGITS = mosaic.Product("a", "s", left="o", ahead=True)
+"""A walk's product issued a step ahead of its read (`Issuer.scored`): the logits of stream `a`'s slots
+against the tile's once block `o`, as an attention forward's `Q Kᵀ`."""
+
+
+AHEAD_CASES = [case for case in ring_protocol.configurations(
+    stages=(2, 3), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1), unrolled=(False,))
+    if case["in_flight"] < case["stages"]]
+"""An ahead walk's configurations: two slots at least (`mosaic.ahead_stages`), its weighted product in flight
+past its step or not."""
+
+
+@functools.cache
+def ahead_walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool):
+    """The ring family's persistent walk over streams `a` and `b` and a once block `o`, each step reading its
+    logits (`LOGITS`: issued by the step before it into the walk's one accumulator, `ahead_scoped`, the
+    next step's issued after the read where more follow) and then issuing `o @ b` into its accumulator,
+    which runs past the step where `in_flight` (FlashAttention 3's PV under the next logits): each
+    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
+    family = mosaic_sm90.WGMMA
+    starts = [sum(tiles[:index]) for index in range(len(tiles))]
+
+    def body(x_gmem, out_gmem):
+        def scope(*, streams):
+            def schedule(index):
+                tile = index[0]
+                view = (x_gmem, lambda step: (tile_value(tile, starts) + step, 0))
+                held = {"o": (x_gmem, lambda step: (tile, 0))}
+                steps = tile_value(tile, tiles)
+                return steps > 0, steps, dict.fromkeys("ab", view), tile, held
+
+            def issue(wg, tile, walk, *, active):
+                held = walk.once()
+
+                def step(index, slots, carry, accumulators):
+                    (acc,) = accumulators
+                    family.scored(LOGITS, held["o"], index, slots, BLOCK, pending=in_flight)
+                    return carry, (family.products(acc, held["o"], slots["b"]),)
+
+                family.ahead_scoped(BLOCK, lambda: walk(step, None, (BLOCK,), products=(LOGITS,)))
+
+            family.persist(streams["walked"], (len(tiles),), schedule, issue, lambda *_, **__: None,
+                           consumers=consumers, axis="programs", outputs=(), interpret=False,
+                           in_flight=in_flight, unrolled=unrolled, once=streams["once"])
+
+        family.scoped(scope, streams={
+            "walked": family.streams(dict.fromkeys("ab", (BLOCK, jnp.bfloat16)), stages, consumers),
+            "once": family.streams({"o": (BLOCK, jnp.bfloat16)}, 1, consumers)})
+
+    kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
+                           grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
+    rows = max(sum(tiles), 1) * BLOCK[0]
+    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + 1)
+
+
+@pytest.mark.parametrize("case", AHEAD_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
+    for c in AHEAD_CASES])
+def test_a_walk_issuing_its_logits_ahead_holds_every_property_in_every_interleaving(case):
+    """A walk whose logits each step reads were issued by the step before it (`Issuer.scored`), its weighted
+    product kept in flight past its step or not: every interleaving explored, each property held, its
+    logits' stream read a step early, its slot given back by the step that reads its product (`Slots.held`),
+    the other a step later (`rings.released`), the last step's settle counting the products every run
+    issues (`sure_commits`)."""
+    threads, arrivals = ahead_walked(**case)
+    # Each step's two slots and each active tile's once block.
+    loads = 2 * sum(case["tiles"]) + sum(steps > 0 for steps in case["tiles"])
+    assert sum(event.kind == "load" for event in threads[-1]) == loads
+    assert explore(threads, arrivals) > 0
+
+
+DEFERRED_CASES = [dict(case, streams=("a", "b", "v")) for case in ring_protocol.configurations(
+    stages=(2, 3), consumers=(1, 2), tiles=((3,), (2, 1)), in_flight=(0,), unrolled=(False,))]
+"""A deferred walk's configurations: two or three slots, one or two consumers, a tile of one step among them,
+no other product in flight past its step."""
+
+
+@pytest.mark.parametrize("case", DEFERRED_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}" for c in DEFERRED_CASES])
+def test_a_walk_deferring_a_streams_products_holds_every_property_in_every_interleaving(case):
+    """A walk whose step issues its last stream's product of the step before's slot (`Slots.previous`),
+    the last step's drained after its walk: every interleaving explored, each property held, each slot of
+    the deferred stream given back once, a step late (the last by the drain), each of the others at its own
+    step."""
+    threads, arrivals = walked(**case, deferred=True)
+    assert sum(event.kind == "load" for event in threads[-1]) == 3 * sum(case["tiles"])
+    assert explore(threads, arrivals) > 0
 
 
 @functools.cache
@@ -157,9 +269,11 @@ GATHERED = (32, 64)
 three load warps, so the first issues two (`gathered.Gathers.tiles`); its rows the product's contraction (a
 kernel gradient's gathered tokens)."""
 
+
 PLAIN = (128, 32)
 """The plain stream's step: the product's left operand, a tcgen05 accumulator's 128 rows over the gathered
 block's rows."""
+
 
 ACCUMULATOR = (128, 64)
 """A tile's accumulator in tensor memory, the plain block times the gathered one, which the walk's turns
@@ -525,5 +639,3 @@ def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows,
     (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), jnp.zeros((16,), jnp.int32), threads=1)
     assert [event.kind for event in events if event.kind.startswith("cp_")][:2] == ["cp_copy", "cp_commit"]
     assert bool(ring_protocol.cp_async_violations(events)) == refused
-
-

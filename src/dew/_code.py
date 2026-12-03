@@ -24,17 +24,20 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
 import sys
 import threading
-from collections.abc import Collection, Mapping, Sequence
+import types
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
 from dew._imports import Walk
 from dew._records import JSON
+from dew._sources import function_reads, own_source
 
 _log = logging.getLogger(__name__)
 
@@ -111,6 +114,27 @@ SELECTED = {"dew.quantization:_complex_in_float.get_intercept_map:module": "UNQU
 """Each dynamic import site that imports the modules of the dotted names a literal table of its module holds
 (`module.function` keys), which a closure follows as it follows a stated import."""
 
+class Unscoped(Exception):
+    """The code a record would key on reaches past what a closure of its modules bounds (`scoped_digest`):
+    an import by a computed name not `REVIEWED`, a file gone since the tree was listed, or one no revision
+    ties."""
+
+
+class _Unreviewed(Exception):
+    """A closure holding dynamic import sites not `REVIEWED`, which its message names."""
+
+
+def _closure_digest(roots: tuple[str, ...]) -> str:
+    """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
+    each by its path and contents as this process's snapshot of the tree holds them (`_digest`); raising
+    `_Unreviewed`, `_Changed` or `_Untied` where no closure bounds it."""
+    modules, sites = _kept_closure(roots)
+    unreviewed = sorted(set(sites) - REVIEWED.keys())
+    if unreviewed:
+        raise _Unreviewed(", ".join(unreviewed))
+    return _digest(modules)
+
+
 @functools.cache
 def code_digest(*roots: str) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
@@ -120,18 +144,31 @@ def code_digest(*roots: str) -> str:
     logged (its code could import any module), or where a file the walk reads is gone since the tree was
     listed (`_Changed`): keyed by the snapshot, as the process's imports are by the tree they read."""
     try:
-        modules, sites = _kept_closure(roots)
-        unreviewed = sorted(set(sites) - REVIEWED.keys())
-        if unreviewed:
-            _log.warning("the code of %s imports by computed names at %s, none reviewed "
-                         "(dew._code.REVIEWED): its records are keyed by all of Dew's code",
-                         ", ".join(roots), ", ".join(unreviewed))
-            return whole_digest()
-        return _digest(modules)
+        return _closure_digest(roots)
+    except _Unreviewed as unreviewed:
+        _log.warning("the code of %s imports by computed names at %s, none reviewed "
+                     "(dew._code.REVIEWED): its records are keyed by all of Dew's code",
+                     ", ".join(roots), unreviewed)
+        return whole_digest()
     except _Changed:
         return whole_digest()
     except _Untied as untied:
         return _untied_digest(str(untied))
+
+
+@functools.cache
+def scoped_digest(*roots: str) -> str:
+    """`code_digest` where a closure of `roots` bounds it, refused (`Unscoped`) where that would key on every
+    file of Dew's or on this process alone: what a record keyed only by the code it names reads (a rung,
+    `dew.training.rungs`), which keeps none rather than one every edit moves (row 15198)."""
+    try:
+        return _closure_digest(roots)
+    except _Unreviewed as unreviewed:
+        raise Unscoped(f"the code of {', '.join(roots)} imports by computed names at {unreviewed}, none "
+                       "reviewed (dew._code.REVIEWED)") from None
+    except (_Changed, _Untied) as unread:
+        raise Unscoped(f"the code of {', '.join(roots)} is not the tree this process imported: "
+                       f"{unread or 'a file is gone since the tree was listed'}") from None
 
 
 @functools.cache
@@ -206,6 +243,70 @@ def provenance(values: Sequence[object]) -> frozenset[str] | None:
     return frozenset(module for module in modules if _path(module) is not None)
 
 
+def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable | types.ModuleType, ...]]:
+    """The modules of Dew's whose code `values` can run, and the callables among them whose code none of these
+    reads: each value they hold (`_held`) a class's own module, an instance's class's, and a callable's what
+    it runs. A function its own module (its code, and every module of Dew's that module imports, which the
+    names it reads are) with the values its closure's cells and its defaults hold, and a user's function each
+    global it reads too (`function_reads`). A module among the values held, however reached (a global, a
+    closure's cell, a default), is its own code: one of Dew's that module, one of the user's, whose calls
+    nothing here ties, among the second, a library's none (rows 15198, 15210: a step calling a helper of
+    Dew's through a module's alias, global or held, read none of the helper's code); a bound method its
+    receiver and its function; a wrapper what it wraps (a `functools.partial`'s function and arguments, a
+    wrapped function's `__wrapped__`, a wrapper's class the class it wraps and its wrapper's spec, as
+    `Quantization.apply` makes one); a builtin its receiver. A callable that holds none of these (an
+    instance of a library's class with no function to read) is among the second, its code none of Dew's
+    states: what reads a step's code keys none on it (`dew.training.rungs`). A library's module and a user's
+    own are no module of Dew's: its release, or its code as an identity states it, states it."""
+    from dew.registry import wrapper_layers
+
+    modules: set[str] = set()
+    unread: list[Callable | types.ModuleType] = []
+    seen: set[int] = set()
+    pending = list(values)
+    while pending:
+        for part in _held(pending.pop()):
+            if id(part) in seen:
+                continue
+            seen.add(id(part))
+            if isinstance(part, types.ModuleType):
+                if _path(part.__name__) is not None:
+                    modules.add(part.__name__)
+                elif own_source(part.__name__):
+                    unread.append(part)
+                continue
+            kind = part if isinstance(part, type) else type(part)
+            modules.add(kind.__module__)
+            # A wrapper's class (`dew.registry.WrapperClass`: Qwix's subclass a `Quantization` makes) runs the
+            # class it wraps under its wrapper's spec: each layer's spec a value it holds, the class within
+            # its code.
+            kind, layers = wrapper_layers(kind)
+            pending.extend(layer._dew_wrapper() for layer in layers)
+            modules.add(kind.__module__)
+            if isinstance(part, type) or not callable(part) or stated_class(kind):
+                continue
+            if isinstance(part, types.FunctionType):
+                modules.add(part.__module__)
+                for cell in part.__closure__ or ():
+                    # A cell its function has yet to fill holds nothing.
+                    with contextlib.suppress(ValueError):
+                        pending.append(cell.cell_contents)
+                pending.extend([*(part.__defaults__ or ()), *(part.__kwdefaults__ or {}).values()])
+                if own_source(part.__module__):
+                    pending.extend(function_reads(part)[1].values())
+            elif isinstance(part, types.MethodType):
+                pending.extend([part.__self__, part.__func__])
+            elif isinstance(part, functools.partial):
+                pending.extend([part.func, *part.args, *part.keywords.values()])
+            elif isinstance(part, types.BuiltinFunctionType | types.BuiltinMethodType):
+                pending.extend([] if isinstance(part.__self__, types.ModuleType) else [part.__self__])
+            elif (inner := inspect.unwrap(part)) is not part:
+                pending.append(inner)
+            else:
+                unread.append(part)
+    return frozenset(module for module in modules if _path(module) is not None), tuple(unread)
+
+
 def _slots(kind: type) -> tuple[str, ...]:
     """The attribute slots `kind` and its bases declare (`__slots__`), their own `__dict__` and weak
     reference slots left out."""
@@ -226,6 +327,12 @@ def op_provenance(op, arguments: Mapping[str, object]) -> frozenset[str] | None:
     fields = ([getattr(op, field.name) for field in dataclasses.fields(type(op))]
               if dataclasses.is_dataclass(type(op)) else [])
     return provenance([type(op), *fields, *(value for name, value in arguments.items() if name in op.HOOKS)])
+
+
+def scoped_code(root: str, modules: Collection[str]) -> list[str]:
+    """`provenance_code` of `root` and `modules` by each one's `scoped_digest`: refused (`Unscoped`) where
+    any would key on every file of Dew's or this process alone."""
+    return [scoped_digest(module) for module in (root, *sorted(modules))]
 
 
 def provenance_code(root: str, provenance: frozenset[str] | None) -> list[str]:

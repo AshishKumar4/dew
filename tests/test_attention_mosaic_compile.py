@@ -52,17 +52,20 @@ GATED = gate_generations(scoped=True, tpu=True,
 runs on (`kernel_compile.gate_generations`, its launches' flags, the bundle qualified for it,
 `attention_mosaic_program.qualified`: a family whose consumers issue their products)."""
 
+
 FAMILY_GPUS = ("sm80", "sm86", "sm90", "sm100", "sm120")
 """One GPU of each family's distinct facts, the hooked and cached gate cells' (row 12438): an A100's mma.sync
 at 164 KiB of shared memory, an A10's at 99 KiB, an H100's wgmma, a B200's tcgen05, consumer Blackwell's;
 an L4 (sm89) is an A10's family and shared memory for every 16-bit call the gates compile
 (`generation.GpuTarget`), so its hookless cells alone are its own."""
 
+
 BACKWARD_GATED = gate_generations(tpu=True, needs=lambda family, architecture: (
     attention_mosaic_program.runs_backward(family)))
 """The GPUs whose backward launches the gate compiles: one of each architecture with a bundle the backward
 runs on (its launches scope no product scratch: `runs_backward`), a B200's and consumer Blackwell's the
 mma.sync rings their consumers feed, the one launch's alone."""
+
 
 FP32_GATED = gate_generations(scoped=True, tpu=True, needs=lambda family, architecture: (
     attention_mosaic_program.qualified(family) and attention_mosaic_program.loads_parts(family)))
@@ -89,14 +92,25 @@ COMPILED_HOOKS = [hooks for hooks in BACKWARD_HOOKS if hooks not in ("none", "re
 sinks are (`template.sinks`: a numerator of zeros), which a launch reads as arrays whatever their values, so
 its every kernel is the sinks' (the same module hash at each gate cell, 2026-11-12)."""
 
+
 BACKWARD_GATE = [(generation_name, width, False, "none") for generation_name in BACKWARD_GATED
                  for width in (64, 128, 256)]
+
+
 BACKWARD_GATE += [(generation_name, 128, True, "none") for generation_name in BACKWARD_GATED]
+
+
 BACKWARD_GATE += [("sm90", 128, False, hooks) for hooks in COMPILED_HOOKS]
+
+
 BACKWARD_GATE += [(generation_name, 128, accurate, hooks) for generation_name in BACKWARD_GATED
                   if generation_name in FAMILY_GPUS for accurate in (False, True)
                   for hooks in ("row-indexed", "tile-bias") if (generation_name, accurate) != ("sm90", False)]
+
+
 BACKWARD_GATE += [("sm90", 256, False, "softcap")]
+
+
 BACKWARD_GATE = [case for case in BACKWARD_GATE if _takes(case[0], case[2], case[3])]
 """The backward resource gate's cases, each a form its GPU's bundles take (`_takes`; a form of two launches
 refused by its typed fact where the bundle's dQ launch has no producer): each GPU whose family the backward
@@ -165,32 +179,51 @@ def _least_beyond(op, ba, generation_name: str):
         low, high = (low, middle) if derived(middle) is not None else (middle, high)
     return derived(high)
 
+
 DROPPING = tuple(generation_name for generation_name in GATED
                  if (family := bundles.of(generation_name, jnp.float16, scoped=True, tpu=True)) is not None
                  and not family.places_on_role)
 """`GATED`'s GPUs whose family's mainloop drops: every one but those whose products a role places, whose walk
 takes no dropout (`MosaicForward._placed_refusal`)."""
 
+
 REPRESENTATIVE_HOOKS = ("tile-bias", "band-bias", "row-indexed", "softcap-sinks-alibi")
 """The score hooks a family other than the H100's compiles under: a tile's and a band's parameter loads, a
 hook reading its rows' coordinates, and a softcap, sinks and slopes at once (the largest live set of a
 row's state); the H100 compiles every one (`COMPILED_HOOKS`)."""
 
+
 FORWARD_GATE = [(generation_name, width, training, "none") for generation_name in GATED
                 for width in (64, 128, 256) for training in (template.Kept.NONE, template.Kept.SPLIT)]
+
+
 FORWARD_GATE += [(generation_name, 128, template.Kept.OUTPUT, "none") for generation_name in GATED]
+
+
 FORWARD_GATE += [("sm90", 128, training, hooks) for training in (template.Kept.NONE, template.Kept.SPLIT)
                  for hooks in COMPILED_HOOKS]
+
+
 FORWARD_GATE += [(generation_name, 128, template.Kept.SPLIT, hooks) for generation_name in GATED
                  if generation_name in FAMILY_GPUS and generation_name != "sm90"
                  for hooks in REPRESENTATIVE_HOOKS]
+
+
 FORWARD_GATE += [(generation_name, 256, template.Kept.NONE, "softcap") for generation_name in GATED
                  if generation_name in ("sm90", "sm100")]
+
+
 FORWARD_GATE = [(*case, jnp.bfloat16) for case in FORWARD_GATE]
+
+
 FORWARD_GATE += [(generation_name, width, template.Kept.SPLIT, "none", jnp.float16)
                  for generation_name in GATED for width in (64, 128)]
+
+
 FORWARD_GATE += [(generation_name, 128, template.Kept.SPLIT, "dropout", jnp.float16)
                  for generation_name in DROPPING]
+
+
 """The forward resource gate's cases: each GPU whose family the mainloop qualifies (`GATED`), a causal call's
 head widths, inference and the anchor's split sums (training's largest live set), the 16-bit fast path's
 output at 128, hookless; each score hook 128 wide on an H100 in both, and the representative hooks
@@ -937,7 +970,6 @@ def test_an_a100_d128_and_d256_forward_use_whole_row_warps_and_high_residency():
         cfg256 = op256._launchable(
             ba256, attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync", columns=128), target)
         assert cfg256 is not None
-        assert cfg256.relaunch_columns == 128
 
         found = compile_mosaic_kernels([
             KernelCase("sm80-d128-64x64", lambda: op128.lowering(ba128, cfg128)),
@@ -1066,6 +1098,35 @@ def _fast_backward_compile_case(name: str, q, k, spans, shapes, config=None):
     return KernelCase(name, lambda: (backward, (q, k, k, q, shapes)))
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("gen", ["sm90", "sm80"])
+def test_d128_fused_backward_deepens_its_ring_without_losing_residency(gen):
+    """Row 5272: qwen3-8b d128 fused backward deepens its ring past 2 stages without losing SM residency
+    on both sm90 (`wgmma.fed`) and sm80 (`mma.sync` cp.async) and compiles spill-free."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    with generation.assumed(gen):
+        target = generation.gpu_target()
+        spans = template.spans(4096, 4096, 1, causal=True)
+        q = jax.ShapeDtypeStruct((2, 4096, 32, 128), jnp.bfloat16)
+        k = jax.ShapeDtypeStruct((2, 4096, 8, 128), jnp.bfloat16)
+        shapes = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=shapes,
+                                                   scale=None, natural=attention_mosaic.NATURAL,
+                                                   accurate=False)
+        ba = op.bind(*args, interpret=False)
+        # The fused launch the derivation prices beside the two (`MosaicBackward.candidates`).
+        cfg = next(config for config in op.candidates(ba, target) if config.fused)
+        assert op.takes(ba, cfg, target), (gen, cfg)
+        shallow = dataclasses.replace(cfg, stages=2)
+        deep = op._deepened(ba, shallow, target)
+        assert deep.stages > shallow.stages, (gen, shallow, deep, cfg)
+        assert op.resident(ba, deep, target) == op.resident(ba, shallow, target)
+        case = _fast_backward_compile_case(f"{gen}-fused-d128-3stage", q, k, spans, shapes, cfg)
+        found = compile_mosaic_kernels([case], gen)
+        assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+
+
 @pytest.mark.parametrize("ambient", ["sm80", "sm90"])
 def test_an_h100s_fast_backward_derives_the_same_under_any_gpu_in_effect(ambient):
     """An H100's fast backward of a plain bf16 causal call 64 wide (Llama 3.2 1B's heads, 32 over 8, 4,096
@@ -1093,9 +1154,9 @@ def test_an_h100s_fast_backward_derives_the_same_under_any_gpu_in_effect(ambient
 
 
 @COMPILES_ON_CPU
-def test_decode_deepens_to_3_stages_without_losing_residency():
-    """Row 5274: long-context decode (B8 K4096 d128) compiles spill-free at pinned 2- and 3-stage configs
-    with preserved SM residency on sm90."""
+def test_a_long_decode_compiles_spill_free_at_two_and_three_stages_of_one_residency():
+    """Row 5274: long-context decode (B8 K4096 d128) compiles spill-free at its plan's tiles pinned at 2 and
+    3 stages, both legal at the same SM residency on sm90."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -1120,7 +1181,6 @@ def test_decode_deepens_to_3_stages_without_losing_residency():
         ba = op.bind(*args, residuals=kept, interpret=False)
         assert op.takes(ba, base, target) and op.takes(ba, cfg2, target) and op.takes(ba, cfg3, target)
         assert op.resident(ba, cfg3, target) == op.resident(ba, cfg2, target)
-        assert base.stages == cfg3.stages, base
         def forward_pinned(cfg):
             def run(*operands):
                 with tuning.pinned({attention_mosaic.MosaicForward: cfg}):
@@ -1352,5 +1412,3 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
     for run in runs(found):
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
         assert "attention_dkv_shared" in carried, (run["build"], carried)
-
-

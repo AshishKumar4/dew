@@ -3,17 +3,17 @@
 interface __BaseEnv_Env {
 	REQUESTS: RateLimit;
 	SNAPSHOT_COMMIT: "set-by-live-deploy";
-	ALLOWED_ORIGINS: "https://preview.dewml.dev" | "https://dewml.dev";
-	TURNSTILE_HOSTNAMES: "preview.dewml.dev" | "dewml.dev";
-	TURNSTILE_TEST_KEYS: "accept" | "refuse";
-	BUDGET_SECONDS: "14400" | "144000";
-	MAX_SESSIONS: "2" | "8";
+	ALLOWED_ORIGINS: "https://dewml.dev";
+	TURNSTILE_HOSTNAMES: "dewml.dev";
+	TURNSTILE_TEST_KEYS: "refuse";
+	BUDGET_SECONDS: "144000";
+	MAX_SESSIONS: "8";
 	WALL_SECONDS: "1200";
 	WARM_SECONDS: "600";
 	IDLE_SECONDS: "300";
 	IP_WINDOW_SECONDS: "600";
-	IP_STARTS: "10" | "3";
-	MIN_HOSTS: "0" | "2";
+	IP_STARTS: "10";
+	MIN_HOSTS: "0";
 	COORDINATOR: DurableObjectNamespace<import("./src/index").Coordinator>;
 	SHARED: DurableObjectNamespace<import("./src/index").SharedHost>;
 	POOL: DurableObjectNamespace<import("./src/index").ModelPool>;
@@ -24,26 +24,6 @@ declare namespace Cloudflare {
 	interface GlobalProps {
 		mainModule: typeof import("./src/index");
 		durableNamespaces: "Coordinator" | "SharedHost" | "SnapshotRegistry" | "SnapshotPreparer" | "ModelPool";
-	}
-	interface PreviewEnv {
-		REQUESTS: RateLimit;
-		SNAPSHOT_COMMIT: "set-by-live-deploy";
-		ALLOWED_ORIGINS: "https://preview.dewml.dev";
-		TURNSTILE_HOSTNAMES: "preview.dewml.dev";
-		TURNSTILE_TEST_KEYS: "accept";
-		BUDGET_SECONDS: "14400";
-		MAX_SESSIONS: "2";
-		WALL_SECONDS: "1200";
-		WARM_SECONDS: "600";
-		IDLE_SECONDS: "300";
-		IP_WINDOW_SECONDS: "600";
-		IP_STARTS: "10";
-		MIN_HOSTS: "0";
-		COORDINATOR: DurableObjectNamespace<import("./src/index").Coordinator>;
-		SHARED: DurableObjectNamespace<import("./src/index").SharedHost>;
-		POOL: DurableObjectNamespace<import("./src/index").ModelPool>;
-		SNAPSHOTS: DurableObjectNamespace<import("./src/index").SnapshotRegistry>;
-		PREPARER: DurableObjectNamespace<import("./src/index").SnapshotPreparer>;
 	}
 	interface Env extends __BaseEnv_Env {}
 }

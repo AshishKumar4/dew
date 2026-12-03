@@ -2,6 +2,7 @@
 with fla's reference, the Fenwick tree's level masks built level by level (fla/ops/log_linear_attn/naive.py),
 from float64, one sequence and packed documents (check 1)."""
 
+
 import functools
 import math
 
@@ -15,8 +16,12 @@ from dew.nn.kernels.log_linear import levels, log_linear_attention
 ROWS, LENGTH, GROUPS, HEADS, WIDTH, VALUES = 2, 136, 1, 2, 16, 8
 """Two rows of 136 tokens (nine levels: zero to six within a 64-token block, `log_linear.WITHIN`, seven and
 eight a recurrence each), one key group serving two value heads."""
+
+
 DOCUMENTS = ((0, 13, 50), (0, 70, 99))
 """Each row's packed documents' first tokens: a document of 86 and one of 70 tokens reach level seven."""
+
+
 SEEDS = {False: 32, True: 32}
 """Each site's declared seeds (one sequence, packed), sized by `seeds_for` on armada."""
 
@@ -75,19 +80,28 @@ def draw(seed: int, groups: int = GROUPS, heads: int = HEADS, dtype=jnp.float32)
             hosted(normal((ROWS, LENGTH, heads, VALUES)), dtype))
 
 
+WEIGHED_SEEDS = 32
+"""The weighed check's seeds at the two-key-heads site (`assert_as_exact`'s `conditioning`): a value
+gradient's row is a token's self-score times its weighted cotangent, one value the whole row is scaled by,
+so its worst row's error lies along it (`dew.parity._Draws.ruled`, collinear 0.99999997 on an EPYC 7713),
+and two equally exact fp32 orders of that one 16-term dot (its condition 3,173) part by their luck alone:
+the 7713's reference rounded it to 3.394e-5 from float64 where Dew's 1.558e-4, a 9684X's reference to Dew's
+very bits, and the row rule failed at 4.59 times it. The weighed check judges such an element in units of
+the reference's rounding there; at 32 seeds it decided the site on both classes (and at 64)."""
+
+
 def test_key_heads_serve_their_own_value_heads_packed():
     """Two key heads, each serving two value heads, over packed documents: the output and every operand's
     gradient on par with fla's reference (check 1), so each value head reads its own key head's scores
-    (the within-block scores formed once a key head, its value heads mapped inside it: head `g H/G + p`)."""
+    (the within-block scores formed once a key head, its value heads mapped inside it: head `g H/G + p`),
+    a worst row one value rules judged by the weighed check (`WEIGHED_SEEDS`)."""
     dew = functools.partial(log_linear_attention, max_segments=max(map(len, DOCUMENTS)))
     assert_packed_on_par(dew, naive, functools.partial(draw, groups=2, heads=4),
                          'log-linear attention, two key heads', packed=True, documents=DOCUMENTS,
-                         length=LENGTH, seeds=SEEDS[True])
+                         length=LENGTH, seeds=SEEDS[True], conditioning=WEIGHED_SEEDS)
 
 
 def _tokens(length: int, where, values):
     """A bf16 operand `[1, length, 1, 1]`, zero but at the tokens `where`, which take `values`."""
     return jnp.zeros((1, length, 1, 1), jnp.bfloat16).at[0, jnp.asarray(where)].set(
         jnp.asarray(values).reshape(-1, 1, 1))
-
-
