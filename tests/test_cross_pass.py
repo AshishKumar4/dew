@@ -47,7 +47,7 @@ DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields
 """Gated delta nets, a hybrid's recurrent layers, whose one input site their mixer reads."""
 
 SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "packed gradients": 8, "packed watched": 8,
-         "retrofitted": 8}
+         "retrofitted": 8, "shared cache": 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada (XP-SIZE, the most
 any of a site's cases asked)."""
 
@@ -516,37 +516,50 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
                     truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), 4))
 
 
+def _traced(fn, **_):
+    """`fn` as it is, no program of its own: a truth's step, which the gate compiles whole."""
+    return fn
+
+
+def _prefilled(model, layers: dict[str, str], compiled=_traced):
+    """`model`'s prefill of a draw's tokens from a fresh cache (`decode_steps`, each program `compiled`
+    compiles: an arm's `without_ynn`, as the gate compiles two Dew arms): its logits and, for each name of
+    `layers`, the float entries of the cache layer it names."""
+    made, step = decode_steps(model, compiled)
+
+    def prefilled(variables, ids):
+        logits, cache = step(variables, made(variables, ids.shape[0]), ids)
+        return {"logits": logits, **{name: [leaf for leaf in jax.tree.leaves(cache[layer])
+                                            if jnp.issubdtype(leaf.dtype, jnp.floating)]
+                                     for name, layer in layers.items()}}
+    return prefilled
+
+
 @attending("reference")
 @pytest.mark.parametrize("form", ["hybrid", "periodic"])
 def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
     """A hybrid decoder passing messages over four passes, its gates drawn off zero, prefills with one
     cache its passes share (`shared_cache`, each pass starting from the cache the step found) what it
-    prefills with a cache a pass, bit for bit: the bank crosses its scanned passes as it crosses them
+    prefills with a cache a pass, on par in float64 (check 1 between two layouts of one model's cache, its
+    two programs rounding apart on an AVX2 host): the bank crosses its scanned passes as it crosses them
     apart, its block's layers one at a time or a periodic run of two periods (`PipelineStage`); and the
-    shared cache it leaves holds, layer by layer, its last pass's entries, those the cache a pass keeps
-    of its last pass (`pass_offset`), and the prelude's alike."""
+    hybrid's shared cache it leaves holds, layer by layer, its last pass's entries, those the cache a pass
+    keeps of its last pass (`pass_offset`), and the prelude's alike."""
     from dew.nn.backbones.looping import pass_offset
 
-    models = [decoder(form, steps=4, shared_cache=shared) for shared in (True, False)]
-    variables, ids = gated_draw(models[0], salt=0xC407)(0)
-    prefilled, caches = [], []
-    for model in models:
-        made, step = decode_steps(model)
-        logits, cache = step(variables, made(variables, ids.shape[0]), ids)
-        prefilled.append(np.asarray(logits))
-        caches.append(cache)
-    np.testing.assert_array_equal(*prefilled)
-    if form == "periodic":
-        return
-    shared, apart = caches
-    loop = models[1].loop
+    shared, apart = (decoder(form, steps=4, shared_cache=shared) for shared in (True, False))
+    loop = apart.loop
     first, end = loop.layers
-    offset = pass_offset(loop, models[1].num_layers, loop.steps - 1)
-    named = {f"layers_{index}": f"layers_{index}" for index in range(first)} | {
+    offset = pass_offset(loop, apart.num_layers, loop.steps - 1)
+    named = ({f"layers_{index}": f"layers_{index}" for index in range(first)} | {
         f"layers_{first + index}": f"layers_{offset + index}" for index in range(end - first)}
-    for kept, last in named.items():
-        for one, other in zip(jax.tree.leaves(shared[kept]), jax.tree.leaves(apart[last]), strict=True):
-            np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=kept)
+        if form == "hybrid" else {})
+    from reference_error import without_ynn
+
+    assert_as_exact(as_given(_prefilled(shared, {name: name for name in named}, without_ynn)),
+                    as_given(_prefilled(apart, named, without_ynn)), gated_draw(shared, salt=0xC407),
+                    f"{form} shared cache", seeds=SEEDS["shared cache"],
+                    truth_fn=_prefilled(apart.clone(dtype=jnp.float64), named))
 
 
 def _packed_for_the_plain_decoder(looped):
