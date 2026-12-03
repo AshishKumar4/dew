@@ -236,8 +236,8 @@ def test_a_vmapped_dense_products_bias_epilogue_reads_its_rows_rank_equal():
     def plain(x, bias):
         return jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32)) + bias
 
-    # The template's launch interpreted as a Hopper's, under strict rank promotion, as a layer's checks run: the
-    # grouped launch's tables broadcast explicitly.
+    # The template's launch interpreted as a Hopper's, under strict rank promotion as a layer's checks run:
+    # the grouped launch's tables broadcast explicitly.
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), \
             jax.numpy_rank_promotion("raise"):
         got, pull = jax.vjp(jax.vmap(hooked), x, bias)
