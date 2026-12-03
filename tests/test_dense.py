@@ -712,6 +712,33 @@ def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
                for each in calls if each.kind == "mosaic_gpu" for typed in each.signature[0]), calls
 
 
+def test_nested_vmaps_over_a_bias_bank_alone_are_each_biased_call():
+    """A bfloat16 Dense whose rows and kernel are shared and whose `[2, 3, N]` bias bank two nested vmaps map
+    alone, on the template (`_routed('mosaic')`): each of its six calls is its own biased call, its output
+    and its bias's gradient, bit for bit (small integer operands: every sum exact), where the inner vmap's
+    grouped launch left the outer one a mapped side it could not fold (GEMM runs the named kernel once a
+    batch element, 6bc8fb22a)."""
+    rng = np.random.default_rng(15135)
+    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    kernel = jnp.asarray(rng.integers(-3, 4, size=(256, 128)), jnp.bfloat16)
+    x = jnp.asarray(rng.integers(-3, 4, size=(32, 256)), jnp.bfloat16)
+    biases = jnp.asarray(rng.integers(-8, 9, size=(2, 3, 128)), jnp.bfloat16)
+    cotangent = jnp.asarray(rng.integers(-2, 3, size=(2, 3, 32, 128)), jnp.bfloat16)
+
+    def call(bias):
+        return layer.apply({"params": {"kernel": kernel, "bias": bias}}, x)
+
+    with _routed("mosaic"):
+        out, pull = jax.vjp(jax.vmap(jax.vmap(call)), biases)
+        mapped = (out, pull(cotangent)[0])
+    for outer in range(2):
+        for inner in range(3):
+            own, pull = jax.vjp(call, biases[outer, inner])
+            for found, want in ((mapped[0][outer, inner], own), (mapped[1][outer, inner],
+                                                                   pull(cotangent[outer, inner])[0])):
+                np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(want, np.float32))
+
+
 def test_a_biased_layer_whose_bias_alone_a_mesh_splits_launches_without_it():
     """A bfloat16 Dense whose rows and kernel are whole on two compile-only H100s and whose bias alone an
     axis splits, lowered with the template named (`kernel_compile.lowered_for`): its launch takes no split
