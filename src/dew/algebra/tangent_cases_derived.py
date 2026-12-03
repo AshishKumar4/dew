@@ -100,126 +100,126 @@ def _exp2_1(x1, x2, x3):
 
 
 def _softplus_0(x1, x2, x3):
-    v4 = lax.eq_p.bind(x1, np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v5 = lax.broadcast_in_dim_p.bind(
+    v4 = lax.gt_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v5 = lax.eq_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v6 = lax.broadcast_in_dim_p.bind(
         np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
         broadcast_dimensions=(), sharding=None)
-    v6 = lax.select_n_p.bind(v4, x1, v5)
-    v7 = lax.eq_p.bind(x3, np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v8 = lax.select_n_p.bind(v7, x3, v5)
-    v9 = lax.sub_p.bind(v6, v8)
-    v10 = lax.exp_p.bind(v9, accuracy=None)
+    v7 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v8 = lax.select_n_p.bind(v5, v6, v7)
+    v9 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v10 = lax.select_n_p.bind(v4, v8, v9)
     v11 = lax.mul_p.bind(x2, v10, out_dtype=None)
-    v12 = lax.eq_p.bind(
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')),
-        np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v13 = lax.select_n_p.bind(
-        v12, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v14 = lax.sub_p.bind(v13, v8)
-    v15 = lax.exp_p.bind(v14, accuracy=None)
-    v16 = lax.mul_p.bind(np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), v15, out_dtype=None)
-    v17 = lax.add_p.bind(v11, v16)
-    return (v17,)
+    v12 = lax.ge_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v13 = lax.neg_p.bind(x2)
+    v14 = lax.select_n_p.bind(v12, v13, x2)
+    v15 = lax.neg_p.bind(v14)
+    v16 = lax.abs_p.bind(x1)
+    v17 = lax.neg_p.bind(v16)
+    v18 = lax.exp_p.bind(v17, accuracy=None)
+    v19 = lax.mul_p.bind(v15, v18, out_dtype=None)
+    v20 = lax.add_p.bind(v18, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')))
+    v21 = lax.div_p.bind(v19, v20)
+    v22 = lax.add_p.bind(v11, v21)
+    return (v22,)
 
 
 def _softplus_1(x1, x2, x3):
-    v4 = lax.eq_p.bind(
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')),
-        np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v5 = lax.select_n_p.bind(
-        v4, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v6 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
-    v7 = lax.sub_p.bind(v6, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v8 = lax.ne_p.bind(v7, v7)
-    v9 = lax.max_p.bind(v6, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v10 = lax.abs_p.bind(v7)
-    v11 = lax.neg_p.bind(v10)
-    v12 = lax.exp_p.bind(v11, accuracy=None)
-    v13 = lax.log1p_p.bind(v12, accuracy=None)
-    v14 = lax.add_p.bind(v9, v13)
-    v15 = lax.add_p.bind(v6, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v16 = lax.select_n_p.bind(v8, v14, v15)
-    v17 = lax.eq_p.bind(v16, np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v18 = lax.broadcast_in_dim_p.bind(
+    v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v5 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v6 = lax.gt_p.bind(v5, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v7 = lax.eq_p.bind(v5, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v8 = lax.broadcast_in_dim_p.bind(
         np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
         broadcast_dimensions=(), sharding=None)
-    v19 = lax.select_n_p.bind(v17, v16, v18)
-    v20 = lax.sub_p.bind(v5, v19)
-    v21 = lax.exp_p.bind(v20, accuracy=None)
-    v22 = lax.mul_p.bind(np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), v21, out_dtype=None)
-    v23 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
-    v24 = lax.eq_p.bind(v6, np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v25 = lax.select_n_p.bind(v24, v6, v18)
-    v26 = lax.sub_p.bind(v25, v19)
-    v27 = lax.exp_p.bind(v26, accuracy=None)
-    v28 = lax.mul_p.bind(v23, v27, out_dtype=None)
-    v29 = lax.add_p.bind(v22, v28)
-    v30 = lax.convert_element_type_p.bind(
-        v29, new_dtype=jnp.dtype('bfloat16'), weak_type=False, sharding=None)
-    return (v30,)
+    v9 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v10 = lax.select_n_p.bind(v7, v8, v9)
+    v11 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v12 = lax.select_n_p.bind(v6, v10, v11)
+    v13 = lax.mul_p.bind(v4, v12, out_dtype=None)
+    v14 = lax.ge_p.bind(v5, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v15 = lax.neg_p.bind(v4)
+    v16 = lax.select_n_p.bind(v14, v15, v4)
+    v17 = lax.neg_p.bind(v16)
+    v18 = lax.abs_p.bind(v5)
+    v19 = lax.neg_p.bind(v18)
+    v20 = lax.exp_p.bind(v19, accuracy=None)
+    v21 = lax.mul_p.bind(v17, v20, out_dtype=None)
+    v22 = lax.add_p.bind(v20, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')))
+    v23 = lax.div_p.bind(v21, v22)
+    v24 = lax.add_p.bind(v13, v23)
+    v25 = lax.convert_element_type_p.bind(
+        v24, new_dtype=jnp.dtype('bfloat16'), weak_type=False, sharding=None)
+    return (v25,)
 
 
 def _softplus_2(x1, x2, x3):
-    v4 = lax.eq_p.bind(
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')),
-        np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v5 = lax.select_n_p.bind(
-        v4, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v6 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
-    v7 = lax.sub_p.bind(v6, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v8 = lax.ne_p.bind(v7, v7)
-    v9 = lax.max_p.bind(v6, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v10 = lax.abs_p.bind(v7)
-    v11 = lax.neg_p.bind(v10)
-    v12 = lax.exp_p.bind(v11, accuracy=None)
-    v13 = lax.log1p_p.bind(v12, accuracy=None)
-    v14 = lax.add_p.bind(v9, v13)
-    v15 = lax.add_p.bind(v6, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v16 = lax.select_n_p.bind(v8, v14, v15)
-    v17 = lax.eq_p.bind(v16, np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v18 = lax.broadcast_in_dim_p.bind(
+    v4 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v5 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v6 = lax.gt_p.bind(v5, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v7 = lax.eq_p.bind(v5, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v8 = lax.broadcast_in_dim_p.bind(
         np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
         broadcast_dimensions=(), sharding=None)
-    v19 = lax.select_n_p.bind(v17, v16, v18)
-    v20 = lax.sub_p.bind(v5, v19)
-    v21 = lax.exp_p.bind(v20, accuracy=None)
-    v22 = lax.mul_p.bind(np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), v21, out_dtype=None)
-    v23 = lax.convert_element_type_p.bind(x2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
-    v24 = lax.eq_p.bind(v6, np.array(float('inf'), dtype=jnp.dtype('float32')))
-    v25 = lax.select_n_p.bind(v24, v6, v18)
-    v26 = lax.sub_p.bind(v25, v19)
-    v27 = lax.exp_p.bind(v26, accuracy=None)
-    v28 = lax.mul_p.bind(v23, v27, out_dtype=None)
-    v29 = lax.add_p.bind(v22, v28)
-    v30 = lax.convert_element_type_p.bind(v29, new_dtype=jnp.dtype('float16'), weak_type=False, sharding=None)
-    return (v30,)
+    v9 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v10 = lax.select_n_p.bind(v7, v8, v9)
+    v11 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v12 = lax.select_n_p.bind(v6, v10, v11)
+    v13 = lax.mul_p.bind(v4, v12, out_dtype=None)
+    v14 = lax.ge_p.bind(v5, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v15 = lax.neg_p.bind(v4)
+    v16 = lax.select_n_p.bind(v14, v15, v4)
+    v17 = lax.neg_p.bind(v16)
+    v18 = lax.abs_p.bind(v5)
+    v19 = lax.neg_p.bind(v18)
+    v20 = lax.exp_p.bind(v19, accuracy=None)
+    v21 = lax.mul_p.bind(v17, v20, out_dtype=None)
+    v22 = lax.add_p.bind(v20, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')))
+    v23 = lax.div_p.bind(v21, v22)
+    v24 = lax.add_p.bind(v13, v23)
+    v25 = lax.convert_element_type_p.bind(v24, new_dtype=jnp.dtype('float16'), weak_type=False, sharding=None)
+    return (v25,)
 
 
 def _softplus_3(x1, x2, x3):
-    v4 = lax.eq_p.bind(x1, np.array(float('inf'), dtype=jnp.dtype('float64')))
-    v5 = lax.broadcast_in_dim_p.bind(
+    v4 = lax.gt_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')))
+    v5 = lax.eq_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')))
+    v6 = lax.broadcast_in_dim_p.bind(
         np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')), shape=(x1.shape[0],),
         broadcast_dimensions=(), sharding=None)
-    v6 = lax.select_n_p.bind(v4, x1, v5)
-    v7 = lax.eq_p.bind(x3, np.array(float('inf'), dtype=jnp.dtype('float64')))
-    v8 = lax.select_n_p.bind(v7, x3, v5)
-    v9 = lax.sub_p.bind(v6, v8)
-    v10 = lax.exp_p.bind(v9, accuracy=None)
+    v7 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float64')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v8 = lax.select_n_p.bind(v5, v6, v7)
+    v9 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float64')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v10 = lax.select_n_p.bind(v4, v8, v9)
     v11 = lax.mul_p.bind(x2, v10, out_dtype=None)
-    v12 = lax.eq_p.bind(
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')),
-        np.array(float('inf'), dtype=jnp.dtype('float64')))
-    v13 = lax.select_n_p.bind(
-        v12, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')),
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')))
-    v14 = lax.sub_p.bind(v13, v8)
-    v15 = lax.exp_p.bind(v14, accuracy=None)
-    v16 = lax.mul_p.bind(np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')), v15, out_dtype=None)
-    v17 = lax.add_p.bind(v11, v16)
-    return (v17,)
+    v12 = lax.ge_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')))
+    v13 = lax.neg_p.bind(x2)
+    v14 = lax.select_n_p.bind(v12, v13, x2)
+    v15 = lax.neg_p.bind(v14)
+    v16 = lax.abs_p.bind(x1)
+    v17 = lax.neg_p.bind(v16)
+    v18 = lax.exp_p.bind(v17, accuracy=None)
+    v19 = lax.mul_p.bind(v15, v18, out_dtype=None)
+    v20 = lax.add_p.bind(v18, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float64')))
+    v21 = lax.div_p.bind(v19, v20)
+    v22 = lax.add_p.bind(v11, v21)
+    return (v22,)
 
 
 def _logistic_0(x1, x2, x3):
