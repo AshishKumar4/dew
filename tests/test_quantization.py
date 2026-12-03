@@ -1578,15 +1578,17 @@ class _OnKernel:
         return function if self.kernel == "auto" else attending(self.kernel)(function)
 
 
-def _quantized_blocks(quantized: Callable[[nn.Module, str], nn.Module]) -> Callable[[str], _OnKernel]:
-    """A causal attention block of 4 heads over 2 key heads 32 wide, its attention on the implementation a
-    call names (`_OnKernel`), quantized by `quantized(block, implementation)`."""
+def _quantized_blocks(quantized: Callable[[nn.Module, str], nn.Module], **context: bool
+                      ) -> Callable[[str], _OnKernel]:
+    """A causal attention block of 4 heads over 2 key heads 32 wide (and `context`'s fields), its attention on
+    the implementation a call names (`_OnKernel`), quantized by `quantized(block, implementation)`."""
     from dew.nn.mixers import MixerContext
     from dew.nn.mixers.attention import CausalSelfAttention
 
     def block(implementation: str) -> _OnKernel:
-        context = MixerContext(emb_features=64, num_heads=4, num_kv_heads=2, head_dim=32, max_seq_len=64)
-        return _OnKernel(quantized(CausalSelfAttention(ctx=context), implementation), implementation)
+        context_ = MixerContext(emb_features=64, num_heads=4, num_kv_heads=2, head_dim=32, max_seq_len=64,
+                                **context)
+        return _OnKernel(quantized(CausalSelfAttention(ctx=context_), implementation), implementation)
 
     return block
 
@@ -1613,16 +1615,18 @@ def _assert_blocks_on_par(block: Callable[[str], _OnKernel], ours: str, label: s
     assert_as_exact(arm(ours), dew_path(arm("reference")), draw, label, seeds=QUANTIZED_ATTENTION_SEEDS)
 
 
-def test_an_int8_attention_block_on_the_template_is_on_par_with_the_reference_path():
+@pytest.mark.parametrize("context", [{}, {"qk_norm": True}], ids=["plain", "qk-norm"])
+def test_an_int8_attention_block_on_the_template_is_on_par_with_the_reference_path(context):
     """A causal attention block quantized to int8 (`Quantization`, Qwix's training rule) computing its
     attention on the template (`attention_quantized`, row 4858: the query's, keys' and values' codes, the
-    weights rounded at each row's maximum, Qwix's straight-through backward), its output and its
-    gradients, its input's and each projection's under a drawn cotangent, on par (check 1) with the block
-    computing it on the reference path, whose products Qwix quantizes itself, the truth that path in
-    float64."""
+    weights rounded at each row's maximum, Qwix's straight-through backward), with its rotation and, under
+    `qk_norm`, its heads' norms (its prologues, taken before its rule encodes the operands), its output and
+    its gradients, its input's and each projection's and norm's under a drawn cotangent, on par (check 1)
+    with the block computing it on the reference path, whose products Qwix quantizes itself, the truth that
+    path in float64."""
     pytest.importorskip("qwix")
-    block = _quantized_blocks(lambda model, implementation: Quantization(dtype="int8").apply(model))
-    _assert_blocks_on_par(block, "template", "an int8 attention block")
+    block = _quantized_blocks(lambda model, _: Quantization(dtype="int8").apply(model), **context)
+    _assert_blocks_on_par(block, "template", f"an int8 attention block {'qk-norm' if context else 'plain'}")
 
 
 @pytest.mark.parametrize("options", [{}, {"disable_channelwise_axes": True},
