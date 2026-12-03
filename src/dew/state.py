@@ -373,6 +373,20 @@ the variables, which a checkpoint stores as its difference from them (`dew.check
 each DiLoCo group's."""
 
 
+def _loaded_paths[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> set[tuple]:
+    """The paths of the parameters `objective` loaded, in the layout it initializes them in: a store a
+    stage-local run handed on, its layers stacked by stage, read on its stored layers as `Objective.init`
+    reads it (`stored_layers`), its shapes alone traced (row 15196: compared as stored, every layer of such
+    a store was classed drawn fresh, kept narrow or narrowed)."""
+    from dew.nn.backbones.layer_names import stored_layers
+
+    held = objective.held_variables() or {}
+    if "params" not in held:
+        return set()
+    laid = jax.eval_shape(lambda tree: stored_layers(objective, tree), {"params": held["params"]})
+    return {path for path, _ in jax.tree_util.tree_leaves_with_path(laid["params"])}
+
+
 def drawn_in[LossT, EffectsT](variables: Variables, dtype: DTypeLike | None,
                                objective: Objective[LossT, EffectsT], numerics: Numerics | None = None
                                ) -> Variables:
@@ -388,8 +402,7 @@ def drawn_in[LossT, EffectsT](variables: Variables, dtype: DTypeLike | None,
     float64 load, an adapter's float32 factors under bfloat16 parameters (`dew.lora.FACTOR_DTYPE`, as PEFT
     keeps them). Frozen trees (`FROZEN`, an adapter's base, a teacher) are no parameters a run trains and
     stay as stored."""
-    held = objective.held_variables() or {}
-    kept = {path for path, _ in jax.tree_util.tree_leaves_with_path(held.get("params", {}))}
+    kept = _loaded_paths(objective)
     if dtype is None and not kept:
         return variables
     fresh = tuple(f"{module}/" for module in objective.fresh_modules())
