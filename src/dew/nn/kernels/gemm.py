@@ -223,11 +223,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                       beside=beside), scatter)
         return tuple(out[residuals:]) if residuals else out
 
-    from dew.nn.kernels import grouped_matmul
-
-    # Checkpointing can stage the differentiated forward or the residual-free primal outside
-    # the caller's selection scope, just as a deferred transpose can run outside it.
-    selected_value = grouped_matmul.GROUPED.bound(value)
+    selected_value = _grouped_bound(value)
 
     def forward(*operands):
         return held_outputs(selected_value(*operands), named, several, residuals)
@@ -245,7 +241,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
               if isinstance(after, Residualized) and residuals else None)
     # A named residual is the forward's as it ran, a remat policy's to keep (`linear_tangent`'s `nested`).
     differentiable = contracted("test_a_grouped_gemm_holds_every_order")(
-        generation.linear_tangent(forward, grouped_matmul.GROUPED.bound(backward), portable,
+        generation.linear_tangent(forward, _grouped_bound(backward), portable,
                                    live_cotangents=True, zero_cotangents=True,
                                    unread=(9,) if retained is None else (),
                                    kind=KernelGlue(), nested=not any(named), primal=primal))
@@ -259,6 +255,13 @@ def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | No
         return None
     held = jax.lax.stop_gradient(applied)
     return held if name is None else checkpoint_name(held, name)
+
+
+def _grouped_bound(function):
+    """Preserve the named product when checkpointing stages a primal, forward, or pullback later."""
+    from dew.nn.kernels import grouped_matmul
+
+    return grouped_matmul.GROUPED.bound(function)
 
 
 @dataclasses.dataclass(frozen=True)
