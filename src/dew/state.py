@@ -401,7 +401,10 @@ def drawn_in[LossT, EffectsT](variables: Variables, dtype: DTypeLike | None,
             return leaf
         if path not in kept or f"{parameter_name(path)}/".startswith(fresh):
             return leaf if dtype is None else leaf.astype(dtype)
-        return leaf.astype(jnp.promote_types(leaf.dtype, least))
+        # Passed through where it is stored as wide: the leaf the objective holds, which placing streams
+        # into place (`Trainer.place`), never a copy of it.
+        widened = jnp.promote_types(leaf.dtype, least)
+        return leaf if widened == leaf.dtype else leaf.astype(widened)
     return {**variables, "params": jax.tree_util.tree_map_with_path(stored, variables["params"])}
 
 
