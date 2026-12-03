@@ -214,3 +214,29 @@ def test_vmap_unfolded_named_triton_lowers_for_cuda():
             jax.vmap(lambda x, w, s: gemm.gemm(x, w, s, out_dtype=jnp.bfloat16, interpret_on_cpu=True),
                      in_axes=(0, 0, None)),
             xs, gw, gs)
+
+
+def test_a_vmapped_dense_products_bias_epilogue_reads_its_rows_rank_equal():
+    """A batch of dense products with a `[1, width]` bias side broadcast along the rows (axes `(None,
+    'columns')`, a Dense layer's bias riding the epilogue) folds into one grouped launch, each batch's bias
+    its group's, read rank-equal by its rows: values and every gradient exactly the batch's own over small
+    integers, where its singleton kept beside the groups' axis read `[rows, 1, width]` against the
+    `[rows, width]` accumulator."""
+    draw = np.random.default_rng(31)
+    x = jnp.asarray(draw.integers(-3, 4, (3, 64, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (128, 64)), jnp.bfloat16)
+    bias = jnp.asarray(draw.integers(-3, 4, (3, 1, 64)), jnp.float32)
+    dy = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
+
+    def hooked(x, bias):
+        return gemm.gemm(x, w, epilogue=Hook(lambda acc, b: acc + b.astype(acc.dtype),
+                                             (Side(bias, (None, "columns")),)), out_dtype=jnp.float32)
+
+    def plain(x, bias):
+        return jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32)) + bias
+
+    got, pull = jax.vjp(jax.vmap(hooked), x, bias)
+    want, pull_want = jax.vjp(jax.vmap(plain), x, bias)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    for g_, w_ in zip(pull(dy), pull_want(dy), strict=True):
+        np.testing.assert_array_equal(np.asarray(g_, np.float32), np.asarray(w_, np.float32))
