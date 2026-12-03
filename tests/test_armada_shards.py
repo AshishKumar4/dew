@@ -134,8 +134,8 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
                                                                                             site):
     """`plan --from PLAN --without KEYS` gives a plan made already again without the entries the train CI's
     fleet takes, by key, looking nothing up: those entries and the narrowed plan hold every entry of the whole
-    once, every check-1 site whole on one side; taking a site's map or judge is refused, as is an unknown
-    key."""
+    once, every check-1 site whole on one side; a site taken whole (its judge and every map it reads) leaves
+    none of it, and taking part of one is refused, as is an unknown key."""
     site_checkout(tmp_path, site)
     whole = ci.plan(30.0, {})
     plain = [entry for entry in whole if not entry.get("after")
@@ -146,10 +146,13 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
     assert sorted(entry["key"] for entry in fleet + narrowed) == sorted(entry["key"] for entry in whole)
     assert all(entry in narrowed for entry in whole if entry.get("after"))
     judge = next(entry for entry in whole if entry.get("after"))
-    with pytest.raises(SystemExit):
-        ci.narrowing.narrowed(whole, frozenset({judge["key"]}))
-    with pytest.raises(SystemExit):
-        ci.narrowing.narrowed(whole, frozenset({"nokey"}))
+    site_keys = frozenset(entry["key"] for entry in whole
+                          if entry["name"] == judge["name"] or entry["name"] in judge["after"])
+    left = ci.narrowing.narrowed(whole, site_keys)
+    assert not {entry["key"] for entry in left} & site_keys and len(left) == len(whole) - len(site_keys)
+    for part in (frozenset({judge["key"]}), site_keys - {judge["key"]}, frozenset({"nokey"})):
+        with pytest.raises(SystemExit):
+            ci.narrowing.narrowed(whole, part)
 
 
 @KINDS
