@@ -62,7 +62,7 @@ cheapest, with the cheapest and the most stable extractions."""
 def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accurate: bool,
            saturation: program.Saturation, admits: Callable[[Callable, Callable], bool],
            in_range: Callable[[Callable], bool] | None = None,
-           equal: Sequence[tuple[int, int]] = ()) -> Choice:
+           equal: Sequence[tuple[int, int]] = (), variants: int = VARIANTS) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
     forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole, `_priced`), then each
@@ -77,7 +77,9 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     reference every other is admitted against; none in range is refused, as a rule the engine lacks.
     `equal` holds pairs `(output, operand)`, each output equal to that operand in the reals (a derived
     tangent's recomputed meaning and the forward's value, `dew.algebra.tangents.derivative`), so a form may
-    read the operand wherever it read the output's computation."""
+    read the operand wherever it read the output's computation. `variants` is each root's count of forms
+    proposed (`VARIANTS`; a range filter's choice reads more, among forms one price apart, one ordering of
+    a product in range where another is not)."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = cost.target()
@@ -94,8 +96,8 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
         cheapest, _ = program.extracted(graph, bundle, timed)
         proposed = {"cheapest": cheapest,
                     "stable": program.extracted(graph, bundle, cost.stable(region, cost.fused(facts)))[0]}
-        for index, variants in enumerate(graph.extract_multiple(list(roots), VARIANTS)):
-            for number, form in enumerate(variants):
+        for index, forms in enumerate(graph.extract_multiple(list(roots), variants)):
+            for number, form in enumerate(forms):
                 proposed[f"root {index}'s form {number}"] = [*cheapest[:index], form, *cheapest[index + 1:]]
     written = _reprinted("as written", written_seconds.value, function, operands, tree)
     candidates, seen = [written], set()
