@@ -1,5 +1,5 @@
 """The recorders of fla-core's chunked recurrences in their own cohort's environment
-(tools/fla_slots_reference.py): the torch side's answer to each request
+(tools/fla_momentum_reference.py, tools/fla_slots_reference.py): the torch side's answer to each request
 (`serve`) and the recording of a unit of named sites (`write_seeded`), each recorder its own `run` and
 sites."""
 
