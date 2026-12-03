@@ -29,10 +29,6 @@
    "comparisons": 2,
    "lane": "Training"
   },
-  "tests/test_agentic_losses.py": {
-   "comparisons": 17,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_alignment.py": {
    "comparisons": 4,
    "lane": "Training"
@@ -141,10 +137,6 @@
    "comparisons": 6,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_depthwise_conv.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_device_image_augmentation.py": {
    "comparisons": 6,
    "lane": "Training"
@@ -172,10 +164,6 @@
   "tests/test_end_to_end.py": {
    "comparisons": 8,
    "lane": "Training"
-  },
-  "tests/test_engine_replay.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_eval_harness.py": {
    "comparisons": 6,
@@ -225,10 +213,6 @@
    "comparisons": 3,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_gpt_oss.py": {
-   "comparisons": 3,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_grpo.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -253,17 +237,9 @@
    "comparisons": 17,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_hf_qwen35_moe_wrapper.py": {
-   "comparisons": 3,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_host_training.py": {
    "comparisons": 3,
    "lane": "Models, Serving & RL"
-  },
-  "tests/test_image_metrics.py": {
-   "comparisons": 3,
-   "lane": "Training"
   },
   "tests/test_inference.py": {
    "comparisons": 10,
@@ -341,14 +317,6 @@
    "comparisons": 12,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_metrics.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
-  "tests/test_mimo_audio.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_mimo_v2.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -395,14 +363,6 @@
   },
   "tests/test_native_rollout_server.py": {
    "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_ollama_interop.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_optional_ema.py": {
-   "comparisons": 3,
    "lane": "Models, Serving & RL"
   },
   "tests/test_ouro.py": {
@@ -550,10 +510,6 @@
    "lane": "Training"
   },
   "tests/test_training_qualification.py": {
-   "comparisons": 3,
-   "lane": "Training"
-  },
-  "tests/test_training_references.py": {
    "comparisons": 3,
    "lane": "Training"
   },
