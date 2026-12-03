@@ -210,27 +210,33 @@ def test_the_layers_gradient_on_a_tpu_is_as_exact_as_its_portable_math():
 
 
 def _read_totals(function, *args) -> list[bool]:
-    """Whether the program of `function(*args)` reads each output launch's emitted totals: the output launch's
-    second output, read by an equation of the program it runs in (`programs.bodies`, nested ones too)."""
+    """Whether the program of `function(*args)` reads each output launch's emitted totals (its second output):
+    an equation reads it, followed out of each call that returns it (`programs.bodies` whose results are the
+    call's), so a wrapper returning it unread counts as no read."""
     from jax.extend import core
     from kernel_outputs import LAUNCHES
 
     from dew.nn import programs
 
-    found = []
+    read: list[bool] = []
 
-    def walk(jaxpr):
-        read = {v for e in jaxpr.eqns for v in e.invars if isinstance(v, core.Var)}
-        read |= {v for v in jaxpr.outvars if isinstance(v, core.Var)}
+    def unread(jaxpr) -> set[int]:
+        # The positions of `jaxpr`'s results that carry totals no equation of it reads.
+        carried = set()
         for equation in jaxpr.eqns:
             named = str(equation.params.get("name_and_src_info", equation.params.get("name", "")))
             if equation.primitive in LAUNCHES and "output" in named and len(equation.outvars) == 2:
-                found.append(equation.outvars[1] in read)
+                carried.add(equation.outvars[1])
             for body in programs.bodies(equation):
-                walk(body.jaxpr if isinstance(body, core.ClosedJaxpr) else body)
+                inner = body.jaxpr if isinstance(body, core.ClosedJaxpr) else body
+                if len(inner.outvars) == len(equation.outvars):
+                    carried |= {equation.outvars[index] for index in unread(inner)}
+        reads = {v for e in jaxpr.eqns for v in e.invars if isinstance(v, core.Var)}
+        read.extend(True for v in carried if v in reads)
+        return {index for index, v in enumerate(jaxpr.outvars) if v in carried and v not in reads}
 
-    walk(jax.make_jaxpr(function)(*args).jaxpr)
-    return found
+    read.extend(False for _ in unread(jax.make_jaxpr(function)(*args).jaxpr))
+    return read
 
 
 @pytest.mark.parametrize(("order", "forms"), [("gate_first", "fast"), ("norm_first", "fast"),
@@ -238,7 +244,7 @@ def _read_totals(function, *args) -> list[bool]:
 def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, forms):
     """A bf16 Mamba-2 mixer whose gated norm spans groups of two heads (Nemotron-H's `norm_groups`), in each
     order of gate and norm, its scan on the recurrence template, interpreted, over 300 tokens (a chunk's four
-    blocks of rows each holding tokens, the last chunk ragged) and heads 256 wide (more than one value block),
+    blocks of rows each holding tokens, the last chunk ragged) and heads 256 wide (four value blocks of 64),
     no derivative taken: its output launch emits each head's sums of squares of its rows (`Normed.emits`: a
     second output, fp32 `[heads, rows]`), the gate-after norm's each the sum of its row's squared stored
     values, which the mixer's program reads to finish its norm, the mixer's output on par (check 1) with the
@@ -279,14 +285,42 @@ def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, for
     assert _read_totals(fused, *draw(0)) == [True]
     ((stored, totals),) = [outputs for name, outputs in launched_outputs(fused, *draw(0))
                            if "output" in name and len(outputs) == 2]
-    # Its rows as the launch lays them, padding among them: the tokens' positive, the padding's none.
-    assert totals.shape[0] == heads and totals.dtype == np.float32 and np.all(totals >= 0), totals
+    # Its rows as the launch lays them, two chunks of 256 (four blocks of a Hopper role's 64 rows each),
+    # padding among them: the tokens' positive, the padding's none.
+    assert totals.shape == (heads, 512) and totals.dtype == np.float32 and np.all(totals >= 0), totals
     assert np.all((totals > 0).sum(axis=1) == tokens), (totals > 0).sum(axis=1)
     if order == "norm_first":
         # Each head's rows' fp32 sum of its stored values' squares (each exact in fp32), the gate read after
         # the norm: within an fp32 reduction's bound of their float64 sum.
         squares = np.square(stored.astype(np.float64)).reshape(stored.shape[0], heads, -1).sum(axis=-1).T
         assert_fp32_reduction_bound(totals, squares, squares, terms=width)
+
+
+def test_a_grouped_norm_after_the_skip_reads_the_scans_output_as_the_portable_math_rounds_it():
+    """Mamba-2's chunked scan (`_chunked`) with a two-head grouped norm, gate after and weight rounded, under
+    the accurate forms: its keys and queries zero, so the output is its skip `D x` alone, exact in either
+    route; the template, its skip added after its launch, the norm after it, bit for bit the portable math's
+    (train 1631's re-review of 8131f5bb427: the norm read the fp32 landing, 0.734375 where the layer's
+    rounding gives 0.73046875)."""
+    from dew.nn import norms
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.mamba2 import _chunked
+    from dew.nn.precision import Numerics
+
+    tokens, heads, width, state = 64, 2, 64, 64
+    x = jnp.ones((1, tokens, heads, width), jnp.bfloat16)
+    keys = jnp.zeros((1, tokens, 1, state), jnp.bfloat16)
+    dt, A, D = jnp.full((1, tokens, heads), 0.5), -jnp.ones(heads), jnp.ones(heads)
+    norm = norms.OutputNorm(0.0, 'silu', read_in='bfloat16', gate_first=False, rounded=True, heads=heads)
+    gate, weight = jnp.ones((1, tokens, heads, width), jnp.bfloat16), jnp.full((heads, width), 1.003)
+
+    def scanned(kernel):
+        with generation.chosen(ssd=kernel), generation.run_precision(Numerics(forms="accurate")):
+            out, _ = _chunked(x, dt, A, keys, keys, D, dtype=jnp.bfloat16, normed=norm, gate=gate,
+                              weight=weight)
+        return np.asarray(out.astype(jnp.float32))
+
+    np.testing.assert_array_equal(scanned("mosaic_gpu"), scanned("xla"))
 
 
 def test_a_grouped_norms_layer_trains_on_the_template_under_the_accurate_forms():
