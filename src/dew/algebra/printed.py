@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import functools
+import logging
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -23,6 +24,8 @@ from jax import lax
 from jax._src import core
 from jax.core import ShapedArray
 from jax.extend import core as jcore
+
+_log = logging.getLogger(__name__)
 
 WIDTH = 110
 """The tree's line length (pyproject.toml's ruff), which every printed line keeps."""
@@ -510,7 +513,8 @@ def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None
     closed = jax.make_jaxpr(function)(*operands)
     try:
         text = source(closed, "reprinted")[0]
-    except Unprintable:
+    except Unprintable as unprintable:
+        _log.debug("not reprinted: %s", unprintable)
         return None
     flat = loaded(text, "reprinted")
     return (lambda *values: jax.tree.unflatten(tree, list(flat(*values)))), text

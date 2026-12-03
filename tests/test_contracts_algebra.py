@@ -147,6 +147,33 @@ def test_the_convex_mean_holds_every_order(taken):
                         taking=ORDER_SETS[taken])
 
 
+def _declared_tangents() -> list[str]:
+    """Every derived tangent's declaration (`dew.algebra.tangent_cases`), by name."""
+    from dew.algebra import generate, tangent_cases
+
+    return [qualified.rsplit(".", 1)[1] for qualified in generate.DECLARATIONS
+            if qualified.rsplit(".", 1)[0] == tangent_cases.__name__]
+
+
+@pytest.mark.parametrize("name", _declared_tangents())
+def test_every_derived_tangent_holds_every_order(name):
+    """Each tangent the engine derived (`dew.algebra.tangents.derived`, its generated form), bound to its
+    declaration's meaning: every order, forward and reverse, finite wherever its float64 run is a normal
+    float32 and the meaning's own JAX derivatives are, at each edge (`EDGES`), at its declaration's float32
+    case's shape."""
+    from dew.algebra import generate, tangent_cases, tangents
+
+    form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
+    (primals,) = [case for case in form.cases.operands if all(p.dtype == jnp.float32 for p in case)]
+    bound = tangents.derived(form.meaning, name, layout=form.layout)
+    drawn = normal_draw(6201, *(primal.shape for primal in primals))
+    along = normal_draw(6202, *(primal.shape for primal in primals))
+    (cotangent,) = normal_draw(6203, jax.eval_shape(form.meaning, *primals).shape)
+    for edge, scale in EDGES.items():
+        assert_contract(bound, tuple(x * scale for x in drawn), tuple(along), cotangent,
+                        f"the derived {name} {edge}", plain_fn=form.meaning)
+
+
 def test_a_decayed_pair_holds_its_derivatives():
     keys = jnp.asarray([[2.0, 0.0], [0.0, 0.0]], jnp.float32)
     decay = jnp.zeros((2, 2, 2), jnp.float32).at[1, 0, 0].set(0.5)

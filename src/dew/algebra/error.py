@@ -9,6 +9,7 @@ differ in error, which depends on every operand form a candidate reads."""
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 
 import jax
@@ -18,6 +19,8 @@ from dew.algebra import cost, extract, forms, printed, program, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product
+
+_log = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -138,7 +141,8 @@ def compensated(candidate: Candidate, operands: Sequence[jax.ShapeDtypeStruct], 
     closed = jax.make_jaxpr(candidate.function)(*operands)
     try:
         text, used = printed.source(closed, "compensated", compensated=True)
-    except printed.Unprintable:
+    except printed.Unprintable as unprintable:
+        _log.debug("candidate %s has no compensated form: %s", candidate.name, unprintable)
         return None
     if not used:
         return None
