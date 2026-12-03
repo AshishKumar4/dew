@@ -461,9 +461,9 @@ def test_a_public_call_takes_its_output_hook_alike_on_every_route(implementation
         return gated(template.reference(query, key, value, spans), gate)
 
     def draw(seed):
-        query, key, value, *_ = drawing(jnp.float32, width)(seed)
+        query, key, value, _, _, dout = drawing(jnp.float32, width)(seed)
         gate = jax.random.normal(jax.random.key(seed + 1000), query.shape, jnp.float32)
-        return query, key, value, gate
+        return query, key, value, gate, dout
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written)), draw,
                     f"public gated {implementation}", seeds=SEEDS)
