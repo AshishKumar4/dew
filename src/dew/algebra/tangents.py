@@ -160,48 +160,70 @@ def derived_rule(primal: Callable, name: str | Callable[..., str], *, layout: st
 def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, value, *,
             axes: int | Sequence[int] | None = -1):
     """The derived tangent `name`'s generated form at these primals, directions and forward value, its
-    result in `value`'s structure and shape. Elementwise, every operand broadcast to their common shape and
-    flattened; rows, the primals and directions with `axes` (every axis where None) moved last and
-    flattened to `[rows, reduced]`, each value of the primals' rank laid alike and each other one (the
-    reduction's, keeping its dims or not) flattened to `[rows]`."""
+    result in `value`'s structure and shape. Its form is generated at its layout's rank (`generate.LAYOUTS`)
+    and mapped over every other axis (`jax.vmap`), so no operand is reshaped across an axis a mesh may split:
+    elementwise, every operand broadcast to their common shape, the form at one axis; rows, the primals and
+    directions with `axes` (every axis where None) moved last and those flattened into one, the form at
+    `[rows, reduced]` over the kept axes' last, mapped over the rest, each value of the primals' shape laid
+    alike and each other one (the reduction's, keeping its dims or not) at the kept axes alone."""
     import importlib
 
     from dew.algebra import _generated
 
     values, structure = jax.tree.flatten(value)
+    forms = _generated.table(importlib.import_module(GENERATED), name)
+
+    def form(*operands):
+        found = _generated.call(forms, operands, policy(), TARGET)
+        return (found,) if forms.single else tuple(found)
+
     if layout == "elementwise":
         shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in (*primals, *values)))
-        operands = tuple(jnp.reshape(jnp.broadcast_to(operand, shape), (-1,))
-                         for operand in (*primals, *directions, *values))
-        laid_back = [lambda leaf, of=of: jnp.reshape(leaf, jnp.shape(of)) for of in values]
-    else:
-        shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in primals))
-        rank = len(shape)
-        reduced = tuple(range(rank)) if axes is None else tuple(
-            axis % rank for axis in ((axes,) if isinstance(axes, int) else axes))
-        order = (*(axis for axis in range(rank) if axis not in reduced), *reduced)
-        inverse = tuple(order.index(axis) for axis in range(rank))
-        width = int(np.prod([shape[axis] for axis in reduced], dtype=int))
+        operands = [jnp.broadcast_to(operand, shape) for operand in (*primals, *directions, *values)]
+        if not shape:
+            found = form(*(jnp.reshape(operand, (1,)) for operand in operands))
+            return jax.tree.unflatten(structure, [jnp.reshape(leaf, ()) for leaf in found])
+        mapped = form
+        for _ in shape[:-1]:
+            mapped = jax.vmap(mapped)
+        return jax.tree.unflatten(structure, list(mapped(*operands)))
+    shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in primals))
+    rank = len(shape)
+    reduced = tuple(range(rank)) if axes is None else tuple(
+        axis % rank for axis in ((axes,) if isinstance(axes, int) else axes))
+    kept = tuple(axis for axis in range(rank) if axis not in reduced)
+    order = (*kept, *reduced)
+    width = int(np.prod([shape[axis] for axis in reduced], dtype=int))
 
-        def laid(operand):
-            if jnp.ndim(operand) == rank and jnp.shape(operand) == shape:
-                return jnp.reshape(jnp.transpose(operand, order), (-1, width))
-            return jnp.reshape(operand, (-1,))
+    def whole(operand) -> bool:
+        return jnp.ndim(operand) == rank and jnp.shape(operand) == shape
 
-        def back(leaf, of):
-            if jnp.ndim(of) == rank and jnp.shape(of) == shape:
-                moved = jnp.reshape(leaf, tuple(shape[axis] for axis in order))
-                return jnp.transpose(moved, inverse)
-            return jnp.reshape(leaf, jnp.shape(of))
+    def laid(operand):
+        # The reduced axes flattened into one, local to each mapped row; a reduction's value at the kept
+        # axes alone, any kept dims of one dropped.
+        if whole(operand):
+            moved = jnp.transpose(operand, order)
+            return jnp.reshape(moved, (*moved.shape[:len(kept)], width))
+        return jnp.reshape(operand, tuple(shape[axis] for axis in kept))
 
-        operands = (*(laid(jnp.broadcast_to(operand, shape)) for operand in (*primals, *directions)),
-                    *map(laid, values))
-        laid_back = [lambda leaf, of=of: back(leaf, of) for of in values]
-    forms = _generated.table(importlib.import_module(GENERATED), name)
-    found = _generated.call(forms, operands, policy(), TARGET)
-    leaves = (found,) if forms.single else found
-    return jax.tree.unflatten(structure, [restore(leaf)
-                                          for leaf, restore in zip(leaves, laid_back, strict=True)])
+    def rowed(*operands):
+        # One leading row axis at least, as the form is generated (`[rows, reduced]`).
+        return form(*(operand[None] for operand in operands))
+
+    operands = [laid(jnp.broadcast_to(operand, shape)) for operand in (*primals, *directions)]
+    operands += [laid(operand) for operand in values]
+    mapped = (lambda *operands: tuple(leaf[0] for leaf in rowed(*operands))) if not kept else form
+    for _ in kept[:-1]:
+        mapped = jax.vmap(mapped)
+    found = mapped(*operands)
+
+    def back(leaf, of):
+        if whole(of):
+            moved = jnp.reshape(leaf, tuple(shape[axis] for axis in order))
+            return jnp.transpose(moved, tuple(order.index(axis) for axis in range(rank)))
+        return jnp.reshape(leaf, jnp.shape(of))
+
+    return jax.tree.unflatten(structure, [back(leaf, of) for leaf, of in zip(found, values, strict=True)])
 
 
 def policy() -> str:
