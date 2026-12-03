@@ -53,8 +53,8 @@ def _vmapped_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched:
             continue
         at = axes.index('rows')
         each = array if mapped else jnp.broadcast_to(array, (axis_size, *array.shape))
-        merged = jnp.moveaxis(each, 0, at)
-        folded.append(merged.reshape(*merged.shape[:at], axis_size * rows_each, *merged.shape[at + 2:]))
+        beside = jnp.moveaxis(each, 0, at)
+        folded.append(beside.reshape(*beside.shape[:at], axis_size * rows_each, *beside.shape[at + 2:]))
         mapped_axes.append(0)
         splits.append(at)
 

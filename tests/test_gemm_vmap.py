@@ -313,9 +313,9 @@ def test_a_folded_vmap_calls_its_hook_at_each_calls_own_rows(site):
     rows' count: folded into one launch, the hook mapped over the calls at each call's own 64 rows, so each
     value and gradient is its unmapped call's exactly over small integers (row 15226)."""
     draw = np.random.default_rng(47)
-    x = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
-    w = jnp.asarray(draw.integers(-3, 4, (64, 64)), jnp.float32)
-    side = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
+    x = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (64, 64)), jnp.bfloat16)
+    side = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.bfloat16)
     axes = ("rows", "columns") if site == "epilogue" else ("rows", "depth")
 
     def hooked(x, side):
