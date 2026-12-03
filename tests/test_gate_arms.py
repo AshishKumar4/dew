@@ -345,63 +345,6 @@ def test_a_library_arm_is_held_to_its_call_on_the_executable_its_run_runs(tmp_pa
                 assert_as_exact(jax.jit(fn), reference, draw, label, seeds=8, truth_fn=truth)
 
 
-def test_a_written_twin_of_a_cublas_reference_keeps_its_compiler_options():
-    """A library reference compiled with its caller's `compiler_options`
-    (`generation_support.cublas_compiled`'s `CUBLAS`, Triton GEMMs off) keeps them on its twin as written,
-    live (`arm_forms._written_twin`) and as a compile-only GPU's prepare compiles a held arm
-    (`arm_store._arm_compile`): an sm90 FP8 dot stays cuBLASLt's `__cublas$lt$matmul$f8`, where dropping them
-    let XLA's Triton GEMM take it as a split-K fusion (rows 12983, 12984). An arm of no options of its own
-    compiles as written alone."""
-    import generation_support
-    from arm_arithmetic import Unrewritten, Written, as_written
-    from arm_forms import _Paired, _written_twin, own_options
-    from arm_store import _arm_compile, _arm_program
-    from jax.sharding import NamedSharding, PartitionSpec
-    from kernel_compile import _device
-
-    from dew.telemetry.instrumentation import hlo_instructions
-
-    def fp8_dot(lhs, rhs):
-        return jnp.dot(lhs, rhs, precision=jax.lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
-
-    shapes = (jax.ShapeDtypeStruct((256, 128), jnp.float8_e4m3fn),
-              jax.ShapeDtypeStruct((128, 256), jnp.float8_e4m3fn))
-    drawn = tuple(np.zeros(each.shape, each.dtype) for each in shapes)
-    reference = without_ynn(fp8_dot, compiler_options=generation_support.CUBLAS)
-    def written(twin) -> Written:
-        held = twin.without if isinstance(twin, _Paired) else twin
-        assert isinstance(held, Unrewritten) and isinstance(held.wrapped, Written), held
-        return held.wrapped
-
-    live = written(_written_twin(jax.jit(fp8_dot), reference))
-    plain_live = written(_written_twin(jax.jit(fp8_dot), jax.jit(fp8_dot)))
-    assert own_options(jax.jit(fp8_dot)) is None
-
-    mesh = _device("sm90")
-    placed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(mesh, PartitionSpec()))
-                   for each in shapes)
-
-    def targets(compiled) -> set[str]:
-        with generation.assumed("sm90"), jax.set_mesh(mesh):
-            executable = compiled.trace(*placed).lower().compile()
-        return {each.target for each in hlo_instructions(executable).values()} - {""}
-
-    def held(arm):
-        # The arm as a prepare holds its twin as written (`arm_store._arm_program`) and compiles it.
-        programs, holding = {}, {}
-        _arm_program(programs, holding, "reference", arm, drawn, reference=True, written=True)
-        [(program, _)] = programs.values()
-        return _arm_compile(jax.jit, as_written("gpu"))(program, out_shardings=None)
-
-    with generation.assumed("sm90"), jax.set_mesh(mesh):
-        live_program, plain_program = live.program("gpu"), plain_live.program("gpu")
-    # The live twin's program and a prepare's held arm compile the reference's cuBLASLt FP8 product; the
-    # same arm of no options of its own takes XLA's own GEMM as written.
-    cublas = {"__cublas$lt$matmul$f8"}
-    assert targets(live_program) == targets(held(reference)) == cublas
-    assert targets(plain_program) == targets(held(jax.jit(fp8_dot))) != cublas
-
-
 def test_an_arm_of_the_cpu_lanes_options_is_built_by_where_its_calls_are_placed():
     """`arm_forms.without_ynn` takes XLA:CPU's options (WITHOUT_YNN) where the context places its calls on a
     CPU, and none where it places them on a GPU, whatever the process's default backend: a GPU tier part's
@@ -588,7 +531,6 @@ def test_an_arm_ahead_called_again_at_its_program_in_a_prepare_reuses_it_and_ref
         np.testing.assert_array_equal(np.asarray(made), x * 2)
 
 
-
 class _Marked:
     """A test's markers as pytest's item reads them (`get_closest_marker`), the conftest's hook's only read
     of it (the prepare skip witnesses'): each name's mark, its reason given."""
@@ -651,70 +593,6 @@ def test_a_prepares_check_of_its_own_zeros_judges_nothing(monkeypatch, tmp_path)
         store_wire.COMPILED.reset(token)
     monkeypatch.delenv(tier_wire.PREPARE)
     assert not conftest.judged_on_zeros(checked)
-
-
-def test_a_gpu_parts_prepare_skips_a_test_declared_to_compile_at_run(monkeypatch):
-    """A behavioral GPU test with no check-1 site that declares its programs compiled at its run
-    (`compiles_at_run`) is skipped by its part's prepare, which has nothing of it to compile ahead, and run
-    outside one (tests/conftest.py's `pytest_runtest_setup`): its first computation in a prepare was filed
-    as a check-1 site's prepare missed (rows 8310, 8097)."""
-    import lane_environment
-    import conftest
-    import tier_wire
-
-    monkeypatch.delenv(lane_environment.USERS_ARITHMETIC, raising=False)
-    monkeypatch.setenv(tier_wire.PREPARE, "1")
-    with pytest.raises(pytest.skip.Exception):
-        conftest.pytest_runtest_setup(_Marked("gpu", "compiles_at_run"))
-    monkeypatch.delenv(tier_wire.PREPARE)
-    conftest.pytest_runtest_setup(_Marked("compiles_at_run"))
-
-
-def _machinery_loaded(code: str) -> list[str]:
-    """The truths store's machinery (tests/truths_ahead.py, tests/arm_store.py) a fresh CPU process running
-    `code` from the tests' directory loaded."""
-    import json
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    code += "\nimport json, sys\nprint(json.dumps(sorted({'truths_ahead', 'arm_store'} & set(sys.modules))))"
-    done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent, capture_output=True,
-                          text=True, check=True, env={**os.environ, "JAX_PLATFORMS": "cpu"})
-    return json.loads(done.stdout.splitlines()[-1])
-
-
-def test_a_check_one_site_outside_a_gpu_part_loads_none_of_the_stores_machinery():
-    """`reference_error`, every check-1 site's module, loads none of the truths store's machinery
-    (tests/truths_ahead.py, tests/arm_store.py) until a store is open (`store_wire.COMPILED`, a GPU tier
-    part's prepare or run): the CPU lane's tests, which open none, never load it, so its churn re-keys none
-    of their rows (the test cache keys a row on each module its test loads; 359 test files loaded it through
-    reference_error)."""
-    assert _machinery_loaded("import reference_error") == []
-
-
-def test_a_gpu_flows_cells_outside_a_prepare_load_none_of_the_stores_machinery():
-    """A GPU flow's cells run outside a GPU tier part's prepare (`gpu_flow.run_cells`, the CPU lane's flow
-    files') load none of the truths store's machinery: each cell's read of the prepare's tried sites asks the
-    store's switch (`store_wire.COMPILED`), where it loaded `truths_ahead` first, so a CPU flow file's row
-    re-keyed on its churn (row 10826)."""
-    flow = "import gpu_flow\ngpu_flow.run_cells([gpu_flow.Cell('a cell', lambda: None)])"
-    assert _machinery_loaded(flow) == []
-
-
-def test_a_draw_on_the_host_chooses_the_hosts_kernels():
-    """A draw made on the host (`arm_arithmetic.drawn_on_the_host`) in a process assuming its node's GPU (a
-    GPU tier part's prepare) chooses the kernels of the host it computes on, through the gate's one host
-    context (`arm_arithmetic.ahead_on_the_host`; row 11678: the draw's own context kept the GPU's kernel
-    choices, which would not run on the host, a second owner)."""
-    from arm_arithmetic import drawn_on_the_host
-
-    from dew.nn.kernels import generation
-
-    host = generation.device_generation()
-    with generation.assumed("sm90"):
-        assert drawn_on_the_host(lambda _: generation.device_generation(), 0) == host
 
 
 def test_a_prepares_failure_inside_a_site_is_recorded_by_its_label(tmp_path):

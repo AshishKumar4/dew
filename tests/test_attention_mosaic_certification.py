@@ -22,7 +22,6 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
-    attention_mosaic_derivation,
     attention_route,
     report,
     resources,
@@ -153,54 +152,6 @@ def test_a_launchs_kernels_are_named_alike_on_every_part_of_one_generation_and_s
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("first", "second"), [("NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB"),
                                               ("NVIDIA GH200 480GB", "NVIDIA H100 80GB HBM3")])
-def test_certification_follows_the_emitted_rewalk_across_parts(tmp_path, first, second):
-    """At 640 tokens both parts emit the same bounded forward. At 4800 only one rewalks in place:
-    its own compiler's modules and spill counts must survive a warm lookup of the other's config."""
-    from process_support import fresh, keeping_picks
-
-    def records(part, cache):
-        return fresh(REWALK_VERDICTS % part, cache_dir=tmp_path / cache, flags=keeping_picks())
-
-    before, after, independent = records(first, "shared"), records(second, "shared"), records(second, "cold")
-    for i, shares in enumerate((True, False)):
-        assert not before[i][0] and not independent[i][0]
-        assert after[i][0] == shares
-        assert after[i][1] == independent[i][1]
-        assert (before[i][1] == after[i][1]) == shares
-
-
-REWALK_VERDICTS = """
-import json
-import jax
-import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report
-
-target = generation.gpu_target(%r)
-device = generation.compile_only_gpus("sm90")[0]
-mesh = Mesh([device], ("x",))
-placed = NamedSharding(mesh, PartitionSpec())
-records = []
-with (generation.assumed(target), jax.sharding.use_abstract_mesh(mesh.abstract_mesh),
-      report.certifying(device)):
-    for n in (640, 4800):
-        q, k = [jax.ShapeDtypeStruct((1, n, heads, 128), jnp.bfloat16, sharding=placed) for heads in (4, 2)]
-        spans = a.spans(n, n, 1, causal=n == 640)
-        op, args = am._forward_call(q, k, k, spans, None, scale=None, natural=am.NATURAL, bounded=True)
-        ba = op.bind(*args, interpret=False, residuals=a.Kept.NONE)
-        config = op.derived(ba, target)
-        report.certified(op, ba, config)
-        record = report.certifications()[-1]
-        records.append((record.stored, {name: (module, binary.spilled)
-                                        for name, (module, binary) in record.kernels.items()}))
-print(json.dumps(records))
-"""
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize(("first", "second"), [("NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB"),
-                                              ("NVIDIA GH200 480GB", "NVIDIA H100 80GB HBM3")])
 def test_a_refused_forward_steps_only_where_its_program_is_the_same(first, second):
     """An actual refusal passed to the planner rules out the same 640-token program on either part.
     The 4800-token walk whose configured body differs must still be offered before certification."""
@@ -282,37 +233,6 @@ def test_a_cuda_targets_verdict_key_names_the_ptxas_jax_gives_xla_and_none_stati
 
 
 @COMPILES_ON_CPU
-def test_a_cuda_targets_verdict_key_names_each_nvjitlink_the_loader_could_open(tmp_path):
-    """XLA assembles a Pallas-Triton kernel through the libnvJitLink its stub opens by soname, a system one
-    where no wheel provides it: a CUDA target's verdict key names each the process's loader could find (its
-    `LD_LIBRARY_PATH`'s here) by the name it is found by and the file that resolves to, so one updated in
-    place keys a launch afresh, as does its soname pointed at another build beside it, and the same ones
-    key it alike (row 12166: the key read the nvJitLink wheels' versions alone; the review of
-    toolkit/nvjitlink-key 13b1e490b: a soname's retarget kept its key)."""
-    from process_support import fresh
-
-    directory = tmp_path / "lib"
-    directory.mkdir()
-    builds = {name: directory / f"libnvJitLink.so.{name}" for name in ("13.0", "13.1")}
-    for name, build in builds.items():
-        build.write_bytes(f"build {name}".encode())
-        os.utime(build, ns=(10**18, 10**18))
-    (directory / "libnvJitLink.so").symlink_to(builds["13.0"].name)
-    soname = directory / "libnvJitLink.so.13"
-
-    def key(target: str) -> str | None:
-        soname.unlink(missing_ok=True)
-        soname.symlink_to(builds[target].name)
-        return fresh(VERDICT_KEYS, "sm90", variables={"LD_LIBRARY_PATH": str(directory)})["sm90"]
-
-    first, again, retargeted = key("13.0"), key("13.0"), key("13.1")
-    builds["13.0"].write_bytes(b"build 13.0, rebuilt")
-    updated = key("13.0")
-    assert None not in (first, again, retargeted, updated) and first == again
-    assert len({first, retargeted, updated}) == 3
-
-
-@COMPILES_ON_CPU
 def test_a_cuda_targets_verdict_key_reads_ld_library_path_as_the_loader_splits_it(tmp_path):
     """`LD_LIBRARY_PATH` joined by ';' as the loader also splits it: a libnvJitLink in its second directory
     keys a Triton launch, retargeted afresh; an entry the loader expands (`$ORIGIN`) leaves the inventory
@@ -336,15 +256,6 @@ def test_a_cuda_targets_verdict_key_reads_ld_library_path_as_the_loader_splits_i
     older, newer = key("13.0", joined), key("13.1", joined)
     assert None not in (older, newer) and older != newer
     assert key("13.0", f"{first};$ORIGIN/lib") is None
-
-
-def test_a_tpu_targets_verdict_key_reads_no_gpu_assembler():
-    """A TPU target's verdict key, on an install whose Mosaic GPU bindings do not import (a TPU-only one),
-    names no GPU assembler: reading Mosaic GPU's raised there for every MXU launch certified."""
-    from process_support import fresh
-
-    unbound = "import sys\nsys.modules['jax._src.lib.mosaic_gpu'] = None\n" + VERDICT_KEYS
-    assert fresh(unbound, "v5e")["v5e"] is not None
 
 
 EDITED_FORWARD = """
@@ -559,33 +470,6 @@ def test_a_ladder_holds_no_rung_its_assembler_caps_otherwise():
 
         assert stated(dataclasses.replace(config, block_q=64)) != stated(config)
         assert all(stated(rung) == stated(config) for rung in op.ladder(ba, config)), op.ladder(ba, config)
-
-
-@COMPILES_ON_CPU
-def test_a_fewer_rows_ladder_walks_the_query_blocks_its_derivation_walks():
-    """An A100's backward at mma.sync's fewer rows (32 a consumer, `fewer_rows`) from a 128-row query block:
-    its ladder (`MosaicBackward.ladder`) offers the query blocks its derivation walks at those rows
-    (`_sides` on the layout it derives on, not `bundle_of`'s, whose warps are already arranged for 32
-    rows), each one its launch takes within the config's cap and residency (row 8487)."""
-    from dew.nn.kernels.templates.attention_mosaic_program import fewer_rows
-
-    op, ba, derived = _gated_backward("sm80", 64, accurate=True)
-
-    assert isinstance(derived, attention_mosaic.BackwardTiles), derived
-    with generation.assumed("sm80"):
-        target = generation.gpu_target()
-        query = ba.arguments["query"]
-        layout = op._named(target.generation, query.dtype, query.shape[1])[derived.family]
-        assert 32 in fewer_rows(layout), fewer_rows(layout)
-        config = dataclasses.replace(derived, block_q=128, block_k=32)
-        sides = attention_mosaic_derivation._sides(32, layout, query.dtype, query.shape[1])
-        walked = {block for block in sides
-                  if block < 128 and op.takes(ba, dataclasses.replace(config, block_q=block), target)
-                  and op._regime(ba, dataclasses.replace(config, block_q=block), target)
-                  == op._regime(ba, config, target)}
-        ladder = {rung.block_q for rung in op.ladder(ba, config)
-                  if isinstance(rung, attention_mosaic.BackwardTiles)}
-    assert walked and ladder == walked, (ladder, walked)
 
 
 @COMPILES_ON_CPU

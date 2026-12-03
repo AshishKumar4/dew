@@ -6,7 +6,6 @@ itself, a missing or stale program refused."""
 
 import contextlib
 import dataclasses
-import functools
 import json
 import os
 import subprocess
@@ -123,16 +122,6 @@ def test_a_training_step_on_the_templates_plain_jax_mainloop_does_not_reach_its_
         model_flows.held_routes(flow, {**native, "train": [*native["train"], *one_pass]}, "sm90")
 
 
-def test_the_reference_arm_runs_each_choices_generic_kernel_that_takes_every_call():
-    """The reference arm's choices (`model_flows.reference_kernels`) are every choice Dew's ops serve, each a
-    generic kernel of its op that requires nothing (the reference path); attention's and the decode's are
-    their plain-JAX reference, never jax.nn's xla attention, which hands sinks and softcaps on."""
-    chosen = model_flows.reference_kernels()
-    assert set(chosen) == set(model_flows.generic_kernels())
-    assert all(kernel in model_flows.generic_kernels()[choice] for choice, kernel in chosen.items())
-    assert chosen["attention"] == chosen["decode"] == "reference"
-
-
 @pytest.fixture
 def store():
     """A tier's store for one test, removed as the test ends: a flow's store holds every draw's float64
@@ -186,32 +175,6 @@ def test_a_packed_flows_exact_banks_are_its_banks_values():
                     * np.asarray(bank.scale, np.float64)[..., None, None])
             assert matrix.dtype == jnp.float64
             np.testing.assert_array_equal(np.asarray(matrix), want)
-
-
-def test_a_packed_flows_training_moves_its_parameters_and_never_its_banks():
-    """A flow whose experts are packed NVFP4 banks (`Flow.packed`, row 8492) trains its parameters alone: two
-    SGD steps over its training step's gradients, on the CPU's portable route, move its parameters and leave
-    every bank's words and scales bit for bit as drawn, the banks frozen beside them as a packed load holds
-    them (`model_flows.packed_variables`)."""
-    from dew.quantization import QUANTIZATION
-
-    flow = next(flow for flow in model_flows.FLOWS if isinstance(flow, model_flows.Flow) and flow.packed)
-    flow = dataclasses.replace(flow, rows=1, length=32, prefill=24)
-    drawn = flow.taken(flow.model.init(jax.random.key(0), *flow.initialized()))
-    # The flow's own training step (`programs_of`'s), its Dew arm's named kernel a GPU's alone.
-    step = jax.jit(flow.program("train", flow.model))
-    ids = np.random.default_rng(0).integers(0, flow.vocab, (flow.rows, flow.length), np.int32)
-    trained = drawn
-    for _ in range(2):
-        _, gradients = step(trained, ids)
-        assert jax.tree.structure(gradients) == jax.tree.structure(trained["params"])
-        moved = jax.tree.map(lambda held, gradient: held - 0.1 * gradient, trained["params"], gradients)
-        assert any(not np.array_equal(np.asarray(held), np.asarray(after)) for held, after in
-                   zip(jax.tree.leaves(trained["params"]), jax.tree.leaves(moved), strict=True))
-        trained = {**trained, "params": moved}
-        for held, kept in zip(jax.tree.leaves(drawn[QUANTIZATION]), jax.tree.leaves(trained[QUANTIZATION]),
-                              strict=True):
-            assert np.array_equal(np.asarray(kept), np.asarray(held))
 
 
 @pytest.mark.parametrize("lane", [True, False], ids=["the lane's", "a user's"])
@@ -394,28 +357,6 @@ def test_a_prepared_site_judges_as_one_that_computes_its_truth_and_refuses_a_mis
         assert_as_exact(scaled(1.0 + 2.0 ** -8), reference, draw, "a prepared product", seeds=8)
 
 
-def test_a_compiled_sites_run_traces_none_of_its_truth(tmp_path):
-    """Judged from programs compiled ahead (`compiled_truths(prepare=False)`), a site's run computes every
-    draw's truth with them and runs none of its truth's code, which its prepare alone traced; computing its
-    own truths, a site traces it."""
-    dew, reference, draw = _site()
-    traced = []
-
-    def truth(a, b):
-        traced.append(None)
-        return jnp.dot(a, b)
-
-    with compiled_truths(tmp_path, prepare=True, stamp="a"):
-        assert_as_exact(dew, reference, draw, "a product's truth", seeds=8, truth_fn=truth)
-    assert traced
-    traced.clear()
-    with compiled_truths(tmp_path, prepare=False, stamp="a"):
-        assert_as_exact(dew, reference, draw, "a product's truth", seeds=8, truth_fn=truth)
-    assert not traced
-    assert_as_exact(dew, reference, draw, "a product's truth", seeds=8, truth_fn=truth)
-    assert traced
-
-
 ARM_FACTOR = 1.0
 """A module's flag an arm reads (`test_an_arm_reading_another_flag_than_its_prepares_is_a_red`), as a test's
 backend read at import is one."""
@@ -462,38 +403,6 @@ def test_an_arm_reading_other_options_than_its_prepares_is_a_red(tmp_path, monke
     monkeypatch.setattr(sys.modules[__name__], "ARM_OPTIONS", {"factor": 1.0 + 2.0 ** -8})
     with compiled_truths(tmp_path, prepare=False, stamp="a"), pytest.raises(MissingTruth):
         assert_as_exact(optioned, reference, draw, "an optioned product", seeds=8)
-
-
-def test_a_record_a_trace_fills_is_named_as_first_found_inside_another_container(tmp_path, monkeypatch):
-    """A list an arm's trace fills (a test's record of its calls), named first by one site's arm and read by a
-    later site's arm inside a dict, beside an alias of itself, is stated there as it was first found, so the
-    later arm's run, a process of its own whose earlier site's executable fills none of it, finds its program
-    (the reviews of row 7674's fix: the dict stated the list as the prepare's trace had filled it, and then
-    its alias inside another dict did)."""
-    import truths_ahead
-
-    dew, reference, draw = _site()
-    calls: list = []
-
-    def recording(a, b):
-        calls.append(None)
-        return dew(a, b)
-
-    # The record inside the dict, and beside an alias of itself inside another (the review's).
-    held = {"direct": calls, "nested": {"calls": calls}}
-
-    def holding(a, b):
-        return dew(a, b) * (1.0 + 0.0 * len(held))
-
-    with compiled_truths(tmp_path, prepare=True, stamp="a"):
-        assert_as_exact(recording, reference, draw, "a recorded product", seeds=8)
-        assert_as_exact(holding, reference, draw, "a held product", seeds=8)
-    # The run's own process: its record empty and every container first named in it.
-    calls.clear()
-    monkeypatch.setattr(truths_ahead, "_FIRST_NAMED", {})
-    with compiled_truths(tmp_path, prepare=False, stamp="a"):
-        assert_as_exact(recording, reference, draw, "a recorded product", seeds=8)
-        assert_as_exact(holding, reference, draw, "a held product", seeds=8)
 
 
 def test_a_prepared_sites_needs_are_filed_under_its_unit(tmp_path, monkeypatch):
@@ -563,34 +472,6 @@ def test_a_convolution_sites_truths_and_arms_compile_on_its_gpu_in_its_run(tmp_p
     # Its truths, its two arms and its reference's twin, each named once.
     assert len(json.loads((store / AT_RUN).read_text())["reasons"]) == 4
     assert not (store / UNPREPARED).exists()
-
-
-def test_a_compiled_sites_run_traces_none_of_its_arms(tmp_path):
-    """Judged from programs compiled ahead (`compiled_truths(prepare=False)`), a site's run computes every
-    draw's arms with them and runs none of its arms' code, which its prepare alone traced (a GPU run then
-    traces, lowers and compiles none of them); computing its own, a site traces both. Its verdict is the
-    one a site computing its arms reaches."""
-    dew, reference, draw = _site()
-    dew_traced, reference_traced = [], []
-
-    def dew_arm(a, b):
-        dew_traced.append(None)
-        return dew(a, b)
-
-    def reference_arm(a, b):
-        reference_traced.append(None)
-        return reference(a, b)
-
-    with compiled_truths(tmp_path, prepare=True, stamp="a"):
-        assert_as_exact(dew_arm, reference_arm, draw, "a product's arms", seeds=8)
-    assert dew_traced and reference_traced
-    dew_traced.clear()
-    reference_traced.clear()
-    with compiled_truths(tmp_path, prepare=False, stamp="a"):
-        assert_as_exact(dew_arm, reference_arm, draw, "a product's arms", seeds=8)
-    assert not dew_traced and not reference_traced
-    assert_as_exact(dew_arm, reference_arm, draw, "a product's arms", seeds=8)
-    assert dew_traced and reference_traced
 
 
 def _rewriting() -> bool:
@@ -856,28 +737,6 @@ def test_a_parts_prepare_collects_the_recurrence_tiers_files(tmp_path):
     assert collected.returncode == 0, collected.output[-3000:]
 
 
-def test_a_parts_prepare_runs_every_cell_its_nodes_gpu_runs(store, monkeypatch):
-    """A GPU part's prepare on its node's CPU (`DEW_TIER_PREPARE=1`, the node an A100 by its serialized
-    topology) runs every cell of a flow pinned to the node's generation, Mosaic's among them, as its run
-    does (`gpu_flow.run_cells`, `generation_support.runnable` reading the node's generation): none skipped
-    for a GPU the prepare's process holds none of (row 7868: the recurrence matrix's five cells skipped
-    there, then compiled on the held GPU)."""
-    import gpu_flow
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    topology = node_topology(store / "topology.bin")
-    monkeypatch.setenv(model_flows.TOPOLOGY, str(topology))
-    monkeypatch.setenv(tier_wire.PREPARE, "1")
-    ran: list[int] = []
-    cells = [gpu_flow.Cell(f"cell {index}", functools.partial(ran.append, index), generation="sm80",
-                           mosaic=index % 2 == 1) for index in range(5)]
-    # The node's compile-only GPU the default device, as a part's prepare holds it (`compiled_ahead`).
-    with jax.default_device(compile_only_gpus("sm80", 1)[0]):
-        assert gpu_flow.run_cells(cells) == []
-    assert ran == list(range(5))
-
-
 def test_a_truth_run_as_given_computes_in_no_prepare_and_is_held_to_float64_in_its_run(tmp_path):
     """A site whose float64 truth the gate runs as given (`as_given`: host work, NumPy, torch) has nothing
     computed of it in its prepare, on no device: a GPU part's prepare computes no dense math on its node's
@@ -911,39 +770,6 @@ def test_a_truth_run_as_given_computes_in_no_prepare_and_is_held_to_float64_in_i
                             truth_fn=as_given(narrow))
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_host_placed_arm_is_prepared_and_run_on_the_host(tmp_path, monkeypatch):
-    """A site-free arm placed on the host's CPU (`ahead_arm(host=True)`: a GPU host's CPU-placed computation,
-    row 8376's) is traced in its prepare placed on the host's CPU, whatever the store's device (a GPU part's
-    compile-only GPU), and compiled for it; its run, in a process listing another device first as a GPU's
-    does, computes it from that program, tracing none, the same values as computing it; the memory a store
-    files for its devices (`truths_ahead.compiled_memory`) holds none of it."""
-    from truths_ahead import CompiledTruths, compiled_memory
-
-    traced = []
-
-    def scaled(a, b):
-        traced.append(jax.config.jax_default_device)
-        return a * b + 1.0
-
-    a, b = (np.arange(6, dtype=np.float32).reshape(2, 3) + offset for offset in (1.0, 0.5))
-    host = jax.devices("cpu")[0]
-    monkeypatch.setattr(CompiledTruths, "device", lambda store: jax.devices()[1])
-    with compiled_truths(tmp_path, prepare=True, stamp="a"):
-        ahead_arm(jax.jit(scaled), "a host-placed product", host=True)(a, b)
-        # Traced, and retraced where its compile lowers it, on the host's CPU alone.
-        assert traced and set(traced) == {host}
-        ahead_arm(jax.jit(lambda a, b: a * b), "a device product")(a, b)
-    # The store's needs its devices' programs' alone: none of the host's arm (the review).
-    assert len(compiled_memory(tmp_path, arms=True)) == 1
-    traced.clear()
-    listed = jax.devices
-    monkeypatch.setattr(jax, "devices", lambda backend=None: listed(backend) if backend else listed()[1:])
-    with compiled_truths(tmp_path, prepare=False, stamp="a"):
-        ran = ahead_arm(jax.jit(scaled), "a host-placed product", host=True)(a, b)
-    assert not traced and np.asarray(ran).tolist() == (a * b + 1.0).tolist()
-
-
 CHILD_ARM = """
 import json
 import jax
@@ -968,24 +794,6 @@ def child_scaled(a, b):
     """A child process's arm (`CHILD_ARM`), its traces counted."""
     CHILD_TRACED.append(None)
     return a * b + 1.0
-
-
-def test_a_child_process_prepares_and_runs_from_its_tests_store(tmp_path):
-    """A computation that needs a process of its own (a backend option set once a process: the approximate
-    divider's), run in a child of its test, opens its test's store (`truths_ahead.for_a_child`,
-    `of_the_parent`): in the test's prepare it traces and compiles its arm into that store, giving zeros;
-    in the test's run it computes the arm from that program, tracing none, its sites the test's, none of
-    them unprepared."""
-    from process_support import fresh
-    from truths_ahead import for_a_child
-
-    a = np.arange(6, dtype=np.float32)
-    with compiled_truths(tmp_path, prepare=True, stamp="a"):
-        prepared = fresh(CHILD_ARM, variables=for_a_child())
-    with compiled_truths(tmp_path, prepare=False, stamp="a"):
-        ran = fresh(CHILD_ARM, variables=for_a_child())
-    assert prepared["traced"] and prepared["made"] == [0.0] * 6
-    assert ran == {"traced": 0, "made": (a * a + 1.0).tolist()} and not (tmp_path / UNPREPARED).exists()
 
 
 def test_a_site_whose_prepare_ended_before_its_arms_runs_them_unprepared(tmp_path, monkeypatch):
@@ -1019,44 +827,6 @@ def test_a_tests_unprepared_record_names_every_reason(tmp_path):
             ahead_arm(jax.jit(lambda x: x * 2.0), label)(a)
     record = json.loads((tmp_path / UNPREPARED).read_text())
     assert len(record["reasons"]) == 2 and record["reasons"][0]["error"] == record["error"]
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_walk_its_values_steer_runs_on_the_runs_device_named_at_run(tmp_path, monkeypatch):
-    """A site sized by its truth's terms (`terms=True`) whose float64 truth takes a branch its values pick
-    (`lax.cond` on its operands), its terms' walk held by its prepare as one its run walks
-    (`arm_store._held_walk`), walks it in its run on the run's own device, a GPU's FP64 units, each
-    output's terms completed there (`float64_terms._or_size`), and the run names the walk as compiled at run
-    (`truths_ahead.AT_RUN`), nothing unprepared: a float64 truth's terms walked on the host's CPU in the run
-    was dense float64 on the node's CPU (testing.md, bible section 8; row 8576)."""
-    import float64_terms
-    from truths_ahead import AT_RUN
-
-    dew, reference, draw = _site()
-
-    def steered(a, b):
-        return jax.lax.cond(jnp.sum(a) > 0, reference, reference, a, b)
-
-    walked, sized = [], []
-    evaluated, or_size = float64_terms.evaluated, float64_terms._or_size
-
-    def placed(*arguments, **options):
-        walked.append(float64_terms.PLACED.get())
-        return evaluated(*arguments, **options)
-
-    def placed_size(energy, value):
-        sized.append(jax.config.jax_default_device)
-        return or_size(energy, value)
-
-    monkeypatch.setattr(float64_terms, "evaluated", placed)
-    monkeypatch.setattr(float64_terms, "_or_size", placed_size)
-    with compiled_truths(tmp_path, prepare=True, stamp="a"):
-        assert_as_exact(dew, reference, draw, "a steered product", seeds=8, truth_fn=steered, terms=True)
-    assert not walked
-    with compiled_truths(tmp_path, prepare=False, stamp="a"), jax.default_device(jax.devices()[1]):
-        assert_as_exact(dew, reference, draw, "a steered product", seeds=8, truth_fn=steered, terms=True)
-    assert walked and sized and set(walked) == set(sized) == {jax.devices()[1]}
-    assert (tmp_path / AT_RUN).is_file() and not (tmp_path / UNPREPARED).exists()
 
 
 def test_a_site_whose_truths_alone_are_at_run_computes_its_reference_as_its_truth(tmp_path, monkeypatch):

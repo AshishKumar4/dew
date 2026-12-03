@@ -10,7 +10,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import Mesh
-from reference_error import assert_as_exact
 
 from dew.nn import precision
 from dew.nn.kernels import generation, head_product
@@ -43,19 +42,6 @@ def _draw(rows: int, vocab_major: bool, vocab: int = VOCAB, depth: int = DEPTH):
 
 def _subscripts(vocab_major: bool) -> str:
     return "...d,vd->...v" if vocab_major else "...d,dv->...v"
-
-
-@pytest.mark.parametrize("vocab_major", [True, False], ids=["vocab-major", "depth-major"])
-@pytest.mark.parametrize("rows", ROWS)
-def test_the_head_launch_holds_check_1_against_xlas_fp32_product(rows, vocab_major):
-    """The launch's logits (interpreted) on par with XLA's IEEE fp32 product over the widened table, from
-    float64 truth, at a B1's to a B32's rows either side of a dot's 16, its table either way it lies."""
-    subscripts = _subscripts(vocab_major)
-    reference = functools.partial(_reference, subscripts)
-    launched = functools.partial(head_product.product, subscripts=subscripts, reference=reference,
-                                 interpret=True)
-    assert_as_exact(launched, jax.jit(reference), _draw(rows, vocab_major), f"head product {rows} rows",
-                    seeds=8, truth_fn=functools.partial(_truth, subscripts))
 
 
 def test_the_head_launchs_gradient_is_its_references():

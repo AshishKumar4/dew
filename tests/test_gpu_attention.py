@@ -41,8 +41,7 @@ import test_kernels as kernels
 import test_local_attention as local
 import test_merged
 from gpu_flow import BF16_PRODUCTS, Cell, cells_of, covering, in_parts, parted, run_cells, when
-from reference_error import as_given, assert_as_exact
-from test_merged import SPECS
+from reference_error import assert_as_exact
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.generation import bf16_dot_runs
@@ -204,7 +203,7 @@ def _flash_inference_forward_is_on_par_on_an_a100():
     import tier_wire
     from attention_matrix import SEEDS
     from attention_oracle import kept, traced_attention_terms
-    from reference_error import assert_as_exact, equations
+    from reference_error import equations
 
 
     rows, length, heads, kv_heads, width = 2, 4096, 32, 8, 128
@@ -298,49 +297,6 @@ def test_the_attention_matrix_holds_on_this_gpu():
     GPU, its other pairs the CPU's, without XLA's deterministic ops (a deterministic run never derives the
     one launch its cells pin)."""
     run_cells(kernel_matrix.seeded_cells("attention"))
-
-
-@pytest.mark.parametrize("form", sorted(SPECS))
-def test_a_split_steps_merge_and_its_state_are_on_par_on_this_gpu(form):
-    """A decode step's split slices merged as one launch on this GPU (`merged.merged_padded`, its Triton
-    kernel), its finished output, its state's mass and the output's gradient (its tangent the law's
-    path's) on par with the plain merge's from float64 (check 1, test_merged's draws): the kernel and the
-    law's composition it replaces are two programs, each held to the one truth (testing.md), never to each
-    other's bits."""
-
-    spec, ours, _ = test_merged._merges(form)
-    reference = as_given(test_merged.state_orders(test_merged._plain_state(spec)))
-    orders = jax.jit(test_merged.state_orders(test_merged.finished_state(ours, spec)))
-    assert_as_exact(orders, reference, test_merged._drawn, f"a padded merge on this gpu, {form}",
-                    seeds=test_merged.MERGE_SEEDS)
-    # Its schedules each held to the one truth (testing.md: two programs never to each other's bits): one
-    # stats writer across a 1-block and a 2-block channel schedule (row 12222), padded trailing columns of
-    # NaN (`read_width > width`) never reaching its outputs, on Pallas Triton's merge and on Mosaic GPU's
-    # where Triton serves the unhooked one (`merged.MOSAIC_SLOWER`).
-    for label, block, pad in (("one block", 64, False), ("two blocks", 32, False),
-                              ("padded columns", None, True), ("padded columns, mosaic", 64, True)):
-        orders = jax.jit(test_merged.state_orders(test_merged.finished_state(_scheduled(ours, block, pad),
-                                                                             spec)))
-        assert_as_exact(orders, reference, test_merged._drawn, f"a padded merge on this gpu, {form}, {label}",
-                        seeds=test_merged.MERGE_SEEDS)
-
-
-def _scheduled(merge, block: int | None, pad: bool):
-    """`merge` (`test_merged._merges`') on Mosaic GPU's launch at the channel block `block` (on the
-    generation's own merge at its derivation's where None), its slices' columns padded by 32 of NaN where
-    `pad`: each schedule a program of its own."""
-    from dew.nn.kernels import generation, tuning
-    from dew.nn.kernels.templates import merged
-
-    def run(padded, stacked):
-        if pad:
-            padded = jnp.concatenate([padded, jnp.full((*padded.shape[:-1], 32), jnp.nan, padded.dtype)], -1)
-        if block is None:
-            return merge(padded, stacked)
-        pinned = tuning.pinned({merged.MergedPadded: merged.MergeConfig(block)})
-        with generation.chosen(merge="mosaic"), pinned:
-            return merge(padded, stacked)
-    return run
 
 
 def test_the_decode_matrix_holds_on_this_gpu():

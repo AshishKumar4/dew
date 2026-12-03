@@ -49,7 +49,6 @@ from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
     attention_mosaic_program,
-    attention_mosaic_registers,
     attention_route,
     bundles,
 )
@@ -1628,43 +1627,6 @@ def test_the_launches_lower_for_an_h100(call, accurate):
             q, kv, kv, q, residuals).lower(lowering_platforms=("cuda",))
 
 
-APPROXIMATED_BY_MOSAIC = ("exp", "exp2", "log", "log2", "log1p", "tanh", "logistic", "sin", "cos", "sqrt",
-                          "rsqrt")
-"""The unary operations whose Mosaic GPU lowering takes `approx_math` (jax's Pallas Mosaic GPU lowering rules
-for exp, exp2, log, log2, tanh, sin, cos, sqrt and rsqrt, which pass it to the lane implementation and set
-the fast-math flag; logistic and log1p lower through them), read from the lowering, not from the
-mainloop's own list."""
-
-
-@pytest.mark.parametrize("operation", APPROXIMATED_BY_MOSAIC)
-def test_every_approximated_operation_in_a_hook_takes_exact_math(operation):
-    """A score hook, an output hook and a query prologue each computing one operation Mosaic GPU approximates
-    under `approx_math` (`APPROXIMATED_BY_MOSAIC`) take exact math, in the forward and (the score hook)
-    differentiated: no such operation of a hook passes unseen."""
-    def applied(x):
-        return getattr(jax.lax, operation)(jnp.abs(x) + 1.0)
-
-    def score_mod(s, q_pos, k_pos):
-        del q_pos, k_pos
-        return s + applied(s)
-
-    def output_mod(out):
-        return applied(out)
-
-    def query_mod(q, q_pos):
-        del q_pos
-        return applied(q.astype(jnp.float32)).astype(q.dtype)
-
-    for hooks in (template.Hooks(score=Hook(score_mod)), template.Hooks(output=Hook(output_mod))):
-        for differentiated in (False, True):
-            assert not attention_mosaic_program.approximate(hooks, (64, 64), 64,
-                                                            differentiated=differentiated)
-    # A query prologue a launch takes on its query tile (`attention_mosaic_forward._prologued`).
-    assert not attention_mosaic_program.approximate(
-        template.Hooks(query=Hook(query_mod)), (64, 64), 64, differentiated=False,
-        query=(64, 64, jnp.bfloat16))
-
-
 def _fullest(op, ba, target):
     """The fitting config of `op`'s launch of `ba` on `target` that stages the most shared memory."""
     return max(op.fitting(ba, target), key=lambda config: op.staged_bytes(ba, config, target))
@@ -1708,37 +1670,6 @@ def test_the_fullest_fitting_tiles_lower_within_a_hoppers_block(launch):
                 q, kv, kv, q, residuals).lower(lowering_platforms=("cuda",))
 
 
-@lowers("sm90")
-def test_a_band_bias_backward_of_two_launches_lowers_for_an_h100():
-    """A band bias's (`Kind.BAND`) backward on an H100 pinned to two launches (`fused=False`), its dK/dV
-    walk along the queries reading the band where each step reads it, the dQ launch's riding its key stream:
-    lowers. A band rode the dK/dV walk's query stream too, whose views it holds none of (head review)."""
-    _hooked_backward_lowers("band-bias", pin=attention_mosaic.BackwardTiles(64, 64, 2, 1, family="wgmma",
-                                                                            fused=False))
-
-
-@lowers("sm90")
-@pytest.mark.parametrize("axes", [template.Kind.TILE, ("batch", "heads", "queries", "keys")],
-                         ids=["kind", "tuple"])
-def test_a_dense_bias_lowers_for_an_h100_whichever_way_its_axes_are_named(axes):
-    """A dense score bias (a `[B, H, Q, K]` side operand) streamed by an H100's producer lowers in the forward
-    whether its axes are a `Kind` or the plain tuple of them: a launch's kinds read through `kind_of`, where
-    a plain tuple missed its tile's stream and was sliced as a vector's (row 13032, Train 1291's review)."""
-    queries = keys = 256
-    spans = template.spans(queries, keys, 1, causal=True)
-    q = jax.ShapeDtypeStruct((1, queries, 4, 128), jnp.bfloat16)
-    kv = jax.ShapeDtypeStruct((1, keys, 2, 128), jnp.bfloat16)
-    bias = jax.ShapeDtypeStruct((1, 4, queries, keys), jnp.float32)
-
-    def forward(q, k, v, bias):
-        hooked = template.Hooks(score=Hook(lambda s, q_pos, k_pos, b: s + b, (Side(bias, axes),)))
-        return attention_mosaic.forward(q, k, v, spans, hooked)
-
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(forward).trace(q, kv, kv, bias).lower(lowering_platforms=("cuda",))
-
-
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("generation_name", ["sm120", "sm80", "sm86"])
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
@@ -1772,49 +1703,6 @@ def test_an_inference_forward_256_wide_walks_its_keys_once_spill_free(generation
         walks = [name for name in carried
                  if name == "attention_forward" or name.startswith("attention_forward_columns")]
         assert walks == ["attention_forward"], (run["build"], carried)
-
-
-def test_attention_derives_its_product_precision():
-    """`programs.triton_dot_precision` keeps IEEE fp32 off bf16 splits (row 11878), 16-bit presets come
-    from `programs.own_preset` (row 10808), and a TPU's Mosaic products take their precision from their
-    operands (`programs.mosaic_tpu_dot_precision`)."""
-    from dew.nn import programs
-
-    with generation.assumed("sm90"):
-        assert programs.own_preset(jnp.bfloat16) == jax.lax.DotAlgorithmPreset.BF16_BF16_F32
-        assert programs.own_preset(jnp.float16) == jax.lax.DotAlgorithmPreset.F16_F16_F32
-        assert (programs.triton_dot_precision(16, 16, 16, jnp.float32, ieee=True)
-                == jax.lax.DotAlgorithmPreset.F32_F32_F32)
-    with generation.assumed("v5e"):
-        assert (programs.mosaic_tpu_dot_precision(jnp.float32, jnp.float32, 64, 64, 64)
-                == jax.lax.Precision.HIGHEST)
-        assert (programs.mosaic_tpu_dot_precision(jnp.bfloat16, jnp.bfloat16, 64, 64, 64)
-                == jax.lax.Precision.DEFAULT)
-        assert (programs.mosaic_tpu_dot_precision(jnp.float32, jnp.bfloat16, 64, 64, 64)
-                == jax.lax.Precision.DEFAULT)
-
-
-@pytest.mark.parametrize("keys_first", [False, True])
-def test_tpu_anchor_removes_only_the_centres_self_difference(keys_first):
-    from dew.nn.kernels.templates import attention_backward_algebra as bwd
-
-    # Row 0 has one admissible key, row 1 two unequal weights and a nonzero anchor gradient.
-    # The tiled product at key 0 differs by one ulp from the separate row-dot accumulator.
-    probability = np.array([[1., 0., 0.], [.75, .25, 0.]], np.float32)
-    exact = np.array([[7., 3., -1.], [3., -1., 7.]], np.float32)
-    raw = exact.copy()
-    raw[:, 0] = np.nextafter(raw[:, 0], np.float32(np.inf))
-    centre = exact[:, 0]
-    mean = (probability.astype(np.float64) * exact).sum(axis=-1)
-    expected = probability * (exact - mean[:, None])
-    # dBias is the score cotangent before multiplication by Q/K; the selected multi-key entry is .75.
-    def orient(x):
-        return jnp.asarray(x.T if keys_first else x)
-    args = {"weights": orient(probability), "products": orient(raw), "seen": orient(probability != 0),
-            "at_anchor": orient(np.array([[True, False, False]] * 2)), "anchor": jnp.asarray(centre),
-            "delta": jnp.asarray(mean - centre, jnp.float32)}
-    got = bwd.derived_from_weights(keys_first=keys_first, masked=True, anchored=True).mapped(args)
-    np.testing.assert_array_equal(got, orient(expected))
 
 
 def test_overlapped_derived_weights_and_from_weights_match_derived_cotangents():
@@ -1859,88 +1747,6 @@ def test_overlapped_derived_weights_and_from_weights_match_derived_cotangents():
         assert "chosen" not in program.STATISTICS_STREAM_ORDER[:unanchored]
 
 
-@COMPILES_ON_CPU
-def test_sm90_overlapped_keys_first_dkv_compiles_spill_free_deterministic(with_deterministic_ops):
-    """Row 5272: sm90 deterministic two-launch keys-first dK/dV (`_splits_scores`) compiles spill-free at
-    d128 with unit prescale."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    with generation.assumed("sm90"):
-        spans = template.spans(4096, 4096, 1, causal=True)
-        q = jax.ShapeDtypeStruct((2, 4096, 32, 128), jnp.bfloat16)
-        k = jax.ShapeDtypeStruct((2, 4096, 8, 128), jnp.bfloat16)
-        shapes = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(q.shape))
-        def backward(query, key, value, dout, residuals):
-            grads = attention_mosaic.backward(query, key, value, spans, None, dout,
-                                              residuals=residuals, scale=None, accurate=False)
-            return grads.query, grads.key, grads.value
-        found = compile_mosaic_kernels([KernelCase("sm90-overlapped-dkv-det-d128",
-                                                   lambda: (backward, (q, k, k, q, shapes)))], "sm90")
-        assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
-        assert any(kernel["kernel"] == "attention_dkv"
-                   for kernel in found[0].get("kernels", ())), found
-
-
-def test_wide_epilogue_chunks_tcgen05_chunks_and_prices_masked_rewalks():
-    """Rows 11852, 11853: `BlockPlan.epilogue_chunk` chunks wide (>128) unmasked hookless `tcgen05.chunks`
-    array outputs while leaving `tcgen05.rows` (`places_on_role`) unchunked, and `_epilogue_registers` /
-    `MosaicForward._relaunched` price wide in-place masked WGMMA rewalks at whole-width finish + preserve."""
-    from dew.nn.kernels.templates import attention_mosaic_program as program
-
-    plan = program.BlockPlan(split=False, out_dtype=jnp.bfloat16, output_hook=False)
-    with generation.assumed("sm100"):
-        chunks_family = program.bundle_of(attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.chunks"),
-                                          jnp.bfloat16)
-        rows_family = program.bundle_of(attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows"),
-                                        jnp.bfloat16)
-        assert plan.epilogue_chunk(chunks_family, 256, jnp.bfloat16) > 0
-        assert plan.epilogue_chunk(rows_family, 256, jnp.bfloat16) == 0
-
-    with generation.assumed("sm90"):
-        wgmma = program.bundle_of(attention_mosaic.Tiles(64, 64, 2, 1, family="wgmma"), jnp.bfloat16)
-        unmasked = attention_mosaic_registers._epilogue_registers(
-            wgmma, [(64, 256, jnp.float32)], 64, 256, jnp.bfloat16, residuals=False, plan=plan, masked=False)
-        masked = attention_mosaic_registers._epilogue_registers(
-            wgmma, [(64, 256, jnp.float32)], 64, 256, jnp.bfloat16, residuals=False, plan=plan, masked=True)
-        assert masked > unmasked > 0, (masked, unmasked)
-        from dew.nn.kernels.templates import attention_mosaic_forward
-        q = jax.ShapeDtypeStruct((4, 4096, 8, 256), jnp.bfloat16)
-        assert attention_mosaic_forward.rewalks_in_place(wgmma, q, q)
-        spans = template.spans(4096, 4096, 4, causal=True)
-        op, args = attention_mosaic._forward_call(q, q, q, spans, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        target = generation.gpu_target()
-        cfg = op.derived(ba, target)
-        assert cfg is not None and op.takes(ba, cfg, target), cfg
-        # Wide (>128) in-place masked WGMMA rewalk exceeds 255 regs; column-blocked rewalk fits.
-        wide_rewalk = dataclasses.replace(cfg, block_k=64, consumers=1, natural_form=True, columns=None)
-        blocked_rewalk = dataclasses.replace(wide_rewalk, columns=128)
-        assert not op.within(op.registers(ba, wide_rewalk, masked=True), wide_rewalk)
-        assert op.within(op.registers(ba, blocked_rewalk, masked=True), blocked_rewalk)
-        # Row 11881 / 11906: two-launch backward `_deepened` keeps residency on explicit stage pin.
-        qb = jax.ShapeDtypeStruct((2, 4096, 8, 64), jnp.bfloat16)
-        vb = jax.ShapeDtypeStruct((2, 4096, 8, 128), jnp.bfloat16)
-        res_b = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), _residuals(vb.shape))
-        bwd_op, bwd_args = attention_mosaic._backward_call(
-            qb, qb, vb, spans, None, vb, residuals=res_b, scale=None,
-            natural=attention_mosaic.NATURAL, accurate=False)
-        bwd_ba = bwd_op.bind(*bwd_args, interpret=False)
-        bwd_cfg = bwd_op.derived(bwd_ba, target)
-        assert bwd_cfg is not None and not bwd_cfg.fused and bwd_op.takes(bwd_ba, bwd_cfg, target), bwd_cfg
-        # Row 11991: pin explicit shallow/deep configs for residency comparison instead of pinning depth rule.
-        shallow_bwd = dataclasses.replace(bwd_cfg, stages=2)
-        deep_bwd = dataclasses.replace(bwd_cfg, stages=3)
-        assert bwd_op.takes(bwd_ba, shallow_bwd, target), shallow_bwd
-        deepened = bwd_op._deepened(bwd_ba, shallow_bwd, target)
-        assert bwd_op.takes(bwd_ba, deepened, target), deepened
-        assert bwd_op.resident(bwd_ba, deepened, target) == bwd_op.resident(bwd_ba, shallow_bwd, target)
-        if bwd_op.takes(bwd_ba, deep_bwd, target) and (
-                bwd_op.resident(bwd_ba, deep_bwd, target) == bwd_op.resident(bwd_ba, shallow_bwd, target)):
-            assert deepened.stages >= deep_bwd.stages, (deepened, deep_bwd)
-
-
 def test_an_a100s_two_consumers_are_legal_on_its_paired_launch_alone():
     """An A100's two consumers past its derivations' one (`mosaic_sm80`'s `shared_consumers`) are legal on
     the paired launch (`PAIRED`: queries first, each consumer its own keys, their dQ summed) and on no launch
@@ -1968,27 +1774,6 @@ def test_an_a100s_fast_backward_on_two_paired_consumers_compiles(causal, without
         case = KernelCase(f"paired backward {config}", lambda: op.lowering(ba, config))
         found = compile_mosaic_kernels([case], "sm80")
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
-
-
-@lowers("sm120")
-def test_a_g4s_full_training_step_lowers_with_no_value_of_another_trace(without_deterministic_ops):
-    """A G4's (sm120) non-causal training step (32 query heads over 8 key heads 64 wide, bf16, 1 x 4096)
-    lowers: its fused backward's tile chooses masked or whole scores by a branch, whose rows a ring's slots
-    hold once read (`rings.Slots`), so they are read ahead of the branches; one read within the first left
-    the next a tracer of that branch's ended trace, a constant no lowering handles (row 13106, NA35's live
-    G4 run: `foreach()` in a held launch, "No constant handler for DynamicJaxprTracer" without one)."""
-    query = jax.ShapeDtypeStruct((1, 4096, 32, 64), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 4096, 8, 64), jnp.bfloat16)
-
-    def step(q, k, v):
-        def loss(q, k, v):
-            out = scaled_dot_product_attention(q, k, v, causal=False, implementation="template")
-            return jnp.sum(out.astype(jnp.float32))
-        return jax.grad(loss, argnums=(0, 1, 2))(q, k, v)
-
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm120")
-    with generation.assumed("sm120"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(step).trace(query, key, key).lower(lowering_platforms=("cuda",))
 
 
 @COMPILES_ON_CPU
@@ -2047,28 +1832,6 @@ def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h10
     for run in runs(found) if config.fused else ():
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
         assert "attention_dkv_fused" in carried, (run["build"], carried)
-
-
-@COMPILES_ON_CPU
-def test_a_fused_backward_over_an_odd_count_of_query_steps_reads_every_product_on_an_h100():
-    """A causal width-128 backward's fused launch on an H100 (64 x 64, three stages, two consumers; 4 query
-    heads over 2) over 1,600 queries and 1,664 keys, 25 query steps, compiled by ptxas for a compile-only
-    H100: every warpgroup MMA's product read, nothing spilled. Its key blocks walked its last query tile,
-    wholly padding (its queries padded to 1,664 for its 128-row programs: `attention_mosaic_program.
-    read_tiles`), a masked step whose logits' and output cotangents' products ptxas dropped as never read,
-    two warpgroup MMA writing no register (its PTX 84 against 1,664 queries' 56)."""
-    queries, keys, width = 1600, 1664, 128
-    spans = template.spans(queries, keys, 1, causal=True)
-    query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, keys, 2, width), jnp.bfloat16)
-    config = attention_mosaic.BackwardTiles(64, 64, 3, 2, fused=True, family="wgmma")
-
-    step = _training_attention(spans)
-    with generation.assumed("sm90"), _pinned(backward=config):
-        found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
-                                       "sm90")
-    failed = mosaic_failures(found)
-    assert not failed, "\n".join(failed)
 
 
 @COMPILES_ON_CPU

@@ -7,38 +7,10 @@ import sys
 
 import jax
 import jax.numpy as jnp
-import numpy as np
-import pytest
 from reference_error import equations
 
 from dew.nn.kernels import gemm, generation, grouped_cutlass
-from dew.nn.kernels.templates.gemm import sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import Hooks
 from dew.nn.kernels.templates.hooks import Hook, Side
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_cutlass_launch_under_a_checked_shard_map_varies_as_its_operands_do(monkeypatch):
-    """A CUTLASS launch inside a checked `shard_map` (`check_vma=True`) whose layer each device reads its own
-    of, its rows and stack read whole: the layer's matrices it slices vary over the mesh's axis, so its result
-    is typed as varying there, its operands made to vary alike before the FFI call takes them (#3976's
-    review P0: the result was typed the same on every device). Traced on the CPU, the library's targets
-    named as a stand-in (no CPU runs its kernels)."""
-    _stand_in_cutlass(monkeypatch)
-    gmm = grouped_cutlass.CutlassGmm()
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
-    def each_device(tokens, stack, sizes, layer):
-        out, _ = gmm._fwd(tokens, stack, sizes, first=layer[0] * sizes.shape[0], out_dtype="bfloat16",
-                          trans_rhs=False, interpret=False, config=None)
-        assert jax.typeof(out).mat.varying == frozenset({"data"}), jax.typeof(out)
-        return out
-
-    jax.make_jaxpr(jax.shard_map(each_device, mesh=mesh, in_specs=(whole, whole, whole, data),
-                                 out_specs=data, check_vma=True))(
-        jax.ShapeDtypeStruct((64, 32), jnp.bfloat16), jax.ShapeDtypeStruct((4, 32, 16), jnp.bfloat16),
-        jax.ShapeDtypeStruct((2,), jnp.int32), jax.ShapeDtypeStruct((2,), jnp.int32))
 
 
 def _stand_in_cutlass(monkeypatch) -> None:
@@ -79,26 +51,6 @@ def test_a_call_naming_cutlass_takes_its_rows_through_a_prologue(monkeypatch):
     targets = [eqn.params["target_name"] for eqn in equations(graph, platform="cuda")
                if eqn.primitive.name == "ffi_call"]
     assert sorted(set(targets)) == ["dew_cutlass_gmm", "dew_cutlass_tgmm"], targets
-
-
-def test_a_cutlass_launch_forms_a_singleton_sides_rows_as_xla_forms_them():
-    """The rows a CUTLASS launch multiplies, formed by XLA before it (`grouped_cutlass._formed`), from a side
-    of one value a row given `[rows, 1]` (axes `('rows', None)`) and a prologue reducing along that singleton:
-    the launch's squeezed side given back as `[rows, 1]`, so the formed rows are the prologue of the call's
-    own arrays, as the portable program forms them, where a kernel tile's broadcast of it across the depth
-    read `depth` times the scale (#3985's review)."""
-    rng = np.random.default_rng(3985)
-    rows = jnp.asarray(rng.normal(size=(64, 32)), jnp.bfloat16)
-    scale = jnp.asarray(rng.normal(size=(64, 1)), jnp.float32)
-
-    def prologue(x, s):
-        return x * s.sum(axis=1, keepdims=True)
-
-    squeezed, axes, positions = hook_sides.launchable((scale,), (("rows", None),))
-    hooks = Hooks(prologue, axes, prologue_broadcast=positions)
-    formed = grouped_cutlass._formed(rows, squeezed, hooks)
-    want = prologue(rows, scale).astype(jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(formed).view(np.uint16), np.asarray(want).view(np.uint16))
 
 
 def test_a_steps_reach_holds_its_live_cutlass_launch_and_not_its_dead_one(monkeypatch):

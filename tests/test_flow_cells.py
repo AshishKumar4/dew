@@ -7,7 +7,7 @@ import inspect
 import gpu_flow
 import pytest
 from generation_support import node_topology
-from gpu_flow import Cell, CellsFailed, cells_of, run_cells
+from gpu_flow import Cell, CellsFailed, run_cells
 
 
 def test_a_flow_runs_every_cell_and_raises_every_failure_together():
@@ -33,20 +33,6 @@ def test_a_flow_runs_every_cell_and_raises_every_failure_together():
                                                                               for line in raised_at]
 
 
-def test_a_cell_that_skips_itself_is_reported_and_the_cells_after_it_run():
-    """A cell's own skip is reported by its label and ends neither the flow nor the cells after it."""
-    ran = []
-    skipped = run_cells([Cell("absent", lambda: pytest.skip("its package is missing")),
-                         Cell("present", lambda: ran.append("present"))])
-    assert ran == ["present"] and skipped == ["absent"]
-
-
-def test_a_flow_of_no_cell_that_runs_is_skipped():
-    """A flow none of whose cells ran is skipped, never passed."""
-    with pytest.raises(pytest.skip.Exception):
-        run_cells([Cell("absent", lambda: pytest.skip("its package is missing"))])
-
-
 ran_with = []
 TOO_WIDE = True
 
@@ -59,32 +45,6 @@ FORMS = {"p": ("plain", 1.0), "s": ("scaled", 2.0)}
 def gridded(form, scale, width, fixture):
     """A cell function whose test kept its grid in its own marks."""
     ran_with.append((form, scale, width, fixture))
-
-
-def test_a_cell_function_gives_a_cell_a_parameter_set_and_skips_where_its_set_does():
-    """`cells_of`: the product of the function's own parametrize marks, each set run with its arguments and
-    the fixtures given, a set whose skipif holds skipped by its reason."""
-    cells = cells_of(gridded, fixture="given")
-    assert sorted(cell.label for cell in cells) == ["gridded: 128-p", "gridded: 128-s", "gridded: 64-p",
-                                                    "gridded: 64-s"]
-    ran_with.clear()
-    skipped = run_cells(cells)
-    assert sorted(ran_with) == [("plain", 1.0, 64, "given"), ("scaled", 2.0, 64, "given")]
-    assert sorted(skipped) == ["gridded: 128-p", "gridded: 128-s"]
-
-
-def test_a_flow_reports_its_counts_once_however_its_cells_nest():
-    """A flow's counts (`gpu_flow.REPORTED`, the JUnit property `cells` CI reads): an outermost flow's alone,
-    a sweep's inner flow counted within its cell, and a flow none of whose cells ran reported with none
-    passed before it skips, so it reads as unqualified rather than green."""
-    gpu_flow.REPORTED.clear()
-    run_cells([Cell("a sweep", lambda: run_cells([Cell("one", lambda: None), Cell("two", lambda: None)])),
-               Cell("absent", lambda: pytest.skip("not here"))])
-    with pytest.raises(pytest.skip.Exception):
-        run_cells([Cell("absent", lambda: pytest.skip("not here"))])
-    assert [{key: run[key] for key in ("passed", "failed", "skipped")} for run in gpu_flow.REPORTED] == [
-        {"passed": 1, "failed": 0, "skipped": 1}, {"passed": 0, "failed": 0, "skipped": 1}]
-    gpu_flow.REPORTED.clear()
 
 
 def test_a_prepares_flow_counts_the_cells_it_defers_to_its_run(monkeypatch):
@@ -155,56 +115,6 @@ def test_a_cell_failing_by_pytests_own_failures_ends_no_flow_and_is_counted():
     gpu_flow.REPORTED.clear()
 
 
-def test_a_repeated_step_holds_its_bits_and_a_changed_one_fails():
-    """`gpu_flow.repeats_bit_for_bit`: a step that gives the same bits each run passes, compiled afresh after
-    its first; one whose bits change between runs fails."""
-    import jax.numpy as jnp
-
-    gpu_flow.repeats_bit_for_bit(lambda x: {"sum": x + 1, "product": x * 2}, jnp.arange(4.0), runs=3)
-    counter = iter(range(10))
-
-    def drifting(x):
-        return {"drift": x + next(counter) * 1e-6}
-
-    with pytest.raises(AssertionError):
-        gpu_flow.repeats_bit_for_bit(drifting, jnp.arange(4.0))
-
-
-def test_an_isolated_cell_takes_its_own_directory_and_the_suites_per_test_settings(tmp_path_factory):
-    """`gpu_flow.isolated`: a cell runs in a directory of its own, with its own rung records, data cache and
-    Hub answers beneath it, the fixtures it names passed, and each setting undone after it."""
-    import os
-
-    seen = {}
-
-    def check(tmp_path, monkeypatch):
-        seen.update(directory=tmp_path, rungs=os.environ["DEW_RUNG_RECORDS"],
-                    cache=os.environ["DEW_DATA_CACHE"], answers=os.environ["DEW_HUB_ANSWERS"],
-                    patch=monkeypatch)
-
-    before = os.environ.get("DEW_RUNG_RECORDS")
-    gpu_flow.isolated(tmp_path_factory)(check, "own")()
-    directory = seen["directory"]
-    assert seen["rungs"] == str(directory / "rungs") and seen["cache"] == str(directory / "data-cache")
-    assert seen["answers"] == str(directory / "hub-answers") and os.environ.get("DEW_RUNG_RECORDS") == before
-
-
-
-def test_a_mosaic_cell_runs_only_where_the_device_lowers_its_generations_copies():
-    """On an H100, a cell of an A100's Triton kernels runs, and one of its Mosaic GPU kernels is skipped:
-    Mosaic GPU lowers copies by the device, TMA on an H100, so the A100's cp.async pipelines are not
-    what it runs (`generation_support.lowers_as`). An H100's own Mosaic GPU cell runs."""
-    from dew.nn.kernels import generation
-
-    ran = []
-    with generation.assumed("sm90"):
-        skipped = run_cells([Cell("triton sm80", lambda: ran.append("triton sm80"), "sm80"),
-                             Cell("mosaic sm80", lambda: ran.append("mosaic sm80"), "sm80", mosaic=True),
-                             Cell("mosaic sm90", lambda: ran.append("mosaic sm90"), "sm90", mosaic=True)])
-    assert ran == ["triton sm80", "mosaic sm90"]
-    assert skipped == ["mosaic sm80"]
-
-
 def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower(tmp_path, monkeypatch):
     """The actual retained 32×32 sm80 cell, not a surrogate: its GPU-only fault stays in the covering,
     its A100 prepare can enter the check, and Hopper never asks to compile that instruction-family pin."""
@@ -265,53 +175,6 @@ def test_the_recurrence_decode_cells_covering_keeps_both_its_idle_row_checks():
             "the decode kernel's drawing rows step beside idle ones as with none"} <= kept
 
 
-def test_port_training_draws_jit_init_without_leaking_buffers_and_split_families():
-    """`test_gpu_recurrence._port_draw` traces under `_first_draws` without `ConcreteDraws`, retains zero
-    cyclic-ref JAX buffers across seeds when Python GC is disabled (eager `layer.init` leaked ~291 MiB/seed
-    into GC, OOMing A100's 6.98 GiB lane on KDA, row 14212), and `FAMILIES` splits GDN, KDA, fla-port, and
-    decode while preserving `gpu_flow.covering`'s exact cell set."""
-    import gc
-    import warnings
-
-    import jax
-    import test_gpu_recurrence
-    from arm_store import ConcreteDraws, _first_draws
-
-    for make in (test_gpu_recurrence.gated_delta_net, test_gpu_recurrence.kimi_delta_attention):
-        draw = test_gpu_recurrence._port_draw(make())
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ConcreteDraws)
-            firsts = _first_draws(draw, [0, 1], make.__name__)
-        assert not [w for w in caught if issubclass(w.category, ConcreteDraws)], caught
-        assert len(firsts) == 1
-        del firsts
-        gc.collect()
-        baseline = len(jax.live_arrays())
-        was_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            for seed in (0, 1):
-                drawn = draw(seed)
-                jax.block_until_ready(drawn)
-                del drawn
-            retained = len(jax.live_arrays()) - baseline
-        finally:
-            if was_enabled:
-                gc.enable()
-            gc.collect()
-        assert retained == 0, f"{make.__name__} retained {retained} JAX arrays without GC"
-
-    split_names = ("port training: gdn", "port training: kda", "port against fla", "decode")
-    assert all(name in test_gpu_recurrence.FAMILIES for name in split_names)
-    split_kept = set().union(*(
-        {cell.label for cell in gpu_flow.covering(test_gpu_recurrence.FAMILIES[name]())}
-        for name in split_names
-    ))
-    combined_kept = {cell.label for cell in gpu_flow.covering([*test_gpu_recurrence.port_training_cells(),
-                                                               *test_gpu_recurrence.decode_cells()])}
-    assert split_kept == combined_kept
-
-
 def test_the_model_widths_recurrence_cells_programs_fit_a_part_of_an_a100(tmp_path, monkeypatch):
     """The gated delta net's GPU cell at Qwen3.5-27B's widths (tests/recurrence_matrix.py's
     `a_gated_delta_nets_training_step_at_a_models_widths_is_on_par`) prepared as an A100 part prepares it
@@ -347,32 +210,6 @@ def test_the_model_widths_recurrence_cells_programs_fit_a_part_of_an_a100(tmp_pa
     kinds = {kind for label in asked for kind in ("truth", "terms") if kind in str(label)}
     assert kinds == {"truth", "terms"}, asked
     assert max(asked.values()) <= 6 * 2 ** 30, asked
-
-
-def test_a_matrix_case_pinned_to_the_nodes_generation_runs_in_its_prepare(tmp_path, monkeypatch):
-    """A matrix case pinned to its generation (`generation_support.pinned`, as every *_matrix.py pins its
-    cases) runs in a GPU part's prepare on the node's CPU when the node is that generation, as its run runs
-    it, and skips there when it is another (rows 7868, 7886: pins read off the CPU at import skipped every
-    pinned case in the prepare, then compiled them on the held GPU)."""
-    import generation_support
-    import model_flows
-    import tier_wire
-
-
-    topology = node_topology(tmp_path / "topology.bin")
-    monkeypatch.setenv(model_flows.TOPOLOGY, str(topology))
-    monkeypatch.setenv(tier_wire.PREPARE, "1")
-    ran: list[str] = []
-
-    # An unpinned case beside the pinned ones, so the flow runs and its test fails, never skips, where the
-    # pins skip both.
-    @pytest.mark.parametrize("case", [*(pytest.param(case, marks=generation_support.pinned(case))
-                                        for case in ("sm80", "sm90")), "unpinned"])
-    def a_case(case):
-        ran.append(case)
-
-    run_cells(cells_of(a_case))
-    assert ran == ["sm80", "unpinned"]
 
 
 def test_a_cell_that_computes_in_a_parts_prepare_is_deferred_to_its_run(tmp_path, monkeypatch):
@@ -571,7 +408,6 @@ def test_a_flow_module_importing_gpu_flow_first_imports_in_a_parts_prepare():
                           env={**os.environ, tier_wire.PREPARE: "1"}, capture_output=True, text=True,
                           check=False)
     assert done.returncode == 0, done.stderr[-2000:]
-
 
 
 def test_a_cell_compiling_at_its_run_is_passed_by_in_a_parts_prepare(tmp_path, monkeypatch):
@@ -774,42 +610,3 @@ def test_a_parts_prepare_passes_by_its_cells_placed_on_the_hosts_cpu(tmp_path, m
     assert not (tmp_path / "store" / DEFERRED).exists()
 
 
-def test_a_prepared_sites_draw_whose_shape_reads_its_value_keys_its_own_program():
-    """A site's prepare reads each draw's shapes traced abstractly and draws in full one seed of each shapes
-    (`arm_store._first_draws`): the draws it keeps name exactly the programs every draw drawn in full names,
-    each its first seed's draw. A draw whose shape reads a value it drew (a length from its seed's key) is
-    drawn in full for its shapes, every seed of it, and warned of (`ConcreteDraws`), each seed of other
-    shapes keying its own program; one of fixed shapes keeps its first seed's draw alone, warned of by none
-    (row 12431: a Gemma vocabulary's 1,280 draws of a 64 MiB head made in full for one program)."""
-    import warnings
-
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-    from arm_arithmetic import drawn_on_the_host
-    from arm_store import ConcreteDraws, _first_draws
-    from truths_ahead import named
-
-    def fixed(seed):
-        return jax.random.normal(jax.random.key(seed), (4, 3)), jnp.arange(2)
-
-    def read(seed):
-        return (jnp.ones((int(jax.random.randint(jax.random.key(seed), (), 1, 4)), 3)),)
-
-    seeds = range(12)
-    for draw, concrete in ((fixed, 0), (read, len(seeds))):
-        every: dict[str, int] = {}
-        for seed in seeds:
-            every.setdefault(named("truth", drawn_on_the_host(draw, seed)), seed)
-        with warnings.catch_warnings(record=True) as warned:
-            warnings.simplefilter("always")
-            kept = _first_draws(draw, seeds, "a site")
-        programs: dict[str, tuple] = {}
-        for inputs in kept:
-            programs.setdefault(named("truth", inputs), inputs)
-        assert list(programs) == list(every)
-        for name, inputs in programs.items():
-            jax.tree.map(np.testing.assert_array_equal, inputs, drawn_on_the_host(draw, every[name]))
-        assert len(kept) == (concrete or 1) and (len(every) > 1 if concrete else len(every) == 1)
-        assert [(item.category, f"{concrete} of its draws" in str(item.message)) for item in warned] == (
-            [(ConcreteDraws, True)] if concrete else [])

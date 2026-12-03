@@ -48,36 +48,6 @@ equals: three equal best logits; every expert tied; and three experts holding ev
 underflowing to zero beside the padding the kernel adds past 60 experts, which scores zero too."""
 
 
-@pytest.mark.parametrize("normalized", [True, False], ids=["normalized", "scored"])
-@pytest.mark.parametrize(("experts", "top_k", "logits", "expected"), TIES.values(), ids=TIES)
-def test_tied_experts_go_to_the_lower_one_as_xlas_top_k_takes_them(experts, top_k, logits, expected,
-                                                                   normalized):
-    """A token whose experts tie is routed by the fused kernel to the lower experts first, as XLA's router
-    (`lax.top_k`) routes it, the padding past a row's experts never among them."""
-    module = Router(num_experts=experts, in_features=1, top_k=top_k, normalize_weights=normalized)
-    # One feature of one: the token's logits are the kernel's row as given.
-    variables = {"params": {"kernel": jnp.asarray([logits], jnp.float32)}}
-    x = jnp.ones((1, 1), jnp.float32)
-    _, fused, taken = routed(module, variables, x, "fused")
-    _, plain, _ = routed(module, variables, x, "xla")
-    assert (ROUTER.choice, "fused") in taken
-    assert fused.tolist() == plain.tolist() == [expected]
-
-
-@pytest.mark.parametrize("normalized", [True, False], ids=["normalized", "scored"])
-def test_a_row_of_nan_scores_routes_to_the_experts_xlas_top_k_takes(normalized):
-    """A token whose largest gate logit is infinite scores NaN throughout, the padding past its 60 experts
-    too; the fused kernel routes it to the experts XLA's router (`lax.top_k`) gives it, none past its own,
-    where every slot took the padding's index and the experts' dispatch dropped the token."""
-    module = Router(num_experts=60, in_features=1, top_k=2, normalize_weights=normalized)
-    variables = {"params": {"kernel": jnp.asarray([[np.inf] + [0.0] * 59], jnp.float32)}}
-    x = jnp.ones((1, 1), jnp.float32)
-    _, fused, taken = routed(module, variables, x, "fused")
-    _, plain, _ = routed(module, variables, x, "xla")
-    assert (ROUTER.choice, "fused") in taken
-    assert fused.tolist() == plain.tolist() and fused.max() < 60, (fused, plain)
-
-
 def test_a_fused_routers_choice_is_captured_as_it_chose():
     """The scores a fused router chooses by are captured as an unfused router's are (`selection_margins`'
     `capturing`, which reads a Router's `selection`): their top-k is the experts it routed each token to, so

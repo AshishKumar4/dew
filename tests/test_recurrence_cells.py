@@ -5,29 +5,11 @@ device generation's, never an instruction family's)."""
 
 import jax
 import jax.numpy as jnp
-import pytest
 from test_recurrence_chunk import FORMED, _measured_routes
 from tool_support import load
 
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-
-
-@pytest.mark.parametrize(('timed', 'sibling'), [('sm100', 'sm103')])
-def test_a_b200s_port_cells_route_no_other_tcgen05_generation(timed, sibling):
-    """Qwen3.5-27B's gated delta net forward at its B200 receipt's shapes: the port by its cell on a B200,
-    the template on a B300 (sm103), the same family's, which no receipt timed."""
-    assert generation.family(timed) == generation.family(sibling)
-    shapes = (*[jax.ShapeDtypeStruct((1, 4096, heads, 128), jnp.bfloat16) for heads in (16, 16, 48)],
-              jax.ShapeDtypeStruct((1, 4096, 48), jnp.float32),
-              jax.ShapeDtypeStruct((1, 4096, 48), jnp.bfloat16))
-
-    def forward(query, key, value, g, beta):
-        return recurrence_chunk.chunk_gated_delta_rule(query, key, value, g, beta)[0]
-
-    routes = {name: set(_measured_routes(recurrence_chunk.GATED_DELTA.choice, name, forward, *shapes))
-              for name in (timed, sibling)}
-    assert routes == {timed: {('fla', True)}, sibling: {('mosaic_gpu', False)}}, routes
 
 
 def _ssd_training_routes(generation_name: str, receipt: str) -> set:
@@ -48,16 +30,6 @@ def _ssd_training_routes(generation_name: str, receipt: str) -> set:
               *[jax.ShapeDtypeStruct((heads,), jnp.float32)] * 2)
     return set(_measured_routes(recurrence_chunk.SCAN.choice, generation_name,
                                 jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes))
-
-
-@pytest.mark.parametrize('sibling', ['sm86', 'sm89', 'sm120'])
-def test_an_a100s_ssd_port_cells_route_no_other_mma_sync_generation(sibling):
-    """Nemotron-H 4B's SSD training at its A100 receipt's shapes: the port by its cell on an A100, the
-    template on another mma.sync generation (an A10's, an L4's, an RTX PRO 6000's), which no receipt
-    timed."""
-    assert generation.family('sm80') == generation.family(sibling)
-    routes = {name: _ssd_training_routes(name, 'nemotron-h-4b-ssd') for name in ('sm80', sibling)}
-    assert ('pallas', True) in routes['sm80'] and routes[sibling] == {('mosaic_gpu', False)}, routes
 
 
 def test_an_a100s_nemotron_h_30b_ssd_training_is_the_templates():

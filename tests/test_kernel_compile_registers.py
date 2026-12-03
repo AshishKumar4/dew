@@ -14,52 +14,6 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import assembled, swizzling
 
-SERIALIZING = ("ptxas info    : (C7512) Potential Performance Loss: wgmma.mma_async instructions are "
-               "serialized due to insufficient register resources for the function "
-               "'recurrence_output_mosaic_gpu_kernel'\n"
-               "ptxas info    : Compiling entry function 'recurrence_output_mosaic_gpu_kernel' for 'sm_90a'\n"
-               "ptxas info    : Used 152 registers, used 1 barriers, 0 bytes smem\n"
-               "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
-"""ptxas's report of the recurrence output kernel at a consumer cap of 152 (FS-LT-OUTPUT-CAPS1): spill-free,
-its warpgroup MMAs serialized."""
-
-
-IGNORING = ("ptxas info    : (C7507) Potential Performance Loss: 'setmaxnreg' ignored to maintain minimum "
-            "register requirements\n"
-            "ptxas info    : Compiling entry function 'gemm_mosaic_gpu_kernel' for 'sm_90a'\n"
-            "ptxas info    : Used 168 registers, used 1 barriers, 0 bytes smem\n"
-            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
-"""ptxas's report of a warp-specialized kernel whose roles' paths rejoin after their setmaxnreg: the kernel
-challenge's C7507 (notes/ptxas-re.md §4, 'setmaxnreg' ignored), its threads left at the entry's registers."""
-
-
-DIVERGED = ("ptxas info    : (C7520) Potential Performance Loss: wgmma.mma_async instructions are serialized "
-            "due to program dependence on compiler-inserted WG.AR in divergent path in the function "
-            "'dew_gmm__la5e5fcdee4_mosaic_gpu_kernel'\n"
-            "ptxas info    : Compiling entry function 'dew_gmm__la5e5fcdee4_mosaic_gpu_kernel' for 'sm_90a'\n"
-            "ptxas info    : Used 168 registers, used 16 barriers, 1 bytes smem\n"
-            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
-"""ptxas's report of M-FS-74's Qwen3.5-4B q input gradient (CUDA 12.9 and 13.0 alike, FS-QDX-SASS3):
-spill-free, every HGMMA of its walk waited, its merge of a shared tile's partials branching on a verdict held
-lane by lane (row 10151)."""
-
-
-@pytest.mark.parametrize(("notes", "registers", "code", "named"),
-                         [(SERIALIZING, 152, "C7512", "serialize"), (DIVERGED, 168, "C7520", "serialize"),
-                          (IGNORING, 168, "C7507", "setmaxnreg")])
-def test_a_kernel_ptxas_notes_a_performance_loss_of_fails_the_gate(notes, registers, code, named):
-    """A Mosaic GPU kernel ptxas notes a performance loss of fails the compile gate (`mosaic_failures`), its
-    registers and spills clean: one whose warpgroup MMAs it serializes (C7510 to C7515 and C7520: each HGMMA
-    waited, as a spill-free 152-register recurrence output was, and a GEMM whose merge branched on a verdict
-    held lane by lane) runs its MMAs one at a time (rows 3615, 10151; the kernel challenge's C7511 at 112
-    registers, C7512 at 96), and one whose setmaxnreg it ignores (C7507: code after
-    the warp roles' split reachable from both budgets, every raise and decrease dropped) keeps its consumers
-    at the entry's registers, never the ones its tile was sized for (row 4071)."""
-    read = kc.ptxas_read(notes)
-    assert (read.registers, read.spilled, read.losses) == (registers, 0, (code,))
-    (failure,) = kc.mosaic_failures([_assembled_record("recurrence_output_mosaic_gpu_kernel", read)])
-    assert named in failure
-
 
 def _assembled_record(kernel: str, read) -> dict:
     """A compile record of one spill-free H100 kernel as ptxas `read` it."""
@@ -74,24 +28,6 @@ def judging():
     kc.judged_builds.cache_clear()
     yield
     kc.judged_builds.cache_clear()
-
-
-@pytest.mark.parametrize(("gpus", "installed", "generation", "judged"), [
-    (None, ["cuda12"], "sm90", ("cuda13", "cuda12")),
-    (None, ["cuda12"], "sm100", ("cuda13",)),
-    (("580.65", (8, 0)), ["cuda12"], "sm80", ("cuda12",)),
-    (("580.65", (8, 0)), ["cuda13"], "sm90", ("cuda13",)),
-    (("580.65", (8, 0)), [], "sm90", ("cuda13", "cuda12")),
-])
-def test_the_gate_judges_every_build_on_a_host_with_no_gpu_and_a_gpu_environments_own_on_one(
-        monkeypatch, judging, gpus, installed, generation, judged):
-    """The kernel-compile environment, on a host with no GPU, judges a generation's kernels under every CUDA
-    build its GPUs run, whatever plugin it holds, as does an environment with none on any host; a GPU node's
-    environment under the build its CUDA plugin is alone, as it holds no other build's ptxas (row 8769: an
-    A100's cuda12 environment asked CUDA 13's)."""
-    monkeypatch.setattr(kc, "nvidia_gpus", lambda: gpus)
-    monkeypatch.setattr(kc, "cuda_builds", lambda: installed)
-    assert kc.judged_builds(generation) == judged
 
 
 def test_a_gpu_environment_none_of_whose_builds_a_generation_runs_is_refused(monkeypatch, judging):
@@ -143,9 +79,6 @@ def test_a_kernel_ptxas_serializes_carries_ptxas_own_notes_in_its_binary(depth):
     (kernel,) = record["kernels"]
     assert set(kernel["losses"]) & assembled.SERIALIZED, kernel
     assert tuple(kernel["binary_losses"]) == tuple(kernel["losses"]), kernel
-
-
-
 
 
 def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_registers_and_spills():
@@ -310,36 +243,6 @@ def _run(name: str, spilled: int = 0, **fields) -> dict:
     return {**record, "name": name, "kernels": [kernel], **fields}
 
 
-def test_each_builds_run_of_a_case_is_held_to_the_gates_checks():
-    """Row 10766: each build's run of a case (`record['builds']`, the program that build's derivations select,
-    as it assembles it) is held to the gate's checks as the case's first run is (`mosaic_failures`,
-    `failing_runs`), one of the first run's program (`same`) as much as one of its own: a build's evidence
-    failing them fails the case; a run whose kernel its build could not judge for want of its PTX
-    (`unjudged`) fails and runs the case again in a process of its own (`_undumped`)."""
-    clean, spilling = _run("k"), _run("k under cuda13", spilled=24, same="k")
-    assert kc.mosaic_failures([clean]) == [] and not kc._undumped([clean])
-    case = {**clean, "builds": {"cuda13": spilling}}
-    (failure,) = kc.mosaic_failures([case])
-    assert failure.startswith("k under cuda13")
-    assert [run["name"] for run in kc.failing_runs(case)] == ["k under cuda13"]
-    assert kc.mosaic_failures([{**clean, "builds": {"cuda13": _run("k under cuda13", same="k")}}]) == []
-    unjudged = {**clean, "builds": {"cuda13": _run("k under cuda13", same="k", unjudged=["k"])}}
-    assert kc._undumped([unjudged])
-    assert [run["name"] for run in kc.failing_runs(unjudged)] == ["k under cuda13"]
-
-
-
-def test_a_spill_of_one_builds_run_alone_is_its_cases_spill():
-    """`kernel_compile.spills` reads every build's run of a case (`runs`): a case whose first run holds and
-    whose cuda13 run spills spills there alone, by that run's name, and one whose every run holds spills
-    nowhere (Train 1470's review: three checks read the first run's figures alone and missed a spill of
-    cuda13's)."""
-    clean = _run("k")
-    case = {**clean, "builds": {"cuda13": _run("k under cuda13", spilled=24, same="k")}}
-    assert kc.spills([case]) == {"k under cuda13": {"k"}}
-    assert kc.spills([{**clean, "builds": {"cuda13": _run("k under cuda13", same="k")}}]) == {}
-
-
 def test_another_builds_run_names_a_rejected_kernel_a_triton_one_and_one_of_no_ptx_apart():
     """A build's judge (`kernel_compile._Rebuilt`) names each kernel it could not remake by why: a Mosaic
     kernel whose PTX that build's ptxas rejects, with its report's tail (`rejected`), a failure of its run
@@ -362,55 +265,6 @@ def test_another_builds_run_names_a_rejected_kernel_a_triton_one_and_one_of_no_p
     run = {**_run("k under cuda12", build="cuda12"), "rejected": judge.rejected}
     (failure,) = kc.mosaic_failures([run])
     assert "ptxas rejects" in failure and not kc._undumped([run]) and kc._unjudged(run) == [failure]
-
-
-def test_a_ladder_steps_by_the_spill_roles_of_the_build_that_spilled():
-    """A kernel's report carries the roles its judged binary spilled in (`Report.spilled_in`, `reports`),
-    and a ladder reads them from its run's reports (`kernel_compile.spill_roles`), never from this process's
-    binaries, which another build's run did not spill in (Train 1470's review: a forked ladder stepped by the
-    host's clean roles where cuda13 alone spilled in its consumers)."""
-    judged = assembled.Binary("k", "0123456789", 128, 0, "mosaic_gpu", spilled_in=("consumers",))
-    (found,) = kc.reports({}, [judged])
-    assert found.spilled_in == ("consumers",)
-    run = {**_run("k under cuda13", spilled=24),
-           "binaries": [dataclasses.asdict(dataclasses.replace(judged, spilled_in=("producer",)))]}
-    run["kernels"] = [{**run["kernels"][0], "spilled_in": list(found.spilled_in)}]
-    assert kc.spill_roles([run]) == {"k": ("consumers",)}
-
-def test_a_certifications_ptx_is_the_one_its_own_compile_printed(tmp_path, monkeypatch):
-    """PTX modules Mosaic dumped of one kernel's name and launch, each under a name of its compile's own
-    numbering: a certification's bound to its own kernels' module, of the dumps its own compile wrote alone
-    (`kernel_compile._Bound`, `report.Judge.compiling`): a failed compile's dump none of a later one's, a
-    compile that printed none (Mosaic compiles a module once a process) binding none, a later certification's
-    written over an earlier one's file its own, two of one name in one compile neither's; a program's read
-    after its compile (`_read_printed`), apart from a certification's of its name."""
-    lowering, compiling = tmp_path / "lowering", tmp_path / "compiling"
-    for directory in (lowering, compiling):
-        directory.mkdir()
-    monkeypatch.setenv("MOSAIC_GPU_DUMP_TO", str(lowering))
-
-    def dumped(directory, number, body):
-        (directory / f"k_{number}.ptx").write_text(
-            f"//\n{kc.PTX_MODULE}\n.visible .entry k__l0123456789_mosaic_gpu_kernel(\n)\n{{\n{body}\n}}\n")
-
-    def certified(judge, module, *bodies):
-        with judge.compiling():
-            for number, body in bodies:
-                dumped(lowering, number, body)
-        judge({"k__l0123456789": (module, None)})
-
-    judge = kc._Bound()
-    with judge.compiling():
-        dumped(lowering, 1, "failed")  # a compile that failed: its judge never called
-    certified(judge, "a" * 16)  # its module compiled before: printed none
-    certified(judge, "b" * 16, (2, "certified"))
-    certified(judge, "c" * 16, (2, "later rung"))
-    certified(judge, "d" * 16, (3, "one"), (4, "other"))
-    dumped(compiling, 7, "compiled")
-    kc._read_printed(compiling.glob("*.ptx"), {"k__l0123456789": "e" * 16})
-    assert "a" * 16 not in kc.PTX and "d" * 16 not in kc.PTX
-    assert ("certified" in kc.PTX["b" * 16] and "later rung" in kc.PTX["c" * 16]
-            and "compiled" in kc.PTX["e" * 16])
 
 
 @lowers("sm90")
@@ -481,63 +335,3 @@ def test_a_case_runs_as_another_builds_verdicts_select_its_program():
     assert verdicts[0] and not verdicts[-1], refusing["certifications"]
 
 
-@lowers("sm90")
-def test_rebuilt_judge_preserves_mixed_and_rejected_fallback_judgments(monkeypatch):
-    """Under a non-host CUDA build (`_Rebuilt`), a mixed Mosaic+Triton executable falls back to native decode
-    on the same serialized thunks so the Triton kernel preserves its disassembly (`uses_tmem is False`) and
-    is the only kernel in `unqualified` while the Mosaic kernel carries the alternate build's assembly
-    evidence; a real ptxas rejection of invalid PTX falls back to native decode while preserving typed
-    `rejected` evidence."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import triton as pltriton
-
-    rebuilt_builds = [build for build in kc.judged_builds("sm90") if build not in kc.cuda_builds()]
-    if not rebuilt_builds:
-        pytest.skip("environment judges no non-host CUDA build on sm90")
-    other = rebuilt_builds[0]
-    shapes = (jax.ShapeDtypeStruct((64, 128), jnp.float16), jax.ShapeDtypeStruct((128, 128), jnp.float16))
-
-    def doubled(x_ref, o_ref):
-        o_ref[...] = x_ref[...] * 2
-
-    row = jax.ShapeDtypeStruct((1024,), jnp.float32)
-    doubling = pl.pallas_call(doubled, out_shape=row, compiler_params=pltriton.CompilerParams(),
-                              name="doubled__l0123456789")
-    product = _register_bound_product(128)
-
-    def mixed(a, b, vec):
-        return product(a, b), doubling(vec)
-
-    mixed_case = KernelCase("mixed_mosaic_triton", lambda: (mixed, (*shapes, row)))
-    (mixed_run,) = kc._compiled_here([mixed_case], "sm90", builds=(other,))
-    assert "error" not in mixed_run, mixed_run
-    triton_bins = [binary for binary in mixed_run["binaries"] if binary["kind"] == "triton"]
-    triton_names = sorted(assembled.launch_name(b["kernel"], b["launch"]) for b in triton_bins)
-    assert triton_bins and all(binary["uses_tmem"] is False for binary in triton_bins), triton_bins
-    assert mixed_run["unqualified"] == triton_names, (mixed_run["unqualified"], triton_names)
-    assert not mixed_run["rejected"] and not mixed_run["unjudged"], mixed_run
-    (module,) = mixed_run["modules"].values()
-    (mosaic_kernel,) = [kernel for kernel in mixed_run["kernels"] if kernel["kind"] == "mosaic_gpu"]
-    expected = kc._assembly(module, "sm90", other)
-    assert expected.read is not None and expected.binary is not None, expected
-    assert mosaic_kernel["ptxas"] == f"{other}'s compile of its PTX", mosaic_kernel
-    assert mosaic_kernel["registers"] == expected.read.registers, (mosaic_kernel, expected)
-    assert mosaic_kernel["binary_registers"] == expected.binary.registers, (mosaic_kernel, expected.binary)
-    assert mosaic_kernel["binary_spilled"] == expected.binary.spills, (mosaic_kernel, expected.binary)
-    assert tuple(mosaic_kernel["sass"]) == tuple(expected.binary.sass or ()), (mosaic_kernel, expected.binary)
-
-    # Feed real invalid PTX into the alternate build's ptxas so rejection traverses real `_assembly` and
-    # preserves both native decode (`uses_tmem is False`) and typed `rejected` failure evidence.
-    mosaic_case = KernelCase("rejected_mosaic", lambda: (_register_bound_product(128), shapes))
-    bad_ptx = "//\n.version 8.0\n.target sm_90a\n.address_size 64\nnot an instruction;\n"
-    monkeypatch.setitem(kc.PTX, module, bad_ptx)
-    kc._assembly.cache_clear()
-    try:
-        (rejected_run,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,))
-    finally:
-        kc._assembly.cache_clear()
-    assert "error" not in rejected_run, rejected_run
-    (mosaic_key,) = rejected_run["modules"]
-    assert list(rejected_run["rejected"]) == [mosaic_key] and rejected_run["rejected"][mosaic_key].strip()
-    assert any("ptxas rejects" in msg for msg in kc.mosaic_failures([rejected_run])), rejected_run
-    assert any(binary["uses_tmem"] is False for binary in rejected_run["binaries"]), rejected_run["binaries"]

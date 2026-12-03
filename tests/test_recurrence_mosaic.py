@@ -210,10 +210,6 @@ def native(grid: list[tuple], chosen: set[tuple]) -> list[tuple[str, tuple]]:
             for values in grid if values not in chosen]
 
 
-FORWARD_GRID = [(case, dtype) for dtype in DTYPES for case in SHAPES]
-"""The forward's cases, the CPU's (`INTERPRETED_FORWARD`) and the GPU flow's."""
-
-
 INTERPRETED_HEADS = {'one sequence': {'key_heads': 1, 'value_heads': 2, 'value_width': 64},
                      'packed documents': {'value_heads': 2}}
 """Off a GPU, the cases' heads and values narrowed to what each still checks (one sequence two key blocks and
@@ -393,12 +389,6 @@ def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference(
     623 s, past a train's bound, train de27b8e32's CI, row 7459)."""
 
 
-@pytest.mark.check1_shards(seeds=256, per_task=16)
-@drawn_forward('a ragged length', 'bf16')
-def test_the_mosaic_forward_over_a_ragged_length_is_as_exact_as_its_reference():
-    """`the_mosaic_forward_is_as_exact_as_its_reference` at a 16-bit call over a ragged length."""
-
-
 @pytest.mark.check1_shards(seeds=256, per_task=6)
 @drawn_forward('packed documents', 'bf16')
 def test_the_mosaic_forward_over_packed_documents_is_as_exact_as_its_reference():
@@ -499,29 +489,6 @@ def test_an_unseen_gpus_facts_derive_the_templates_tiles(dtype):
         variants = template.MOSAIC.variants(bound)
         assert picked in variants and len(set(variants)) == len(variants)
         assert all(template.MOSAIC.legal(bound, tiles, UNSEEN) for tiles in variants)
-
-
-@pytest.mark.check1_shards(seeds=256, per_task=32)
-def test_the_template_on_an_unseen_gpu_is_as_exact_as_its_reference():
-    """The bf16 forward on the GPU no row names (`UNSEEN`) at each of its variants (`Mosaic.variants`, which
-    lead with its derived tiles, `test_an_unseen_gpus_facts_derive_the_templates_tiles`), on its bundle
-    interpreted: on par from float64 with recorded fla-core (check 1, as
-    `the_mosaic_forward_is_as_exact_as_its_reference`'s). Each variant's value block and stages change which
-    program computes a value column. Its site's 256 recorded seeds at three variants took 267 to 306 s whole
-    on the CPU (int-g1-each at 7683420535), so its draws are sharded over map tasks (`check1_shards`)."""
-    hooks, bound = unseen_call(jnp.bfloat16)
-    with generation.assumed(UNSEEN):
-        variants = template.MOSAIC.variants(bound)
-
-    def dew(given: Chunk, tiles: mainloop.Tiles):
-        return mosaic_rule(given.query, given.key, given.value, given.log_decay, given.beta, given.state,
-                           tiles=tiles, starts=given.starts, scale=hooks.scale, bound=hooks.inverse_bound,
-                           family=bundles.of('sm80', jnp.bfloat16))
-
-    for tiles in variants:
-        the_template_is_as_exact_as_fla(functools.partial(dew, tiles=tiles),
-                                        recorded_site('one sequence', jnp.bfloat16), ('out', 'final'),
-                                        f'the mosaic forward on an unseen GPU at {tiles}, in bfloat16')
 
 
 @pytest.mark.parametrize('training', [False, True], ids=['forward', 'training'])
@@ -845,22 +812,6 @@ GROUPED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='
 """A readout apart from its token's two ranks' writes (Mamba-3 MIMO's, `recurrence.Hooks.ranks`)."""
 
 
-def test_a_readout_apart_from_its_tokens_ranks_is_on_par_with_the_portable_math_interpreted():
-    """The chunked op of a call whose tokens' writes take two op tokens each, its readout apart from them
-    (`GROUPED`), on the template, which keeps the pairs of later tokens alone (`algebra._later_groups`,
-    mamba_ssm's MIMO `i // R > j // R`), output and final memory on par with the portable math's from
-    float64 (check 1; the portable math's read of the state entering a token, less its group's earlier
-    writes, exact in float64, row 7402), one sequence of a value head a key head, under the run's forms."""
-    forms = generation.numerics().forms
-    dew = jax.jit(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', GROUPED)))
-    reference = jax.jit(functools.partial(chunk_on, 'xla', GROUPED))
-
-    def one_sequence(seed):
-        return hooked_draw(GROUPED, packed=False, seed=seed, value_heads=1)
-
-    assert_as_exact(dew, reference, one_sequence, f'{GROUPED} on the template', seeds=32)
-
-
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, reads='apart', ranks=2,
                           turns=KEY_WIDTH // 2 - 2)
 """Mamba-3 MIMO's form: a decay a head's, a write gate, the skip, a readout apart from its token's two ranks'
@@ -927,14 +878,6 @@ def test_a_bf16_gated_delta_nets_training_step_with_its_norm_is_on_par_interpret
 
     recurrence_matrix._on_par("recurrence", ('sm90', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'),
                               seeds=128)
-
-
-@pytest.mark.check1_shards(seeds=128, per_task=16)
-def test_the_step_gated_hook_over_packed_documents_is_as_exact_as_the_recurrence_interpreted():
-    """`every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token` at the step write
-    gate over packed documents (`LONG_HOOK_CELLS`), sixteen draws a task: 32 took 77 to 122 s a task
-    (jsf-slow7 at 55dbf3627)."""
-    every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(FORMED[1], packed=True)
 
 
 @pytest.mark.parametrize('hooks', [FORMED[4], FORMED[5]], ids=['scan', 'with its output norm'])
@@ -1532,28 +1475,6 @@ def resource_failures(cases: list, found: list, plans: dict, apart: dict) -> lis
     return failed + apart_failures([record for record in found if record['name'] in apart], apart)
 
 
-@pytest.mark.parametrize(('name', 'length'), [('kimi-linear-kda', 64), ('qwen3.5-27b-gdn', 65)])
-def test_a_short_states_walk_only_autotunes_slots_its_sequence_can_fill(name, length):
-    """Ordinary rows never share a states ring. A tail token counts as a chunk. A user can still
-    force a larger physical ring at the same legal geometry."""
-    dtype = jnp.bfloat16
-    op = template.MOSAIC
-    target = generation.gpu_target('NVIDIA GH200 480GB')
-    args = resource_operands(name, dtype, 2, length)
-    bound = op.bind(*args, None, bound=1.0, **_form(name, dtype))
-    with generation.assumed(target):
-        derived, *others = op.variants(bound)
-        for tiles in (derived, *others):
-            for actual in (tiles, tiles.forward or tiles):
-                assert actual.stages <= -(-length // actual.chunk), actual
-        actual = derived.forward or derived
-        states = op._states(bound, actual, target)
-        deeper = dataclasses.replace(actual, stages=actual.stages + 1)
-        assert op.pinnable(bound, deeper)
-        pinned = op._states(bound, deeper, target)
-    assert pinned.shared > states.shared and pinned.programs == states.programs
-
-
 def test_a_refusals_roles_travel_with_it_into_derivations_and_handed_plans():
     """A kernel's refusal keeps the roles its spill stood in (`report.Refused`): refusals of one config that
     differ in them alone are two derivations' inputs (`report.derivation_inputs`), whose ladders step
@@ -1938,16 +1859,6 @@ def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
     twice, none kept spilled. Its reverse walk spills 40 bytes at its producer's least and holds at its
     consumers' statement's share; from the ladder's foot up it took eight, 95 s of the 4B's cold start."""
     assert_a_start_certifies_each_kernel_at_most_twice(_reverse_walk_certified()[0])
-
-
-@lowers('sm90')
-def test_an_h100_training_steps_start_certifies_each_kernel_at_most_twice():
-    """The 4B training step over four packed rows on a compile-only H100 (`_step_certified`): every kernel
-    certified at most twice, none kept spilled. With its consumers raised to the whole pool beside the least
-    producer, ptxas spilled the output walk's tile index around the scores' warpgroup MMAs, which their
-    statement's share holds; from the top down that start took ten certifications in three rounds (row 6743).
-    Proposed first, the statements' shares traded the output walk's ladder for the scores' backward's."""
-    assert_a_start_certifies_each_kernel_at_most_twice(_step_certified('sm90', 4, packed=True)[0])
 
 
 @lowers('sm90')

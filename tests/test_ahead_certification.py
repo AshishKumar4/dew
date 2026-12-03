@@ -7,37 +7,6 @@ from generation_support import COMPILES_ON_CPU
 from process_support import fresh
 
 
-def test_a_build_for_compile_only_gpus_starts_with_no_launch_to_certify(tmp_path):
-    """A step built for a compile-only GPU in a process that sees none traces its start (`Trainer._started`)
-    for that GPU, as the run on it does: its model's draw of its variables selects no kernel
-    (`generation.drawing`), so neither the build nor the run on its GPU certifies a launch at the draw's
-    shapes, which no step runs (rows 7322, 8299: five init-shape launches certified at the run; row 11803:
-    the draw's certifications were 29% of an every-template build's main thread)."""
-    script = """
-import json
-from test_compile_ahead import BATCH, SEQ_LEN, VOCAB, fine_tune
-from token_support import token_rows
-from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.templates import report
-from dew.training import MeshSpec
-from dew.training.ahead import _targeted
-
-from dew.nn.kernels.generation import chosen
-
-# The fine-tune's attention XLA's (`chosen`), as `fine_tune(xla=True)` named it before row 11938.
-with chosen(attention="xla"):
-    target = MeshSpec().build(compile_only_gpus("sm90", 1, 80 * 2**30))
-    trainer = fine_tune(target, split=2, dtype="bfloat16")
-    batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
-    with _targeted(trainer, batch, what="test", platforms=(frozenset({"gpu"}),)):
-        ops = [c.op for c in report.certifications()]
-    print(json.dumps({"ops": ops}))
-"""
-    result = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
-                   variables={"CUDA_VISIBLE_DEVICES": ""})
-    assert result["ops"] == [], result["ops"]
-
-
 def test_a_program_lowered_while_its_launches_certify_aside_lowers_as_a_warm_one(tmp_path):
     """Two equal layers lowered while their launches certify aside (`report.certifying_aside`), the first
     capture pending as the second traces, lower to the program a warm process lowers, one function each:

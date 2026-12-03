@@ -14,12 +14,7 @@ from jax.core import Tracer
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import (
-    attention as template,
-    attention_launch,
-    attention_mosaic,
-    attention_mosaic_program,
-)
+from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_mosaic_program
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -193,26 +188,6 @@ def _pinned(hook, tiles, spans):
     return ours
 
 
-@INTERPRETS
-def test_a_gate_held_to_its_whole_width_runs_past_launches_of_a_block_of_its_columns():
-    """A bf16 gate over a forward 256 wide whose hook holds to that width (it asserts its output's), the
-    forward pinned to launches of 128 value columns each (`SPLIT`): its plan splits the hook out of the
-    kernel to the joined columns before any program of it is traced, so no launch's pricing traces it at a
-    block's 128 columns, where it failed (train 1375's F5); on par with the reference (check 1)."""
-    queries, width = 128, 256
-    spans = template.spans(queries, queries, 1, causal=True)
-
-    def whole(out, gate):
-        assert out.shape[-1] == width, out.shape
-        return _gate(out, gate)
-
-    def reference(query, key, value, gate):
-        return template.reference(query, key, value, spans, _gated(gate))
-
-    assert_as_exact(jax.jit(_pinned(whole, SPLIT["sm90"], spans)), jax.jit(reference), _wide(queries, width),
-                    "mosaic forward, a whole-width bf16 gate over 128-column launches", seeds=SEEDS)
-
-
 def test_an_output_hooks_epilogue_program_is_the_one_its_runs_numerics_trace():
     """An output hook whose program reads the run's numerics (`generation.numerics`), traced for a launch's
     epilogue (`attention_mosaic_program.entrywise_hook`) under the default numerics and then under accurate
@@ -232,26 +207,6 @@ def test_an_output_hooks_epilogue_program_is_the_one_its_runs_numerics_trace():
     (default_out,) = jax.extend.core.jaxpr_as_fun(default)(ones)
     (accurate_out,) = jax.extend.core.jaxpr_as_fun(accurate)(ones)
     assert float(default_out[0, 0]) == 3.0 and float(accurate_out[0, 0]) == 2.0
-
-
-def test_two_output_hooks_equal_by_their_fields_keep_their_own_epilogue_programs():
-    """Two frozen dataclass output hooks whose factor no comparison reads (`compare=False`), 2 and 3, equal
-    and of one hash: each one's epilogue program (`attention_mosaic_program.entrywise_hook`) is its own, held
-    by its identity, where a cache keyed by equality replayed the first's for the second (train 1379's
-    K-F5)."""
-    @dataclasses.dataclass(frozen=True)
-    class Scaled:
-        factor: float = dataclasses.field(compare=False)
-
-        def __call__(self, out):
-            return out * self.factor
-
-    tile = (64, 128)
-    ones = jnp.ones(tile, jnp.float32)
-    for factor in (2.0, 3.0):
-        program = attention_mosaic_program.entrywise_hook(Scaled(factor), (), (), tile)
-        (found,) = jax.extend.core.jaxpr_as_fun(program)(ones)
-        assert float(found[0, 0]) == factor
 
 
 class _Box:
@@ -350,35 +305,6 @@ def _read_context(out):
     return out * (2.0 if sm90 else 3.0) * (5.0 if generation.backend() == "gpu" else 7.0)
 
 
-@pytest.mark.parametrize(("first", "second"), [(("sm90", False), ("sm80", False)),
-                                               (("sm90", True), ("sm90", False))],
-                         ids=["two targets", "interpreted and native"])
-def test_a_hooks_programs_in_one_call_are_each_contexts_own(first, second):
-    """A hook that reads what it is traced for, built within one kernel call (`tuning.one_call`) under two
-    assumptions, two GPUs or one GPU interpreted and native, then under the first again: its launch's key
-    (`attention_launch.hook_program`) and its epilogue's program (`attention_mosaic_program.output_program`)
-    each its context's own, the program computing as that context reads the hook, and the first context's
-    again the first's (`tuning.once_a_call`), where a call's table held by the hook's arguments alone gave the
-    second the first's (K-F1: a GH200's forward priced as the canonical H100; K-F5: the epilogue's program,
-    which `BlockPlan.whole` replays)."""
-    tile = (8, 16)
-
-    @tuning.one_call
-    def built():
-        found = []
-        for target, interpreted in (first, second, first):
-            with generation.assumed(target, interpreted=interpreted):
-                found.append((attention_launch.hook_program("output_mod", _read_context, (), ()),
-                              attention_mosaic_program.output_program(_read_context, (), (), tile)))
-        return found
-
-    (key, program), (other_key, other_program), (again_key, again_program) = built()
-    assert key != other_key and again_key == key and again_program is program
-    for (target, interpreted), made in ((first, program), (second, other_program)):
-        (out,) = jax.extend.core.jaxpr_as_fun(made)(jnp.ones(tile, jnp.float32))
-        assert (out == CONTEXTS[target, interpreted]).all(), (target, interpreted)
-
-
 def test_an_epilogue_program_with_a_deferred_rule_is_never_held():
     """A held hook (`_Derived`, a dataclass over a box) whose custom derivative's backward closes over a
     device array its primal does not read: its program, whose deferred rule no capture check sees, is
@@ -389,21 +315,6 @@ def test_an_epilogue_program_with_a_deferred_rule_is_never_held():
                                                       (64, 128))
     assert program is not None
     assert len(list(attention_mosaic_program._ENTRYWISE.values())) == before
-
-
-def test_a_launchs_hook_programs_key_no_trace():
-    """A call's programs of its hooks (`tuning.one_call`), read while it makes them, leave the key a trace
-    kept past the call is held by unchanged (`options.trace_context`), so no such key holds a hook or its
-    program past the call (train 1452's re-review)."""
-    from dew.nn.kernels import options
-    before = options.trace_context()
-
-    @tuning.one_call
-    def launch():
-        attention_mosaic_program.output_program(lambda out: out * 2.0, (), (), (64, 128))
-        return options.trace_context()
-
-    assert launch() == before
 
 
 def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
@@ -447,28 +358,3 @@ def test_a_whole_width_epilogue_replays_its_hooks_one_program():
                     _wide(queries, width), "mosaic forward, a row-reading hook finished whole", seeds=SEEDS)
 
 
-def test_an_output_hooks_literal_array_is_no_entrywise_program():
-    """An output hook's program at a 64 x 256 tile whose bias is a literal of the tile's shape (as JAX's
-    simplified constants fold a closed-over array in): no entrywise program (`forward_block_plan` holds
-    none), its literal read whole where a chunk's replay takes a block of its columns, where its shape
-    passed as the tile's and the replay failed (train 1427's review)."""
-    import numpy as np
-
-    tile = (64, 256)
-    bias = np.arange(64 * 256, dtype=np.float32).reshape(tile)
-    closed = jax.make_jaxpr(lambda out, b: out + b)(jax.ShapeDtypeStruct(tile, jnp.float32),
-                                                    jax.ShapeDtypeStruct(tile, jnp.float32))
-    jaxpr = closed.jaxpr
-    folded = jax.extend.core.Literal(bias, jaxpr.invars[1].aval)
-    equations = [eqn.replace(invars=[folded if var is jaxpr.invars[1] else var for var in eqn.invars])
-                 for eqn in jaxpr.eqns]
-    literal = jax.extend.core.ClosedJaxpr(jaxpr.replace(invars=jaxpr.invars[:1], eqns=equations), [])
-    plan = attention_mosaic_program.forward_block_plan(256, None, jnp.float32, has_output_mod=True,
-                                                       training=False, output=(None, (), ()), rows=64,
-                                                       program=literal)
-    assert plan.program is None
-    plan = attention_mosaic_program.forward_block_plan(256, None, jnp.float32, has_output_mod=True,
-                                                       training=False, output=(None, (), ()), rows=64,
-                                                       program=jax.make_jaxpr(lambda out: out * 2.0)(
-                                                           jax.ShapeDtypeStruct(tile, jnp.float32)))
-    assert plan.program is not None

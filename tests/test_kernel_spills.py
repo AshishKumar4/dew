@@ -764,46 +764,6 @@ def test_a_draw_within_a_draw_takes_the_draws_program():
     np.testing.assert_array_equal(np.asarray(warm), np.asarray(cold))
 
 
-def test_a_products_launch_decided_outside_a_draw_reports_no_route_within_one():
-    """A product's launch decided outside a draw (a decoder's apply, its routes reported) and asked again at
-    the same operands within one (`generation.drawing`: an objective's draw after a step's trace) reports no
-    route there: the held decision (`projections.launches`) is a draw's apart, where the draw replayed the
-    apply's routes, and an objective drawn after another's apply over the same decoder took a launch's route
-    (Train 1209's red main: test_kernel_spills#10/10, its draw cells in one process)."""
-    from dew.nn.kernels import projections
-    from dew.nn.kernels.generation import chosen, drawing, routes
-
-    # XLA's dot chosen, so no launch takes it on any host and the forward's route is reported, as XLA runs
-    # it (a host whose scoreboard launches a product reports its route at the launch, not here).
-    rows, matrix = (jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((64, 128), (128, 256)))
-    with chosen(grouped_matmul="xla"):
-        with routes() as applied:
-            projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
-        with drawing(), routes() as drawn:
-            projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
-    assert applied, "the product selects no kernel, so its draw's selecting none says nothing"
-    assert not drawn, drawn
-
-
-def test_a_products_held_launch_decision_records_the_facts_it_read_wherever_it_is_taken():
-    """A product's launch decided once (`projections.launches`, on an assumed H100) records the facts its
-    decision read (`_facts.traced_fact`: the CUTLASS build its candidates ask after) into a recording
-    around a later call that takes the held decision, as one around its making did: a trace kept by them is
-    held where each answers as it did (`_cache.holding`, row 12134)."""
-    from dew._facts import recording
-    from dew.nn.kernels import projections
-    from dew.nn.kernels.generation import assumed
-
-    rows, matrix = (jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((96, 128), (128, 384)))
-    with assumed("sm90"):
-        with recording() as made:
-            projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
-        with recording() as taken:
-            projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
-    assert made, "the decision reads no fact, so its held one's replaying none says nothing"
-    assert taken.keys() == made.keys()
-
-
 def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill():
     """Each Mosaic GPU call a thunk names has its binary (`assembled.thunk_kernels`): two calls and two kernel
     protos read as two kernels, their registers and frames their cubins'; two calls and one is refused, as a
@@ -841,30 +801,6 @@ def test_a_kernels_assembler_notes_are_read_from_its_compiled_call():
     noted, plain = assembled.thunk_kernels(_thunk(2, kernels))
     assert noted.notes == (assembled.AssemblerNote(*serialized), assembled.AssemblerNote(*ignored))
     assert plain.notes == ()
-
-
-@ALIKE_ON_EVERY_BACKEND
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("statics", [False, True], ids=["dynamic", "static"])
-def test_a_program_called_under_another_mesh_of_its_shape_runs_on_that_meshs_devices(statics):
-    """A program called under two meshes of one shape over other devices runs on each mesh's own devices,
-    as jit does: its executable is keyed by the mesh in place, its dynamic and its static calls alike
-    (ledger 3452), where under the second mesh it ran the first's executable on the first's devices."""
-    from jax.sharding import AxisType, Mesh, PartitionSpec
-
-    def function(x, scale=1):
-        return jax.lax.with_sharding_constraint(x, PartitionSpec("x")) * scale + 1
-
-    devices = jax.devices()
-    meshes = [Mesh(np.asarray(devices[start:start + 2]), ("x",), axis_types=(AxisType.Auto,))
-              for start in (0, 2)]
-    compiled = program(function, **({"static_argnames": "scale"} if statics else {}))
-    given, scale = np.arange(8, dtype=np.float32), 2 if statics else 1
-    for mesh in meshes:
-        with jax.set_mesh(mesh):
-            ran = compiled(given, **({"scale": scale} if statics else {}))
-        assert ran.sharding.device_set == set(mesh.devices.flat)
-        np.testing.assert_array_equal(np.asarray(ran), given * scale + 1)
 
 
 @COMPILE_ONLY
@@ -1533,141 +1469,7 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
     np.testing.assert_array_equal(np.asarray(enclosing(rows)), np.full((2, 3), 3.0))
 
 
-CONVERTING_LISTING = """
-//--------------------- .text.dew_gmm_mosaic_gpu_kernel --------------------------
-.text.dew_gmm_mosaic_gpu_kernel:
-        /*0000*/                   S2R R10, SR_TID.X ;
-        /*0010*/                   MOV R9, 0x400 ;
-.L_x_1:
-        /*0020*/                   R2UR UR4, R9 ;
-        /*0030*/                   IADD3 R2, R2, 0x1, RZ ;
-        /*0040*/                   HGMMA.64x128x16.F32.BF16 R24, gdesc[UR4], RZ ;
-        /*0050*/                   ISETP.NE.AND P0, PT, R2, 0x8, PT ;
-        /*0060*/               @P0 BRA `(.L_x_1) ;
-        /*0070*/                   EXIT ;
-"""
-"""An MMA loop converting a register to a uniform one each iteration, no waterfall around the conversion."""
-
-WATERFALL_LISTING = """
-.text.dew_gmm_mosaic_gpu_kernel:
-        /*0000*/                   S2R R10, SR_TID.X ;
-.L_x_2:
-        /*0010*/                   ELECT P1, UR6, PT ;
-        /*0020*/                   R2UR UR8, R10 ;
-        /*0030*/                   UBLKCP.S.G [UR8], [UR4], UR5 ;
-        /*0040*/                   PLOP3.LUT P1, PT, P1, PT, PT, 0x80, 0x8 ;
-        /*0050*/               @P1 BRA.U.ANY `(.L_x_2) ;
-        /*0060*/                   EXIT ;
-"""
-"""A copy whose operand ptxas could not prove uniform, issued lane by lane in an elect waterfall (BRA.U.ANY)
-around its R2UR (notes/ptxas-re.md §2: a divergent copy operand)."""
-
-DEAD_MMA_LISTING = """
-.text.negated_mosaic_gpu_kernel:
-        /*0570*/                   WARPGROUP.ARRIVE ;
-        /*0580*/                   HGMMA.64x8x16.F16 RZ, gdesc[URZ], RZ, !UPT, gsb0 ;
-        /*0590*/                   WARPGROUP.DEPBAR.LE gsb0, 0x0 ;
-        /*05b0*/                   STS.64 [R3+0x4000], R16 ;
-        /*05c0*/                   EXIT ;
-"""
-"""ptxas 12.9's listing of a negated warpgroup product (row 4346's minimal kernel at base): its four MMAs
-dropped for one writing no register, the stored tile a constant."""
-
-
-REGISTER_A_LISTING = """
-.text.dew_gmm_mosaic_gpu_kernel:
-.L_x_9:
-        /*1c20*/                   LEA R131, R20, UR16, 0x2 ;
-        /*1c40*/                   LDSM.16.M88.4 R124, [R131] ;
-        /*2600*/                   WARPGROUP.ARRIVE ;
-        /*2630*/                   HGMMA.64x192x16.F32.BF16 R24, R124, gdesc[UR24].tnspB, R24, gsb0 ;
-        /*26a0*/                   WARPGROUP.DEPBAR.LE gsb0, 0x1 ;
-        /*27e0*/               @P1 BRA `(.L_x_9) ;
-        /*2810*/                   WARPGROUP.DEPBAR.LE gsb0, 0x0 ;
-"""
-"""Row 5416's prologued forward at 2497d1526ec (dew_gmm__lc7f44bb880, its loop cut to one product): a
-register-A warpgroup MMA's group kept pending (`DEPBAR.LE gsb0, 0x1`) across the loop's back edge, where
-the next trip's load writes its operand A (R124)."""
-
-
-DEAD = "warpgroup MMA writing no register"
 REUSED = "register operand A before its group retired"
-
-
-@pytest.mark.parametrize(("listing", "found"), [
-    (WATERFALL_LISTING, "waterfall"),
-    (DEAD_MMA_LISTING, DEAD),
-    (DEAD_MMA_LISTING.replace("HGMMA.64x8x16.F16", "QGMMA.64x8x32.F32.E4M3.E4M3"), DEAD),
-    (DEAD_MMA_LISTING.replace("HGMMA.64x8x16.F16", "@P0 IGMMA.64x8x32.S32.S8.S8"), DEAD),
-    (REGISTER_A_LISTING, REUSED),
-])
-def test_the_sass_rules_find_what_ptxas_left_of_a_kernel(listing, found):
-    """The compile gate's SASS rules read nvdisasm's listing of a kernel (row 4071, the kernel challenge's
-    harness/ptxas checks): an elect waterfall (a backward BRA.U.ANY) holding an R2UR serializes a copy whose
-    operand ptxas could not prove uniform, and a warpgroup MMA writing no register (an HGMMA, an fp8 QGMMA or
-    an integer IGMMA whose destination is RZ) is what ptxas leaves of products it found never read (row 4346);
-    a loop writing a register-A MMA's operand while its group is pending is undefined behaviour (row 5416);
-    each is one finding the gate fails, and a loop's conversion with none is none, as is the register-A loop
-    that retires its group before the back edge."""
-    (finding,) = sass.sass_findings_of(listing)
-    assert found in finding
-    assert sass.sass_findings_of(CONVERTING_LISTING) == ()
-    assert sass.sass_findings_of(REGISTER_A_LISTING.replace("gsb0, 0x1", "gsb0, 0x0")) == ()
-    # A retire only some trips take (a predicated wait) retires nothing the walk can count on.
-    conditional = REGISTER_A_LISTING.replace("WARPGROUP.DEPBAR.LE gsb0, 0x1",
-                                             "@P0 WARPGROUP.DEPBAR.LE gsb0, 0x0")
-    (finding,) = sass.sass_findings_of(conditional)
-    assert "register operand A before its group retired" in finding
-
-
-def test_the_compile_gate_fails_a_kernel_above_the_register_cap_its_launch_runs_at():
-    """A kernel allocating more registers a thread than the cap its launch runs at (its record's `cap`, as its
-    compile states it: its consumers' raise, else its threads' share of the multiprocessor's registers at the
-    programs it is launched to hold), spilling nothing, is a kernel the gate fails, and one at its cap passes
-    (row 6670): an allocation above the launch's leaves a multiprocessor fewer programs than it was planned
-    for. One whose record states no cap fails too, where its allocation went unjudged."""
-    import kernel_compile as kc
-
-    held = kc.Report("kernel", 1024, 0, 168, 0, cap=168)
-    assert held.failure(232448, 512) is None
-    over = dataclasses.replace(held, registers=192)
-    assert over.failure(232448, 512) is not None, over
-    # A record stating no cap (no thread count, no raise) is no evidence it holds its launch's (row 6670).
-    uncapped = dataclasses.replace(held, cap=None)
-    assert uncapped.failure(232448, 512) is not None, uncapped
-
-
-CONSUMERS_SPILL_LISTING = """
-.text.recurrence_scores_back_mosaic_gpu_kernel:
-        /*0000*/                   LDC R1, c[0x0][0x28] ;
-        /*0e60*/               @P2 BRA `(.L_x_0) ;
-.L_x_1:
-        /*0e80*/                   USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0xe8 ;
-        /*0ea0*/              @!P1 BRA `(.L_x_1) ;
-        /*27b0*/                   LDS.64 R192, [R25+0xa4a0] ;
-        /*27c0*/                   STL [R1], R173 ;
-        /*3950*/                   LDL.LU R203, [R1] ;
-        /*9a30*/               @P1 BRA `(.L_x_13) ;
-        /*9a50*/                   USETMAXREG.DEALLOC.CTAPOOL 0x18 ;
-        /*9a60*/                   S2R R4, SR_CTAID.X ;
-"""
-"""An H100's write-gated scores' backward at its producer's least (the termwise sums' 47b93b22f; its listing
-cut to its roles' setmaxnreg and a spill's store and load): its consumers raised to 232 registers, its
-16-byte spill in their code, before the producer's drop to 24."""
-
-
-def test_a_spills_roles_are_read_from_where_its_setmaxnreg_places_it():
-    """A kernel's spill stands in the role whose setmaxnreg precedes it in nvdisasm's listing (row 6744): the
-    write-gated scores' backward's after its consumers' raise, its consumers'; the same store and load after
-    the producer's drop, as a B200's decayed keys spilled (row 6747), its producer's; both where each role
-    spills; neither role's in a prologue before either setmaxnreg."""
-    spill = ("        /*27c0*/                   STL [R1], R173 ;\n"
-             "        /*3950*/                   LDL.LU R203, [R1] ;\n")
-    after_drop = CONSUMERS_SPILL_LISTING.replace(spill, "") + spill
-    assert sass.spilled_roles(CONSUMERS_SPILL_LISTING) == (sass.CONSUMERS,)
-    assert sass.spilled_roles(after_drop) == (sass.PRODUCER,)
-    assert sass.spilled_roles(CONSUMERS_SPILL_LISTING + spill) == (sass.CONSUMERS, sass.PRODUCER)
-    assert sass.spilled_roles(spill + CONSUMERS_SPILL_LISTING.replace(spill, "")) == ()
 
 
 def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read():

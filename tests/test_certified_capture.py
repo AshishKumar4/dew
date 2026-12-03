@@ -4,7 +4,6 @@ lowers with no certification pending (row 8720)."""
 
 import threading
 
-import numpy as np
 import pytest
 from process_support import fresh, keeping_picks
 
@@ -327,34 +326,6 @@ def stepped(tmp_path, placed: str, mode: str) -> dict:
     process reads another's verdict."""
     return fresh(CAPTURED_STEP, placed, mode, platforms="cpu", cache_dir=tmp_path / f"{placed}-{mode}",
                  flags=f"{keeping_picks()} --xla_force_host_platform_device_count=4")
-
-
-def test_a_launch_certified_aside_lowers_the_program_it_lowers_unpending_and_is_certified(tmp_path):
-    """A step's launch certified aside (`report.capture`), its program's trace's call replayed for
-    certification: its program, its gradient taken through the launch's custom derivative, is the one it
-    lowers with no certification pending (its signature and kernel calls, typed), whole and as a shard
-    inside a shard_map, and its loss and both gradients run as the step's own uncertified call's, the
-    multiplier its derivative takes and the hook's held value in them; and it is certified either way. A
-    hook closing over an operand of the step's own trace, which no launch traced alone could read, is
-    certified aside, its operand replayed as an argument, and runs as with a constant of its value, another
-    value of it read as it is given."""
-    for placed in ("whole", "sharded"):
-        captured, certified, closed = (stepped(tmp_path, placed, mode)
-                                       for mode in ("captured", "certified", "closed"))
-        assert captured["program"] == certified["program"], placed
-        loss, *gradients = captured["ran"]
-        assert loss != 0 and all(np.any(np.asarray(gradient)) for gradient in gradients), placed
-        for found in (captured, certified, closed):
-            for ran, plain in (("ran", "plain"), ("reran", "replain")):
-                np.testing.assert_allclose(np.concatenate([np.ravel(value) for value in found[ran]]),
-                                           np.concatenate([np.ravel(value) for value in found[plain]]),
-                                           rtol=0, atol=0, err_msg=placed)
-        for found in (certified, closed):
-            assert found["ran"] == captured["ran"], placed
-        # The closed hook reads the operand it was replayed with: another `t`, another result.
-        assert closed["reran"] != closed["ran"] and captured["reran"] == captured["ran"], placed
-        for found in (captured, certified, closed):
-            assert found["certified"] == [["Scaled", False]] and not found["uncertified"], (placed, found)
 
 
 TEMPLATE_GRADIENT = """

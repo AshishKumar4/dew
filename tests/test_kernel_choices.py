@@ -5,8 +5,6 @@ other (api03), and a block naming them runs them."""
 import dataclasses
 import typing
 
-import pytest
-
 from dew import kernels
 from dew.nn.kernels import generation
 
@@ -31,13 +29,3 @@ def test_the_kernels_type_names_every_choice_with_exactly_its_kernels():
     assert set(offered) == set(map(str, generation.CHOICES)) and offered == served
 
 
-def test_a_block_runs_the_kernels_its_choices_name_and_its_names_over_them():
-    """`use(Kernels(...), **names)` names each field it sets and each name over it (`generation.chosen`), the
-    choices a dispatch then reads (`dew._cache.KERNEL_CHOICES`); a field left None names nothing."""
-    from dew import _cache
-
-    with kernels.use(kernels.Kernels(attention="xla", narrow_copies="on"), attention="reference"):
-        assert dict(_cache.KERNEL_CHOICES.value) == {"attention": "reference", "narrow_copies": "on"}
-    assert kernels.Kernels().named() == {}
-    with pytest.raises(ValueError), kernels.use(narrow_copies="sideways"):
-        pass

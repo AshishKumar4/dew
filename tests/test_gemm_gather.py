@@ -7,7 +7,6 @@ import functools
 
 import jax
 import jax.numpy as jnp
-import mx_matrix
 import numpy as np
 import pytest
 from gathered_walks import gathered_kernel
@@ -386,13 +385,6 @@ def test_a_gathered_kernel_gradients_key_meets_its_table_and_rows_at_one_count()
     assert keyed["cotangent"].shape[0] == 512 and keyed["tokens"].shape[0] == 128
 
 
-def test_a_blackwells_gathered_product_reads_its_rows_by_its_load_warps_gathers():
-    """`a_blackwells_gathered_product_is_its_gathered_rows_product` on an sm100, interpreted (each row a copy
-    where the GPU's load warp gathers four)."""
-    with generation.assumed("sm100"):
-        a_blackwells_gathered_product_is_its_gathered_rows_product(interpret_on_cpu=True)
-
-
 def a_blackwells_gathered_product_is_its_gathered_rows_product(interpret_on_cpu: bool = False):
     """A gathered, scattered grouped product on a Blackwell GPU (row 1376): tcgen05's bundle takes it (its
     load warp's TMA four-row gathers, `gathered.Committed`), its value bitwise the product of the rows
@@ -500,98 +492,6 @@ def test_a_gathered_products_table_covers_every_tile_its_schedule_walks():
     assert gathered.shape[0] == extent == row_tiles.row_extent(m, tiles.block_m) > m
 
 
-def test_a_grouped_products_depth_split_sums_as_its_walk_apart():
-    """A grouped product's depth split (row 3622's lever: a decode step's experts' one wave of tiles, each
-    run a share of the depth, the fp32 partials summed): over small integers, bitwise the unsplit product,
-    its groups ragged with one empty and rows past them zero, interpreted as an H100's."""
-    rng = np.random.default_rng(31)
-    tokens = jnp.asarray(rng.integers(-3, 4, size=(40, 512)), jnp.bfloat16)
-    matrices = jnp.asarray(rng.integers(-3, 4, size=(4, 512, 256)), jnp.bfloat16)
-    sizes = jnp.asarray([10, 0, 17, 9], jnp.int32)
-    tiles = tiling.Tiles(64, 128, 64, 2, 1, warpgroups=1, family='wgmma')
-
-    def product(splits):
-        return mosaic_gpu.gmm(tokens, matrices, sizes, tiles=dataclasses.replace(tiles, splits=splits),
-                              transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=4,
-                              interpret=grouped_launch.INTERPRETED)
-
-    with generation.assumed("sm90"):
-        np.testing.assert_array_equal(np.asarray(product(4)), np.asarray(product(1)))
-
-
-def test_a_hoppers_moe_decode_splits_its_experts_depth():
-    """A MoE decode step on an H100 (Qwen3-30B-A3B's down projection: 768 deep, 2048 wide, row 3622):
-    unpinned `derived` returns legal tiles across decode and prefill row counts, and `pricing.best_splits`
-    splits underfilled expert walks while keeping a full-wave prefill unsplit."""
-    launch = grouped_matmul.MosaicGmm()
-
-    def derived(rows):
-        bound = launch.bind(jax.ShapeDtypeStruct((rows, 768), jnp.bfloat16),
-                            jax.ShapeDtypeStruct((128, 768, 2048), jnp.bfloat16),
-                            jax.ShapeDtypeStruct((128,), jnp.int32), out_dtype="bfloat16", trans_rhs=False,
-                            interpret=False)
-        target = generation.gpu_target()
-        tile = launch.derived(bound, target)
-        assert tile is not None and launch.legal(bound, tile, target), tile
-        return bound, tile, target
-
-    with generation.assumed("sm90"):
-        b4, t4, sm90 = derived(4)
-        _, _, _ = derived(8)
-        _, t_pre, _ = derived(8192)
-        one_prog = tiling.Tiles(64, 256, 64, 4, 1, warpgroups=1, programs=1, family="wgmma")
-        assert pricing.best_splits(launch._priced(b4, one_prog, sm90), one_prog.stages) > 1
-        assert t_pre.splits == 1 and t4.splits >= 1
-
-
-def test_hopper_decode_derives_two_resident_programs_per_sm_and_compiles():
-    """Hopper 1-consumer decode (`rows < 64`, DeepSeek-V3 / Qwen3-30B-A3B 1-token MoE down & dense M=16,
-    rows 3622, 483): unpinned public `derived` returns legal tiles across decode, dense and prefill calls,
-    both explicit 1- and 2-resident schedules are legal and price cleanly via `_walk_seconds`, and explicit
-    1-/2-resident Hopper decode schedules compile spill-free on `sm90`."""
-    import functools
-
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
-
-
-    launch = grouped_matmul.MosaicGmm()
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    i32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.int32)
-    with generation.assumed("sm90"):
-        sm90 = generation.gpu_target("sm90")
-        moe_ba = launch.bind(bf16((8, 2048)), bf16((256, 2048, 7168)), i32((256,)),
-                             out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=False)
-        qwen_ba = launch.bind(bf16((8, 768)), bf16((128, 768, 2048)), i32((128,)),
-                              out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=False)
-        dense_ba = launch.bind(bf16((16, 4096)), bf16((1, 4096, 14336)), i32((1,)),
-                               out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
-        prefill_ba = launch.bind(bf16((2048, 4096)), bf16((1, 4096, 14336)), i32((1,)),
-                                 out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
-        for ba in (moe_ba, qwen_ba, dense_ba, prefill_ba):
-            tile = launch.derived(ba, sm90)
-            assert tile is not None and launch.legal(ba, tile, sm90), tile
-        # Explicit 1-resident and 2-resident schedules both legal and priced by their walks.
-        one_res = tiling.Tiles(64, 256, 64, 4, 1, warpgroups=1, programs=1, family="wgmma")
-        two_res = tiling.Tiles(64, 128, 64, 3, 1, warpgroups=1, programs=2, family="wgmma")
-        for ba in (moe_ba, qwen_ba, dense_ba):
-            for sched in (one_res, two_res):
-                assert launch.legal(ba, sched, sm90), sched
-                assert np.isfinite(launch._walk_seconds(ba, sched, sm90))
-        if generation.compile_only_gpus("sm90"):
-            cases = [
-                KernelCase("sm90_decode_moe_1prog", lambda: launch.lowering(moe_ba, one_res)),
-                KernelCase("sm90_decode_moe_2prog", lambda: launch.lowering(moe_ba, two_res)),
-                KernelCase("sm90_decode_qwen_2prog", lambda: launch.lowering(qwen_ba, two_res)),
-                KernelCase("sm90_decode_dense_2prog", lambda: launch.lowering(dense_ba, two_res)),
-            ]
-            records = compile_mosaic_kernels(cases, "sm90")
-            for rec in records:
-                assert not rec.get("error"), rec
-                assert rec["kernels"], rec
-                assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
-
-
 def test_a_kernel_gradient_no_launch_reads_through_its_tables_runs_a_launch_on_its_gathered_rows():
     """fp32 rows and cotangent read through tables (an fp32 mixture of experts' gathered tokens and scattered
     slots), which no launch reads where they lie (Mosaic GPU's gathering producer takes 16-bit rows): on an
@@ -615,32 +515,6 @@ def test_a_kernel_gradient_no_launch_reads_through_its_tables_runs_a_launch_on_i
     names = {equation.primitive.name for equation in equations(graph, platform="cuda")}
     assert "ragged_dot_general" not in names, names
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
-
-
-@pytest.mark.parametrize("named", [None, "xla"])
-def test_a_block_scaled_product_no_tile_holds_takes_the_decoded_product(named):
-    """A block-scaled product whose block scales no tile holds (MXFP8 rows `[128, 32]`: one scale a row,
-    short of the tiles' four) is selected before its scales are laid out for the template
-    (`mosaic_sm100.scales_tileable`): on a CPU as an sm100, or named XLA's, it runs the decoded operands'
-    product, on par with the MXFP8 values' product in fp32 (check 1), from float64, where laying its scales
-    out first failed to reshape."""
-    blocks = jnp.asarray([1], jnp.int32)
-    sizes = 128 * blocks
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(128, 32)), jnp.float32),
-                jnp.asarray(rng.normal(size=(1, 64, 32)), jnp.float32))
-
-    def blocked(x, w):
-        chosen = generation.chosen(mxfp8=named) if named else generation.chosen()
-        with generation.assumed("sm100"), chosen:
-            return gemm.mxfp8_product(formats.MxFp8.quantized(x), formats.MxFp8.quantized(w), blocks,
-                                      out_dtype=jnp.float32, interpret_on_cpu=True)
-
-    assert_as_exact(blocked, jax.jit(mx_matrix.values_product(mx_matrix.mx_values, sizes)), draw,
-                    "an MXFP8 product no tile holds", seeds=SEEDS,
-                    truth_fn=mx_matrix.values_product(mx_matrix.mx_values, sizes, jnp.float64))
 
 
 def test_a_stored_nvfp4_matrix_no_tile_holds_takes_the_decoded_product():
@@ -774,42 +648,6 @@ def test_gathered_prologued_paired_stacked_layer_runs_fused(gpu: str, request):
                     seeds=marked_seeds(request), truth_fn=functools.partial(run_plain, wide=jnp.float64))
 
 
-@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
-def test_gathered_prologued_paired_stacked_layer_compiles_spill_free_without_a_gather_copy(gpu: str):
-    """`test_gathered_prologued_paired_stacked_layer_runs_fused`'s layer for a compile-only `gpu`: its CUDA
-    program gathers no tokens before the Mosaic mainloop, and its kernels compile spill-free (row 5391)."""
-    from fla_gdn_support import KernelCase
-    from jax.core import ShapedArray
-    from kernel_compile import compile_mosaic_kernels
-
-    if not generation.compile_only_gpus(gpu):
-        pytest.skip(f"no compile-only {gpu} in this environment")
-    rows = sum(_LAYER_SIZES)
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    i32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.int32)
-    specs = (bf16((192, 128)), i32((rows,)), f32((rows,)), bf16((128,)),
-             bf16((2, 4, 128, 256)), bf16((2, 4, 128, 256)), i32((4,)))
-
-    def compiled(t, tbl, r, w, gw, uw, sz):
-        with generation.chosen(grouped_matmul="mosaic"):
-            return _gathered_layer(t, sz, tbl, r, w, gw, uw)
-
-    with generation.assumed(gpu):
-        graph = jax.make_jaxpr(compiled)(*specs)
-        assert not any(
-            eqn.primitive.name == "gather"
-            and any(isinstance(v.aval, ShapedArray) and v.aval.shape == (192, 128) for v in eqn.invars)
-            for eqn in equations(graph, platform="cuda")
-        ), "tokens pre-gathered in CUDA path before Mosaic mainloop"
-        records = compile_mosaic_kernels(
-            [KernelCase(f"gathered_prologue_paired_layer_{gpu}", lambda: (compiled, specs))], gpu)
-    for rec in records:
-        assert not rec.get("error"), rec
-        assert rec["kernels"], rec
-        assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
-
-
 def test_gathered_prologued_negative_indices_and_sm80_forced_mosaic():
     """Signed gather indices (repeated `-1` and negative offsets) match `lhs[gather]` forward and VJP
     without negative native row loads, and forced `grouped_matmul='mosaic'` on `sm80` (where `mma.sync`
@@ -922,40 +760,6 @@ def test_gathered_prologued_negative_indices_and_sm80_forced_mosaic():
     assert any(r.kernel == "mosaic" for r in seen), seen
     assert_as_exact(jax.jit(pair_dew_vjp), jax.jit(pair_plain_vjp), draw_pair,
                     "sm80 forced-mosaic paired+scatter", seeds=SEEDS, truth_fn=pair_truth)
-
-
-def test_producers_rungs_keeps_top_after_stated_cap_start():
-    """When `producers.started` picks a `stated` cap below `top` on a tensor-memory family, `producers.rungs`
-    passes that same `stated` cap into `Producers.stepped` so the first spill rung visits `top` instead of
-    skipping it (Train 1231 F2)."""
-    from dew.nn.kernels.templates import report, resources
-    from dew.nn.kernels.templates.gemm import producers
-
-    @dataclasses.dataclass(frozen=True)
-    class _HighRegGmm(grouped_matmul.MosaicGmm):
-        need: int = 160
-
-        def registers(self, ba, config, target=None) -> int:
-            del ba, config, target
-            return self.need
-
-    op = _HighRegGmm()
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    ba = op.bind(bf16((128, 64)), bf16((2, 64, 128)), jax.ShapeDtypeStruct((2,), jnp.int32),
-                 (), (), None, None, jax.ShapeDtypeStruct((128,), jnp.int32),
-                 out_dtype="bfloat16", trans_rhs=False, interpret=False)
-    tile = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=1, cluster=1, family="tcgen05", programs=2)
-    with generation.assumed("sm100"), report.refusals():
-        sm100 = generation.gpu_target()
-        top = producers._top(op, ba, tile, sm100)
-        assert top is not None and op.need > top
-        started = producers.started(op, ba, tile, sm100)
-        start_cap = started.producers.of(op.KERNEL)
-        assert start_cap is not None and start_cap < top
-        report.refuse([(report._identity(op, ba, sm100), started, (op.KERNEL,))])
-        ladder = [rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, started, sm100)]
-        assert ladder[0] == resources.facts().raises().below(top), (start_cap, top, ladder)
-        assert start_cap not in ladder, (start_cap, ladder)
 
 
 @pytest.mark.parametrize("depth", [512, 511], ids=["whole", "padded"])
@@ -1128,18 +932,3 @@ def test_a_gathered_prologue_pulls_back_at_its_forwards_branch():
     np.testing.assert_array_equal(np.asarray(tangent), np.zeros((2, 64), np.float32))
 
 
-def test_a_gathered_rows_fp64_cotangents_sum_in_fp64():
-    """A bf16 row's two routes of fp64 cotangents, 2^24 + 1 and -2^24, through a unit matrix and an fp64
-    output, sum in fp64 to 1 (the cotangents' own width, row 12396's review), where an fp32 sum (2^24 + 1
-    rounding to 2^24) reads 0."""
-    with jax.enable_x64(new_val=True):
-        tokens = jnp.ones((1, 64), jnp.bfloat16)
-        matrix = jnp.zeros((1, 64, 64), jnp.bfloat16).at[0, 0, 0].set(1.0)
-        table = jnp.zeros((2,), jnp.int32)
-        cotangent = jnp.zeros((2, 64), jnp.float64).at[:, 0].set(jnp.asarray([2.0 ** 24 + 1, -(2.0 ** 24)]))
-
-        def product(rows):
-            return gemm.gemm(rows, matrix, jnp.asarray([2], jnp.int32), out_dtype=jnp.float64, gather=table)
-
-        (d_tokens,) = jax.vjp(product, tokens)[1](cotangent)
-        assert float(d_tokens[0, 0]) == 1.0

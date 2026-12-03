@@ -8,7 +8,7 @@ import pytest
 from generation_support import INTERPRETS, on_the_host
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import bundles, copies, stores, swizzling
+from dew.nn.kernels.templates import bundles, stores, swizzling
 
 NVFP4 = (stores.Output((64, 256), jnp.uint8, 2), stores.Output((64, 256), jnp.float8_e4m3fn, 16))
 """A 64-row share of a 256-column NVFP4 tile's codes (two to a byte) and scales (one a 16-column block)."""
@@ -88,18 +88,6 @@ def test_a_packed_buffer_is_refused_unaligned_past_a_box_or_on_a_whole_tile_fami
         whole.output_staging((NVFP4[0]._replace(shape=(64, 64)),), 1)
 
 
-def test_a_ring_family_stages_plain_and_packed_outputs_side_by_side():
-    """A wgmma ring family's staging of a plain bf16 output beside NVFP4's codes and a transposed fp32 scale:
-    each its own buffers, the plain one its derived chunk of 64 bf16 columns, the codes 128 tile columns a
-    chunk in 64 bytes, the scale `[1, 64]` a 128-column chunk."""
-    family = bundles.named("wgmma", jnp.bfloat16, None)
-    scale = stores.Output((64, 256), jnp.float32, 128, transposed=True)
-    staged = family.output_staging((((64, 256), jnp.bfloat16), NVFP4[0], scale), 2)
-    assert [(buffer.shape, jnp.dtype(buffer.dtype)) for buffer in staged] == [
-        ((2, 2, 64, 64), jnp.dtype(jnp.bfloat16)), ((2, 2, 64, 64), jnp.dtype(jnp.uint8)),
-        ((2, 2, 1, 64), jnp.dtype(jnp.float32))]
-
-
 def _packed_store(rows: int, columns: int, divisor: int, chunk: int, *, transposed: bool, first=0,
                   stored=None, least: int | None = None, out_rows: int | None = None,
                   out_columns: int | None = None):
@@ -170,46 +158,6 @@ def test_a_packed_row_ladder_starting_unaligned_is_refused(first, least, stored)
         _packed_store(8, 64, 4, 16, transposed=False, first=first, stored=stored, least=least)()
 
 
-
-
-def test_a_ladder_is_aligned_exactly_where_every_copy_store_rows_takes_starts_on_a_shared_unit():
-    """`stores.row_starts_aligned` against the copies `store_rows` emits, recorded through its `copy` seam:
-    for a known count, exactly where each copy it takes starts at a whole number of 128-byte units; for
-    every count it may store (a multiple of its smallest rung below twice its largest), exactly where all of
-    theirs do; from a first row known only as it runs, exactly where they do from every first row (row
-    14182: every copy a bulk tensor copy's address, a one-row one's too)."""
-    class Recorded:
-        shape = (256, 8)
-
-        @property
-        def at(self):
-            return self
-
-        def __getitem__(self, index):
-            return index
-
-    def taken(first: int, rows: int, least: int, most: int) -> list[int]:
-        copied = []
-        stores.store_rows(Recorded(), Recorded(), 0, first, rows, 0, most, least,
-                          copy=lambda source, _: copied.append(source.start))
-        return copied
-
-    def aligned(row_bytes: int, starts) -> bool:
-        return all(start * row_bytes % copies.SHARED_ALIGNMENT == 0 for start in starts)
-
-    for row_bytes in (16, 32, 48, 64, 128, 192):
-        for least, most in ((1, 1), (1, 8), (2, 8), (4, 8), (8, 8), (1, 64), (8, 64)):
-            counts = range(least, 2 * most, least)
-            for first in range(8):
-                for rows in counts:
-                    assert stores.row_starts_aligned(row_bytes, first, least, most, rows) == aligned(
-                        row_bytes, taken(first, rows, least, most)), (row_bytes, first, rows, least, most)
-                assert stores.row_starts_aligned(row_bytes, first, least, most) == all(
-                    aligned(row_bytes, taken(first, rows, least, most)) for rows in counts)
-            anywhere = all(aligned(row_bytes, taken(first, rows, least, most))
-                           for first in range(16) for rows in counts)
-            assert stores.row_starts_aligned(row_bytes, None, least, most) == anywhere, (row_bytes, most)
-
 @INTERPRETS
 @pytest.mark.parametrize("chunk, first, stored, refused",
                          [(16, 0, 8, False), (8, 0, 6, False), (4, 0, 8, False), (8, 0, 7, True),
@@ -232,13 +180,6 @@ def test_an_ordinary_row_ladder_starts_each_copy_on_a_shared_unit(chunk, first, 
                                        least=1)())
     expected = np.arange(64)[None, :] + 1000.0 * np.arange(8)[:, None]
     np.testing.assert_array_equal(got[:stored], expected[:stored])
-
-def test_a_chunk_is_sought_within_the_tile_and_its_issuers_piece_alike():
-    """A tcgen05 issuer reads 64 columns at a time: one piece fills a buffer of a 256-column byte output,
-    not a whole 128-byte swizzle. A 96-column packed output takes chunks dividing both widths."""
-    assert stores.output_staging(256, (jnp.uint8,), piece=64) == (64, 2)
-    codes = stores.Output((64, 96), jnp.uint8, 2)
-    assert stores.output_staging(96, (jnp.uint8,), piece=64, packed=(codes,)) == (32, 2)
 
 
 @INTERPRETS

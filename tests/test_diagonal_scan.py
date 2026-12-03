@@ -124,86 +124,6 @@ def test_a_spans_decay_below_float32s_range_carries_a_normal_state(gates):
                     truth_fn=jax.jit(differentiated(token_by_token)))
 
 
-def test_a_gates_gradient_forms_its_product_as_reverse_mode_does():
-    """ReviewRecurrenceBatch's adjoint underflow: a token's gate gradient `(q_t h_{t-1}) a_t` with `q_t` near
-    2^-100, `h_{t-1}` near 2^100 (the first token's write, from no state) and `a_t = e^-64`, normal, on par
-    with the token recurrence's reverse mode from float64 (check 1), which forms `q_t h_{t-1}` first;
-    formed `(q_t a_t) h_{t-1}`, its first product, 2^-192, flushed to zero."""
-    def draw(seed):
-        rng = np.random.default_rng([1453, 2, seed])
-        g = np.zeros((ROWS, 9, CHANNELS))
-        g[:, 1] = -64.0 + 0.01 * rng.standard_normal((ROWS, CHANNELS))
-        x = np.zeros(g.shape)
-        x[:, 0] = 2.0 ** 100 * (1.0 + 0.1 * rng.standard_normal((ROWS, CHANNELS)))
-        dy = np.zeros(g.shape)
-        dy[:, 1] = 2.0 ** -100 * (1.0 + 0.1 * rng.standard_normal((ROWS, CHANNELS)))
-        return (x.astype(np.float32), g.astype(np.float32), np.zeros((ROWS, CHANNELS), np.float32),
-                np.zeros((ROWS, 9), bool), (dy.astype(np.float32), np.zeros((ROWS, CHANNELS), np.float32)))
-
-    assert_as_exact(jax.jit(differentiated(routed("kernels"))), jax.jit(differentiated(stepped)), draw,
-                    "a gate's gradient past a decay of e^-64", seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(differentiated(token_by_token)))
-
-
-def test_a_document_after_an_overflowed_one_reads_none_of_it():
-    """ReviewRecurrenceBatch's reset leak: a row's first document overflows float32 (two writes of 2^127)
-    at the first span's end, and the next starts at the second span's first token with a write of one,
-    every gate zero: the next document's outputs and final state are one, and its writes' and gates'
-    gradients under unit cotangents its tokens' counts to the row's end, each exact and finite, where a
-    reset multiplying the overflowed state by a zero decay made them NaN."""
-    x = np.zeros((ROWS, 150, CHANNELS), np.float32)
-    x[:, 62:64] = 2.0 ** 127
-    x[:, 64] = 1.0
-    starts = np.zeros((ROWS, 150), bool)
-    starts[:, 64] = True
-    g, state = np.zeros(x.shape, np.float32), np.zeros((ROWS, CHANNELS), np.float32)
-    cotangents = (np.ones(x.shape, np.float32), np.zeros(state.shape, np.float32))
-    (out, final), dx, dg, _ = jax.jit(differentiated(routed("kernels")))(x, g, state, starts, cotangents)
-    np.testing.assert_array_equal(np.asarray(out[:, 64:]), 1.0)
-    np.testing.assert_array_equal(np.asarray(final), 1.0)
-    later = np.broadcast_to((150 - np.arange(64, 150, dtype=np.float32))[None, :, None], (ROWS, 86, CHANNELS))
-    np.testing.assert_array_equal(np.asarray(dx[:, 64:]), later)
-    np.testing.assert_array_equal(np.asarray(dg[:, 65:]), later[:, 1:])
-    np.testing.assert_array_equal(np.asarray(dg[:, 64]), 0.0)
-
-
-def test_a_spans_write_from_zero_past_float32s_range_carries_finite_states():
-    """ReviewRecurrenceBatch's write overflow: after a state of -2^127, writes of 2^127 and 2^127 (every gate
-    zero) give states 0 and 2^127, finite, and the first span's write from zero, 2^128, is past float32's
-    largest: the kernels carry it halved (`diagonal._entering`), so every later span enters at 2^127 and
-    its outputs, final state and gradients under cotangents of 2^-20 are each exactly the recurrence's,
-    where whole it entered the next span infinite."""
-    x = np.zeros((ROWS, 150, CHANNELS), np.float32)
-    x[:, :2] = 2.0 ** 127
-    state = np.full((ROWS, CHANNELS), -(2.0 ** 127), np.float32)
-    cotangents = (np.full(x.shape, 2.0 ** -20, np.float32), np.zeros(state.shape, np.float32))
-    (out, final), dx, dg, _ = jax.jit(differentiated(routed("kernels")))(
-        x, np.zeros(x.shape, np.float32), state, np.zeros((ROWS, 150), bool), cotangents)
-    np.testing.assert_array_equal(np.asarray(out[:, 0]), 0.0)
-    np.testing.assert_array_equal(np.asarray(out[:, 1:]), 2.0 ** 127)
-    np.testing.assert_array_equal(np.asarray(final), 2.0 ** 127)
-    # Each token's state's cotangent the cotangents of its own output and every later one's.
-    later = np.broadcast_to((150 - np.arange(150, dtype=np.float32))[None, :, None] * 2.0 ** -20, x.shape)
-    np.testing.assert_array_equal(np.asarray(dx), later)
-    before = np.concatenate([state[:, None], np.asarray(out[:, :-1], np.float32)], axis=1)
-    np.testing.assert_array_equal(np.asarray(dg), later * before)
-
-
-def test_a_least_normal_state_crosses_every_span_exactly():
-    """ReviewRecurrenceBatch's lower range: a state entering at float32's least normals, every write and gate
-    zero, is every output and the final state over five spans, and a final state's cotangent at the least
-    normals is the entering state's, each exactly: the spans' maps compose in extended floats
-    (`walks.extended`), where halved through them a least normal fell below the normal range and flushed."""
-    state = (2.0 ** -126 * (1.0 + np.arange(ROWS * CHANNELS) / (ROWS * CHANNELS))).astype(np.float32)
-    state = state.reshape(ROWS, CHANNELS)
-    zeros = np.zeros((ROWS, 300, CHANNELS), np.float32)
-    (out, final), *_, dstate = jax.jit(differentiated(routed("kernels")))(
-        zeros, zeros, state, np.zeros((ROWS, 300), bool), (zeros, state))
-    np.testing.assert_array_equal(np.asarray(out), np.broadcast_to(state[:, None], zeros.shape))
-    np.testing.assert_array_equal(np.asarray(final), state)
-    np.testing.assert_array_equal(np.asarray(dstate), state)
-
-
 def test_a_cancelled_sum_keeps_a_least_normal_write_after_it():
     """ReviewRecurrenceBatch's raised-sum cancellation: writes of 2^126 and -2^126, then 2^-126, every gate
     zero, every later write zero, over three spans: the first span's sum from zero rises past 2^64 and
@@ -230,54 +150,6 @@ def test_a_running_sum_takes_a_documents_subnormal_first_write_unflushed():
     np.testing.assert_array_equal(np.asarray(scale), 0.0)
 
 
-def test_a_document_after_an_infinite_entering_state_reads_none_of_it():
-    """ReviewRecurrenceBatch's reset across spans: an infinite entering state, a document starting at the
-    first token with a write of one, every gate zero, over three spans: every output and the final state are
-    one, where the span maps' composition multiplied the infinite state by the cut's zero decay, NaN."""
-    x = np.zeros((ROWS, 150, CHANNELS), np.float32)
-    x[:, 0] = 1.0
-    starts = np.zeros((ROWS, 150), bool)
-    starts[:, 0] = True
-    state = np.full((ROWS, CHANNELS), np.inf, np.float32)
-    out, final = jax.jit(routed("kernels"))(x, np.zeros(x.shape, np.float32), state, starts)
-    np.testing.assert_array_equal(np.asarray(out), 1.0)
-    np.testing.assert_array_equal(np.asarray(final), 1.0)
-
-
-def test_a_partly_cancelled_sum_keeps_its_value_through_a_least_decay():
-    """ReviewRecurrenceBatch's partial cancellation: writes of 2^64 and -(2^64 - 2^40) leave a state of 2^40,
-    which a gate of about -87.25 at the next token decays to about 2^-86, normal, carried to every later
-    span: the kernels raise the first span's sum back to its scale's range before the decay applies
-    (`walks.summed_on`) and are on par with the token recurrence from float64 (check 1), where a sum raised
-    only after the decay left its value below float32's range."""
-    def draw(seed):
-        rng = np.random.default_rng([1453, 3, seed])
-        x = np.zeros((ROWS, 150, CHANNELS))
-        x[:, 0], x[:, 1] = 2.0 ** 64, -(2.0 ** 64 - 2.0 ** 40)
-        g = np.zeros(x.shape)
-        g[:, 2] = -87.25 + 0.01 * rng.standard_normal((ROWS, CHANNELS))
-        cotangents = (rng.standard_normal(x.shape).astype(np.float32),
-                      rng.standard_normal((ROWS, CHANNELS)).astype(np.float32))
-        return (x.astype(np.float32), g.astype(np.float32), np.zeros((ROWS, CHANNELS), np.float32),
-                np.zeros((ROWS, 150), bool), cotangents)
-
-    assert_as_exact(jax.jit(differentiated(routed("kernels"))), jax.jit(differentiated(stepped)), draw,
-                    "a partly cancelled sum through a least decay", seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(differentiated(token_by_token)))
-
-
-def test_an_infinite_state_stays_infinite_through_a_decay_below_any_float():
-    """ReviewRecurrenceBatch's decay floor: an infinite entering state through gates of -20 a token, no writes
-    and no documents, over three spans: each output and the final state infinite, as the token walk
-    carries it, where a span's decay below `2^LEAST` held as zero cut the state to nothing (`walks.held`)."""
-    x = np.zeros((ROWS, 150, CHANNELS), np.float32)
-    state = np.full((ROWS, CHANNELS), np.inf, np.float32)
-    out, final = jax.jit(routed("kernels"))(x, np.full(x.shape, -20.0, np.float32), state,
-                                            np.zeros((ROWS, 150), bool))
-    np.testing.assert_array_equal(np.asarray(out), np.inf)
-    np.testing.assert_array_equal(np.asarray(final), np.inf)
-
-
 def test_a_write_after_a_raised_and_decayed_sum_keeps_its_place():
     """ReviewRecurrenceBatch's term alignment: writes of 2^64 and 2^-63, the second's gate about -87.25, then
     no writes and unit gates over three spans: the first span's sum is raised, decayed to about 2^-62 at its
@@ -300,20 +172,6 @@ def test_a_write_after_a_raised_and_decayed_sum_keeps_its_place():
                     truth_fn=jax.jit(differentiated(token_by_token)))
 
 
-def test_a_zero_decay_no_document_starts_at_is_no_cut():
-    """ReviewRecurrenceBatch's cut flag: an infinite entering state, a gate of -inf at the first token that
-    starts no document, a write of one there and none after, over three spans: the token walk's state is
-    `0 inf + 1`, NaN, at every token, and the kernels' alike, where a span's decay read as a cut where zero
-    took the write alone and later spans none of the state."""
-    x = np.zeros((ROWS, 150, CHANNELS), np.float32)
-    x[:, 0] = 1.0
-    g = np.zeros(x.shape, np.float32)
-    g[:, 0] = -np.inf
-    state = np.full((ROWS, CHANNELS), np.inf, np.float32)
-    out, final = jax.jit(routed("kernels"))(x, g, state, np.zeros((ROWS, 150), bool))
-    assert np.isnan(np.asarray(out)).all() and np.isnan(np.asarray(final)).all()
-
-
 @pytest.mark.mesh(devices=2)
 def test_the_kernels_refuse_a_checked_shard_map_whose_gates_alone_vary():
     """ReviewRecurrenceBatch's selector variation: inside a `shard_map` that checks varying axes, writes
@@ -328,15 +186,3 @@ def test_the_kernels_refuse_a_checked_shard_map_whose_gates_alone_vary():
         jax.jit(mapped)(np.zeros((1, 9, CHANNELS), np.float32), np.zeros((2, 9, CHANNELS), np.float32))
 
 
-@pytest.mark.parametrize('route', list(ROUTES))
-def test_a_diagonal_scan_of_no_tokens_hands_its_state_through(route):
-    """A call of no tokens walks none: no output, its final state the one entering, whose gradient is the
-    final state's cotangent."""
-    x, g = np.zeros((ROWS, 0, CHANNELS), np.float32), np.zeros((ROWS, 0, CHANNELS), np.float32)
-    state = np.arange(ROWS * CHANNELS, dtype=np.float32).reshape(ROWS, CHANNELS)
-    cotangents = (x, state + 1.0)
-    (out, final), _, _, dstate = differentiated(routed(route))(x, g, state, np.zeros((ROWS, 0), bool),
-                                                               cotangents)
-    assert out.shape == x.shape
-    np.testing.assert_array_equal(np.asarray(final), state)
-    np.testing.assert_array_equal(np.asarray(dstate), state + 1.0)

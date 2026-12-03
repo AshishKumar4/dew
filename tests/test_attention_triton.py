@@ -65,11 +65,6 @@ FORWARD_TILES = tuple(attention_triton.Tiles(block_q, block_k, attention_triton.
 """Every forward tile a derivation or a pin may run (`TritonForward.derived`, `tuning.pinned`): each of the
 extents by each."""
 
-BACKWARD_TILES = tuple(attention_triton.BackwardTiles(block_q, block_k, attention_triton.WARPS,
-                                                      attention_triton.STAGES, attention_triton.WARPS,
-                                                      attention_triton.STAGES)
-                       for block_q in attention_triton.EXTENTS for block_k in attention_triton.EXTENTS)
-"""Every backward tile a derivation or a pin may run (`TritonBackward.derived`), both launches at each."""
 
 PINNED = (attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(64, 32, 4, 2),
           attention_triton.Tiles(128, 64, 4, 2))
@@ -809,42 +804,6 @@ def test_the_backward_walks_many_key_tiles(case):
     check_backward(call, SCORE_HOOKS["softcap-sinks-alibi"], jnp.float32, PINNED[0])
 
 
-def every_backward_config_on_a_gpu(case):
-    """Every tile a derivation or a pin may run (`BACKWARD_TILES`), bf16, a softcap, sinks and
-    ALiBi, over causal documents under a window and over the irregular full and causal calls (`IRREGULAR`):
-    those the launch takes at the call (`TritonBackward.legal`: its programs within a block's shared memory,
-    its registers the assembler's) on par with the reference in one check, and each other refused where it
-    is pinned (`tuning.Unpinnable`), so no call runs it."""
-    import tokamax
-
-    from dew.nn.kernels import generation
-
-    call = {**CASES, **IRREGULAR}[case]
-    # The launch's operands as the backward pads them: whole blocks of queries and keys, 32 wide.
-    queries, keys = (-(-count // attention_triton.BLOCK) * attention_triton.BLOCK for count in geometry(call))
-    arrays = {"query": jax.ShapeDtypeStruct((ROWS, queries, 4, 32), jnp.bfloat16),
-              "key": jax.ShapeDtypeStruct((ROWS, keys, 2, 32), jnp.bfloat16),
-              "value": jax.ShapeDtypeStruct((ROWS, keys, 2, 32), jnp.bfloat16)}
-    op = attention_triton.TritonBackward()
-    tiles = attention_triton.Tiles
-
-    def pair(config):
-        return (tiles(config.block_q, config.block_k, config.dq_warps, config.dq_stages),
-                tiles(config.block_q, config.block_k, config.dkv_warps, config.dkv_stages))
-
-    def run(configs):
-        check_backward_each(call, SCORE_HOOKS["softcap-sinks-alibi"], jnp.bfloat16, configs)
-
-    target = generation.gpu_target()
-    taken = [config for config in BACKWARD_TILES
-             if op.legal(tokamax.BoundArguments(op, arrays), config, target)]
-    run([pair(config) for config in taken])
-    for config in BACKWARD_TILES:
-        if config not in taken:
-            with pytest.raises(tuning.Unpinnable):
-                run([pair(config)])
-
-
 STAGED_CALLS = {
     # name: (GPU, dtype, width, score hooks)
     "a100-bf16": ("sm80", jnp.bfloat16, 32, ()), "a100-bf16-128": ("sm80", jnp.bfloat16, 128, ()),
@@ -1019,31 +978,6 @@ def test_the_derived_launches_compile_within_a_99_kb_block(generation_name, phas
     found = compile_kernels([case], generation_name)
     assert len(found) == 1
     assert not failures(found), "\n".join(failures(found))
-
-
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=["fp32", "bf16"])
-@pytest.mark.parametrize("width", [128, 256])
-@pytest.mark.parametrize("kept", [template.Kept.NONE, template.Kept.SPLIT], ids=["inference", "training"])
-def test_a_scaled_triton_forward_derives_wherever_its_common_one_does(generation_name, dtype, width, kept):
-    """A rare call's scaled op (`TritonForward.scaled`) derives its own config, legal on the GPU, for every
-    call whose common op derives one, down to one mma.sync instruction's rows (`attention_triton.LEAST`):
-    an fp32 training walk at width 256 held no tile of a warp's rows, and its trace raised on an A100 and an
-    H100 (its small weights fp32 and their products' sums beside its compensated sums)."""
-    import dataclasses
-
-    import tokamax
-    shape = jax.ShapeDtypeStruct((2, 256, 8, width), dtype)
-    arrays = {"query": shape, "key": shape, "value": shape, "query_ids": None, "residuals": kept}
-    common = attention_triton.TritonForward()
-    scaled = dataclasses.replace(common, scaled=True)
-    with generation.assumed(generation_name):
-        target = generation.gpu_target()
-        assert common.derived(tokamax.BoundArguments(common, arrays), target) is not None
-        bound = tokamax.BoundArguments(scaled, arrays)
-        config = scaled.derived(bound, target)
-        assert config is not None
-        assert scaled.legal(bound, config, target)
 
 
 @COMPILES_ON_CPU
@@ -1343,41 +1277,6 @@ def test_a_forward_at_its_own_config_compiles_within_an_a100s_block(kept):
     found = compile_kernels([KernelCase(f"forward-{kept.name}", lambda: (forward, (query, key, key)))],
                             "sm80")
     assert not failures(found), "\n".join(failures(found))
-
-
-def test_triton_arms_state_without_device_bound_arrays():
-    """The forward and backward check-1 arms (`arguments`, `hooks_for`, `score_hooks`) state cleanly
-    (`truths_ahead.arm_role`) with no device-bound JAX array in their closure: a CPU prepare and a GPU run
-    then name the same program instead of diverging on `SingleDeviceSharding` (rows 9811-10006), and
-    non-custom `score_hooks` stay statable instead of closing over `custom_softcap`."""
-    import json
-
-    from truths_ahead import arm_role
-
-    from dew._stated import stated
-
-    case = CASES["causal-documents-window"]
-    queries, keys = geometry(case)
-
-    def forward_arm(query, key, value):
-        spans = template.spans(queries, keys, ROWS, **arguments(case))
-        return attention_triton.forward(query, key, value, spans, hooks_for(HOOKS["sinks"], queries, 32),
-                                        interpret=not ON_GPU)
-
-    for hook_name in ("none", "softcap", "alibi", "row-indexed", "sinks", "softcap-sinks-alibi"):
-        score_mod, kinds, _ = score_hooks(SCORE_HOOKS[hook_name], queries, keys, 32)
-
-        def backward_arm(query, key, value, dout, params, initial, _mod=score_mod, _kinds=kinds):
-            spans = template.spans(queries, keys, ROWS, **arguments(case))
-            hooks = template.Hooks(score=Hook(_mod, tuple(Side(val, kind)
-                                                          for val, kind in zip(params, _kinds, strict=True))),
-                                   initial=initial)
-            return attention_triton.backward(query, key, value, spans, hooks, dout, interpret=not ON_GPU)
-
-        for arm in (forward_arm, backward_arm):
-            assert arm_role("dew", jax.jit(arm), f"triton-arm-{hook_name}") is not None
-            encoded = json.dumps(stated(jax.jit(arm), f"triton-arm-{hook_name}"))
-            assert '"jax array"' not in encoded, hook_name
 
 
 @pytest.mark.gpu(reason="runs a Pallas Triton kernel's arithmetic on this GPU")

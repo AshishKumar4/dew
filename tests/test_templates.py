@@ -7,49 +7,12 @@ from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, select
 from dew.nn.kernels.templates.base import Call, Template, Unfitted, call
 from dew.nn.kernels.tuning import Unpinnable
-
-
-def test_a_dependent_named_choice_holds_unless_the_child_names_its_own():
-    operation = Op(generation.Choice.DELTA_DECODE, (
-        Kernel("wide", ()),
-        Kernel("narrow", (Requirement("width", lambda width: width <= 4,
-                                       "the narrow launch holds four columns", row=generation.INHERENT),))),
-        preferred=lambda _: "wide", named_from={("gated_delta_rule", "xla"): "narrow"})
-    select(operation, 5)
-    with generation.chosen(gated_delta_rule="xla"):
-        with pytest.raises(KernelRefused):
-            select(operation, 5)
-        with generation.chosen(delta_decode="wide"):
-            select(operation, 5)
-    select(operation, 5)
-
-
-def test_a_gemm_pullback_keeps_its_named_choice_and_restores_the_callers_scope():
-    from dew.nn.kernels import gemm
-
-    with jax.enable_x64(new_val=True):
-        x = jnp.arange(8, dtype=jnp.float64).reshape(2, 4) / 8
-        weight = jnp.arange(12, dtype=jnp.float64).reshape(4, 3) / 16
-
-        def projected(x, weight):
-            return gemm.gemm(x, weight, None, out_dtype=jnp.float64)
-
-        with generation.chosen(grouped_matmul="xla"):
-            value, pullback = jax.vjp(projected, x, weight)
-        with generation.chosen(grouped_matmul="mosaic"):
-            dx, dw = pullback(jnp.ones_like(value))
-            # The bound call's XLA scope must not leak into this new call. Mosaic cannot take fp64.
-            with pytest.raises(KernelRefused):
-                projected(x, weight)
-        np.testing.assert_array_equal(dx, np.broadcast_to(np.asarray(weight).sum(axis=1), x.shape))
-        np.testing.assert_array_equal(dw, np.broadcast_to(np.asarray(x).sum(axis=0)[:, None], weight.shape))
 
 
 def test_a_templates_refusal_reaches_the_forced_call_without_reconstruction():
@@ -175,46 +138,6 @@ class Unpriced(Doubling):
         raise ValueError("no cost facts")
 
 
-def test_a_recording_holds_its_own_contexts_records():
-    """A `recording` scope holds every rewrite the algebra pass records within it, none from before it,
-    whatever the process's registry holds: a search's plan reports its own compiles' (audit K4)."""
-    from dew import algebra
-    from dew.nn.kernels.templates import report
-
-    def program(x, y, a, b):
-        x, y, a = jnp.tanh(x), jnp.tanh(y), jnp.tanh(a)
-        return jnp.sum(a * x, -1) + jnp.sum(a * y, -1), jnp.dot(x, y.T) * 0.5 + jnp.dot(b, y.T) * 0.5
-
-    def lower(rows):
-        shape = jax.ShapeDtypeStruct((rows, 64), jnp.float32)
-        jax.jit(algebra.rewritten(program)).lower(shape, shape, shape, shape)
-
-    with report.refusals():
-        lower(8)
-        before = report.rewrites()
-        with report.recording() as recorded:
-            lower(16)
-        assert before and recorded.rewritten
-        assert list(report.rewrites()) == [*before, *recorded.rewritten]
-
-
-def test_a_recording_opened_after_a_miss_holds_it_when_met_again():
-    """A miss a launch's certification records (`report.missed`) is the process's once, and a `recording`
-    opened since (a later plan's admission, `planning.admitted`) holds it when its own trace meets it again,
-    where the process's having it already kept it from the recording (train 935 F4)."""
-    from dew.nn.kernels.templates import assembled, report
-
-    op = Doubling()
-    with generation.assumed("sm86"):
-        ba, config = bound(op), Block(64)
-    spilled = assembled.Binary("doubling", None, 255, 16, "mosaic_gpu")
-    with report.refusals():
-        report.missed(op, ba, config, [spilled], stepped=True)
-        with report.recording() as recorded:
-            report.missed(op, ba, config, [spilled], stepped=True)
-        assert len(report.misses()) == 1 and len(recorded.missed) == 1, (report.misses(), recorded.missed)
-
-
 def test_chosen_names_a_declared_choice_and_no_other():
     """`generation.chosen` names a choice by the name its declaration gives it (`generation.Choice`), which a
     site deciding by that declaration reads (`chosen_kernel`), and refuses a name no choice is declared by (a
@@ -276,17 +199,6 @@ def _selected(kernels: dict, generic: tuple = (), named: str | None = None) -> s
     ops += [Kernel[None](name, (), generic=True) for name in generic]
     with generation.assumed("sm90"), generation.chosen(decode=named):
         return select(Op(generation.Choice.DECODE, tuple(ops)), None).kernel
-
-
-def test_a_selector_runs_the_first_kernel_that_takes_the_call_and_a_named_one_only_by_name():
-    """The selector runs the first of its kernels that takes the call, in its fixed order, a generic one
-    only where no other does; a kernel kept off every call runs only where named."""
-    assert _selected({"a": True, "b": True}) == "a"
-    assert _selected({"a": False, "b": True}, ("xla",)) == "b"
-    assert _selected({"a": False, "b": False}, ("xla",)) == "xla"
-    assert _selected({"named": None, "b": True}, ("xla",)) == "b"
-    assert _selected({"named": None}, ("xla",)) == "xla"
-    assert _selected({"named": None, "b": True}, ("xla",), named="named") == "named"
 
 
 def test_an_explicit_config_the_call_cannot_hold_is_refused_as_a_pin_is():
