@@ -1653,12 +1653,9 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
 
     def conditioning_now():
         if weighing is not None and "of" not in weighed:
-            # The site's arms' mode decided before the weighing runs its reference, on the draw and the
-            # programs the verdict decides it on (`_drawn`), so both measure the executables the arms run.
-            with summed_as_run():
-                _ynn_decided(label, arms, draw(0))
+            # The weighing runs no arm: its classes are the reference's modelled rounding (`_conditioning`).
             began = time.perf_counter()
-            weighed["of"] = weighing(given, truth_fn, ran=reference_fn)
+            weighed["of"] = weighing(given, truth_fn)
             weighed["seconds"] = time.perf_counter() - began
         return weighed.get("of")
 
