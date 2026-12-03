@@ -653,7 +653,12 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
         if names is not None:
             gate, up = checkpoint_name(gate, names[0]), checkpoint_name(up, names[1])
         if epilogue is None:
-            hidden = activations.gated_product(activation)(gate, up)
+            from dew.nn.kernels import xla_products
+
+            # A CPU interpreting the GEMMs (`xla_products.interpreted`) has no Pallas Triton SwiGLU to
+            # lower; XLA's product is its arithmetic, every order of its derivative the kernel's.
+            implementation = "xla" if xla_products.interpreted(interpret_on_cpu) else "auto"
+            hidden = activations.gated_product(activation, implementation=implementation)(gate, up)
             out = gemm.gemm(hidden, kernels[2], out_dtype=dtype, precision=precision,
                             interpret_on_cpu=interpret_on_cpu)
         else:

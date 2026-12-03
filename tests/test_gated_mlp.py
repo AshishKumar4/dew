@@ -40,16 +40,17 @@ def _apart(activation, limit, *, truth: bool = False):
 
 
 
-@pytest.mark.parametrize(("form", "generation_name"), [
-    pytest.param("fused", g.values[0], marks=g.marks, id=f"fused-{g.values[0]}")
-    for g in generations("sm90", "sm100")
+@pytest.mark.parametrize(("form", "generation_name", "retained"), [
+    pytest.param("fused", g.values[0], retained, marks=g.marks,
+                 id=f"fused-{g.values[0]}-{'retained' if retained else 'ordinary'}")
+    for g in generations("sm90", "sm100") for retained in (False, True)
 ] + [
-    pytest.param("wide", g.values[0], marks=g.marks, id=f"wide-{g.values[0]}")
+    # The wide product's retention names its hidden rows alone; its arithmetic is the ordinary rung's.
+    pytest.param("wide", g.values[0], False, marks=g.marks, id=f"wide-{g.values[0]}")
     for g in generations("sm80", "sm90", "sm100")
 ])
 @pytest.mark.parametrize(("activation", "limit"), ACTIVATIONS, ids=lambda value: str(value))
-@pytest.mark.parametrize("retained", [False, True], ids=["ordinary", "retained"])
-def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, activation, limit, retained):
+def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, retained, activation, limit):
     """Both fused gated MLP forms (`fused_products` paired and Formulation (C) `wide_products`) on the
     template's launches, interpreted as `generation_name`: output and all four gradients (rows, gate, up,
     down) hold check 1 against the three products apart from float64 truth, recording mosaic routes."""
@@ -821,7 +822,8 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
                         with recomputing((), retained=saved):
                             return clamped.apply(p, x)
 
-                    y, pull = jax.vjp(jax.checkpoint(block), params, rows)
+                    policy = jax.checkpoint_policies.save_only_these_names(*saved)
+                    y, pull = jax.vjp(jax.checkpoint(block, policy=policy), params, rows)
                     return y, pull(dy)
 
                 remat_calls = kernel_launches(lowered_for(remat_train, (params, x, x), target))
