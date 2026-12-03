@@ -1310,28 +1310,15 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     can save it instead of replaying the kernel (`remat_block` in dit.py).
     A `value` given as `KeyColumns(width)` is the keys' leading `width` columns: the template reads it from
     the key's slot, every other path the slice.
-    `query_prologue` and `key_prologue` (`template.Hooks.query`'s and `key`'s: `fn(tile, positions,
-    *sides)` on a head's rows `[T, D]`, QK-norm and RoPE) are taken on the query and key before their
-    products: the template takes them in its kernels where it can (`_prologues_in`), every other route
-    applies them first (`template.prologued`), so the call computes one function on every route.
+    `query_prologue` and `key_prologue` (`template.Hooks.query`'s and `key`'s, QK-norm and RoPE) are one
+    function on every route: in the template's kernels where it can, else before the call (`_prologues_of`).
     """
     value, in_key = _value_of(key, value)
     shards = sequence_shards()
-    prologues = None if query_prologue is None and key_prologue is None else (
-        query_prologue or template.NO_HOOK, key_prologue or template.NO_HOOK)
-    if prologues is not None and shards > 1:
-        # A sequence exchange's slices read their rows' places apart: the prologues are its rows' own.
-        query, key, prologues = *_prologued(query, key, prologues), None
+    query, key, prologues = _prologues_of(query, key, query_prologue, key_prologue, shards > 1)
     mask_fill = _fill_of(mask_fill, shards)
-    if not 0 <= dropout_rate < 1:
-        raise ValueError(f"dropout_rate must be within [0, 1), got {dropout_rate}")
-    dropping = bool(dropout_rate) and not deterministic
-    if dropping and dropout_rng is None:
-        raise ValueError("training attention dropout requires dropout_rng")
-    if key_segment_ids is not None:
-        if segment_ids is None:
-            raise ValueError("key_segment_ids are the keys' documents beside the queries' segment_ids")
-        segment_ids = CrossDocuments(segment_ids, key_segment_ids)
+    dropping = _dropping(dropout_rate, deterministic, dropout_rng)
+    segment_ids = _documents_of(segment_ids, key_segment_ids)
     if not causal and key_runs is None:
         # A call that sees every key sees its groups'; one over runs reads its blocks whole past its window.
         block_groups = image_groups = None
@@ -1637,17 +1624,15 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     on the kernel it resolved to. A query row that sees no key comes back zero whichever kernel ran
     (`visible_rows`), inside a sequence exchange too; under a `mask_fill` it reads what the fill gives it
     (`_filled`). `range_safe` asks its logits range-safe (`AttentionCase.range_safe`, the reference path's
-    and the template's); a given `route` runs as it is, and `deciding` collects it (`_routed`). The
-    `prologues` (`query_prologue`'s and `key_prologue`'s) reach the template's kernels where it takes the
-    call whole (`_prologues_in`); every other call takes them first.
+    and the template's); a given `route` runs as it is, and `deciding` collects it (`_routed`); `prologues`
+    as `_prologues_kept` keeps them.
     """
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     if key_value_seq_lengths is not None and _grouped_step(
             query, key, causal, sliding_window, mask, bias, sinks, segment_ids, dropout_seed, key_valid,
             key_runs, block_groups, image_groups, places):
-        if prologues is not None:
-            query, key, prologues = *_prologued(query, key, prologues), None
+        query, key, prologues = _prologues_kept(query, key, prologues)
         # The grouped call carries key lengths and starts alone, so a call masking its keys otherwise
         # (key validity, runs, block or image groups, counted places) takes the whole path.
         # The key heads repeated as each shard would hold them (`on_attention_shards`), so the tensor axes
@@ -1659,10 +1644,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             key_value_seq_starts=key_value_seq_starts, wide_logits=wide_logits, scale_logits=scale_logits,
             mask_fill=mask_fill, in_key=in_key, range_safe=range_safe, route=route, deciding=deciding),
             query, key, value)
-    lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
-    starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
-    masked = mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3])
-    masked = with_key_starts(masked, starts, key.shape[-3])
+    lengths, starts, masked = _key_bounds(mask, key_value_seq_lengths, key_value_seq_starts, key.shape[-3])
     facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
              "softcap": softcap, "sinks": sinks, "causal": causal, "sliding_window": sliding_window,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
@@ -1672,16 +1654,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "range_safe": range_safe}
     if (resolved := _routed(implementation, query, key, value, facts, route, deciding)) is None:
         return varying_like(jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype), query, key, value)
-    if prologues is not None and not _prologues_in(resolved, prologues, query, causal, mask_fill):
-        query, key, prologues = *_prologued(query, key, prologues), None
-    if resolved != 'template' or _cache.FORWARD_MODE_ATTENTION.value:
-        # The template reads a separable bias as its two terms and a band a tile at a time
-        # (`template_attention`); every other route, 'inference''s two among them, adds it written out, as
-        # forward mode's reference and kernel do.
-        bias = dense_bias(bias, key.shape[-3])
-    elif isinstance(bias, RouteBias):
-        # The template's form, formed now it reads it.
-        bias = bias.band()
+    query, key, prologues = _prologues_kept(query, key, prologues, resolved, causal=causal, fill=mask_fill)
+    bias = _routed_bias(bias, resolved, key.shape[-3])
     call = functools.partial(
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
@@ -1775,11 +1749,42 @@ def _routed(implementation: AttentionImpl, query, key, value, facts: dict, route
     return None
 
 
+def _routed_bias(bias, resolved: str, keys: int):
+    """A call's bias as its route reads it: the template a separable bias as its two terms and a band a tile
+    at a time (`template_attention`), a `RouteBias` formed as its band now it reads it; every other route,
+    'inference''s two among them, written out, as forward mode's reference and kernel add it."""
+    if resolved != 'template' or _cache.FORWARD_MODE_ATTENTION.value:
+        return dense_bias(bias, keys)
+    return bias.band() if isinstance(bias, RouteBias) else bias
+
+
+def _prologues_of(query, key, query_prologue: Hook | None, key_prologue: Hook | None, applied: bool):
+    """A public call's prologues as `attention_kernel` takes them (None for none), or applied to `query` and
+    `key` before the call where it is `applied` (a sequence exchange's: its slices read their rows' places
+    apart)."""
+    prologues = None if query_prologue is None and key_prologue is None else (
+        query_prologue or template.NO_HOOK, key_prologue or template.NO_HOOK)
+    return (*_prologued(query, key, prologues), None) if prologues is not None and applied else (
+        query, key, prologues)
+
+
+def _prologues_kept(query, key, prologues: tuple[Hook, Hook] | None, resolved: str | None = None, *,
+                    causal: bool = False, fill: float | None = None):
+    """`query`, `key` and `prologues` as the call runs them: the prologues kept for the template's kernels
+    where it takes the call whole on `resolved` (`_prologues_in`), else applied to `query` and `key` first
+    (`template.prologued`), a grouped decode step's (`resolved` None) among them."""
+    if prologues is None or (resolved is not None
+                             and _prologues_in(resolved, prologues, query, causal, fill)):
+        return query, key, prologues
+    return *_prologued(query, key, prologues), None
+
+
 def _prologued(query: jax.Array, key: jax.Array, prologues: tuple[Hook, Hook]) -> tuple[jax.Array, jax.Array]:
     """`query` and `key` under their prologues (`template.prologued`), as a route that takes none applies
     them first."""
-    (query_fn, query_sides), (key_fn, key_sides) = prologues
-    return template.prologued(query, query_fn, query_sides), template.prologued(key, key_fn, key_sides)
+    query_hook, key_hook = prologues
+    return (template.prologued(query, query_hook.fn, query_hook.sides),
+            template.prologued(key, key_hook.fn, key_hook.sides))
 
 
 def _prologues_in(resolved: str, prologues: tuple[Hook, Hook], query, causal, mask_fill) -> bool:
@@ -1792,6 +1797,34 @@ def _prologues_in(resolved: str, prologues: tuple[Hook, Hook], query, causal, ma
     return (resolved == 'template' and mask_fill is None and shared
             and primal_alone(resolved, query.dtype, query.shape[-1], causal) is None
             and not (_cache.FORWARD_MODE_ATTENTION.value and reverse_only(resolved)))
+
+
+def _dropping(rate: float, deterministic: bool, rng) -> bool:
+    """Whether a call drops its weights: a `rate` within [0, 1) above zero, not `deterministic`, its `rng`
+    given."""
+    if not 0 <= rate < 1:
+        raise ValueError(f"dropout_rate must be within [0, 1), got {rate}")
+    dropping = bool(rate) and not deterministic
+    if dropping and rng is None:
+        raise ValueError("training attention dropout requires dropout_rng")
+    return dropping
+
+
+def _documents_of(segment_ids, key_segment_ids):
+    """A call's documents: its `segment_ids`, or beside the keys' own (`CrossDocuments`)."""
+    if key_segment_ids is None:
+        return segment_ids
+    if segment_ids is None:
+        raise ValueError("key_segment_ids are the keys' documents beside the queries' segment_ids")
+    return CrossDocuments(segment_ids, key_segment_ids)
+
+
+def _key_bounds(mask, lengths, starts, keys: int) -> tuple:
+    """A call's key `lengths` and `starts` as int32 (None where not given), and `mask` with both in it."""
+    lengths = None if lengths is None else jnp.asarray(lengths, jnp.int32)
+    starts = None if starts is None else jnp.asarray(starts, jnp.int32)
+    masked = mask if lengths is None else with_key_lengths(mask, lengths, keys)
+    return lengths, starts, with_key_starts(masked, starts, keys)
 
 
 # A kernel's launch this host lowers for no GPU of the target, staged as its output's shapes alone and
