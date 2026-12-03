@@ -218,7 +218,7 @@ def test_a_delayed_nvfp4_layers_columns_read_apart_on_a_row_split_mesh_are_its_c
             return column_product(module, rows, ON_BLOCKS)
         return layer.apply(variables, rows, method=read)
 
-    with (jax.sharding.use_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
           boxed({("params", "kernel"): axes}), run_precision(numerics), projection_role("mixer")):
         got = np.asarray(jax.jit(apart)(variables, placed), np.float32)
         whole = np.asarray(jax.jit(layer.apply)(variables, placed), np.float32)
