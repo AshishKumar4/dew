@@ -1792,6 +1792,31 @@ def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, v
             _READ_AT[(id(cache), dest)] = _modified(dest)
 
 
+def kept_entry(held: Mapping[str, _records.JSON], incoming: Mapping[str, _records.JSON]
+               ) -> Mapping[str, _records.JSON]:
+    """Of two entries a store of `_store_entries`' holds under one key, its own (`held`) and another store's
+    (`incoming`: a shared cache's bundle restored into it), the one it keeps: a certification verdict that
+    refuses a kernel (`Binary.refused`) over one that refuses none, whichever arrived first, as an enclosing
+    compile's refusal of a config certified alone is the launch's (row 15328); else the one held. A verdict
+    this checkout cannot rebuild refuses nothing it can read, and displaces none."""
+    return incoming if _refuses(incoming.get("verdict")) and not _refuses(held.get("verdict")) else held
+
+
+def _refuses(payload: _records.JSON) -> bool:
+    """Whether a stored verdict (`store_verdict`'s `encoded` kernels) refuses any of its kernels; False where
+    there is none or this checkout cannot rebuild it (`decoded`)."""
+    if payload is None:
+        return False
+    try:
+        verdict = decoded(payload)
+    except (Unreadable, RecursionError):
+        return False
+    if not isinstance(verdict, dict):
+        return False
+    return any(isinstance(kept, tuple) and len(kept) == 2 and isinstance(kept[1], assembled.Binary)
+               and kept[1].refused for kept in verdict.values())
+
+
 def stored_verdict(target: str, key: str) -> Rebuilt | None:
     """Certification's verdict of the launch `key` names, its kernels assembled for `target`
     (`report.certified`), an accepted config's or a refused one's, as stored (`_verdicts_path`) and rebuilt
