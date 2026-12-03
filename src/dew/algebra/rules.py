@@ -913,12 +913,16 @@ def _contracted() -> tuple[RuleFamily, ...]:
 
 def _identities() -> tuple[RuleFamily, ...]:
     """Exact identities within a window, not heads that open windows on their own."""
-    x, y = vars_("x y", Term)
+    x, y, one = vars_("x y one", Term)
     params, wide, narrow = vars_("params wide narrow", i64)
     return (RuleFamily("addition's commutativity", (birewrite(x.binary("add", y, params)).to(
         y.binary("add", x, params)),), (lambda x, y, a: x + y, lambda x, y, a: y + x, _ROWS)),
             RuleFamily("multiplication's commutativity", (birewrite(x.binary("mul", y, params)).to(
                 y.binary("mul", x, params)),), (lambda x, y, a: x * y, lambda x, y, a: y * x, _ROWS)),
+            RuleFamily("a product by one", (rule(
+                eq(y).to(x.binary("mul", one, params)), unit(one), plain(params),
+                eq(shape(y)).to(shape(x))).then(union(y).with_(x)),),
+                (lambda x, y, a: x * 1.0, lambda x, y, a: x, _ROWS)),
             RuleFamily("two float32 negations", (rule(
                 eq(y).to(x.unary("neg", params).unary("neg", params)),
                 eq(dtype(x)).to(String("float32"))).then(union(y).with_(x)),),

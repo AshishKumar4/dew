@@ -605,7 +605,10 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
     if (signature := _generated.dtypes_of(operands)) in signatures:
         raise ValueError(f"{qualified}: a second case of the dtype signature {signature}")
     signatures.add(signature)
-    whole = tangents.derived_function(form.meaning, primals, values=True)
+    # An elementwise tangent's coefficients formed whole before its directions multiply them
+    # (`tangents.derivative`'s `coefficients`).
+    whole = tangents.derived_function(form.meaning, primals, values=True,
+                                      coefficients=form.layout == "elementwise")
     count = len(jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
     function = tangents.sliced(whole, count)
     truth = tangents.true_tangent(form.meaning, len(primals), form.truth)
