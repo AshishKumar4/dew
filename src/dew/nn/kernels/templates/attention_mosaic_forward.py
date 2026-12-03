@@ -39,6 +39,7 @@ from dew.nn.kernels.templates import (
     across,
     after_walk,
     attention_algebra as algebra,
+    attention_mosaic_deferred as deferred,
     handoffs,
     mosaic,
     operands,
@@ -243,10 +244,10 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
     if not family.issues_ahead or parts > 1 or coded or stages < mosaic.ahead_stages(declared(ahead=True)):
         return False
     if not scopes_products(family):
-        # A register family's second logits are registers (`WgmmaIssuer.ahead_scoped`, FlashAttention 3's
-        # intra-warpgroup overlap), its register statement holding them (`forward_registers`' `ahead`): a
-        # pin's alone (`Tiles.ahead`) until an H100's native timing makes it the default (M-NA-86).
-        return tiles.ahead is True
+        # A register family defers its weighted values a step instead (`_Program.deferred`, FlashAttention 3's
+        # intra-warpgroup overlap: its PV under the next softmax), a plain inference walk's: a pin's alone
+        # (`Tiles.ahead`) until an H100's native timing makes it the default (M-NA-86).
+        return tiles.ahead is True and not (training or scaled)
     columns = family.product_columns(forward_products(family, tiles, value_width, dtype, peaks=peaks,
                                                       ahead=True, scaled=scaled, training=training,
                                                       tmem_columns=tmem_columns))
@@ -262,20 +263,18 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     scopes after its walks (`after_walks`): its consumers' query stages and their rows' status; each one's
     output stage where the value is not as wide as the query and as narrow, `out_dtype`, the query's by
     default (the output stores through the query's stage where it is), a training forward's its split sums'
-    fp32 (`_Residuals`), after the walks where the family scopes them apart (`stages_after_walks`); a
-    training forward's or a peak walk's
-    anchor keys' stage; the query loads' barriers and
-    the consumers' turns' barrier; and its key and value streams in `stages` slots (`Family.streams`), a
-    peak walk's keys alone, a paged call's tile of several pages of `page` keys loaded as `paged_reads` reads
-    it (`interpret`ed, a gathered tile a copy a row of each of its swizzled tiles' columns, `Ring.parts`:
-    the model prices the compiled launch's gather, `MosaicForward.staged_bytes` asking no interpretation); the
-    query's stage at its swizzle (`query_swizzle`); a certify form's fp32 stage of a step's sums last
-    (`certified_walk`). An fp32 call's `parts` (`MosaicForward.parts`) stage each tile's parts one above the
-    other, the query's and each slot's rows `parts` times theirs, a part a copy of its own, its query loads a
-    barrier each. The score hook's parameters (`params`, each its `Kind` and dtype) that ride the keys'
-    stream take one each (`score_streams`: a tile's every consumer's rows of a key tile, a key vector's
-    tile), staged plain, a step's block one copy, read where the keys' pages are not (no table gathers
-    them)."""
+    fp32 (`_Residuals`), after the walks where the family scopes them apart (`stages_after_walks`); a training
+    forward's or a peak walk's anchor keys' stage; the query loads' barriers and the consumers' turns'
+    barrier; and its key and value streams in `stages` slots (`Family.streams`), a peak walk's keys alone, a
+    paged call's tile of several pages of `page` keys loaded as `paged_reads` reads it (`interpret`ed, a
+    gathered tile a copy a row of each of its swizzled tiles' columns, `Ring.parts`: the model prices the
+    compiled launch's gather, `MosaicForward.staged_bytes` asking no interpretation); the query's stage at its
+    swizzle (`query_swizzle`); a certify form's fp32 stage of a step's sums last (`certified_walk`). An fp32
+    call's `parts` (`MosaicForward.parts`) stage each tile's parts one above the other, the query's and each
+    slot's rows `parts` times theirs, a part a copy of its own, its query loads a barrier each. The score
+    hook's parameters (`params`, each its `Kind` and dtype) that ride the keys' stream take one each
+    (`score_streams`: a tile's every consumer's rows of a key tile, a key vector's tile), staged plain, a
+    step's block one copy, read where the keys' pages are not (no table gathers them)."""
     consumers, block_q, block_k = tiles.consumers, tiles.block_q, tiles.block_k
     scoped = [family.staged_memory((consumers, parts * block_q, width), dtype, query_swizzle(family)),
               *family.vector_stage((consumers, block_q), jnp.float32)]
@@ -522,10 +521,9 @@ class _InferenceWalk(NamedTuple):
 def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, at: Tiles, at_spans,
                     flags: "_Flags | None", in_place: dict, *, stated: bool, into: tuple | None
                     ) -> "tuple[tuple, jax.Array, None] | tuple[tuple, None, _Flags]":
-    """An inference walk's launch, or a masked rewalk, at tiles `at` in `form` (`_inference_walk`'s
-    `launch`): a launch a block of the value columns where its tiles walk a block (`Tiles.columns`), the
-    blocks' outputs side by side, their rows' statistics alike; an output hook of a row's whole output in
-    XLA past them."""
+    """An inference walk's launch, or a masked rewalk, at tiles `at` in `form` (`_inference_walk`'s `launch`):
+    a launch a block of the value columns where its tiles walk a block (`Tiles.columns`), the blocks' outputs
+    side by side, their rows' statistics alike; an output hook of a row's whole output in XLA past them."""
     family, spec, hooks, hooked, k, v = walk.family, walk.spec, walk.hooks, walk.hooked, walk.k, walk.v
     interpret, rows, out_dtype, splits = walk.interpret, walk.rows, walk.out_dtype, walk.splits
     paged, sources, parts = walk.paged, walk.sources, walk.parts
@@ -755,19 +753,18 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
               scale: float, natural: bool, tiles: Tiles, family: mosaic.Family,
               table: jax.Array | None = None, subtracted: bool = False,
               scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = True):
-    """The mainloop's operands: queries padded to whole consumer groups, keys and values to whole key
-    tiles of the forward and its rewalk (`Tiles.query_multiple` and `key_multiple`). Padding the keys to
-    the query multiple copied 8192 keys and values just for a 192-row query group. Head widths fill
-    whole swizzled rows (`_columns`). Its `algebra.Forward` (a `scaled` walk's rows' sums scaled where its
-    values can carry them past fp32's largest, `algebra.SCALED_WALK`; every form's fold under its logits'
-    reach, `algebra.walked_launches`) and the arrays its programs read
-    beside the operands (`_Spans`, `_Hooked`), and the power of two its plain launch took into its scale (1
-    where none, `_rewalked`). A call it takes none of is refused (`refused`, which the op's eligibility reads
-    too). A `subtracted` fold's logits are a difference of raw products scaled after it is taken
-    (`algebra.Forward.subtracted`): no fold's reach, so no natural rewalk (a decode step's, whose walk the
-    memory bounds, row 1955). A quantized call's keys' and values' `scales` (`attention_decode.attend`'s)
-    padded to the call's key tiles, its values' headroom its query's dtype's, the dtype it converts them to
-    (`_Codes`)."""
+    """The mainloop's operands: queries padded to whole consumer groups, keys and values to whole key tiles of
+    the forward and its rewalk (`Tiles.query_multiple` and `key_multiple`). Padding the keys to the query
+    multiple copied 8192 keys and values just for a 192-row query group. Head widths fill whole swizzled rows
+    (`_columns`). Its `algebra.Forward` (a `scaled` walk's rows' sums scaled where its values can carry them
+    past fp32's largest, `algebra.SCALED_WALK`; every form's fold under its logits' reach,
+    `algebra.walked_launches`) and the arrays its programs read beside the operands (`_Spans`, `_Hooked`), and
+    the power of two its plain launch took into its scale (1 where none, `_rewalked`). A call it takes none of
+    is refused (`refused`, which the op's eligibility reads too). A `subtracted` fold's logits are a
+    difference of raw products scaled after it is taken (`algebra.Forward.subtracted`): no fold's reach, so no
+    natural rewalk (a decode step's, whose walk the memory bounds, row 1955). A quantized call's keys' and
+    values' `scales` (`attention_decode.attend`'s) padded to the call's key tiles, its values' headroom its
+    query's dtype's, the dtype it converts them to (`_Codes`)."""
     if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=False, family=family):
         raise NotImplementedError(reason)
     # The query's power of two before its products (`prescale`). A folding call every row of which sees a
@@ -1091,7 +1088,7 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
         # still running where its walk keeps them past the step (`_runs_past`: FlashAttention 3's PV under
         # the next logits and softmax), its values' slot given back a step late (`RingFamily._walked`).
         s = family.scored(next(product for product in program.products if product.ahead), q, index, slots,
-                          shape, pending=0 if training else _runs_past(program))
+                          shape, pending=0)
         if turn is not None:
             # Its turn once the next logits are issued, as a fresh product's (`product_with`): the partner's
             # softmax under this one's products, FlashAttention 3's both overlaps together.
@@ -1335,9 +1332,9 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
 
     # The values' tiles as the products read them: a quantized call's in the query's dtype (`_Codes`), an
     # fp32 call's its parts (`_Program.parted`).
-    values = functools.partial(_value_tile, program, (tiles.block_k, value_width),
-                               q_smem.dtype if codes is not None else _stream_dtype(
-                                   views["values" if "values" in views else "keys"]), turn)
+    value_dtype = q_smem.dtype if codes is not None else _stream_dtype(
+        views["values" if "values" in views else "keys"])
+    values = functools.partial(_value_tile, program, (tiles.block_k, value_width), value_dtype, turn)
     dot = functools.partial(_dot, family, interpret)
 
     def walk(spec: algebra.Forward, turns) -> tuple:
@@ -1352,7 +1349,14 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                            first_at=(first_at if family.in_flight and family.retires_register_products
                                      else None), masked=masked)
 
+        # FlashAttention 3's walk: each step's weighted values issued under the next step's logits and softmax
+        # (`deferred.step`), the plain inference walk's alone.
+        deferring = program.deferred and certified is None and unit is None
+
         def step(index, slots, carry, accumulators, *, masked: bool | None = None):
+            if deferring:
+                return deferred.step(program, spec, functools.partial(scored, masked=masked), q, index,
+                                      slots, carry, accumulators, dot=dot, interpret=interpret)
             k_first, coords, logits, products = scored(index, slots, masked=masked)
             converted = None if codes is None else codes.values(slots["values"], k_first)
             tile = values(slots, converted)
@@ -1374,9 +1378,13 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
 
         def inference(walk):
             # An inference walk through `walk(step, start, shapes, initial=)` (`_walk_of`): its sums the
-            # accumulator's, and a bounding walk's bound (`_bound_unit`) beside its rows, its second result.
-            rows = (*algebra.exported(start)[1:], *(() if unit is None else (jnp.zeros_like(start.total),)))
-            rows, (acc,) = walk(step, rows, ((tiles.block_q, value_width),), initial=(start.acc,))
+            # accumulator's, and a bounding walk's bound (`_bound_unit`) beside its rows, its second result;
+            # a deferring walk's step before's weights beside them, its last step's products its drain's.
+            rows = (*algebra.exported(start)[1:], *(() if unit is None else (jnp.zeros_like(start.total),)),
+                    *((family.full((tiles.block_q, tiles.block_k), 0.0, value_dtype),) if deferring else ()))
+            rows, (acc,) = walk(step, rows, ((tiles.block_q, value_width),), initial=(start.acc,),
+                                drain=functools.partial(deferred.drained, family) if deferring else None)
+            rows = rows[:-1] if deferring else rows
             held = rows if unit is None else rows[:-1]
             return algebra.imported((acc, *held)), None if unit is None else rows[-1]
 
@@ -1385,8 +1393,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                 run = whole_run if (segmented and not program.ahead and certified is None) else None
                 ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
                 return inference(_walk_of(family, streams, lo, hi, counted, interpret=interpret,
-                                          products=program.products, ahead=ahead,
-                                          in_flight=_runs_past(program),
+                                          products=declared(ahead=False) if deferring else program.products,
+                                          ahead=ahead,
                                           segment=lambda step, lo, hi: program.segmented(step, run, lo, hi)))
             assert anchors is not None
             known = algebra.Argmax(family.rows_of(anchors[0].at[state_rows]),
@@ -1532,9 +1540,8 @@ def _written_views(family: mosaic.Family, block: _Block, written: tuple, stages:
 
 
 def _kept_of(program: _Program, kept, *, rows: tuple) -> jax.Array:
-    """A consumer's rows a launch into the plain launch's outputs writes (`_Read.kept` at its batch row,
-    head and queries from `first`, set in any of the row's slices, `_sliced_any`), in the family's row
-    layout."""
+    """A consumer's rows a launch into the plain launch's outputs writes (`_Read.kept` at its batch row, head
+    and queries from `first`, set in any of the row's slices, `_sliced_any`), in the family's row layout."""
     return _sliced_any(program, kept, rows)
 
 
@@ -1712,26 +1719,21 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                   smem=residuals.keys_smem)
 
 
-def _runs_past(program: _Program) -> int:
-    """The steps an inference walk issuing its logits ahead keeps its weighted values' products running past
-    (`Family.in_flight` on a register family: FlashAttention 3's `warpgroup_wait<1>`); none otherwise."""
-    return program.family.in_flight if program.ahead and not scopes_products(program.family) else 0
-
-
 def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool,
              products: Sequence[mosaic.Product] = (), segment: Callable | None = None,
-             ahead: tuple[int, int] | None = None, in_flight: int = 0) -> Callable:
+             ahead: tuple[int, int] | None = None) -> Callable:
     """A consumer's walk of its key tiles `lo` to `hi` over its program's `streams` from the program's
     `counted`-th step (`Family.walk`, which places its declared `products`), as `walk(step, start, shapes,
     initial=)` takes it. Where `segment` is given (`_Program.segmented`), delegates masked/unmasked segment
     construction to it (row 10790). A walk issuing its logits `ahead` (their tile's shape) runs within its
-    issuer's accumulators of them (`Issuer.ahead_scoped`: a register family's two, FlashAttention 3's)."""
-    def walk(step, start, shapes, initial=None):
+    issuer's accumulators of them (`Issuer.ahead_scoped`). A walk `drain`ing its values' products defers
+    each step's to the next (`Family.walk`'s `deferred`, `deferred.step`)."""
+    def walk(step, start, shapes, initial=None, drain=None):
         segments = ((step, lo, hi),) if segment is None else segment(step, lo, hi)
 
         def walked():
-            return family.walk(streams, segments, start, shapes, interpret, first=counted,
-                               initial=initial, products=products, in_flight=in_flight)
+            return family.walk(streams, segments, start, shapes, interpret, first=counted, initial=initial,
+                               products=products, deferred=("values",) if drain else (), drain=drain)
 
         return walked() if ahead is None else family.ahead_scoped(ahead, walked)
 
@@ -2183,7 +2185,8 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                     kinds=kinds)
         # The rings opened once, before the roles' split (a gathered ring's barriers set once).
         streams = _opened(program, streams, located, read.spans, queries=queries)
-        turns = not program.ahead if tiles.turns is None else tiles.turns
+        # A walk deferring its weighted values issues them under its own logits (`deferred.step`), no turn.
+        turns = not (program.ahead or program.deferred) and tiles.turns is not False
         turn = functools.partial(family.turn, refs.schedule, consumers if turns else 1)
 
         placed = functools.partial(_placed, program, located, read.spans, queries=queries)
