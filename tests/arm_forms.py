@@ -399,8 +399,9 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     `_written_twin`), a `without_ynn`
     program from its own function; else with them, as Dew's arm is."""
     run = unrewritten if reference and not _declared(fn) else _as_is
-    # One program for each reference identity, however many labels built it (`shared`).
-    fn = shared(fn) if reference else fn
+    # One program for each arm's identity, Dew's and every reference's alike, however many labels, cases or
+    # fixtures built it again (`shared`): a task compiles a program once (the owner, 2026-12-03).
+    fn = shared(fn)
     if isinstance(fn, _RunToRun):
         return _RunToRun(_compiled(fn.fn, compile, pairing, reference=reference, written=written), fn.why)
     own = own_options(fn) if written else None
