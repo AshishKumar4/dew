@@ -1997,6 +1997,33 @@ def test_a_rung_key_states_a_raw_optimizers_functions_by_what_they_read():
     assert key(optax.sgd(1e-2)) == key(optax.sgd(1e-2)) != key(optax.sgd(2e-2))
 
 
+def shifted_once(batch):
+    """A device step of a user's (`dew.data.pipeline.DeviceStep`'s contract): each token one place on in the
+    vocabulary, inside the compiled step."""
+    return {**batch, "text": (batch["text"] + 1) % 64}
+
+
+def shifted_twice(batch):
+    """`shifted_once`, two places on."""
+    return {**batch, "text": (batch["text"] + 2) % 64}
+
+
+def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_records(monkeypatch, tmp_path):
+    """A rung record states the device steps its step runs over its batch first (the phase's,
+    `PhasePasses.device`): two fits reading one raw batch shape under two device steps keep a record each,
+    and a third under the first's steps reads its record (row 15197: the compiler's lookup named no device
+    step, so either started at the rung the other recorded)."""
+    from affine_run import Replaying
+
+    from dew.data.dataset import Loader
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
+    for step in (shifted_once, shifted_twice, shifted_once):
+        lm().fit(Loader(lambda partition: rows, None, None, ROWS, device=(step,)), steps=1)
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+
 def test_a_rung_key_holds_a_flag_given_twice_by_its_order(monkeypatch):
     """A flag given twice is read by its last value, so a rung record's key states the flags in their order:
     two orders of one flag's two values compute apart and key apart (row 10797: sorted, they were one key),

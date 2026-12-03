@@ -27,7 +27,7 @@ import jax
 from jax.sharding import Mesh
 
 from dew import _cache
-from dew._code import provenance_code, reached, stated_class
+from dew._code import Unscoped, reached, scoped_code, stated_class
 from dew._devices import device_memory
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
@@ -59,13 +59,15 @@ RECORD_VERSION = 4
 
 def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
              mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
-             settings: StepSettings) -> dict[str, JSON] | None:
+             settings: StepSettings, device: Sequence[object] = ()) -> dict[str, JSON] | None:
     """What a recorded rung was decided for, read before the step traces: the
     configuration of the `modules` its programs run at the rung it starts from
-    (`Objective.program_key`) and a custom `step`, as an identity states them
+    (`Objective.program_key`), the `device` steps it runs over its batch first (its phase's,
+    `PhasePasses.device`) and a custom `step`, as an identity states them
     (`dew._stated.stated`), the code that builds them (`_code`): the step's compiler, and the code what the
-    run's `settings` hold (its objective and optimizer among them) and those modules run, each with every
-    module of Dew's it can import, the step's `arguments` (their tree's
+    run's `settings` hold (its objective and optimizer among them), those modules and device steps run, each
+    with every module of Dew's it can import (row 15197: two phases of one raw batch shape under two device
+    steps were one record, each starting at the other's rung), the step's `arguments` (their tree's
     structure and each leaf's abstract value and placement, stated alike), the `splits` its plan chooses
     among (one where the run pins it), the mesh and its devices' kind and allocator limit, the kernels their
     generation runs (`gpu_target`), what a model reads from context as it traces
@@ -81,7 +83,7 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
                   "trace key")
         return None
     try:
-        traced = stated([list(modules), step, structure,
+        traced = stated([list(modules), list(device), step, structure,
                          [[jax.typeof(leaf), leaf.sharding if isinstance(leaf, jax.Array) else None]
                           for leaf in leaves], trace_context(), configured],
                         "the step a rung record names")
@@ -102,7 +104,7 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
     target = (repr(gpu_target()) if jax.default_backend() == 'gpu' or assumption() is not None
               else jax.default_backend())
     try:
-        code = _code(settings, modules, step)
+        code = _code(settings, [*modules, *device], step)
     except Unestablished as unstated:
         _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
         return None
@@ -136,15 +138,16 @@ def _configured(settings: StepSettings) -> Mapping[str, object] | None:
 
 
 def _code(settings: StepSettings, modules: Sequence[object], step: Callable[..., StepFn] | None) -> list[str]:
-    """The digests of the code that builds a step (`provenance_code`): the step's compiler and the modules of
+    """The digests of the code that builds a step (`scoped_code`): the step's compiler and the modules of
     Dew's whose code what its `settings` hold (its objective, every base of its class among them, a model-free
     objective's loss its base's, and what its optimizer was made from), its program's `modules` and a custom
-    `step` can run (`dew._code.reached`: a function's own module and what its closure holds, a bound
-    method's receiver, a wrapper's function), each with every module of Dew's it imports; an objective's class
-    of a user's own beside them, its code as an identity states it (`stated`). A callable whose code none of
-    these reads (`reached`'s second), or an optimizer factory an import path names outside Optax that is not
-    Dew's (`dew.optim.Optax`: the registry's, which no identity states), raise Unestablished, and the
-    step keeps no record (`rung_key`): its key is never every file of Dew's. A run keying a rung on them all
+    `step` can run (`dew._code.reached`: a function's own module and what its closure holds, a bound method's
+    receiver, a wrapper's function), each with every module of Dew's it imports; an objective's class of a
+    user's own beside them, its code as an identity states it (`stated`). A callable whose code none of these
+    reads (`reached`'s second), an optimizer factory an import path names outside Optax that is not Dew's
+    (`dew.optim.Optax`: the registry's, which no identity states), or code no closure of its modules bounds
+    (`dew._code.Unscoped`: an unreviewed import by a computed name), raise Unestablished, and the step keeps
+    no record (`rung_key`): its key is never every file of Dew's (row 15198). A run keying a rung on them all
     read all 867 and made every test that trains depend on every file: a byte tokenizer's bound `decode`, a
     lambda of `dew.batch.under` and a flax `FrozenDict` of layer kinds each sent a run there (train 1598:
     1,823 rows ran again for one kernel's edit; at 794 files, 22% of the suite's rows)."""
@@ -167,12 +170,16 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
         raise Unestablished(f"the step runs {unread[0]!r}, whose code nothing it holds reads")
     held = [] if stated_class(type(objective)) else [
         json.dumps(stated(type(objective), "the objective's class"), sort_keys=True)]
-    return [*provenance_code("dew.training.compiler", modules_run), *held]
+    try:
+        return [*scoped_code("dew.training.compiler", modules_run), *held]
+    except Unscoped as unscoped:
+        raise Unestablished(str(unscoped)) from None
 
 
 def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                   mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
-                  settings: StepSettings) -> tuple[Path | None, dict[str, JSON], JSON]:
+                  settings: StepSettings, device: Sequence[object] = ()
+                  ) -> tuple[Path | None, dict[str, JSON], JSON]:
     """Where the rung of the step over `arguments` on `mesh` is recorded, its key
     (`rung_key`), and the rung the record holds (None if there is none). A
     process of a pool keeps no record: its processes agree on the rung; nor does a step its key states
@@ -183,7 +190,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
     directory = rung_records()
     if directory is None or jax.process_count() > 1:
         return None, {}, None
-    key = rung_key(modules, arguments, splits, mesh, step, remat, settings=settings)
+    key = rung_key(modules, arguments, splits, mesh, step, remat, settings=settings, device=device)
     if key is None:
         return None, {}, None
     path = directory / f"{hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()}.json"
