@@ -1027,6 +1027,31 @@ def on_host() -> Iterator[None]:
             yield
 
 
+def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[Callable[[], jax.Array]]
+                  ) -> list:
+    """`jaxpr` evaluated as `jax.core.eval_jaxpr` evaluates it on its leading inputs `given`, each further
+    input made by its `loads` entry where an equation first reads it: a kernel's program that holds a
+    parameter from its first use, not from the program's start (an attention prologue's rotation angles,
+    loaded after its norm, `attention_mosaic_forward._prologued`)."""
+    values = dict(zip(jaxpr.constvars, consts, strict=True)) | dict(zip(jaxpr.invars, given, strict=False))
+    pending = dict(zip(jaxpr.invars[len(given):], loads, strict=True))
+
+    def read(atom):
+        if isinstance(atom, jcore.Literal):
+            return atom.val
+        if atom in pending:
+            values[atom] = pending.pop(atom)()
+        return values[atom]
+
+    for equation in jaxpr.eqns:
+        operands = [read(atom) for atom in equation.invars]
+        with equation.ctx.manager:
+            made = equation.primitive.bind(*operands, **equation.primitive.get_bind_params(equation.params))
+        outputs = made if equation.primitive.multiple_results else [made]
+        values.update(zip(equation.outvars, outputs, strict=True))
+    return [read(atom) for atom in jaxpr.outvars]
+
+
 def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> list:
     """`jaxpr`, traced at the `logical` shape, evaluated on `args` of the `tile` shape as
     `jax.core.eval_jaxpr` evaluates it: each equation bound by its primitive (`get_bind_params`), a shape

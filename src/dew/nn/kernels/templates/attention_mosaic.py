@@ -381,6 +381,9 @@ class MosaicForward(_Mainloop[Tiles]):
     (`_forward_call`)."""
     query_kinds: tuple[Kind, ...] = ()
     query_dtypes: tuple[str, ...] = ()
+    query_widths: tuple[int, ...] = ()
+    """Each query prologue parameter's columns as a launch loads it (`padded_side`): a rotation's angles at
+    their own, a width's at the query's."""
     query_width: int = TRACED_TILE
     query_dtype: str = "float32"
     out_dtype: str | None = None
@@ -823,7 +826,7 @@ class MosaicForward(_Mainloop[Tiles]):
         identity = report._identity(self, ba, target)
         hookless = dataclasses.replace(
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
-            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=())
+            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=())
 
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
 
@@ -1319,8 +1322,8 @@ class MosaicForward(_Mainloop[Tiles]):
                                 dropped=drop is not None,
                                 weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
                                 scaled_products=scaled_drop(computed, drop, initial),
-                                prologue=(None if self.query_mod is None
-                                          else (self.query_mod, self.query_kinds, self.query_dtypes)),
+                                prologue=(None if self.query_mod is None else (
+                                    self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths)),
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
                                 out_dtype=self.out_dtype,
                                 has_output_mod=self.output_mod is not None,
@@ -1585,6 +1588,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                        query_mod=hooks.query.fn,
                        query_kinds=kinds_of(hooks.query.sides),
                        query_dtypes=tuple(jnp.dtype(param.value.dtype).name for param in hooks.query.sides),
+                       query_widths=tuple(head_width(param.value.shape[-1]) for param in hooks.query.sides),
                        query_width=query.shape[3], query_dtype=jnp.dtype(query.dtype).name)
     args = (query, key, value, spans.start, spans.end, spans.query_ids, spans.key_ids,
             tuple(param.value for param in hooks.score.sides),
@@ -1604,14 +1608,17 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
     query (`MosaicForward.query_mod`) at the config it derives without it: a neighbour joins a kernel that
     still holds its residency (kernel-templates.md's hooks), never one whose prologue's registers
     (`ForwardRegisters.prologue`) cost it a consumer or a tile its walk would run (Qwen3's QK-norm and RoPE
-    at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits)."""
+    at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits), each config as the
+    launch takes it (`taken`: where a device certifies launches, the assembler's; a prologue computing its
+    angles' sines in the kernel priced within the budget and spilled every config)."""
     target = generation.gpu_target()
 
     def holds(op: MosaicForward) -> bool:
-        plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=())
-        held = op.fits(op.bind(*args, residuals=residuals, interpret=False), target)
+        plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=(), query_widths=())
+        bound = op.bind(*args, residuals=residuals, interpret=False)
+        held = op.fits(bound, target)
         alone = plain.fits(plain.bind(*args[:-1], (), residuals=residuals, interpret=False), target)
-        return bool(held) and held == alone
+        return bool(held) and held == alone and op.taken(bound) is not None
 
     # Its scaled op's too where the call may launch it (`MosaicForward._fwd`): the prologue is the call's,
     # either branch's.
