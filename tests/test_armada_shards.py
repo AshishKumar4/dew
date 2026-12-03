@@ -320,8 +320,11 @@ def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_s
     took 190 s each and the rest 60 s, past two targets of 120 s with a 10 s setup, draws each heavy place in
     a task alone and three light ones a task, where a cut at the spans' median rate held every task to three
     places, the heavy ones' a 580 s task (row 8611: the mark capped at two a task by hand)."""
+    # The heavy places measured alone, the light ones three a task (a cut measured by no task of two units or
+    # more is cut at the declared, `Cost.told`).
     timings = {"site.setup": 10.0, "site.unit": 60.0,
-               **{f"site.unit-{unit}-{unit + 1}": 190.0 for unit in range(3)}}
+               **{f"site.unit-{unit}-{unit + 1}": 190.0 for unit in range(3)},
+               **{f"site.unit-{start}-{start + 3}": 60.0 for start in range(3, 18, 3)}}
     cost = ci.costs.recorded("site", timings, weighed=False)
     mark = ci.costs.Mark(units=18, per_task=6, line=1, timed=18)
     spans = ci.costs.cut_draws(mark, {False: cost, True: None}, 120.0)
@@ -339,6 +342,50 @@ def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_s
     # A weighed check's spans are its own: the unweighted check's rates are no weighed unit's.
     weighed = ci.costs.recorded("site", {**timings, "site.weighed_unit": 30.0}, weighed=True)
     assert weighed is not None and weighed.spans == ()
+
+
+def test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_declares(ci):
+    """A site no task of two units or more measured keeps its declared cut (`Cost.told`): a task of one unit
+    has no later draw, so what its first draw paid once (traces, lowerings, a kernel's certification, past
+    JAX's own compile seconds) reads as its unit's, the plan cuts to one unit a task, and a cut of one never
+    measures a later draw again (train 1598: test_attention_mosaic's hook site, declared 8 seeds a task, ran
+    128 tasks of one, 8.8 of check 1's 38 task-hours; one seed a task took 493 s, eight 515 s). Once its
+    tasks of the declared cut measure a later draw, it is cut by that rate again, finer where it is heavy;
+    armada's measures of tasks of one unit each tell no rate either, and a cost recorded with no span of its
+    own is cut by its rate as it was."""
+    def drawn(task: tuple[int, int], before: float, draws: float, first: float, compiled: float) -> dict:
+        return {"task_start": task[0], "task_stop": task[1], "before": before, "draws": draws, "first": first,
+                "compiled": compiled, "weighing": 0.0}
+
+    def cut(cost) -> set[int]:
+        return {stop - start for start, stop in ci.costs.cut_draws(mark, {False: cost, True: None}, 120.0)}
+
+    mark = ci.costs.Mark(units=128, per_task=8, line=1, timed=128)
+    # The hook site's tasks of one seed, 493 s each: 27 s before its draws, a first draw of 466 s of which JAX
+    # reported 37 s of backend compiles.
+    alone = ci.costs.timed("site", [drawn((seed, seed + 1), 27.0, 466.0, 466.0, 37.0) for seed in range(128)],
+                           units=128)
+    assert cut(ci.costs.recorded("site", alone, weighed=False)) == {8}
+    # Its tasks of eight then, 515 s each: 3 s a later seed past the first, its setup alone past two targets.
+    eights = ci.costs.timed("site", [drawn((seed, seed + 8), 27.0, 488.0, 466.0, 37.0)
+                                     for seed in range(0, 128, 8)], units=128)
+    assert cut(ci.costs.recorded("site", eights, weighed=False)) == {8}
+    # A setup just within two targets: its tasks of eight are past them for their count alone, so they are
+    # cut by their rate, three a task, never to units alone, and three a task measured are cut so again.
+    edge = ci.costs.timed("site", [drawn((seed, seed + 8), 10.0, 244.0, 223.0, 37.0)
+                                   for seed in range(0, 128, 8)], units=128)
+    assert max(cut(ci.costs.recorded("site", edge, weighed=False))) == 3
+    threes = ci.costs.timed("site", [drawn((seed, min(seed + 3, 128)), 10.0, 229.0, 223.0, 37.0)
+                                     for seed in range(0, 128, 3)], units=128)
+    assert max(cut(ci.costs.recorded("site", threes, weighed=False))) == 3
+    # A site whose tasks of eight measured 57.5 s a seed past a 10 s setup is cut by that rate, finer than
+    # declared: four seeds a task within two targets.
+    heavy = ci.costs.timed("site", [drawn((seed, seed + 8), 10.0, 460.0, 40.0, 30.0)
+                                    for seed in range(0, 128, 8)], units=128)
+    assert cut(ci.costs.recorded("site", heavy, weighed=False)) == {4}
+    # Armada's measures of tasks of one unit each, and a cost recorded with no span of its own.
+    assert cut(ci.costs.fitted([(1, 493.0)] * 16)) == {8}
+    assert max(cut(ci.costs.recorded("site", {"site.setup": 10.0, "site.unit": 60.0}, weighed=False))) == 3
 
 
 def test_a_sites_cost_counts_what_its_map_tasks_paid_between_draws_and_their_weighed_draws_apart(ci):
