@@ -82,8 +82,10 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     Each query reads the keys its `spans` leave it, under the score hooks and initial state of `hooks`. The
     arithmetic is the template's (`templates/attention.py`'s `reference`), and the result is differentiable in
     the query, key and value and in the hooks' parameters and state. `scale` is a Python float, `D ** -0.5` by
-    default. An output hook (`Hooks.output`, a gate's) is applied to the call's output past its kernels, its
-    derivative JAX's through it into the attention's cotangent and its sides'.
+    default. An output hook (`Hooks.output`, a gate's) is applied past its kernels to the normalized output
+    kept in fp32 (`_Config.out_dtype`), which narrows to the query's dtype once after it, as the template's
+    contract takes it (`reference`); its derivative JAX's through it into the attention's cotangent and its
+    sides'.
 
     `natural` and `accurate` name its form, each where None the one the run's numerics name
     (`generation.numerics().forms`, `FORMS`; 'accurate' takes both), else the default's.
@@ -96,17 +98,18 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     """
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
-    if hooks.output.fn is not None:
-        out = attend(query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK), scale=scale,
-                     natural=natural, accurate=accurate, operand_dtypes=operand_dtypes, in_key=in_key)
-        return output_hooked_rows(out, hooks.output.fn, hooks.output.sides)
     narrowed = None
     if operand_dtypes is not None:
         key_dtype, value_dtype = operand_dtypes
         narrowed = (jnp.dtype(key_dtype).name, jnp.dtype(value_dtype).name)
+    output = hooks.output
+    wide = None if output.fn is None else jnp.promote_types(query.dtype, jnp.float32).name
     config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key,
-                     jax.config.jax_default_matmul_precision)
-    return _attend(config, query, key, value, spans, hooks)
+                     jax.config.jax_default_matmul_precision, wide)
+    out = _attend(config, query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK))
+    if output.fn is None:
+        return out
+    return output_hooked_rows(out, output.fn, output.sides).astype(query.dtype)
 
 
 def walked_logits(spec: "algebra.Forward", products: jax.Array, seen: jax.Array) -> jax.Array:
@@ -200,6 +203,9 @@ class _Config:
     """Whether the values are the keys' leading columns (`attention_mosaic.MosaicForward.in_key`): the
     Mosaic forward reads them from the key's slot; every other mainloop takes the value array as given."""
     precision: str | None = None
+    out_dtype: str | None = None
+    """The output's dtype where it stays wider than the query's: an output hook's input, the normalized output
+    in fp32 (`attend`), None where the call's output is its query's dtype."""
 
     def narrowed(self, query: jax.Array, key: jax.Array,
                  value: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -314,7 +320,8 @@ def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, h
 @tuning.one_call
 def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: bool):
-    """The forward on its mainloop (`_mainloop`): a training forward keeping its output for the backward's D
+    """The forward on its mainloop (`_mainloop`), its output in `config.out_dtype` where it names one (an
+    output hook's input, `attend`): a training forward keeping its output for the backward's D
     where the call takes that (`takes_output_residuals`), the Mosaic and the Pallas-Triton one alike,
     whichever mainloop runs the backward (the residuals are every mainloop's, `output_split`)."""
     form = {"scale": config.scale, "natural": config.natural}
@@ -334,14 +341,16 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         from dew.nn.kernels.templates import attention_mosaic
 
         return attention_mosaic.bind_forward(query, key, value, spans, hooks, residuals=kept,
-                                             in_key=config.in_key, **form)
+                                             in_key=config.in_key, out_dtype=config.out_dtype, **form)
 
     @functools.cache
     def decodes():
         from dew.nn.kernels.templates import attention_decode
 
-        return kept is Kept.NONE and attention_decode.serves(query, key, hooks, natural=config.natural,
-                                                             target=generation.gpu_target())
+        # A decode step's output is its query's dtype.
+        return (kept is Kept.NONE and config.out_dtype is None
+                and attention_decode.serves(query, key, hooks, natural=config.natural,
+                                            target=generation.gpu_target()))
 
     def mosaic():
         op, ba = binding()
@@ -365,9 +374,11 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     if mainloop == 'triton':
         from dew.nn.kernels.templates import attention_triton
 
-        return attention_triton.forward(query, key, value, spans, hooks, residuals=kept, **form)
+        return attention_triton.forward(query, key, value, spans, hooks, residuals=kept,
+                                        out_dtype=config.out_dtype, **form)
     portable, plain = _plain()
-    return portable.xla_mainloop(plain, query, key, value, spans, hooks, residuals=residuals, **form)
+    return portable.xla_mainloop(plain, query, key, value, spans, hooks, residuals=residuals,
+                                 out_dtype=config.out_dtype, **form)
 
 
 def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks) -> jax.Array:
@@ -463,7 +474,8 @@ def _route(config: _Config) -> Callable:
                 for p in hooks.score.sides)
             widened_hooks = dataclasses.replace(hooks, score=dataclasses.replace(hooks.score, sides=widened))
             rounded_to = None if config.operand_dtypes is None else config.operand_dtypes[1]
-            return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to)
+            return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to,
+                             out_dtype=config.out_dtype)
 
     return contracted("test_a_fused_attention_kernel_holds_every_order")(
         generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal,

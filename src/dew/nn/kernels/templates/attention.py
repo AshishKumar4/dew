@@ -1404,19 +1404,20 @@ def score_modded(products: jax.Array, hooks: Hooks) -> jax.Array:
 
 @overload
 def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, residuals: Literal[False] = False, rounded_to=None) -> jax.Array:
+              *, scale: float | None = None, residuals: Literal[False] = False, rounded_to=None,
+              out_dtype=None) -> jax.Array:
     ...
 
 
 @overload
 def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, residuals: Literal[True], rounded_to=None
+              *, scale: float | None = None, residuals: Literal[True], rounded_to=None, out_dtype=None
               ) -> tuple[jax.Array, jax.Array, jax.Array]:
     ...
 
 
 def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, residuals: bool = False, rounded_to=None):
+              *, scale: float | None = None, residuals: bool = False, rounded_to=None, out_dtype=None):
     """The template's arithmetic in XLA ops: `query` `[B, Q, H, D]` over `key` and `value` `[B, K, Hk, D]` and
     `[B, K, Hk, Dv]`, a query head reading the key head it shares with `H // Hk` others, the keys `spans`
     leaves it. As the kernels compute it: products of the inputs accumulated in fp32 (fp64 for fp64
@@ -1432,7 +1433,9 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     dtype, a query that sees no key and starts from no state holding 0 for both; a softmax resumed from them
     (`Initial`) starts such a query from `m = -inf`. No hooks where `hooks` is None. `rounded_to`, where
     given, is the dtype the probabilities round to in the values' stead: values a caller widened (its copies'
-    gradients summed wide) weighed as their own dtype's (`attention_products._widely`)."""
+    gradients summed wide) weighed as their own dtype's (`attention_products._widely`). `out_dtype`, where
+    given, is the dtype the output rounds to in the query's stead (a hook past the call takes the normalized
+    output, `attention_route.attend`)."""
     hooks = Hooks() if hooks is None else hooks
     rounded_to = value.dtype if rounded_to is None else jnp.dtype(rounded_to)
     walked_initial(hooks.initial)
@@ -1528,7 +1531,7 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     if massless is not None:
         total = jnp.where(massless, jnp.nan, total)
     out = output_hooked(normalized, hooks.output.fn, hooks.output.sides)
-    out = jnp.swapaxes(out.astype(query.dtype), 1, 2)
+    out = jnp.swapaxes(out.astype(query.dtype if out_dtype is None else out_dtype), 1, 2)
     return (out, safe, total) if residuals else out
 
 
