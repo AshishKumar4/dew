@@ -24,6 +24,8 @@ This page is generated from the maintainers' findings ledger as each change land
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
 - The recurrence suite's wall: every case within CI's group target. [14410, 14446]
 - A named grouped scaled GEMM (FP8 step-scaled, MX or packed Mosaic launch, generation.chosen(grouped_matmul='mosaic')) whose hook no fragment computes (a…. [15130]
+- Attention tests to the bible's §6 and §7 test rules. [15147]
+- Certification fidelity for Pallas-Triton launches. [15155]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
@@ -54,7 +56,7 @@ This page is generated from the maintainers' findings ledger as each change land
 ## Models and interop
 
 - Every recurrence transition and state family. [1300, 1448, 1450, 1451, 1452, 1454, 1457, 1459, 1460, 1646]
-- The suite's wall. [5478, 14449, 14506, 15123]
+- The suite's wall. [5478, 14449, 14506, 15123, 15148, 15162]
 - Every decoder scans: one stacked program from training to serving. [15084]
 - Dew's per-destination publication lock (dew._files._publishing, theme 63c) is keyed by the destination's name as given. [13744]
 - The remaining releases' media towers. [851, 879]
@@ -68,7 +70,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Time to first step: the compile path's re-derivations. [5556]
 - A single process driving two H100s (Mesh fsdp=2, CUDA 12, driver 570.148.08, NCCL_RUNTIME_CONNECT=0, Dew's default XLA_FLAGS) deadlocks at the first execution…. [12714]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
-- CI time: every test within 120 seconds. [15125]
+- CI time: every test within 120 seconds. [15125, 15163]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - A fact and a question for the step's owner. [6646]
 - Gradients held to an update placed after the backward are parameter-sized temporaries. [6698]

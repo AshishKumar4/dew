@@ -658,6 +658,29 @@ _UNCERTIFIED: dict[tuple, str] = {}
 product: why."""
 
 
+_JUDGED_ALIKE: contextvars.ContextVar[dict[tuple, tuple[dict, str | None]] | None] = _cache.untraced(
+    contextvars.ContextVar("judged_alike", default=None))
+"""Within `judged_alike`, each launch's compile alone (`certified`'s), by its key apart from its judge and the
+placement it lowered on (`_certifying_placement`)."""
+
+
+@contextlib.contextmanager
+def judged_alike() -> Iterator[None]:
+    """Within the block, a launch certified in turn under one judge (`judging`) and again under another, on
+    the same placement, is lowered and compiled alone once: each later judge watches no compile
+    (`Judge.compiling` over none, so it binds no dump) and remakes its own copy of that compile's kernels as
+    its build assembles them, as it remakes its own compile's (`Judge.__call__`), its verdict its own. A
+    launch certified aside (`capture`) compiles as ever. A gate judging a case under each CUDA build GPUs of
+    its generation run, one build after the other, lowers each launch once, where its second build lowered
+    and compiled every launch again: 15 to 20% of a GEMM gate cell's seconds (FS-KC-sm80-input-gradient,
+    17.5 of 97.5 s)."""
+    token = _JUDGED_ALIKE.set({})
+    try:
+        yield
+    finally:
+        _JUDGED_ALIKE.reset(token)
+
+
 _PULLED: contextvars.ContextVar = contextvars.ContextVar("certified_pulled", default=False)
 """Whether a launch traced here runs as reverse mode runs it (`pulled`)."""
 
@@ -1082,16 +1105,27 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
         aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         return ()
     def lowered_here() -> tuple[dict, str | None, bool]:
+        judged = _cache.KERNEL_JUDGED.value
+        # Another judge's compile of it on this placement (`judged_alike`), this one watching none and
+        # remaking its own copy as it keeps it.
+        alike = _JUDGED_ALIKE.get()
+        alike_key = (key[:-1], _certifying_placement(device))
+        if alike is not None and (compiled := alike.get(alike_key)) is not None:
+            with contextlib.nullcontext() if judged is None else judged[1].compiling():
+                pass
+            return dict(compiled[0]), compiled[1], False
         # Its verdict where its kernels' was stored however their Dew tree named it (`_lowered_verdict_key`),
         # stored by this tree's key too, so its next start reads it tracing nothing.
         lowered, modules, lowered_key = _lowered_launch(op, arguments, config, device, reverse)
         verdict = None if lowered_key is None else tuning.stored_verdict(target, lowered_key)
         if isinstance(verdict, dict):
             return verdict, lowered_key, True
-        judged = _cache.KERNEL_JUDGED.value
         # Compiled under its judge's watch (`Judge.compiling`), which reads what this compile alone prints.
         with contextlib.nullcontext() if judged is None else judged[1].compiling():
-            return _launch_binaries(lowered, modules), lowered_key, False
+            kernels = _launch_binaries(lowered, modules)
+        if alike is not None:
+            alike[alike_key] = (dict(kernels), lowered_key)
+        return kernels, lowered_key, False
 
     # Lowered once a process (`lowerings`): another's lowering under way read (a block's capture still queued
     # run here), else this one's, reserved here before any other thread asks.
@@ -1487,7 +1521,7 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tu
         if (asked := shared_asked(error)) is None:
             raise
         return {name: (module, _blocked(name, asked)) for name, module in modules.items()}
-    return {name: (modules[name], binary) for binary in binaries(compiled, spills=True)
+    return {name: (modules[name], binary.with_model(traced)) for binary in binaries(compiled, spills=True)
             if (name := launch_name(binary.kernel, binary.launch)) in modules}
 
 
@@ -2364,13 +2398,11 @@ def _recorded(found: list, *, stepped: bool) -> None:
     """Each of `found`'s misses recorded and logged, stepped down where `stepped` and its kernel a
     launch's."""
     for _, report, launch in found:
-        stated = None if report.launch is None else traced(report.launch)
-        model = None if stated is None else stated.kernels.get(report.kernel)
         miss = Miss(report.kernel, None if launch is None else launch.op,
                     None if launch is None else launch.config, report.registers, report.spills,
                     stepped and launch is not None, shared=report.blocked,
                     serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
-                    modelled=None if model is None else model.registers)
+                    modelled=report.with_model(traced).modelled)
         if _record(None, miss):
             _log.warning("kernel %s %s at %s registers against its model's %s (%s at %s); %s", miss.kernel,
                          miss.reason, miss.registers, miss.modelled, miss.op, miss.config,

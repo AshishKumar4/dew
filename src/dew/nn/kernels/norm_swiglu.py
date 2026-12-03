@@ -1300,7 +1300,8 @@ def _product(gate, up, dtype, interpret: bool):
 def _gradients(gate, up, dy):
     """SwiGLU's fp32 gradients of its gate and up, SiLU recomputed from the gate (`activation_and_slope`)."""
     activated, slope = activation_and_slope(gate, 'silu')
-    return dy * slope * up, dy * activated
+    # Pull through SiLU(gate) * up before SiLU itself: dy * slope may already overflow.
+    return (dy * up) * slope, dy * activated
 
 
 def _row_tile(width: int, block: int) -> tuple[int, int]:
