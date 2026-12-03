@@ -110,9 +110,10 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                         return carry, (fresh, summed)
 
                     def drain(slots, carry, accumulators):
+                        # No stream's slot of its own past the walk's last step: the last step's alone.
                         fresh, summed = accumulators
                         before = slots.previous(names[-1])
-                        return carry, (fresh, family.products(summed, slots[names[0]], before))
+                        return carry, (fresh, family.products(summed, before, before))
 
                     walk(stepped, None, (BLOCK, BLOCK), deferred=(names[-1],), drain=drain)
                     return

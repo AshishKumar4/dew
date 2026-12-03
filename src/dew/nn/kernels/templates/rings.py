@@ -761,9 +761,10 @@ class Slots:
         if name not in self._deferred:
             raise ValueError(f"{name} is not a stream the walk defers its products of")
         stages = min(ring.stages for ring in self._rings.values())
-        own = self[name]
         if self.preceded is True:
+            # A drain's: its own turn past the walk's last step, which no load fills.
             return self._rings[name].slot(self._turn.back(1, stages))
+        own = self[name]
         if self.preceded is False:
             return own
         before = self._turn.back(1, stages).slot
