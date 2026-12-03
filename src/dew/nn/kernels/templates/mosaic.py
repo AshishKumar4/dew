@@ -979,6 +979,11 @@ class Issuer[Accumulator](abc.ABC):
     (`persist`'s `prepared`: a kernel gradient's neighbouring groups' rows zeroed, in `rewriting`'s
     layouts), its consumers issuing no product a rewrite could precede."""
 
+    rewrite_producer: int | None = None
+    """The registers its producer warpgroup holds where it rewrites each step's slots behind its loads for
+    consumers that issue the products (`persist`'s `prepared`, `rings.loads_rewritten`): a launch so rewriting
+    lowers its producer no further (`roles`' floor); None where its producer rewrites none."""
+
     @property
     def rewriting(self) -> "Issuer":
         """The issuer whose layouts a rewrite of a step's slots reads their tiles in: its own."""
