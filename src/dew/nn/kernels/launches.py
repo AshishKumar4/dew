@@ -202,12 +202,16 @@ def _traced(body: Callable, interpret) -> Callable:
 
 
 def _held(launch: Callable, name: str) -> Callable:
-    """`launch`, each call raising unless it runs per shard (`per_shard`), the refusal naming it `name`."""
+    """`launch`, each call raising unless it runs per shard (`per_shard`), the refusal naming it `name`, and
+    staged whatever compile-time evaluation encloses it, as its body is (`tracing_body`): a launch run
+    eagerly there is lowered with its body traced again (Pallas's interpreter re-traces it), which eager
+    folding binds as `tracing_body` would not (row 15220)."""
 
     @functools.wraps(launch)
     def launched(*operands, **options):
         per_shard(name)
-        return launch(*operands, **options)
+        with jax_config.eager_constant_folding(new_val=False):
+            return launch(*operands, **options)
 
     return launched
 
