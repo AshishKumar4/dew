@@ -772,7 +772,7 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.mlp import GatedMLP
-    from dew.nn.residuals import recomputing
+    from dew.nn.residuals import Residual, recomputing
     from tools.timing_cases import DENSE, TOKENS
 
     hidden, depth = DENSE["qwen3.5-4b down"]
@@ -811,22 +811,24 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
                     dense = kernel_launches(lowered_for(ordinary, (params, x, x), target))
                 assert sum(n for c, n in dense if c.kind == "mosaic_gpu") == 1, dense
                 assert any(c.name and "swiglu_backward" in c.name for c, _ in dense), dense
-            # A clamped activation uses both wide and down Mosaic products. A checkpoint outside the
-            # layer's choice must not retrace either forward launch against the standalone XLA rule.
+            # A clamped activation uses both wide and down Mosaic products, on the ordinary rung and on
+            # one retaining the gated product. A checkpoint outside the layer's choice must not retrace
+            # either forward launch against the standalone XLA rule.
             clamped = layer.clone(swiglu_limit=7.0)
+            for saved in ((), (Residual.GATED_PRODUCT,)):
+                def remat_train(params, rows, dy, saved=saved):
+                    def block(p, x):
+                        with recomputing((), retained=saved):
+                            return clamped.apply(p, x)
 
-            def remat_train(params, rows, dy):
-                def block(p, x):
-                    with recomputing(()):
-                        return clamped.apply(p, x)
+                    y, pull = jax.vjp(jax.checkpoint(block), params, rows)
+                    return y, pull(dy)
 
-                y, pull = jax.vjp(jax.checkpoint(block), params, rows)
-                return y, pull(dy)
-
-            remat_calls = kernel_launches(lowered_for(remat_train, (params, x, x), target))
-            for width, outputs in ((depth, 2 * hidden), (hidden, depth)):
-                assert any(c.kind == "mosaic_gpu" and (TOKENS, width) in c.operands
-                           and (1, width, outputs) in c.operands for c, _ in remat_calls), remat_calls
+                remat_calls = kernel_launches(lowered_for(remat_train, (params, x, x), target))
+                for width, outputs in ((depth, 2 * hidden), (hidden, depth)):
+                    assert any(c.kind == "mosaic_gpu" and (TOKENS, width) in c.operands
+                               and (1, width, outputs) in c.operands for c, _ in remat_calls), (
+                        saved, remat_calls)
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
         eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))
