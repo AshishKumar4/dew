@@ -35,7 +35,7 @@ from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
 from dew._devices import deviceless, xla_flag
-from dew._facts import Facts, stated, traced_fact
+from dew._facts import Facts, stated
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
@@ -560,18 +560,6 @@ class _Lowering:
 
 _TOGETHER: contextvars.ContextVar[dict[tuple[int, Hashable], _Lowering] | None] = _cache.untraced(
     contextvars.ContextVar("dew_programs_compiled_together", default=None))
-
-
-@traced_fact
-def rule_sets() -> dict[str, tuple]:
-    """The algebra's registered rule sets, each by what it states plainly: its rounding class, the
-    measurement it ships with, whether it is a dev-time set or an aid, and its rewrites' names. They are
-    the sets the pass a program's trace runs chooses among (`dew.algebra.rules.admitted`), which a module
-    registers as it is imported, so two processes that imported other modules hold other sets; a set's
-    rules are the code that registered it, which the process's record states."""
-    return {name: (rules.rounding, rules.receipt, rules.dev, rules.aid,
-                   tuple(family.name for family in rules.families))
-            for name, rules in algebra.rules.RULES.items()}
 
 
 @contextlib.contextmanager
