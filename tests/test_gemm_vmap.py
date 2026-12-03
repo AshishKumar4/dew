@@ -1,0 +1,216 @@
+"""A GEMM over vmapped operands (`gemm.gemm` under `jax.vmap`): its batch dimensions folded into one
+launch's groups, its singleton-group sides and named kernel kept, and an unfolded call's named kernel
+lowered."""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from generation_support import lowers
+from reference_error import assert_as_exact
+
+from dew.nn.kernels import gemm, generation, grouped_cutlass
+from dew.nn.kernels.templates.hooks import Hook, Side
+
+
+def test_vmap_folds_batch_dimensions_into_single_gemm_launch():
+    """`jax.vmap` of `gemm.gemm` folds `[B, M, K] @ [K, N]` into one `[B*M, K] @ [K, N]` dense launch and
+    `[B, M, K] @ [B, K, N]` into one grouped launch with `group_sizes=[M]*B`; forward, `vmap(grad)`,
+    `grad(vmap)`, and nested `vmap(vmap)` hold check 1 on interpreted Mosaic GPU (row 6104)."""
+    batch, rows, depth, width = 3, 64, 64, 64
+
+    def draw_shared(seed):
+        rng = np.random.default_rng(6104 + seed)
+        xs = jnp.asarray(rng.standard_normal((batch, rows, depth)) / np.sqrt(depth), jnp.bfloat16)
+        w = jnp.asarray(rng.standard_normal((depth, width)) / np.sqrt(depth), jnp.bfloat16)
+        cot = jnp.asarray(rng.standard_normal((batch, rows, width)), jnp.bfloat16)
+        return xs, w, cot
+
+    def draw_batched_w(seed):
+        rng = np.random.default_rng(61040 + seed)
+        xs = jnp.asarray(rng.standard_normal((batch, rows, depth)) / np.sqrt(depth), jnp.bfloat16)
+        ws = jnp.asarray(rng.standard_normal((batch, depth, width)) / np.sqrt(depth), jnp.bfloat16)
+        cot = jnp.asarray(rng.standard_normal((batch, rows, width)), jnp.bfloat16)
+        return xs, ws, cot
+
+    # 1. Verify single folded launch of B*M rows (shared W) and B groups (batched W) under assumed sm90.
+    xs0, w0, _ = draw_shared(0)
+    xs1, ws1, _ = draw_batched_w(0)
+    from kernel_outputs import launched_outputs
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found_shared = launched_outputs(
+            jax.vmap(lambda a: gemm.gemm(a, w0, out_dtype=jnp.bfloat16, interpret_on_cpu=True)), xs0)
+        assert len(found_shared) == 1
+        assert found_shared[0][1][0].shape == (batch * rows, width)
+
+        found_grouped = launched_outputs(
+            jax.vmap(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16, interpret_on_cpu=True)), xs1, ws1)
+        assert len(found_grouped) == 1
+        assert found_grouped[0][1][0].shape == (batch * rows, width)
+
+        # Nested vmap(vmap) folds [2, 3, 64, 64] -> [384, 64] in one launch.
+        xs2 = jnp.stack([xs0, xs0 * jnp.bfloat16(0.5)])
+        found_nested = launched_outputs(
+            jax.vmap(jax.vmap(lambda a: gemm.gemm(a, w0, out_dtype=jnp.bfloat16, interpret_on_cpu=True))),
+            xs2)
+        assert len(found_nested) == 1
+        assert found_nested[0][1][0].shape == (2 * batch * rows, width)
+    # 2. Check 1 on vmap-of-grad and grad-of-vmap for shared W and batched W.
+    def vmap_of_grad_shared(xs, w, cot):
+        def one_grad(a, b, c):
+            return jax.grad(lambda x, y: jnp.sum(
+                gemm.gemm(x, y, out_dtype=jnp.bfloat16, interpret_on_cpu=True).astype(jnp.float32)
+                * c.astype(jnp.float32)), argnums=(0, 1))(a, b)
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+            return jax.vmap(one_grad, in_axes=(0, None, 0))(xs, w, cot)
+
+    def vmap_of_grad_shared_ref(xs, w, cot, *, dtype=jnp.float32):
+        def one_grad(a, b, c):
+            return jax.grad(lambda x, y: jnp.sum(
+                jax.lax.dot(x, y, preferred_element_type=dtype).astype(
+                    jnp.bfloat16 if dtype == jnp.float32 else dtype).astype(dtype) * c.astype(dtype)),
+                argnums=(0, 1))(a, b)
+        if dtype == jnp.float64:
+            return jax.vmap(one_grad, in_axes=(0, None, 0))(
+                xs.astype(dtype), w.astype(dtype), cot.astype(dtype))
+        return jax.vmap(one_grad, in_axes=(0, None, 0))(xs, w, cot)
+
+    assert_as_exact(vmap_of_grad_shared, jax.jit(vmap_of_grad_shared_ref), draw_shared,
+                    "vmap(grad(gemm)) shared W", seeds=8,
+                    truth_fn=functools.partial(vmap_of_grad_shared_ref, dtype=jnp.float64))
+
+    def grad_of_vmap_batched(xs, ws, cot):
+        def loss(a, b):
+            y = jax.vmap(lambda x, m: gemm.gemm(x, m, out_dtype=jnp.bfloat16,
+                                                interpret_on_cpu=True))(a, b)
+            return jnp.sum(y.astype(jnp.float32) * cot.astype(jnp.float32))
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+            return jax.grad(loss, argnums=(0, 1))(xs, ws)
+
+    def grad_of_vmap_batched_ref(xs, ws, cot, *, dtype=jnp.float32):
+        def loss(a, b):
+            y = jax.vmap(lambda x, m: jax.lax.dot(x, m, preferred_element_type=dtype).astype(
+                jnp.bfloat16 if dtype == jnp.float32 else dtype))(a, b)
+            return jnp.sum(y.astype(dtype) * cot.astype(dtype))
+        if dtype == jnp.float64:
+            return jax.grad(loss, argnums=(0, 1))(xs.astype(dtype), ws.astype(dtype))
+        return jax.grad(loss, argnums=(0, 1))(xs, ws)
+
+    assert_as_exact(grad_of_vmap_batched, jax.jit(grad_of_vmap_batched_ref), draw_batched_w,
+                    "grad(vmap(gemm)) batched W", seeds=8,
+                    truth_fn=functools.partial(grad_of_vmap_batched_ref, dtype=jnp.float64))
+
+
+def test_vmap_folds_singleton_group_sides_and_preserves_named_dispatch():
+    """Vmapped dense `gemm` and `gemm_t` fold both unmapped `(1, N)` and mapped `(B, 1, N)` singleton
+    `('groups', ...)` sides cleanly without crashing, and unfoldable vmapped calls preserve named dispatch
+    (`cutlass`/`xla`) while raising `selection.KernelRefused` for forced Pallas kernels
+    (row 6104)."""
+    from dew.nn.kernels import selection
+
+    rng = np.random.default_rng(61042)
+    b, m, k, n = 3, 64, 64, 64
+    xs = jnp.asarray(rng.standard_normal((b, m, k)) / np.sqrt(k), jnp.bfloat16)
+    ws = jnp.asarray(rng.standard_normal((b, k, n)) / np.sqrt(k), jnp.bfloat16)
+    shared_bias = jnp.asarray(rng.standard_normal((1, n)), jnp.float32)
+    mapped_bias = jnp.asarray(rng.standard_normal((b, 1, n)), jnp.float32)
+    shared_scale = jnp.asarray(rng.uniform(0.5, 1.5, (1, k)), jnp.bfloat16)
+    mapped_scale = jnp.asarray(rng.uniform(0.5, 1.5, (b, 1, k)), jnp.bfloat16)
+    dys = jnp.asarray(rng.standard_normal((b, m, n)) / np.sqrt(n), jnp.bfloat16)
+
+    def add_bias(acc, bias):
+        return acc + bias
+
+    def mul_scale(rows, scale):
+        return rows * scale
+
+    # Unmapped (1, N) and mapped (B, 1, N) ('groups', 'columns') epilogue under batched rhs.
+    y_shared = jax.vmap(
+        lambda x, w: gemm.gemm(x, w, epilogue=Hook(add_bias, (Side(shared_bias, ("groups", "columns")),)),
+                               out_dtype=jnp.bfloat16),
+        in_axes=(0, 0))(xs, ws)
+    y_mapped = jax.vmap(
+        lambda x, w, bias: gemm.gemm(x, w, epilogue=Hook(add_bias, (Side(bias, ("groups", "columns")),)),
+                                     out_dtype=jnp.bfloat16),
+        in_axes=(0, 0, 0))(xs, ws, mapped_bias)
+    ref_shared = jnp.stack([
+        gemm.gemm(xs[i], ws[i], epilogue=Hook(add_bias, (Side(shared_bias, ("groups", "columns")),)),
+                  out_dtype=jnp.bfloat16) for i in range(b)])
+    ref_mapped = jnp.stack([
+        gemm.gemm(xs[i], ws[i], epilogue=Hook(add_bias, (Side(mapped_bias[i], ("groups", "columns")),)),
+                  out_dtype=jnp.bfloat16) for i in range(b)])
+    np.testing.assert_array_equal(np.asarray(y_shared), np.asarray(ref_shared))
+    np.testing.assert_array_equal(np.asarray(y_mapped), np.asarray(ref_mapped))
+
+    # Unmapped (1, K) and mapped (B, 1, K) ('groups', 'depth') prologue in vmapped dense gemm_t.
+    dw_shared = jax.vmap(
+        lambda x, dy: gemm.gemm_t(x, dy, None,
+                                  prologue=Hook(mul_scale, (Side(shared_scale, ("groups", "depth")),)),
+                                  out_dtype=jnp.float32),
+        in_axes=(0, 0))(xs, dys)
+    dw_mapped = jax.vmap(
+        lambda x, dy, sc: gemm.gemm_t(x, dy, None, prologue=Hook(mul_scale, (Side(sc, ("groups", "depth")),)),
+                                      out_dtype=jnp.float32),
+        in_axes=(0, 0, 0))(xs, dys, mapped_scale)
+    ref_dw_shared = jnp.stack([
+        gemm.gemm_t(xs[i], dys[i], None, prologue=Hook(mul_scale, (Side(shared_scale, ("groups", "depth")),)),
+                    out_dtype=jnp.float32)
+        for i in range(b)])
+    ref_dw_mapped = jnp.stack([
+        gemm.gemm_t(xs[i], dys[i], None,
+                    prologue=Hook(mul_scale, (Side(mapped_scale[i], ("groups", "depth")),)),
+                    out_dtype=jnp.float32)
+        for i in range(b)])
+    np.testing.assert_array_equal(np.asarray(dw_shared), np.asarray(ref_dw_shared))
+    np.testing.assert_array_equal(np.asarray(dw_mapped), np.asarray(ref_dw_mapped))
+
+    # Unfoldable grouped vmap: forced mosaic raises KernelRefused; xla/cutlass route via selection.
+    gs = jnp.asarray([32, 32], jnp.int32)
+    gw = jnp.asarray(rng.standard_normal((b, 2, k, n)) / np.sqrt(k), jnp.bfloat16)
+    with generation.assumed("sm90"):
+        with generation.chosen(grouped_matmul="mosaic"), pytest.raises(selection.KernelRefused):
+            jax.vmap(lambda x, w: gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16, interpret_on_cpu=True))(xs, gw)
+        with generation.chosen(grouped_matmul="xla"), generation.routes() as seen:
+            jax.jit(jax.vmap(lambda x, w: gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16,
+                                                    interpret_on_cpu=True)))(xs, gw)
+        assert any(r.kernel == "xla" for r in seen), seen
+        if grouped_cutlass.cutlass_built_for("sm90") is None:
+            with generation.chosen(grouped_matmul="cutlass"), pytest.raises(selection.KernelRefused):
+                jax.jit(jax.vmap(lambda x, w: gemm.gemm(x, w, gs, out_dtype=jnp.bfloat16,
+                                                        interpret_on_cpu=True)))(xs, gw)
+
+
+@lowers("sm90")
+def test_vmap_unfolded_named_triton_lowers_for_cuda():
+    """An unfoldable 2-batch grouped `gemm` / `gemm_t` lowers natively through forced `triton`
+    (`interpret_on_cpu=False`) on CUDA while refusing non-batchable forced `mosaic` or CPU-interpreted
+    `triton` with `selection.KernelRefused` (row 6104)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import selection
+
+    b, m, k, n = 2, 64, 64, 64
+    xs = jax.ShapeDtypeStruct((b, m, k), jnp.bfloat16)
+    gw = jax.ShapeDtypeStruct((b, 2, k, n), jnp.bfloat16)
+    dys = jax.ShapeDtypeStruct((b, m, n), jnp.bfloat16)
+    gs = jax.ShapeDtypeStruct((2,), jnp.int32)
+
+    fwd = jax.vmap(lambda x, w, s: gemm.gemm(x, w, s, out_dtype=jnp.bfloat16), in_axes=(0, 0, None))
+    dw = jax.vmap(lambda x, dy, s: gemm.gemm_t(x, dy, s, out_dtype=jnp.float32), in_axes=(0, 0, None))
+    with generation.chosen(grouped_matmul="triton"), generation.routes() as seen_fwd:
+        lowered_for(fwd, (xs, gw, gs), "sm90")
+    assert any(r.kernel == "triton" for r in seen_fwd), seen_fwd
+    with generation.chosen(grouped_matmul="triton"), generation.routes() as seen_dw:
+        lowered_for(dw, (xs, dys, gs), "sm90")
+    assert any(r.kernel == "triton" for r in seen_dw), seen_dw
+    with generation.chosen(grouped_matmul="mosaic"), pytest.raises(selection.KernelRefused):
+        lowered_for(fwd, (xs, gw, gs), "sm90")
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="triton"),
+          pytest.raises(selection.KernelRefused)):
+        jax.eval_shape(
+            jax.vmap(lambda x, w, s: gemm.gemm(x, w, s, out_dtype=jnp.bfloat16, interpret_on_cpu=True),
+                     in_axes=(0, 0, None)),
+            xs, gw, gs)
