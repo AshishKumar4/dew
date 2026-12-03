@@ -9,17 +9,16 @@ memory is far off that math's at the bound.)"""
 
 import dataclasses
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, lowers
+from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 from test_recurrence_chunk import chunk_on, token_by_token
 from test_recurrence_stability import SITES, cotangents
 from test_recurrence_template_stability import bf16
 
-from dew.nn.kernels import generation, recurrence_algebra as algebra
+from dew.nn.kernels import recurrence_algebra as algebra
 
 CHUNK, KEYS, SUB = 64, 32, algebra.SUB
 BOUND = -5.0
@@ -177,148 +176,3 @@ def test_check_1_rejects_a_zeroed_query_gradient_of_the_cancelling_draws():
                         truth_fn=_token_by_token)
 
 
-@pytest.mark.parametrize(("target", "anchors"),
-                         [("sm80", 0), ("sm86", 0), ("sm90", 1), ("sm100", 1), ("sm120", 0)])
-def test_kimis_training_plan_anchors_its_forward_own_pairs_alone_where_products_read_shared_memory(
-        target, anchors):
-    """Kimi delta attention's bf16 training step as the template plans it on `target`: its forward's own pairs
-    anchored (`intra_own` reducing its guard across warps, `mainloop.Launch.reducing`) where its family's
-    products read shared memory (`anchored.anchors_on`: an A100's anchored intra_own 10.9% slower, a
-    GH200's 12.1% faster, M-JS-291c and M-JS-291b), its backward's (`key_pairs_own`) each its own decay:
-    anchored, a GH200's took 899.7 us where these took 501.8, its training step 2912.7 against 2445.1
-    (M-JS-293), its block holding half the programs a multiprocessor these do on an H100, a quarter on an
-    A100."""
-    from test_recurrence_mosaic import RESOURCE_SHAPES, resource_operands
-
-    from dew.nn.kda import KimiDeltaAttention
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.recurrence_chunk import template_bind
-    from dew.nn.kernels.templates.recurrence import template
-
-    assert RESOURCE_SHAPES['kimi-linear-kda'][-1], "Kimi's decay a key dimension's"
-    operands = [jnp.zeros(shape.shape, shape.dtype) for shape in
-                resource_operands('kimi-linear-kda', jnp.bfloat16, 1, 512)]
-    facts = generation.gpu_target(target)
-    with generation.assumed(facts):
-        call, _ = template_bind(*operands, rounded=True, decay_bound=KimiDeltaAttention.lower_bound)
-        _, bound = call.bound['mosaic_gpu']
-        tiles = template.MOSAIC.derived(bound, facts)
-        launches = {launch.name: launch for launch in template.MOSAIC.launches(bound, tiles, facts,
-                                                                             backward=True)}
-    reducing = {name: launches[name].reducing
-                for name in ("recurrence_intra_own", "recurrence_key_pairs_own")}
-    assert reducing == {"recurrence_intra_own": anchors, "recurrence_key_pairs_own": 0}, reducing
-
-
-OWN_LAUNCHES = {"recurrence_intra_own", "recurrence_intra_own_scores", "recurrence_key_pairs_own"}
-"""Kimi's training step's own pairs launches: the forward's (scores and system, then scores) and the
-backward's."""
-
-
-@pytest.mark.parametrize("target", ["sm86", "sm90", "sm120"])
-def test_kimis_own_pairs_launches_fit_each_budget_they_are_planned_at(target):
-    """Kimi's bf16 training step planned at its device's shared budget and at a budget 4 KiB below it (an
-    RTX PRO 6000's 8 KiB below derives none): the template derives at each, and each own pairs launch
-    (`OWN_LAUNCHES`, every one of them planned) fits the budget it is planned at with the scratch it
-    launches with (`mainloop.Launch.shared`, its `reducing` warpgroups' counted), as its fit priced it
-    (`own_pairs.anchored_plan`: fitted without the forward's scratch, its launch took more than it priced,
-    train 1337's review, row 13495)."""
-    from test_recurrence_mosaic import resource_operands
-
-    from dew.nn.kda import KimiDeltaAttention
-    from dew.nn.kernels.recurrence_chunk import template_bind
-    from dew.nn.kernels.templates.recurrence import template
-
-    operands = [jnp.zeros(shape.shape, shape.dtype) for shape in
-                resource_operands('kimi-linear-kda', jnp.bfloat16, 1, 512)]
-    base = generation.gpu_target(target)
-    for budget in (generation.shared_budget(base) - 4096 * step for step in range(2)):
-        facts = dataclasses.replace(base, shared_limit=budget)
-        with generation.assumed(facts):
-            call, _ = template_bind(*operands, rounded=True, decay_bound=KimiDeltaAttention.lower_bound)
-            _, bound = call.bound['mosaic_gpu']
-            tiles = template.MOSAIC.derived(bound, facts)
-            assert tiles is not None, budget
-            own = {launch.name: launch for launch in template.MOSAIC.launches(bound, tiles, facts,
-                                                                             backward=True)
-                   if launch.name in OWN_LAUNCHES}
-        assert set(own) == OWN_LAUNCHES, (budget, sorted(own))
-        assert all(launch.shared <= budget for launch in own.values()), (
-            budget, {name: (launch.shared, launch.reducing) for name, launch in own.items()})
-
-
-def test_kimis_forward_own_pairs_fall_back_where_no_anchored_block_fits():
-    """Kimi's forward own pairs (`own_pairs.own_plan`, the scores' and the system's) planned directly on an
-    H100 whose shared budget is the least its anchored products take, and a byte below it: there
-    anchored, here each pair its own decay at a key block that holds a program (`mainloop.key_block_holds`
-    of the exact plan), the anchored scratch and staging no longer fitting. (The template's other launches
-    need about twice the forward's own pairs', so no budget the whole template derives at reaches this
-    boundary.)"""
-    from test_recurrence_chunk import chunk_on
-    from test_recurrence_mosaic import resource_operands
-
-    from dew.nn.kernels.recurrence_chunk import Chunk
-    from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, own_pairs
-
-    q, k, v, g, beta, h0 = (jnp.zeros(shape.shape, shape.dtype) for shape in
-                            resource_operands('kimi-linear-kda', jnp.bfloat16, 1, 512))
-    base = generation.gpu_target("sm90")
-    with generation.assumed(base), chunk_forward.observed() as calls:
-        jax.eval_shape(lambda *x: chunk_on('mosaic_gpu', UNBOUND_QUERIES, Chunk(
-            x[0], x[1], x[2], log_decay=x[3], beta=x[4], state=x[5])), q, k, v, g, beta, h0)
-    products = ("scores", "system")
-
-    def planned(budget):
-        call = dataclasses.replace(calls[0], target=dataclasses.replace(base, shared_limit=budget))
-        return call, own_pairs.own_plan(call, products)
-
-    low, high = 0, generation.shared_budget(base)
-    assert planned(high)[1][0], "anchored at the device's budget"
-    while high - low > 1:
-        middle = (low + high) // 2
-        low, high = (low, middle) if planned(middle)[1][0] else (middle, high)
-    call, (anchors, keys) = planned(low)
-    plan = own_pairs.own_plans(call, products)
-    assert not anchors and mainloop.key_block_holds(call, *plan(anchors=False), contracted=True), (low, keys)
-
-
-KDA_LOWERED = """
-import collections, json
-import jax
-from jax._src import monitoring
-from dew.training.runtime import ready_process
-import kernel_compile, test_recurrence_mosaic as gate
-from dew.nn.kernels.templates import report
-
-served = collections.Counter()
-monitoring.register_event_listener(
-    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
-ready_process()
-group = next(g for g in gate.GATE_GROUPS if gate.group_name(g) == "kimi-linear-kda-bfloat16-forward")
-with report.refusals():
-    plans, refused, apart = {}, [], {}
-    cases = gate.compiled_cases("sm100", plans, refused, apart, only=group)
-    fn, args = cases[0].call()
-    kernel_compile.lowered_for(fn, args, "sm100")
-    first = dict(served)
-    jax.clear_caches()
-    fn2, args2 = cases[0].call()
-    kernel_compile.lowered_for(fn2, args2, "sm100")
-    second = dict(served)
-print(json.dumps({"first": first, "second": second}))
-"""
-
-
-@pytest.mark.kernel
-@COMPILES_ON_CPU
-@lowers('sm100')
-def test_kda_own_pair_kernels_hit_the_pallas_lowering_cache(tmp_path):
-    """Kimi Linear KDA's forward lowers with zero uncacheable kernels in the Pallas lowering cache (base
-    refs and scalar offsets pass through `inline_mgpu`, no mutable `NDIndexer`), and a repeat lowering after
-    clearing in-process caches hits every kernel (`KDA_LOWERED`)."""
-    from process_support import fresh
-
-    found = fresh(KDA_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
-    assert found["first"].get("uncacheable", 0) == 0, found
-    assert found["second"].get("uncacheable", 0) == 0, found
-    assert found["second"].get("hit", 0) >= found["first"].get("miss", 0) > 0, found

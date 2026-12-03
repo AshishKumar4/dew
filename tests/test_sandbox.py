@@ -35,6 +35,21 @@ def wait_gone(pids, seconds=5.):
     return [pid for pid in pids if running(pid)]
 
 
+def test_the_sandbox_refuses_windows_before_starting_anything(monkeypatch):
+    """On Windows, which enforces neither RLIMIT_CPU/AS nor a process group the sandbox owns, `launched`
+    refuses before any process starts, so a sandboxed command never runs unbounded; tools/locking_proof.py
+    proves the same on a Windows runner."""
+    from dew.rl import sandbox
+
+    def started(*_, **__):
+        raise AssertionError("a process started")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "Popen", started)
+    with pytest.raises(NotImplementedError):
+        sandbox.launched(("python", "-c", "pass"), sandbox.SandboxLimits(), ".")
+
+
 def test_worker_round_trip_and_process_group_cleanup():
     """The worker and a forked descendant both end with the session."""
     with environment("fork")(IDENTITY) as session:

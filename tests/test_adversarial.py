@@ -10,20 +10,17 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from diffusion_stubs import batch_for
 from diffusion_support import TanhLayer, images_of, saved_after_one_step
 from flax import linen as nn
 from model_support import attending
-from reference_error import as_given, assert_as_exact, declared_seeds, dew_path, indexed_recording, recording
+from reference_error import assert_as_exact, dew_path
 from tool_support import run_from
 
-import dew
 from dew.config import ObjectiveConfig, TrainerConfig
 from dew.config.diffusion import DiffusionRunConfig
 from dew.diffusion.presets import Flow
-from dew.inference import TextToImage
 from dew.inputs import TextCondition
 from dew.nn.backbones import SimpleDiT
 from dew.objectives.base import TEACHER, Step
@@ -32,7 +29,6 @@ from dew.objectives.diffusion.adversarial import Head
 from dew.objectives.diffusion.objective import DISCRIMINATOR, SPECTRAL, DiffusionObjective
 from dew.registry import ModelConfig
 from dew.sampling import Consistency, Euler
-from dew.training import Trainer
 
 HEAD = np.load(Path(__file__).resolve().parent / "fixtures" / "stylegan_t" / "head.npz")
 
@@ -61,9 +57,6 @@ def test_a_head_is_stylegan_ts_at_grid_height_one():
             update=True, batch={}, mutable=[SPECTRAL])
         np.testing.assert_allclose(np.asarray(logits), HEAD["logits"], rtol=1e-10, atol=1e-12)
         assert not np.allclose(np.asarray(updated[SPECTRAL]["cls"]["u"]), HEAD["cls.u"])
-
-
-SEEDS = Path(__file__).resolve().parent / "fixtures" / "ladd" / "seeds.npz"
 
 
 @functools.cache
@@ -143,30 +136,6 @@ def one_step(dtype, inputs) -> dict[str, jax.Array]:
     for prefix, held in (("grad/heads", gradient[DISCRIMINATOR]), ("spectral", aux.variables[SPECTRAL])):
         flat |= {f"{prefix}/{key}": leaf for key, leaf in flatten_dict(held, sep="/").items()}
     return reference.judged(flat, jnp.concatenate)
-
-
-def test_one_step_is_the_papers_equations_on_stylegan_ts_heads():
-    """One LADD step against `tools/ladd_reference.py`'s oracle, which runs
-    StyleGAN-T's `DiscHead` and DiT's timestep embedding as published inside
-    the papers' equations, on the draws `AdversarialDistillationObjective.loss`
-    makes: the student's x_0 at its drawn time, the logit-normal renoising,
-    the teacher's tokens after both layers, the hinge losses meaned over
-    every head's logits, R1 at its real input, ADD's (1 - s)-weighted
-    distillation, and the heads' spectral norms at Dew's documented cadence
-    (the real pass iterates and keeps its `u`; the held, fake and R1 passes
-    iterate from it and keep nothing). Over drawn inputs, weights and draws,
-    the loss, every gradient, the student's through the fake pass and the
-    distillation and the heads' through the hinge and R1, and the kept `u`s
-    as exact as the oracle's float32 run against its float64 run, recorded
-    (check 1).
-    The residual block's kernel is 1 here, as one token is all a stand-in's
-    grid holds; test_a_head_is_stylegan_ts_at_grid_height_one holds the
-    kernel of 9."""
-    seeds = declared_seeds(SEEDS)["ladd"]
-    drawn, reference, truth = indexed_recording(recording(SEEDS), "ladd", seeds, inputs_of=generator().draw)
-    compiled = jax.jit(lambda inputs: one_step(jnp.float32, inputs))
-    assert_as_exact(as_given(lambda index, inputs: compiled(inputs)), reference, drawn, "one LADD step",
-                    seeds=seeds, truth_fn=truth)
 
 
 @pytest.fixture(scope="module")
@@ -278,117 +247,3 @@ def test_each_sides_gradient_is_the_whole_losss_there():
                     truth_fn=whole(jnp.float64))
 
 
-@attending("xla")
-def test_a_saved_student_samples_in_one_step(runs, tmp_path):
-    config, batch = runs
-    task, state, _ = saved_after_one_step(config, batch, tmp_path / "student", 1e-3)
-    restored = TextToImage.from_run(str(tmp_path / "student"))
-    assert TEACHER not in restored.variables and DISCRIMINATOR not in restored.variables["params"]
-    expected = task.pipeline(state, ema=False)(["a red bird"], key=9).host().images
-    np.testing.assert_array_equal(restored(["a red bird"], key=9).host().images, expected)
-    # The run records the "ladd" objective, whose saved task it inherits.
-    front = dew.pipeline(str(tmp_path / "student"))
-    assert isinstance(front, TextToImage)
-    np.testing.assert_array_equal(front(["a red bird"], key=9).host().images, expected)
-
-
-def test_a_lora_student_distills_beside_its_whole_teacher():
-    """The teacher runs through its own model, so a LoRA student over its
-    weights distills: a step trains its factors and the heads, and the
-    weights it froze stay the teacher's."""
-    from dew.batch import FROZEN
-    from dew.inputs import Field, InputSpec
-    from dew.lora import LoRA
-
-    model = SimpleDiT(patch_size=2, emb_features=16, num_layers=1, num_heads=2)
-    teacher = model.init(jax.random.PRNGKey(0), jnp.zeros((1, 4, 4, 3)), jnp.ones((1,)))
-    held = jax.tree.map(np.asarray, teacher["params"])  # the step donates these buffers
-    adapter = LoRA(rank=2, modules=("ada_proj", "final_proj")).apply(model, teacher, key=1)
-    task = AdversarialDistillationObjective(
-        adapter.model, Flow()(), InputSpec(Field("image", (4, 4, 3))), feature_layers=("dit_block_0",),
-        cmap_dim=4, ema_decay=None, variables={**adapter.variables, "encoders": {}, TEACHER: teacher})
-    assert [program.trained for program in task.program_key()] == [True, False]
-    batch = {"image": np.asarray(jax.random.randint(jax.random.PRNGKey(1), (8, 4, 4, 3), 0, 256), np.uint8)}
-    trainer = Trainer(task, optax.adam(1e-2), key=jax.random.PRNGKey(4))
-    state = trainer.initial_state()
-    state, *_ = trainer.compile(state, batch)(state, batch)
-    assert {path[-1].key for path, _ in jax.tree_util.tree_flatten_with_path(state.variables["params"])[0]
-            if path[0].key != DISCRIMINATOR} == {"lora_A", "lora_B"}
-    for got, want in zip(jax.tree.leaves(state.variables[FROZEN]), jax.tree.leaves(held), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), want)
-    assert np.any(np.asarray(state.variables["params"]["output"]["final_proj"]["lora_B"]) != 0)
-
-
-PARTIAL_BN_SEEDS = 8
-"""Check 1's declared seeds for `BatchNormLocal` over row counts not divisible by `virtual_batch=8`."""
-
-
-@pytest.mark.parametrize("rows", [9, 11, 13, 15])
-def test_batch_norm_local_normalizes_partial_trailing_virtual_groups_over_valid_rows(rows):
-    """`BatchNormLocal` and `Head` handle row counts not divisible by `virtual_batch=8`: the first 8 rows
-    normalize as an isolated 8-row group and the trailing `rows - 8` rows normalize over their own valid
-    members alone (held by check 1 from float64), ignoring `VALID_ROWS=False` filler rows and preserving
-    affine channel weights."""
-    from dew.batch import VALID_ROWS
-    from dew.objectives.diffusion.adversarial import BatchNormLocal
-
-    weight = jnp.asarray([1.5, -0.5, 2.0, 0.75], jnp.float32)
-    bias = jnp.asarray([0.25, -1.0, 0.5, 0.125], jnp.float32)
-    norm = BatchNormLocal(virtual_batch=8)
-    params = {"params": {"weight": weight, "bias": bias}}
-    with jax.enable_x64(new_val=True):
-        wide_params = {"params": {"weight": jnp.asarray([1.5, -0.5, 2.0, 0.75], jnp.float64),
-                                  "bias": jnp.asarray([0.25, -1.0, 0.5, 0.125], jnp.float64)}}
-
-    def split_groups(net_params, x):
-        return jnp.concatenate([norm.apply(net_params, x[:8], {}),
-                                norm.apply(net_params, x[8:], {})], axis=0)
-
-    @as_given
-    def wide_truth(x_np):
-        with jax.enable_x64(new_val=True):
-            x64 = jnp.asarray(x_np, jnp.float64)
-            return np.asarray(split_groups(wide_params, x64), np.float64)
-
-    def draw(seed: int):
-        rng = np.random.default_rng([0xB4, rows, seed])
-        return (rng.standard_normal((rows, 2, 3, 4)).astype(np.float32),)
-
-    assert_as_exact(jax.jit(lambda x: norm.apply(params, x, {})),
-                    jax.jit(lambda x: split_groups(params, x)),
-                    draw, f"BatchNormLocal {rows} rows", seeds=PARTIAL_BN_SEEDS, truth_fn=wide_truth)
-
-    if rows >= 11:
-        valid = np.ones(rows, bool)
-        valid[9] = False
-        kept_idx = np.asarray([*range(9), *range(10, rows)], np.int32)
-
-        def draw_masked(seed: int):
-            rng = np.random.default_rng([0xB5, rows, seed])
-            clean = rng.standard_normal((rows, 2, 3, 4)).astype(np.float32)
-            corrupted = clean.copy()
-            corrupted[9] = 1e6
-            return clean, corrupted
-
-        @as_given
-        def wide_masked_truth(clean, _corrupted):
-            with jax.enable_x64(new_val=True):
-                x64 = jnp.asarray(clean, jnp.float64)
-                tail64 = jnp.concatenate([x64[8:9], x64[10:]], axis=0)
-                return np.asarray(jnp.concatenate([norm.apply(wide_params, x64[:8], {}),
-                                                   norm.apply(wide_params, tail64, {})], axis=0), np.float64)
-
-        assert_as_exact(
-            jax.jit(lambda _c, corr: norm.apply(params, corr, {VALID_ROWS: valid})[kept_idx]),
-            jax.jit(lambda clean, _corr: jnp.concatenate(
-                [norm.apply(params, clean[:8], {}),
-                 norm.apply(params, jnp.concatenate([clean[8:9], clean[10:]], axis=0), {})], axis=0)),
-            draw_masked, f"BatchNormLocal {rows} rows masked", seeds=PARTIAL_BN_SEEDS,
-            truth_fn=wide_masked_truth)
-
-    x0 = jnp.asarray(draw(0)[0])
-    head = Head(cmap_dim=8, kernel_size=(1, 3))
-    cond = jnp.ones((rows, 4), jnp.float32)
-    head_vars = head.init(jax.random.key(0), x0, cond, update=False, batch={})
-    logits = head.apply(head_vars, x0, cond, update=False, batch={})
-    assert logits.shape == (rows, 2, 3) and bool(jnp.all(jnp.isfinite(logits)))

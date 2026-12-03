@@ -1886,7 +1886,9 @@ def test_gemm_named_compute_beside_prologue_and_applied_holds_check_1():
 def test_gemm_named_compute_prologue_preserves_compute_precision_in_vjp():
     """`gemm.gemm` with `compute` + `prologue` keeps the operand cotangent in `compute` precision before
     pulling back through the prologue VJP for both wider (`bf16 -> fp32`) and narrower (`fp32 -> bf16`)
-    compute dtypes (row 1958)."""
+    compute dtypes (row 1958): the wider exactly, the narrower's forward and gradients each in its dtype
+    and as exact as portable XLA's from float64 (check 1; XLA:CPU under JAX 0.12.1 sums one of the two
+    programs' fp32 dots in another order than the other, 1 ulp apart at 9 of 512 entries)."""
     from dew.nn.precision import rounded_operand
 
     def scale_pro(x, s):
@@ -1909,24 +1911,29 @@ def test_gemm_named_compute_prologue_preserves_compute_precision_in_vjp():
     expected = np.asarray([4.0 * (1.0 + 2.0 ** -9)], np.float32)
     np.testing.assert_array_equal(np.asarray(d_scale), expected)
 
-    # Narrower compute (`fp32` lhs/rhs, `compute=out_dtype=bf16`) matches portable XLA forward and VJP.
-    rng = np.random.default_rng(19581)
-    x_f32 = jnp.asarray(rng.standard_normal((16, 32)), jnp.float32)
-    s_f32 = jnp.asarray(rng.uniform(0.5, 1.5, (32,)), jnp.float32)
-    w_f32 = jnp.asarray(rng.standard_normal((32, 16)), jnp.float32)
-    dy_bf16 = jnp.asarray(rng.standard_normal((16, 16)), jnp.bfloat16)
+    # Narrower compute (`fp32` lhs/rhs, `compute=out_dtype=bf16`) against portable XLA's forward and VJP.
+    def draw(seed):
+        # NumPy's, as a site's draws are.
+        rng = np.random.default_rng(19581 + seed)
+        return (rng.standard_normal((16, 32)).astype(np.float32),
+                rng.uniform(0.5, 1.5, (32,)).astype(np.float32),
+                rng.standard_normal((32, 16)).astype(np.float32),
+                rng.standard_normal((16, 16)).astype(jnp.bfloat16))
 
     def narrow_ref(a, s, b):
         y = scale_pro(a.astype(jnp.bfloat16), s).astype(jnp.bfloat16)
         return jax.lax.dot(y, rounded_operand(b, jnp.bfloat16),
                            preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
-    out_d, pull_d = jax.vjp(functools.partial(scaled_gemm, compute_dtype=jnp.bfloat16), x_f32, s_f32, w_f32)
-    out_r, pull_r = jax.vjp(narrow_ref, x_f32, s_f32, w_f32)
-    np.testing.assert_array_equal(np.asarray(out_d), np.asarray(out_r))
-    for gd, gr in zip(pull_d(dy_bf16), pull_r(dy_bf16), strict=True):
-        assert gd.dtype == gr.dtype
-        np.testing.assert_array_equal(np.asarray(gd), np.asarray(gr))
+    def narrow_truth(a, s, b):
+        return scale_pro(a, s) @ b
+
+    narrow = with_gradients(functools.partial(scaled_gemm, compute_dtype=jnp.bfloat16))
+    reference = with_gradients(narrow_ref)
+    for got, want in zip(jax.eval_shape(narrow, *draw(0)), jax.eval_shape(reference, *draw(0)), strict=True):
+        assert got.dtype == want.dtype, (got, want)
+    assert_as_exact(jax.jit(narrow), jax.jit(reference), draw, "a narrower-compute prologue's product",
+                    seeds=SEEDS, truth_fn=with_gradients(narrow_truth))
 
 
 def test_dense_gemm_takes_split_and_unsplit_pins_and_holds_check_1():
