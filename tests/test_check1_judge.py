@@ -294,3 +294,61 @@ def test_a_later_stage_runs_no_arm_again():
         assert_moves(original, jnp.matmul, a_product_draw, "a change that moves nothing", seeds=16,
                      truth_fn=jnp.matmul)
     assert len(ran) == staged_units(16) + 1
+
+
+def _two_class_pool(first: tuple[float, float], second: tuple[float, float], piece: int, seed: int) -> list:
+    """A one-leaf site's map tasks' records over (1 + REDRAW) x 32 seeds in pieces of `piece`, alternating
+    between host classes "A" and "B": each draw's errors log-normal around a common size, Dew's `ratio`
+    times the reference's, each arm's log error spread by `noise` (`first`, `second`: a class's (ratio,
+    noise))."""
+    import numpy as np
+
+    from dew.parity import NO_ZERO_ROWS, _Draws
+    from dew.parity_stages import REDRAW
+
+    rng, pieces, at = np.random.default_rng(seed), [], 0
+    for index in range((1 + REDRAW) * 32 // piece):
+        host, (ratio, noise) = ("A", first) if index % 2 == 0 else ("B", second)
+        base = np.log(rng.uniform(0.5, 2.0, size=(piece, 1)) * 1e-12)
+        theirs = base + 2 * noise * rng.standard_normal((piece, 1))
+        mine = base + 2 * (np.log(ratio) + noise * rng.standard_normal((piece, 1)))
+        worst = np.stack([mine / 2 - 1.0, theirs / 2 - 1.0], axis=-1)
+        draws = _Draws(["leaf"], mine, theirs, worst, [[NO_ZERO_ROWS] for _ in range(piece)],
+                       np.ones((piece, 1), bool), (8,))
+        pieces.append((at, at + piece, {"draws": [draws], "refused": None, "heavy": None, "host": host}))
+        at += piece
+    return pieces
+
+
+def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passes_alone(monkeypatch):
+    """A site's pool of map tasks on two host classes (CI pins no CPU), its check undecided over the pool
+    (Inconclusive: one class's draws centred apart from the other's, its spread past the tail test's), is
+    judged class by class over each class's own draws, and passes where each does (train 1598's decision
+    step over a scanned context backbone, on par on an EPYC 7713 alone and on a 9684X alone). A pool the
+    check decides over (GateFailure) stays a failure, no class judged for it (Main, 2026-12-03)."""
+    import check1_judge
+    from check1_judge import Verdict, _by_class, _judged_pooled, _passes_alone, _pooled_draws, _verdicts
+
+    from dew.parity import Inconclusive
+
+    verdict = Verdict(seeds=32, labels=("two classes",), powers=(1,), library=False)
+
+    def pooled(pieces):
+        monkeypatch.setattr(check1_judge, "pooled_units", lambda label, units=None: pieces)
+        drawn_for, refused = _pooled_draws("two classes", 1)
+        return lambda: _verdicts(drawn_for, verdict, [], lambda: refused)
+
+    undecided = _two_class_pool((1.211, 0.184), (1.066, 0.827), 16, 2919)
+    with pytest.raises(Inconclusive):
+        pooled(undecided)()
+    classes = _by_class("two classes", 1)
+    assert sorted(classes) == ["A", "B"]
+    assert all(_passes_alone(host, drawn, verdict, None) for host, drawn in classes.items())
+    _judged_pooled("two classes", verdict)
+
+    over = _two_class_pool((1.444, 0.206), (1.221, 0.639), 8, 870)
+    with pytest.raises(GateFailure) as decided:
+        pooled(over)()
+    assert not isinstance(decided.value, Inconclusive)
+    with pytest.raises(GateFailure):
+        _judged_pooled("two classes", verdict)
