@@ -45,10 +45,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
-from jax import core
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 from jax.custom_derivatives import zero_from_primal
+from jax.extend import core
 
 from dew import _cache
 from dew._facts import Held
@@ -1686,7 +1686,8 @@ def _bias_summed(epilogue, count: int, accs: tuple, sides: tuple, axes_of: tuple
             else:
                 if eq.primitive is not jax.lax.convert_element_type_p:
                     # An entrywise operation broadcasting a spread side implicitly: spread it first.
-                    shape = eq.outvars[0].aval.shape
+                    typed = eq.outvars[0].aval
+                    shape = typed.shape if isinstance(typed, ShapedArray) else ()
                     values_in = [broadcast_summed(value, shape, tuple(range(len(shape))), dtype=value.dtype)
                                  if isinstance(var, core.Var) and var in spread and value.shape != shape
                                  else value for var, value in zip(eq.invars, values_in, strict=True)]
