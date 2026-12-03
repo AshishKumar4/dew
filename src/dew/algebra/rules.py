@@ -537,17 +537,23 @@ def _scalar_regrouped() -> tuple[RuleFamily, ...]:
     15213); dev time measures which a form takes, in range first (`error.choose`'s `in_range`)."""
     x, y, c, t = vars_("x y c t", Term)
     inner, outer = vars_("inner outer", i64)
+    extent = var("extent", Vec[i64])
     scalar = Vec[i64].empty()
     regrouped = []
-    # Each written grouping of x, y and the scalar c (its products' operands in the written order; the
-    # identities' commutativity reaches the others) united with the other two.
+    # Each written grouping of x, y (of one shape, the product's) and the scalar c (its products' operands
+    # in the written order; the identities' commutativity reaches the others) united with the other two,
+    # each new intermediate of the product's shape.
     groupings = (x.binary("mul", y, inner).binary("mul", c, outer),
                  x.binary("mul", c, inner).binary("mul", y, outer),
                  x.binary("mul", y.binary("mul", c, inner), outer))
+    intermediates = (x.binary("mul", y, inner), x.binary("mul", c, inner), y.binary("mul", c, inner))
     for at, written in enumerate(groupings):
         others = [grouping for other, grouping in enumerate(groupings) if other != at]
-        regrouped.append(rule(eq(t).to(written), eq(shape(c)).to(scalar), plain(inner), plain(outer)).then(
-            *(union(t).with_(other) for other in others)))
+        regrouped.append(rule(eq(t).to(written), eq(shape(c)).to(scalar), eq(extent).to(shape(t)),
+                              eq(shape(x)).to(extent), eq(shape(y)).to(extent), plain(inner),
+                              plain(outer)).then(
+            *(union(t).with_(other) for other in others),
+            *(set_(shape(made)).to(extent) for made in intermediates)))
     return (RuleFamily("a scalar factor regrouped within a product", tuple(regrouped), (
         lambda x, y, c: (x * y) * c, lambda x, y, c: x * (y * c), _REGROUPED)),)
 
