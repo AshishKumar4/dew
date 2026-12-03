@@ -370,6 +370,10 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     dtype = jnp.result_type(query, key, value)
     device, interpret = mainloop.issued(dtype)
     issuing = family or device
+    # The narrowest of the operands' own dtypes, which their cotangents return to after the rule
+    # (`mainloop_backward.gradients`' retry).
+    given = (query, key, value) + (() if reads is None else (reads,))
+    narrowest = min((jnp.dtype(x.dtype) for x in given), key=lambda d: float(jnp.finfo(d).max))
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     reads = None if reads is None else reads.astype(dtype)
     # The delta rule's write gate in the operands' dtype, as fla's layer holds it; without the delta rule the
@@ -435,7 +439,8 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,
                 scale=scale, inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads,
-                decayed=decayed, **{name: value for name, value in forms.items() if name != "wide"}, **run)
+                decayed=decayed, narrowest=narrowest,
+                **{name: value for name, value in forms.items() if name != "wide"}, **run)
         # A forked call's given memories' gradient its table's first, its slots' none.
         tabled_grads = None if table is None else dataclasses.replace(table, given=dh0, loads=None, rows=None,
                                                                        stores=None, entries=dentries)
