@@ -730,24 +730,16 @@ def test_nested_vmaps_over_a_bias_bank_alone_are_each_biased_call():
 
 
 def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
-    """On two compile-only H100s with the template named, a bfloat16 Dense's product whose rows and kernel
-    are whole: its bias whole on both devices joins the launch's epilogue (`projections.bias_hook`), and the
-    same bias split along an axis takes none (`launched_whole`: a launch refuses a split side), so the
-    product runs its bare launch and adds the bias after it. The mesh's axis is Explicit, so each operand's
-    type states its placement (over an Auto axis of two devices a traced operand's type cannot say it is
-    whole, and `launched_whole` refuses it either way)."""
+    """With the template named, a bfloat16 Dense's product whose bias two compile-only H100s split along an
+    Explicit axis takes no epilogue (`projections.bias_hook`, `launched_whole`: a launch refuses a split
+    side), so the product runs its bare launch and adds the bias after it; its twin, the same rows, kernel
+    and bias whole on one compile-only H100, joins the launch's epilogue. (Over two devices outside a
+    shard_map the template refuses even whole operands, GEMM's placement rule, so the whole twin is one
+    device's.)"""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import generation, projections
 
-    gpus = generation.compile_only_gpus("sm90", 2, 80 * 2 ** 30)
-    mesh = Mesh(np.asarray(gpus), ("data",), axis_types=(AxisType.Explicit,))
-
-    def placed(shape, spec):
-        return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
-
-    rows, kernel = placed((16, 256), PartitionSpec()), placed((256, 128), PartitionSpec())
-    whole, split = placed((128,), PartitionSpec()), placed((128,), PartitionSpec("data"))
     hooked = []
 
     def decided(rows, kernel, bias):
@@ -755,10 +747,17 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
         hooked.append(projections.bias_hook(rows, kernel, bias, jnp.bfloat16, None) is not None)
         return rows
 
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), jax.set_mesh(mesh):
-        for bias in (whole, split):
-            jax.jit(decided).trace(rows, kernel, bias)
-    assert hooked == [True, False], hooked
+    for count, spec in ((2, PartitionSpec("data")), (1, PartitionSpec())):
+        gpus = generation.compile_only_gpus("sm90", count, 80 * 2 ** 30)
+        mesh = Mesh(np.asarray(gpus), ("data",), axis_types=(AxisType.Explicit,))
+
+        def placed(shape, spec, mesh=mesh):
+            return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
+
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), jax.set_mesh(mesh):
+            jax.jit(decided).trace(placed((16, 256), PartitionSpec()), placed((256, 128), PartitionSpec()),
+                                   placed((128,), spec))
+    assert hooked == [False, True], hooked
 
 
 def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutlass_launch(monkeypatch):
