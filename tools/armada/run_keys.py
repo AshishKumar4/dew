@@ -13,8 +13,9 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
-from collections.abc import Collection, Container, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -605,10 +606,66 @@ def drawn_whole(spans: Sequence[tuple[int, ...]], start: int, stop: int) -> bool
     return at == stop and bool(spans)
 
 
+def digest_key(commit: str) -> str:
+    """Where commit `commit`'s table of module units (digests.py's `table`) is kept: under the digests' own
+    version (`digests.VERSION`), so a table made by other digest code is never read."""
+    return f"{records.CACHE_PREFIX}-digests/{digests.VERSION}/{commit}"
+
+
+def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
+    """This commit's table of module units read into digests.py's UNITS where another of its tasks kept one,
+    and the call that keeps it, grown by what this task's keys digested, once they are made: a commit's
+    every task keys its rows on the same modules' units, which each digested again (2026-12-02: 11.7 s of a
+    task's 24 s outside pytest). Each entry is read for the text whose digest names it alone, so a table
+    kept partly, or by a task that raced another, makes no key wrong; one not read or not written costs only
+    the digesting. Nothing where the checkout names no commit."""
+    commit = head_commit()
+    if commit is None:
+        return lambda: None
+    held: set[bytes] = set()
+    try:
+        found = store(token).get(digest_key(commit), until=until)
+        if found is not None:
+            digests.seeded(json.loads(found))
+            held = set(digests.UNITS)
+    except (OSError, ValueError, records.r2.R2Error) as failure:
+        print(f"run_keys: commit {commit[:12]}'s digest table not read, its units digested again: "
+              f"{failure!r}", file=sys.stderr)
+
+    def kept() -> None:
+        if set(digests.UNITS) <= held:
+            return
+        body = json.dumps(digests.table(), separators=(",", ":")).encode()
+        if len(body) > records.r2.MAX_BYTES:
+            return
+        try:
+            store(token).put(digest_key(commit), body, until=until)
+        except (OSError, ValueError, records.r2.R2Error) as failure:
+            print(f"run_keys: commit {commit[:12]}'s digest table not kept: {failure!r}", file=sys.stderr)
+
+    return kept
+
+
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
            opened: set[str] | None = None, unkeyed: Container[str] = (),
            changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
            until: float | None = None) -> set[str]:
+    """`_record`, its rows' keys made on this commit's table of module units where one is kept, the table
+    kept again where they digested more (`digest_table`)."""
+    token = os.environ.get("DEW_XLA_CACHE_TOKEN")
+    if not token or "DEW_XLA_CACHE_URL" not in os.environ:
+        return set()
+    kept = digest_table(token, until)
+    try:
+        return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until)
+    finally:
+        kept()
+
+
+def _record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
+            opened: set[str] | None = None, unkeyed: Container[str] = (),
+            changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
+            until: float | None = None) -> set[str]:
     """Keep each row a task ran with the files its tests executed and read, every data file the task's
     processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
     they read the backend and its peak memory on a GPU and its children's pools: `gpu_tier` reads the

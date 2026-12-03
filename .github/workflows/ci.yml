@@ -275,9 +275,8 @@ jobs:
     # A straggler at the end runs again (task.speculative). Tasks share XLA's
     # compilations through the dew-xla-cache Worker (tests/remote_cache.py).
     # Its URL and token are the ARMADA_URL and ARMADA_TOKEN secrets.
-    # Suite tasks run on the CPU class .armada.json pins (task.cpu; why, in
-    # tools/ci/suite.sh): armada replaces a container on another CPU model
-    # before it takes a task, and a row is recorded, and reused, on its class.
+    # Suite tasks run on any CPU class (tools/ci/suite.sh says why), a row
+    # recorded, and reused, on the class it ran on.
     # This job sends the commit, waits, and prints each red row's output; a
     # failed test, a test skipped on a missing import and a file left
     # unreported each fail it. A commit armada already graded green is not
