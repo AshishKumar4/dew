@@ -38,14 +38,15 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
     - Non-batchable forced kernels (`mosaic`, or CPU-interpreted `triton`) run the named kernel once a batch
       element (`lax.map` of `element_fn`, the batched call itself where given, so an enclosing vmap batches
       each element's call by this rule again: a nested vmap over a side alone), as the unmapped calls run,
-      never silently XLA's; a call whose route was selected for it (`named`) likewise, its route kept.
+      never silently XLA's; a call whose route was selected for it (`named`) likewise, its route kept
+      before any kernel the context names (as `grouped_matmul.launched` ranks them).
     - Auto selection (`forced is None`) maps `portable_fn` cleanly."""
     from dew.nn.kernels import generation, selection, xla_products
 
     in_axes = jax.tree.map(lambda batched: 0 if batched else None, tuple(in_batched))
     chosen = selection.forced(generation.Choice.GROUPED_MATMUL)
-    batchable = (chosen in ('cutlass', 'xla')
-                 or (chosen == 'triton' and not xla_products.interpreted(interpret_on_cpu)))
+    batchable = not named and (chosen in ('cutlass', 'xla')
+                               or (chosen == 'triton' and not xla_products.interpreted(interpret_on_cpu)))
     if batchable:
         mapped = jax.vmap(dispatch_fn, in_axes=in_axes)(*args)
     elif chosen is not None or named:

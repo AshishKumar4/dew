@@ -33,12 +33,11 @@ accumulator only where the epilogue's VJP reads it.
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -48,8 +47,6 @@ from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
-from dew import _cache
-from dew._facts import Held
 from dew.algebra import bits
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
@@ -241,51 +238,6 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                                    kind=KernelGlue(), nested=not any(named), primal=primal))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside)
-
-
-_EPILOGUE_DECISIONS: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
-
-
-def takes_epilogue(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct,
-                   epilogue: Hook, *, out_dtype, precision: PrecisionLike = None) -> bool:
-    """Whether a launch takes `gemm(rows, matrix, epilogue=epilogue)`'s forward on the call's target, as
-    `gemm` selects it (`matrix` one `[depth, width]`): False where XLA's program runs it or a kernel the
-    call names (`generation.chosen`) refuses the hooked call (`selection.KernelRefused`: CUTLASS takes no
-    epilogue), where the caller runs the bare product and its epilogue apart. Read reporting nothing
-    (`generation.routes`' `alone`), decided once a key (`_cache.holding`, as `projections.launched`): the
-    operands' shapes and dtypes, the epilogue's function and its sides' shapes, dtypes and axes, and the
-    context a kernel is chosen in, so a layer's projections ask once for every layer sharing one epilogue
-    function."""
-    from dew.algebra.fusion import DECISIONS_HELD, choice_context
-
-    if epilogue.fn is None:
-        raise ValueError("takes_epilogue asks of an epilogue; NO_HOOK given")
-    function = epilogue.fn
-
-    def typed(value):
-        return jax.ShapeDtypeStruct(value.shape, value.dtype)
-
-    sides = tuple(typed(side.value) for side in epilogue.sides)
-
-    def made() -> bool:
-        def traced(rows, matrix, *values):
-            stated = Hook(function, tuple(dataclasses.replace(side, value=value) for side, value
-                                             in zip(epilogue.sides, values, strict=True)))
-            return gemm(rows, matrix, epilogue=stated, out_dtype=out_dtype, precision=precision)
-
-        with generation.routes(alone=True) as found:
-            try:
-                jax.eval_shape(traced, typed(rows), typed(matrix), *sides)
-            except selection.KernelRefused:
-                return False
-        return any(route.choice == generation.Choice.GROUPED_MATMUL and route.kernel != 'xla'
-                   for route in found)
-
-    # The epilogue by its function itself: traced only by the forward the probe runs, at the signature
-    # `gemm` calls it at, never at a guessed one (a float64 call's accumulator, a groups' side's rows).
-    key = (typed(rows), typed(matrix), jnp.dtype(out_dtype), str(precision), function, sides,
-           tuple(side.axes for side in epilogue.sides), choice_context())
-    return _cache.holding(_EPILOGUE_DECISIONS, key, made, DECISIONS_HELD)
 
 
 def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | None:
