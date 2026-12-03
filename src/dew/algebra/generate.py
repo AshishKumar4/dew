@@ -119,6 +119,11 @@ class TangentForm:
     meaning: Callable
     cases: Cases
     layout: str = "elementwise"
+    excused: bool = True
+    """Whether a position where the meaning's own JAX derivative is not finite holds no candidate to be
+    (the every-order contract's plain formula, tests/contract_support.py's `plain_fn`); False holds every
+    candidate finite wherever the float64 truth is, a site whose written rule exists because that
+    derivative overflows or flushes where its value does not."""
 
     def __post_init__(self):
         if self.layout not in LAYOUTS:
@@ -407,18 +412,21 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
 
 
 def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases, *,
-             truth: Callable, primals: int | None = None) -> Callable[[Callable], bool]:
+             truth: Callable, primals: int | None = None,
+             plain: Callable | None = None) -> Callable[[Callable], bool]:
     """Whether a candidate is finite wherever `truth` (float64) is, over every draw of every family of
     `cases` at its seeds: a value not finite where the truth's is, a default kernel's P0
     (docs/design/testing.md), refuses a candidate, the form as written with it (`error.choose`'s
     `in_range`). A derived tangent's (`primals`, the count of its primals, its operands
     `(*primals, *directions, *values)`) is held at its second order too, as JAX differentiates its rule:
     along a second direction of its primals, its values moving as the candidate itself states
-    (`_second_order`), against its truth's own derivative."""
+    (`_second_order`), against its truth's own derivative. With `plain` (the plain formula, as the
+    every-order contract's `plain_fn`), a position where its own value is not finite is held by none."""
     from dew import algebra
     from dew.nn.kernels import options
 
     true_of = options.owned_program(truth)
+    plain_of = None if plain is None else options.owned_program(plain)
 
     def held(candidate: Callable) -> bool:
         ours = options.owned_program(candidate)
@@ -427,6 +435,7 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                 values = drawn(seed, operands)
                 with algebra.passes(on=False):
                     mine = ours(*values)
+                    base = None if plain_of is None else plain_of(*values)
                     with jax.enable_x64(new_val=True):
                         true = true_of(*map(_widened, values))
                     if primals is not None:
@@ -434,10 +443,12 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                         along = tuple(np.asarray(second.standard_normal(np.shape(value)),
                                                  np.asarray(value).dtype) for value in values[:primals])
                         mine = (mine, _second_order(candidate, values, along, primals))
+                        if plain is not None:
+                            base = (base, _second_order(plain, values, along, primals))
                         with jax.enable_x64(new_val=True):
                             true = (true, _second_order(truth, tuple(map(_widened, values)),
                                                         tuple(map(_widened, along)), primals, reads=False))
-                if _escapes(mine, true):
+                if _escapes(mine, true, base):
                     return False
         return True
     return held
@@ -455,12 +466,18 @@ def _second_order(tangent: Callable, values: tuple, along: tuple, primals: int, 
     return jax.jvp(tangent, tuple(values), (*along, *zeros, *rest))[1]
 
 
-def _escapes(ours, truth) -> bool:
-    """Whether a leaf of `ours` is not finite where `truth`'s is, rounded to that leaf's dtype: a truth past
-    the dtype's largest is no value a form of it holds."""
-    return any(bool(np.any(np.isfinite(np.asarray(jnp.asarray(true).astype(jnp.asarray(mine).dtype)))
-                           & ~np.isfinite(np.asarray(mine))))
-               for mine, true in zip(jax.tree.leaves(ours), jax.tree.leaves(truth), strict=True))
+def _escapes(ours, truth, plain=None) -> bool:
+    """Whether a leaf of `ours` is not finite where `truth`'s is, rounded to that leaf's dtype (a truth past
+    the dtype's largest is no value a form of it holds), and where `plain`'s, where given, is finite too."""
+    plains = jax.tree.leaves(truth) if plain is None else jax.tree.leaves(plain)
+    for mine, true, base in zip(jax.tree.leaves(ours), jax.tree.leaves(truth), plains, strict=True):
+        mine = np.asarray(mine)
+        held = np.isfinite(np.asarray(jnp.asarray(true).astype(mine.dtype)))
+        if plain is not None:
+            held &= np.isfinite(np.asarray(base))
+        if np.any(held & ~np.isfinite(mine)):
+            return True
+    return False
 
 
 def _widened(value) -> jax.Array:
@@ -511,7 +528,8 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
                                     draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
                                     families={label: tangents.drawn(form.meaning, drawn, len(primals))
                                               for label, drawn in form.cases.families.items()})
-        held = in_range(function, operands, cases, truth=truth, primals=len(primals))
+        held = in_range(function, operands, cases, truth=truth, primals=len(primals),
+                        plain=function if form.excused else None)
         for target in form.cases.targets:
             for policy in form.cases.policies:
                 label = f"{qualified} ({policy}, {target}, {case})"
@@ -626,6 +644,39 @@ def _admit_components(module: str, chosen: Sequence[_Chosen], text: str) -> None
         printed.held(flat, found.written)
         if not admits(form.truth, found.operands, form.cases, label)(candidate, written):
             raise ValueError(f"{label}: the emitted entrypoint did not pass Check 1")
+
+
+@contextlib.contextmanager
+def _bootstrapping() -> Iterator[None]:
+    """Generation's own derived tangents (`_bootstrap`), the written module's restored after it."""
+    from dew.algebra import tangents
+
+    held = sys.modules.get(tangents.GENERATED)
+    try:
+        yield
+    finally:
+        if held is None:
+            sys.modules.pop(tangents.GENERATED, None)
+        else:
+            sys.modules[tangents.GENERATED] = held
+
+
+def _bootstrap(module: str, chosen: Sequence[_Chosen], declared: Sequence[str]) -> None:
+    """The derived tangents chosen so far loaded as their generated module (`tangents.GENERATED`), so a
+    later declaration whose candidates differentiate an earlier one's site (a logistic's through Dew's
+    accurate exponential) runs its generated form, as a run of the written module does: each tangent is
+    generated over those before it, in its declaring module's order."""
+    import types
+
+    from dew.algebra import tangents
+
+    emitted, factored = _emitted({module: chosen})
+    made = {one.name for one in chosen}
+    names = [qualified for qualified in declared if qualified.rsplit(".", 1)[1] in made]
+    _, text = _written(module, chosen, names, emitted[module], factored)
+    loaded = types.ModuleType(tangents.GENERATED)
+    loaded.__dict__.update(printed.loaded_module(text, tangents.GENERATED))
+    sys.modules[tangents.GENERATED] = loaded
 
 
 def _bodies(chosen: Sequence[_Chosen], numbered: collections.Counter[str], reserved: Collection[str]):
@@ -875,11 +926,20 @@ def generate(*, check: bool = False) -> tuple[Generated, ...]:
     for qualified in sorted(DECLARATIONS):
         if (module := qualified.rsplit(".", 1)[0]) in DECLARING:
             by_module.setdefault(module, []).append(qualified)
+    # A module's derived tangents in the order it declares them: each is generated over those before it
+    # (`_bootstrap`), a logistic's after the exponential its forward reads.
+    for module, declared in by_module.items():
+        if any(isinstance(DECLARATIONS[qualified], TangentForm) for qualified in declared):
+            by_module[module] = [qualified for qualified in DECLARATIONS if qualified in declared]
     sets = tuple(found.name for found in rules.admitted(accurate=False, dev=True))
-    with configured_precision(GENERATION_MATMUL):
-        found = {module: [one for qualified in declared
-                          for one in _chosen(qualified, DECLARATIONS[qualified])]
-                 for module, declared in by_module.items()}
+    with configured_precision(GENERATION_MATMUL), _bootstrapping():
+        found: dict[str, list[_Chosen]] = {}
+        for module, declared in by_module.items():
+            found[module] = []
+            for qualified in declared:
+                found[module] += _chosen(qualified, DECLARATIONS[qualified])
+                if isinstance(DECLARATIONS[qualified], TangentForm):
+                    _bootstrap(module, found[module], declared)
         emitted, factored = _emitted(found)
         texts = {module: _written(module, found[module], by_module[module], emitted[module], factored)
                  for module in by_module}
