@@ -19,9 +19,9 @@ from dew.interop import Pretrained
 from dew.interop.hf_decoders import translate_config, translate_weights
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
-DECODE_SEEDS = {"qwen35": 8, "qwen3_next": 8, "gemma3n": 32}
+DECODE_SEEDS = {"qwen35": 8, "qwen3_next": 8, "gemma3n": 64}
 """Each checkpoint's declared check-1 seeds for its cached decode against its parallel forward, sized by
-`seeds_for` on armada."""
+`seeds_for` on armada; Gemma 3n's over two rows on an EPYC 7713 and a 9684X."""
 
 # --------------------------------------------------------------------------
 # Gemma 4 gaps: per-layer input embeddings and cross-layer KV sharing
@@ -455,4 +455,4 @@ def test_gemma3n_decodes_through_the_cache_as_it_scores_in_parallel():
     (check 1, ledger 2739)."""
     assert_decodes_as_it_scores(Pretrained.load(GEMMA3N, dtype="float32", max_seq_len=16),
                                 "gemma3n decode", seeds=DECODE_SEEDS["gemma3n"], prefill=1, length=12,
-                                salt=0x2739, rows=1)
+                                salt=0x2739)
