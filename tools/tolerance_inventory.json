@@ -345,10 +345,6 @@
    "comparisons": 4,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_models.py": {
-   "comparisons": 10,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_moe.py": {
    "comparisons": 10,
    "lane": "Models, Serving & RL"
