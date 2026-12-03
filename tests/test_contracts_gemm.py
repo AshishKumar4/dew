@@ -138,6 +138,34 @@ def test_a_grouped_gemm_holds_every_order(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_normed_product_holds_every_order(edge):
+    """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
+    and the projection's through `generation.linear_tangent`), each family's rounding order: every order
+    runs in the rows, the norm's weight and the matrix, finite wherever float64 is a normal float32 and
+    wherever the plain norm times the matrix is, at values whose products near float32's ends."""
+    from dew.nn.kernels.normed_product import normed_product
+
+    def inputs(seed: int, scale: float) -> tuple:
+        (cotangent,) = normal_draw([151, seed], (6, 4))
+        return (normal_draw([149, seed], (6, 16), (16,), (16, 4), scale=scale),
+                normal_draw([150, seed], (6, 16), (16,), (16, 4), scale=scale), cotangent)
+
+    for offset, after_cast in ((False, True), (True, False)):
+        def fused(rows, scale, matrix, offset=offset, after_cast=after_cast):
+            return normed_product(rows, scale, matrix, epsilon=1e-6, scale_offset=offset,
+                                  scale_after_cast=after_cast, out_dtype=rows.dtype)
+
+        def plain(rows, scale, matrix, offset=offset):
+            wide = rows.astype(jnp.result_type(rows.dtype, jnp.float32))
+            normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
+            return (normed * (1 + scale if offset else scale)) @ matrix
+
+        assert_drawn_contract(fused, inputs, EDGES[edge],
+                              f"a normed product ({'1 + w' if offset else 'w'}) {edge}", truth_fn=plain,
+                              plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_matrices_side_by_side_hold_every_order(edge):
     """`gemm.gemm` of matrices side by side (`beside`: the rows' products with each, each its own output,
     its custom derivative the grouped GEMM's, through `generation.linear_tangent`): every order runs in the
