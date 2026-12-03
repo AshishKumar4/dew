@@ -164,8 +164,7 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
             scale: float | None = None, delta: bool = True, wide: bool = False,
             family: mosaic.Family | None = None, interpret: bool = False,
             rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-            decay_bound: float | None = None,
-                ranged: bool = False, skip=None,
+            decay_bound: float | None = None, unit_write: bool = False, ranged: bool = False, skip=None,
             forked: ForkedTable | None = None, reads=None, normed: norms.OutputNorm | None = None,
             gate=None, weight=None):
     """The chunked rule's forward on this mainloop: `(o [B, T, HV, Dv], final [B, HV, Dk, Dv])` for `q`, `k`
@@ -203,7 +202,7 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
                                  max_segments=max_segments, scale=scale, delta=delta, tiles=tiles, wide=wide,
                                  family=family, interpret=interpret, keeps=False,
                                  rounded=rounded, apart=apart, values_gated=values_gated,
-                                 unit_pairs=unit_pairs,
+                                 unit_pairs=unit_pairs, unit_write=unit_write,
                                  decay_bound=decay_bound, ranged=ranged, skip=skip, forked=forked,
                                  reads=reads, normed=normed, gate=gate, weight=weight)
     return out, final
@@ -215,8 +214,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                  family: mosaic.Family | None = None, interpret: bool = False,
                  keeps: bool = True,
                  rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-                 decay_bound: float | None = None,
-                     ranged: bool = False,
+                 decay_bound: float | None = None, unit_write: bool = False, ranged: bool = False,
                  skip=None, forked: ForkedTable | None = None,
                  reads=None, normed: norms.OutputNorm | None = None, gate=None,
                  weight=None) -> tuple:
@@ -234,8 +232,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     run = prepared(q, k, v, g, beta, h0, starts=starts, max_segments=max_segments, scale=scale, delta=delta,
                    tiles=tiles, family=family, interpret=interpret, keeps=keeps, firsts=firsts,
                    rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                   decay_bound=decay_bound,
-                       ranged=ranged, forked=forked,
+                   decay_bound=decay_bound, unit_write=unit_write, ranged=ranged, forked=forked,
                    out_dtype=jnp.float32 if wide else None, skipped=skip is not None, reads=reads)
     call, tiles, out_dtype = run.call, run.tiles, run.landed
     # The skip in the launch that holds the values as given (`Call.gated_keys`); where they hold them gated,
@@ -351,6 +348,16 @@ def _paired(q, k, decays, beta, taken, call, *, scale: float, solves: bool, pref
     return (*_intra(q, k, prefix, beta, taken, own, call, scale=scale, solves=solves, reads=reads), prefix)
 
 
+def _scalar_prefix(g, decays, taken, chunks, chunk, heads):
+    """Lay both compensated scalar prefix words out for each head's walkers."""
+    if g.ndim == 1:
+        count = jnp.minimum(jnp.arange(1, chunk + 1), taken[:, None]).astype(g.dtype)
+        halves = algebra.constant_prefix(g, count)
+    else:
+        halves = algebra.prefix(decays.reshape(chunks, chunk, -1))
+    return tuple(x.reshape(chunks * chunk, heads).T for x in halves)
+
+
 def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool, delta: bool,
            skipped: bool) -> mosaic.Family:
     """The bundle a call of these forms issues by (`family`, the device's where None, `family_of`), refusing
@@ -395,7 +402,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
              firsts=None, inverse=None, kept=None, keeps: bool = True, rounded: bool = False, apart: int = 0,
              values_gated: bool = False, unit_pairs: bool = False,
              decay_bound: float | None = None, ranged: bool = False, forked=None,
-             out_dtype=None, skipped: bool = False, reads=None) -> _Run:
+             out_dtype=None, skipped: bool = False, reads=None, unit_write: bool = False) -> _Run:
     """`forward`'s operands checked, padded and laid, and its launches before the output run: under a decay a
     head the solve's but where its `inverse` is given, and the weighted and states launches' but where their
     `kept` values, `(w, h, corrected, stored, prefix)`, are (`kept_forward`'s; its final memory then None;
@@ -451,7 +458,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     call = Call(heads, heads // k.shape[2], width, columns, rows, given, held, per_key, delta, family,
                 interpret, target, tiles.chunk, ranged=ranged, apart=apart, values_gated=values_gated,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
-                residents=tiles.residents, keys=tiles.keys, alone=not keeps)
+                residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
+                local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
+                alone=not keeps)
     _record_observed(call)
     table = None if forked is None else tabled(forked, width, columns)
     # A skip reads the values a launch holds as given (`Call.gated_keys`); else it is added after them.
@@ -461,7 +470,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # The system's rows and the weights the reads' where the call takes them, else the keys'.
     reads, rows_of = (reads[0], reads[0]) if reads else (None, k)
     a, w, u, keys, scores, system = None, None, v, k, None, []
-    decays = laid(g).reshape(rows, -1)
+    decays = None if g.ndim == 1 else laid(g).reshape(rows, -1)
     if per_key:
         # A decay a key dimension's prefix's limbs `[R, HV * Dk]` and its scores, and its system's inverse
         # where the call solves it (no inverse given), merged after the walk's pairs (`_paired`).
@@ -469,9 +478,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
         scores, *system, prefix = _paired(q, k, decays, beta, taken, call, scale=scale, solves=solves,
                                           prefix=None if kept is None else kept[4], reads=reads)
     else:
-        # A decay a head's halves, a head's row of vectors `[HV, R]` each.
-        halves = algebra.prefix(decays.reshape(chunks, call.chunk, -1))
-        prefix = tuple(x.reshape(rows, heads).T for x in halves)
+        prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads)
     if per_key and delta and kept is not None:
         # The forward's inverse, weights, memories and corrected values given (`kept`): its scores and gated
         # keys alone formed again, the weighted launch without the delta rule's system.
