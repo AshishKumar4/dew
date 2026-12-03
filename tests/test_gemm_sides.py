@@ -321,7 +321,7 @@ def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
 
     (got,) = jax.vjp(hooked, bias)[1](dy)
     (want,) = jax.vjp(ruled, bias)[1](dy)
-    np.testing.assert_array_equal(np.asarray(got[0], np.float64), np.asarray(want, np.float64))
+    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(want, np.float64))
 
 
 @pytest.mark.parametrize(("kernel", "taken"), [("cutlass", False), ("xla", False), ("mosaic", True)])
