@@ -240,8 +240,7 @@ def _steps_its_gradient(name: str, model, variables, inputs, **apply) -> None:
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", WITNESSED)
 def test_a_checkpoints_remat_rungs_climb_and_restore(name):
-    """A loaded checkpoint's stack a layer at a time (`stacked`) climbs the ladder and restores its rungs;
-    scanned, its scanned twin's (`test_a_scanned_checkpoints_remat_rungs_climb`)."""
+    """A loaded checkpoint's stack a layer at a time (`stacked`) climbs the ladder and restores its rungs."""
     source = loaded(name)
     with stacked(scanned=False):
         _climbs_and_restores(source.model, source.variables, (tokens(name),), method="logits")
