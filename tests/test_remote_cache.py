@@ -771,6 +771,56 @@ def test_a_tasks_switches_of_bundle_list_the_cache_directory_once_and_each_keeps
         assert held == {f"jit_{index}-1"}, file
 
 
+def test_a_map_tasks_bundle_restores_its_certification_store_merged_and_writes_none_outside_the_stores(
+        cache_worker, tmp_path, monkeypatch):
+    """A check-1 map task's bundle carries the certification store its run wrote (`remote_cache.VERDICTS`, row
+    15095), by a key that is a file name in one directory as every bundle key is (`unpacked`): a task on
+    another machine's cache restores its programs and merges the store into its own, keeping its own entries;
+    a bundle whose store key names a path outside the autotune stores is left out, nothing written there. A
+    row's process, which runs once a train, carries no store and restores none."""
+    import json
+
+    from check1_wire import DRAWS
+
+    monkeypatch.setenv(DRAWS, "0:1")
+
+    url, stored, _ = cache_worker
+    relative = Path("autotune/jaxlib-x/kernels/jax-y/certified_sm90.json")
+
+    def store(directory: Path, *keys: str) -> Path:
+        path = directory / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries = [{"certified": key, "verdict": {}} for key in keys]
+        path.write_text(json.dumps({"target": "sm90", "data": entries}))
+        return path
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    cache = remote_cache.RemoteCache(first, url, "token", "jax/cpu")
+    cache.opened("tests/test_a.py")
+    compiled(first, "jit_a-1")
+    store(first, "certified-here")
+    cache.drain()
+    own = store(second, "certified-there")
+    restoring = remote_cache.RemoteCache(second, url, "token", "jax/cpu")
+    restoring.opened("tests/test_a.py")
+    assert (second / f"jit_a-1{remote_cache.SUFFIX}").read_bytes() == b"executable"
+    assert {entry["certified"] for entry in json.loads(own.read_text())["data"]} == {"certified-here",
+                                                                                      "certified-there"}
+    hostile = remote_cache.VERDICTS + "..%2F..%2Fescaped.json"
+    stored["/jax/cpu/bundles/tests/test_b.py"] = remote_cache.packed(
+        [(hostile, json.dumps({"target": "sm90", "data": []}).encode())])
+    restoring.opened("tests/test_b.py")
+    restoring.drain()
+    assert not (tmp_path / "escaped.json").exists() and not (tmp_path.parent / "escaped.json").exists()
+    monkeypatch.delenv(DRAWS)
+    third = tmp_path / "third"
+    third.mkdir()
+    remote_cache.RemoteCache(third, url, "token", "jax/cpu").opened("tests/test_a.py")
+    assert (third / f"jit_a-1{remote_cache.SUFFIX}").is_file() and not (third / relative).exists()
+
+
 def past_the_bound(cache_worker, tmp_path: Path, monkeypatch, file: str) -> remote_cache.RemoteCache:
     """A cache in `tmp_path`/first, under a bound of 1000 bytes, whose `file`'s tests compiled two programs of
     600 bytes, together past it: its bundle holds them in two chunks once the cache closes the file."""

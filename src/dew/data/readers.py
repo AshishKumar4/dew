@@ -320,15 +320,15 @@ class _PerShare(Forwarding):
         return self._position_text({_position.REPLICATED: saved} if self._replicated else saved)
 
     def set_state(self, state: bytes) -> None:
-        held = _position.replicated(state)
-        if self._replicated != (held is not None):
+        elastic, read = _position.per_share_read(state)
+        if self._replicated != elastic:
             raise PlanChanged(
                 ("topology",),
                 "this read is elastic, and the saved position is one share's own offset; resume it with the "
                 "chain that saved it (without .elastic())" if self._replicated else
                 "the saved position is an elastic read's, and this read is per share; resume it with "
                 ".elastic() on the chain")
-        decoded = _position.per_share(state)
+        decoded = read()
         written = record(decoded.get(_position.PLAN), "saved data plan")
         self._plan.check(written, resume=self._resume)
         saved = record(decoded.get("iterator"), "saved Grain iterator")

@@ -875,47 +875,79 @@ def _boundary(extents: tuple[int, int, int, int], tile) -> tuple:
     return (groups == 1, rows // groups < tile.block_m, edge(depth, tile.block_k), edge(width, tile.block_n))
 
 
-def _by_form(names: tuple[str, ...], forms_of: Callable[[str], set[str]]) -> list:
-    """A test each form `forms_of(generation)` names for each generation of `names`, marked as
-    `generations` marks it: `(generation, form)`, stated without deriving a tile, so collecting the
-    module derives nothing (row 5492: a derivation of every case at import cost each of the gate's rows
-    ~41 s)."""
-    return [pytest.param(name, form, marks=param.marks, id=f"{name}-{form}")
-            for param in generations(*names) for name in param.values for form in sorted(forms_of(name))]
+GATE_PARTS = {
+    "plain forwards": ("forward", "forward bf16", "forward fp16", "forward fp8", "cast forward"),
+    "summed forwards": ("forward exact fp32", "paired forward", "paired forward exact fp32",
+                        "paired swiglu forward"),
+    "prologue forwards": ("normed biased forward", "fp16 normed biased forward", "gated forward"),
+    "epilogue forwards": ("residual forward", "two bf16 outputs forward", "scaled forward",
+                          "row scaled forward"),
+    "input gradients": ("input gradient", "input gradient fp16", "input gradient exact fp32",
+                        "normed biased input gradient"),
+    "kernel gradients": ("kernel gradient", "kernel gradient fp32", "kernel gradient fp16",
+                         "kernel gradient exact fp32"),
+    "dense and hooked kernel gradients": ("dense kernel gradient", "dense kernel gradient exact fp32",
+                                          "normed kernel gradient", "exact normed kernel gradient",
+                                          "gated kernel gradient"),
+}
+"""The compile gate's forms by the part of a generation's a test compiles in one process: a few minutes of
+compiles each, where a test a form paid its process's start, 12.7 s of a form's 68 s on main's CI
+(a86ce63ea3b: 1,920 of the gate's 12,853 row-seconds)."""
+
+
+def _by_part(names: tuple[str, ...], forms_of: Callable[[str], set[str]]) -> list:
+    """A test each part of `GATE_PARTS` holding forms `forms_of(generation)` names, and one of the forms no
+    part names (`other`), for each generation of `names`, marked as `generations` marks it:
+    `(generation, forms)`, stated without deriving a tile, so collecting the module derives nothing (row
+    5492: a derivation of every case at import cost each of the gate's rows ~41 s)."""
+    parted = {form for forms in GATE_PARTS.values() for form in forms}
+    found = []
+    for param in generations(*names):
+        for name in param.values:
+            forms = forms_of(name)
+            parts = {**{part: forms & set(members) for part, members in GATE_PARTS.items()},
+                     "other": forms - parted}
+            found += [pytest.param(name, tuple(sorted(held)), marks=param.marks, id=f"{name}-{part}")
+                      for part, held in parts.items() if held]
+    return found
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "form"), _by_form(gate_generations(stated=True), _gate_forms))
-def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name, form):
-    """Every distinct GEMM Mosaic GPU kernel of a form a generation runs at a real projection (`_gate_cases`),
-    a test each form, at the tile its launch settles on as a call (its certification refusing a derived tile
-    whose kernels spill, its derivation taking the next), compiled by Mosaic for a compile-only device of the
-    generation on this CPU through ptxas, with the JAX this checkout pins. Required launches must spill
-    nothing under every CUDA build the gate judges and state the model its shared bytes are checked by;
-    compiler errors and missing reports fail any. A tile another build's certification would settle on
-    before or past the gate build's goes unqualified here, as a tile a build stepped down to did when the gate
-    compiled the derived tile (row 10766). Beside them, each launch form of the form's family
-    contract (`_contract_cases`: each consumer count) lowers within the block spilling nothing, before any
-    consumer adopts a Family head; no version guard skips it."""
+@pytest.mark.parametrize(("generation_name", "forms"), _by_part(gate_generations(stated=True), _gate_forms))
+def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name, forms):
+    """Every distinct GEMM Mosaic GPU kernel of each of `forms` a generation runs at a real projection
+    (`_gate_cases`), a part of the gate's forms a test (`GATE_PARTS`), at the tile its launch settles on as a
+    call (its certification refusing a derived tile whose kernels spill, its derivation taking the next),
+    compiled by Mosaic for a compile-only device of the generation on this CPU through ptxas, with the JAX
+    this checkout pins. Required launches must spill nothing under every CUDA build the gate judges and state
+    the model its shared bytes are checked by; compiler errors and missing reports fail any, each failure
+    named by its form. A tile another build's certification would settle on before or past the gate build's
+    goes unqualified here, as a tile a build stepped down to did when the gate compiled the derived tile (row
+    10766). Beside them, each launch form of the form's family contract (`_contract_cases`: each consumer
+    count) lowers within the block spilling nothing, before any consumer adopts a Family head; no version
+    guard skips it."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    # The gate's certifications refuse within its own refusals, none of them read by another test's
-    # derivation (`report.refusals`).
-    with report.refusals():
-        cases = [each.case for each in _gate_cases(generation_name, form)]
-        contract = ([each.case for each in _contract_cases(generation_name, form)]
-                    if form in _family_forms(generation_name) else [])
-        assert cases
-        # The contract's witnesses first, each its own kernels' first compile in the process, whose reports
-        # the gate reads (Mosaic compiles a module once a process); the gate's launches then certify as they
-        # trace.
-        found = compile_mosaic_kernels(contract + cases, generation_name)
-    failed = failures(found) + mosaic_failures(found[:len(contract)])
-    required = [record for case, record in zip(cases, found[len(contract):], strict=True) if case.required]
-    failed += mosaic_failures(required, traced_models=True)
+    failed = []
+    for form in forms:
+        # The gate's certifications refuse within its own refusals, none of them read by another test's
+        # derivation, nor by another form's (`report.refusals`).
+        with report.refusals():
+            cases = [each.case for each in _gate_cases(generation_name, form)]
+            contract = ([each.case for each in _contract_cases(generation_name, form)]
+                        if form in _family_forms(generation_name) else [])
+            # The contract's witnesses first, each its own kernels' first compile in the process, whose
+            # reports the gate reads (Mosaic compiles a module once a process); the gate's launches then
+            # certify as they trace.
+            found = compile_mosaic_kernels(contract + cases, generation_name) if cases else []
+        gated = zip(cases, found[len(contract):], strict=True)
+        required = [record for case, record in gated if case.required]
+        failed += [f"{form}: {failure}" for failure in (
+            ([] if cases else ["it has no case at any projection"]) + failures(found)
+            + mosaic_failures(found[:len(contract)]) + mosaic_failures(required, traced_models=True)
+            + [f"{record['name']} reads no kernel of its own" for record in found
+               if not record["kernels"] or any(kernel["unread"] for kernel in record["kernels"])])]
     assert not failed, "\n".join(failed)
-    assert all(record["kernels"] and all(not kernel["unread"] for kernel in record["kernels"])
-               for record in found)
 
 
 GATHERED_ON_A_B200 = {
@@ -1913,11 +1945,11 @@ def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
     (`report.kernel_modules`) or two binaries (`reports`) of one raise."""
     from kernel_compile import reports
 
-    from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.lowered import KernelCall, KernelsOfOneName
 
     calls = [KernelCall("mosaic_gpu", "k", b"", module, None, "0123456789") for module in ("aa", "bb")]
     assert report.kernel_modules(calls[:1]) == {"k__l0123456789": "aa"}
-    with pytest.raises(report.KernelsOfOneName):
+    with pytest.raises(KernelsOfOneName):
         report.kernel_modules(calls)
     binaries = [assembled.Binary("k", "0123456789", registers, 0, "mosaic_gpu") for registers in (168, 200)]
     assert len(reports({}, binaries[:1])) == 1

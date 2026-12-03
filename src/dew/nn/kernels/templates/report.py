@@ -33,15 +33,7 @@ from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested, deviceless, xla_flag
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import assemblers, lowerings
-from dew.nn.kernels.templates.assembled import (
-    MOSAIC_TARGET,
-    SERIALIZED,
-    Binary,
-    binaries,
-    carried,
-    kernel_of,
-    launch_name,
-)
+from dew.nn.kernels.templates.assembled import SERIALIZED, Binary, binaries, kernel_of, launch_name
 
 if TYPE_CHECKING:
     import tokamax
@@ -202,6 +194,10 @@ class _Registry:
     """Each program's whole pass, in seconds: its walks of its bodies and windows beside its regions'."""
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     """Each stored derivation's lookup by its outcome (`record_stored`)."""
+    kept: set[tuple[str, Hashable]] = dataclasses.field(default_factory=set)
+    """Each refusal (`refused`'s key) its launch's derivation offers again past it (`keep_refusal`): a program
+    traced or lowered afresh launches it again, so none is asked for it (`refused_in`, `settled`); dropped as
+    its launch is refused at another config (`_entered`), which may change what it offers."""
     by_launch: dict[str, frozenset] = dataclasses.field(default_factory=dict)
     """`refusals_of`'s answers by launch identity, each dropped as a refusal of its launch is recorded: read
     for every config a derivation weighs, each answer gathered from every launch's refusals took 426 of a
@@ -447,36 +443,11 @@ def launch_metadata() -> bytes:
     return b"" if digest is None else digest.encode()
 
 
-class KernelsOfOneName(ValueError):
-    """Two kernels of one name and launch (`kernel_bodies`), whose evidence would be one's."""
-
-
-def kernel_bodies(calls: Iterable["KernelCall"]) -> dict[str, "KernelCall"]:
-    """Each kernel call by its kernel's name and launch (`launch_name`), the key every record of a kernel's
-    evidence reads (its module, binary, PTX and register model): two calls of one name and launch whose
-    kernels differ (`_kernel`) raise, as each record would hold one kernel's evidence for both.
-    Dew names a kernel where it launches it (`named`: the name it is given, its launch's digest beside), so
-    two forms of one launch given one name share it whatever their kernels: a training call's keys-alone
-    re-forming beside its weighted launch, both `recurrence_weighted`, whose certification read the one and
-    missed the other's 8-byte spill, and a Triton attention forward's rewalk beside its plain launch, both
-    `attention_forward`. Each form is named apart where Dew names it; this refuses one that is not."""
-    found: dict[str, KernelCall] = {}
-    for call in calls:
-        name = launch_name(call.name, call.launch)
-        if _kernel(found.setdefault(name, call)) != _kernel(call):
-            raise KernelsOfOneName(f"{name} names two kernels: its evidence would be one's")
-    return found
-
-
-def _kernel(call: "KernelCall") -> Hashable:
-    """A call's kernel as its compiler tells kernels apart: a Mosaic GPU kernel's hash (`KernelCall.config`,
-    which Mosaic takes of its module without debug information), any other's IR and config."""
-    return call.config if call.kind == "mosaic_gpu" else (call.ir, call.config)
-
-
 def kernel_modules(calls: Iterable["KernelCall"]) -> dict[str, str]:
     """Each Mosaic GPU call's module (its kernel hash, `KernelCall.config`) by its kernel's name and launch,
-    one kernel a name and launch (`kernel_bodies`)."""
+    one kernel a name and launch (`lowered.kernel_bodies`)."""
+    from dew.nn.kernels.lowered import kernel_bodies
+
     return {name: call.config
             for name, call in kernel_bodies(call for call in calls if call.kind == "mosaic_gpu").items()}
 
@@ -620,6 +591,36 @@ def _refused_launch(identity: str, config: Hashable, kernels,
     _record((identity, config), None, frozenset((kernel, roles.get(kernel)) for kernel in kernels))
 
 
+def keep_refusal(op, arguments: "tokamax.BoundArguments", config: Hashable) -> None:
+    """`op`'s launch of `arguments` refused at `config` kept, in this context's registry: its derivation
+    offers that config again past its refusal (`tuning.KernelOp.keeps`), so no program is traced or lowered
+    afresh for it, its compile keeping its spill as a miss not stepped (`settled`). Keyed as `refuse_launch`
+    keys the refusal it keeps (row 5556: a 4B step's SwiGLU backward, whose block reads no refusal, traced
+    and lowered its step afresh twice or three times a compile, 350 of a cold start's 1126 s)."""
+    _kept_launch(_identity(op, arguments, generation.gpu_target()), config)
+
+
+def _kept_launch(identity: str, config: Hashable) -> None:
+    """The launch of `identity` refused at `config` kept (`keep_refusal`), in this context's registry."""
+    with _GUARD:
+        _registry().kept.add((identity, config))
+
+
+def _kept() -> frozenset[tuple[str, Hashable]]:
+    """The refusals this context's registry keeps (`keep_refusal`)."""
+    with _GUARD:
+        return frozenset(_registry().kept)
+
+
+def kept_since(snapshot: tuple) -> tuple | None:
+    """This context's refusals (`refusal_snapshot`) where it holds some `snapshot` does not and each of them
+    is kept (`keep_refusal`): a trace that read `snapshot` makes the program one under them makes. None
+    where it holds none more, or one more that is not kept."""
+    now, kept = refusal_snapshot(), _kept()
+    added = set(now) - set(snapshot)
+    return now if added and all((identity, config) in kept for identity, config, _ in added) else None
+
+
 _CERTIFYING: contextvars.ContextVar = contextvars.ContextVar("certifying_device", default=None)
 """The device a launch's derived config is certified on (`certified`) where a block names one
 (`certifying`)."""
@@ -655,6 +656,29 @@ _CERTIFIED: dict[tuple, Certification] = {}
 _UNCERTIFIED: dict[tuple, str] = {}
 """Each launch certification could not compile alone (`certified`), by its identity, config, device and
 product: why."""
+
+
+_JUDGED_ALIKE: contextvars.ContextVar[dict[tuple, tuple[dict, str | None]] | None] = _cache.untraced(
+    contextvars.ContextVar("judged_alike", default=None))
+"""Within `judged_alike`, each launch's compile alone (`certified`'s), by its key apart from its judge and the
+placement it lowered on (`_certifying_placement`)."""
+
+
+@contextlib.contextmanager
+def judged_alike() -> Iterator[None]:
+    """Within the block, a launch certified in turn under one judge (`judging`) and again under another, on
+    the same placement, is lowered and compiled alone once: each later judge watches no compile
+    (`Judge.compiling` over none, so it binds no dump) and remakes its own copy of that compile's kernels as
+    its build assembles them, as it remakes its own compile's (`Judge.__call__`), its verdict its own. A
+    launch certified aside (`capture`) compiles as ever. A gate judging a case under each CUDA build GPUs of
+    its generation run, one build after the other, lowers each launch once, where its second build lowered
+    and compiled every launch again: 15 to 20% of a GEMM gate cell's seconds (FS-KC-sm80-input-gradient,
+    17.5 of 97.5 s)."""
+    token = _JUDGED_ALIKE.set({})
+    try:
+        yield
+    finally:
+        _JUDGED_ALIKE.reset(token)
 
 
 _PULLED: contextvars.ContextVar = contextvars.ContextVar("certified_pulled", default=False)
@@ -712,6 +736,9 @@ class _AsideLaunch:
     device: Hashable
     stored: str | None
     reporting: list[tuple]
+    target: "generation.GpuTarget"
+    """The GPU it was queued for, its identity's (`_identity`), which its derivation is read for as it
+    settles (`_offered_again`), whatever GPU is in effect as the block drains."""
     kernels: Future | None = None
     owned: bool = False
 
@@ -801,7 +828,8 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     """Each launch `aside` certified, kept as `certified` keeps one and dropped from the block's pending: a
     launch whose kernels the assembler refuses refused (`refuse_launch`), so a trace that took its config is
     traced afresh (`settled_trace`) and a program lowered at it lowered afresh (`refused_in`), its misses kept
-    for that retry to record (`settling`, which every caller settles within). The keys of those refused."""
+    for that retry to record (`settling`, which every caller settles within), unless its derivation offers
+    the config again (`_offered_again`), which neither retries. The keys of those refused, kept ones aside."""
     settlement = _SETTLING.get()
     assert settlement is not None
     captured = list(aside.pending.items())
@@ -851,19 +879,33 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             spilling = _kept_certification(key, each.op, each.config, each.reverse, kernels, stored,
                                            each.device, read=read).refused
         if spilling:
-            refused.add(key)
             with _GUARD:
                 scopes = tuple(each.reporting)
+            kept = True
             for reporting in scopes:
                 # Refused in each scope its call was taken in, whatever scope drains it.
                 with _reported_in(reporting):
                     _refused_launch(key[0], each.config, {binary.kernel for binary in spilling},
                                     {binary.kernel: binary.spilled_in for binary in spilling})
+                    kept = _offered_again(key[0], each) and kept
                 # Held by the settle (`settling`) until a retry, under its own context, steps past it (row
                 # 11786).
                 settlement.deferred.append((key, Launch(key[0], type(each.op).__name__, each.config),
                                             tuple(spilling), reporting))
+            # A trace afresh would take a kept one again (`keep_refusal`): none is asked for it.
+            if not kept:
+                refused.add(key)
     return frozenset(refused)
+
+
+def _offered_again(identity: str, each: _AsideLaunch) -> bool:
+    """Whether `each`'s launch, refused at its config in this context's registry, has its derivation offer
+    that config again (`tuning.KernelOp.keeps`), read for the GPU it was queued for; kept where so."""
+    with generation.as_target(each.target):
+        offered = each.op.keeps(each.arguments, each.config)
+    if offered:
+        _kept_launch(identity, each.config)
+    return offered
 
 
 def settled_trace[T](trace: Callable[[], T], retrace: Callable[[], T]) -> T:
@@ -1011,11 +1053,12 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     block names), which the program's compile then reuses (Mosaic compiles a module once a process). A
     launch's derivation refuses a config that spills and takes its next (`tuning.KernelOp.taken`), with no
     program retraced, where a compile's refusal retraces the whole program (`settled`): a B200's 4B step
-    stepped its attention forward 19 times that way, 42 minutes, every rewalk a step's trace. None on a
-    process compiling for no GPU or an interpreted launch; None, read nowhere, for a launch XLA or the GPU's
-    compiler refuses to compile alone though it lowered (a collective's, its devices the program's; an
-    assembly the PTX compiler rejects), which its program's compile reads as before (`settled`) and
-    `uncertified` names;
+    stepped its attention forward 19 times that way, 42 minutes, every rewalk a step's trace. A Triton
+    launch XLA refuses alone for a block past the GPU's is refused for it (`_launch_binaries`), as a spill
+    is. None on a process compiling for no GPU or an interpreted launch; None, read nowhere, for a launch
+    XLA or the GPU's compiler refuses to compile alone otherwise though it lowered (a collective's, its
+    devices the program's; an assembly the PTX compiler rejects), which its program's compile reads as
+    before (`settled`) and `uncertified` names;
     a launch Mosaic refuses as it lowers (a block past its shared memory) raises here as its program's
     lowering would. Once a process, by launch (`certifications`), and once a compile target a
     machine: each verdict, an accepted config's and a refused one's, is stored beside the kernel picks
@@ -1057,20 +1100,32 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     if aside is not None and not refusals_of(key[0]) and _traced_for(device):
         # Taken as holding, nothing lowered here: the block's trace's own call of the launch is replayed and
         # compiled aside (`capture`), the block's end settling it (`_settled_aside`), once a block.
-        aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting])
+        aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
+                                          generation.gpu_target())
         aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         return ()
     def lowered_here() -> tuple[dict, str | None, bool]:
+        judged = _cache.KERNEL_JUDGED.value
+        # Another judge's compile of it on this placement (`judged_alike`), this one watching none and
+        # remaking its own copy as it keeps it.
+        alike = _JUDGED_ALIKE.get()
+        alike_key = (key[:-1], _certifying_placement(device))
+        if alike is not None and (compiled := alike.get(alike_key)) is not None:
+            with contextlib.nullcontext() if judged is None else judged[1].compiling():
+                pass
+            return dict(compiled[0]), compiled[1], False
         # Its verdict where its kernels' was stored however their Dew tree named it (`_lowered_verdict_key`),
         # stored by this tree's key too, so its next start reads it tracing nothing.
         lowered, modules, lowered_key = _lowered_launch(op, arguments, config, device, reverse)
         verdict = None if lowered_key is None else tuning.stored_verdict(target, lowered_key)
         if isinstance(verdict, dict):
             return verdict, lowered_key, True
-        judged = _cache.KERNEL_JUDGED.value
         # Compiled under its judge's watch (`Judge.compiling`), which reads what this compile alone prints.
         with contextlib.nullcontext() if judged is None else judged[1].compiling():
-            return _launch_binaries(lowered, modules), lowered_key, False
+            kernels = _launch_binaries(lowered, modules)
+        if alike is not None:
+            alike[alike_key] = (dict(kernels), lowered_key)
+        return kernels, lowered_key, False
 
     # Lowered once a process (`lowerings`): another's lowering under way read (a block's capture still queued
     # run here), else this one's, reserved here before any other thread asks.
@@ -1089,6 +1144,14 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
         return None
     unstored = (stored,) if read else (stored, lowered_key)
     return _kept_certification(key, op, config, reverse, kernels, unstored, device, read=read).refused
+
+
+def _blocked(name: str, asked: int) -> "Binary":
+    """Kernel `name`'s (`launch_name`'s) binary where XLA refused its launch, compiled alone, for asking
+    `asked` shared bytes past a block (`certified`): refused for them (`Binary.blocked`)."""
+    kernel, launch, index = kernel_of(name)
+    return Binary(kernel, launch, registers=0, frame=0, kind="triton", shared=asked, index=index,
+                  blocked=asked)
 
 
 def _traced_for(device) -> bool:
@@ -1377,7 +1440,7 @@ def _lowered_kernels(lowered: jax.stages.Lowered) -> tuple[dict, str | None]:
     its derivation steps a spilling config at trace as a Mosaic launch's does (an H100's float32 attention
     forward at width 256 spilled at every four-warp tile and held at eight, row 6507), rather than ending its
     program's compile Exhausted."""
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import kernel_bodies, kernel_calls
 
     calls = kernel_calls(lowered, unrun=True)
     modules = kernel_modules(calls) | {name: call.config for name, call in
@@ -1442,15 +1505,23 @@ def capture(key: tuple, closed) -> None:
 
 def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tuple[str, "Binary"]]:
     """A launch `_lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
-    and launch, none for a launch of none."""
+    and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
+    memory than a block (Triton's figure, which XLA names, no kernel with it): each of its kernels refused at
+    those bytes (`Binary.blocked`), so its derivation steps down as from a spill, before its program's
+    compile, which would refuse the whole program."""
     if not modules:
         return {}
     # Compiled to be read, never run (`kernels_read`): its kernels' binaries are what it states, so a prepare
     # for devices no run has tuned (`for_devices`) certifies as any compile does, its fusions untuned, and an
     # attached GPU's certification is the compile a deviceless build of its generation made (row 8372).
-    with kernels_read():
-        compiled = xla_compiled(lowered, None)
-    return {name: (modules[name], binary) for binary in binaries(compiled, spills=True)
+    try:
+        with kernels_read():
+            compiled = xla_compiled(lowered, None)
+    except jax.errors.JaxRuntimeError as error:
+        if (asked := shared_asked(error)) is None:
+            raise
+        return {name: (module, _blocked(name, asked)) for name, module in modules.items()}
+    return {name: (modules[name], binary.with_model(traced)) for binary in binaries(compiled, spills=True)
             if (name := launch_name(binary.kernel, binary.launch)) in modules}
 
 
@@ -1684,6 +1755,9 @@ def _entered(refusal: tuple[str, Hashable] | None, miss: "Miss | None",
             if read is not None and read.frozen:
                 held = read.refused.get(refusal, frozenset())
                 refused_within = _joined(held | kernels) != held
+            # A launch refused at a config anew may offer otherwise: its refusals at others kept no longer.
+            if refusal not in registry.refused:
+                registry.kept -= {kept for kept in registry.kept if kept[0] == refusal[0] and kept != refusal}
             # Into the registry, and the reading a trace here reads, which reads its own (`reading`).
             for held in (registry, None if read is None or read.frozen else read):
                 if held is not None:
@@ -2152,17 +2226,15 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     relowering's refused launches compile alone until none spills (`_stepped_alone`), the whole program once
     after them. Refusals commit only as a replacement compiles,
     so a later process derives the program kept here. A program loaded from the persistent compilation
-    cache carries its kernels' binaries as one compiled here does. A program whose block XLA refuses steps
-    its asking Triton launches down (`_unblocked`). A relowering that launches every refused config again
+    cache carries its kernels' binaries as one compiled here does. A program XLA refuses (a block a Triton
+    launch asks past, which certification steps that launch down from before, `_launch_binaries`) raises
+    its refusal. A relowering that launches every refused config again
     is the program just compiled: it is kept as compiled, its spills misses not stepped, each refusal that
     did not take named (`_untaken`). `kept_from` given, the lowering the kept executable was compiled from
     is appended to it: `lowered`, or the relowering it kept (a caller keys the executable by what that one
     traced, row 12165)."""
     if first.error is not None:
-        asked = shared_asked(first.error)
-        if asked is None:
-            raise first.error
-        return _unblocked(lowered, options, relower, asked, first.error, kept_from)
+        raise first.error
     executable = first.executable
     assert executable is not None
     found, compiled_from = _misses_of(_refused_binaries(lowered, executable, read)), lowered
@@ -2171,9 +2243,11 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     # any, never read as held, which kept a spilling program (row 8603).
     past: set[tuple[tuple[str, Hashable], str]] = set()
     while True:
-        # Each step refuses a config no step of this compile did, of the finitely many its launches derive.
+        # Each step refuses a config no step of this compile did, of the finitely many its launches derive,
+        # none its derivation offers again (`keep_refusal`): its spill is the kept program's miss.
+        kept = _kept()
         refusals = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found
-                    if refusal is not None and (refusal, report.kernel) not in past]
+                    if refusal is not None and refusal not in kept and (refusal, report.kernel) not in past]
         if not refusals:
             break
         past.update((refusal, kernel) for refusal, (kernel, _) in refusals)
@@ -2208,121 +2282,19 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     return executable
 
 
-TRITON_TARGET = "__gpu$xla.gpu.triton"
-"""The custom call target of a Pallas-Triton kernel, whose backend config names it."""
-MOSAIC_CALL = MOSAIC_TARGET.decode()
-"""The custom call target of a Mosaic GPU kernel (`MOSAIC_TARGET`), as a lowered module names it."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Alone:
-    """A kernel call compiled in a module of its own (`compiled_alone`): the binaries its executable carries
-    (`binaries`' reading), or the error XLA raised of it."""
-    binaries: tuple["Binary", ...] = ()
-    error: Exception | None = None
-
-
-def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
-                   wanted: Callable[["KernelCall"], bool]) -> dict[str, Alone] | None:
-    """Each Pallas-Triton and Mosaic GPU kernel call of `lowered` that `wanted` takes, compiled alone, by its
-    kernel's name: the call cloned into a module of its own, every attribute kept but the program's
-    shardings (its operands' aliasing and its side effects among them), its operands the module's parameters
-    and its results the module's, compiled by `lowered`'s own backend for one of its devices (a compile-only
-    device's too) under the program's own compile options (its lowering's and `options`), so its binary is
-    the one the program's compile makes: a kernel's code compiles apart from the program around it. None
-    where a wanted call reads its program's devices (a Mosaic call over collective metadata or replicas),
-    which no module of one device holds."""
-    import jaxlib.xla_client as xla_client
-    from jax._src import compiler
-    from jax._src.interpreters import pxla
-    from jax._src.lib.mlir.dialects import func
-
-    from dew.nn.kernels.lowered import KernelCall, kernel_call
-
-    # The compile's own backend, devices and options: a jit's lowering holds them (`pxla.MeshComputation`);
-    # `Lowered` states none of them.
-    lowering = lowered._lowering
-    if not isinstance(lowering, pxla.MeshComputation) or lowering._device_list is None:
-        raise TypeError(f"kernels are compiled alone from a jit's lowering over its devices, not "
-                        f"{type(lowering).__name__}")
-    backend, device = lowering.compile_args["backend"], next(iter(lowering._device_list))
-    overrides = dict(lowering._compiler_options_kvs + tuple((options or {}).items()))
-    module = lowering.stablehlo()
-    operations: dict[KernelCall, ir.Operation] = {}
-
-    def walk(operation) -> None:
-        for region in operation.regions:
-            for block in region.blocks:
-                for inner in block.operations:
-                    inner = inner.operation
-                    target = (ir.StringAttr(inner.attributes["call_target_name"]).value
-                              if inner.name == "stablehlo.custom_call" else None)
-                    if target in (TRITON_TARGET, MOSAIC_CALL):
-                        called = kernel_call(target, inner)
-                        if called is not None and wanted(called):
-                            operations.setdefault(called, inner)
-                    walk(inner)
-
-    walk(module.operation)
-    # Each kernel once, by its name and launch, as its program's evidence names it (`kernel_bodies`).
-    calls = {name: operations[call] for name, call in kernel_bodies(operations).items()}
-    for call in calls.values():
-        config = ir.DictAttr(call.attributes["mhlo.backend_config"])
-        if "xla_replica_ids" in config or ("uses_xla_collective_metadata" in config
-                                           and ir.BoolAttr(config["uses_xla_collective_metadata"]).value):
-            return None
-    compiled: dict[str, Alone] = {}
-    for name, call in calls.items():
-        with module.context, ir.Location.unknown():
-            alone = ir.Module.create()
-            alone.operation.attributes["sym_name"] = ir.StringAttr.get("alone")
-            with ir.InsertionPoint(alone.body):
-                kind = ir.FunctionType.get([value.type for value in call.operands],
-                                           [value.type for value in call.results])
-                entry = func.FuncOp("main", kind)
-                entry.attributes["sym_visibility"] = ir.StringAttr.get("public")
-                block = entry.add_entry_block()
-                with ir.InsertionPoint(block):
-                    clone = call.clone()
-                    for index, argument in enumerate(block.arguments):
-                        clone.operands[index] = argument
-                    # A sharding names the program's mesh, which the module alone holds none of.
-                    held = [clone.attributes[index].name for index in range(len(clone.attributes))]
-                    for attribute in [name for name in held if name.startswith("sdy.")]:
-                        del clone.attributes[attribute]
-                    func.ReturnOp(clone.results)
-        built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),
-                                             env_options_overrides=overrides, backend=backend)
-        try:
-            executable = compiler.backend_compile_and_load(backend, alone, xla_client.DeviceList((device,)),
-                                                           built, [])
-        except jax.errors.JaxRuntimeError as error:
-            compiled[name] = Alone(error=error)
-            continue
-        compiled[name] = Alone(tuple(carried(executable.serialize())))
-    return compiled
-
-
-def refused_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None
-                  ) -> dict[str, int]:
-    """The Pallas-Triton kernels of `lowered` XLA refuses for their shared memory each compiled alone
-    (`compiled_alone`), by name, with the bytes each asked (`shared_asked`). A kernel alone that compiles,
-    or that XLA refuses for another reason, is none of them; a Triton call reads no collective metadata, so
-    none is left to its program's compile (`compiled_alone`'s None)."""
-    alone = compiled_alone(lowered, options, lambda call: call.kind == "triton") or {}
-    return {name: asked for name, each in alone.items()
-            if each.error is not None and (asked := shared_asked(each.error)) is not None}
 
 
 def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stages.CompilerOptions | None,
                    stepped: set[str]) -> tuple[jax.stages.Lowered, list]:
     """The program `relower`ed past the refusals in scope (`_proposing`'s), the launches `stepped` names (by
-    identity) relowered again past each config whose kernel spills compiled alone (`compiled_alone`), until
-    none of them spills alone; and those misses, each now refused in the scope (`_misses_of`'s form). A
-    whole program's compile a step cost an sm100 step's step-down 18 s of its 30, eight of them spilling
-    recurrence launches (row 5359), where a kernel alone costs its own compile. A stepped launch whose call
-    cannot compile alone steps at the whole program's compile, as before; the whole compile after these is
-    the net (`settled`)."""
+    identity) relowered again past each config whose kernel spills compiled alone
+    (`lowered.compiled_alone`), until none of them spills alone; and those misses, each now refused in the
+    scope (`_misses_of`'s form). A whole program's compile a step cost an sm100 step's step-down 18 s of
+    its 30, eight of them spilling recurrence launches (row 5359), where a kernel alone costs its own
+    compile. A stepped launch whose call cannot compile alone steps at the whole program's compile, as
+    before; the whole compile after these is the net (`settled`)."""
+    from dew.nn.kernels.lowered import compiled_alone
+
     missed: list = []
     while True:
         program = relower()
@@ -2388,8 +2360,9 @@ def _launches(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
 def refused_in(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
     """The launches `program` makes at a config refused in this context (`refusal_snapshot`): a refusal
     committed after its trace took the config (another program's compile, another thread's certification),
-    past which it is lowered afresh before it compiles (row 8603)."""
-    refused = {(identity, config) for identity, config, _ in refusal_snapshot()}
+    past which it is lowered afresh before it compiles (row 8603); none its derivation offers again
+    (`keep_refusal`), which a lowering afresh launches again."""
+    refused = {(identity, config) for identity, config, _ in refusal_snapshot()} - _kept()
     return _launches(program) & refused if refused else set()
 
 
@@ -2406,54 +2379,8 @@ def _untaken(program: jax.stages.Lowered, refusals: list[tuple[tuple[str, Hashab
     return untaken
 
 
-def _unblocked(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
-               relower: Callable[[], jax.stages.Lowered], asked: int, error: Exception,
-               kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
-    """The program XLA refused for a Triton kernel asking `asked` shared bytes past a block, compiled once
-    more with the configs of the Triton launches XLA refuses each compiled alone refused (`refused_alone`,
-    each its next derived config, as a spill refuses one, `kept`), or every Triton launch's where none is
-    refused alone: XLA's refusal names no kernel, and a search compiling the whole program a launch at a
-    time costs a program's compile a launch (row 3584), where a kernel's call compiled alone costs its own
-    (audit group 71). Each launch's miss is recorded and logged at the bytes it asked; where the relowered
-    program is refused again, or a derivation finds no config left (`Exhausted`), the refusal stands, each
-    a miss not stepped. `kept_from` given, the relowering it keeps is appended to it (`settled`'s)."""
-    from dew.nn.kernels.lowered import kernel_calls
-
-    tried: dict[tuple[str, Hashable], tuple[str, Launch]] = {}
-    alone = refused_alone(lowered, options)
-    # Every Triton kernel XLA compiles, a branch no run reaches too (a guarded forward's rewalk).
-    for call in kernel_calls(lowered, unrun=True):
-        kernel = kernel_of(call.name)[0]
-        launch = called(call) if call.kind == "triton" else None
-        if launch is not None and (not alone or call.name in alone):
-            tried.setdefault((launch.identity, launch.config), (kernel, launch))
-    asked_by = {kernel_of(name)[0]: bytes_asked for name, bytes_asked in alone.items()}
-    try:
-        with _proposing([(refusal, (kernel, None)) for refusal, (kernel, _) in tried.items()]) as proposal:
-            program = relower()
-            replacement, spilling = _compiled_reported(program, options)
-    except (Exhausted, jax.errors.JaxRuntimeError) as again:
-        if isinstance(again, jax.errors.JaxRuntimeError) and shared_asked(again) is None:
-            raise
-        for kernel, launch in tried.values():
-            _missed_block(kernel, launch, asked_by.get(kernel, asked), stepped=False)
-        raise error from again
-    _commit(proposal)
-    for refusal, (kernel, launch) in tried.items():
-        _record(refusal, None, frozenset({(kernel, None)}))
-        _missed_block(kernel, launch, asked_by.get(kernel, asked), stepped=True)
-    _recorded(_misses_of(spilling), stepped=False)
-    if kept_from is not None:
-        kept_from.append(program)
-    return replacement
 
 
-def _missed_block(kernel: str, launch: Launch, asked: int, *, stepped: bool) -> None:
-    """A Triton launch's shared-memory miss recorded and logged (`_unblocked`), under its first kernel's
-    name: XLA's refusal names none."""
-    if _record(None, Miss(kernel, launch.op, launch.config, None, None, stepped, shared=asked)):
-        _log.warning("a program asks %d shared bytes past its block; Triton kernel %s (%s at %s): %s", asked,
-                     kernel, launch.op, launch.config, "its launch steps down" if stepped else "no step-down")
 
 
 def _misses_of(refused: list["Binary"]
@@ -2471,13 +2398,11 @@ def _recorded(found: list, *, stepped: bool) -> None:
     """Each of `found`'s misses recorded and logged, stepped down where `stepped` and its kernel a
     launch's."""
     for _, report, launch in found:
-        stated = None if report.launch is None else traced(report.launch)
-        model = None if stated is None else stated.kernels.get(report.kernel)
         miss = Miss(report.kernel, None if launch is None else launch.op,
                     None if launch is None else launch.config, report.registers, report.spills,
-                    stepped and launch is not None,
+                    stepped and launch is not None, shared=report.blocked,
                     serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
-                    modelled=None if model is None else model.registers)
+                    modelled=report.with_model(traced).modelled)
         if _record(None, miss):
             _log.warning("kernel %s %s at %s registers against its model's %s (%s at %s); %s", miss.kernel,
                          miss.reason, miss.registers, miss.modelled, miss.op, miss.config,
