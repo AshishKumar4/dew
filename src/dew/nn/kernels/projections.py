@@ -1068,7 +1068,7 @@ def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool 
     bias's own rule sums it (`precision.broadcast_summed`); None for one of other axes or none (a scalar),
     and for an output of a dtype no epilogue adds in."""
     added = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
-    if added is None or jnp.ndim(bias) == 0 or jnp.size(bias) != width or jnp.shape(bias)[-1] != width:
+    if added is None or not bias.shape or math.prod(bias.shape) != width or bias.shape[-1] != width:
         return None
     held = jnp.reshape(bias, (1, width))
     return Hook(added, (Side(held.astype(at_least_fp32(held.dtype)), (None, "columns")),))
