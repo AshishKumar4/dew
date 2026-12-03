@@ -96554,11 +96554,6 @@ null,
 0.041,
 964308992
 ],
-"tests/test_check1_judge.py::test_a_pool_of_map_tasks_on_two_host_classes_is_judged_as_one": [
-0.18,
-null,
-964308992
-],
 "tests/test_check1_judge.py::test_a_record_holding_fewer_draws_than_its_seeds_is_refused": [
 0.154,
 null,
