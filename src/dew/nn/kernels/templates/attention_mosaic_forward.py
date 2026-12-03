@@ -1258,6 +1258,10 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
             return ref[head]
         if kind is Kind.WIDTH:
             return algebra.across(family.columns_of(ref.at[head if ref.shape[0] > 1 else 0]), tile)
+        if kind is Kind.OUTPUT:
+            # A row's width entries (a rotation's angles `[B, T, H or 1, D]`), the tile's own block of them.
+            return family.tile_of(ref.at[row if ref.shape[0] > 1 else 0, pl.ds(first, rows),
+                                         head if ref.shape[2] > 1 else 0])
         shared_row, shared_head = shared_place(ref.shape, row, head)
         return algebra.expand(family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 

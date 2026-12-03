@@ -13,6 +13,7 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact, with_gradients
 from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
+from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_route
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
@@ -370,3 +371,69 @@ def test_a_query_prologue_taken_in_the_launch_is_bitwise_the_one_taken_before_it
         before = attention_mosaic.forward(template.prologued(query, hooked.query.fn, hooked.query.sides),
                                           key, value, spans, taken, interpret=True)
     np.testing.assert_array_equal(np.asarray(fused, np.float32), np.asarray(before, np.float32))
+
+
+def angled(x, positions, weight, cos, sin):
+    """QK-norm, then RoPE at angles the call gives a row at a time (`Kind.OUTPUT`, `[rows, D]`, each half's
+    angles twice over, as a model's rotary table holds them), in the operand's dtype: a mixer's prologue."""
+    wide = normed(x, positions, weight)
+    wide = wide.astype(jnp.promote_types(wide.dtype, jnp.float32))
+    half = x.shape[-1] // 2
+    first, second = wide[:, :half], wide[:, half:]
+    cos, sin = cos[:, :half].astype(wide.dtype), sin[:, :half].astype(wide.dtype)
+    return jnp.concatenate([first * cos - second * sin, second * cos + first * sin], axis=-1).astype(x.dtype)
+
+
+def angles(width: int, tokens: int = TOKENS) -> tuple[Side, Side]:
+    """The rotation's cosines and sines `[1, T, 1, D]` at each token's index, shared by every row and head
+    (`Kind.OUTPUT`)."""
+    turned = np.arange(tokens, dtype=np.float32)[:, None] * frequencies(width)
+    cos, sin = (jnp.asarray(f(turned))[None, :, None, :] for f in (np.cos, np.sin))
+    return Side(cos, template.Kind.OUTPUT), Side(sin, template.Kind.OUTPUT)
+
+
+@pytest.mark.parametrize("implementation", ["template", "reference", "xla"])
+def test_a_public_call_takes_its_prologues_alike_on_every_route(implementation):
+    """`scaled_dot_product_attention` under a query and a key prologue reading a row's angles (`angled`): the
+    template's kernels take them, every other route before its call, so each route's output and its
+    gradients of the query, key, value and both norms' weights are on par with the prologues written out in
+    plain JAX before the reference (check 1)."""
+    width = 32
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+    cos, sin = angles(width)
+
+    def ours(query, key, value, query_weight, key_weight):
+        return scaled_dot_product_attention(
+            query, key, value, causal=True, implementation=implementation,
+            query_prologue=Hook(angled, (Side(query_weight, template.Kind.WIDTH), cos, sin)),
+            key_prologue=Hook(angled, (Side(key_weight, template.Kind.WIDTH), cos, sin)))
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_reference(spans, width))),
+                    drawing(jnp.float32, width), f"public prologued {implementation}", seeds=SEEDS)
+
+
+@INTERPRETS
+def test_the_mosaic_forward_reads_a_query_prologues_row_angles_interpreted():
+    """The Mosaic forward's consumers take a query prologue reading a row's angles (`angled`, `Kind.OUTPUT`
+    sides) where they load the query, under the interpreter on wgmma: on par with the reference's (check
+    1)."""
+    width = 64
+    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+    target = generation.gpu_target("sm90")
+    cos, sin = angles(width)
+
+    def given(query_weight):
+        return template.Hooks(query=Hook(angled, (Side(query_weight, template.Kind.WIDTH), cos, sin)))
+
+    def ours(query, key, value, query_weight):
+        with _device(interpret=True, target=target), _pinned(tiles):
+            return attention_mosaic.forward(query, key, value, spans, given(query_weight), interpret=True)
+
+    def reference(query, key, value, query_weight):
+        return template.reference(query, key, value, spans, given(query_weight))
+
+    def draw(seed):
+        return drawing(jnp.bfloat16, width)(seed)[:4]
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward angled", seeds=SEEDS)
