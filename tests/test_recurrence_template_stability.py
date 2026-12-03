@@ -589,11 +589,11 @@ def test_the_templates_scaled_read_reaches_float32s_largest_without_overflowing(
 LARGEST = float(np.finfo(np.float32).max)
 
 
-def _rated_key_gradient(products, query: float, scale: float = 1.0) -> float:
+def _rated_key_gradient(products, query: float, scale: float = 1.0, key_dtype=jnp.float32) -> float:
     """An fp32 rated call's key gradient at key 0's first lane under the accurate forms, one 64-token chunk
     of 256 value channels: zero keys, state, decay and skip, unit beta, the read's `scale`; the kept score
     (query 1, key 0) of a query `query` at lane 0, its scores' gradient the sum of `products`
-    `(column, dO, V)`."""
+    `(column, dO, V)`, its keys in `key_dtype`."""
     hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, scale=scale)
     length, width, values = 64, 16, 256
     queries = np.zeros((1, length, 1, width), np.float32)
@@ -602,13 +602,13 @@ def _rated_key_gradient(products, query: float, scale: float = 1.0) -> float:
     for column, grad, read in products:
         out_grad[0, 1, 0, column] = grad
         value[0, 0, 0, column] = read
-    given = Chunk(jnp.asarray(queries), jnp.zeros((1, length, 1, width), jnp.float32), jnp.asarray(value),
+    given = Chunk(jnp.asarray(queries), jnp.zeros((1, length, 1, width), key_dtype), jnp.asarray(value),
                   beta=jnp.ones((1, length, 1), jnp.float32), rate=jnp.zeros((1,), jnp.float32),
                   skip=jnp.zeros((1,), jnp.float32), state=jnp.zeros((1, 1, width, values), jnp.float32))
 
     def read(key):
         out, _ = chunk_on('mosaic_gpu', hooks, dataclasses.replace(given, key=key))
-        return jnp.sum(out * jnp.asarray(out_grad))
+        return jnp.sum(out.astype(jnp.float32) * jnp.asarray(out_grad))
 
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         return float(jax.jit(jax.grad(read))(given.key)[0, 0, 0, 0])
@@ -621,6 +621,16 @@ def test_an_fp32_calls_correctly_rounded_score_against_a_query_near_float32s_lar
     its key gradient the largest (row 15301's review of 91d8c2c76)."""
     products = [(0, 12_132_675 * 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
     assert _rated_key_gradient(products, 177 / 128 * 2.0 ** 127) == LARGEST
+
+
+def test_a_mixed_calls_correctly_rounded_score_against_a_query_near_bf16s_largest_stays_finite():
+    """A rated call of fp32 queries and values and bf16 keys, whose key gradient returns to bf16 after the
+    rule: the compensated score `73/64` times the kept query `(7/4) 2^127` lands on bf16's overflow midpoint,
+    where the one accumulator's, as float64's product, rounds to bf16's largest; the backward retried, its key
+    gradient bf16's largest (row 15301's review of 40a7891ad)."""
+    products = [(0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
+    key_grad = _rated_key_gradient(products, 7 / 4 * 2.0 ** 127, key_dtype=jnp.bfloat16)
+    assert key_grad == float(jnp.finfo(jnp.bfloat16).max), key_grad
 
 
 def test_an_fp32_calls_correctly_rounded_score_scaled_past_float32s_largest_retries():

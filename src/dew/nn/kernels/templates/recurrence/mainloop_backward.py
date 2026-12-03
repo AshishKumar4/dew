@@ -141,17 +141,22 @@ class Kept(NamedTuple):
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
     """The fast backward's gradients (`kept_backward`'s first). Where its scores' gradient compensates its
-    value products (`_compensates`) and a gradient is not finite, or the stored scores' gradient is not, or
-    reached a bf16 part's largest (a score past fp32's range its parts clip, `product.formed`), the whole
-    backward again with the one accumulator's value sum, behind a branch an ordinary call does not take: a
-    more accurate score near fp32's largest read past the overflow's midpoint, or past fp32's range, where the
-    one accumulator's, as float64's, rounded to the largest (row 15301's reviews)."""
+    value products (`_compensates`) and a gradient is not finite or reaches the overflow midpoint of the
+    `narrowest` operand dtype its cotangent returns to (the rule's, `template.mosaic_rule`), or the stored
+    scores' gradient is not finite or reached a bf16 part's largest (a score past fp32's range its parts
+    clip, `product.formed`), the whole backward again with the one accumulator's value sum, behind a branch
+    an ordinary call does not take: a more accurate score near a dtype's largest read past its overflow's
+    midpoint where the one accumulator's, as float64's, rounded to the largest (row 15301's reviews)."""
+    narrowest = options.pop("narrowest", None)
     out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
     run = getattr(kept_, "run", None)
     if run is None or not _compensates(run.call):
         return out
     floats = [x for x in jax.tree.leaves(out) if jnp.issubdtype(x.dtype, jnp.floating)]
-    escaped = functools.reduce(jnp.logical_or, [jnp.any(~jnp.isfinite(x)) for x in floats])
+    # A gradient past the overflow midpoint of the narrowest operand dtype its cotangent returns to.
+    limits = jnp.finfo(narrowest or jnp.float32)
+    midpoint = float(limits.max) + 2.0 ** (limits.maxexp - 2 - limits.nmant)
+    escaped = functools.reduce(jnp.logical_or, [jnp.any(~(jnp.abs(x) < midpoint)) for x in floats])
     if kept_.ds is not None:
         stored = jnp.abs(kept_.ds.astype(jnp.float32))
         escaped = escaped | jnp.any(~(stored < float(jnp.finfo(jnp.bfloat16).max)))
