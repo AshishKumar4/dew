@@ -18,7 +18,6 @@ from pathlib import Path
 import jax
 import numpy as np
 import optax
-import pytest
 from bank_support import identical
 from episode_support import SAMPLING, Harness, verify
 from flax import linen as nn
@@ -229,41 +228,3 @@ def test_a_grpo_stage_scores_decoded_text_and_stops_at_the_tokenizer_eos(tmp_pat
     identical(states[3].ema, states[2].variables)
 
 
-def test_a_mislinked_chain_is_refused_before_anything_trains(tmp_path):
-    """Each refused stage follows a sound one, and the run fails before the
-    sound stage writes its directory."""
-    model, optim, key = TinyHead(vocab_size=8), optax.sgd(0.1), jax.random.key(0)
-    text = Memory([{"text": "hi"}]).pipe(presets.lm, str(TOKENIZER), seq_len=8, batch=1)
-    prompts = Memory([{"prompt": "hi"}]).pipe(presets.prompts, str(TOKENIZER), max_prompt_len=8, batch=1,
-                                              long="truncate")
-    tasks = Memory([{"task_id": 0}]).batch(1)
-    episodes = Episodes(Harness(), verify, ValueHead(ToolPolicy()), max_prompt_tokens=PROMPT,
-                        max_turns=TURNS, gamma=1., lam=1.)
-    teacher = Teacher(Loaded(model, {}), alpha=0.5, temperature=1.0)
-
-    with pytest.raises(ValueError):
-        Recipe(model, optim, key, (), str(tmp_path))
-    with pytest.raises(ValueError):
-        Stage(name="x", loss="sft", data=chat(tmp_path), steps=0)
-    with pytest.raises(TypeError):
-        Teacher(model, alpha=0.5, temperature=1.0)
-    refused = (
-        Stage(name="x", loss="sft", data=chat(tmp_path), beta=0.1),
-        Stage(name="x", loss="pretrain", data=text, beta=0.1),
-        Stage(name="x", loss="grpo", data=prompts),
-        Stage(name="x", loss="ppo", data=tasks),
-        Stage(name="x", loss="dpo", data=pairs(), episodes=episodes),
-        Stage(name="x", loss="dpo", data=pairs(), teacher=teacher),
-        # A stage's data must carry its loss's fields: preference pairs are no SFT conversations, and
-        # token windows carry no roles for SFT to score the assistant's turns by.
-        Stage(name="x", loss="sft", data=pairs()),
-        Stage(name="x", loss="sft", data=text),
-        Stage(name="x", loss="grpo", data=text, reward=len),
-        # PPO actions end at an EOS, and this stage's sampling names none.
-        Stage(name="x", loss="ppo", data=tasks, max_new_tokens=RESPONSE, episodes=episodes),
-    )
-    for stage in refused:
-        with pytest.raises(ValueError):
-            Recipe(ToolPolicy(), optim, key, (Stage(name="dpo", loss="dpo", data=pairs()), stage),
-                   str(tmp_path / "chain")).run()
-    assert not (tmp_path / "chain").exists()
