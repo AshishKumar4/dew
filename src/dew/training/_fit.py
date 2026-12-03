@@ -1143,6 +1143,27 @@ def data_resumed(loader: Loader, partition: DataPartition, position: Callable[[]
             stream.close()
 
 
+def resumed_first(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None], *,
+                  resume: DataResume, step: int, placed: Callable[[bytes], bytes]) -> Batch:
+    """`first_batch` of a resumed run's stream of `partition`'s share, opened once: its data resume decided
+    on it (`resumed_on`), the position it reads on from placed past what its checkpoint's commits ended
+    (`placed`, `committed_place`) and restored on it where that moved it or a relaxed resume started it
+    again, its first batch read and the stream closed; where its share's holds none, the pool's first
+    (`_pooled_first`), as `first_batch` reads it. What a step compiled ahead of a resume is compiled over
+    (`dew.training.ahead.first_step_batch`), where a read of the share's stream to decide the resume and
+    another to read its batch each opened and restored it."""
+    with _opened_at(loader, partition, None) as stream:
+        held, differs = resumed_on(stream, position, resume=resume, step=step)
+        if held is not None and ((moved := placed(held)) != held or differs):
+            restore_position(_positioned(stream), moved)
+        batch = next(iter(stream), None)
+    if batch is None and partition.count > 1:
+        batch = _pooled_first(loader, partition)
+    if batch is None:
+        raise ValueError("the training data holds no batch to read the model's input shape off")
+    return batch
+
+
 def resumed_on(stream: Iterator[Batch], position: Callable[[], bytes | None], *, resume: DataResume,
                step: int) -> tuple[bytes | None, tuple[str, ...]]:
     """Where a resume's data reads on from in `stream`, a training stream, as the run's mode `resume` says

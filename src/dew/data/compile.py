@@ -117,6 +117,7 @@ from dew.data.phase_corpora import (
     _order_keys,
     _OrderKeys,
     _placed,
+    _reorders,
     _shared,
     _Trained,
 )
@@ -1463,18 +1464,20 @@ def _phase_batches(source: Phases, index: int, phase: _Staged, *, steps: int | N
 
 
 def _consumed_by(phases: Sequence[_Staged], pipelines: Sequence[Pipeline], ends: Sequence[int],
-                 key: _OrderKeys) -> dict[str, _Trained]:
+                 key: _OrderKeys, *, after: Mapping[str, _Trained] | None = None, begun: int = 0
+                 ) -> dict[str, _Trained]:
     """What `phases`, each staged from its chain among `pipelines` as the run wrote it, trained of each
-    corpus, by its key among the run's phases (`key`, `_order_keys`: two unnamed stores alike in every
-    stated field two corpora; train 1504's F5), each ending at its record end of `ends`: where its order
-    moves rows past where a corpus is placed (`_reorders`: a shuffle after a mix), the places its order's
-    twin of draws (`_Build.drawn_order`) holds in its records up to its end, each corpus by its place among
-    the phase's mixes (`_placed`); else the counts the lowering's mix draws its members by in that many
-    records, each read on in order from where the phases before left it. A corpus is keyed as written: a
-    staged chain reads what its preparation made of the store (a memory read's rows, a promoted
-    generation), which no key states and whose name may be another's."""
-    consumed: dict[str, _Trained] = {}
-    for phase, pipeline, (start, end) in zip(phases, pipelines, itertools.pairwise((0, *ends)), strict=True):
+    corpus onto what those before them trained (`after`, ending at record `begun`; a phase admitted folds
+    the one before it alone), by its key among the run's phases (`key`, `_order_keys`: two unnamed stores
+    alike in every stated field two corpora; train 1504's F5), each ending at its record end of `ends`:
+    where its order moves rows past where a corpus is placed (`_reorders`: a shuffle after a mix), the
+    places its order's twin of draws (`_Build.drawn_order`) holds up to its end, each corpus by its place
+    among the phase's mixes (`_placed`); else the counts the lowering's mix draws its members by in that
+    many records, each read on from where the phases before left it. A corpus is keyed as written (a
+    staged chain reads what its preparation made of the store, which no key states)."""
+    consumed: dict[str, _Trained] = dict(after or {})
+    for phase, pipeline, (start, end) in zip(phases, pipelines, itertools.pairwise((begun, *ends)),
+                                             strict=True):
         if _reorders(phase.train):
             written = dict(_placed(pipeline))
             order = _drawn_order(phase.build, phase.train)
@@ -1556,18 +1559,6 @@ def _drawn_after(build: _Build, places: pygrain.MapDataset, pipeline: Pipeline, 
                              "in no way its twin of draws follows")
         places = moved
     return places
-
-
-def _reorders(pipeline: Pipeline) -> bool:
-    """Whether `pipeline`'s order moves its rows past the places its corpora are drawn at (`_Trained`): a
-    shuffle, slice, take or repeat after a mix, or a shuffle after a corpus's first repeat, where the records
-    it read hold no prefix of each corpus's draws."""
-    source = pipeline.source
-    if isinstance(source, Mixture):
-        return (any(isinstance(stage, (Shuffle, Slice, Limit, Repeat)) for stage in pipeline.stages)
-                or any(_reorders(child) for child in source.pipelines))
-    repeat = place_of(pipeline)
-    return repeat is not None and any(isinstance(stage, Shuffle) for stage in pipeline.stages[repeat + 1:])
 
 
 def _built_phases(source: Phases, staged: Sequence[tuple[_Staged, int | None]],
@@ -1678,12 +1669,19 @@ def _compile_phases(
         staged from its corpora's starts, where none was drawn; else past what those phases each trained."""
         if not index or (not tokens and ends == tuple(end for _, end in staged[:index] if end is not None)):
             return staged[index][0]
-        consumed = _consumed_by([resolved(before, ends[:before]) for before in range(index)],
-                                source.pipelines[:index], ends, ordered)
+        consumed = trained_before(index, ends)
         if tokens and all(consumed.get(ordered(chain), _Trained()) == _Trained()
                           for _, chain in _placed(source.pipelines[index])):
             return staged[index][0]
         return staged_at(index, consumed)
+
+    @functools.lru_cache(maxsize=2)
+    def trained_before(index: int, ends: tuple[int, ...]) -> Mapping[str, _Trained]:
+        """What the phases before `index`, ending at `ends`, trained: the last folded onto the rest's once."""
+        last, before = index - 1, ends[:index - 1]
+        return {} if not index else _consumed_by(
+            [resolved(last, before)], [source.pipelines[last]], ends[last:], ordered,
+            after=trained_before(last, before), begun=before[-1] if before else 0)
 
     batches = tuple(phase.build.batch for phase, _ in staged)
     # Each phase's device steps by their objects, a stage where they change as where its batch does.
@@ -1771,10 +1769,13 @@ def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapp
     (`_compile_phases`' `opened`)."""
     tokens = source.clock == "tokens"
     staged: list[tuple[_Staged, int | None]] = []
+    trained: Mapping[str, _Trained] = {}  # each phase staged folded once, as the next is (`_consumed_by`)
     for index, until in enumerate(source.ends):
         ends = [end for _, end in staged if end is not None]
-        phase = _ordered(index, first if not index else staged_at(index, {} if tokens else _consumed_by(
-            [phase for phase, _ in staged], source.pipelines[:index], ends, key)))
+        if index and not tokens:
+            trained = _consumed_by([staged[-1][0]], [source.pipelines[index - 1]], ends[-1:], key,
+                                   after=trained, begun=ends[-2] if len(ends) > 1 else 0)
+        phase = _ordered(index, first if not index else staged_at(index, {} if tokens else trained))
         # A phase on the step clock ends at its step's record: the records of the phases before it, and its
         # own steps in its own rows (row 4812).
         before, started = (ends[-1] if ends else 0), (source.ends[index - 1] or 0) if index else 0
