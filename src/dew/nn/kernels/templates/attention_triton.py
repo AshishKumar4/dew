@@ -173,7 +173,7 @@ def refused(spans: KeySpans, hooks: Hooks | None = None) -> Refusal | None:
 
 def unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
              *, scale: float | None = None, natural: bool = NATURAL, residuals: bool | Kept = False,
-             certified: bool = False) -> Refusal | None:
+             certified: bool = False, out_dtype=None) -> Refusal | None:
     """Why no config of `forward`'s launch, bound as it binds this call (`_forward_call`), fits the GPU: its
     own fitting (`Template.fits`: its padding, the configs dividing it, the registers they hold and the
     shared memory they stage), and where `certified` (the route's selected mainloop alone,
@@ -181,7 +181,8 @@ def unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     launch (`_fwd`), spilling as the GPU's assembler builds it (`_holding`), or None. The route then takes
     another mainloop rather than a launch that cannot run; the backward's own launches hold the same tiles'
     operands."""
-    op, args, _ = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural)
+    op, args, _ = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
+                                out_dtype=out_dtype)
     # A scaled op before the common op whose walk launches it (`_fwd`'s `rare`), whatever order
     # `launched_ops` lists them in: certifying the common op traces the scaled op's call, which raised
     # Exhausted where every config of it spilled, before its own refusal was read (train 934's F2).
@@ -358,6 +359,8 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
     call's hooks are known, `_forward_call`); None where its output may pass it."""
     excluded: bool = True
     """Whether its spans exclude a row of no mass, which then reads zero, else NaN (`KeySpans.excluded`)."""
+    out_dtype: str | None = None
+    """Its output's dtype, the query's where None."""
 
     def launched_ops(self, dtype) -> tuple["TritonForward", ...]:
         """The ops a call of values `dtype` launches (`_fwd`): this op, and where it walks unscaled and the
@@ -434,7 +437,8 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         # Its outputs as its query's and value's axes (`outputs.Output`).
         rows, positions, heads_of = (outputs.axis(query, index) for index in range(3))
         columns = outputs.axis(value, -1)
-        out_shape = [outputs.output(query.dtype, rows, positions, heads_of, columns)]
+        stored = query.dtype if self.out_dtype is None else jnp.dtype(self.out_dtype)
+        out_shape = [outputs.output(stored, rows, positions, heads_of, columns)]
         out_specs = [pl.BlockSpec((None, block_q, None, value_width), lambda i, b, h: (b, i, h, 0))]
         per_row = pl.BlockSpec((None, None, block_q), lambda i, b, h: (b, h, i))
         if residuals is not Kept.NONE:
@@ -453,7 +457,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         spec = algebra.Forward(self.form, keys if self.keys is None else self.keys, ids, scale,
                                self.score_mod, self.natural, headroom, initial,
                                compensated=algebra.compensates(value.dtype), prescale=power,
-                               largest=self.largest, narrowed=algebra.narrowed_of(query.dtype),
+                               largest=self.largest, narrowed=algebra.narrowed_of(stored),
                                excluded=self.excluded)
         kernel = functools.partial(
             _forward_kernel, score_kinds=self.score_kinds, output_kinds=self.output_kinds, initial=initial,
@@ -465,7 +469,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         def named(form: algebra.Forward) -> str:
             # Each form's launch named apart, as the Mosaic mainloop's are: the fold's natural rewalk
             # (`algebra.unfolded`) beside the call's own form, and a scaled walk beside its unscaled form
-            # (`scaled`), so no two bodies share a name (`report.kernel_bodies`).
+            # (`scaled`), so no two bodies share a name (`lowered.kernel_bodies`).
             rewalk = form.natural and not spec.natural
             return f"attention_forward{'_natural' if rewalk else ''}{'_scaled' if form.headroom else ''}"
 
@@ -703,20 +707,21 @@ def _block_of(kind: Kind, param: jax.Array, row, head, **walked) -> tuple:
 @overload
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: Literal[False] = False, natural: bool = NATURAL,
-            interpret: bool = False) -> jax.Array:
+            interpret: bool = False, out_dtype=None) -> jax.Array:
     ...
 
 
 @overload
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: Literal[True] | Kept, natural: bool = NATURAL,
-            interpret: bool = False) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
+            interpret: bool = False, out_dtype=None
+            ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
     ...
 
 
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: bool | Kept = False, natural: bool = NATURAL,
-            interpret: bool = False):
+            interpret: bool = False, out_dtype=None):
     """The template's forward (`TritonForward`) on `query` `[B, Q, H, D]` over `key` and `value`
     `[B, K, Hk, D]` and `[B, K, Hk, Dv]` and the keys `spans` leaves each query: as
     `dew.nn.kernels.templates.attention.reference` computes it, with `residuals` its running maxima and
@@ -725,12 +730,14 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     output in their place (`output_split`, `takes_output_residuals`: no anchor key, as the Mosaic training
     forward keeps where the call takes it). The operands pad to whole blocks of the largest tile and to
     power-of-two head widths (`padded_call`). `natural` keeps the logits natural (`algebra.Forward.base2`).
-    `interpret` runs it on the CPU. A call over runs or under dropout is refused (`refused`)."""
+    `interpret` runs it on the CPU. Its output in `out_dtype`, the query's where None. A call over runs or
+    under dropout is refused (`refused`)."""
     if reason := refused(spans, hooks):
         raise NotImplementedError(reason)
     # The prologues taken as XLA's program before the launch (`prologues_taken`).
     query, key, hooks = prologues_taken(query, key, hooks)
-    op, args, queries = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural)
+    op, args, queries = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
+                                      out_dtype=out_dtype)
     value_width = value.shape[-1]
     kept = _kept(residuals)
     out = op(*args, residuals=kept, interpret=interpret)
@@ -748,7 +755,7 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
 
 
 def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
-                  *, scale: float | None, natural: bool) -> tuple[TritonForward, tuple, int]:
+                  *, scale: float | None, natural: bool, out_dtype=None) -> tuple[TritonForward, tuple, int]:
     """`forward`'s launch, its padded operands (`padded_call`) and the call's queries before padding."""
     hooks = Hooks() if hooks is None else hooks
     call = padded_call(query, key, value, spans, hooks, BLOCK)
@@ -766,7 +773,8 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                        output_width=call.value.shape[-1],
                        scale=query.shape[3] ** -0.5 if scale is None else scale, form=spans.form,
                        keys=spans.keys, natural=natural,
-                       largest=algebra.largest_of(value.dtype, hooks), excluded=spans.excluded)
+                       largest=algebra.largest_of(value.dtype, hooks), excluded=spans.excluded,
+                       out_dtype=None if out_dtype is None else jnp.dtype(out_dtype).name)
     return op, (call.query, call.key, call.value, call.start, call.end, call.query_ids, call.key_ids,
                 call.score_params, call.output_params, m0, total0, acc0), call.queries
 

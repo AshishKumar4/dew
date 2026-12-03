@@ -344,21 +344,12 @@ def _layout(component: str, name: str, shape: tuple[int, ...], path: tuple[str, 
                         orders(path, len(shape))[1])
 
 
-def translate_parameters[A: (np.ndarray, Stored)](tensors: Mapping[str, A], path_of: TensorPath,
-                                                  param_dtype: str = "float32") -> Tree[A]:
-    """Read host-built parameters without creating deferred placement recipes.
-
-    Repeated paths compare at their storage precision.
-    """
-    return placed(tensors, path_of, param_dtype)[0]
-
-
 def placed[A: (np.ndarray, Stored)](tensors: Mapping[str, A], path_of: TensorPath,
                                     param_dtype: str = "float32") -> tuple[Tree[A], tuple[WeightLayout, ...]]:
-    """`translate_parameters`' tree, with the layout that writes each tensor it placed back
-    under its own name from its path in that tree; a tensor `path_of` leaves out has none.
-    It is `record_layouts`' binding pass (`_bound`) with each tensor read whole, under no
-    component."""
+    """Host-built parameters, read with no deferred placement recipe (repeated paths compare at
+    their storage precision), and the layout that writes each tensor placed back under its own
+    name from its path in that tree; a tensor `path_of` leaves out has none. It is
+    `record_layouts`' binding pass (`_bound`) with each tensor read whole, under no component."""
     return _bound("", tensors, path_of, (), param_dtype, _copy)
 
 

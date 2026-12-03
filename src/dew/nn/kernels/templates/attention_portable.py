@@ -118,6 +118,8 @@ def forward(spec: algebra.Forward, query: jax.Array, key: jax.Array, value: jax.
     blocks = queries // block_q
     blocks_map = block_map(KeySpans(start, end, query_ids, key_ids, keys), block_q, block_k)
     ids = None if query_ids is None or key_ids is None else (query_ids, key_ids)
+    # The output as its spec stores it: narrowed to its 16 bits, else at least fp32 (`Forward.narrowed`).
+    stored = jnp.promote_types(query.dtype, jnp.float32) if spec.narrowed is None else spec.narrowed
 
     def program(index):
         i, rest = index // (batch * heads), index % (batch * heads)
@@ -173,7 +175,8 @@ def forward(spec: algebra.Forward, query: jax.Array, key: jax.Array, value: jax.
             # A walk's outputs in `form` (`attention_program.finished`), as the Triton mainloop's.
             out, *kept = attention_program.finished(form, carry, anchor_rows, resumed, training=residuals,
                                                     output_mod=output_mod, output_params=out_params)
-            return (out.astype(query.dtype), *kept) if residuals else out.astype(query.dtype)
+            out = out.astype(stored)
+            return (out, *kept) if residuals else out
 
         return algebra.walked(spec, walk, finished)
 
@@ -216,25 +219,26 @@ class Tiles:
 @overload
 def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                  hooks: Hooks | None = None, *, scale: float | None = None, residuals: Literal[False] = False,
-                 natural: bool = NATURAL) -> jax.Array:
+                 natural: bool = NATURAL, out_dtype=None) -> jax.Array:
     ...
 
 
 @overload
 def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                  hooks: Hooks | None = None, *, scale: float | None = None, residuals: Literal[True],
-                 natural: bool = NATURAL) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
+                 natural: bool = NATURAL, out_dtype=None
+                 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
     ...
 
 
 def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                  hooks: Hooks | None = None, *, scale: float | None = None, residuals: bool = False,
-                 natural: bool = NATURAL):
+                 natural: bool = NATURAL, out_dtype=None):
     """The template's forward on this mainloop at `config` (docs/design/kernel-templates.md's
     `xla_mainloop`): `query` `[B, Q, H, D]` over `key` and `value` `[B, K, Hk, D]` and `[B, K, Hk, Dv]` and
     the keys `spans` leaves each query, padded and walked at the config's tiles; with `residuals`, the
     running maxima and denominators `[B, H, Q]`, the anchor keys and the split sums too; `natural` keeps
-    the logits natural (`algebra.Forward.base2`)."""
+    the logits natural (`algebra.Forward.base2`); the output in `out_dtype`, the query's where None."""
     query, key, hooks = prologues_taken(query, key, Hooks() if hooks is None else hooks)
     block_q, block_k = config.block_q, config.block_k
     # The query taken by its scale's power of two before its products (`prescale`).
@@ -252,7 +256,8 @@ def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Arr
                            units=sums_units(hooks.drop, headroom=headroom,
                                                     initial=hooks.initial is not None),
                            largest=algebra.largest_of(value.dtype, hooks),
-                           narrowed=algebra.narrowed_of(query.dtype), excluded=spans.excluded)
+                           narrowed=algebra.narrowed_of(query.dtype if out_dtype is None else out_dtype),
+                           excluded=spans.excluded)
     # A quantized call's weights round at each row's maximum, which its training walk finds first
     # (`attention_program.walk`), its residuals let go where the call keeps none.
     if not residuals and hooks.rounds is None:

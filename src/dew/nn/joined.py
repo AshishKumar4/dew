@@ -198,11 +198,24 @@ def join_case(projections: Sequence[nn.Module]) -> JoinCase:
 
 
 def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
-    """Whether `projections` agree in bias, dtype, precision, promotion and product, and in width where
-    `widths`: what one GEMM's columns share."""
-    return len({(projection.features if widths else None, projection.use_bias, projection.dtype,
-                 projection.precision, projection.promote_dtype, projection.dot_general)
-                for projection in projections}) == 1
+    """Whether `projections` agree in bias, dtype, precision, promotion and product, in width where
+    `widths`, and, of those that hold their parameters, in their stored dtypes (`_stored_dtypes`): what one
+    GEMM's columns share, each column's rounding its own projection's (a 16-bit layer's fp32-stored bias
+    rounds once with its product, a bfloat16-stored one after it, `dense._rounds_once`)."""
+    stored = {_stored_dtypes(projection) for projection in projections
+              if projection.has_variable('params', 'kernel')}
+    return len(stored) <= 1 and len({(projection.features if widths else None, projection.use_bias,
+                                      projection.dtype, projection.precision, projection.promote_dtype,
+                                      projection.dot_general)
+                                     for projection in projections}) == 1
+
+
+def _stored_dtypes(projection: nn.Module) -> tuple:
+    """The dtypes `projection` stores its kernel and bias in, None for a leaf it holds none of."""
+    names = ('kernel', 'bias') if projection.use_bias else ('kernel',)
+    leaves = (projection.get_variable('params', name) if projection.has_variable('params', name) else None
+              for name in names)
+    return tuple(None if leaf is None else getattr(meta.unbox(leaf), 'dtype', None) for leaf in leaves)
 
 
 DELTA_GATES_FASTER = ("e5198da4e: a gated delta net's b and a, 24,576 tokens, forward and backward 5.44 -> "
@@ -308,8 +321,14 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
     # their own product (`_mapped`), joined there; the bias is added past it, its gradient summed as a
     # Dense's. A product its layer rounds once with an fp32 bias (`_rounds_once`) is XLA's widened one, as
     # a Dense's is, and stays with the partitioner.
-    widened = first.use_bias and _rounds_once(first, inputs, kernels[0], flat(operands.biases),
-                                              flat(operands.stored))
+    each = zip(projections, kernels, operands.biases, operands.stored, strict=True)
+    rules = {first.use_bias and _rounds_once(projection, inputs, kernel, bias, stored)
+             for projection, kernel, bias, stored in each}
+    if len(rules) != 1:
+        # One GEMM rounds its columns alike: projections whose biases round differently (an fp32-stored one
+        # once with its product, a bfloat16-stored one after it) are each their own call.
+        return jnp.stack([projection(x) for projection in projections], axis=axis)
+    (widened,) = rules
     paths = tuple(map(kernel_path, projections))
     shards = None if widened else mapped_shards(inputs, kernels, paths, inputs.dtype, first.precision)
     if shards is None:
@@ -335,11 +354,12 @@ def members_apart(packed: nn.Module, group: ProjectionGroup,
     group's packed projection, `group.packed`). One input every member reads is the packed layer's own call,
     split (`ProjectionGroup.split`); each other distinct input is projected once, by the columns of the
     members that read it alone (`dense.column_product`: the packed layer's own arithmetic over those
-    columns, its kernel placed whole), so its product is those members' width, as their own projections'
-    and as the counts take them. Where the layer's own call is not its plain arithmetic over those columns
-    (a quantizer's rule, an interceptor or a capture, a recipe taking a width, a packed matrix:
-    `column_product` gives none), that input runs the packed layer's own call, each member keeping its own
-    columns: correct, and wider than the counts take. The model's counts (`model_flops`) are analytic, each
+    columns, its kernel placed whole, a packed matrix's columns' codes and scales, a recipe's quantization
+    of the whole kernel where its blocks hold the columns), so its product is those members' width, as their
+    own projections' and as the counts take them. Where no product of the columns is the layer's own call (a
+    quantizer's rule, an interceptor or a capture, a recipe whose blocks a span cuts: `column_product` gives
+    none), that input runs the packed layer's own call, each member keeping its own columns: correct, and
+    wider than the counts take (row 15047). The model's counts (`model_flops`) are analytic, each
     member's product once; that execution's products, which what a wrapper does with the call decides and
     no static count infers, are its compiled program's (`dew.telemetry.instrumentation.hlo_flops`'
     hardware count)."""
