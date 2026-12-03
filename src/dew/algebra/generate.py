@@ -53,7 +53,7 @@ TESTS = "tests/test_algebra_generate.py"
 written module what generation writes (`--check`)."""
 
 DECLARING = ("dew.algebra.acceptance", "dew.algebra.attention_cases", "dew.algebra.format_cases",
-             "dew.algebra.recurrence_cases", "dew.sampling.guidance_cases")
+             "dew.algebra.recurrence_cases", "dew.algebra.tangent_cases", "dew.sampling.guidance_cases")
 """Modules that declare generated functions, imported before generation reads `DECLARATIONS`."""
 
 
@@ -100,6 +100,37 @@ class ComponentForm:
     function: Callable
     truth: Callable
     cases: Cases
+
+LAYOUTS = ("elementwise", "rows")
+"""The layouts a derived tangent's form is generated in (`TangentForm.layout`), each one rank a call reshapes
+its operands to (`dew.algebra.tangents.derived`): elementwise, every operand flattened to one axis; rows,
+every operand to `[rows, last]`, its last axis the one a row's reduction reads."""
+
+
+@dataclasses.dataclass(frozen=True)
+class TangentForm:
+    """A derivative the engine derives (`dew.algebra.tangents`): `meaning`, the function as written, whose
+    JAX derivative is the tangent's meaning, its value the forward's (`tangents.derivative`); generated over
+    `(*primals, *directions, *values)` at `cases` (each case its primals' types, in `layout`'s rank, the draw
+    its primals'), each value the meaning's in float64 rounded once to its dtype (an accurate forward's) and
+    each direction standard normal; printed over its operands' own extents, one form a dtype signature
+    (`_generated.Forms.shaped` False), which every shape of its layout runs."""
+
+    meaning: Callable
+    cases: Cases
+    layout: str = "elementwise"
+
+    def __post_init__(self):
+        if self.layout not in LAYOUTS:
+            raise ValueError(f"a derived tangent's layout is one of {LAYOUTS}, not {self.layout!r}")
+        rank = 1 if self.layout == "elementwise" else 2
+        for operands in self.cases.operands:
+            if any(len(operand.shape) != rank for operand in operands):
+                raise ValueError(f"a {self.layout} tangent's case holds rank-{rank} operands: {operands}")
+            if len({extent for operand in operands for extent in operand.shape if extent != 1}) != rank:
+                raise ValueError(f"a {self.layout} tangent's case names each axis by one extent of its own, "
+                                 f"so its form reads each from its operands: {operands}")
+
 
 def normal_operands(seed: int, operands: tuple[jax.ShapeDtypeStruct, ...]) -> tuple[np.ndarray, ...]:
     """A case's draw of standard normal operands, each at its shape and dtype: a component's ordinary
@@ -175,7 +206,8 @@ class SurrogateBodies:
                                    *((case.tangent_name(inactive), tangent)
                                      for inactive, tangent in case.tangents.items()))]
 
-    def declared(self, module: str, *, registry: dict[str, StableForm | ComponentForm] | None = None
+    def declared(self, module: str, *,
+                 registry: dict[str, StableForm | ComponentForm | TangentForm] | None = None
                  ) -> SurrogateBodies:
         """Register each case's forward and tangent bodies, each under its own name (`declare`, in
         `registry`, `DECLARATIONS` where none is given): every name checked free (or already this body's)
@@ -311,13 +343,13 @@ class Generated:
     egglog: str
 
 
-DECLARATIONS: dict[str, StableForm | ComponentForm] = {}
+DECLARATIONS: dict[str, StableForm | ComponentForm | TangentForm] = {}
 """Generated functions by their declaring module and name (`declare`)."""
 
 
-def declare[Form: (StableForm, ComponentForm)](module: str, name: str, form: Form, *,
-                                                registry: dict[str, StableForm | ComponentForm] | None = None
-                                                ) -> Form:
+def declare[Form: (StableForm, ComponentForm, TangentForm)](
+        module: str, name: str, form: Form, *,
+        registry: dict[str, StableForm | ComponentForm | TangentForm] | None = None) -> Form:
     """`form` registered under its declaring `module` and `name` in `registry` (`DECLARATIONS`, which
     generation reads, where none is given), generated into `<module>_derived.py` as a function of that
     name; a name already declared another form refused, never overwritten."""
@@ -327,7 +359,8 @@ def declare[Form: (StableForm, ComponentForm)](module: str, name: str, form: For
     return form
 
 
-def _free(qualified: str, form, registry: dict[str, StableForm | ComponentForm] | None = None) -> None:
+def _free(qualified: str, form,
+          registry: dict[str, StableForm | ComponentForm | TangentForm] | None = None) -> None:
     """Refuse `qualified` where another form is declared under it in `registry` (`declare`)."""
     held = (DECLARATIONS if registry is None else registry).get(qualified)
     if held is not None and held is not form:
@@ -336,16 +369,17 @@ def _free(qualified: str, form, registry: dict[str, StableForm | ComponentForm] 
 
 
 def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases,
-           label: str) -> Callable[[Callable, Callable], bool]:
+           label: str, *, truth: Callable | None = None) -> Callable[[Callable, Callable], bool]:
     """The gate a candidate is admitted by (`error.choose`'s `admits`): whether it is as exact as a
     reference from `function`'s float64 truth over each of the cases' draws of `operands` (`Cases.judged`:
     the declaration's own and each adversarial family, judged apart; check 1, `dew.parity.judge`: a site
     over or left unresolved admits none), each compiled through Dew's compile point with the pass off
-    (`options.owned_program`, `algebra.passes`)."""
+    (`options.owned_program`, `algebra.passes`). `truth` is the float64 truth where it is no `function` at
+    float64 (a derived tangent's, whose program is traced at its working dtypes)."""
     from dew import algebra
     from dew.nn.kernels import options
 
-    truth = options.owned_program(function)
+    truth = options.owned_program(function if truth is None else truth)
 
     def admitted(candidate: Callable, reference: Callable) -> bool:
         ours, theirs = options.owned_program(candidate), options.owned_program(reference)
@@ -372,6 +406,38 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     return admitted
 
 
+def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases, *,
+             truth: Callable) -> Callable[[Callable], bool]:
+    """Whether a candidate is finite wherever `truth` (float64) is, over every draw of every family of
+    `cases` at its seeds: a value not finite where the truth's is, a default kernel's P0
+    (docs/design/testing.md), refuses a candidate, the form as written with it (`error.choose`'s
+    `in_range`)."""
+    from dew import algebra
+    from dew.nn.kernels import options
+
+    true_of = options.owned_program(truth)
+
+    def held(candidate: Callable) -> bool:
+        ours = options.owned_program(candidate)
+        for _, drawn in cases.judged():
+            for seed in range(cases.seeds):
+                values = drawn(seed, operands)
+                with algebra.passes(on=False):
+                    mine = ours(*values)
+                    with jax.enable_x64(new_val=True):
+                        true = true_of(*map(_widened, values))
+                if _escapes(mine, true):
+                    return False
+        return True
+    return held
+
+
+def _escapes(ours, truth) -> bool:
+    """Whether a leaf of `ours` is not finite where `truth`'s is."""
+    return any(bool(np.any(np.isfinite(np.asarray(true)) & ~np.isfinite(np.asarray(mine))))
+               for mine, true in zip(jax.tree.leaves(ours), jax.tree.leaves(truth), strict=True))
+
+
 def _widened(value) -> jax.Array:
     """A truth's operand: a real float's in float64, a complex one's in complex128, any other as it is."""
     value = jnp.asarray(value)
@@ -393,12 +459,56 @@ class _Chosen:
     single: bool = dataclasses.field(hash=False, compare=False)
     """Whether the declaration returns one array (its form's one output), else a tuple of them."""
     written: jcore.Jaxpr | None = dataclasses.field(default=None, hash=False, compare=False)
+    shaped: bool = dataclasses.field(default=True, hash=False, compare=False)
+    """Whether its table keys it by shapes and dtypes, else by dtypes alone (`_generated.Forms.shaped`)."""
 
 
-def _chosen(qualified: str, form: StableForm | ComponentForm) -> list[_Chosen]:
+def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
+    """A derived tangent's forms (`TangentForm`): at each case, its derivative (`tangents.derivative`) chosen
+    by error and price from the float64 truth of the meaning's own derivative, every candidate finite wherever
+    that truth is (`in_range`), and printed over its operands' own extents; one form a dtype signature, a
+    second case of one signature refused (the form already runs at every shape of its layout)."""
+    from dew import algebra
+    from dew.algebra import tangents
+
+    name = qualified.rsplit(".", 1)[1]
+    found, signatures = [], set()
+    for case, primals in enumerate(form.cases.operands):
+        values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                       for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
+        operands = (*primals, *primals, *values)
+        if (signature := _generated.dtypes_of(operands)) in signatures:
+            raise ValueError(f"{qualified}: a second case of the dtype signature {signature}")
+        signatures.add(signature)
+        function = tangents.derived_function(form.meaning, primals)
+        truth = tangents.true_tangent(form.meaning, len(primals))
+        cases = dataclasses.replace(form.cases, operands=(operands,),
+                                    draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
+                                    families={label: tangents.drawn(form.meaning, drawn, len(primals))
+                                              for label, drawn in form.cases.families.items()})
+        held = in_range(function, operands, cases, truth=truth)
+        for target in form.cases.targets:
+            for policy in form.cases.policies:
+                label = f"{qualified} ({policy}, {target}, {case})"
+                gate = admits(function, operands, cases, label, truth=truth)
+                with _generating(policy, target):
+                    choice = error.choose(function, operands, accurate=policy == "accurate",
+                                          saturation=algebra.SATURATION, admits=gate, in_range=held)
+                    candidate = choice.chosen
+                    closed = jax.make_jaxpr(candidate.form or candidate.function)(*operands)
+                text, _ = printed.source(closed, "form", compensated=candidate.compensated,
+                                         borrow_shapes=True)
+                found.append(_Chosen(name, policy, target, case, operands, text,
+                                     len(closed.jaxpr.outvars) == 1, shaped=False))
+    return found
+
+
+def _chosen(qualified: str, form: StableForm | ComponentForm | TangentForm) -> list[_Chosen]:
     """Stable forms are selected by error and price; components preserve the traced arithmetic."""
     from dew import algebra
 
+    if isinstance(form, TangentForm):
+        return _tangent_chosen(qualified, form)
     name = qualified.rsplit(".", 1)[1]
     if isinstance(form, ComponentForm):
         _check_cases(form.cases)
@@ -631,9 +741,11 @@ def _written(module: str, chosen: Sequence[_Chosen], names: Sequence[str], emitt
         single = own[0].single
         policy, target = own[0].policy, own[0].target
         table = _generated.table_name(name)
+        shaped = own[0].shaped
+        keyed = case_of if shaped else _generated.dtypes_of
         body += ["", "", f"{table} = _generated.Forms(single={single}, cases={{"]
         for found in own:
-            operands = _runs(repr(operand) for operand in case_of(found.operands))
+            operands = _runs(repr(operand) for operand in keyed(found.operands))
             body += printed.wrapped(f"    ({found.policy!r}, {found.target!r}, (", operands,
                                     ",)):" if len(operands) == 1 else ")):")
             binding = emitted.bound.get(found)
@@ -645,7 +757,8 @@ def _written(module: str, chosen: Sequence[_Chosen], names: Sequence[str], emitt
                 args = [str(binding.callee), *(f"{key}={printed.expression(value)}"
                                                for key, value in binding.keywords)]
                 body += printed.wrapped("        functools.partial(", args, "),")
-        body += ["})", "", "", f"def {name}(*operands, policy: str = {policy!r}, target: str = {target!r}):",
+        body += ["}" + ("" if shaped else ", shaped=False") + ")", "", "",
+                 f"def {name}(*operands, policy: str = {policy!r}, target: str = {target!r}):",
                  f'    """{name}\'s generated form for `policy` and `target` at its operands\' case."""',
                  f"    return _generated.call({table}, operands, policy, target)"]
     header = _header(f"from {module}", names)

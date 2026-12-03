@@ -33,6 +33,8 @@ import jax
 import jax.numpy as jnp
 from flax.typing import Dtype
 
+from dew.algebra import tangents
+
 from . import derivatives
 from .derivatives import Protected, contracted, declared_tangent, marked
 from .precision import at_least_fp32, capped_logits, divided, logistic_value, rounded_to, softplus
@@ -74,25 +76,20 @@ def quick_gelu(x: jax.Array) -> jax.Array:
     return x * logistic(1.702 * x)
 
 
-def _logistic_jvp(primals, tangents) -> tuple[jax.Array, jax.Array]:
-    """`logistic`'s value `s(x)` and tangent `s(x) s(-x)`, each order finite where `e^-x` overflows (`s`
-    zero): `s (1 - s)` reads the rounded `s(x)`, one past x near 17 in fp32, its derivative then zero."""
-    (x,), (tangent,) = primals, tangents
-    s = logistic(x)
-    return s, s * logistic(-x) * tangent.astype(s.dtype)
-
-
 def _logistic(x) -> jax.Array:
     given = jnp.asarray(x)
     return logistic_value(given).astype(given.dtype)
 
 
-LOGISTIC_KIND = Protected(computes=logistic_value, declared=_logistic_jvp)
+_logistic_rule = tangents.derived_rule(_logistic, "logistic")
+"""Dew's one logistic's tangent rule, the engine's (`dew.algebra.tangent_cases`' `logistic`)."""
+
+LOGISTIC_KIND = Protected(computes=logistic_value, declared=_logistic_rule)
 """The operation and tangent the algebra recognizer may read through logistic's protected span."""
 
 
 logistic = contracted("test_silu_holds_every_order")(
-    declared_tangent(LOGISTIC_KIND, _logistic, _logistic_jvp))
+    declared_tangent(LOGISTIC_KIND, _logistic, _logistic_rule, rule_kind=derivatives.Algebra()))
 """Dew's one logistic, `1 / (1 + e^-x)` formed in at least float32 (`precision.logistic_value`) and rounded
 once to `x`'s dtype, its exp accurate (`precision.accurate_exp`: a target's own where it is, Dew's on one
 whose is not, a v5e's) and a true division: a backend's logistic is no part of it, a v5e's approximate even
@@ -213,19 +210,7 @@ def _exact_gelu(x: jax.Array) -> jax.Array:
     return gelu_exact(jax.lax.optimization_barrier(x))
 
 
-def _exact_gelu_jvp(primals: tuple[jax.Array], tangents: tuple[jax.Array]
-                    ) -> tuple[jax.Array, jax.Array]:
-    x, = primals
-    dx, = tangents
-    output = exact_gelu(x)
-    work = x.astype(at_least_fp32(x.dtype))
-    _, derivative = jax.jvp(gelu_exact, (work,), (jnp.ones_like(work),))
-    tangent = derivative * jax.lax.optimization_barrier(dx).astype(work.dtype)
-    return output, jax.lax.optimization_barrier(tangent.astype(x.dtype))
-
-
-exact_gelu = contracted("test_an_exact_gelu_holds_every_order")(
-    declared_tangent(Protected(), _exact_gelu, _exact_gelu_jvp))
+exact_gelu = contracted("test_an_exact_gelu_holds_every_order")(tangents.derived(_exact_gelu, "gelu_exact"))
 
 
 @dataclasses.dataclass(frozen=True)

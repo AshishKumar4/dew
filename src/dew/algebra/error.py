@@ -53,7 +53,8 @@ cheapest, with the cheapest and the most stable extractions."""
 
 
 def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accurate: bool,
-           saturation: program.Saturation, admits: Callable[[Callable, Callable], bool]) -> Choice:
+           saturation: program.Saturation, admits: Callable[[Callable, Callable], bool],
+           in_range: Callable[[Callable], bool] | None = None) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
     forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole, `_priced`), then each
@@ -63,7 +64,9 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     the form as written, so one is always admitted; under the accurate numerics (`precision="accurate"`)
     against the form as written and every other candidate as exact as it, so a choice is never less
     accurate than any admissible form proposed, and a form that is not (one past the float's range) blocks
-    none."""
+    none. With `in_range` (whether a candidate is finite wherever its float64 truth is), a candidate out of
+    range is never proposed, the form as written with it: the first in range in price order is then the
+    reference every other is admitted against; none in range is refused, as a rule the engine lacks."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = cost.target()
@@ -92,6 +95,14 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     candidates = _distinct([*candidates, *(found for candidate in candidates
                                            if (found := compensated(candidate, operands, tree)) is not None)])
     candidates.sort(key=lambda candidate: (candidate.compensated, candidate.seconds))
+    if in_range is not None:
+        proposed_all = tuple(candidates)
+        candidates = [candidate for candidate in candidates if in_range(candidate.function)]
+        if not candidates:
+            raise ValueError("no candidate is finite wherever its truth is: the engine holds no rule "
+                             f"reaching a form in range (proposed {[found.name for found in proposed_all]})")
+        if written not in candidates:
+            written = candidates[0]
     if not accurate:
         for candidate in candidates:
             if candidate is written or admits(candidate.function, written.function):
