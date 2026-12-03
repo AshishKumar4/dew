@@ -717,28 +717,33 @@ def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> alg
 def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
     """The sum of `blocks`' products `lhs @ rhs` (`algebra.scores_gradient`'s `ds`, operands in bf16 parts)
     compensated across the blocks: each block's smaller parts' products in an accumulator of their own, then
-    its leading parts' product in another, every such partial added to a running total with its rounding
-    carried (TwoSum, as `templates.attention`'s compensated blocks), the total and its carry rounded once,
-    the plain total where that reaches an infinity (`precision.compensated_total`). A cancellation among the
-    blocks' products leaves no residual the compensated sum's precision does not (rows 15301, 15314); within
-    one product the tensor core's own order and truncation stand."""
+    its leading parts' product in another, each such partial halved and added as it is read to a running total
+    with its rounding carried (TwoSum, as `templates.attention`'s compensated blocks), the total and its carry
+    rounded once and doubled (`precision.compensated_total`). A cancellation among the blocks' products leaves
+    no residual the compensated sum's precision does not (rows 15301, 15314); halved, neither the running
+    total nor TwoSum's difference passes fp32's range before a later partial brings it back (review of
+    1e59bb2bf: a finite score near fp32's largest read NaN or inf in fp32's own frame). Within one product the
+    tensor core's own order and truncation stand (row 15315)."""
     def part(operand: Parts, index: int) -> Parts:
         return Parts((operand.refs[index],), operand.dtype if len(operand.refs) == 1 else jnp.bfloat16)
 
     terms = product.terms(len(blocks[0][0].refs), len(blocks[0][1].refs))
     (lead_left, lead_right), smaller = terms[-1], terms[:-1]
-    partials = []
-    for lhs, rhs in blocks:
-        if smaller:
-            partials.append(issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller]))
-        partials.append(issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))]))
-    if len(partials) == 1:
-        return partials[0]
-    total, carried = two_sum(partials[0], partials[1])
-    for partial in partials[2:]:
-        total, dropped = two_sum(total, partial)
-        carried = carried + dropped
-    return compensated_total((total, carried), total)
+
+    def partials():
+        for lhs, rhs in blocks:
+            if smaller:
+                yield issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller])
+            yield issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))])
+
+    half = jnp.float32(0.5)
+    read = partials()
+    first = next(read)
+    total, carried = first * half, None
+    for partial in read:
+        total, dropped = two_sum(total, partial * half)
+        carried = dropped if carried is None else carried + dropped
+    return first if carried is None else compensated_total((total, carried), total) * 2
 
 
 def _reverse_products(call: Call, bv: int) -> list:

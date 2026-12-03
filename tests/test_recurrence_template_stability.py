@@ -585,6 +585,41 @@ def test_the_templates_scaled_read_reaches_float32s_largest_without_overflowing(
     np.testing.assert_array_equal(memory[0, :, 0, 0], np.finfo(np.float32).max)
 
 
+
+LARGEST = float(np.finfo(np.float32).max)
+
+
+@pytest.mark.parametrize(('products', 'exact'), [
+    ([(0, -3 * 2. ** 103, 1.), (64, LARGEST, 1.)], LARGEST - 3 * 2. ** 103),
+    ([(0, LARGEST, 1.), (64, -2. ** 103, 1.)], LARGEST - 2. ** 103)],
+    ids=['added-to-the-largest', 'subtracted-from-the-largest'])
+def test_an_fp32_calls_value_blocks_summing_near_float32s_largest_stay_finite(products, exact):
+    """An fp32 rated call's key gradient under the accurate forms where its scores' gradient is a sum of value
+    blocks' products near fp32's largest: finite, as float64's rounded to fp32 is, where a compensated sum in
+    fp32's own frame read NaN (TwoSum's difference overflowing) or inf (a running total past the largest
+    before a later block's product brought it back; review of 1e59bb2bf)."""
+    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True, scale=1.0)
+    length, width, values = 64, 16, 256
+    query = np.zeros((1, length, 1, width), np.float32)
+    query[0, 1, 0, 0] = 1.0
+    value, out_grad = (np.zeros((1, length, 1, values), np.float32) for _ in range(2))
+    for column, grad, read in products:
+        out_grad[0, 1, 0, column] = grad
+        value[0, 0, 0, column] = read
+    given = Chunk(jnp.asarray(query), jnp.zeros((1, length, 1, width), jnp.float32), jnp.asarray(value),
+                  beta=jnp.ones((1, length, 1), jnp.float32), rate=jnp.zeros((1,), jnp.float32),
+                  skip=jnp.zeros((1,), jnp.float32), state=jnp.zeros((1, 1, width, values), jnp.float32))
+
+    def read(key):
+        out, _ = chunk_on('mosaic_gpu', hooks, dataclasses.replace(given, key=key))
+        return jnp.sum(out * jnp.asarray(out_grad))
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+        key_grad = float(jax.jit(jax.grad(read))(given.key)[0, 0, 0, 0])
+    assert np.isfinite(key_grad), key_grad
+    assert abs(key_grad - exact) <= 2. ** 104, (key_grad, exact)
+
+
 @pytest.mark.parametrize('scaled', [False, True], ids=['unit', 'scaled'])
 @pytest.mark.parametrize('products', [
     [(0, 2. ** -30, 1.), (64, 1 + 2. ** -15, 1 - 2. ** -15), (128, -1., 1.)],
