@@ -156,7 +156,7 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
         value_columns, column_width, value = columns or 0, block_width, key
     # A scaled walk's launch (`algebra.SCALED_WALK`) named apart: a call compiles it beside its unscaled form
     # where some row can be scaled (`MosaicForward.scaled`).
-    name = (f"attention_{kind}{NATURAL_NAME if spec.natural else ''}{'_scaled' if spec.headroom else ''}"
+    name = (f"attention_{kind}{fwd.NATURAL_NAME if spec.natural else ''}{'_scaled' if spec.headroom else ''}"
             f"{'' if columns is None else f'_columns{block_width}'}"
             f"{'_certified' if certified else ''}")
     # The hooks' functions and their arrays' shapes and dtypes static, their arrays the programs' operands.
@@ -272,9 +272,6 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
                     value_columns=value_columns, training=training, block_plan=block_plan, deferred=deferred)
 
 
-NATURAL_NAME = "_natural"
-"""A natural walk's mark in its launch's kernel's name (`_launched`'s `name`): a fold's rewalk's, a compile's
-refusal of which steps the rewalk's tiles alone where it runs apart (`MosaicForward._rewalked_apart`)."""
 
 
 def declared(ahead: bool, *, peaks: bool = False) -> tuple[mosaic.Product, ...]:

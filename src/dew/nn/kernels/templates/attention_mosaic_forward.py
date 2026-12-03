@@ -39,7 +39,7 @@ from dew.nn.kernels.templates import (
     after_walk,
     attention_algebra as algebra,
     attention_mosaic_deferred as deferred,
-    attention_mosaic_launch as launch,
+    attention_mosaic_launch as mosaic_launch,
     mosaic,
     operands,
     outputs,
@@ -110,6 +110,10 @@ from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Side
 from dew.nn.kernels.templates.rings import Ref
 from dew.nn.precision import power2
+
+NATURAL_NAME = "_natural"
+"""A natural walk's mark in its launch's kernel's name (`_launched`'s `name`): a fold's rewalk's, a compile's
+refusal of which steps the rewalk's tiles alone where it runs apart (`MosaicForward._rewalked_apart`)."""
 
 
 def _out_types(query, value, value_width: int | None, out_dtype, *, parts: int, splits: int, peaks: bool,
@@ -202,7 +206,7 @@ def forward_products(family: mosaic.Family, tiles: Tiles, value_width: int, dtyp
 def ring_stages(family: mosaic.Family, tiles: Tiles, keys: int) -> int:
     """Slots for this walk's reachable keys. A placed issuer needs its ahead slots even for one step;
     the producer loads only the steps in its reach, not an extra tile for the second slot."""
-    floor = mosaic.ahead_stages(launch.declared(ahead=True)) if family.places_on_role else 1
+    floor = mosaic.ahead_stages(mosaic_launch.declared(ahead=True)) if family.places_on_role else 1
     return min(tiles.stages, max(floor, -(-keys // tiles.block_k)))
 
 
@@ -218,7 +222,7 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
     every consumer's accumulators, the logits' second one among them, within the multiprocessor's tensor
     memory where its issuer keeps them there (`Issuer.product_columns`, `GpuTarget.tmem_columns`: two
     consumers' two 64-column logits and 128 value columns fill 512)."""
-    floor = mosaic.ahead_stages(launch.declared(ahead=True))
+    floor = mosaic.ahead_stages(mosaic_launch.declared(ahead=True))
     if not family.issues_ahead or parts > 1 or coded or stages < floor:
         return False
     if not scopes_products(family):
@@ -520,7 +524,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     planned = (walk.products if (walk.products is not None and walk.family.places_on_role
                                  and form.natural == spec.natural)
                else (None,) * len(blocks))
-    launched = [launch._launch(q, k, v if into is not None and first is not None else values, at_spans,
+    launched = [mosaic_launch._launch(q, k, v if into is not None and first is not None else values, at_spans,
                         held._replace(output=()) if split else held,
                         spec=form, hooks=_unhooked(hooks) if split else hooks, tiles=at,
                         family=family, training=False, interpret=interpret, parts=parts,
@@ -669,14 +673,14 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         # The launches on the family arranged for their own tiles (`bundle_of`), as their derivation priced
         # them: a natural rewalk's key tile its own (`Tiles.relaunch`).
         launching = bundle_of(at, query.dtype)
-        found = launch._launch(q, k, v, at_spans, hooked, spec=form, hooks=hooks, tiles=at, family=launching,
-                        training=False, interpret=interpret, peaks=True, counted=counted,
-                        registered=registered, tmem_columns=tmem_columns)
+        found = mosaic_launch._launch(q, k, v, at_spans, hooked, spec=form, hooks=hooks, tiles=at,
+                                      family=launching, training=False, interpret=interpret, peaks=True,
+                                      counted=counted, registered=registered, tmem_columns=tmem_columns)
 
         # A training launch a block of the value columns where its tiles walk a block (`Tiles.columns`, row
         # 2526), each block's split sums side by side, their rows alike.
         # A scaled launch's keys' magnitudes the call's (`_largest`).
-        launched = [launch._launch(q, k, values, at_spans,
+        launched = [mosaic_launch._launch(q, k, values, at_spans,
                             held._replace(magnitudes=_magnitudes(values, held, 1)) if form.headroom else held,
                             spec=form, hooks=hooks, tiles=at, family=launching, training=True,
                             interpret=interpret, anchors=found, counted=counted, columns=first,
@@ -1582,9 +1586,9 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
             jax.new_ref(jnp.stack([launches.filled(rows, jnp.float32, q, k, v, fill=-jnp.inf),
                                    launches.filled(rows, jnp.float32, q, k, v)])),
             jax.new_ref(launches.filled((batch, heads, steps, padded, value_width), jnp.float32, q, k, v)))
-    launch._launch(q, k, v, at_spans, hooked, spec=form, hooks=hooks, tiles=at, family=family, training=False,
-            interpret=interpret, certified=True, into=held, registered=registered,
-            tmem_columns=tmem_columns)
+    mosaic_launch._launch(q, k, v, at_spans, hooked, spec=form, hooks=hooks, tiles=at, family=family,
+                          training=False, interpret=interpret, certified=True, into=held,
+                          registered=registered, tmem_columns=tmem_columns)
     out, rows, sums = (jax.freeze(ref) for ref in held)
     out = head_unlayout(family, out, heads)
     queries, width = call.queries, value.shape[3]
