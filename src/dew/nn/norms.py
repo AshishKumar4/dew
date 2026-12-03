@@ -66,10 +66,9 @@ def normalized_in_fp32(normalize, static_argnums: tuple[int, ...] = ()):
                           static_argnums=static_argnums)
 
 
-@functools.partial(normalized_in_fp32, static_argnums=(2, 3, 4, 5, 6, 7, 8))
-def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
-                        fp32_statistics: bool, activation=None, weight_first: bool = False,
-                        rounding: Callable = rounded_to):
+def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
+              fp32_statistics: bool, activation=None, weight_first: bool = False,
+              rounding: Callable = rounded_to):
     """Normalize `x` by its root mean square, then apply `scale`.
 
     The families differ on which side of the cast the weight goes, which
@@ -106,6 +105,10 @@ def _xla_rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, sca
         lambda y: rounding(y if normalized is None else normalized(y), dtype))
     y = activated(rms_weighted(x, inverse, weight=weight, rounded=rounded, weight_first=weight_first))
     return (rounding(y, dtype) if after_cast else y).astype(dtype)
+
+
+_xla_rms_normalized = normalized_in_fp32(_rms_body, static_argnums=(2, 3, 4, 5, 6, 7, 8))
+"""`_rms_body` as the module calls it: its residuals recomputed (`normalized_in_fp32`)."""
 
 
 def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
@@ -291,7 +294,7 @@ def _centered_spread(x: jax.Array) -> jax.Array:
 @dataclasses.dataclass(frozen=True)
 class RowNorm:
     """An RMS norm's arithmetic on rows as plain jnp: its call's portable arithmetic itself
-    (`_xla_rms_normalized` with fp32 statistics, one group, no activation, the weight after the rows), with
+    (`_rms_body` with fp32 statistics, one group, no activation, the weight after the rows), with
     no module, kernel or custom derivative of its own: what runs inside a kernel that takes the norm where
     it loads its operand (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s
     `query_prologue`), which JAX differentiates as written (`RMSNorm.rows`)."""
@@ -302,8 +305,8 @@ class RowNorm:
     scale_after_cast: bool
 
     def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
-        return _xla_rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset,
-                                   self.scale_after_cast, fp32_statistics=True, rounding=_cast_through)
+        return _rms_body(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
+                         fp32_statistics=True, rounding=_cast_through)
 
 
 def _cast_through(x: jax.Array, dtype) -> jax.Array:
