@@ -1353,7 +1353,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         def step(index, slots, carry, accumulators, *, masked: bool | None = None):
             if deferring:  # FlashAttention 3's PV under the next softmax (`deferred.step`)
                 return deferred.step(program, spec, functools.partial(scored, masked=masked), q, index,
-                                     slots, carry, accumulators, dot=dot, interpret=interpret)
+                                     slots, carry, accumulators, dot=dot, turn=turn, interpret=interpret)
             k_first, coords, logits, products = scored(index, slots, masked=masked)
             converted = None if codes is None else codes.values(slots["values"], k_first)
             tile = values(slots, converted)
@@ -1395,7 +1395,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         # The slots its partner reads around its own, the two turns a step would have taken
         # (`Family.walk_own`), `turns` past the rings' first.
         state, trained = family.walk_own(streams, views, (lo, hi), streamed, consumer, walked,
-                                         between=lambda: (turn(), turn()), counted=turns)
+                                         between=(turn if deferring else lambda: (turn(), turn())),
+                                         counted=turns)
         # A bounding walk's second result its bound (`inference`), a training walk's its anchor's terms.
         bound, trained = (None, trained) if unit is None else (trained, None)
         if merged:
@@ -1576,14 +1577,13 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     `tiles` alone, no fold's rewalk, whose walk stores its online-softmax state after each key tile j
     (`algebra.Partial`: the rows' running maxima and denominators in the walk's units, the sums before the
     finish's divide). Returns the launch's output `[B, Q, H, Dv]` (the production launch's to the bit), the
-    maxima and denominators `[2, B, H, tiles, Q]` and the sums `[B, H, tiles, Q, Dv]`
-    fp32, written in place into refs (`_launch`'s `into`) that hold the empty state where a query block walks
-    no key tile (a causal call's past its diagonal, `_Program.reach`): the maximum -inf, the denominator and
-    sums zero, so no entry is left unwritten. The logits are in the walk's log2 units (`algebra.exponent`:
-    the scale folded, or the raw products scaled after the subtraction where `subtracted`), their
-    exponentials `ex2.approx` where the launch approximates (`approximate`). A call of one block of the value
-    columns (`Tiles.columns` None), one slice, no output hook. Its launch states its registers by
-    `registered` (`_launch`'s)."""
+    maxima and denominators `[2, B, H, tiles, Q]` and the sums `[B, H, tiles, Q, Dv]` fp32, written in place
+    into refs (`_launch`'s `into`) that hold the empty state where a query block walks no key tile (a causal
+    call's past its diagonal, `_Program.reach`): the maximum -inf, the denominator and sums zero, so no entry
+    is left unwritten. The logits are in the walk's log2 units (`algebra.exponent`: the scale folded, or the
+    raw products scaled after the subtraction where `subtracted`), their exponentials `ex2.approx` where the
+    launch approximates (`approximate`). A call of one block of the value columns (`Tiles.columns` None), one
+    slice, no output hook. Its launch states its registers by `registered` (`_launch`'s)."""
     walked_initial(hooks.initial)
     if tiles.columns is not None or hooks.output.fn is not None:
         raise ValueError("the certify form walks one block of the value columns, no output hook")
@@ -1865,12 +1865,11 @@ def _trained(spec: algebra.Forward, family: mosaic.Family, start: algebra.Partia
     `first`) from `start` at the anchors and keys' largest logits `known` (`algebra.anchored`): each tile
     `algebra.anchored_step`, its split sums the family's accumulator, which takes each tile's product in place
     and no factor but a scaled tile's change of scale. `scored(index, slots)` gives a tile's place,
-    coordinates, logits and products, `values(slots)` its value slot as an operand (`algebra.Operand`), and
-    on the scaled walk `largest(k_first, slots)` its keys' value magnitudes (`_largest`), its declared
-    products `placed` its family's to place (`_Program.products`). Returns the state
-    with the split sums as its sums, and what the walk leaves beside them: the anchor's own weight, the
-    other keys' weights' sum and the anchor keys, every sum at its rows' scale where the walk is scaled
-    (`algebra.SCALED_WALK`)."""
+    coordinates, logits and products, `values(slots)` its value slot as an operand (`algebra.Operand`), and on
+    the scaled walk `largest(k_first, slots)` its keys' value magnitudes (`_largest`), its declared products
+    `placed` its family's to place (`_Program.products`). Returns the state with the split sums as its sums,
+    and what the walk leaves beside them: the anchor's own weight, the other keys' weights' sum and the anchor
+    keys, every sum at its rows' scale where the walk is scaled (`algebra.SCALED_WALK`)."""
     state, arg, own, others_total = algebra.anchored(spec, start, known)
     held = () if state.scale is None else tuple(state.scale)
 
@@ -2186,8 +2185,9 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                     kinds=kinds)
         # The rings opened once, before the roles' split (a gathered ring's barriers set once).
         streams = _opened(program, streams, located, read.spans, queries=queries)
-        # A walk deferring its weighted values issues them under its own logits (`deferred.step`), no turn.
-        turns = not (program.ahead or program.deferred) and tiles.turns is not False
+        # A deferring walk takes one turn a step, after issuing its logits and the deferred values
+        # (`deferred.step`: FlashAttention 3's ping-pong beside its overlap).
+        turns = not program.ahead if tiles.turns is None else tiles.turns
         turn = functools.partial(family.turn, refs.schedule, consumers if turns else 1)
 
         placed = functools.partial(_placed, program, located, read.spans, queries=queries)
