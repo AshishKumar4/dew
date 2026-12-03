@@ -150,8 +150,6 @@ class ProjectorLayout:
     def path(self, name: str) -> tuple[str, ...]:
         """The leaf of tensor `name`, shared by load and source export."""
         name = name.removeprefix(self.strip) if self.strip else name
-        if name not in self.tensors:
-            raise ValueError(f"unknown projector tensor {name!r}")
         return self.tensors[name]
 
     @property

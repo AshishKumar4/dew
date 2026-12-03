@@ -651,7 +651,7 @@ def pairs_back_views(call: Call, row: int, h, q_ref, k_ref, prefix_refs: tuple, 
 
 def pairs_back_stored(call: Call, refs: tuple, at: tuple, keys: int, smem, operands: tuple, grads: tuple,
                       diagonal=None, added: tuple = ((), (), ()), forms: tuple | None = None,
-                      finished: tuple = (None, None, None), read=None):
+                      finished: tuple = (None, None, None), read=None, decayed: bool = True):
     """A key block's gradients through a chunk's pairs stored at `at` (its row and column) into `refs`
     (`dq`, `dk`, `dg`): the queries', the keys' through the gated keys (`beta k`) and their own, and the log
     decay's (`q dq + k (beta dk' - dk)`); returns the write gates' terms, each row's `sum(dk' k)`. Each
@@ -675,13 +675,15 @@ def pairs_back_stored(call: Call, refs: tuple, at: tuple, keys: int, smem, opera
     if read is None:
         # The keys' rows and columns one tile: their log decay's terms one product (`k (beta dk' - dk)`), a
         # register less live than apart (8 bytes of an H100's own pairs' launch spilled, theme/jsf-pkdab).
-        rows, grads = key, (d_query + own_query, through + d_key + own_key,
-                            query * d_query + key * (through - d_key))
+        rows = key
+        grads = (d_query + own_query, through + d_key + own_key,
+                 *((query * d_query + key * (through - d_key),) if decayed else ()))
     else:
-        rows, grads = read, (d_query + own_query, d_key + own_key,
-                             query * d_query + read * through - key * d_key, through)
+        rows = read
+        grads = (d_query + own_query, d_key + own_key,
+                 *((query * d_query + read * through - key * d_key,) if decayed else ()), through)
     for ref, grad, others, form, landing, finish in zip(refs, grads, added, forms, smem, finished,
-                                                         strict=True):
+                                                        strict=True):
         for other in others:
             (view,) = square.views(other, row, call.chunk, column, keys)
             grad = grad + call.family.tile_of(view)
@@ -733,7 +735,7 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
 
     def program(at, q_ref, k_ref, *refs, streams, staging, landing):
         reads_ref, prefix_refs, (beta_ref, ds_ref, da_ref, ending_ref), clamp_ref, adds, outs, db_ref = (
-            _own_back_refs(refs, len(prefix), clamped=clamped, reading=reading))
+            _own_back_refs(refs, len(prefix), clamped=clamped, reading=reading, decayed=call.decayed))
         shifts, *suffix = staging
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
@@ -769,12 +771,12 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
                 shifted_keys(call, shifts, key, limbs), functools.partial(shifted_up, call),
                 (zero, zero), zero, sheared=reading)
             column = h * width + index * keys
-            start = family.columns_of(ending_ref.at[n, pl.ds(column, keys)])
+            start = family.columns_of(ending_ref.at[n, pl.ds(column, keys)]) if call.decayed else None
+            suffix_fn = functools.partial(_suffix_summed, call, suffix, start) if call.decayed else None
             d_betas = d_betas + _own_finished(
-                call, outs, adds, (row, column), keys, landing, summed,
-                functools.partial(_suffix_summed, call, suffix, start), clamp_ref, (query, key, betas),
-                (d_query, d_keyed, d_key), diagonal=strip("scores", scale, 0)[:, None],
-                read=rows("reads") if reading else None)
+                call, outs, adds, (row, column), keys, landing, summed, suffix_fn, clamp_ref,
+                (query, key, betas), (d_query, d_keyed, d_key),
+                diagonal=strip("scores", scale, 0)[:, None], read=rows("reads") if reading else None)
 
             @pl.when(index == steps - 1)
             def _():
@@ -789,7 +791,8 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
     staging, landing = _key_own_staged(call, keys, summed=summed)
     fp32_rows, summed_rows = square.shape(call.heads * width), summed.shape(call.heads * width)
     betas = jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32)
-    out_type = (summed_rows, summed_rows, *((summed_rows,) if reading else ()), fp32_rows, betas)
+    out_type = (summed_rows, summed_rows, *((summed_rows,) if reading else ()),
+                *((fp32_rows,) if call.decayed else ()), betas)
     # Each offset's two pairs' terms a key, forward and moved up: the model's.
     terms = 2 * 2 * 3 * chunk * algebra.SUB * width
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta,
@@ -802,7 +805,8 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
                          # The bands read a row at a time, at a traced offset: staged plain.
                          swizzles={f"{name}{p}": swizzling.UNSWIZZLED for name in ("scores", "system")
                                    for p in range(fp32_operand(call).parts)})(
-        *inputs, *factored, *memory, *decays, ending, *(() if clamp is None else (clamp,)), *read_grads)
+        *inputs, *factored, *memory, *decays, *(() if ending is None else (ending,)),
+        *(() if clamp is None else (clamp,)), *read_grads)
 
 
 def own_plans(call: Call, products: tuple[str, ...], reads=None) -> Callable[..., tuple]:
@@ -835,23 +839,27 @@ def anchored_plan(call: Call, wanted: bool, plan: Callable[..., tuple]) -> tuple
     return anchors, key_block(call, *plan(anchors=anchors), contracted=True, reducing=int(anchors))
 
 
-def _own_back_refs(refs: tuple, prefixes: int, *, clamped: bool, reading: bool) -> tuple:
+def _own_back_refs(refs: tuple, prefixes: int, *, clamped: bool, reading: bool,
+                   decayed: bool = True) -> tuple:
     """`key_pairs_own`'s program's refs past the queries' and keys': `(reads, prefix limbs, (beta, the
     scores' and system's bands, the memory decay's ending terms), the clamp's (a tuple, empty where none),
     the other launches' parts each gradient adds, the gradients' outputs, the write gates')`, the reads' and
     their parts and gradient where `reading`."""
     reads, refs = (refs[0], refs[1:]) if reading else (None, refs)
     prefix, refs = refs[:prefixes], refs[prefixes:]
-    (beta, ds, da, _taken, factored_q, factored_k, memory_q, memory_k, factored_g, memory_g, ending), refs = (
-        refs[:11], refs[11:])
+    (beta, ds, da, _taken, factored_q, factored_k, memory_q, memory_k), refs = refs[:8], refs[8:]
+    if decayed:
+        (factored_g, memory_g, ending), refs = refs[:3], refs[3:]
+    else:
+        factored_g = memory_g = ending = None
     clamp, refs = (refs[:1], refs[1:]) if clamped else ((), refs)
     read_parts, (dq, dk, *grads, db) = (refs[:2], refs[2:]) if reading else ((), refs)
-    dr, dg = grads if reading else (None, *grads)
-    adds = ((factored_q, memory_q), (factored_k, memory_k), (factored_g, memory_g),
-            *((tuple(read_parts),) if reading else ()))
-    outs = (dq, dk, dg, *(() if dr is None else (dr,)))
+    dr, grads = (grads[0], grads[1:]) if reading else (None, grads)
+    dg = grads[0] if decayed else None
+    adds = ((factored_q, memory_q), (factored_k, memory_k),
+            *((factored_g, memory_g),) * decayed, *((tuple(read_parts),) if reading else ()))
+    outs = (dq, dk, *((dg,) if decayed else ()), *(() if dr is None else (dr,)))
     return reads, prefix, (beta, ds, da, ending), clamp, adds, outs, db
-
 
 def _strip(call: Call, slots, name: str, scaled: float, e) -> jax.Array:
     """An own pairs' gradient's band read at offset `e` (`key_pairs_own`'s), its row (every token's pair `e`
@@ -869,12 +877,14 @@ def _own_finished(call: Call, outs: tuple, adds: tuple, at: tuple, keys: int, la
     tile lived through the queries' and keys' stores, an sm100's launch spilling 8 bytes a thread."""
     square = fp32_operand(call)
     floor = square.views(clamp[0], at[0], call.chunk, at[1], keys)[0] if clamp else None
-    finishing, reading = landing.get("summed", landing["block"]), read is not None
-    landings = (finishing,) * 2 + (landing["block"],) + (finishing,) * reading
+    finishing, reading = landing["summed"], read is not None
+    landings = (finishing,) * 2 + (landing.get("block", finishing),) * call.decayed + (finishing,) * reading
+    forms = (summed, summed, *((square,) if call.decayed else ()), *((summed,) if reading else ()))
+    finished = (None, None, *((functools.partial(suffix, floor),) if call.decayed else ()),
+                *((None,) if reading else ()))
     return pairs_back_stored(
-        call, outs, at, keys, landings, operands, grads,
-        diagonal=diagonal, added=adds, forms=(summed, summed, square, *((summed,) if reading else ())),
-        finished=(None, None, functools.partial(suffix, floor), *((None,) if reading else ())), read=read)
+        call, outs, at, keys, landings, operands, grads, diagonal=diagonal, added=adds, forms=forms,
+        finished=finished, read=read, decayed=call.decayed)
 
 
 def _keypair_streams(call: Call, keys: int, *, reads: bool = False) -> dict:
@@ -896,12 +906,13 @@ def _key_own_staged(call: Call, keys: int, *, summed: Operand) -> tuple:
     (the fp32 one where it is not, each store waiting before the landing's next), what the launch allocates
     being what `key_block` fits (row 11953); natively, the decay gradient's suffix sums' tile."""
     square = fp32_operand(call)
-    landing = {"block": square.landing(call.chunk, keys)}
-    if summed.stored != square.stored:
-        landing["summed"] = summed.landing(call.chunk, keys)
+    landing = {"summed": summed.landing(call.chunk, keys)}
+    if call.decayed and summed.stored != square.stored:
+        landing["block"] = square.landing(call.chunk, keys)
     # The decay gradient's suffix sums' tile natively, its terms' rows and each column's start
     # (`scan.suffix_columns`).
-    suffix = () if call.interpret else (swizzling.plain((call.chunk + 1, keys), jnp.float32),)
+    suffix = () if call.interpret or not call.decayed else (swizzling.plain((call.chunk + 1, keys),
+                                                                            jnp.float32),)
     return (*own_staging(call, keys), *suffix), landing
 
 

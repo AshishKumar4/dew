@@ -53,17 +53,6 @@ def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.
     return quantized.astype(jnp.bfloat16), peak_raised, shift
 
 
-def quantize_activations_int8(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Per-token absmax int8 quantization (`Q_b = 127`) for BitNet b1.58 (`fused_bitlinear`, row 1464).
-    Returns `(x_q_bf16, act_scale)` where `x_q_bf16` holds exact integers in `[-128, 127]` as bfloat16
-    (every int8 integer is bit-exact in bfloat16) and `act_scale = max(|x|, axis=-1) / 127.0` (`1.0` on
-    zero rows)."""
-    quantized, peak_raised, shift = _quantize_activations_peak(x)
-    scaled = float_bits.lowered_rounded(precision.divided(peak_raised, jnp.float32(127.0)), shift)
-    act_scale = jnp.where(peak_raised > 0, scaled, jnp.float32(1.0))
-    return quantized, act_scale
-
-
 def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes: jax.Array | None = None, *,
                            quantize_activations: bool = True, out_dtype=None,
                            interpret_on_cpu: bool = False) -> jax.Array:
