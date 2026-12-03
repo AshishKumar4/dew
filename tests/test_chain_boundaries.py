@@ -95,7 +95,8 @@ def test_validation_shares_and_padding_preserve_whole_object_records(read):
 
 def test_ramped_batches_keep_object_columns_and_restore_their_row_order():
     """A batch ramp slices and joins records, not the contents of object columns."""
-    from dew.data.dataset import RampedStream, Stage
+    from dew.data.dataset import Stage
+    from dew.data.ramp import RampedStream
 
     data = compile(Memory(object_records(8)).repeat().batch(4), read="indexed", loading=READ)
     stages = (Stage(batch=2, records=0), Stage(batch=4, records=4))

@@ -100,6 +100,7 @@ def test_a_scanned_memory_decoder_trains_as_the_plain_loop():
                     truth_fn=unrolled(trained(decoder(dtype=jnp.float64))))
 
 
+@pytest.mark.check1_shards(seeds=64, per_task=32)
 def test_a_rematted_memory_decoder_trains_as_the_plain_loop_reaching_every_memory():
     """The scanned memory decoder under a remat policy that keeps each memory's chunk carry (`CARRY`):
     its logits and gradient are the plain loop's, on par against float64 (check 1), the gradient reaching
@@ -108,10 +109,12 @@ def test_a_rematted_memory_decoder_trains_as_the_plain_loop_reaching_every_memor
 
     plain, rematted = decoder(), decoder(remat=RematPolicy(save=(CARRY,)))
     _, draw = memory_draw(plain)
-    assert_as_exact(scanning(trained(rematted)), unrolled(trained(plain)), draw,
+    # One compiled arm, its check's and its gradient's.
+    run = scanning(trained(rematted))
+    assert_as_exact(run, unrolled(trained(plain)), draw,
                     "rematted memory decoder gradient", seeds=SEEDS["rematted memory decoder gradient"],
                     truth_fn=unrolled(trained(decoder(dtype=jnp.float64))))
-    gradient = scanning(trained(rematted))(*draw(0))[1]
+    gradient = run(*draw(0))[1]
     for index in (0, 1):
         layer = gradient[f"layers_{index}"]["self_attn"]
         assert all(np.abs(np.asarray(leaf)).max() > 0 for name in layer if head_of((name,)) is not None
@@ -150,11 +153,15 @@ linear memory's one map at every head, and the first layer of the first head alo
 networks as they were."""
 
 
-def factor_draw(model, lora):
-    """A draw of a seed's base weights for `model` as its init draws them, the factors of `lora`
-    attached over them each drawn a tenth of a normal from zero, and its token rows."""
+def initializer(model):
+    """`model`'s init compiled, its boxes unwrapped: one program a test's draws and its fresh base share."""
+    return jax.jit(lambda *args: nn.unbox(model.init(*args)))
+
+
+def factor_draw(initialize, model, lora):
+    """A draw of a seed's base weights for `model` as its init draws them (`initialize`, compiled), the
+    factors of `lora` attached over them each drawn a tenth of a normal from zero, and its token rows."""
     ids = jnp.zeros((ROWS, LENGTH), jnp.int32)
-    initialize = jax.jit(lambda *args: nn.unbox(model.init(*args)))
     attached = traverse_util.flatten_dict(lora.apply(model, initialize(jax.random.key(0), ids), key=0)
                                           .variables["params"])
 
@@ -182,29 +189,38 @@ def test_an_adapter_on_a_memorys_inner_kernels_trains_drops_and_merges(name):
     configuration, modules, targets = ADAPTED[name]
     model, wide = decoder(layer(configuration)), decoder(layer(configuration), dtype=jnp.float64)
     lora = LoRA(rank=2, modules=modules, dropout=0.5)
-    draw = factor_draw(model, lora)
+    # Every program compiled once and shared: the init the draws and the fresh base take, and the adapted
+    # forward the fresh adapter, the dropped forward's reference and check 1's arm take.
+    initialize = initializer(model)
+    draw = factor_draw(initialize, model, lora)
     ids = jnp.asarray(draw(0)[1])
-    base = nn.unbox(model.init(jax.random.key(0), ids))
+    base = initialize(jax.random.key(0), ids)
     adapter = lora.apply(model, base, key=0)
     adapted = adapter.model
-    np.testing.assert_array_equal(np.asarray(adapted.apply(adapter.variables, ids)),
-                                  np.asarray(model.apply(base, ids)))
+    forward = jax.jit(adapted.apply)
+    np.testing.assert_array_equal(np.asarray(forward(adapter.variables, ids)),
+                                  np.asarray(jax.jit(model.apply)(base, ids)))
 
-    gradient = jax.grad(lambda factors: jnp.sum(adapted.apply({**adapter.variables, "params": factors}, ids)
-                                                ** 2))(adapter.variables["params"])
+    @jax.jit
+    def gradient_of(factors):
+        return jax.grad(lambda factors: jnp.sum(adapted.apply({**adapter.variables, "params": factors}, ids)
+                                                ** 2))(factors)
+
+    gradient = gradient_of(adapter.variables["params"])
     inner = [leaf for path, leaf in traverse_util.flatten_dict(gradient).items()
              if path[-1] == "lora_B" and head_of(path) is not None]
     assert len(inner) == targets
     assert all(np.abs(np.asarray(leaf)).max() > 0 for leaf in inner)
 
     drawn_factors, ids = draw(0)
-    dropped = adapted.apply(drawn_factors, ids, rngs={"dropout": jax.random.key(3)})
-    assert not np.array_equal(np.asarray(dropped), np.asarray(adapted.apply(drawn_factors, ids)))
+    dropped = jax.jit(lambda variables, ids, key: adapted.apply(variables, ids, rngs={"dropout": key}))(
+        drawn_factors, ids, jax.random.key(3))
+    assert not np.array_equal(np.asarray(dropped), np.asarray(forward(drawn_factors, ids)))
 
     def merged(model):
         return jax.jit(lambda variables, ids: model.apply(adapter.merge(variables), ids))
 
-    assert_as_exact(jax.jit(adapted.apply), merged(model), draw,
+    assert_as_exact(forward, merged(model), draw,
                     f"adapted {name} memory", seeds=SEEDS["adapted memory"], truth_fn=merged(wide))
 
 
@@ -221,8 +237,9 @@ def test_a_cached_linear_memory_keeps_one_cache_across_dropout_routes():
 
     model = decoder(layer("gated_linear_attention"))
     lora = LoRA(rank=2, modules=("kernel",), dropout=0.5)
-    variables, ids = factor_draw(model, lora)(0)
-    adapted = lora.apply(model, nn.unbox(model.init(jax.random.key(0), jnp.asarray(ids))), key=0).model
+    initialize = initializer(model)
+    variables, ids = factor_draw(initialize, model, lora)(0)
+    adapted = lora.apply(model, initialize(jax.random.key(0), jnp.asarray(ids)), key=0).model
 
     @jax.jit
     def cached(allocating, continuing):
@@ -387,10 +404,14 @@ own hundredth or the papers' step, its weights' gradients do not resolve within 
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize(("name", "axis"), [("titans", "Explicit"), ("titans committed", "Explicit"),
-                                            ("ttt_linear", "Explicit"), ("titans_linear", "Explicit"),
-                                            ("gated_linear_attention", "Explicit"), ("cms", "Explicit"),
-                                            ("cms", "Auto")])
+@pytest.mark.parametrize(("name", "axis"), [
+    ("titans", "Explicit"), ("titans committed", "Explicit"),
+    pytest.param("ttt_linear", "Explicit", id="ttt_linear-Explicit",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=32)),
+    ("titans_linear", "Explicit"), ("gated_linear_attention", "Explicit"),
+    pytest.param("cms", "Explicit", id="cms-Explicit",
+                 marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
+    pytest.param("cms", "Auto", id="cms-Auto", marks=pytest.mark.check1_shards(seeds=512, per_task=128))])
 def test_a_memory_runs_its_rows_split_over_a_data_axis(name, axis):
     """Rows split over a data axis, Explicit or Auto, as a run's batch is: a memory's forward, the
     gradients of its weights and stream, its forward over packed documents and a prefill continued token
@@ -894,8 +915,9 @@ def test_a_memory_draws_its_tokens_keys_from_a_typed_rbg_stream():
 
     model = decoder(layer("gated_linear_attention"))
     lora = LoRA(rank=2, modules=("kernel",), dropout=0.5)
-    variables, ids = factor_draw(model, lora)(0)
-    adapted = lora.apply(model, nn.unbox(model.init(jax.random.key(0), jnp.asarray(ids))), key=0).model
+    initialize = initializer(model)
+    variables, ids = factor_draw(initialize, model, lora)(0)
+    adapted = lora.apply(model, initialize(jax.random.key(0), jnp.asarray(ids)), key=0).model
 
     @jax.jit
     def cached(rngs):

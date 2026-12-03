@@ -207,8 +207,6 @@ class MambaRMSNormGated(nn.Module):
     def __call__(self, x, gate):
         dtype = self.dtype if self.dtype is not None else x.dtype
         wide = at_least_fp32(x.dtype)
-        if self.groups < 1 or x.shape[-1] % self.groups:
-            raise ValueError(f"norm groups ({self.groups}) must divide the width ({x.shape[-1]})")
         scale = self.param('weight', nn.initializers.ones, (x.shape[-1],), jnp.float32)
 
         def grouped(value):

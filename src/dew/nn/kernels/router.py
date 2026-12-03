@@ -12,12 +12,13 @@ not a whole number of warpgroups' padded with -inf logits, which score zero afte
 logit and each choice are the warpgroup's reductions, and a compensated sum's pairs are added a block of the
 warpgroup's lanes at a time, then halved down its lanes through shared memory (`_total`), rounded once as
 `precision.compensated_sum`'s is; interpreted, it is that sum. Differentiated as XLA's router is, at the
-kernel's own outputs: the scores' softmax tangent and the chosen weights' (`categorical.softmax_tangent`),
+kernel's own outputs: the scores' softmax tangent and the chosen weights' (`categorical.tangent_at_logits`),
 whatever order asks.
 """
 
 import dataclasses
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -90,47 +91,63 @@ ROUTER: Op[RouterCase] = Op(Choice.ROUTER, (Kernel('fused', SUPPORTS), Kernel('x
 """The router selector: the kernel on a GPU where its requirements hold, else XLA's router."""
 
 
-def routed(logits: jax.Array, *, top_k: int, normalized: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
+def routed(logits: jax.Array, *, top_k: int, normalized: bool,
+           counted: bool = False) -> tuple[jax.Array, ...]:
     """A softmax router's choice over its gate `logits` `[..., E]` float32 on the kernel: the chosen experts'
     weights `[..., top_k]`, their logits' softmax where `normalized`, else their scores, the experts
     `[..., top_k]` int32, best first, and every expert's score `[..., E]`, as XLA's router gives them
-    (`moe.Router`, its generic route)."""
+    (`moe.Router`, its generic route); with `counted`, of one token row alone, also each expert's count of
+    the row's chosen slots `[E]` int32, written in the same launch, which a dispatch whose slots are these
+    choices reads as its group sizes (`moe.expert_dispatch`'s `sizes`, row 14176)."""
     *leading, experts = logits.shape
-    weights, indices, scores = _differentiated(top_k, normalized)(logits.reshape(-1, experts))
-    return (weights.reshape(*leading, top_k), indices.reshape(*leading, top_k),
-            scores.reshape(*leading, experts))
+    if counted and math.prod(leading) != 1:
+        raise ValueError(f"the router counts one token row's choices, and these logits hold "
+                         f"{math.prod(leading)} rows")
+    weights, indices, scores, *counts = _differentiated(top_k, normalized, counted)(
+        logits.reshape(-1, experts))
+    held = [weights.reshape(*leading, top_k), indices.reshape(*leading, top_k),
+            scores.reshape(*leading, experts)]
+    return tuple(held + counts)
 
 
 @functools.cache
-def _differentiated(top_k: int, normalized: bool):
+def _differentiated(top_k: int, normalized: bool, counted: bool = False):
     """`_launch` over `[T, E]` logits, its outputs cut to `top_k` and the experts, with the tangent XLA's
     router takes, read from the kernel's own outputs, so a step's forward runs the kernel alone: the scores'
-    softmax tangent and the chosen weights' (`categorical.softmax_tangent`), of the chosen logits'
-    directions where they renormalize, else the chosen scores' tangents; the experts' integers none. The rule
-    reads its outputs through itself, so a second order meets it again."""
+    softmax tangent and the chosen weights' (`categorical.tangent_at_logits`), of the chosen logits'
+    directions where they renormalize, else the chosen scores' tangents; the experts' integers none, and
+    with `counted` their counts' none. The rule reads its outputs through itself, so a second order meets it
+    again."""
     def value(logits):
-        weights, indices, scores = _launch(logits, top_k, normalized)
-        return weights[:, :top_k], indices[:, :top_k], scores[:, :logits.shape[1]]
+        weights, indices, scores, *counts = _launch(logits, top_k, normalized, counted)
+        return (weights[:, :top_k], indices[:, :top_k], scores[:, :logits.shape[1]],
+                *(held[:logits.shape[1]] for held in counts))
 
     def tangent(primals, tangents):
         (logits,), (direction,) = primals, tangents
-        weights, indices, scores = rule(logits)
-        scores_tangent = categorical.softmax_tangent(scores, direction)
+        weights, indices, scores, *counts = rule(logits)
+        scores_tangent = categorical.tangent_at_logits(logits, scores, direction)
         chosen = jnp.take_along_axis(direction if normalized else scores_tangent, indices, axis=-1)
-        weights_tangent = categorical.softmax_tangent(weights, chosen) if normalized else chosen
-        # The experts' zero tangent typed from their own primal (a checked map's varying rows among it).
-        return (weights, indices, scores), (weights_tangent, jax.custom_derivatives.zero_from_primal(indices),
-                                            scores_tangent)
+        if normalized:
+            chosen_logits = jnp.take_along_axis(logits, indices, axis=-1)
+            weights_tangent = categorical.tangent_at_logits(chosen_logits, weights, chosen)
+        else:
+            weights_tangent = chosen
+        # The integers' zero tangents typed from their own primals (a checked map's varying rows among them).
+        return (weights, indices, scores, *counts), (
+            weights_tangent, jax.custom_derivatives.zero_from_primal(indices), scores_tangent,
+            *map(jax.custom_derivatives.zero_from_primal, counts))
 
     rule = contracted("test_the_fused_router_holds_every_order")(
         declared_tangent(KernelGlue(), value, tangent))
     return rule
 
 
-def _launch(logits: jax.Array, top_k: int, normalized: bool):
+def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = False):
     """The kernel over `[T, E]` float32 `logits`, a program a row: `(weights, indices, scores)`, the first two
     `[T, SLOTS]` (the first `top_k` slots read), the scores `[T, E']`, `E'` the experts padded to whole
-    warpgroups (the first `E` read)."""
+    warpgroups (the first `E` read); with `counted` (one row, `routed`'s), then each expert's count of the
+    row's chosen slots `[E']` int32, a padded expert's none."""
     from dew.nn.kernels.templates import mosaic, outputs, scan
     from dew.nn.kernels.templates.recurrence import mainloop
 
@@ -142,7 +159,8 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool):
         logits = jnp.pad(logits, ((0, 0), (0, width - experts)), constant_values=-jnp.inf)
     layout, slots = scan.blocked(width), scan.blocked(SLOTS)
 
-    def entry(logits_ref, weights_ref, indices_ref, scores_ref, held):
+    def entry(logits_ref, weights_ref, indices_ref, scores_ref, *rest):
+        *counts_ref, held = rest
         row = lax.axis_index("rows")
         x = plgpu.load(logits_ref.at[row], layout=layout, optimized=False)
         shifted = jnp.exp(x - jnp.max(x))
@@ -154,8 +172,9 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool):
         def chose(slot, carried):
             # The best open score, a NaN above every number as `lax.top_k` ranks it (a row whose largest logit
             # is infinite scores NaN throughout), the lowest expert holding it (`lax.top_k`'s order), and
-            # where the weights renormalize its logit, else its score as it is.
-            chosen, kept, open_scores = carried
+            # where the weights renormalize its logit, else its score as it is; each expert's count of the
+            # slots that chose it beside them (`counted`).
+            chosen, kept, open_scores, tally = carried
             ranked = jnp.where(jnp.isnan(open_scores), jnp.inf, open_scores)
             best = jnp.max(ranked)
             expert = jnp.min(jnp.where(ranked == best, at, width))
@@ -164,21 +183,27 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool):
             taken = (jnp.max(jnp.where(picked, x, -jnp.inf)) if normalized
                      else jnp.where(best == jnp.inf, jnp.nan, best))
             return (jnp.where(slot_at == slot, expert, chosen), jnp.where(slot_at == slot, taken, kept),
-                    jnp.where(picked, -jnp.inf, open_scores))
+                    jnp.where(picked, -jnp.inf, open_scores), jnp.where(picked, tally + 1, tally))
 
         # An unused slot's logit -inf, its exponential none of the chosen logits' softmax.
         empty = (_laid(jnp.zeros((SLOTS,), jnp.int32), slots, interpret),
                  _laid(jnp.full((SLOTS,), -jnp.inf if normalized else 0.0, jnp.float32), slots, interpret))
-        chosen, kept, _ = lax.fori_loop(0, top_k, chose, (*empty, scores))
+        tally = _laid(jnp.zeros((width,), jnp.int32), layout, interpret)
+        chosen, kept, _, tally = lax.fori_loop(0, top_k, chose, (*empty, scores, tally))
         if normalized:
             exponentials = jnp.exp(kept - jnp.max(kept))
             kept = divided(exponentials, _total(exponentials, held, interpret))
         plgpu.store(weights_ref.at[row], kept, optimized=False)
         plgpu.store(indices_ref.at[row], chosen, optimized=False)
+        for held_counts in counts_ref:
+            plgpu.store(held_counts, tally, optimized=False)
 
+    if counted and rows != 1:
+        raise ValueError(f"the router counts one token row's choices, not {rows} rows'")
     out_type = (outputs.output(jnp.float32, outputs.axis(logits, 0), SLOTS),
                 outputs.output(jnp.int32, outputs.axis(logits, 0), SLOTS),
-                outputs.output(jnp.float32, outputs.axis(logits, 0), outputs.axis(logits, 1)))
+                outputs.output(jnp.float32, outputs.axis(logits, 0), outputs.axis(logits, 1)),
+                *((outputs.output(jnp.int32, outputs.axis(logits, 1)),) if counted else ()))
     launched = mosaic.kernel(entry, out_type=out_type, grid=(rows,), grid_names=("rows",), warpgroups=1,
                              interpret=interpret, family=family.name,
                              compiled=mosaic.compiler_params(reduction_scratch=4 * LANES), name="router",

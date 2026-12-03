@@ -127,10 +127,10 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = ()
-                ) -> tuple[C, tuple[jax.Array, ...]]:
-        if mosaic.ahead_streams(products):
-            raise NotImplementedError(f"{self.name}'s consumers feed their own rings: none is read ahead")
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
+        if mosaic.ahead_streams(products) or deferred or drain is not None:
+            raise NotImplementedError(f"{self.name} feeds its own rings: none read ahead or late")
         if not isinstance(streams, Feed):
             raise NotImplementedError(f"{self.name}'s consumers feed their own rings (`fed`)")
         # The walk reads each step at the ring counter its feed loads it at, both from the feed's `lo`; each
