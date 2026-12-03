@@ -155,8 +155,11 @@ def test_a_source_binds_a_chain_only_for_controls_its_policy_lacks(task):
 
 def test_a_budget_inside_a_bucket_returns_the_budget_and_what_the_budget_draws(roomy):
     """A 100-token budget scans the 128-trip bucket and hands back 100 tokens
-    per row: the same tokens, lengths and likelihoods the 100-trip scan over
-    the same cache produces, and one executable for both budgets."""
+    per row: the same tokens, lengths and termination the 100-trip scan over
+    the same cache draws, and one executable for both budgets. Their
+    likelihoods are two programs' of one arithmetic, which check 1 holds to a
+    full forward's (test_text_rollout_contract's padded and cached sites), not
+    bit for bit here."""
     prompt, budget = ramp(40), 100
     shaped, trips, capacity = tasks._bucketed(ModelInputs.from_value(prompt), budget,
                                               roomy.model.max_seq_len)
@@ -168,7 +171,6 @@ def test_a_budget_inside_a_bucket_returns_the_budget_and_what_the_budget_draws(r
     np.testing.assert_array_equal(drawn.tokens[:, -budget:], exact.tokens[:, -budget:])
     np.testing.assert_array_equal(drawn.lengths, exact.lengths)
     np.testing.assert_array_equal(drawn.terminated, exact.terminated)
-    np.testing.assert_array_equal(drawn.raw_log_probs, exact.raw_log_probs)
     # The bucket's whole budget runs the executable the smaller one compiled.
     with Compiles("_checked") as again:
         roomy(prompt, 128, key=3)

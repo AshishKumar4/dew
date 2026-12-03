@@ -45,8 +45,8 @@ own seconds; and a file that never started has none: its row says
 timed by those alone). A check-1 site too long for one task, marked
 check1_shards(seeds, per_task) on its test
 (`sites`), runs apart from its file's tasks as armada's map and judge
-(`site_entries`): map tasks of per_task of its seeds each, or fewer where their
-measured seconds put a task past four group targets (`cut_draws`), which draw them into
+(`site_entries`): map tasks of per_task of its seeds each, or as many as two group
+targets hold once their seconds are measured (`cut_draws`), which draw them into
 their artifacts and judge nothing, and a judge that waits on them, pools their
 draws from its inputs and reports the site's row, `<file>#<test>`, as a run
 that drew every seed itself would; a map task that does not pass exits 1, and
@@ -306,9 +306,16 @@ def armada_seen(text: str | None) -> str:
                        "command": task.get("command"), "secrets": task.get("secrets")}, sort_keys=True)
 
 
+UNKEYED_ENVIRONMENT = ("tools/armada/fixtures.epoch",)
+"""Environment key files no row's key covers: the fixture pins' epoch says only which pins the image's store
+was filled with (tools/armada/install.sh), and a pin's file is the input of the runs that open it already
+(`shared_parts`), so writing it anew rebuilds the image and reruns no row."""
+
+
 def environment_files() -> list[str]:
     """The files .armada.json builds the tasks' environments from: each environment's setup and
-    install scripts and its snapshot key's files. A shell script runs no Python a record could see."""
+    install scripts and its snapshot key's files, but those that key no row (`UNKEYED_ENVIRONMENT`). A
+    shell script runs no Python a record could see."""
     if not Path(".armada.json").is_file():  # a project armada does not run, as the CI tool's tests make
         return []
     config = json.loads(Path(".armada.json").read_text())
@@ -316,7 +323,7 @@ def environment_files() -> list[str]:
     return sorted({name for environment in environments
                    for name in (environment.get("setup"), environment.get("install"),
                                 *environment.get("key", ()))
-                   if name})
+                   if name and name not in UNKEYED_ENVIRONMENT})
 
 
 def shared(python: str, locks: tuple[str, ...] = ()) -> str:

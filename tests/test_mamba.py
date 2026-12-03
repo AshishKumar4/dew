@@ -104,12 +104,22 @@ SPLIT_SEEDS = {"all_valid": 64, "right_padded": 64, "left_padded": 64, "gaps": 6
 """Each row's declared draws."""
 
 
+FORKED_GRADIENT_SEEDS = {"permuted": 64, "one token each": 64, "tree": 64}
+"""Check 1's declared seeds for the Mamba layer's gradients over forks by layout (`forks_support`), sized by
+`seeds_for` on armada."""
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout):
     """The Mamba layer over forks (`dew.batch.Forks`) gives each document's tokens, and the gradients
     through them, what its own row of its ancestors and itself gives (check 1; `forks_support`): its
-    selective scan enters each document's own state (`recurrence_chunk.selective_scan`'s `entered`)."""
-    mixer = Mamba(emb_features=8, intermediate_size=16, state_size=4, time_step_rank=2, chunk_size=4)
-    variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 8), jnp.float32))
-    assert_forks_as_own_rows(mixer, variables, 8, layout, "Mamba")
+    selective scan enters each document's own state (`recurrence_chunk.selective_scan`'s `entered`). Over 32
+    rows, where JAX's own fp32 sum of its skip's gradient parted the arms (`D` 1.63 to 1.78 times its own
+    rows' error), which Dew's one broadcast sums alike (`precision.broadcast_summed`, row 14320); at widths
+    whose step projection's gradient check 1 resolves at its declared seeds under the gate's switch (its
+    kernel `[2, 16]` sized 128 to over 512 seeds there, `[8, 32]` 32)."""
+    mixer = Mamba(emb_features=16, intermediate_size=32, state_size=4, time_step_rank=8, chunk_size=4)
+    variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 16), jnp.float32))
+    assert_forks_as_own_rows(mixer, variables, 16, layout, "Mamba", rows=32,
+                             gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
