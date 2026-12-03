@@ -151,9 +151,10 @@ def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
     accumulator's, as float64's rounded, stayed below (row 15301's reviews)."""
     narrowest = options.pop("narrowest", None)
     out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
-    run = getattr(kept_, "run", None)
-    if run is None or not _compensates(run.call):
+    # A decay a key dimension's backward (`key_backward.KeyKept`) takes no compensated value products.
+    if not isinstance(kept_, Kept) or not _compensates(kept_.run.call):
         return out
+    run = kept_.run
     batch, returned = q.shape[0], jnp.dtype(narrowest or jnp.float32)
 
     def valid(x):

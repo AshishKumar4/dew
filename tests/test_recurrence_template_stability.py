@@ -670,12 +670,11 @@ def test_an_fp32_calls_correctly_rounded_score_scaled_past_float32s_largest_retr
     ids=['added-to-the-largest', 'subtracted-from-the-largest'])
 def test_an_fp32_calls_value_blocks_summing_near_float32s_largest_stay_finite(products, exact):
     """An fp32 rated call's key gradient where its scores' gradient is a sum of value blocks' products near
-    fp32's largest: finite, as float64's rounded to fp32 is, where a compensated sum in fp32's own frame read
+    fp32's largest: float64's rounded to fp32, where a compensated sum in fp32's own frame read
     NaN (TwoSum's difference overflowing) or inf (a running total past the largest before a later block's
     product brought it back; review of 1e59bb2bf)."""
-    key_grad = _rated_key_gradient(products, 1.0)
-    assert np.isfinite(key_grad), key_grad
-    assert abs(key_grad - exact) <= 2. ** 104, (key_grad, exact)
+    # float64's sum, exact here, rounded once to fp32.
+    assert _rated_key_gradient(products, 1.0) == float(np.float32(exact))
 
 
 @pytest.mark.parametrize('scaled', [False, True], ids=['unit', 'scaled'])
