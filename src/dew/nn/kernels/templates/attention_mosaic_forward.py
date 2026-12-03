@@ -2144,10 +2144,11 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
         family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
         coded=_codes_of(key, read.hooked.scales) is not None, scaled=spec.headroom, training=training,
         tmem_columns=tmem_columns)
-    deferred = ahead and not scopes_products(family)  # a register family's PV deferred a step instead
+    # A register family's PV deferred a step instead, on a walk keeping its weights whole (no drop).
+    deferred = ahead and not scopes_products(family) and read.hooked.drop is None
     return _Program(family, tiles, steps, stages, spec.keys, spec.form == "causal", spec.queries, splits,
-                    _per_span(spec, read.spans), parts=parts, products=declared(ahead and not deferred,
-                                                                                peaks=peaks),
+                    _per_span(spec, read.spans), parts=parts,
+                    products=declared(ahead and scopes_products(family), peaks=peaks),
                     value_columns=value_columns, training=training, block_plan=block_plan, deferred=deferred)
 
 
