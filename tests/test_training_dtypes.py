@@ -648,6 +648,17 @@ def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own
     assert stored(unstated.opt_state) == {jnp.dtype(jnp.float32)}
     stated = started(loaded.model, loaded.variables, param_dtype="bfloat16")
     assert stored(stated.variables["params"]) == {jnp.dtype(jnp.bfloat16)}
+    # A store a one-stage scanned run handed on (`StackView.stage_form`, its layers stacked by stage) is
+    # loaded alike, read on its stored layers (`stored_layers`): every leaf of it widened too.
+    from dew.nn.backbones.layer_names import stacked_rows
+    from dew.nn.kernels import generation
+
+    params = loaded.variables["params"]
+    with generation.chosen(layer_scan="scanned"):
+        (site,) = loaded.model.stage_sites({"params": params}, 1)
+    staged = {**loaded.variables, "params": site.view.stage_form("params", dict(params), stacked_rows)}
+    assert "stages" in staged["params"]
+    assert stored(started(loaded.model, staged).variables["params"]) == {jnp.dtype(jnp.float32)}
 
     adapter = LoRA(rank=2, modules=("q_proj",)).apply(loaded.model, loaded.variables, key=0,
                                                       layouts=loaded.layouts)
