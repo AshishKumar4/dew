@@ -58,6 +58,12 @@ def _fold_sides(arrays: tuple, axes_of: tuple, batched_flags, axis_size: int, ro
                 return None
             folded_arrays.append(_broadcast_rows(array, axis_size, rows_each, batched))
             folded_axes.append(axes)
+        elif batched and axes and axes[0] is None:
+            # A side broadcast along the rows (a bias `[1, width]`, `[B, 1, width]` batched): each batch's
+            # value its group's, the rows' singleton the groups' axis, so a group's rows read it rank-equal.
+            needs_grouped = True
+            folded_arrays.append(array[:, 0])
+            folded_axes.append((GROUPS, *axes[1:]))
         elif batched:
             needs_grouped = True
             folded_arrays.append(array)
