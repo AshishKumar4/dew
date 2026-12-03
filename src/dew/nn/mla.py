@@ -880,7 +880,8 @@ class MultiHeadLatentAttention(LinearProducts):
             mask = queries_valid if mask is None else mask & queries_valid
             if not decode:
                 mask = mask & jnp.asarray(valid, bool)[:, None, None, :]
-        query = self._scaled_query(q_pass, q_rot)
+        # A deferred rotation's query takes its YaRN scale in its prologue, after it (`_prologues`).
+        query = self._scaled_query(q_pass, q_rot, scaled=prologues is None)
         if query_basis is not None:
             query = query_basis(query)
         if mask is not None and not decode:
@@ -911,7 +912,7 @@ class MultiHeadLatentAttention(LinearProducts):
         if not self._defers():
             return *self._rotated(q_rot, rot, positions, reach), None
         freqs_cos, freqs_sin = self._angles(positions, q_rot.dtype, reach)
-        return q_rot, rot, freqs_cos, freqs_sin, self._prologues(freqs_cos, freqs_sin)
+        return q_rot, rot, freqs_cos, freqs_sin, self._prologues(freqs_cos, freqs_sin, q_rot.shape[1])
 
     def _defers(self) -> bool:
         """Whether an uncached call leaves its query's and keys' rope heads to the attention call's
@@ -926,13 +927,16 @@ class MultiHeadLatentAttention(LinearProducts):
         return rotary_freqs(positions, self.qk_rope_head_dim, self.rope_theta, rope_scaling=self.rope_scaling,
                             dtype=at_least_fp32(dtype), reach=reach)
 
-    def _prologues(self, freqs_cos, freqs_sin):
-        """The query's and keys' prologue, one for both (`rope.rotation_prologue`): each head's trailing rope
-        channels rotated at its row's angles, its no-position channels passed through, as `_rotated` turns
-        the query's rope heads and the latent's shared one before `_expand` broadcasts it."""
+    def _prologues(self, freqs_cos, freqs_sin, tokens: int):
+        """The query's and keys' prologues (`rope.rotation_prologue`): each head's trailing rope channels
+        rotated at its row's angles, its no-position channels passed through, as `_rotated` turns the
+        query's rope heads and the latent's shared one before `_expand` broadcasts it; the query then times
+        its YaRN scale in its dtype, as `_scaled_query` scales it after the rotation."""
         width = self.qk_nope_head_dim + self.qk_rope_head_dim
-        hook = rotation_prologue(freqs_cos, freqs_sin, width, span='trailing')
-        return hook, hook
+        scale = self.query_scale
+        return (rotation_prologue(freqs_cos, freqs_sin, width, tokens, span='trailing',
+                                  after=scale if scale != 1.0 else None),
+                rotation_prologue(freqs_cos, freqs_sin, width, tokens, span='trailing'))
 
     def _dense_visibility(self, metadata, positions, places, segment_ids, valid, causal: bool, batch: int,
                           length: int) -> tuple[jax.Array | None, bool]:
@@ -1150,11 +1154,12 @@ class MultiHeadLatentAttention(LinearProducts):
         return (selection.shape[-1] < total and not self._qk_open()
                 and not self.nonlinear_input("kv_b_proj"))
 
-    def _scaled_query(self, q_pass, q_rot):
-        """The whole query with YaRN's mscale on it, as every kernel reads it."""
+    def _scaled_query(self, q_pass, q_rot, scaled: bool = True):
+        """The whole query with YaRN's mscale on it, as every kernel reads it; without `scaled`, the scale
+        left to the query's prologue, which takes it after the rotation (`_prologues`)."""
         query = jnp.concatenate([q_pass, q_rot], axis=-1)
         scale = self.query_scale
-        return query * scale if scale != 1.0 else query
+        return query * scale if scale != 1.0 and scaled else query
 
     def _sow_indexer_kl(self, index_scores, index_keep, query, key):
         """The indexer's objective, per query, over the keys the attention

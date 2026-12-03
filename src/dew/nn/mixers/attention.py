@@ -936,14 +936,14 @@ class CausalSelfAttention(nn.Module):
                                scale=ratio)
         return query, freqs_cos, freqs_sin
 
-    def _defers(self, decode: bool, kv_store, metadata: AttentionMetadata | None) -> bool:
+    def _defers(self, decode: bool, kv_store, local: bool) -> bool:
         """Whether this call leaves its query's and keys' per-head norm and rotation to the attention call's
-        prologues (`_prologues`): an uncached call (no cache written, whose keys are kept rotated; no store
-        a sharing layer reads them from) through the general kernel (not local attention, a selection or
-        a logits probe), its heads rotated by halves leading them (no NoPE, per-axis halves or adjacent
-        pairs) and normed per head before it, if at all, with nothing between the norm and the rotation
-        nor after it (no QK-Clip, nGPT or temperature); a kind whose attention reads its heads themselves
-        takes them normed and rotated (`prologued`)."""
+        prologues (`_prologues`): an uncached call (no cache written, whose keys are kept rotated; no store a
+        sharing layer reads them from) through the general kernel (not `local` attention, the call's route, a
+        selection or a logits probe), its heads rotated by halves leading them (no NoPE, per-axis halves or
+        adjacent pairs) and normed per head before it, if at all, with nothing between the norm and the
+        rotation nor after it (no QK-Clip, nGPT or temperature); a kind whose attention reads its heads
+        themselves takes them normed and rotated (`prologued`)."""
         ctx = self.ctx
         if decode or ctx.kv_shared or (kv_store is not None and ctx.kv_store_key is not None):
             return False
@@ -954,9 +954,9 @@ class CausalSelfAttention(nn.Module):
         if (self.qk_clip is not None or ctx.ngpt is not None or self.temperature_tuning is not None
                 or self.qsa is not None or self._sows or not self.prologued):
             return False
-        return not self._runs_local(metadata, decode)
+        return not local
 
-    def _prologues(self, query, key, freqs_cos, freqs_sin
+    def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int
                    ) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook]]:
         """The query's and keys' prologues (`rope.rotation_prologue`: the per-head norm as plain jnp,
         `RMSNorm.rows`, its weight read apart, `RMSNorm.weight`; then the rotation, the query's carrying the
@@ -975,8 +975,8 @@ class CausalSelfAttention(nn.Module):
                     heads = constrain(module(heads, axes=axes), axes)
                 else:
                     weight = module.weight(width)
-            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, norm=rows, weight=weight,
-                                                   scale=scale)))
+            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
+                                                   weight=weight, scale=scale)))
         (query, query_hook), (key, key_hook) = hooks
         return query, key, (query_hook, key_hook)
 
@@ -1192,7 +1192,10 @@ class CausalSelfAttention(nn.Module):
         logical_positions = positions
         # An uncached call through the general kernel leaves its heads' norm and rotation to the attention
         # call's prologues (`_defers`, `_prologues`), which the template takes where it loads them.
-        deferred = self._defers(decode, kv_store, attention_metadata)
+        # The call's route: local attention, which takes no prologues, but under training dropout.
+        local = (self._runs_local(attention_metadata, decode)
+                 and not (self.ctx.attention_dropout_rate and train))
+        deferred = self._defers(decode, kv_store, local)
         query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=not deferred)
         held = None
         if self.ctx.kv_shared:
@@ -1226,7 +1229,7 @@ class CausalSelfAttention(nn.Module):
         prologues = None
         if deferred:
             freqs_cos, freqs_sin = self._rotary_angles(rotary_positions, query, tokens, places)
-            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin)
+            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, S)
         else:
             query, freqs_cos, freqs_sin = self._placed_query(query, rotary_positions, places,
                                                              None if decode else tokens)
@@ -1251,7 +1254,7 @@ class CausalSelfAttention(nn.Module):
             attention = self._mixed_attended(query, key, value, positions, attention_metadata)
             return self._output(attention, gate, B, S, own_value, progress)
         sinks = self.sink_proj(x).astype(at_least_fp32(x.dtype)) if self.projected_sinks else self.sinks
-        if self._runs_local(attention_metadata, decode) and not (self.ctx.attention_dropout_rate and train):
+        if local:
             attention = checkpoint_name(local_attention(
                 query, key, value, window=self.ctx.sliding_window, chunk=self.ctx.attention_chunk,
                 places=None if logical_positions is None else counted,

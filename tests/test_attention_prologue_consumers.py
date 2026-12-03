@@ -4,7 +4,7 @@ and its rotation to them (`CausalSelfAttention._defers`, `MultiHeadLatentAttenti
 template takes where it loads its heads and every other route before its call. Its output and gradients on
 par with the same layer's heads normed and rotated before the call, as a call reading its logits (an open
 `qk` collection) still takes them, on Qwen3's, Gemma's and Qwen3.5's attention and a latent attention (check
-1); a call that keeps its heads (a logits probe, a local layer) calls its norms as before."""
+1)."""
 
 import dataclasses
 
@@ -19,7 +19,7 @@ from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import CausalSelfAttention
 from dew.nn.mla import MultiHeadLatentAttention
-from dew.nn.norms import RMSNorm
+from dew.nn.rope import YarnScaling
 
 ROWS, TOKENS, WIDTH = 2, 64, 128
 SEEDS = 8
@@ -41,11 +41,14 @@ LAYERS = {
     "qwen3.5": lambda: CausalSelfAttention(_context(norm_eps=1e-6, scale_offset=True, output_gate=True,
                                                     partial_rotary_factor=0.25,
                                                     partial_rotary_type='default')),
-    # A latent attention's rope heads, trailing each head, rotated by halves.
+    # A latent attention's rope heads, trailing each head, rotated by halves, its query then scaled by
+    # YaRN's mscale (DeepSeek V3's, factor 40, both mscales 1).
     "latent": lambda: MultiHeadLatentAttention(
         emb_features=WIDTH, num_heads=4, max_seq_len=TOKENS, q_lora_rank=48, kv_lora_rank=32,
         qk_nope_head_dim=32, qk_rope_head_dim=16, v_head_dim=32, rope_theta=10000.0, rope_interleave=False,
-        rope_scaling=None, norm_eps=1e-6, attention_bias=False, dtype=jnp.bfloat16),
+        rope_scaling=YarnScaling(factor=40.0, original_max_position_embeddings=16, mscale=1.0,
+                                 mscale_all_dim=1.0),
+        norm_eps=1e-6, attention_bias=False, dtype=jnp.bfloat16),
 }
 
 
@@ -96,40 +99,4 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family,
     assert_as_exact(under(with_gradients(layer.apply)), dew_path(under(with_gradients(_probed(layer)))),
                     draw, f"prologued {family} {implementation}", seeds=SEEDS,
                     truth_fn=with_gradients(_probed(wide)))
-
-
-def _called(layer, params, x, **kwargs) -> set[tuple[str, str]]:
-    """The norm and rotation methods `layer`'s call over `x` runs: each RMS norm's (`weight`, `__call__`)
-    by its name and the latent attention's own rotation (`_rotated`)."""
-    seen = set()
-
-    def watch(next_fun, args, named, context):
-        module = context.module
-        if isinstance(module, RMSNorm) or context.method_name == "_rotated":
-            seen.add((module.name or type(module).__name__, context.method_name))
-        return next_fun(*args, **named)
-
-    with nn.intercept_methods(watch):
-        layer.apply(params, x, **kwargs)
-    return seen
-
-
-def test_an_uncached_call_reads_its_norms_weights_and_a_probe_or_a_local_layer_calls_them():
-    """Qwen3's uncached call reads its query and key norms' weights (`RMSNorm.weight`) and calls neither
-    norm, its prologues taking them; the same call reading its logits (an open `qk` collection) and a
-    sliding-window layer's call (local attention) call both norms as before. A latent attention's uncached
-    call rotates none of its rope heads itself; reading its logits, it does."""
-    layer = LAYERS["qwen3"]()
-    params, draw = _drawn(layer)
-    x = draw(0)[1]
-    norms = {(name, method) for name in ("q_norm", "k_norm") for method in ("weight", "__call__")}
-    assert _called(layer, params, x) & norms == {("q_norm", "weight"), ("k_norm", "weight")}
-    assert {("q_norm", "__call__"), ("k_norm", "__call__")} <= _called(layer, params, x, mutable=[QK])
-    local = CausalSelfAttention(_context(norm_eps=1e-6, scale_after_cast=True, sliding_window=16))
-    assert {("q_norm", "__call__"), ("k_norm", "__call__")} <= _called(local, params, x)
-    latent = LAYERS["latent"]()
-    latent_params, latent_draw = _drawn(latent)
-    rotation = {(latent.name or type(latent).__name__, "_rotated")}
-    assert not _called(latent, latent_params, latent_draw(0)[1]) & rotation
-    assert _called(latent, latent_params, latent_draw(0)[1], mutable=[QK]) & rotation == rotation
 

@@ -600,15 +600,18 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     """Its selection gates on its heads normed and rotated (`moba_gate`, InfLLM's and MSA's), so its call
     takes them so (`CausalSelfAttention.prologued`)."""
 
-    def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None):
+    def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
+                  prologues=None):
         """The attention over each query's selected chunks (`selected_attention`), its selection MoBA's over
         the call's keys in each document's chunks (`moba_chunks`): an uncached call's its own tokens, by
         their documents and validity; a cached call's its cache's filled slots (`cached_validity`), its
         queries at the slots they were written to. The kernel reads the call's real keys alone, so a chunk
         whose run spans a key the call hides reads none of it. The gate's selection is sown (`SELECTIONS`)
         for a caller that opens the collection: its scores, the windows each query may take, its budget.
-        `sinks` (a head's, or a query's own projected) join each query's softmax over its selection."""
+        `sinks` (a head's, or a query's own projected) join each query's softmax over its selection. Its heads
+        come normed and rotated (`prologued`), so it is given no `prologues`."""
         del positions, train
+        assert prologues is None, "a block-selected call's heads are taken normed and rotated"
         query, key, value = masking.query, masking.key, masking.value
         rows, keys = key.shape[:2]
         groups = masking.groups
