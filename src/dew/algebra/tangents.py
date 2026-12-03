@@ -88,17 +88,21 @@ def true_tangent(meaning: Callable, count: int) -> Callable:
     return truth
 
 
-def drawn(meaning: Callable, draw: Callable, count: int) -> Callable:
+def drawn(meaning: Callable, draw: Callable, count: int, *, largest: bool = False) -> Callable:
     """A derived tangent's draw over `(*primals, *directions, *values)` from its primals' (`draw`): each
-    direction standard normal at its primal's shape and dtype, each value the meaning's in float64 rounded
-    once to its dtype, as an accurate forward computes it."""
+    direction standard normal at its primal's shape and dtype (`largest`: scaled to a sixteenth of its
+    dtype's largest, as the every-order contract's edge draws them), each value the meaning's in float64
+    rounded once to its dtype, as an accurate forward computes it."""
     import numpy as np
 
     def drawing(seed: int, operands):
         primals = tuple(draw(seed, operands[:count]))
         rng = np.random.default_rng([seed, 1])
-        directions = tuple(np.asarray(rng.standard_normal(np.shape(primal)), np.asarray(primal).dtype)
-                           for primal in primals)
+        def scale(primal) -> float:
+            return float(jnp.finfo(np.asarray(primal).dtype).max) / 16 if largest else 1.0
+
+        directions = tuple(np.asarray(rng.standard_normal(np.shape(primal)) * scale(primal),
+                                      np.asarray(primal).dtype) for primal in primals)
         with jax.enable_x64(new_val=True):
             wide = (jnp.asarray(primal).astype(jnp.float64) for primal in primals)
             values = jax.tree.leaves(meaning(*wide))

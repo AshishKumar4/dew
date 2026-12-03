@@ -15,7 +15,7 @@ from dew.algebra.generate import Cases, TangentForm, declare
 ELEMENTS = 4096
 """An elementwise case's length: its form reads the extent from its operands, so one length serves all."""
 
-FLOATS = (jnp.float32, jnp.bfloat16, jnp.float16)
+FLOATS = (jnp.float32, jnp.bfloat16, jnp.float16, jnp.float64)
 """The working dtypes an elementwise activation's tangent is generated for."""
 
 
@@ -67,13 +67,15 @@ def gelu_exact(x):
     return jax.nn.gelu(_wide(x), approximate=False).astype(x.dtype)
 
 
-declare(__name__, "exp", _elementwise(exp, (jnp.float32,), (-20.0, 20.0), {
+declare(__name__, "exp", _elementwise(exp, (jnp.float32, jnp.float64), (-20.0, 20.0), {
     "wide ranges": (-103.0, 88.0)}))
-declare(__name__, "exp2", _elementwise(exp2, (jnp.float32,), (-30.0, 30.0), {
+declare(__name__, "exp2", _elementwise(exp2, (jnp.float32, jnp.float64), (-30.0, 30.0), {
     "wide ranges": (-149.0, 127.0)}))
 declare(__name__, "softplus", _elementwise(softplus, FLOATS, (-8.0, 8.0), {
     "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4)}))
 declare(__name__, "logistic", _elementwise(logistic, FLOATS, (-8.0, 8.0), {
-    "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4)}))
+    "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4),
+    # The tail where `s (1 - s)` rounds the slope to zero, which the accurate policy holds (BIBLE §6).
+    "the upper tail": (17.0, 85.0)}))
 declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
     "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))

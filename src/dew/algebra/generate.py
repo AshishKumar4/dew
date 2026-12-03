@@ -439,9 +439,9 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                     with jax.enable_x64(new_val=True):
                         true = true_of(*map(_widened, values))
                     if primals is not None:
-                        second = np.random.default_rng([seed, 2])
-                        along = tuple(np.asarray(second.standard_normal(np.shape(value)),
-                                                 np.asarray(value).dtype) for value in values[:primals])
+                        # The second direction at the first's magnitudes, its entries moved along each row.
+                        along = tuple(np.roll(np.asarray(value), 1, axis=-1)
+                                      for value in values[primals:2 * primals])
                         mine = (mine, _second_order(candidate, values, along, primals))
                         if plain is not None:
                             base = (base, _second_order(plain, values, along, primals))
@@ -509,68 +509,83 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
     """A derived tangent's forms (`TangentForm`): at each case, its derivative (`tangents.derivative`) chosen
     by error and price from the float64 truth of the meaning's own derivative, every candidate finite wherever
     that truth is (`in_range`), and printed over its operands' own extents; one form a dtype signature, a
-    second case of one signature refused (the form already runs at every shape of its layout)."""
-    from dew import algebra
-    from dew.algebra import tangents
-
-    name = qualified.rsplit(".", 1)[1]
-    found, signatures = [], set()
+    second case of one signature refused (the form already runs at every shape of its layout). A float64
+    case is generated with JAX's 64-bit types on."""
+    found: list[_Chosen] = []
+    signatures: set[tuple] = set()
     # The forms chosen so far, each standing in for the site at its own signature while the rest are chosen:
     # a 16-bit case's derivative reads the site in float32 (`_provisional`).
     made: dict[tuple, Callable] = {}
     for case, primals in enumerate(form.cases.operands):
-        values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-                       for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
-        operands = (*primals, *primals, *values)
-        if (signature := _generated.dtypes_of(operands)) in signatures:
-            raise ValueError(f"{qualified}: a second case of the dtype signature {signature}")
-        signatures.add(signature)
-        whole = tangents.derived_function(form.meaning, primals, values=True)
-        count = len(jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
-        function = tangents.sliced(whole, count)
-        truth = tangents.true_tangent(form.meaning, len(primals))
-        # Each recomputed meaning output equal to its forward value operand (`error.choose`'s `equal`).
-        equal = [(count + index, 2 * len(primals) + index) for index in range(len(values))]
-        cases = dataclasses.replace(form.cases, operands=(operands,),
-                                    draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
-                                    families={label: tangents.drawn(form.meaning, drawn, len(primals))
-                                              for label, drawn in form.cases.families.items()})
-        held = in_range(function, operands, cases, truth=truth, primals=len(primals),
-                        plain=function if form.excused else None)
-        for target in form.cases.targets:
-            for policy in form.cases.policies:
-                label = f"{qualified} ({policy}, {target}, {case})"
-                checked = admits(function, operands, cases, label, truth=truth)
+        with jax.enable_x64(new_val=any(np.dtype(primal.dtype) == np.float64 for primal in primals)):
+            found += _tangent_case(qualified, form, case, primals, signatures, made)
+    return found
 
-                def gate(candidate: Callable, reference: Callable, checked=checked, count=count) -> bool:
-                    return checked(tangents.sliced(candidate, count), tangents.sliced(reference, count))
-                key = (policy, tangents.TARGET, signature)
-                single = not isinstance(jax.eval_shape(function, *operands), tuple)
 
-                def own(candidate: Callable, key=key, single=single, held=held, count=count) -> bool:
-                    # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
-                    # differentiates as itself: its own form stands in for the site's while it is held.
-                    candidate = tangents.sliced(candidate, count)
-                    with _provisional(name, single, {**made, key: candidate}):
-                        return held(candidate)
+def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatures: set,
+                  made: dict) -> list[_Chosen]:
+    """One case of `_tangent_chosen`, its forms by policy and target."""
+    from dew import algebra
+    from dew.algebra import tangents
 
-                # Anywhere else the site is differentiated while its form is chosen, the meaning's own
-                # derivative, the form as written, stands in for it.
-                with _generating(policy, target), _provisional(name, single, {**made, key: function}):
-                    choice = error.choose(whole, operands, accurate=policy == "accurate",
-                                          saturation=algebra.SATURATION, admits=gate, in_range=own,
-                                          equal=equal)
-                    candidate = choice.chosen
-                    chosen = tangents.sliced(candidate.form or candidate.function, count)
-                    closed = jax.make_jaxpr(chosen)(*operands)
-                    # The form's own values alone: an evaluated candidate computes a term no root reads.
-                    closed = closed.replace(jaxpr=programs.with_equations(
-                        closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
-                made[key] = tangents.sliced(candidate.function, count)
-                text, _ = printed.source(closed, "form", compensated=candidate.compensated,
-                                         borrow_shapes=True)
-                found.append(_Chosen(name, policy, target, case, operands, text,
-                                     len(closed.jaxpr.outvars) == 1, shaped=False))
+    name = qualified.rsplit(".", 1)[1]
+    found = []
+    values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                   for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
+    operands = (*primals, *primals, *values)
+    if (signature := _generated.dtypes_of(operands)) in signatures:
+        raise ValueError(f"{qualified}: a second case of the dtype signature {signature}")
+    signatures.add(signature)
+    whole = tangents.derived_function(form.meaning, primals, values=True)
+    count = len(jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
+    function = tangents.sliced(whole, count)
+    truth = tangents.true_tangent(form.meaning, len(primals))
+    # Each recomputed meaning output equal to its forward value operand (`error.choose`'s `equal`).
+    equal = [(count + index, 2 * len(primals) + index) for index in range(len(values))]
+    # Each family's directions unit-scaled, and the domain's again at a sixteenth of the dtype's largest
+    # (the every-order contract's edge: a second order's products of two large directions).
+    cases = dataclasses.replace(form.cases, operands=(operands,),
+                                draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
+                                families={**{label: tangents.drawn(form.meaning, drawn, len(primals))
+                                             for label, drawn in form.cases.families.items()},
+                                          "directions near the largest": tangents.drawn(
+                                              form.meaning, form.cases.draw, len(primals), largest=True)})
+    held = in_range(function, operands, cases, truth=truth, primals=len(primals),
+                    plain=function if form.excused else None)
+    for target in form.cases.targets:
+        for policy in form.cases.policies:
+            label = f"{qualified} ({policy}, {target}, {case})"
+            checked = admits(function, operands, cases, label, truth=truth)
+
+            def gate(candidate: Callable, reference: Callable, checked=checked, count=count) -> bool:
+                return checked(tangents.sliced(candidate, count), tangents.sliced(reference, count))
+            key = (policy, tangents.TARGET, signature)
+            single = not isinstance(jax.eval_shape(function, *operands), tuple)
+
+            def own(candidate: Callable, key=key, single=single, held=held, count=count) -> bool:
+                # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
+                # differentiates as itself: its own form stands in for the site's while it is held.
+                candidate = tangents.sliced(candidate, count)
+                with _provisional(name, single, {**made, key: candidate}):
+                    return held(candidate)
+
+            # Anywhere else the site is differentiated while its form is chosen, the meaning's own
+            # derivative, the form as written, stands in for it.
+            with _generating(policy, target), _provisional(name, single, {**made, key: function}):
+                choice = error.choose(whole, operands, accurate=policy == "accurate",
+                                      saturation=algebra.SATURATION, admits=gate, in_range=own,
+                                      equal=equal)
+                candidate = choice.chosen
+                chosen = tangents.sliced(candidate.form or candidate.function, count)
+                closed = jax.make_jaxpr(chosen)(*operands)
+                # The form's own values alone: an evaluated candidate computes a term no root reads.
+                closed = closed.replace(jaxpr=programs.with_equations(
+                    closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
+            made[key] = tangents.sliced(candidate.function, count)
+            text, _ = printed.source(closed, "form", compensated=candidate.compensated,
+                                     borrow_shapes=True)
+            found.append(_Chosen(name, policy, target, case, operands, text,
+                                 len(closed.jaxpr.outvars) == 1, shaped=False))
     return found
 
 

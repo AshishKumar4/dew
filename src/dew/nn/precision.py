@@ -626,10 +626,18 @@ def logistic_value(x) -> jax.Array:
 
 
 def logistic_and_slope(x) -> tuple[jax.Array, jax.Array]:
-    """The one logistic's value `s(x)` and derivative `s(x) s(-x)` (`logistic_value`), as a kernel's body
-    differentiates it by hand, `activations.logistic`'s declared tangent alike: `s (1 - s)` reads the rounded
-    `s(x)`, one past x near 17 in fp32, its derivative then zero where float64's is 4.1e-8."""
-    return logistic_value(x), logistic_value(x) * logistic_value(-jnp.asarray(x))
+    """The one logistic's value `s(x)` and derivative (`logistic_value`), as a kernel's body differentiates
+    it by hand, by the run's numerics as `activations.logistic`'s derived tangent is
+    (`dew.algebra.tangent_cases`' `logistic`): the fast forms' `s (1 - s)`, JAX's own, which reads the rounded
+    `s(x)`, one past x near 17 in fp32, its derivative then zero where float64's is 4.1e-8, a finite
+    imprecision at extreme range the default does not pay a second logistic for (BIBLE §6, owner 2026-12-02:
+    "fast default, exact opt-in"); the accurate forms' `s(x) s(-x)`, which keeps it."""
+    from dew.nn.kernels import generation
+
+    value = logistic_value(x)
+    if generation.numerics().forms == "accurate":
+        return value, value * logistic_value(-jnp.asarray(x))
+    return value, value * (1 - value)
 
 
 def softplus_series(x) -> jax.Array:
