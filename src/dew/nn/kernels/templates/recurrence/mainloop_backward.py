@@ -525,22 +525,16 @@ def _coarse_reads(call: Call) -> bool:
     return not call.per_key and call.given.dtype == jnp.bfloat16 and call.held.parts > 2
 
 
-COARSE_HEADROOM = 64
-"""The binade a value column of the reads product is scaled down to where its largest finite term lies past
-it (`_coarse_read_issue`): the column's coarse and remainder products summed scaled, so a coarse sum past
-fp32's range whose remainder cancels it back stays finite, and the depth's sum of queries as large as
-`2^(127 - COARSE_HEADROOM - carries)` times the column's largest term keeps its range."""
-
-
 def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
     """`issue(name, lhs, rhs)`, the reads product (`algebra.reverse_carried`: the queries `[K, C]` against the
     decayed output gradient `[C, V]`) as two summed in one accumulator's precision: a coarse leading term on
     one fixed-point grid a value column, aligned to its largest finite term over the chunk, and the exact
     remainder in its parts. The coarse term's products with the 16-bit queries sum exactly in fp32 where
     `query_bits + fraction_bits + 1 + carries + query_spread <= 24` (its terms within `fraction_bits`
-    binades of the column's largest, the depth's `carries`). A nonfinite term is the remainder's whole, and
-    a column whose largest term lies past `COARSE_HEADROOM` binades is scaled down by a power of two before
-    either product and back after their sum."""
+    binades of the column's largest, the depth's `carries`). A column whose largest term times the largest
+    query, summed over the depth, could pass fp32's range takes no coarse term, nor does a nonfinite term:
+    its reads are the remainder's whole, the product as the walk took it unsplit, so no partial sum the
+    split forms overflows where the whole's does not."""
     if name != "reads":
         return issue(name, lhs, rhs)
     limits = jnp.finfo(jnp.float32)
@@ -548,22 +542,21 @@ def _coarse_read_issue(issue: Issuer, name: str, lhs, rhs) -> jax.Array:
     carries = (rhs.shape[0] - 1).bit_length()
     fraction_bits = min(query_bits - 1, (significand - query_bits - carries) // 2)
     words, _, biased, _ = float_bits.raw_fields(rhs)
-    nonfinite = biased == jnp.uint32(limits.maxexp * 2 - 1)
-    largest = jnp.max(jnp.where(nonfinite, jnp.uint32(0), biased), axis=0)
-    # A column's power-of-two scale, 1 below the headroom: exact, and inverted exactly after the sum.
-    over = jnp.maximum(largest.astype(jnp.int32) - (limits.maxexp - 1 + COARSE_HEADROOM), 0)
-    down = jax.lax.bitcast_convert_type((limits.maxexp - 1 - over) << limits.nmant, jnp.float32)
-    up = jax.lax.bitcast_convert_type((limits.maxexp - 1 + over) << limits.nmant, jnp.float32)
-    distance = largest.astype(jnp.int32) - biased.astype(jnp.int32)
+    nonfinite = biased == jnp.uint32(2 * limits.maxexp - 1)
+    largest = jnp.max(jnp.where(nonfinite, jnp.uint32(0), biased), axis=0).astype(jnp.int32)
+    _, _, query_biased, _ = float_bits.raw_fields(lhs)
+    query_nonfinite = query_biased == query_biased.dtype.type(2 * limits.maxexp - 1)
+    queries = jnp.max(jnp.where(query_nonfinite, 0, query_biased.astype(jnp.int32)))
+    # |sum| < 2^(carries + e_q + e_r + 2), the unbiased exponents of the largest query and read: below 2^128.
+    ranged = largest + queries + carries + 2 <= 3 * (limits.maxexp - 1)
+    distance = largest - biased.astype(jnp.int32)
     # Each word's bits below its column's grid cleared: a term past `fraction_bits` binades under the
-    # column's largest, or not finite, falls wholly to the remainder.
+    # column's largest falls wholly to the remainder.
     cut = jnp.clip(distance + (significand - 1 - fraction_bits), 0, significand - 1).astype(jnp.uint32)
     grid = jax.lax.bitcast_convert_type(words & (jnp.uint32(0xFFFFFFFF) << cut), jnp.float32)
-    coarse = jnp.where((distance <= fraction_bits) & ~nonfinite, grid, 0.0)
+    coarse = jnp.where((distance <= fraction_bits) & ~nonfinite & ranged, grid, 0.0)
     remainder = jnp.where(nonfinite, rhs, rhs - coarse)
-    summed = (issue(name, lhs, remainder * down)
-              + issue("coarse_reads", lhs, (coarse * down).astype(jnp.bfloat16)))
-    return summed * up
+    return issue(name, lhs, remainder) + issue("coarse_reads", lhs, coarse.astype(jnp.bfloat16))
 
 
 def _reverse_products(call: Call, bv: int) -> list:
