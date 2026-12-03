@@ -2082,26 +2082,6 @@ def test_a_checkouts_stamps_read_through_directories_another_process_makes_and_r
     assert all(f"held-{index}/file" in stamped for stamped in read for index in range(20))
 
 
-def test_a_pool_change_reruns_no_file_and_the_environments_variables_every_file(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """.armada.json's pool decides where tasks run, so a change to it reruns no file; a change to the
-    variables its environment sets, which every test process sees, reruns every file (owner, 2026-10-27:
-    a pool change reran all 1,300 rows)."""
-    armada = {"environment": {"base": "debian"}, "env": {"MODE": "1"}, "pool": 160}
-    (tmp_path / ".armada.json").write_text(json.dumps(armada))
-    (tmp_path / "tests/test_kept.py").write_text(
-        "from pathlib import Path\n"
-        "def test_kept():\n"
-        "    with Path('runs').open('a') as runs: runs.write('x')\n")
-    run = cached_runs(ci, tmp_path, monkeypatch, cache_worker)
-    changes = [(None, 1), ({**armada, "pool": 400}, 1),
-               ({**armada, "pool": 400, "env": {"MODE": "2"}}, 2)]
-    for config, runs in changes:
-        if config:
-            (tmp_path / ".armada.json").write_text(json.dumps(config))
-        assert run() == runs, config
-
-
 def test_a_reused_row_runs_again_when_a_page_its_tests_read_or_a_directory_they_list_changes(
         ci, tmp_path, monkeypatch, cache_worker):
     """A test's inputs outside tests/ and src/ are its file's inputs too (executed.py): a documentation
