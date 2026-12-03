@@ -1152,7 +1152,7 @@ def _route_loss(options: dict):
 
 @lowers('sm90')
 def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
-    """Lightning attention's training call at its GPU flow's widths on a compile-only H100: where a compile
+    """Lightning attention's training call, heads 64 wide, on a compile-only H100: where a compile
     spills its reverse walk at every rung of its ladder (its producer's and each program fewer,
     `Mosaic.rungs`) from the derived tiles, the tiles a ring stage shallower, which the walk does not read
     (`mainloop.Launch.ring`), are refused unasked: their reverse walk plans as it did, so its ladder runs the
@@ -1160,7 +1160,8 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
     whose raise answers them, a launch that moves registers was never read as spilled, and its tiles at
     another depth took its whole ladder again (train 929's F4)."""
     shape = jax.ShapeDtypeStruct
-    given = shape((2, 256, 4, 128), jnp.bfloat16)
+    # Heads 64 wide: at 128 its reverse walk takes a whole 128-token chunk at one program, no rung below it.
+    given = shape((2, 256, 4, 64), jnp.bfloat16)
     operands = (given, given, given, shape((2, 256, 4), jnp.float32), shape((2, 256, 4), jnp.bfloat16))
     with report.refusals(), generation.assumed('sm90'):
         target = template.Mosaic.launched()
@@ -1953,30 +1954,38 @@ def test_an_h100_training_steps_start_certifies_each_kernel_at_most_twice():
 @lowers('sm90')
 def test_a_launch_past_its_ladders_foot_is_certified_at_a_program_fewer():
     """Mamba-2's chunked recurrence at a small decoder's widths (8 heads of 16, a state of 32, 4 groups, bf16,
-    its skip), its training gradient lowered for a compile-only H100 through the call's route, certified as a
-    run's step certifies it: it compiles, its query/key walk certified at a program fewer a multiprocessor,
-    the kernel it keeps unspilled. At three programs that walk's consumers spilled two table reads at every
-    rung of its producer's ladder, and the call raised Unfitted (row 6718). At heads of 32
-    (tests/test_declared_cells_memory.py's guard's) its memories in two limbs (`mainloop.Call.limbed`, row
-    7877) plan the walk at two programs itself, no rung asked."""
+    its skip) on a compile-only H100, its query/key walk at 64-token chunks certified as a run's step
+    certifies it: planned at three programs a multiprocessor, its consumers spilled at every rung of its
+    producer's ladder, it holds at a program fewer and is kept unspilled. At three programs it raised
+    Unfitted (row 6718). Its training call's own tiles take 128-token chunks there, whose walk holds from its
+    first compile, no rung asked; at heads of 32 (tests/test_declared_cells_memory.py's guard's) its memories
+    in two limbs (`mainloop.Call.limbed`, row 7877) plan the walk at two programs itself."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     heads, width, state, groups = 8, 16, 32, 4
     shape = jax.ShapeDtypeStruct
-    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
     keyed = shape((2, 256, groups, state), jnp.bfloat16)
-    operands = Chunk(keyed, keyed, shape((2, 256, heads, width), jnp.bfloat16),
-                     beta=shape((2, 256, heads), jnp.float32), rate=shape((heads,), jnp.float32),
-                     skip=shape((heads,), jnp.float32))
+    valued = shape((2, 256, heads, width), jnp.bfloat16)
+    vectors = shape((2, 256, heads), jnp.float32)
+    tiles, name = mainloop.Tiles(16, 2, chunk=64), 'recurrence_query_key'
     before = {id(certified) for certified in report.certifications()}
-    with report.refusals(), generation.assumed('sm90'), report.certifying(compile_only_gpus('sm90')[0]):
-        jax.jit(jax.grad(lambda given: jnp.sum(chunk(hooks, given, dtype=jnp.float32)[0]))).trace(
-            operands).lower(lowering_platforms=('cuda',))
+    with (report.refusals(), generation.assumed('sm90'), report.certifying(compile_only_gpus('sm90')[0]),
+          report.pulled()):
+        target = template.Mosaic.launched()
+        # The rated scan's keywords as `recurrence_chunk.chunk` binds them.
+        skip = shape((heads,), jnp.float32)
+        bound = template.MOSAIC.bind(keyed, keyed, valued, vectors, vectors, skip=skip, delta=False,
+                                     rounded=True, wide=True, scale=1.0)
+        (planned,) = [launch for launch in template.MOSAIC.launches(bound, tiles, target, backward=True)
+                      if launch.name == name]
+        settled = template.MOSAIC._certified(bound, tiles, offered=lambda: None)
     walked = [each for each in report.certifications() if id(each) not in before and any(
-        binary.kernel == 'recurrence_query_key' for _, binary in each.kernels.values())]
+        binary.kernel == name for _, binary in each.kernels.values())]
+    assert planned.resident == 3 and walked, walked
+    assert any(binary.kernel == name for binary in walked[0].refused), walked
     # Rungs are certified one after another: the walk stops at the first that holds.
-    held = [each.config.residents.of('recurrence_query_key') for each in walked if not each.refused]
-    assert held == [2], walked
+    held = [each.config.residents.of(name) for each in walked if not each.refused]
+    assert held == [2] and settled == walked[-1].config, walked
 
 
 @lowers('sm90')
