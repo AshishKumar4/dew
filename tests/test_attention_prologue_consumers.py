@@ -164,24 +164,24 @@ def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
     assert any((1, width) in launch.operands for launch in launches) == held[0], (held, launches)
 
 
-def test_a_call_whose_launch_holds_no_prologue_lowers_its_eager_kernels():
-    """A bfloat16 Qwen3 layer's uncached call at a head width no consumer holds its prologue at (256), lowered
-    for a compile-only H100 on the template: the call takes its prologues before it as its model's eager
-    program does (`template.prologued` running `rope.rotation_prologue`'s whole form, its norm module's own
-    call), so its lowering makes the eager call's kernel calls, the norm's among them, each of the same
-    operands (taken by XLA as plain jnp, GH200's compiled forward held 32 MiB more and ran 10% longer than
-    the eager one, M-NA-104)."""
-    from dew.nn.kernels.lowered import custom_calls
+def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
+    """A bfloat16 Qwen3 layer's uncached call at a head width no consumer holds its prologue at (256), traced
+    for an H100 on the template: the call takes its prologues before it as its model's eager program does
+    (`template.prologued` running `rope.rotation_prologue`'s whole form, its norm module's own call), so it
+    routes the eager call's kernels, its norm's among them (taken by XLA as plain jnp, GH200's compiled
+    forward held 32 MiB more and ran 10% longer than the eager one, M-NA-104)."""
+    from jax.sharding import Mesh
 
     context = _context(norm_eps=1e-6, scale_after_cast=True)
     layer = CausalSelfAttention(dataclasses.replace(context, head_dim=256))
     params, draw = _drawn(layer)
     x = draw(0)[1]
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
 
-    def lowered(call):
-        with generation.assumed("sm90"), generation.chosen(attention="template"):
-            return sorted(map(repr, custom_calls(jax.jit(call).trace(params, x).lower(
-                lowering_platforms=("cuda",)))))
+    def routed(call):
+        with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
+              generation.chosen(attention="template"), generation.routes() as routes):
+            jax.eval_shape(call, params, x)
+        return sorted(repr((route.choice, route.kernel)) for route in routes)
 
-    assert lowered(layer.apply) == lowered(_probed(layer))
-
+    assert routed(layer.apply) == routed(_probed(layer))
