@@ -115,7 +115,10 @@ def test_text_to_image_example_records_requested_seeds_and_their_real_pixels(tmp
 
 
 def test_moe_mesh_example_routes_and_serves_on_eight_cpu_devices(tmp_path):
-    """Existing tiny controls train exchange dispatch and record actual routed generations."""
+    """Existing tiny controls train exchange dispatch and record actual routed generations; asked the global
+    dispatch on the same mesh, the example records the dispatch its layers ran by their own rule
+    (`Mixture.dispatch_over`), global, and no exchange round, whatever all-to-all XLA's partitioner adds to
+    the compiled step (ledger 4775)."""
     out = tmp_path / "mesh"
     smoke("moe_mesh", out, "--out", str(out), "--steps", "2", "--snapshot-every", "1",
           "--batch-size", "8", "--sequence-length", "12", "--experts", "2", "--top-k", "1",
@@ -135,6 +138,14 @@ def test_moe_mesh_example_routes_and_serves_on_eight_cpu_devices(tmp_path):
             assert sent.shape == (8, 8) and sent.sum() == sum(layer["per_expert"]) == 96
             assert (sent.sum() - np.trace(sent)) > 0 and layer["rounds"] >= 1
             assert np.asarray(layer["by_class"]).sum() == 96
+    out = tmp_path / "global"
+    smoke("moe_mesh", out, "--out", str(out), "--steps", "1", "--snapshot-every", "1",
+          "--batch-size", "8", "--sequence-length", "12", "--experts", "2", "--top-k", "1",
+          "--dispatch", "global", smoke_args=False, devices=8)
+    record = json.loads((out / "moe-mesh.json").read_text())
+    assert record["dispatch"] == "global", record["all_to_all_ops"]
+    assert all(np.isfinite(step["loss"]) for step in record["steps"]) and all(record["generated"])
+    assert all(layer["rounds"] == 0 for frame in record["frames"] for layer in frame["layers"])
 
 
 @pytest.mark.parametrize("section", ["reliability"])
