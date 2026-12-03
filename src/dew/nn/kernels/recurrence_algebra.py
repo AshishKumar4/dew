@@ -1468,19 +1468,28 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     # accumulated onto them lost their bits to a tensor core's truncation, the keys' gradient of an fp32
     # rated call 1.548 times the reference's distance from float64 on a GH200, 1.312 apart (row 15301,
     # REC-15301-mechanism-gh200).
-    ds = summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)])
-    if value_issue is not None:
-        # Where the leading products alone pass fp32's range that their corrections bring back, the single
-        # accumulator's interleaved sum, finite where its order keeps it so (review of row 15301's fix).
-        split = value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)])
-        ds = jnp.where(jnp.isfinite(split), split, ds)
-    if column_scale is not None:
-        ds = ds * column_scale[None, :]
+    whole = summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)])
     column_gate, column_low = (gate, low) if laid is None else laid
-    lag = _lags(ds.shape) + behind
-    kept = _later_groups(ds.shape, apart) if apart else lag >= 0
-    ds = jnp.where(kept, ds * decayed(gate, low, column_gate, column_low), 0.0) * scale
-    return ds.astype(dtype), None if scores is None else jnp.where(lag > 0, ds * scores, 0.0)
+    lag = _lags(whole.shape) + behind
+    kept = _later_groups(whole.shape, apart) if apart else lag >= 0
+
+    def finished(ds):
+        if column_scale is not None:
+            ds = ds * column_scale[None, :]
+        ds = jnp.where(kept, ds * decayed(gate, low, column_gate, column_low), 0.0) * scale
+        return ds, None if scores is None else jnp.where(lag > 0, ds * scores, 0.0)
+
+    ds, pairs = finished(whole)
+    if value_issue is not None:
+        # Where the leading products' sum apart from their corrections leaves the scaled scores' gradient or
+        # its pair terms past fp32's range, the single accumulator's interleaved sum stands, finite where its
+        # order keeps it so (review of row 15301's fix).
+        split, split_pairs = finished(value_issue("values_ds", [(out_grads(j), values(j).T)
+                                                                for j in range(blocks)]))
+        finite = jnp.isfinite(split) if split_pairs is None else jnp.isfinite(split) & jnp.isfinite(split_pairs)
+        ds = jnp.where(finite, split, ds)
+        pairs = None if pairs is None else jnp.where(finite, split_pairs, pairs)
+    return ds.astype(dtype), pairs
 
 
 def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
