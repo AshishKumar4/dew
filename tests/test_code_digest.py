@@ -420,7 +420,15 @@ from dew.optim import Adam, OptimConfig, Optax
 from dew._stated import Unestablished
 from dew.training import Trainer
 from dew.training.rungs import _code
-from user_rung import computed, helped, through_module
+from user_rung import (
+    computed,
+    helped,
+    helped_by_default,
+    helped_held,
+    through_module,
+    through_module_by_default,
+    through_module_held,
+)
 
 
 class Fitted(Residuals):
@@ -456,8 +464,11 @@ def keyed(settings, modules, step=None):
 
 print(json.dumps({"lm": _code(configured, lm.program_key(), None),
                   "helped": _code(configured, lm.program_key(), helped),
-                  "steps": [keyed(configured, lm.program_key(), computed),
-                            keyed(configured, lm.program_key(), through_module)],
+                  "held": [_code(configured, lm.program_key(), step)
+                           for step in (helped_held, helped_by_default)],
+                  "steps": [keyed(configured, lm.program_key(), step)
+                            for step in (computed, through_module, through_module_held,
+                                         through_module_by_default)],
                   "opaque": [keyed(handed, lm.program_key()), keyed(pathed, lm.program_key()),
                              keyed(dataclasses.replace(configured, objective=Fitted()), ()),
                              keyed(dataclasses.replace(configured, objective=criterion), ())],
@@ -482,9 +493,28 @@ def computed(*arguments):
 
 def through_module(*arguments):
     return user_rung_more.helper(*arguments)
+
+
+def _closing(held):
+    def step(*arguments):
+        return held.helper(*arguments)
+    return step
+
+
+helped_held = _closing(helpers)
+through_module_held = _closing(user_rung_more)
+
+
+def helped_by_default(*arguments, held=helpers):
+    return held.helper(*arguments)
+
+
+def through_module_by_default(*arguments, held=user_rung_more):
+    return held.helper(*arguments)
 """
-"""A user's custom steps, each calling through a global module alias: a helper of Dew's, one of Dew's that
-imports by a computed name, and one of the user's own."""
+"""A user's custom steps, each calling through a module alias: a helper of Dew's, one of Dew's that imports by
+a computed name, and one of the user's own; read as a global, and a helper of Dew's or the user's held in a
+closure's cell or as a default."""
 
 
 def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_else(tmp_path):
@@ -499,9 +529,10 @@ def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_e
     of a class of Dew's (`Capped`), keyed by every file before, keys on its class's module: an edit there
     moves its code, an unrelated file's leaves it; a launch holding it (a Triton forward's score hook,
     `op_provenance`) holds it prepared, its runner a function, and keys on all of Dew's as before. A user's
-    step keys on what the globals it reads run (row 15198): a helper of Dew's it calls through a module's
-    alias, whose edit moves it; and it keeps no record where one calls a module of the user's, whose calls
-    nothing ties, or a module of Dew's importing by a computed name, which no closure bounds (never all of
+    step keys on what the modules it reads run, a global's or one its closure's cell or a default holds (rows
+    15198, 15210): a helper of Dew's it calls through a module's alias, whose edit moves it; and it keeps no
+    record where one calls a module of the user's, whose calls nothing ties, or a module of Dew's importing
+    by a computed name, which no closure bounds (never all of
     Dew's)."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
@@ -519,10 +550,11 @@ def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_e
     (package / "_spare_rung.py").write_text("")
     before = codes()
     assert before["opaque"] == ["scoped", "unestablished", "unestablished", "scoped"] and before["launch"]
-    assert before["steps"] == ["unestablished", "unestablished"]
+    assert before["steps"] == ["unestablished"] * 4
     assert codes(package / "_spare_rung.py") == before
     helped = codes(package / "_rung_helper.py")
     assert helped["helped"] != before["helped"] and helped["lm"] == before["lm"]
+    assert all(after != earlier for after, earlier in zip(helped["held"], before["held"], strict=True))
     hooked = codes(package / "nn" / "kernels" / "templates" / "attention.py")
     assert hooked["capped"] != before["capped"]
     model = codes(package / "nn" / "backbones" / "causal_transformer.py")

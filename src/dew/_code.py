@@ -248,9 +248,10 @@ def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable | 
     reads: each value they hold (`_held`) a class's own module, an instance's class's, and a callable's what
     it runs. A function its own module (its code, and every module of Dew's that module imports, which the
     names it reads are) with the values its closure's cells and its defaults hold, and a user's function each
-    global it reads too (`function_reads`): a module of Dew's that module, any other value as a value it
-    holds, and a module of the user's, whose calls nothing here ties, among the second (row 15198: a step
-    calling a helper of Dew's through a module's alias read none of the helper's code); a bound method its
+    global it reads too (`function_reads`). A module among the values held, however reached (a global, a
+    closure's cell, a default), is its own code: one of Dew's that module, one of the user's, whose calls
+    nothing here ties, among the second, a library's none (rows 15198, 15210: a step calling a helper of
+    Dew's through a module's alias, global or held, read none of the helper's code); a bound method its
     receiver and its function; a wrapper what it wraps (a `functools.partial`'s function and arguments, a
     wrapped function's `__wrapped__`, a wrapper's class the class it wraps and its wrapper's spec, as
     `Quantization.apply` makes one); a builtin its receiver. A callable that holds none of these (an
@@ -268,6 +269,12 @@ def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable | 
             if id(part) in seen:
                 continue
             seen.add(id(part))
+            if isinstance(part, types.ModuleType):
+                if _path(part.__name__) is not None:
+                    modules.add(part.__name__)
+                elif own_source(part.__name__):
+                    unread.append(part)
+                continue
             kind = part if isinstance(part, type) else type(part)
             modules.add(kind.__module__)
             # A wrapper's class (`dew.registry.WrapperClass`: Qwix's subclass a `Quantization` makes) runs the
@@ -286,10 +293,7 @@ def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable | 
                         pending.append(cell.cell_contents)
                 pending.extend([*(part.__defaults__ or ()), *(part.__kwdefaults__ or {}).values()])
                 if own_source(part.__module__):
-                    dews, users, held = _globals_read(part)
-                    modules |= dews
-                    unread.extend(users)
-                    pending.extend(held)
+                    pending.extend(function_reads(part)[1].values())
             elif isinstance(part, types.MethodType):
                 pending.extend([part.__self__, part.__func__])
             elif isinstance(part, functools.partial):
@@ -301,23 +305,6 @@ def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable | 
             else:
                 unread.append(part)
     return frozenset(module for module in modules if _path(module) is not None), tuple(unread)
-
-
-def _globals_read(function: types.FunctionType) -> tuple[set[str], list[types.ModuleType], list]:
-    """What the globals a user's `function` reads run (`reached`): the modules of Dew's among them, the
-    user's (whose calls nothing ties), and every other value but a library's module, whose release states
-    it."""
-    dews: set[str] = set()
-    users: list[types.ModuleType] = []
-    held = []
-    for value in function_reads(function)[1].values():
-        if not isinstance(value, types.ModuleType):
-            held.append(value)
-        elif _path(value.__name__) is not None:
-            dews.add(value.__name__)
-        elif own_source(value.__name__):
-            users.append(value)
-    return dews, users, held
 
 
 def _slots(kind: type) -> tuple[str, ...]:
