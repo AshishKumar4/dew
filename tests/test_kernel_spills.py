@@ -1207,6 +1207,10 @@ class Reoffered(Uncounted):
         with report.reading(()):
             return super().remaining(ba)
 
+    def keeps(self, ba, config):
+        # Its tiles derived from its operands' shapes alone, as a row block's are.
+        return self.offered_again(ba, config)
+
 
 class ReofferedUntilAnother(Uncounted):
     """`Reoffered` until a compile has refused it at a second tile: its derivation then reads its refusals,
@@ -1217,6 +1221,9 @@ class ReofferedUntilAnother(Uncounted):
             with report.reading(()):
                 return super().remaining(ba)
         return super().remaining(ba)
+
+    def keeps(self, ba, config):
+        return self.offered_again(ba, config)
 
 
 @COMPILE_ONLY

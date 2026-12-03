@@ -855,10 +855,17 @@ class KernelOp(tokamax.Op):
         return self._get_heuristics_config(ba)
 
     def keeps(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
-        """Whether the launch's derivation offers `config` again past its refusal: no rung above it
+        """Whether the launch's derivation offers `config` again past its refusal, so no program is traced or
+        lowered afresh for it (`report.keep_refusal`): none, unless an op whose derivation reads its operands'
+        shapes alone states it (`offered_again`, `norm_swiglu._Rows`'). A settle asks it after the trace that
+        bound `ba` ended, where a derivation reading its operands' values (a grouped GEMM's group sizes) would
+        read that trace's tracers (test_compile_ahead's: UnexpectedTracerError)."""
+        return False
+
+    def offered_again(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+        """`keeps` for an op whose derivation reads its operands' shapes alone: no rung above `config`
         (`rungs`) and no ladder below it (`ladder`) to step to, and what it offers now (`remaining`, its
-        refusals read) `config` itself, as a block no refusal is read for offers it (`norm_swiglu._Rows`'). A
-        program traced or lowered afresh launches it again, so none is (`report.keep_refusal`)."""
+        refusals read) `config` itself, as a block no refusal is read for offers it."""
         return (next(iter(self.rungs(ba, config)), None) is None and not self.ladder(ba, config)
                 and self.remaining(ba) == config)
 
