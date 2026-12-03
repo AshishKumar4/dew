@@ -16,7 +16,6 @@ transformers' float32 `pow`.
 """
 
 import dataclasses
-import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
@@ -417,27 +416,40 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
         return Side(padded[:, :, None, :], Kind.OUTPUT)
 
     weights = () if norm is None or weight is None else (Side(weight[None, :], Kind.WIDTH),)
-    return Hook(_rotated_rows(norm, bool(weights), count, span, scale, after),
+    return Hook(_RotatedRows(norm, bool(weights), count, span, scale, after),
                 (*weights, side(cos), side(sin)))
 
 
-@functools.cache
-def _rotated_rows(norm: Callable | None, weighted: bool, count: int, span: Literal['leading', 'trailing'],
-                  scale: float | None, after: float | None):
-    """`rotation_prologue`'s function, one a configuration, so a call's hooks compare equal where their
-    arithmetic is one: a row tile `[rows, D]` normed (its weight the first side where `weighted`), then
-    rotated at the `count` angles its last two sides lead with, then times `after`."""
+@dataclasses.dataclass(frozen=True)
+class _RotatedRows:
+    """`rotation_prologue`'s function, equal where its arithmetic is one, so a call's hooks compare equal: a
+    row tile `[rows, D]` normed (its weight the first side where `weighted`), then rotated at the `count`
+    angles its last two sides lead with, then times `after`; `whole` the same over the whole operand
+    `[B, T, H, D]` as the model's eager program computes it (its norm module's own call, `RowNorm.whole`, and
+    `rotate` over the heads), which a call taking its prologues before it runs."""
 
-    def prologue(tile, positions, *sides):
+    norm: Callable | None
+    weighted: bool
+    count: int
+    span: Literal['leading', 'trailing']
+    scale: float | None
+    after: float | None
+
+    def __call__(self, tile, positions, *sides):
         del positions
         *weight, cos, sin = sides
-        assert len(weight) == int(weighted), "a weighted norm reads its weight beside its angles"
-        if norm is not None:
-            tile = norm(tile, *weight)
-        turned = rotate(tile, cos[..., :count], sin[..., :count], span=span, scale=scale)
-        return turned if after is None else turned * after
+        normed = tile if self.norm is None else self.norm(tile, *weight)
+        return self._rotated(normed, cos[..., :self.count], sin[..., :self.count])
 
-    return prologue
+    def whole(self, operand, *sides):
+        *weight, cos, sin = sides
+        normed = operand if self.norm is None else self.norm.whole(operand, *weight)
+        # Its angles `[B or 1, T, 1, P]` as `rotate` reads a row's: `[B or 1, T, P]`.
+        return self._rotated(normed, cos[:, :, 0, :self.count], sin[:, :, 0, :self.count])
+
+    def _rotated(self, x, cos, sin):
+        turned = rotate(x, cos, sin, span=self.span, scale=self.scale)
+        return turned if self.after is None else turned * self.after
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,

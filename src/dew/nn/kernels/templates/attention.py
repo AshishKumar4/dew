@@ -1196,9 +1196,13 @@ def prologue_kinds(side: str) -> tuple[Kind, ...]:
 def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]) -> jax.Array:
     """`operand` `[B, T, H, D]` under its prologue `mod` (`Hooks.query`'s or `key`'s): each batch row's
     and head's tile `[T, D]` at its rows' indices, each reading its own parameters (`_prologue_param`);
-    `operand` itself where `mod` is None."""
+    `operand` itself where `mod` is None. A prologue that states its arithmetic over the whole operand
+    (`mod.whole`, a model's eager program: its norm module's call, `rope.rotation_prologue`) runs that, so
+    a call taking its prologues before it runs its model's own program."""
     if mod is None:
         return operand
+    if (whole := getattr(mod, "whole", None)) is not None:
+        return whole(operand, *(param.value for param in params))
     batch, tokens, heads, _ = operand.shape
     positions = jnp.arange(tokens)[:, None]
 
