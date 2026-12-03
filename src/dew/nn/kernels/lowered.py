@@ -10,7 +10,7 @@ import dataclasses
 import json
 import math
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from dataclasses import dataclass
 
 import jax
@@ -384,7 +384,7 @@ def reached_calls(lowered: jax.stages.Lowered) -> list[KernelCall]:
 def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
     """The `KernelCall` of a custom call `operation` to `target`, None for one that runs no matmul
     (`instrumentation.custom_call_kind`): `kernel_calls`' each, and each a compile compiles alone
-    (`report.compiled_alone`)."""
+    (`compiled_alone`)."""
     kind = custom_call_kind(target)
     if kind == "no_matmul":
         return None
@@ -815,3 +815,123 @@ def _aliases(one: tuple, other: tuple) -> bool:
     """Whether two barriers (`_barrier`) may be one: an array both may be of, and one slot unless constants
     give each another."""
     return bool(one[0] & other[0]) and (one[1] is None or other[1] is None or one[1] == other[1])
+
+
+class KernelsOfOneName(ValueError):
+    """Two kernels of one name and launch (`kernel_bodies`), whose evidence would be one's."""
+
+
+def kernel_bodies(calls: Iterable[KernelCall]) -> dict[str, KernelCall]:
+    """Each kernel call by its kernel's name and launch (`launch_name`), the key every record of a kernel's
+    evidence reads (its module, binary, PTX and register model): two calls of one name and launch whose
+    kernels differ (`_kernel`) raise, as each record would hold one kernel's evidence for both.
+    Dew names a kernel where it launches it (`named`: the name it is given, its launch's digest beside), so
+    two forms of one launch given one name share it whatever their kernels: a training call's keys-alone
+    re-forming beside its weighted launch, both `recurrence_weighted`, whose certification read the one and
+    missed the other's 8-byte spill, and a Triton attention forward's rewalk beside its plain launch, both
+    `attention_forward`. Each form is named apart where Dew names it; this refuses one that is not."""
+    found: dict[str, KernelCall] = {}
+    for call in calls:
+        name = assembled.launch_name(call.name, call.launch)
+        if _kernel(found.setdefault(name, call)) != _kernel(call):
+            raise KernelsOfOneName(f"{name} names two kernels: its evidence would be one's")
+    return found
+
+
+def _kernel(call: KernelCall) -> Hashable:
+    """A call's kernel as its compiler tells kernels apart: a Mosaic GPU kernel's hash (`KernelCall.config`,
+    which Mosaic takes of its module without debug information), any other's IR and config."""
+    return call.config if call.kind == "mosaic_gpu" else (call.ir, call.config)
+
+
+TRITON_TARGET = "__gpu$xla.gpu.triton"
+"""The custom call target of a Pallas-Triton kernel, whose backend config names it."""
+MOSAIC_CALL = assembled.MOSAIC_TARGET.decode()
+"""The custom call target of a Mosaic GPU kernel (`MOSAIC_TARGET`), as a lowered module names it."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Alone:
+    """A kernel call compiled in a module of its own (`compiled_alone`): the binaries its executable carries
+    (`binaries`' reading), or the error XLA raised of it."""
+    binaries: tuple[assembled.Binary, ...] = ()
+    error: Exception | None = None
+
+
+def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
+                   wanted: Callable[[KernelCall], bool]) -> dict[str, Alone] | None:
+    """Each Pallas-Triton and Mosaic GPU kernel call of `lowered` that `wanted` takes, compiled alone, by its
+    kernel's name: the call cloned into a module of its own, every attribute kept but the program's
+    shardings (its operands' aliasing and its side effects among them), its operands the module's parameters
+    and its results the module's, compiled by `lowered`'s own backend for one of its devices (a compile-only
+    device's too) under the program's own compile options (its lowering's and `options`), so its binary is
+    the one the program's compile makes: a kernel's code compiles apart from the program around it. None
+    where a wanted call reads its program's devices (a Mosaic call over collective metadata or replicas),
+    which no module of one device holds."""
+    import jaxlib.xla_client as xla_client
+    from jax._src import compiler
+    from jax._src.interpreters import pxla
+    from jax._src.lib.mlir.dialects import func
+
+    # The compile's own backend, devices and options: a jit's lowering holds them (`pxla.MeshComputation`);
+    # `Lowered` states none of them.
+    lowering = lowered._lowering
+    if not isinstance(lowering, pxla.MeshComputation) or lowering._device_list is None:
+        raise TypeError(f"kernels are compiled alone from a jit's lowering over its devices, not "
+                        f"{type(lowering).__name__}")
+    backend, device = lowering.compile_args["backend"], next(iter(lowering._device_list))
+    overrides = dict(lowering._compiler_options_kvs + tuple((options or {}).items()))
+    module = lowering.stablehlo()
+    operations: dict[KernelCall, ir.Operation] = {}
+
+    def walk(operation) -> None:
+        for region in operation.regions:
+            for block in region.blocks:
+                for inner in block.operations:
+                    inner = inner.operation
+                    target = (ir.StringAttr(inner.attributes["call_target_name"]).value
+                              if inner.name == "stablehlo.custom_call" else None)
+                    if target in (TRITON_TARGET, MOSAIC_CALL):
+                        called = kernel_call(target, inner)
+                        if called is not None and wanted(called):
+                            operations.setdefault(called, inner)
+                    walk(inner)
+
+    walk(module.operation)
+    # Each kernel once, by its name and launch, as its program's evidence names it (`kernel_bodies`).
+    calls = {name: operations[call] for name, call in kernel_bodies(operations).items()}
+    for call in calls.values():
+        config = ir.DictAttr(call.attributes["mhlo.backend_config"])
+        if "xla_replica_ids" in config or ("uses_xla_collective_metadata" in config
+                                           and ir.BoolAttr(config["uses_xla_collective_metadata"]).value):
+            return None
+    compiled: dict[str, Alone] = {}
+    for name, call in calls.items():
+        with module.context, ir.Location.unknown():
+            alone = ir.Module.create()
+            alone.operation.attributes["sym_name"] = ir.StringAttr.get("alone")
+            with ir.InsertionPoint(alone.body):
+                kind = ir.FunctionType.get([value.type for value in call.operands],
+                                           [value.type for value in call.results])
+                entry = func.FuncOp("main", kind)
+                entry.attributes["sym_visibility"] = ir.StringAttr.get("public")
+                block = entry.add_entry_block()
+                with ir.InsertionPoint(block):
+                    clone = call.clone()
+                    for index, argument in enumerate(block.arguments):
+                        clone.operands[index] = argument
+                    # A sharding names the program's mesh, which the module alone holds none of.
+                    held = [clone.attributes[index].name for index in range(len(clone.attributes))]
+                    for attribute in [name for name in held if name.startswith("sdy.")]:
+                        del clone.attributes[attribute]
+                    func.ReturnOp(clone.results)
+        built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),
+                                             env_options_overrides=overrides, backend=backend)
+        try:
+            executable = compiler.backend_compile_and_load(backend, alone, xla_client.DeviceList((device,)),
+                                                           built, [])
+        except jax.errors.JaxRuntimeError as error:
+            compiled[name] = Alone(error=error)
+            continue
+        compiled[name] = Alone(tuple(assembled.carried(executable.serialize())))
+    return compiled

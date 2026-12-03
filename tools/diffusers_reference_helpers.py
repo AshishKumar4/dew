@@ -103,6 +103,15 @@ def recording(destination: str, cohort: str) -> Path:
     return root
 
 
+def written(root: Path, name: str, arrays: dict, record: dict, cases: int) -> None:
+    """A recording's arrays (`name`.npz, compressed) and its record (`name`.json) under `root`, and the
+    directory's size and case count printed."""
+    np.savez_compressed(root / f"{name}.npz", allow_pickle=False, **arrays)
+    (root / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
+    size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+    print(f"{root}: {size / 1e6:.2f} MB, {cases} cases")
+
+
 def float64_paired[M, I, R](run: Callable[[M, I, torch.dtype], R], narrow: M,
                             wide: M) -> Callable[[I], tuple[R, R]]:
     """A recording's `evaluate` (`record_case`): `run(narrow, inputs, float32)`, the reference, and

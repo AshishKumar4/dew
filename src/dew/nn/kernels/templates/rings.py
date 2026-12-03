@@ -11,7 +11,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import jax
-from jax import lax, numpy as jnp
+import jax.numpy as jnp
+from jax import lax
 from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
@@ -676,7 +677,7 @@ class Beside:
 
     def __init__(self, slots: "Slots", once: dict):
         self._slots, self._once = slots, once
-        self.more, self.first = slots.more, slots.first
+        self.more, self.first, self.preceded = slots.more, slots.first, slots.preceded
 
     def __getitem__(self, name: str):
         return self._once[name] if name in self._once else self._slots[name]
@@ -687,6 +688,9 @@ class Beside:
 
     def opened(self, name: str):
         return self._slots.opened(name)
+
+    def previous(self, name: str):
+        return self._slots.previous(name)
 
     def following(self, name: str):
         return self._slots.following(name)
@@ -721,8 +725,12 @@ class Slots:
     row 13106). A read after it acquires again, and a wait again for the same turn returns at once."""
 
     def __init__(self, rings: dict[str, Ring], turn: Turn, ahead: tuple[str, ...] = (), *, more=False,
-                 first=True):
+                 first=True, deferred: tuple[str, ...] = (), preceded=False):
         self._rings, self._turn = rings, turn
+        # The streams whose product a step issues at the next one's start (`previous`): their slot of the
+        # step before, read here and given back here where a step of the walk precedes this one
+        # (`preceded`), the step's own given back by the next.
+        self._deferred, self.preceded = deferred, preceded
         self._held: dict[str, Ref] = {}
         self._released: set[str] = set()
         # Each stream's barrier pair's streams (`held_together`): one wait and one release a step for them.
@@ -742,6 +750,25 @@ class Slots:
         if jax_core.find_top_trace(()) is self._trace:
             self._held[name] = slot
         return slot
+
+    def previous(self, name: str):
+        """Stream `name`'s slot of the step before this one, where the walk defers that step's product of it
+        to this one's start (`Family.walk`'s `deferred`, FlashAttention 3's PV under the next step's
+        softmax): still held, its load awaited by that step; given back by this step's `done`. At the walk's
+        first step (not `preceded`), the step's own slot, its load awaited here: a product of it from the
+        caller's initial weights (zeros) adds nothing, and issues under no guard, which ptxas would serialize
+        every wgmma of the kernel for (C7514)."""
+        if name not in self._deferred:
+            raise ValueError(f"{name} is not a stream the walk defers its products of")
+        stages = min(ring.stages for ring in self._rings.values())
+        if self.preceded is True:
+            # A drain's: its own turn past the walk's last step, which no load fills.
+            return self._rings[name].slot(self._turn.back(1, stages))
+        own = self[name]
+        if self.preceded is False:
+            return own
+        before = self._turn.back(1, stages).slot
+        return self._rings[name].smem.at[opaque(jnp.where(self.preceded, before, self._turn.slot))]
 
     def opened(self, name: str):
         """Stream `name`'s own slot where the walk reads it ahead and no step before this one did: the range's
@@ -767,16 +794,34 @@ class Slots:
     def done(self) -> None:
         """Every slot the step has not given back given back, each acquired: each consumer waits on every load
         (a wait takes its barrier's next phase), so a slot it never read is still acquired before it is
-        released."""
+        released. A deferred stream's slot of the step before is given back instead of its own, which the
+        step's product issued at the next step reads (`previous`): the walk's first step gives none back,
+        and its last's is given back after the walk (`RingFamily._walked`)."""
+        # A walk of no rings (every operand a once stream) defers none.
+        stages = min((ring.stages for ring in self._rings.values()), default=1)
         for name in self._rings:
-            if name not in self._released:
+            if name in self._deferred:
+                self[name]
+                before = self._turn.back(1, stages)
+                pl.when(self.preceded)(lambda name=name, before=before: self._rings[name].release(before))
+                self._released.add(name)
+            elif name not in self._released:
                 self.release(name)
 
     def held(self) -> None:
-        """Every slot the step has not read acquired, none given back: a step whose products stay running
-        past it (`Family.walk`'s `in_flight`) gives its slots back a step later (`released`)."""
-        if self._released or self._ahead:
-            raise ValueError("a step whose products run past it gives back no slot early nor reads one ahead")
+        """Every slot the step has not read acquired, none given back but those of the streams it reads ahead:
+        a step whose products stay running past it (`Family.walk`'s `in_flight`) gives its slots back a step
+        later (`released`), but an ahead stream's own slot, whose product the step has read (`Issuer.taken`),
+        now, its next one the next step's."""
+        if self._released - set(self._ahead):
+            raise ValueError("a step whose products run past it gives back early no slot but one it reads "
+                             "ahead")
+        for name in self._ahead:
+            if any(other not in self._ahead for other in self._together[name]):
+                raise ValueError(f"{name}, read ahead, shares its barriers with a stream whose products run "
+                                 "past the step")
+            if name not in self._released:
+                self.release(name)
         self.acquire_all()
 
     def acquire_all(self) -> None:
@@ -788,9 +833,9 @@ class Slots:
                 self[name]
 
 
-def released(rings: dict[str, Ring], turn: Turn) -> None:
+def released(rings: dict[str, Ring], turn: Turn, given: tuple[str, ...] = ()) -> None:
     """Every ring's slot of `turn` given back, once a barrier pair (`held_together`): a step's slots its walk
-    held past it (`Slots.held`)."""
+    held past it (`Slots.held`), but the streams' `given` back by the step itself (those it read ahead)."""
     for group in held_together(rings):
         _lead(group).release(turn)
 

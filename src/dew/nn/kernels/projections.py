@@ -7,7 +7,7 @@ launch takes any of its products, else XLA's own program."""
 import collections
 import functools
 import math
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Sequence
 from typing import NamedTuple
 
 import jax
@@ -17,12 +17,15 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew import _cache
 from dew._facts import Held
+from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivatives import (
+    KernelGlue,
     Protected,
     Surrogate,
     contracted,
     declared_derivative,
+    declared_tangent,
     marked,
     portable_formed,
     with_gradients_formed,
@@ -33,6 +36,7 @@ from dew.nn.kernels.gemm import (
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
     blockwise_fp8_product,
+    epilogue_capable,
     gemm,
     gemm_t,
     mxfp8_product,
@@ -40,7 +44,7 @@ from dew.nn.kernels.gemm import (
     nvfp4_block_product,
 )
 from dew.nn.kernels.templates import axes
-from dew.nn.kernels.templates.gemm import as_given, as_groups
+from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
 from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, biased, biased_value
@@ -99,20 +103,61 @@ def recipe_takes(depth: int, width: int) -> bool:
     return recipe_refusal(depth, width) is None
 
 
+def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bool:
+    """Whether a `depth` x `width` projection's output columns in `spans` (`[start, end)` each, side by side)
+    multiplied alone are those columns of its whole product, forward and backward, under the run's
+    low-precision recipe (`dew.nn.dense.column_product`, row 15047): where the recipe takes neither the whole
+    nor the columns, each is the plain product; where it takes the whole, each span's edges on the recipe's
+    blocks along the width (`Recipe.block`: blockwise FP8's 128-column weight blocks, MXFP8's and NVFP4's
+    cotangent blocks of 32 and 16 the input's gradient quantizes along the width), NVFP4's weight tensor scale
+    the whole matrix's (`kept_columns`). False where it takes one and not the other, or a span cuts its
+    blocks."""
+    from dew.nn.precision import recipe_role
+
+    held = recipe_role()
+    whole = recipe_takes(depth, width)
+    part = recipe_takes(depth, sum(end - start for start, end in spans))
+    if held is None or not whole:
+        return not part
+    block = RECIPES[held[0].recipe].block
+    return part and all(start % block == 0 and end % block == 0 for start, end in spans)
+
+
+def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | None
+                 ) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """`columns(matrix)`, the columns a product keeps (`recipe_keeps`), and what the run's recipe takes of the
+    whole `matrix` to quantize those columns as it quantizes them in it (`recipe_projection`'s keywords): an
+    NVFP4 recipe's weight tensor scale, the whole matrix's largest magnitude's (`bits.nvfp4_tensor_scale`,
+    `NvFp4Block.quantized`'s), a constant of the step; none for a recipe whose scales are its blocks' alone,
+    nor without `columns`."""
+    from dew.nn.precision import recipe_role
+
+    if columns is None:
+        return matrix, {}
+    held = recipe_role()
+    if held is None or held[0].recipe != "nvfp4" or not recipe_takes(*matrix.shape[-2:]):
+        return columns(matrix), {}
+    # The whole matrix's tensor scale alone (`NvFp4Block.quantized`'s, of its largest magnitude), no
+    # quantization of it.
+    largest = jnp.max(jnp.abs(matrix.astype(at_least_fp32(matrix.dtype))))
+    return columns(matrix), {"weight_scale": jax.lax.stop_gradient(bits.nvfp4_tensor_scale(largest))}
+
+
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
-                      out_dtype, bias: jax.Array | None = None,
-                      tensor_scale: jax.Array | None = None) -> jax.Array | None:
+                      out_dtype, bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
+                      weight_scale: jax.Array | None = None) -> jax.Array | None:
     """`rows @ matrix` in the run's low-precision recipe (`dew.nn.precision.recipe_role`), where the
     projection's role takes it: a dense projection's (`matrix` `[in, out]`, every row its one group's) or
     experts' (`[groups, in, out]`, `group_sizes` counting each group's leading rows, any past their sum
-    outside every group), each group's rows padded with zero rows to whole 128-row blocks, multiplied by
-    the recipe's projection (`RECIPES`) and the padding dropped, a row outside every group zero; `bias`, each
+    outside every group), each group's rows padded with zero rows to whole 128-row blocks, multiplied by the
+    recipe's projection (`RECIPES`) and the padding dropped, a row outside every group zero; `bias`, each
     group's `[groups, out]`, added to its rows' fp32 sums, the output rounded once after. None where the run
     trains in no recipe or the recipe does not take the projection: its role keeps the run's dtypes (a
     router's, a head's) or its widths hold no whole blocks of the recipe's, each such projection's route
     reported with the reason. `tensor_scale`, the rows' NVFP4 tensor scale under the run's delayed scaling
-    (`LowPrecision.tensor_scaling`, `delayed_tensor_scale` of the run's amax history), which it requires
-    and no other recipe takes (row 12721)."""
+    (`LowPrecision.tensor_scaling`, `delayed_tensor_scale` of the run's amax history), which it requires and
+    no other recipe takes (row 12721). `weight_scale`, the matrix's NVFP4 tensor scale in place of its own,
+    where it is columns of a matrix the recipe scales whole (`kept_columns`); no other recipe takes one."""
     from dew.nn.precision import recipe_role
 
     held, refusal = recipe_role(), recipe_refusal(*matrix.shape[-2:])
@@ -133,9 +178,11 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
         along = placed.spec[0]
     else:
         along = None if (split := rows_split(rows)) is None else split[0]
+    if weight_scale is not None and recipe.recipe != "nvfp4":
+        raise ValueError("a weight tensor scale is NVFP4's, and only its recipe takes one (`kept_columns`)")
     if along is not None:
         return _projected_apart(rows, matrix, group_sizes, out_dtype=out_dtype, bias=bias, along=along,
-                                tensor_scale=tensor_scale)
+                                tensor_scale=tensor_scale, weight_scale=weight_scale)
     groups, count = (1 if matrix.ndim == 2 else matrix.shape[0]), rows.shape[0]
     sizes = (jnp.full((1,), count, jnp.int32) if group_sizes is None
              else jnp.asarray(group_sizes, jnp.int32))
@@ -153,7 +200,9 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
     # A biased product's sums stay fp32 through the bias, as the template's epilogue adds it (moe's
     # `_biased`): one rounding of the whole.
     summed_dtype = out_dtype if bias is None else jnp.float32
-    scaled = {} if tensor_scale is None else {"tensor_scale": jnp.asarray(tensor_scale, jnp.float32)}
+    scaled = {name: jnp.asarray(scale, jnp.float32) for name, scale in (("tensor_scale", tensor_scale),
+                                                                        ("weight_scale", weight_scale))
+              if scale is not None}
     # The matrix as held, grouped inside the recipe's derivative (`as_groups`, row 14192).
     product = taken.projection(laid, matrix, group_blocks, out_dtype=summed_dtype, **scaled)
     out = product.at[place].get(mode="fill", fill_value=0)
@@ -221,26 +270,28 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
                     interpret=False, tensor_scales=tensor_scales, names=names)[:count]
 
 
-def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tensor_scale=None) -> jax.Array:
+def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tensor_scale=None,
+                     weight_scale=None) -> jax.Array:
     """`recipe_projection` of rows the mesh's axes `along` split, Explicit (rows 4854, 4859) or automatic
     alone (row 6719): each device's rows its own projection (`on_shards`, whose map is unchecked as a Pallas
     launch's must be), laid in whole 128-row blocks of its own as a data-parallel recipe quantizes them, the
     matrix, the groups' sizes and the bias whole on every device and the matrix's and bias's gradients
     summed over the devices (the map's transpose). Experts' sizes count every device's rows together, each
     group's after the last's: a device's groups are its share of each (`_local_sizes`). A delayed recipe's
-    `tensor_scale` whole on every device too: the run's one scale, every device's rows quantized under it."""
+    `tensor_scale` whole on every device too: the run's one scale, every device's rows quantized under it; and
+    the matrix's `weight_scale` (`kept_columns`) whole as the matrix is."""
 
     names = mesh_axes(along)
 
-    def projected(rows, matrix, group_sizes, bias, tensor_scale):
+    def projected(rows, matrix, group_sizes, bias, tensor_scale, weight_scale):
         sizes = None if group_sizes is None else _local_sizes(group_sizes, rows.shape[0], names)
         out = recipe_projection(rows, matrix, sizes, out_dtype=out_dtype, bias=bias,
-                                tensor_scale=tensor_scale)
+                                tensor_scale=tensor_scale, weight_scale=weight_scale)
         assert out is not None, "the recipe takes the projection on every device as on the whole"
         return out
 
     return on_shards(projected, jax.sharding.PartitionSpec(along, None),
-                     (rows, matrix, group_sizes, bias, tensor_scale), whole=(1, 2, 3, 4))
+                     (rows, matrix, group_sizes, bias, tensor_scale, weight_scale), whole=(1, 2, 3, 4, 5))
 
 
 def _local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:
@@ -532,7 +583,8 @@ _mx_projection = contracted("test_an_mxfp8_projection_holds_every_reverse_order"
 
 
 def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
-                     tensor_scale: jax.Array | None = None, interpret_on_cpu: bool = False) -> jax.Array:
+                     tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
+                     interpret_on_cpu: bool = False) -> jax.Array:
     """Each group's rows of `x` (`[rows, depth]`) times its matrix of `w` (`[groups, depth, width]`, or one
     group's `[depth, width]`, `as_groups`) in the NVFP4 recipe (row 2513: E2M1 every tensor, an E4M3 scale
     every 16 of each product's contraction under a tensor scale): `x` and `w` quantized along the depth, their
@@ -541,13 +593,15 @@ def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
     cotangent and `w` quantized along the width; the matrices' each group's rows and cotangent quantized along
     its tokens, their decoded values contracted over the group's rows in fp32 (`gemm_t`). Group `g` holds
     `group_blocks[g]` whole 128-row blocks. `tensor_scale`, `x`'s tensor scale in place of its own (a
-    delayed-scaling recipe's, row 12721); the matrices' and the gradients' operands their own, each exactly as
-    known when it is quantized."""
-    return _nvfp4_projection(x, w, group_blocks, tensor_scale, jnp.dtype(out_dtype), interpret_on_cpu)
+    delayed-scaling recipe's, row 12721); `weight_scale`, the matrices' in place of their own, where `w` is
+    columns of a matrix the recipe scales whole (`kept_columns`, row 15047); the gradients' operands their
+    own, each exactly as known when it is quantized."""
+    return _nvfp4_projection(x, w, group_blocks, tensor_scale, weight_scale, jnp.dtype(out_dtype),
+                             interpret_on_cpu)
 
 
-def _nvfp4_value(x, w, group_blocks, tensor_scale, out_dtype, interpret):
-    return _nvfp4_forward(x, w, group_blocks, tensor_scale, out_dtype, interpret)[0]
+def _nvfp4_value(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret):
+    return _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret)[0]
 
 
 def nvfp4_amax(x: jax.Array) -> jax.Array:
@@ -592,13 +646,13 @@ requantized operands. DeepSeek-V3's blockwise FP8, its operands E4M3 by 1 x 128 
 each product's contraction; NVFP4, E2M1 under an E4M3 scale every 16 of it and a tensor scale."""
 
 
-def _nvfp4_forward(x, w, group_blocks, tensor_scale, out_dtype, interpret):
+def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret):
     """The NVFP4 projection's value and its residuals: the operands and the tensor scales its quantization
-    took of their own (`x`'s where no delayed scale was given, `w`'s), which its backward quantizes the
-    same tensors at again, each scale one reduction of its tensor a step, not one a quantization (row
-    14083)."""
+    took (`x`'s own where no delayed scale was given, `w`'s own where no whole matrix's was), which its
+    backward quantizes the same tensors at again, each scale one reduction of its tensor a step, not one a
+    quantization (row 14083)."""
     rows = NvFp4Block.quantized(x, tensor_scale)
-    matrices = NvFp4Block.quantized(jnp.swapaxes(as_groups(w), 1, 2))
+    matrices = NvFp4Block.quantized(jnp.swapaxes(as_groups(w), 1, 2), weight_scale)
     value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return value, (x, w, group_blocks, (rows.scale if tensor_scale is None else None, matrices.scale))
 
@@ -621,12 +675,13 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
                  (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes, out_dtype=w.dtype,
                  precision=EXACT_FLOAT32, interpret_on_cpu=interpret)
-    return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None)
+    return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
-# scale a constant of the step (a delayed recipe's, its history's), no gradient through it.
+# scales constants of the step (a delayed recipe's, its history's; a whole matrix's), no gradient through
+# them.
 _nvfp4_projection = contracted("test_an_nvfp4_projection_holds_every_reverse_order")(
-    declared_derivative(Surrogate(), _nvfp4_value, _nvfp4_forward, _nvfp4_backward, nondiff_argnums=(4, 5)))
+    declared_derivative(Surrogate(), _nvfp4_value, _nvfp4_forward, _nvfp4_backward, nondiff_argnums=(5, 6)))
 
 
 def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret):
@@ -700,6 +755,11 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     6740). A `tensor_scale`, the rows' tensor scale under the run's delayed NVFP4 scaling, goes to the
     recipe's product (`recipe_general`); a product the recipe leaves reads none.
 
+    A bias of one value a column joins a whole product a launch takes with it in its epilogue, in the
+    layer's own rounding (`_biased_whole`); `widened`, where given, is the caller's fp32 sums of its
+    operands for a bias it rounds once with the product (`dew.nn.dense._rounds_once`), which an unlaunched
+    product, a recipe's and kept columns' adds to them.
+
     `columns`, where given, takes the columns of the matrix `rhs` the product keeps (a packed projection's
     members' own, `dew.nn.dense.column_product`): the matrix placed and gathered whole as its own product's
     is (`mapped_shards`, `held_whole` at `path`, a device's rows its own call with the whole matrix gathered
@@ -707,10 +767,17 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     asked once, of them; the bias given as those columns already. A matrix product's alone: a batched one
     takes none."""
     def product(lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None, bias=None,
-                tensor_scale=None, **kwargs):
+                tensor_scale=None, widened=None, **kwargs):
+        given = (lhs, rhs)
+
         def added(out):
             # A product another rule takes, the bias added past it by its own (`precision.biased`).
             return out if bias is None else biased(out, bias)
+
+        def summed(widened: Callable[[jax.Array, jax.Array], jax.Array], bias: jax.Array):
+            # A bias wider than the output rounded once with the product, where no epilogue takes it: the
+            # caller's fp32 sums of the operands as it gave them (`widened`), the bias added, rounded once.
+            return biased(widened(*given), bias).astype(out_dtype)
 
         (contracted, against), batch = dimension_numbers
         out_dtype = jnp.dtype(preferred_element_type or lhs.dtype)
@@ -719,52 +786,125 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         if columns is not None and (jnp.ndim(rhs) != 2 or tuple(map(tuple, batch)) != ((), ())):
             raise ValueError("a product keeps columns of a matrix, and this one batches")
 
-        def recipe(matrix):
-            # The run's low-precision recipe takes the product where the projection's role takes it.
+        def recipe(matrix, **whole):
+            # The run's low-precision recipe takes the product where the projection's role takes it; kept
+            # columns at the whole matrix's scales (`kept_columns`).
             return None if kwargs else recipe_general(lhs, matrix, dimension_numbers, out_dtype,
-                                                      tensor_scale=tensor_scale)
+                                                      tensor_scale=tensor_scale, **whole)
 
-        # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
-        if columns is None and (taken := recipe(rhs)) is not None:
-            return added(taken)
         plain = (nonempty and not kwargs and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
                  and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
                  and tuple(map(tuple, batch)) == ((), ()))
+        # The bias's epilogue, decided once on the whole product as given, before a recipe, a map or a
+        # slice of columns (`_biased_whole`); a bias the caller rounds once with the product, where no
+        # epilogue takes it, the caller's fp32 sums', a recipe's and kept columns' among them.
+        if plain and columns is None and (out := _biased_whole(lhs, rhs, bias, out_dtype, precision, path,
+                                                               widened)) is not None:
+            return out
+        if widened is not None:
+            if bias is None:
+                raise ValueError("a product rounded once with its bias is given one")
+            return summed(widened, bias)
+        # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
+        if columns is None and (taken := recipe(rhs)) is not None:
+            return added(taken)
         if plain and path is not None and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype,
                                                                      precision)) is not None:
             split, gathered = shards
-            return added(on_shards(lambda lhs, rhs: product(lhs, rhs, dimension_numbers, precision,
-                                                            preferred_element_type), split, (lhs, rhs),
-                                   gathered=gathered))
+
+            def local(lhs, rhs, tensor_scale):
+                # Each device's rows at the run's delayed scale, which the map hands on whole (row 15194).
+                return product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
+                               tensor_scale=tensor_scale)
+
+            return added(on_shards(local, split, (lhs, rhs, tensor_scale), whole=(2,), gathered=gathered))
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
         if columns is not None:
-            # Placed and gathered whole above, the columns the product keeps taken now.
-            rhs = columns(rhs)
-            if (taken := recipe(rhs)) is not None:
+            # Placed and gathered whole above, the columns the product keeps taken now, the recipe's scales of
+            # the whole matrix beside them (`kept_columns`).
+            rhs, whole = kept_columns(rhs, columns)
+            if (taken := recipe(rhs, **whole)) is not None:
                 return added(taken)
         if plain and rhs.size != 0:  # no launch takes no columns
             rows = lhs.reshape(-1, lhs.shape[-1])
             if launched(rows, rhs, out_dtype, precision):
                 out = gemm(rows, rhs, out_dtype=out_dtype, precision=precision)
                 return added(out.reshape(*lhs.shape[:-1], rhs.shape[1]))
-        elif nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes():
-            # A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): one
-            # grouped GEMM where a launch takes any of its products, as a dense one's (DeepSeek V4's
-            # `o_a_proj`, a `DenseGeneral` over its groups; spec alignment SA20261119pm F36).
-            rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
-            # One member is the dense product it is, probed and run as one: the dense product's cells, not
-            # one group's (head review of 0099a4701 F3), its bank of one handed on as held (row 14192).
-            one = matrices.shape[0] == 1
-            probed = jax.ShapeDtypeStruct(matrices.shape[1:], matrices.dtype) if one else matrices
-            sizes = None if one else jnp.full((matrices.shape[0],), count, jnp.int32)
-            if launched(rows, probed, out_dtype, precision):
-                return added(gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(
-                    shape))
+        elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
+              and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
+            return added(out)
         taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, **kwargs)
         return taken(lhs, (rhs,) if bias is None else (rhs, bias))
 
     return product
+
+
+def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Array | None:
+    """`lhs @ rhs` and `bias` as one template launch where the launch takes the bias in its epilogue
+    (`bias_hook`): its kernel placed as its layout holds it (`held_whole` at `path`), the recipe it is not
+    reported (`declined_recipe`), in the arithmetic the layer's contract states: a bias of the output's dtype
+    after the product's rounding, its derivatives the launch's; a bias the caller rounds once with the
+    product (`widened`, its fp32 sums), its value the launch's and its tangent the widened product's
+    (`_once_rounded`). None where no launch takes it."""
+    if bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None) is None:
+        return None
+    declined_recipe(*rhs.shape)
+    if path is not None:
+        (rhs,) = held_whole(lhs, (rhs,), (path,))
+    if widened is None:
+        return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=False)
+    return _once_rounded(out_dtype, precision, widened, lhs, rhs, bias)
+
+
+def _launched_biased(lhs, rhs, bias, out_dtype, precision, *, rounded_once: bool) -> jax.Array:
+    """`lhs @ rhs` launched with `bias` in its epilogue (`bias_epilogue`), its rows `lhs`'s leading axes."""
+    hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
+    if hook is None:
+        raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
+    out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
+    return out.reshape(*lhs.shape[:-1], rhs.shape[1])
+
+
+def _once_rounded_value(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
+    """`_once_rounded`'s value: the launch's, the fp32 bias added to its accumulator and rounded once."""
+    del widened
+    return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=True)
+
+
+def _once_rounded_tangent(out_dtype, precision, widened, primals, tangents):
+    """`_once_rounded`'s tangent: the caller's widened product's (`widened`, `dew.nn.dense._widened`: each
+    direction's product in the operands' dtype, widened) with the bias's direction added and rounded to the
+    output's dtype, as the layer's XLA route linearizes it (row 13701); an operand no direction moves held
+    still (`generation.symbolic_tangent`), so a bias's direction alone never meets a held kernel's
+    infinity as a zero times it."""
+    def summed(lhs, rhs, bias):
+        return biased(widened(lhs, rhs), bias).astype(out_dtype)
+
+    value = _once_rounded_value(out_dtype, precision, widened, *primals)
+    return value, generation.symbolic_tangent(summed, primals, tangents, value)
+
+
+# A 16-bit layer's fp32 bias rounded once with its product in the template launch's epilogue: its value the
+# launch's, its tangent the widened product's, so the layer is linearized as one whichever route computes it.
+_once_rounded = contracted("test_a_once_rounded_biased_layer_holds_every_order")(
+    declared_tangent(KernelGlue(), _once_rounded_value, _once_rounded_tangent, nondiff_argnums=(0, 1, 2),
+                     symbolic_zeros=True))
+
+
+def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.Array | None:
+    """A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): one grouped GEMM
+    where a launch takes any of its products, as a dense one's (DeepSeek V4's `o_a_proj`, a `DenseGeneral`
+    over its groups; spec alignment SA20261119pm F36); None where none does. One member is the dense product
+    it is, probed and run as one: the dense product's cells, not one group's (head review of 0099a4701 F3),
+    its bank of one handed on as held (row 14192)."""
+    rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
+    one = matrices.shape[0] == 1
+    probed = jax.ShapeDtypeStruct(matrices.shape[1:], matrices.dtype) if one else matrices
+    sizes = None if one else jnp.full((matrices.shape[0],), count, jnp.int32)
+    if not launched(rows, probed, out_dtype, precision):
+        return None
+    return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
 
 
 def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, **kwargs):
@@ -875,8 +1015,111 @@ def extents(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...], dimension_nu
             math.prod(rhs_shape[axis] for axis in range(len(rhs_shape)) if axis not in against + batched_rhs))
 
 
+def _bias_added(acc: jax.Array, bias: jax.Array) -> jax.Array:
+    """A 16-bit layer's fp32 bias added to its product in the GEMM's epilogue (`bias_epilogue`) and rounded
+    once with it, as torch's addmm rounds them (`dew.nn.dense._rounds_once`, row 634): the `[1, N]` side
+    spread over the rows at the accumulator's width, so JAX's derivative of the epilogue sums the bias's
+    gradient over the rows at fp32 or wider, the sum rounded once to the output's dtype by the epilogue's
+    store. Elementwise past that one spread of a column's value, so a launch runs it on its tile alone
+    (`templates.gemm.locality`): `precision.biased_value`'s spread, a CPU branch of products by ones
+    (`precision.spread`), is no tile's."""
+    return acc + bias.astype(acc.dtype)
+
+
+def _rounded_then_added(acc: jax.Array, bias: jax.Array, dtype) -> jax.Array:
+    """A bias of the output's `dtype` added to its product as flax adds it (`precision.biased`): the
+    accumulator rounded to `dtype`, the side (`bias_epilogue`'s, at least fp32) added at the side's width,
+    the sum rounded to `dtype`. The two are values of `dtype`, whose fp32 sum rounded to `dtype` is their sum
+    in `dtype` (fp32's 24 bits are at least 2p + 2 of bfloat16's and float16's p, so the second rounding is
+    innocuous): the layer's values unchanged (kernel-templates.md, `dew.nn.dense`). Spread at fp32, the
+    bias's gradient, JAX's derivative of the epilogue, sums the rows at fp32 and rounds once to the bias's
+    dtype, as the layer's own rule sums it."""
+    return (acc.astype(dtype).astype(bias.dtype) + bias).astype(dtype)
+
+
+def _bfloat16_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
+    """`_rounded_then_added` in bfloat16."""
+    return _rounded_then_added(acc, bias, jnp.bfloat16)
+
+
+def _float16_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
+    """`_rounded_then_added` in float16."""
+    return _rounded_then_added(acc, bias, jnp.float16)
+
+
+def _float32_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
+    """`_rounded_then_added` in float32."""
+    return _rounded_then_added(acc, bias, jnp.float32)
+
+
+_ROUNDED_THEN_BIASED = {jnp.dtype(jnp.bfloat16): _bfloat16_biased, jnp.dtype(jnp.float16): _float16_biased,
+                        jnp.dtype(jnp.float32): _float32_biased}
+"""The epilogue adding a bias of the output's dtype to its product (`_rounded_then_added`), by that dtype: a
+module's own function each, closing over nothing, so a call's hooks compare equal where their arithmetic is
+one and a launch's decision on one is held by it (`gemm.epilogue_capable`)."""
+
+
+def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool = False) -> Hook | None:
+    """The template's epilogue adding `bias` to a dense product of `width` columns in `out_dtype`: the
+    contract's arithmetic exactly (`_ROUNDED_THEN_BIASED`; `_bias_added` where the caller rounds the bias
+    once with the product, `rounded_once`), the bias one value a column (`[width]`, or a DenseGeneral's
+    `[1, ..., width]`) as a rank-equal `[1, N]` side over the columns (`(None, 'columns')`, folded to
+    `('groups', 'columns')` `[B, N]` under vmap), held at least fp32, so its gradient sums at fp32 as the
+    bias's own rule sums it (`precision.broadcast_summed`); None for one of other axes or none (a scalar),
+    and for an output of a dtype no epilogue adds in."""
+    added = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
+    if added is None or not bias.shape or math.prod(bias.shape) != width or bias.shape[-1] != width:
+        return None
+    held = jnp.reshape(bias, (1, width))
+    return Hook(added, (Side(held.astype(at_least_fp32(held.dtype)), (None, "columns")),))
+
+
+def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype, precision: PrecisionLike, *,
+              rounded_once: bool = False) -> Hook | None:
+    """The epilogue a whole dense product `lhs @ rhs` adds `bias` in, the one decision `dot_general`'s
+    dispatch and a read of its columns (`dew.nn.dense.column_product`) both take: its hook (`bias_epilogue`)
+    where the product's launch takes it (`gemm.epilogue_capable` of the hook itself: not a named CUTLASS, nor
+    a named kernel refusing the product, nor XLA's route, where the bias is added after the product as
+    before). None where the run's low-precision recipe takes the product (it adds its bias by its own rule,
+    a once-rounded one in the caller's fp32 sums that quantize), a mesh splits the bias or the operands (a
+    launch refuses a split side, `launched_whole`), or the bias is of another dtype than the output but the
+    caller rounds it once with the product (`rounded_once`, `dew.nn.dense._rounds_once`), as flax's
+    addition would promote it."""
+    if bias is None or lhs.size == 0 or rhs.size == 0 or jnp.ndim(rhs) != 2 or lhs.dtype != rhs.dtype:
+        return None
+    if not rounded_once and jnp.dtype(bias.dtype) != jnp.dtype(out_dtype):
+        return None
+    if recipe_takes(*rhs.shape) or not launched_whole(lhs, rhs, bias):
+        return None
+    hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
+    if hook is None:
+        return None
+    # The rows, kernel and side as the launch reads them: whole (`launched_whole`), so placed nowhere; a
+    # mesh's placement of the whole operands is no launch's.
+    rows, kernel = (jax.ShapeDtypeStruct(shape, each.dtype)
+                    for shape, each in (((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs), (rhs.shape, rhs)))
+    probe = Hook(hook.fn, tuple(Side(jax.ShapeDtypeStruct(side.value.shape, side.value.dtype), side.axes)
+                                for side in hook.sides))
+    if not epilogue_capable(rows, kernel, out_dtype=out_dtype, precision=precision, epilogue=probe):
+        return None
+    return hook
+
+
+def declined_recipe(depth: int, width: int) -> None:
+    """The run's low-precision recipe's route for a `depth` x `width` projection it leaves (`recipe_refusal`),
+    reported with its reason as `recipe_projection` reports it: what a product whose bias joins its launch's
+    epilogue (`bias_hook`, past the recipe) publishes of the recipe it is not."""
+    from dew.nn.precision import recipe_role
+
+    held, refusal = recipe_role(), recipe_refusal(depth, width)
+    if held is not None and refusal is not None:
+        generation.route(RECIPES[held[0].recipe].choice, kernel="unquantized", preferred=held[0].recipe,
+                         refusal=refusal)
+
+
 def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype, *,
-                   tensor_scale: jax.Array | None = None) -> jax.Array | None:
+                   tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None
+                   ) -> jax.Array | None:
     """A layer's product (`jax.lax.dot_general`'s `dimension_numbers`) in the run's low-precision recipe
     (`recipe_projection`), as matrices (`grouped_rows`): a dense projection's free rows against its kernel's
     contracted axes, a batched one's (a grouped output projection's, DeepSeek V4's `o_a_proj`) each batch
@@ -885,7 +1128,7 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     out as matrices: an operand an explicit mesh axis splits takes no reshape that does not state where its
     rows lie. `tensor_scale`, the rows' tensor scale under the run's delayed scaling, an operand of the
     product as `recipe_projection` takes it (a traced value: a scale held in no trace's key would serve a
-    later scale's call the first one's program)."""
+    later scale's call the first one's program). `weight_scale`, `recipe_projection`'s (`kept_columns`)."""
     from dew.nn.precision import recipe_role
 
     # An empty product is its layer's plain dot, whatever the recipe: no quantizer takes zero work, and no
@@ -895,7 +1138,8 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
     batched = bool(dimension_numbers[1][0])
     sizes = jnp.full((matrices.shape[0],), count, jnp.int32) if batched else None
-    out = recipe_projection(rows, matrices, sizes, out_dtype=out_dtype, tensor_scale=tensor_scale)
+    out = recipe_projection(rows, matrices, sizes, out_dtype=out_dtype, tensor_scale=tensor_scale,
+                            weight_scale=weight_scale)
     return None if out is None else out.reshape(shape)
 
 

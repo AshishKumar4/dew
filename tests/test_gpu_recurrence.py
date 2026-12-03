@@ -44,6 +44,7 @@ set); their shapes and hooks past these are the CPU's, interpreted and through t
 
 import functools
 
+import generation_support
 import gpu_flow
 import jax
 import jax.numpy as jnp
@@ -441,19 +442,15 @@ an sm80's refuses it at its backward's eligibility, `template.Mosaic.trains`, un
 sm90's and an sm100's take it)."""
 
 
-def forked_cells() -> list[Cell]:
-    """The template over a forked call, a turned state's on each generation whose template takes it
-    (`TURNED_TAKEN`), each its own cell: the cell names its kernel, so an A100 ran it to a refusal (row 4994:
-    main 1645e8eea's A100 tier)."""
-    forked = chunked.the_templates_forked_documents_are_as_exact_as_each_alone
+def forked_cells(hooks) -> list[Cell]:
+    """One forked form per prepare: each compiles its batched walk and its per-document reference."""
+    check = functools.partial(chunked.the_templates_forked_documents_are_as_exact_as_each_alone, hooks)
+    return [Cell(f"the template's forked documents are as exact as each alone: {hooks}", check, target,
+                 fault=FORKED) for target in (TURNED_TAKEN if hooks.turns else (None,))]
 
-    def cell(hooks, generation=None):
-        return Cell(f"the template's forked documents are as exact as each alone: {hooks}"
-                    f"{'' if generation is None else f' on an {generation}'}",
-                    functools.partial(forked, hooks), generation, fault=FORKED)
 
-    return [each for hooks in chunked.FORKED_TEMPLATE
-            for each in ([cell(hooks, taken) for taken in TURNED_TAKEN] if hooks.turns else [cell(hooks)])]
+FORKED_FAMILIES = {f'forked template: {name}': functools.partial(forked_cells, hooks)
+                   for name, hooks in chunked.FORKED_TEMPLATE_FORMS}
 
 
 def fp32_template_cells() -> list[Cell]:
@@ -546,7 +543,7 @@ FAMILIES = {"two-role walk": walk_cells,
             "template stability: Kimi at the floor": kimi_floor_cells, "lightning": lightning_cells,
             "solve on mma.sync": mma_sync_solve_cells,
             "portable": portable_cells, "SSD port": ssd_port_cells, "selective scan": selective_cells,
-            "forked template": forked_cells, "fp32 template": fp32_template_cells,
+            **FORKED_FAMILIES, "fp32 template": fp32_template_cells,
             "port training: gdn": gdn_port_cells, "port training: kda": kda_port_cells,
             "port against fla": fla_port_cells, "decode": decode_cells}
 """The recurrence cells by family, each family a test of its own: the planner times and packs each, and one
@@ -560,7 +557,7 @@ gradient on a GPU are the model flows' (tests/test_gpu_flows.py: Kimi's delta at
 delta net, MiniMax's lightning attention), its cases the CPU's, interpreted and through the compile gate
 (row 5461)."""
 
-USERS = {"portable", "fp32 template", "forked template"}
+USERS = {"portable", "fp32 template", *FORKED_FAMILIES}
 """The families whose claim is what a user's process computes, run in a process computing as a user's does
 (`users_process`, tests/conftest.py) and not in the suite's, whose JAX_DEFAULT_MATMUL_PRECISION=highest
 (tests/lane_environment.py) gives every product that states no precision IEEE float32: the portable math's
@@ -597,6 +594,7 @@ def test_the_recurrence_matrix_holds_on_this_gpu():
 
 @pytest.mark.gpu(reason="the generated score tile has to hold on the native compiler, not only the CPU")
 @pytest.mark.generations("sm90")
+@generation_support.pinned("sm90")
 def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
     from jax.experimental.pallas import mosaic_gpu as plgpu
 

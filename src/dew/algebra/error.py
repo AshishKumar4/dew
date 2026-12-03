@@ -9,15 +9,18 @@ differ in error, which depends on every operand form a candidate reads."""
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 
 import jax
-from egglog import DagCostModel, Vec
+from egglog import DagCostModel, Vec, union
 
 from dew.algebra import cost, extract, forms, printed, program, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product
+
+_log = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -39,6 +42,10 @@ class Candidate:
     tells one proposed program from another; None where no plain call writes it."""
 
 
+class OutOfRange(ValueError):
+    """No candidate `choose` proposed is in range (its `in_range`)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Choice:
     """The candidate chosen and every candidate proposed."""
@@ -53,7 +60,9 @@ cheapest, with the cheapest and the most stable extractions."""
 
 
 def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accurate: bool,
-           saturation: program.Saturation, admits: Callable[[Callable, Callable], bool]) -> Choice:
+           saturation: program.Saturation, admits: Callable[[Callable, Callable], bool],
+           in_range: Callable[[Callable], bool] | None = None,
+           equal: Sequence[tuple[int, int]] = (), variants: int = VARIANTS) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
     forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole, `_priced`), then each
@@ -63,7 +72,14 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     the form as written, so one is always admitted; under the accurate numerics (`precision="accurate"`)
     against the form as written and every other candidate as exact as it, so a choice is never less
     accurate than any admissible form proposed, and a form that is not (one past the float's range) blocks
-    none."""
+    none. With `in_range` (whether a candidate is finite wherever its float64 truth is), a candidate out of
+    range is never proposed, the form as written with it: the first in range in price order is then the
+    reference every other is admitted against; none in range is refused, as a rule the engine lacks.
+    `equal` holds pairs `(output, operand)`, each output equal to that operand in the reals (a derived
+    tangent's recomputed meaning and the forward's value, `dew.algebra.tangents.derivative`), so a form may
+    read the operand wherever it read the output's computation. `variants` is each root's count of forms
+    proposed (`VARIANTS`; a range filter's choice reads more, among forms one price apart, one ordering of
+    a product in range where another is not)."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = cost.target()
@@ -72,13 +88,16 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     tree = jax.tree.structure(shaped)
     with program.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
         bundle, roots = program.graphed(region, graph)
+        for output, operand in equal:
+            if (made := region.outputs[output]) is not None:
+                graph.register(union(made).with_(terms.Term.leaf(len(closed.consts) + operand)))
         _, written_seconds = extract.cheapest(graph, bundle, timed)
         program.saturate(graph, region, admitted, saturation, facts_settled=True)
         cheapest, _ = program.extracted(graph, bundle, timed)
         proposed = {"cheapest": cheapest,
                     "stable": program.extracted(graph, bundle, cost.stable(region, cost.fused(facts)))[0]}
-        for index, variants in enumerate(graph.extract_multiple(list(roots), VARIANTS)):
-            for number, form in enumerate(variants):
+        for index, forms in enumerate(graph.extract_multiple(list(roots), variants)):
+            for number, form in enumerate(forms):
                 proposed[f"root {index}'s form {number}"] = [*cheapest[:index], form, *cheapest[index + 1:]]
     written = _reprinted("as written", written_seconds.value, function, operands, tree)
     candidates, seen = [written], set()
@@ -92,6 +111,14 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     candidates = _distinct([*candidates, *(found for candidate in candidates
                                            if (found := compensated(candidate, operands, tree)) is not None)])
     candidates.sort(key=lambda candidate: (candidate.compensated, candidate.seconds))
+    if in_range is not None:
+        proposed_all = tuple(candidates)
+        candidates = [candidate for candidate in candidates if in_range(candidate.function)]
+        if not candidates:
+            raise OutOfRange("no candidate is finite wherever its truth is: the engine holds no rule "
+                             f"reaching a form in range (proposed {[found.name for found in proposed_all]})")
+        if written not in candidates:
+            written = candidates[0]
     if not accurate:
         for candidate in candidates:
             if candidate is written or admits(candidate.function, written.function):
@@ -118,9 +145,11 @@ def compensated(candidate: Candidate, operands: Sequence[jax.ShapeDtypeStruct], 
     underflow. Proposed after uncompensated forms at its written form's price (`Candidate.compensated`).
     Return None when there is no transform to apply, or the candidate cannot be printed."""
     closed = jax.make_jaxpr(candidate.function)(*operands)
-    if printed.refused(closed, compensated=True) is not None:
+    try:
+        text, used = printed.source(closed, "compensated", compensated=True)
+    except printed.Unprintable as unprintable:
+        _log.debug("candidate %s has no compensated form: %s", candidate.name, unprintable)
         return None
-    text, used = printed.source(closed, "compensated", compensated=True)
     if not used:
         return None
     flat = printed.loaded(text, "compensated")

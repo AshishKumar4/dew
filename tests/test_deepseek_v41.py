@@ -36,7 +36,7 @@ from dew.interop import Pretrained
 from dew.interop.hf_decoders import families, translate_config, translate_wrapper_config
 from dew.nn.deepseek_v4 import DRAFT_CONTEXT, DeepseekV4Attention, DeepseekV4Mixer, DSparkAttention
 from dew.nn.engram import Engram
-from dew.nn.fake_quant import E2M1, E2M1_MIDPOINTS, fake_quant_fp4, fake_quant_fp8
+from dew.nn.fake_quant import E2M1, E2M1_MIDPOINTS
 from dew.nn.inputs import MixerCall, ModelInputs
 from dew.nn.kv_cache import KVCache
 from dew.nn.precision import at_least_fp32

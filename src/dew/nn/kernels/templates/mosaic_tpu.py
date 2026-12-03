@@ -500,16 +500,16 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = (), held: tuple | None = None
-                ) -> tuple[C, tuple[jax.Array, ...]]:
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None, held: tuple | None = None) -> tuple[C, tuple[jax.Array, ...]]:
         # Each step's blocks awaited before it and the next step's copied while it multiplies; a segment
         # of no steps copies nothing. Its products are synchronous: no stage outlives its step. Its
         # accumulators, where `held` (VMEM refs of `shapes`, a persistent launch's, `persist`), each step's
         # read and written back in place, so the products it adds onto them accumulate there, Mosaic TPU
         # fusing the add into the MXU's accumulation as the canonical Pallas matmul's `acc_ref[...] += dot`
         # (`VALUES`); else carried as the loop's values, each step's product held beside them.
-        if mosaic.ahead_streams(products):
-            raise NotImplementedError(f"{self.name}'s walk reads no stream ahead")
+        if mosaic.ahead_streams(products) or deferred or drain is not None:
+            raise NotImplementedError(f"{self.name}'s walk reads no stream ahead or late")
         del first, in_flight, unrolled, interpret
         segments = mosaic.stepped(segments)
         names = tuple(streams.views)

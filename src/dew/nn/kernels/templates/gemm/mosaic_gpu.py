@@ -210,8 +210,7 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
     epilogue, epilogue_axes, epilogue_operands = _joined(
         joined, lhs, paired, (epilogue, epilogue_axes, epilogue_operands), transpose_lhs=transpose_lhs,
         parts=(prologue, packed_flag, step_scales, mx_scales, gather), packed_rows=packed_rows)
-    k = k if linked is None else linked.depth
-    rows = rows if gather is None else gather.shape[0]
+    k, rows = k if linked is None else linked.depth, rows if gather is None else gather.shape[0]
     dtypes, forms = quantized.typed_outputs(out_dtypes or (out_dtype,), out_forms, tiles, dense=dense)
     if 0 in (k, rows):
         return no_depth.outputs(side_by_side, (rows, n), group_sizes, paired, scatter, dtypes, out_dtypes,
@@ -224,7 +223,8 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
     row_tile = tiles.block_m * tiles.cluster
     table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
-    prologue_operands = sides_extended(prologue_operands, prologue_axes, held)
+    prologue, prologue_operands = _sector_read(fam, prologue, sides_extended(prologue_operands, prologue_axes,
+                                                                             held), prologue_axes, 'depth')
     epilogue_operands = sides_extended(epilogue_operands, epilogue_axes, held)
     can_balance = dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
     tail = _dense_tail(tiles, dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
@@ -1384,6 +1384,28 @@ def _products_dtype(lhs, matrices: dict, packed_rows: bool):
     return matrix.dtype if packed_rows or packing.converted(matrix.dtype, lhs.dtype) else lhs.dtype
 
 
+def _sector_read(family: mosaic.Family, prologue, operands: tuple, axes_of: tuple, stepping: str
+                 ) -> tuple[Callable | None, tuple]:
+    """Dew: `prologue` and its side `operands` as a step reads a side vector from global memory (`_reads`, a
+    family that does not copy vectors): one narrower than 32 bits read at fp32, its loads whole 32-byte
+    sectors (a bf16 depth vector's slice on mma.sync failed to lower, row 15309), and rounded back exactly to
+    its own dtype before the prologue reads it, which sees it as called (`_narrowed`)."""
+    _, read, _ = stepped_sides(family, axes_of, stepping)
+    widened = {i for i in read if jnp.dtype(operands[i].dtype).itemsize < 4}
+    if prologue is None or not widened:
+        return prologue, operands
+    dtypes = tuple(jnp.dtype(operand.dtype) if i in widened else None for i, operand in enumerate(operands))
+    return (functools.partial(_narrowed, prologue, dtypes),
+            tuple(operand.astype(jnp.float32) if i in widened else operand
+                  for i, operand in enumerate(operands)))
+
+
+def _narrowed(prologue, dtypes: tuple, tile, *sides):
+    """Dew: `prologue` on its side tiles, each widened for its read (`_sector_read`) back at its own dtype."""
+    return prologue(tile, *(side if dtype is None else side.astype(dtype)
+                            for side, dtype in zip(sides, dtypes, strict=True)))
+
+
 def _reads(prologue_gmems, prologue_axes: tuple, read: tuple, group, groups: int) -> dict:
     """Dew: the prologue side vectors a step reads from global memory (`read`, by operand), one by group at
     the tile's `group` of `groups` (`_side_group`, `axes.at_group`)."""
@@ -1818,6 +1840,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     walk = tgmm_walk(tiles, family, rows=m, width=n, depth=k, called=rows, groups=g,
                      per=None if k_major or whole_steps else g // runs, bounded=not (dense or whole_steps))
     prologue_operands = sides_padded(prologue_operands, prologue_axes, multiple)
+    prologue, prologue_operands = _sector_read(family, prologue, prologue_operands, prologue_axes, 'rows')
     bounded = family_of(tiles, lhs.dtype).bounded_loads and not interpret and tables[0] is None
     if ragged and not bounded:
         # A partial row tile's depth past the rows read as zeros: TMA's loads past an operand read them; an

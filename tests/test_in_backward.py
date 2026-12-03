@@ -911,11 +911,13 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
     extra = ({"num_layers": 4, "layer_types": ("sliding_attention", "full_attention") * 2,
               "kinds": {"sliding_attention": {"window": 4}}}
              if periodic else {"num_layers": 2})
-    if objective == "transposed":
+    if objective in ("transposed", "permuted"):
         # Two heads 16 wide, the tiny decoder's width in half its heads: each layer's q_norm and k_norm
         # weights are a head's width, and at 8 their moments' error ratios spread 0.405 over 320 seeds on an
         # EPYC 7713 (train 1596), past the 0.40 check 1's tail test sees at, where XLA:CPU's AVX2 code fuses
-        # RoPE's products into their sums by program.
+        # RoPE's products into their sums by program; and through a permuting reshape left the k_norm
+        # scale's second moment Inconclusive, its pooled ratio 1.021 over [0.956, 1.693] at 320 seeds, its
+        # draws' tail above their median (p 5.7e-05; train 1623, main 3b7237c89).
         extra["num_heads"] = 2
     optimizer = OptimConfig(optimizer=AdamW(weight_decay=0.1), lr=1e-2, clip=clip)
 

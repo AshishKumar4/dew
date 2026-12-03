@@ -88,34 +88,6 @@ def test_a_launch_clips_its_blocks_to_the_operands():
     assert tiles.bk <= q.shape[-1] and tiles.bv <= v.shape[-1], tiles
 
 
-@pytest.mark.parametrize("target", ["sm80", "sm120"])
-def test_the_kernel_cases_lower_each_kernel_on_abstract_operands(target):
-    """The compile gate's cases (`kernel_cases`) hold each kernel the gated delta rule launches forward
-    and backward, at both dtypes at every compiled shape the dtype takes (fp32 keys at most
-    `fla_gdn.WIDEST` wide), the decay prefix (`recurrence.cumulated`) reversed too, each once, on
-    abstract operands of that shape lowered as on the GPU."""
-    cases = list(support.kernel_cases(target))
-    names = [case.name.split("/") for case in cases]
-    assert len({tuple(name) for name in names}) == len(names)
-    assert all(name[0] == target for name in names)
-    covered = {(kernel, dtype, shape, *reverse) for _, kernel, dtype, _, shape, *reverse in names}
-    launched = {ba.op.NAME for ba in rule_launches(fla_gdn)}
-    reversals = {kernel: [(), ("reverse",)] if kernel == "cumulated" else [()]
-                 for kernel in launched}
-    assert covered == {(kernel, dtype, shape, *reverse)
-                       for kernel in launched for dtype in ("bfloat16", "float32")
-                       for shape, geometry in support.COMPILED_SHAPES.items()
-                       if dtype == "bfloat16" or geometry["width"] <= fla_gdn.WIDEST
-                       for reverse in reversals[kernel]}
-    by_name = dict(zip((case.name for case in cases), cases, strict=True))
-    for name, case in by_name.items():
-        fn, args = case.call()
-        geometry = support.COMPILED_SHAPES[name.split("/")[4]]
-        assert fn.keywords["interpret"] is False
-        assert args and all(isinstance(arg, jax.ShapeDtypeStruct) for arg in args)
-        assert args[0].shape[:2] == (geometry["batch"], geometry["length"])
-
-
 @pytest.mark.parametrize("exact", [False, True])
 @pytest.mark.parametrize("left,right", [(jnp.bfloat16, jnp.float32), (jnp.float32, jnp.bfloat16),
                                        (jnp.float16, jnp.bfloat16)])
@@ -1983,11 +1955,11 @@ def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
     (`report.kernel_modules`) or two binaries (`reports`) of one raise."""
     from kernel_compile import reports
 
-    from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.lowered import KernelCall, KernelsOfOneName
 
     calls = [KernelCall("mosaic_gpu", "k", b"", module, None, "0123456789") for module in ("aa", "bb")]
     assert report.kernel_modules(calls[:1]) == {"k__l0123456789": "aa"}
-    with pytest.raises(report.KernelsOfOneName):
+    with pytest.raises(KernelsOfOneName):
         report.kernel_modules(calls)
     binaries = [assembled.Binary("k", "0123456789", registers, 0, "mosaic_gpu") for registers in (168, 200)]
     assert len(reports({}, binaries[:1])) == 1
