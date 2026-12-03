@@ -13,7 +13,7 @@ from reference_error import assert_as_exact, with_gradients
 from test_gemm_formed import FEATURES, HIDDEN, _draw
 
 from dew.nn import activations
-from dew.nn.gated_mlp import fused_products
+from dew.nn.gated_mlp import fused_products, wide_products
 from dew.nn.kernels import generation
 from dew.nn.precision import LowPrecision, Numerics, projection_role
 
@@ -52,7 +52,7 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     """Both fused gated MLP forms (`fused_products` paired and Formulation (C) `wide_products`) on the
     template's launches, interpreted as `generation_name`: output and all four gradients (rows, gate, up,
     down) hold check 1 against the three products apart from float64 truth, recording mosaic routes."""
-    from dew.nn.gated_mlp import wide_products
+    from dew.nn.residuals import Residual, recomputing
 
     runner = wide_products if form == "wide" else fused_products
 
@@ -62,7 +62,7 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     label = f"{form} {activation} MLP, limit {limit}, on {generation_name}"
     apart, truth = (with_gradients(_apart(activation, limit, truth=truth)) for truth in (False, True))
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as routes):
+          generation.routes() as routes, recomputing((), retained=(Residual.GATED_PRODUCT,))):
         assert_as_exact(with_gradients(run_form), jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 
@@ -241,7 +241,6 @@ def test_saving_only_the_up_projection_keeps_the_wide_residual():
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
-    from dew.nn.gated_mlp import wide_products
     from dew.nn.residuals import Residual
 
     rows, gate, up, down, _ = _draw(0)
@@ -259,11 +258,11 @@ def test_saving_only_the_up_projection_keeps_the_wide_residual():
     assert shape not in {aval.shape for aval, _ in dropped if isinstance(aval, ShapedArray)}
 
 
-def test_the_wide_mlp_retains_the_named_down_input():
+@pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])
+def test_the_gated_mlp_retains_the_named_down_input(products):
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
-    from dew.nn.gated_mlp import wide_products
     from dew.nn.residuals import Residual, recomputing
 
     rows, gate, up, down, _ = _draw(0)
@@ -271,13 +270,36 @@ def test_the_wide_mlp_retains_the_named_down_input():
 
     def block(x, gate, up, down):
         with recomputing((), retained=(name,)):
-            return wide_products(x, (gate, up, down), "swiglu")
+            return products(x, (gate, up, down), "swiglu")
 
     with generation.chosen(grouped_matmul="xla"):
         pinned = jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(name))
         kept = saved_residuals(pinned, rows, gate, up, down)
     shapes = [aval.shape for aval, source in kept if isinstance(aval, ShapedArray) and str(name) in source]
     assert shapes == [(rows.shape[0], gate.shape[-1])]
+
+
+@pytest.mark.parametrize("decoder_scope", [False, True], ids=["plain", "decoder-without-local-remat"])
+def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint(decoder_scope):
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.residuals import recomputing
+
+    rows, gate, up, down, _ = _draw(0)
+    names = ("first_projection", "second_projection", "output_projection")
+
+    def block(rows, gate, up, down):
+        frozen = tuple(map(jax.lax.stop_gradient, (rows, gate, up)))
+        with recomputing(() if decoder_scope else None):
+            return fused_products(frozen[0], (*frozen[1:], down), "swiglu", names=names)
+
+    pinned = jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(*names[:2]))
+    with generation.chosen(grouped_matmul="xla"):
+        kept = saved_residuals(pinned, rows, gate, up, down)
+    for label in names[:2]:
+        assert any(label in source and isinstance(aval, ShapedArray)
+                   and aval.shape == (rows.shape[0], gate.shape[-1]) for aval, source in kept)
 
 
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
@@ -582,6 +604,32 @@ def test_grouped_gated_experts_hands_off_default_a100_cutlass_down():
             assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, scatter=table)
 
 
+def test_retained_4b_gh200_selects_paired_only_for_the_measured_geometry_and_rung():
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import Residual, recomputing
+    from tools.timing_cases import DENSE, TOKENS
+
+    hidden, depth = DENSE["qwen3.5-4b down"]
+    shape = jax.ShapeDtypeStruct
+    weights = {"params": {f"{n}_proj": {"kernel": shape(s, jnp.bfloat16)} for n, s in
+                          (("gate", (depth, hidden)), ("up", (depth, hidden)), ("down", (hidden, depth)))}}
+
+    def route(*, device="NVIDIA GH200 480GB", tokens=TOKENS, keep=True, limit=None, precision=None):
+        layer = GatedMLP(hidden_features=hidden, out_features=depth, dtype=jnp.bfloat16, swiglu_limit=limit)
+        with (jax.default_matmul_precision(precision), generation.assumed(generation.gpu_target(device)),
+              generation.routes() as routes,
+              recomputing((), retained=(Residual.GATED_PRODUCT,) if keep else ())):
+            jax.eval_shape(layer.apply, weights, shape((tokens, depth), jnp.bfloat16))
+        return [entry.kernel for entry in routes if entry.choice == "gated_mlp"]
+
+    assert route() == ["fused"]
+    assert route(tokens=TOKENS // 2) == ["apart"]
+    assert route(keep=False) == ["apart"]
+    assert route(device="NVIDIA H100 80GB HBM3") == ["apart"]
+    assert route(limit=7.0) == ["apart"]
+    assert route(precision="highest") == ["apart"]
+
+
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "sm100"))
 def test_wide_gated_mlp_selector_handoffs_and_remat_recompute(generation_name):
     """`GATED_MLP` selects `'wide'` when named via `dew.kernels.use(Kernels(gated_mlp='wide'))`, hands off
@@ -596,7 +644,7 @@ def test_wide_gated_mlp_selector_handoffs_and_remat_recompute(generation_name):
     def kernels(layer, **choose):
         params = jax.eval_shape(layer.init, jax.random.key(0), x)
         with (generation.assumed(generation_name),
-              dew.kernels.use(dew.kernels.Kernels(grouped_matmul="mosaic", **choose)),
+              dew.kernels.use(dew.kernels.Kernels(**choose)),
               generation.routes() as routes):
             jax.eval_shape(layer.apply, params, x)
         return [route.kernel for route in routes if route.choice == "gated_mlp"]
@@ -605,6 +653,7 @@ def test_wide_gated_mlp_selector_handoffs_and_remat_recompute(generation_name):
     biased = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, use_bias=True, dtype=jnp.bfloat16)
     unaligned = GatedMLP(hidden_features=48, out_features=FEATURES, dtype=jnp.bfloat16)
     assert kernels(plain, gated_mlp="wide") == ["wide"]
+    assert kernels(plain, gated_mlp="wide", grouped_matmul="xla") == ["apart"]
     assert kernels(biased, gated_mlp="wide") == ["apart"]
     assert kernels(unaligned, gated_mlp="wide") == ["apart"]
 
@@ -635,7 +684,6 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
     from jax.core import ShapedArray
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
-    from dew.nn.gated_mlp import wide_products
     from dew.nn.residuals import recomputing
 
     policy = REMAT_POLICIES["minimal"]
@@ -731,7 +779,7 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
     params = {"params": {f"{n}_proj": {"kernel": jax.ShapeDtypeStruct(s, jnp.bfloat16)}
                          for n, s in (("gate", (depth, hidden)), ("up", (depth, hidden)),
                                       ("down", (hidden, depth)))}}
-    with generation.chosen(gated_mlp="wide", grouped_matmul="mosaic"):
+    with generation.chosen(gated_mlp="wide"):
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
         eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))
@@ -766,7 +814,7 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.kernels.templates.gemm import tiling
     from dew.nn.mlp import GatedMLP
-    from dew.nn.residuals import recomputing
+    from dew.nn.residuals import Residual, recomputing
     from tools.timing_cases import DENSE, TOKENS
 
     hidden, depth = DENSE["qwen3.5-4b down"]
@@ -778,7 +826,7 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
 
     # Compile first so Mosaic dumps fresh PTX before in-process module caching.
     def retained_step(params, rows, dy):
-        with recomputing(()):
+        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
             val, pull = jax.vjp(layer.apply, params, rows)
             return val, pull(dy)
 
@@ -800,10 +848,12 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
     plain_down_tile = plain_dx_tile((TOKENS, depth), (hidden, depth))
     plain_gate_tile = plain_dx_tile((TOKENS, hidden), (depth, hidden))
 
-    for minimal in (False, True):
+    for rung in ("minimal", "ordinary", "retained"):
+        minimal = rung == "minimal"
         policy = REMAT_POLICIES["minimal"] if minimal else None
-        recomp = recomputed_inside(policy) if minimal else ()
-        retained = (*policy.save, *policy.offload) if minimal else ()
+        recomp = recomputed_inside(policy)
+        retained = (Residual.GATED_PRODUCT,) if rung == "retained" else (
+            (*policy.save, *policy.offload) if policy is not None else ())
 
         def forward(params, rows, _recomp=recomp, _ret=retained):
             with recomputing(_recomp, retained=_ret):
@@ -817,6 +867,19 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
 
         with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
             launches = kernel_launches(lowered_for(pullback, (params, x, x), "sm90"))
+        if rung == "retained":
+            # The paired producer exposes just the hidden rows to down. Only differentiation needs
+            # the gate and up rows, saved by the same launch rather than recomputed for their VJP.
+            paired_weights = (1, depth, hidden)
+            with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"):
+                eval_launches = kernel_launches(lowered_for(fn, (params, x), "sm90"))
+            for programs, arity in ((eval_launches, 1), (launches, 3)):
+                pair = [(call, times) for call, times in programs if call.kind == "mosaic_gpu"
+                        and call.operands.count(paired_weights) == 2 and (TOKENS, depth) in call.operands
+                        and any(shape == (TOKENS, hidden) for shape, _ in call.signature[1])]
+                assert sum(times for _, times in pair) == 1, pair
+                signature = pair[0][0].signature
+                assert signature[1] == (((TOKENS, hidden), "bf16"),) * arity, pair
         down_dx = [(c, times) for c, times in launches if c.kind == "mosaic_gpu"
                    and (1, hidden, depth) in c.operands and (TOKENS, depth) in c.operands
                    and c.signature is not None and any(s == (TOKENS, hidden) for s, _ in c.signature[1])]
@@ -927,8 +990,9 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         h_op, h_ba = h_case.call.bound[grouped_matmul.MOSAIC.name]
         assert gemm_route._tile_waves(p_case, p_ba, wide_tile)[0] == 1
         assert gemm_route._tile_waves(h_case, h_ba, narrow_tile)[0] == 2
+        h_bound = gemm_route._restricted(h_ba)  # its pins as the launch it emits reads them
         with tuning.pinned({(p_op, p_op.keyed(p_ba).autotuning_cache_key): wide_tile,
-                            (h_op, h_op.keyed(h_ba).autotuning_cache_key): narrow_tile}):
+                            (h_op, h_op.keyed(h_bound).autotuning_cache_key): narrow_tile}):
             assert not gemm_route._keeps_launch(
                 lhs_g, rhs_g, sizes_g, add_epilogue, (side_g,), (bf16,), (), options)
 

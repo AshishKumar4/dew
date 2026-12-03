@@ -19,6 +19,7 @@ the algebra pass's fusion on ("pass") or off ("nopass").
 `gated`: a model-width dense SwiGLU MLP with `GatedMLP` named `wide`, `fused` or `apart`. The arm
 must take that route (a handoff is not a comparison). Its forward (cell kind `forward`) or its output
 and gradients of the input and all three kernels (`train`) use one seeded draw per arm (row 1958).
+A cell's `retained` residual names match the decoder rung it represents (empty unless stated).
 
     {"builder": "tools/timing_cases.py:gated", "cells": [{"model": "qwen3.5-4b", "kind": "train"}],
      "arms": [{"name": "fused", "implementation": "fused"}, {"name": "apart", "implementation": "apart"}]}
@@ -166,9 +167,9 @@ def gated(cell: dict, implementation: str) -> tuple:
     if cell["kind"] == "train":
         arguments = (*arguments, jnp.asarray(rng.normal(size=x.shape), x.dtype))
     function = trained if cell["kind"] == "train" else layer.apply
-    choices = {} if implementation == "apart" else {"grouped_matmul": "mosaic"}
+    choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
     with (generation.chosen(gated_mlp=implementation, **choices), generation.routes() as routes,
-          recomputing(())):
+          recomputing((), retained=tuple(cell.get("retained", ())))):
         lowered = jax.jit(function).lower(*arguments)
     taken = {route.kernel for route in routes if route.choice == "gated_mlp"}
     if taken != {implementation}:

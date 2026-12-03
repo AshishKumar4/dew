@@ -758,9 +758,9 @@ class SplitWalk:
         last wave's stores after them (150 tiles over 148 multiprocessors drain two tiles). All stores
         also follow the first tile's products and share bandwidth with operand reads. Those two bounds
         overlap: reads may run before the first store (row 14189). One wave stores after its products
-        as one turn does, and a split's
-        partials and their sum pass after its walk."""
-        added = 2 * splits * self.passes + self.launch if splits > 1 else 0.0
+        as one turn does, and a split's partials and their sum pass after its walk, then its replay's
+        launch, idle but for a tile a run flagged (`mosaic_gpu._split_merged`)."""
+        added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waves = unit_cost.spread(self.output * splits, self.wave)
         if self.turns < 2 or waves < 2 or splits > 1:
             return (self.walk(splits) + self.stored + added) * self.step_seconds

@@ -30,7 +30,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, ClassVar
 
 import jax
@@ -38,7 +38,7 @@ import jax.numpy as jnp
 
 from dew.nn.kernels.templates import axes
 
-from . import generation, selection
+from . import generation, selection, tuning
 from .generation import INHERENT
 from .grouped_cells import (
     BEHIND,
@@ -58,12 +58,10 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch
 from .grouped_triton import Gmm, Tgmm, _gradient_sides, _product_sides
 from .templates import base, copies
 from .templates.gemm import tiling
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue
 from .templates.product import Product, eight
 
 if TYPE_CHECKING:
-    import tokamax
-
     from .templates import mosaic, resources
     from .templates.gemm import allocations, pricing
 
@@ -138,12 +136,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     `MosaicPackedGmm`); None: its family's (`mosaic.Family.depths`)."""
 
     def eligible(self, ba, target) -> bool:
+        return self._capable(ba, target) and self.derived(ba, target) is not None
+
+    def _capable(self, ba, target) -> bool:
         first, second = (value.dtype for name, value in ba.arguments.items()
                          if name in ('tokens', 'kernel', 'cotangent'))
-        return (first == second and self.tpu_budgeted(target) and bool(self._families(ba, target))
+        return (self.tiled_hooks(ba) and first == second and self.tpu_budgeted(target)
+                and bool(self._families(ba, target))
                 and self._hooks_lower(ba, first, target)
-                and (self.EXACT_SUMS or not ba.arguments.get('exact_sums'))
-                and self.derived(ba, target) is not None)
+                and (self.EXACT_SUMS or not ba.arguments.get('exact_sums')))
 
     def registers(self, ba, config: tiling.Tiles, target=None) -> int | None:
         return self._tail(ba, config, generation.gpu_target() if target is None else target)[0]
@@ -453,8 +454,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return None
         if (staged := self._staged(ba, tile, target)) != tile:
             # Its outputs staged as its epilogue reads them out (`_staged`), the tile taken so where it holds
-            # them (`candidate`'s `quantized.forms_refusal`: a transposed output a dense call's).
-            if not self.candidate(ba, staged, target):
+            # them (`candidate`'s `quantized.forms_refusal`: a transposed output a dense call's) and its
+            # hooks' geometry (`dense_hook_geometry`).
+            if not self._admits(ba, staged, target):
                 return None
             tile = staged
         with generation.as_target(target):
@@ -607,7 +609,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return None
 
     def _derived(self, ba, target, admits=None, *, programs: int | None = None,
-                 operands: Callable | None = None) -> tiling.Tiles | None:
+                 operands: Callable | None = None, candidate=None) -> tiling.Tiles | None:
         """The derivation's tile of `ba` on `target` (`derivation.derived`), each candidate also one `admits`
         takes where given (a swapped call's own rule, `MosaicGmm._left_fits`), on the call padded to whole
         tiles (`_aligned` given no tile): the tile a launch runs whether its depth and width are padded or
@@ -615,6 +617,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         the call's own swapped walk: `MosaicGmm._tile`), else `ba`'s (`_priced_operands`)."""
         from .templates.gemm import derivation, hooks
 
+        candidate = self._admits if candidate is None else candidate
         # A compile's refusals are the call's own (`report.refuse_launch` of its bound arguments), read so
         # beside the padded call's sizing and legality (row 12972: a gathered depth of 511, padded to 512).
         call, ba = ba, self._aligned(ba, target, config=None)
@@ -629,7 +632,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       dtype=ba.arguments['tokens'].dtype,
                                       multiprocessors=_multiprocessors(target), target=target,
                                       candidate=lambda tile: (
-                                          self.candidate(ba, formed(tile), target)
+                                          candidate(ba, formed(tile), target)
                                           and not self._refused(call, formed(tile), target)
                                           and (admits is None or admits(tile))),
                                       launch_of=lambda tile: self.launch_of(ba, formed(tile), target),
@@ -703,7 +706,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         ring of `config.stages` and registers the planner holds at its programs (`resources.plan`, as the
         derivation sizes them). A cluster's legality is each multiprocessor's: its staged bytes and
         registers are a tile's alone. A tile is judged as the call it runs (`_ran`)."""
-        return self._held(ba, config, target, self.candidate)
+        return self._held(ba, config, target, self._admits)
 
     def _held(self, ba, config: tiling.Tiles, target, candidate: Callable) -> bool:
         """`legal`'s judgment with `candidate` its candidate rule: the call as `config` runs it (`_ran`), a
@@ -711,6 +714,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates import resources
         from .templates.gemm import pricing
 
+        if not self.tiled_hooks(ba):
+            return False
         ran, tile = self._ran(ba, config, target)
         if not candidate(ran, tile, target):
             return False
@@ -787,6 +792,27 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (self.STAGED_ROWS and not self.K_MAJOR
                 and mosaic_gpu.rows_unstaged(dense=whole,
                                              prologue=ba.arguments['hooks'].prologue, tabled=tabled))
+
+    def _admits(self, ba, config, target):
+        return self.candidate(ba, config, target) and self.dense_hook_geometry(ba, config, target)
+
+    def dense_hook_geometry(self, ba, config, target):
+        from .templates.gemm import pricing, quantized
+        from .templates.gemm.hooks import read_out
+        from .templates.gemm.locality import dense_fits, dense_needs
+
+        hooks = ba.arguments['hooks']
+        if not dense_needs(hooks):
+            return True
+        family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
+        width = pricing.tile_columns(config, family)
+        stored = _stored_dtypes(ba)
+        read = read_out(family, (config.share, width), stored, quantized.forms_of(hooks.out_forms, stored),
+                        config.staging, hooks.after()).columns or family.chunk_columns(width)
+        role_rows = family.rewriting.role_rows if self._prologue_rewritten(ba, family) else config.share
+        before = (config.block_k, config.share) if self.STAGED_ROWS else (role_rows, config.block_k)
+        return dense_fits(hooks, before, (config.share, read))
+
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         """Whether `config` is a tile of the call on `target` apart from its resources: of the launch's
@@ -989,8 +1015,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without the register model."""
 
         from .templates.gemm.hooks import epilogue_scratch
+        from .templates.gemm.locality import effective_hooks
 
-        scratch = epilogue_scratch(ba.arguments['hooks'], family, config, _stored_dtypes(ba), target)
+        scratch = epilogue_scratch(effective_hooks(ba), family, config, _stored_dtypes(ba), target)
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
@@ -1045,6 +1072,7 @@ class MosaicGmm(_Mosaic):
     exact sums too: an FP8 product's running sum promoted into fp32 every step (`product.eight`)."""
 
     STORES_FORMS: ClassVar[bool] = True
+    HANDED_EPILOGUE: ClassVar[bool] = True
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'joined')
     EXACT_SUMS: ClassVar[bool] = True
@@ -2002,6 +2030,26 @@ class GroupedCase:
         """Whether its rows land where a table says (`gmm_call`'s `scatter`)."""
         return self.kind.scattered
 
+    def tiled_hooks(self, name: str) -> bool:
+        """Whether the launch of this name can run both complete hook programs on its grouped rows."""
+        bound = self.call.bound.get(name)
+        if bound is None:
+            return True
+        op, ba = bound
+        if not isinstance(op, _GroupedLaunch):
+            return True  # a launch no grouped template makes binds no hook of its own
+        if not op.tiled_hooks(ba):
+            return False
+        from .templates.gemm.locality import dense_needs
+        if self.kind.dense and dense_needs(ba.arguments['hooks']):
+            tile = op.pinned(ba)
+            if tile is None:
+                return self.call.eligible(name)
+            # A pin the hook's span refuses hands the call off; one refused for another reason is the
+            # pin's own refusal (`tuning.taken` raises it).
+            return op.legal(ba, tile, self.call.target) or op.dense_hook_geometry(ba, tile, self.call.target)
+        return True
+
     @property
     def cell(self) -> tuple[str | None, Kind]:
         """Its cell among `DECLARED`: its target's generation, whose receipts alone time it (one instruction
@@ -2041,6 +2089,9 @@ def _launch_kernel(name: str, *measured: _Need) -> selection.Kernel[GroupedCase]
     eligibility for the call (`Template.eligible`), then what the targets measured of it (`measured`, which
     a call naming it overrides)."""
     return selection.Kernel(name, (*SUPPORTS, _Need(
+        'locality', lambda case: case.tiled_hooks(name),
+        "the grouped hook needs rows or columns outside the launch fragment; run its whole program",
+        row='ledger 13734', kind='handoff'), _Need(
         'pair', lambda case: not case.paired or _mosaic_takes(name, case),
         lambda case: f"the {name} launches take no paired product on {case.call.target.generation}, whose "
                      "two products then run apart", row='ledger 2100', kind='handoff'), _Need(
@@ -2169,6 +2220,7 @@ alone (`DECLARED_ONLY`). Every implementation shares the template's signature, s
 own arguments, `_GMMS`' for a product, `_TGMMS`' for a kernel gradient."""
 
 
+@tuning.one_call
 def grouped_case(launches, arguments, options, *, product: Product, whole: bool) -> GroupedCase:
     """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`),
     its kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s
@@ -2307,37 +2359,29 @@ def _rows_of(launches, arguments) -> int:
     return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
 
 
-def _pinned_epilogue(implementation, arguments, options, pin):
-    """Transfer a validated original pin to just the issued key; ordinary launch validation and
-    tuning observers must still see the restricted binding and its actual config."""
-    from . import tuning
-
-    key = tuning._launch_key(implementation.keyed(implementation.bind(*arguments, **options)))
-    with tuning.pinned({key: pin}):
-        return implementation(*arguments, **options)
-
-
-def _output_launch(call, route, arguments, options):
+def _output_launch(call, route, arguments, options
+                   ) -> tuple[generation.Route, Callable | selection.Kernel[GroupedCase]]:
     """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
-    Use the chosen binding's prepared epilogue. All prologue arguments and route previews are intact."""
-    from .templates.gemm import grouped_epilogue
+    Use the chosen binding's prepared epilogue, restricted; the restricted launch reads its own exact pin
+    (none is matched on the unbound epilogue, row 15303). All prologue arguments and route previews are
+    intact."""
+    from .templates.gemm.locality import epilogue_restriction
 
     implementation, ba = call.bound[route.kernel]
-    pin = implementation.pinned(ba, exact=True)
-    if pin is not None:
-        implementation.taken(ba)
-    checked = grouped_epilogue.restriction(ba)
+    checked = epilogue_restriction(ba)
     if checked is None:
-        if pin is None and implementation.pinned(ba) is not None:
+        if implementation.pinned(ba) is not None:
             implementation.taken(ba)
         why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
                                 'ledger 13734', 'handoff')
         return dataclasses.replace(route, kernel='xla', refusal=why), XLA
     # Both emitters already store the epilogue of a zero accumulator past the groups.
-    hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
+    hooks = options['hooks']
+    if checked is not ba.arguments['hooks'].epilogue:
+        # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`).
+        hooks = dataclasses.replace(hooks, epilogue=checked, epilogue_broadcast=())
+    # The restricted launch reads its own exact pin, keyed by the program it emits (row 15303).
     options = {**options, 'hooks': hooks}
-    if pin is not None:
-        return route, functools.partial(_pinned_epilogue, implementation, arguments, options, pin)
     return route, functools.partial(implementation, *arguments, **options)
 
 
@@ -2354,7 +2398,8 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     case = grouped_case(launches, arguments, options, product=product, whole=whole)
     # A caller's route is taken as it found it unless it names a launch its operands' placement refuses
     # (`whole`; a preview of their shapes alone, row 13724): the call is then selected again as it lies.
-    if selected is None or (not whole and selected.kernel not in ('xla', APART.name)):
+    if selected is None or (not whole and selected.kernel not in ('xla', APART.name)) or (
+            selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
         selected = selection.decided(GROUPED, case)
     finish = None
     if visible_epilogue and selected.kernel in ('mosaic', 'triton'):
@@ -2364,9 +2409,14 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
         collected.append((case.call, route.kernel))
     if finish is not None:
         return finish
-    if route.kernel in ('xla', APART.name):
-        return None if route.kernel == 'xla' else APART
-    return functools.partial(case.call.implementation(route.kernel), *arguments, **options)
+    if route.kernel == APART.name:
+        return APART
+    if route.kernel == 'xla':
+        # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
+        untiled = any(name in case.call.bound and not case.tiled_hooks(name) for name in ('mosaic', 'triton'))
+        return XLA if untiled else None
+    implementation, bound = case.call.bound[route.kernel]
+    return functools.partial(implementation, *bound.args, **bound.kwargs)
 
 
 _WEIGHED: contextvars.ContextVar[list | None] = contextvars.ContextVar('weighed', default=None)
@@ -2384,66 +2434,6 @@ def weighed() -> Iterator[list[tuple[base.Call, str]]]:
         yield found
     finally:
         _WEIGHED.reset(token)
-
-
-def resident(hooked: Sequence[tuple[base.Call, str]],
-             unhooked: Callable[[], Sequence[tuple[base.Call, str]]]) -> bool:
-    """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
-    them, each the last call `weighed` collected, `unhooked`'s weighed only where `hooked`'s is a Mosaic
-    launch (kernel-templates §4: a neighbour joins the kernel where the kernel with it still holds its
-    residency and stays spill-free; KERNEL-TEMPLATES-13, row 9032): the programs a multiprocessor of the
-    tile it derives (`Template.derived`, its plan's: the residency `mosaic.Family.kernel` launches at, its
-    registers within the family's budget) at least those of the tile it derives for the product unhooked,
-    whatever launch that call selects. A hooked launch that derives no tile holds none; any other launch,
-    or no product unhooked, is not judged. On an A100 an epilogue reading four float32 arrays of the
-    product's shape derived 64 x 64 at one program a multiprocessor, where the product alone takes two
-    (FS-HOOKED-RES)."""
-    launched = _mosaic_launch(hooked)
-    if launched is None:
-        return True
-    kernel, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
-    if config is None:
-        return False
-    bare = unhooked()
-    if not bare:
-        return True
-    plain_template, plain_ba = bare[-1][0].bound[kernel]
-    plain = plain_template.derived(plain_ba, target)
-    return plain is None or config.programs >= plain.programs
-
-
-def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
-    """The special functions' forms the last launch `weighed` collected compiles its hooks' in, where it is a
-    Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any other launch, or
-    none (one MUFU an element, `emission.operation_work`)."""
-    from .templates.gemm import pricing
-
-    launched = _mosaic_launch(hooked)
-    if launched is None:
-        return None
-    _, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
-    if config is None:
-        return None
-    return hook_forms(pricing.family_of(config, ba.arguments['tokens'].dtype, target))
-
-
-def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]
-                   ) -> tuple[str, _Mosaic, tokamax.BoundArguments] | None:
-    """The last launch `weighed` collected where it is a Mosaic template's (`_Mosaic`): its kernel's name, its
-    template and its call's bindings; None for any other launch, or none."""
-    if not hooked:
-        return None
-    call, kernel = hooked[-1]
-    if kernel not in call.bound:
-        return None
-    template, ba = call.bound[kernel]
-    if not isinstance(template, _Mosaic):
-        return None
-    return kernel, template, ba
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),
