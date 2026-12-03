@@ -152,7 +152,7 @@ def _wide_backend():
 
 
 def _packed_pull(unclamped_swiglu: bool) -> bool:
-    return unclamped_swiglu and device_generation() == "sm80" and RECOMPUTED.get() == ()
+    return unclamped_swiglu and RECOMPUTED.get() == () and gpu_target().architecture.family == "mma.sync"
 
 
 def _recomputes_gate_up() -> bool:
