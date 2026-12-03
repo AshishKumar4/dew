@@ -1281,7 +1281,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
               anchors: tuple | None = None, interpret: bool, certified: tuple | None = None, kept=None,
               relay=None, codes: _Codes | None = None, value_width: int,
               first_at: Callable | None = None, decided: after_walk.Decided | None = None,
-              past_walks: Callable | None = None, segmented: bool = False):
+              past_walks: Callable | None = None, segmented: bool = False, walking=None,
+              reach: tuple | None = None):
     """A consumer's query block (batch row, head and key head `place`): its walk of the key tiles it reads
     through the family's streams (`algebra.plain_step` a step) from the hooks' initial state, the score hook
     on each tile, passing the `streamed` range its partner alone reads; its output under the output hook,
@@ -1293,13 +1294,17 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
     (`_trained_forward`). `certified`: the plain walk stores its state after each key tile
     (`certified_walk`). `kept`: it writes its rows `kept` alone (`_kept_rows`). `relay`: its weights reach the
     values' product through its own tile (`relays`). `codes`: each step converts its slots' codes (`_Codes`).
-    `decided`: its verdict reads its walk's bound too (`_bound_unit`)."""
+    `decided`: its verdict reads its walk's bound too (`_bound_unit`). `walking`: a persistent tile's walk
+    (`persistent.PersistentWalk`, `attention_mosaic_launch._persisted`) of the key tiles `reach`, its pair's,
+    which it walks whole, its own masked past its reach."""
     row, head, _ = place
     family, tiles = program.family, program.tiles
     if relay is not None:
         # Its weights reach the values' product through its own tile (`relays`).
         family = family.relaying(relay)
     lo, hi, whole, whole_run = program.reach_segmented(first, spans, row)
+    if reach is not None:
+        lo, hi = reach
     tile = program.tile_of(first, spans, row)
     q = _query_of(program, spec, q_view, q_smem, q_loaded, hooks, hooked, place, first, interpret=interpret)
     # The weighted values' running sums live in the family's accumulator (`Family.walk`), from the initial
@@ -1364,9 +1369,15 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
             if not training:
                 run = whole_run if (segmented and not program.ahead and certified is None) else None
                 ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
+
+                def segment(step, lo, hi):
+                    return program.segmented(step, run, lo, hi)
+
+                if walking is not None:
+                    return inference(_persisted_walk(family, walking, lo, hi, products=program.products,
+                                                     ahead=ahead, segment=segment))
                 return inference(_walk_of(family, streams, lo, hi, counted, interpret=interpret,
-                                          products=program.products, ahead=ahead,
-                                          segment=lambda step, lo, hi: program.segmented(step, run, lo, hi)))
+                                          products=program.products, ahead=ahead, segment=segment))
             assert anchors is not None
             known = algebra.Argmax(family.rows_of(anchors[0].at[state_rows]),
                                    family.rows_of(anchors[1].at[state_rows]))
@@ -1377,8 +1388,9 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
 
         # The slots its partner reads around its own, the two turns a step would have taken
         # (`Family.walk_own`), `turns` past the rings' first.
-        state, trained = family.walk_own(streams, views, (lo, hi), streamed, consumer, walked,
-                                         between=lambda: (turn(), turn()), counted=turns)
+        state, trained = (walked(streams, lo, hi, 0) if walking is not None else
+                          family.walk_own(streams, views, (lo, hi), streamed, consumer, walked,
+                                          between=lambda: (turn(), turn()), counted=turns))
         # A bounding walk's second result its bound (`inference`), a training walk's its anchor's terms.
         bound, trained = (None, trained) if unit is None else (trained, None)
         if merged:
@@ -1722,6 +1734,29 @@ def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool
         return walked() if ahead is None else family.ahead_scoped(ahead, walked)
 
     return walk
+
+def _persisted_walk(family: mosaic.Family, walking, lo, hi, *, products: Sequence[mosaic.Product],
+                    ahead: tuple[int, int] | None, segment: Callable) -> Callable:
+    """`_walk_of`'s walk of key tiles `lo` to `hi` on a persistent tile (`walking`, a
+    `persistent.PersistentWalk`): its segments counted from the tile's first step, each step given its key
+    tile (`lo` past its index)."""
+    def walk(step, start, shapes, initial=None, drain=None):
+        segments = tuple((functools.partial(_from, part, lo), first - lo, last - lo)
+                         for part, first, last in segment(step, lo, hi))
+
+        def walked():
+            return walking(segments, start, shapes, initial=initial, products=products,
+                           deferred=("values",) if drain else (), drain=drain)
+
+        return walked() if ahead is None else family.ahead_scoped(ahead, walked)
+
+    return walk
+
+
+def _from(step: Callable, lo, index, *args, **kwargs):
+    """`step` at key tile `lo + index` (`_persisted_walk`'s)."""
+    return step(lo + index, *args, **kwargs)
+
 
 def _started(program: _Program, spec: algebra.Forward, hooked: _Hooked, rows: tuple, value_width: int, *,
              training: bool) -> tuple[algebra.Partial, bool]:
