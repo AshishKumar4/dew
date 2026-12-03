@@ -818,13 +818,11 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1))))
         return accumulated(product, rows, columns, group_sizes, preferred_element_type=wide).astype(out_dtype)
 
-    def portable(lhs, rhs, group_sizes, prologue_arrays, tables):
-        return _portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=False)
+    portable = functools.partial(_portable, direct_bf16=False)
     from .templates.gemm import batched
 
-    scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm_t(
-        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
+        lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
         lambda lf, rf, s, pa, px, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, px,
                                                     out_dtype=out_dtype, precision=precision,
                                                     interpret_on_cpu=interpret_on_cpu),
