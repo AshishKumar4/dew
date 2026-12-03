@@ -105,10 +105,7 @@ def _observation(value: object) -> Observation:
     reward = value.get("reward")
     if not isinstance(context, list) or not isinstance(status, str) or not isinstance(detail, str):
         raise ValueError("sandbox observation needs context ids, a status name and string detail")
-    try:
-        state = EpisodeStatus[status.upper()]
-    except KeyError:
-        raise ValueError(f"unknown sandbox observation status {status!r}") from None
+    state = EpisodeStatus[status.upper()]
     compacted, request = value.get("compacted", False), value.get("request")
     if not isinstance(compacted, bool) or not (request is None or isinstance(request, Mapping)):
         raise ValueError("sandbox observation's compacted is a boolean and its request an object or null")

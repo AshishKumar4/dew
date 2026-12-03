@@ -148,6 +148,14 @@ def test_the_documents_port_cases_are_as_exact_as_mamba_ssm(case):
     _port_holds_check_1(case)
 
 
+def seeded_case(name: str, stored: dict | None = None) -> tuple[tuple[int, ...], int, jnp.dtype, bool]:
+    """The seeded recording's `name` case: `(shape, chunk, dtype, documents)` as recorded in `SEEDED`
+    (`tools/mamba_ssd_reference.py`), shared across the port, template and compile-only regressions."""
+    loaded = recording(SEEDED) if stored is None else stored
+    return (tuple(int(dim) for dim in loaded[f"{name}.shape"]), int(loaded[f"{name}.chunk"]),
+            jnp.dtype(str(loaded[f"{name}.dtype"])), bool(loaded[f"{name}.documents"]))
+
+
 def _port_holds_check_1(case):
     """The port case's check 1 (`test_the_port_is_as_exact_as_mamba_ssm`)."""
     stored = recording(SEEDED)
@@ -156,13 +164,12 @@ def _port_holds_check_1(case):
         raise ValueError(f"{SEEDED} records {precision!r} for its matmuls, not 'ieee'; "
                          "regenerate it with IEEE matmuls")
     seeds = declared_seeds(SEEDED)[case]
-    chunk, dtype = int(stored[f"{case}.chunk"]), jnp.dtype(str(stored[f"{case}.dtype"]))
+    shape, chunk, dtype, documents = seeded_case(case, stored)
     if dtype == jnp.float32 and not INTERPRETED:
         # mamba_ssm recorded at IEEE products, which the interpreted port's exact ones meet; natively the port
         # takes mamba_ssm's own default, one TF32 (`fla_gdn._dot`), about 600 times an IEEE product's
         # error at these cases (row 10860, M-JS-164-gh200), a bar the port does not claim.
         pytest.skip("an fp32 case holds the port to mamba_ssm's IEEE products, an interpreted run's bar")
-    shape, documents = tuple(stored[f"{case}.shape"]), bool(stored[f"{case}.documents"])
     # The truth is Dew's float64 path, which the recorder held to mamba_ssm's float64 oracle at every seed.
     draw, reference, truth = indexed_recording(
         stored, case, seeds, inputs_of=lambda seed: mamba_ssd_draw(seed, shape, dtype, documents),
@@ -224,8 +231,7 @@ def the_template_is_as_exact_as_mamba_ssm():
     stored = recording(SEEDED)
     stored.pop(PRECISION, None)
     seeds = declared_seeds(SEEDED)[case]
-    chunk, dtype = int(stored[f"{case}.chunk"]), jnp.dtype(str(stored[f"{case}.dtype"]))
-    shape, documents = tuple(stored[f"{case}.shape"]), bool(stored[f"{case}.documents"])
+    shape, chunk, dtype, documents = seeded_case(case, stored)
     draw, reference, truth = indexed_recording(
         stored, case, seeds, inputs_of=lambda seed: mamba_ssd_draw(seed, shape, dtype, documents),
         truth_fn=jax.jit(lambda inputs: mamba_ssd_xla(inputs, chunk)))
@@ -244,8 +250,8 @@ def the_template_is_as_exact_as_mamba_ssm():
 
 def receipt_shape(name: str) -> tuple[tuple[int, ...], int]:
     """An SSD receipt's shape (tools/benchmark_recurrence.py's `SHAPES[name]`, the one statement of a
-    receipt's geometry, which tests/test_recurrence_cells.py's routes read too) as `mamba_ssd_draw` takes
-    it, `(rows, tokens, heads, head width, groups, state width)`, and its chunk."""
+    receipt's geometry) as `mamba_ssd_draw` takes it, `(rows, tokens, heads, head width, groups, state
+    width)`, and its chunk."""
     shape = load("benchmark_recurrence").SHAPES[name]
     return ((shape.batch, shape.length, shape.value_heads, shape.value_width, shape.key_heads,
              shape.key_width), shape.chunk)
