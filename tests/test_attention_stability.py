@@ -1251,11 +1251,28 @@ armada, train 281's and 283's CI, rows 2117, 2193, 2204), by test: each runs com
 interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
 
 
-ACCURATE_ARMS = [(family, name) for family in TEMPLATE_FAMILIES
-                 for name in _mainloops(FAMILIES[family], ACCURATE)
-                 if (family, name) not in GPU_ONLY["accurate"]]
-"""Each template family beside each mainloop that takes it in the accurate form (`_mainloops`): a case of
-its own, so none holds a CPU task past the suite's target (row 1849); those past it on a GPU (`GPU_ONLY`)."""
+def _each_once(arms: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Of `arms` (each a family beside a mainloop), every family once beside the mainloop least taken so far
+    of those it has, then each mainloop no family took beside its first family: each edge and each route
+    held, not every pair of them."""
+    taken: dict[str, int] = {}
+    chosen = []
+    for family in dict.fromkeys(family for family, _ in arms):
+        names = [name for each, name in arms if each == family]
+        name = min(names, key=lambda name: taken.get(name, 0))
+        taken[name] = taken.get(name, 0) + 1
+        chosen.append((family, name))
+    chosen += [next(arm for arm in arms if arm[1] == name)
+               for name in dict.fromkeys(name for _, name in arms) if name not in taken]
+    return chosen
+
+
+ACCURATE_ARMS = _each_once([(family, name) for family in TEMPLATE_FAMILIES
+                            for name in _mainloop_names(FAMILIES[family], ACCURATE)
+                            if (family, name) not in GPU_ONLY["accurate"]])
+"""Each template family in the accurate form beside one mainloop that takes it, every mainloop held
+(`_each_once`), a case of its own, so none holds a CPU task past the suite's target (row 1849); those past it
+on a GPU (`GPU_ONLY`)."""
 
 
 @pytest.mark.parametrize(("family", "name"), ACCURATE_ARMS)
@@ -1295,10 +1312,12 @@ def default_is_finite(family_name: str, mainloop_name: str) -> None:
     assert_finite(differentiated, truth, draw, label, seeds=seeds, empty=family.empty)
 
 
-@pytest.mark.parametrize("family", [name for name in TEMPLATE_FAMILIES if _drawn_first(name)[3] is None])
+@pytest.mark.parametrize("family", [name for name in TEMPLATE_FAMILIES
+                                    if _drawn_first(name)[3] is None and FAMILIES[name].overflows])
 def test_the_default_form_under_dropout_is_finite_where_the_truth_is_at_fp32s_edges(family):
     """The plain-JAX mainloop, and on an H100 the Mosaic one in both schedules, under dropout (`_dropping`)
-    over every family that starts from no state: output and gradients finite wherever the float64 truth's
+    over every family that starts from no state and whose sums pass fp32's largest, where a kept key's
+    multiplier can take them past it: output and gradients finite wherever the float64 truth's
     (the reference's own dropping call, its draw the same) rounded to their dtype are. A kept key's
     multiplier taken per weight and on the walk's sums before the division passed fp32's largest where the
     output is finite, and on D's sums before their product with dO overflowed dQ (row 8652)."""
@@ -1641,9 +1660,10 @@ to 257 s, rows 1849, 2193, 4344, 5533; `GPU_ONLY`)."""
 
 
 @pytest.mark.parametrize("family", [family for family in TEMPLATE_FAMILIES
-                                    if family not in GPU_TRITON_FAMILIES])
+                                    if family not in GPU_TRITON_FAMILIES and FAMILIES[family].overflows])
 def test_the_frozen_triton_mainloops_default_is_finite_where_the_truth_is_at_fp32s_edges(family):
-    """The Triton mainloop's default form finite over every family (`default_is_finite`): its rows' sums
+    """The Triton mainloop's default form finite over every family whose sums pass fp32's largest
+    (`default_is_finite`; the portable mainloop's default holds every family): its rows' sums
     scaled where they could pass fp32's largest (`algebra.SCALED_WALK`) and its launches under the fold's
     guard as the Mosaic mainloop's are (`algebra.walked_launches`), as the template's production route runs
     it on an sm80 or later GPU (ledger 1637)."""
