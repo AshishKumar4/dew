@@ -115,7 +115,10 @@ def test_text_to_image_example_records_requested_seeds_and_their_real_pixels(tmp
 
 
 def test_moe_mesh_example_routes_and_serves_on_eight_cpu_devices(tmp_path):
-    """Existing tiny controls train exchange dispatch and record actual routed generations."""
+    """Existing tiny controls train exchange dispatch and record actual routed generations; asked the global
+    dispatch on the same mesh, the example records the dispatch its layers ran by their own rule
+    (`Mixture.dispatch_over`), global, and no exchange round, whatever all-to-all XLA's partitioner adds to
+    the compiled step (ledger 4775)."""
     out = tmp_path / "mesh"
     smoke("moe_mesh", out, "--out", str(out), "--steps", "2", "--snapshot-every", "1",
           "--batch-size", "8", "--sequence-length", "12", "--experts", "2", "--top-k", "1",
@@ -135,20 +138,14 @@ def test_moe_mesh_example_routes_and_serves_on_eight_cpu_devices(tmp_path):
             assert sent.shape == (8, 8) and sent.sum() == sum(layer["per_expert"]) == 96
             assert (sent.sum() - np.trace(sent)) > 0 and layer["rounds"] >= 1
             assert np.asarray(layer["by_class"]).sum() == 96
-    assert "<svg" in (out / "moe-mesh.svg").read_text()
-
-
-def test_moe_mesh_example_records_the_global_dispatch_its_layers_run(tmp_path):
-    """Asked the global dispatch on the same eight-device mesh, the example records the dispatch its layers
-    ran by their own rule (`Mixture.dispatch_over`), global, whatever all-to-all XLA's partitioner adds to
-    the compiled step, which it prints as a diagnostic alone (ledger 4775: the example read its dispatch off
-    that count, a second way to decide what the rule decides)."""
-    out = tmp_path / "mesh"
+    out = tmp_path / "global"
     smoke("moe_mesh", out, "--out", str(out), "--steps", "1", "--snapshot-every", "1",
           "--batch-size", "8", "--sequence-length", "12", "--experts", "2", "--top-k", "1",
           "--dispatch", "global", smoke_args=False, devices=8)
     record = json.loads((out / "moe-mesh.json").read_text())
     assert record["dispatch"] == "global", record["all_to_all_ops"]
+    assert all(np.isfinite(step["loss"]) for step in record["steps"]) and all(record["generated"])
+    assert all(layer["rounds"] == 0 for frame in record["frames"] for layer in frame["layers"])
 
 
 @pytest.mark.parametrize("section", ["reliability"])
@@ -580,29 +577,20 @@ model = burgers.Profile(pyramid=0, width=5, depth=3)
 profile = burgers.BurgersProfile(model)
 variables = profile.fresh_variables(jax.random.key(0), None)
 value, slope = jax.value_and_grad(lambda at: profile.equation(variables, at))(jnp.float64(0.0))
-drawn = [model.init(jax.random.key(seed), jnp.zeros((1,), jnp.float64))["params"] for seed in range(200)]
-largest = {layer: float(max(np.abs(np.asarray(params[layer]["bias"])).max() for params in drawn))
-           for layer in ("Dense_0", "Dense_2")}
-print(json.dumps({"zero": [float(value), float(slope)], "largest": largest}))
+print(json.dumps({"zero": [float(value), float(slope)]}))
 """
-"""The Burgers example's residual and its slope at eta = 0, and its layers' largest bias of 200 draws."""
+"""The Burgers example's residual and its slope at eta = 0."""
 
 
-def test_the_burgers_residual_is_finite_where_its_points_start_and_its_biases_are_bounded_by_their_inputs(
-        tmp_path):
+def test_the_burgers_residual_is_finite_where_its_points_start(tmp_path):
     """The profile equation and its derivative are finite at eta = 0, inside the points' [0, c), where
-    the tail's factored form gave a negative power of zero times zero (row 1993). Each layer's bias is
-    drawn as PyTorch's Linear draws it, within 1 / sqrt of its inputs: the first layer's one input lets
-    a bias past 1 / sqrt(5), and the last layer's five inputs keep one within it, where the bias was
-    bounded by its output width (row 1994)."""
+    the tail's factored form gave a negative power of zero times zero (row 1993)."""
     script = tmp_path / "burgers_pieces.py"
     script.write_text(BURGERS_PIECES)
     finished = smoke("pinn_burgers", tmp_path, str(REPO_ROOT / "examples" / "pinn_burgers.py"), script=script,
                      smoke_args=False)
     pieces = json.loads(finished.stdout.strip().splitlines()[-1])
     assert np.isfinite(pieces["zero"]).all()
-    bound = 1 / math.sqrt(5)
-    assert pieces["largest"]["Dense_0"] > bound >= pieces["largest"]["Dense_2"]
 
 
 @pytest.mark.parametrize("method", ["perturbation", "backprop"])

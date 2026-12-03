@@ -362,13 +362,12 @@ def test_each_phases_step_of_the_decision_run_is_a_fixed_count_runs_step_and_cou
 
 
 def test_a_phased_runs_later_phases_are_named_from_the_first_batch_its_loop_read(tmp_path):
-    """A run's later phases are named (`later_phases`) from the batch its loop hands its first step, its
-    work counted and its rows marked as the loop reads it (`marked`, `Trainer._counted_batch`), counted no
-    more: the second phase, whose loop runs another pass count, is another program. Counted again, its
-    telemetry columns were refused as reserved before a Qwen3.5-4B run's first step on a GH200."""
+    """A run's later phases are named (`later_phases`) apart from the step of the batch its first step reads,
+    keyed as the loop keys it, its work counted and its rows marked once (`phase_key`): the second phase,
+    whose loop runs another pass count, is another program. Counted twice, its telemetry columns were
+    refused as reserved before a Qwen3.5-4B run's first step on a GH200."""
     from dew.data.dataset import DataPartition
-    from dew.training.ahead import first_step_batch, later_phases
-    from dew.training.distributed import marked
+    from dew.training.ahead import first_step_batch, later_phases, phase_key
 
     stated = run(tmp_path, STEPS, phased(tmp_path))
     prepared = dataclasses.replace(stated, trainer=dataclasses.replace(stated.trainer,
@@ -377,7 +376,8 @@ def test_a_phased_runs_later_phases_are_named_from_the_first_batch_its_loop_read
     config, loader, steps = readied[0], readied[1], readied[4]
     trainer = config.built(prepared.objective, config.trainer.mesh, prepared.rollout)
     first = first_step_batch(trainer, loader, steps, loader.examples if steps is None else None)
-    assert later_phases(trainer, marked(DataPartition(), trainer._counted_batch)(first)) == (1,)
+    key = phase_key(trainer, DataPartition(), first)[0]
+    assert [phase for phase, _, _ in later_phases(trainer, loader, DataPartition(), 0, key)] == [1]
 
 
 def test_a_phased_runs_later_phase_compiles_ahead_as_the_run_lowers_it_at_its_boundary(tmp_path):

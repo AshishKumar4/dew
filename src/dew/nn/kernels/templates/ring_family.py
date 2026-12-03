@@ -26,6 +26,7 @@ from dew.nn.kernels.templates.mosaic import (
     kernel,
     stepped,
     stepping,
+    sure_commits,
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
@@ -397,7 +398,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         streams = self._tile_streams(rings, counter, walked, scheduled.views, wg)
 
         def walk(step, start, shapes, *, initial=None, **given):
-            # A step's products and the streams it reads ahead (`walk`'s), as the issuing body states them.
+            # A step's products, the streams it reads ahead and those it defers (`walk`'s), as the issuing
+            # body states them.
             segments = persistent.at_counter(persistent.segmented(step, steps, walked), counter)
             return self.walk(streams, segments, start, shapes, interpret, in_flight=in_flight,
                              initial=initial, unrolled=unrolled, **given)
@@ -419,19 +421,22 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[Product] = (), reads_ahead: tuple[str, ...] = ()
-                ) -> tuple[C, tuple[jax.Array, ...]]:
+                unrolled: bool = False, products: Sequence[Product] = (), reads_ahead: tuple[str, ...] = (),
+                deferred: Sequence[str] = (), drain: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
         """`mosaic.Family.walk`, its steps reading `reads_ahead`'s streams a step early beside its declared
         products' (`Slots.following`, `Slots.own`): a consumer rewriting its rows of the next step's slot in
         shared memory while this step's products run (its own writes published by `plgpu.commit_smem`, the
         warpgroup's), so its products read the stage as a plain product's (warpgroup MMA's SS form)."""
         return self._walked(streams, segments, start, shapes, interpret, first=first, in_flight=in_flight,
-                            initial=initial, unrolled=unrolled, products=products, reads_ahead=reads_ahead)
+                            initial=initial, unrolled=unrolled, products=products, reads_ahead=reads_ahead,
+                            deferred=deferred, drain=drain)
 
     def _walked[C](self, streams: dict[str, Ring], segments, start: C, shapes: tuple, interpret: bool, *,
                    first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                   freed: Callable | None = None, unrolled: bool = False, products: Sequence[Product] = (),
-                   reads_ahead: tuple[str, ...] = ()) -> tuple[C, tuple[jax.Array, ...]]:
+                   freed: Callable | None = None, unrolled: bool = False,
+                   products: Sequence[Product] = (), reads_ahead: tuple[str, ...] = (),
+                   deferred: Sequence[str] = (), drain: Callable | None = None
+                   ) -> tuple[C, tuple[jax.Array, ...]]:
         """`walk`, `freed(counter)` run after each step's slots are given back (step `counter`'s). Each
         segment walks its steps a step a trip or, `unrolled`, a rotation of the rings (`stepping`). A step
         issuing a product ahead (`Product.ahead`) holds the next step's slot of its stream beside its own,
@@ -439,31 +444,57 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         it stands in its range (`Slots.first`, `more`): its own slots read where it is the first, the next's
         where more follow, each under its guard, which a count of its emission reads by the step's place
         (`emission`'s place guards). Each step marked (`stepped`). A walk of no rings (one whose every
-        operand is a once stream, `Walk.once`) turns one slot deep."""
+        operand is a once stream, `Walk.once`) turns one slot deep.
+
+        A walk `deferred` some streams issues each step's product of them at the next step's start, from
+        that step's slot of the stream before (`Slots.previous`), so it runs under the next step's work that
+        reads no accumulator it writes (FlashAttention 3's PV under the next logits' softmax: ptxas
+        serializes every wgmma where an instruction reads an accumulator one in flight writes, C7514, as an
+        ahead step's softmax of its own logits did beside the next's issued into them). The stream's slot
+        of a step is given back by the next step, once its products are done; after the walk's last segment
+        `drain(slots, carry, accumulators) -> (carry, accumulators)` issues the last step's (its `slots` the
+        step after the last's, `previous` the last's), its products awaited and its slots given back, under
+        no guard: a walk deferred takes at least one step, its segments contiguous."""
         segments = stepped(segments)
         ahead = tuple(dict.fromkeys((*ahead_streams(products), *reads_ahead)))
         stages = min((ring.stages for ring in streams.values()), default=1)
         if not 0 <= in_flight < stages:
             raise ValueError(f"a walk keeps fewer steps' products in flight than its rings' {stages} slots, "
                              f"none or some, not {in_flight}")
-        if ahead and (in_flight or stages < 2):
+        if ahead and stages < 2:
             raise ValueError(f"a walk reading {ahead} a step ahead holds two steps' slots of rings of "
-                             f"{stages}, and keeps no product in flight past its step ({in_flight})")
+                             f"{stages}")
+        if reads_ahead and in_flight:
+            raise ValueError(f"a walk rewriting {reads_ahead} a step ahead keeps no step's products in flight "
+                             f"past it, not {in_flight}")
+        if deferred and (in_flight or ahead or freed is not None or drain is None or not segments):
+            raise ValueError(f"a walk deferring {tuple(deferred)} keeps no other product in flight nor reads "
+                             "ahead, its rings refilled by a producer, and drains its last step")
+        walked_from = segments[0][1] if segments else 0
+        # A step's products in flight past it counted by the groups every run of it commits (`sure_commits`)
+        # where it issues one ahead under its guard (`Slots.more`, `Issuer.scored`): a count of the next
+        # step's logits, which the last step issues none of, left the step before's products in flight as
+        # its slots were given back. FlashAttention 3's PV running on under the next step's logits and
+        # softmax (`warpgroup_wait<1>`), its values' slot given back a step later.
+        counted = sure_commits if ahead else commits
+
         def given(turn: Turn, *, release: bool = False) -> None:
-            # `turn`'s slots given back (`release`: here, a step its products ran past), then `freed`.
+            # `turn`'s slots given back (`release`: here, a step its products ran past, but the streams it
+            # read ahead, given back by the step), then `freed`.
             if release:
-                released(streams, turn)
+                released(streams, turn, ahead)
             if freed is not None:
                 freed(turn.counter)
 
         def turned(step, lo, hi, index, turn: Turn, carry, accumulators, *, before: int = 0):
-            slots = Slots(streams, turn, ahead, more=index + 1 < hi, first=index == lo)
-            groups = commits()
+            slots = Slots(streams, turn, ahead, more=index + 1 < hi, first=index == lo,
+                          deferred=tuple(deferred), preceded=index > walked_from)
+            groups = counted()
             carry, accumulators = step(index, slots, carry, accumulators)
             # The step's product groups (its completion tokens): a step `in_flight` back is done once no
             # more than this step's groups times `in_flight` are pending, however many products a step
             # issues (a walk's steps are one function each, their groups alike).
-            groups = commits() - groups
+            groups = counted() - groups
             if not in_flight:
                 # The step's products done before its slots are given back.
                 self.settled()
@@ -492,10 +523,25 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
             return drain
 
+        def drained_deferred(hi, drain: Callable):
+            def finish(carry, accumulators):
+                # The step after the last's slots: `previous` the last step's, awaited by it.
+                turn = Turn.of(hi - first, stages)
+                slots = Slots(streams, turn, (), first=False, deferred=tuple(deferred), preceded=True)
+                carry, accumulators = drain(slots, carry, accumulators)
+                self.settled()
+                for name in deferred:
+                    streams[name].release(turn.back(1, stages))
+                return carry, accumulators
+            return finish
+
         loops: list[Loop] = []
-        for step, lo, hi in segments:
+        for at, (step, lo, hi) in enumerate(segments):
             run = stepping(functools.partial(turned, step, lo, hi), lo, hi, first, stages, unrolled=unrolled)
-            loops += [*run[:-1], run[-1]._replace(then=drained(lo, hi) if in_flight else None)]
+            last = run[-1]._replace(then=drained(lo, hi) if in_flight else None)
+            if drain is not None and at == len(segments) - 1:
+                last = last._replace(finish=drained_deferred(hi, drain))
+            loops += [*run[:-1], last]
         return self.accumulated(tuple(loops), start, shapes, interpret, initial)
 
     def passed(self, streams, lo, hi, *, first: jax.Array | int = 0, between=None) -> None:
