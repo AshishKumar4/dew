@@ -251,7 +251,7 @@ class _Tiled:
     slot: mgpu_ir.Value
     swizzle: int
     layout: mgpu_fragments.TiledLayout
-    strides: tuple[int, int]
+    strides: tuple[int, ...]
     base: mgpu_ir.Value
     gep: mgpu_ir.Type
     width: int
