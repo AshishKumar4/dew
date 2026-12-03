@@ -51,6 +51,7 @@ from jax.custom_derivatives import zero_from_primal
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
+from dew.nn import programs
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.formats import (
@@ -1672,8 +1673,9 @@ def _spread_along_rows(sides: tuple, axes_of: tuple, acc: jax.Array, broadcast: 
 
 def _broadcast_alone(epilogue, accs: tuple, sides: tuple, axes_of: tuple) -> tuple[bool, ...]:
     """For each of the epilogue's sides, whether the epilogue's program (traced at `accs` and `sides`) reads
-    a floating side rank-equal to the accumulator with `None` at the rows' axis only through its conversions
-    and broadcasts of its singleton rows to the accumulator's: a bias the epilogue adds, whose values the
+    a floating side rank-equal to the accumulator with `None` at the rows' axis only through its conversions,
+    broadcasts of its singleton rows to the accumulator's and entrywise operations broadcasting it so: a bias
+    the epilogue adds, whose values the
     program reads the same spread to every row (`_spread_along_rows`). A nested program's or any other read
     of it is not proven so (a reduction over the side reads its one row once)."""
     rows = accs[0].shape[0]
@@ -1694,7 +1696,11 @@ def _broadcast_alone(epilogue, accs: tuple, sides: tuple, axes_of: tuple) -> tup
             if eq.primitive is jax.lax.convert_element_type_p:
                 if not broadcast_only(eq.outvars[0]):
                     return False
-            elif eq.primitive is not jax.lax.broadcast_in_dim_p or eq.params['shape'][0] != rows:
+            elif eq.primitive is jax.lax.broadcast_in_dim_p:
+                if eq.params['shape'][0] != rows:
+                    return False
+            # An entrywise operation broadcasting it implicitly against the accumulator's rows (`acc + b`).
+            elif not (programs.entrywise(eq.primitive) and eq.outvars[0].aval.shape[:1] == (rows,)):
                 return False
         return bool(uses)
 
