@@ -782,6 +782,46 @@ def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutla
     assert not any(tuple(var.aval.shape) in {(256,), (1, 256)} for eqn in calls for var in eqn.invars)
 
 
+def test_a_bfloat16_biased_layers_columns_take_their_own_product_beside_its_epilogue():
+    """A bfloat16 Dense whose bfloat16 bias its whole call adds in the template launch's epilogue (flax's
+    order, rounding twice) reads its columns apart (`column_product`) by their own product and their bias's
+    columns as its call adds them: its whole call's columns, bit for bit (small integer operands, every sum
+    exact). Only a bias its launch rounds once with its product keeps the whole call."""
+    from dew.nn.dense import column_product
+
+    rng = np.random.default_rng(15219)
+    layer = Dense(192, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    params = {"params": {"kernel": jnp.asarray(rng.integers(-3, 4, size=(128, 192)), jnp.bfloat16),
+                         "bias": jnp.asarray(rng.integers(-8, 9, size=(192,)) / 4, jnp.bfloat16)}}
+    rows = jnp.asarray(rng.integers(-3, 4, size=(64, 128)), jnp.bfloat16)
+    spans = ((5, 70), (130, 161))
+    with _routed("mosaic"):
+        apart = layer.apply(params, rows, method=lambda module, rows: column_product(module, rows, spans))
+        whole = np.asarray(layer.apply(params, rows), np.float32)
+    assert apart is not None
+    np.testing.assert_array_equal(np.asarray(apart, np.float32),
+                                  np.concatenate([whole[:, start:end] for start, end in spans], axis=-1))
+
+
+def test_a_once_rounded_layers_bias_direction_alone_meets_no_held_infinity():
+    """A bfloat16 Dense whose fp32 bias its launch rounds once with its product, its kernel holding an
+    infinity: its tangent along its bias alone, its kernel and rows held, is that direction rounded, 1
+    everywhere, on the template (`_routed('mosaic')`) as on XLA's program, never a held kernel's zero
+    direction times its infinity."""
+    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+    kernel = np.zeros((128, 128), np.float32)
+    kernel[0, 0] = np.inf
+    rows = jnp.ones((64, 128), jnp.bfloat16)
+
+    def output(bias):
+        return layer.apply({"params": {"kernel": jnp.asarray(kernel), "bias": bias}}, rows)
+
+    for route in ("mosaic", "xla"):
+        with _routed(route):
+            _, tangent = jax.jvp(output, (jnp.zeros(128, jnp.float32),), (jnp.ones(128, jnp.float32),))
+        assert np.all(np.asarray(tangent, np.float32) == 1.0), (route, tangent)
+
+
 BIAS_EPILOGUE_SEEDS = 8
 """Check 1's declared seeds of a bfloat16 bias added in the template's epilogue."""
 
