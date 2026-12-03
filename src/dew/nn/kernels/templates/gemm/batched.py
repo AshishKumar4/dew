@@ -115,9 +115,11 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
 
 
 def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
-                 prologue_axes: tuple, epilogue_axes: tuple, interpret_on_cpu: bool = False) -> Callable:
+                 prologue_axes: tuple, epilogue_axes: tuple, interpret_on_cpu: bool = False,
+                 hooked: bool = False) -> Callable:
     """Wrap `_gemm`'s dispatched call with `custom_vmap` so dense `vmap` folds into one dense or grouped
-    GEMM launch (row 6104)."""
+    GEMM launch (row 6104); a call with a user's hook (`hooked`) is never folded, its hook called at its own
+    signature alone (`_unfolded_vmap`)."""
     @jax.custom_batching.custom_vmap
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                    joined, beside, chained):
@@ -133,8 +135,12 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
             plain_out = dispatch_fn(*args)
             return plain_out, jax.tree.map(lambda _: False, plain_out)
         lhs_b, rhs_b, sizes_b, pro_b, epi_b, *_ = in_batched
+        # A user's hook is never called at a folded shape (row 15226: a hook branching on its accumulator's
+        # rows read the batch's folded rows): a hooked call is unfolded, each element's hook at the call's own
+        # signature, as JAX maps a function.
         can_fold = (dense and not sizes_b and paired is None and first is None and gather is None
-                    and scatter is None and joined is None and not beside and not chained)
+                    and scatter is None and joined is None and not beside and not chained
+                    and not hooked)
         if can_fold:
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             folded_pro = _fold_sides(prologue_arrays, prologue_axes, pro_b, axis_size, rows_each)
@@ -163,9 +169,10 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
 
 
 def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Callable, *, dense: bool,
-                   prologue_axes: tuple, interpret_on_cpu: bool = False) -> Callable:
+                   prologue_axes: tuple, interpret_on_cpu: bool = False, hooked: bool = False) -> Callable:
     """Wrap `_gemm_t`'s dispatched call with `custom_vmap` so vmapped dense kernel gradients fold into one
-    grouped `gemm_t` launch (row 6104)."""
+    grouped `gemm_t` launch (row 6104); a call with a user's prologue (`hooked`) is never folded
+    (`batched_gemm`'s rule)."""
     @jax.custom_batching.custom_vmap
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, tables):
         return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, tables)
@@ -176,7 +183,7 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
         if not any(jax.tree.leaves(in_batched)):
             return dispatch_fn(*args), False
         lhs_b, rhs_b, sizes_b, pro_b, _ = in_batched
-        if dense and not sizes_b and all(table is None for table in tables):
+        if dense and not sizes_b and all(table is None for table in tables) and not hooked:
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             folded_pro = _fold_sides(prologue_arrays, prologue_axes, pro_b, axis_size, rows_each)
             if folded_pro is not None:

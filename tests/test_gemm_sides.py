@@ -399,3 +399,37 @@ def test_a_hook_with_a_custom_derivative_differentiates_in_reverse_mode():
 
     (got,) = jax.vjp(hooked, bias)[1](jnp.ones((2, 4), jnp.float32))
     np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), 4.0, np.float32))
+
+
+@jax.custom_jvp
+def _tripled(acc):
+    return 3 * acc
+
+
+@_tripled.defjvp
+def _tripled_jvp(primals, tangents):
+    (acc,), (d_acc,) = primals, tangents
+    return 3 * acc, 3 * d_acc
+
+
+def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_both_paths():
+    """An epilogue applying a function of its own derivative (`jax.custom_jvp`) to its accumulator and adding
+    a side apart: every gradient, the rows', the matrix's (through the accumulator's path) and the side's
+    (through its own), JAX's of the plain program exactly over small integers (row 15227)."""
+    draw = np.random.default_rng(43)
+    x = jnp.asarray(draw.integers(-3, 4, (64, 32)), jnp.float32)
+    w = jnp.asarray(draw.integers(-3, 4, (32, 16)), jnp.float32)
+    bias = jnp.asarray(draw.integers(-3, 4, (1, 16)), jnp.float32)
+    dy = jnp.asarray(draw.integers(-3, 4, (64, 16)), jnp.float32)
+
+    def hooked(x, w, bias):
+        epilogue = Hook(lambda acc, b: _tripled(acc) + b, (Side(bias, (None, 'columns')),))
+        return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32)
+
+    def plain(x, w, bias):
+        return 3 * (x @ w) + bias
+
+    got = jax.vjp(hooked, x, w, bias)[1](dy)
+    want = jax.vjp(plain, x, w, bias)[1](dy)
+    for each, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(expected))
