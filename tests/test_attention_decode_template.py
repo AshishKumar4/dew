@@ -1577,9 +1577,11 @@ def _query_gated(o, q_p):
     return o * jax.nn.sigmoid(q_p[:, :1])
 
 
+FUSED_OUTPUT_HOOKS = [*((kind, "split") for kind in ("stateless", "head", "query", "output")), ("output", "single")]
+
+
 @INTERPRETS
-@pytest.mark.parametrize(("kind", "mode"),
-                         [*((kind, "split") for kind in ("stateless", "head", "query", "output")), ("output", "single")])
+@pytest.mark.parametrize(("kind", "mode"), FUSED_OUTPUT_HOOKS)
 def test_a_decode_step_fuses_output_hooks_single_slice_and_split_interpreted(kind, mode):
     """Row 5385: `attention_decode.attend` admits and fuses an output hook (`stateless`, `Kind.HEAD`,
     `Kind.QUERY`, and `Kind.OUTPUT` bf16 gate) on both single-slice (`at.slices == 1`, fused in
