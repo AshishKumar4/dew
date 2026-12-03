@@ -305,9 +305,8 @@ class RowNorm:
         normalized = wide * rms_statistics(wide, self.epsilon)[1]
         if weight is None:
             return normalized.astype(self.dtype)
-        weight = weight.astype(wide.dtype)
-        if self.scale_offset:
-            weight = 1.0 + weight
+        # The offset added in the weight's own dtype, as the call's arithmetic adds it.
+        weight = (1.0 + weight if self.scale_offset else weight).astype(wide.dtype)
         if self.scale_after_cast:
             normalized = normalized.astype(self.dtype).astype(wide.dtype)
         return (normalized * weight).astype(self.dtype)
