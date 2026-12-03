@@ -162,7 +162,7 @@ class Timing(NamedTuple):
 
 
 PARITY = 1.05
-"""The measured ratio to a reference, to two places, within which a route is at parity with it (owner,
+"""The measured ratio to a reference within which a route is at parity with it, unrounded (owner,
 2026-12-02, bible §6: "5% plus or minus is okay and not a reason to hold off something"), its peak memory
 measured beside it (a scoreboard's temporaries): only a loss past it keeps a route off. A cell a receipt
 timed with no memory beside it (the 4B's, a TPU v5e's) keeps the strict rule until one is measured."""
@@ -191,10 +191,10 @@ class Scoreboard(NamedTuple):
 
     def at_parity(self, made: Made, projection: str) -> bool:
         """Whether the template at `projection` making `made` is at parity with XLA's dot: its median over
-        XLA's, to two places, within `PARITY`, or its rounds overlapping XLA's (none past every one of XLA's),
-        and its program's temporaries (its workspace among them) no more than XLA's, both measured."""
+        XLA's within `PARITY`, or its rounds overlapping XLA's (none past every one of XLA's), and its
+        program's temporaries (its workspace among them) no more than XLA's, both measured."""
         template, reference, (held, theirs) = self.times[made][projection]
-        near = round(template[1] / reference[1], 2) <= PARITY
+        near = template[1] <= PARITY * reference[1]
         return (near or template[0] <= reference[2]) and held <= theirs
 
     def winner(self, made: Made) -> str:
