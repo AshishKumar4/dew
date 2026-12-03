@@ -53,6 +53,7 @@ from diffusers_reference_helpers import (
     returned,
     saved_pipeline,
     seeded,
+    written,
 )
 from reference_releases import RELEASES
 
@@ -173,10 +174,7 @@ def transformer(destination: str) -> None:
               "cases": {name: {"config": {**BASE, **case.config}, "size": list(case.size),
                                "length": case.length, "times": list(case.times)}
                         for name, case in CASES.items()}}
-    np.savez_compressed(root / "wan_transformer.npz", allow_pickle=False, **arrays)
-    (root / "wan_transformer.json").write_text(json.dumps(record, indent=1) + "\n")
-    size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
-    print(f"{root}: {size / 1e6:.2f} MB, {len(CASES)} cases")
+    written(root, "wan_transformer", arrays, record, len(CASES))
 
 
 PIPELINE = {**BASE, "text_dim": 16}

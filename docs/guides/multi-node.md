@@ -160,7 +160,6 @@ Devices inside one node talk over NVLink or the TPU interconnect, and nodes talk
 
 Hybrid sharding keeps fsdp inside a node and replicates across nodes, so only one gradient all-reduce per step crosses the network. `MeshSpec(replicas=N)` asks for it. For two nodes of eight GPUs:
 
-<!-- not run: needs a pool of two hosts with eight GPUs each -->
 ```python
 import jax
 from dew import Trainer

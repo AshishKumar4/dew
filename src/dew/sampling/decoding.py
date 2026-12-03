@@ -505,7 +505,10 @@ class PromptRepetitionPenalty(_Numerical):
 
 
 def _scaled(logits: jax.Array, penalty: float) -> jax.Array:
-    return jnp.where(logits < 0, logits * penalty, logits / penalty)
+    # The division the reference takes, rounded once: XLA folds a division by a constant into a product with
+    # its rounded reciprocal (JAX 0.12.1's XLA:CPU, / (1/1.5) as x 1.5), so the divisor is held as a value.
+    divisor = lax.optimization_barrier(jnp.asarray(penalty, logits.dtype))
+    return jnp.where(logits < 0, logits * penalty, logits / divisor)
 
 
 @struct.dataclass

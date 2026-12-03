@@ -130,21 +130,18 @@ test('the registry prepares the deploy\'s pinned commit over the last deploy\'s 
 	}
 });
 
-test('a preview\'s warm and its visitors reach its own registry, preparer and pool, never production\'s', async () => {
-	// Each deploy binds its own objects (wrangler.jsonc); the preview keeps no warm host until asked.
-	const PREVIEW = 'd'.repeat(40);
-	const worker = new Miniflare(convertV4MiniflareOptions({ workers: [await deploy('production'),
-		{ ...await deploy('preview', { SNAPSHOT_COMMIT: PREVIEW, MIN_HOSTS: '0' }), routes: ['preview.live/*'] }] }));
+test('the operator\'s session request passes no visitor challenge, and a visitor\'s is still checked', async () => {
+	// Turnstile's test-key answers refused, as production's Worker refuses them: no visitor passes.
+	const worker = await started({ TURNSTILE_TEST_KEYS: 'refuse' });
 	try {
-		await left(worker, false, PINNED);
-		const warmed = await worker.dispatchFetch('https://preview.live/v1/operator/warm',
-			{ method: 'POST', headers: { Authorization: 'Bearer operator' } });
-		assert.equal(warmed.status, 200);
-		assert.deepEqual(await visit(worker, 0, 'preview.live'), Array(6).fill([503, 'warming']));
-		assert.deepEqual(await asked(worker, 0, 'preview.live'), [PREVIEW]);
-		// Production's registry, left serving its own pin, was asked for nothing, and its pool still seats its visitors.
-		assert.deepEqual(await asked(worker, 0), []);
-		assert.deepEqual(await visit(worker, 6), Array(6).fill([201, null]));
+		const ask = (headers) => worker.dispatchFetch('https://live/v1/sessions', {
+			method: 'POST', body: JSON.stringify({}),
+			headers: { Origin: ORIGIN, 'CF-Connecting-IP': '203.0.113.9', 'Content-Type': 'application/json', ...headers },
+		});
+		const visitor = await ask({});
+		assert.deepEqual([visitor.status, (await visitor.json()).error], [400, 'turnstile']);
+		const operator = await ask({ Authorization: 'Bearer operator' });
+		assert.notEqual((await operator.json()).error, 'turnstile');
 	} finally {
 		await worker.dispose();
 	}

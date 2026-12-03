@@ -20,7 +20,6 @@ import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 
@@ -69,7 +68,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.cost import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
-from dew.nn.programs import branches, called, equations, flattened, is_inlined_call, live, on_tile
+from dew.nn.programs import branches, called, equations, is_inlined_call, live, on_tile
 
 
 def few_rows(family: mosaic.Family, rows: int | None) -> bool:
@@ -281,12 +280,11 @@ def staged_after(after: Callable | None, stages, index, store: Callable) -> None
 
 
 def query_swizzle(family: mosaic.Family) -> int | None:
-    """The swizzle a forward stages its query block at, the left operand of its logits' product: the
-    narrowest where its family loads operands into registers (`Family.operands_in_registers`), 8-row tiles
-    32 bytes wide, so a load of the block's fragments one instruction deep (16 of a 16-bit row) is a whole
-    tile and its 8 rows' 16-byte reads take every bank once, where a plain block's 256-byte rows take one
-    bank group 8 times; layout inference's otherwise (`swizzling.staged`). The query is written once a
-    tile."""
+    """The swizzle a forward stages its query block at, the left operand of its logits' product: the narrowest
+    where its family loads operands into registers (`Family.operands_in_registers`), 8-row tiles 32 bytes
+    wide, so a load of the block's fragments one instruction deep (16 of a 16-bit row) is a whole tile and its
+    8 rows' 16-byte reads take every bank once, where a plain block's 256-byte rows take one bank group 8
+    times; layout inference's otherwise (`swizzling.staged`). The query is written once a tile."""
     return swizzling.NARROWEST_SWIZZLE_BYTES if family.operands_in_registers else None
 
 
@@ -303,12 +301,11 @@ class Tiles:
     two warpgroups take turns on the tensor cores, one's softmax under the other's products) and the
     instruction family whose bundle runs it (`family`, `bundle`). A fold's call rewalks a row past its reach
     in the natural form at its own key tile and consumers (`relaunch_k`, `relaunch_consumers`; the config's
-    where None, `relaunch`), which divide the config's so its padded blocks hold, and the value columns each
-    of its launches walks (`relaunch_columns`, a launch a block of them; all of them where None), on another
-    family and query block where it names them (`relaunch_family`, `relaunch_q`: a family whose program
-    takes no masked rewalk in place, `Issuer.rewalks`, rewalks on the device's register family);
-    `natural_form` marks the natural form's tiles, whose register model differs (`MosaicForward.registers`),
-    and `columns` the value columns a launch at them walks."""
+    where None, `relaunch`), its launches' value columns (`relaunch_columns`, all where None), on a family
+    and query block it names (`relaunch_family`, `relaunch_q`: where its program takes no masked rewalk in
+    place, `Issuer.rewalks`); `natural_form` marks the natural form's tiles (`MosaicForward.registers`), and
+    `columns` the value columns a launch at them walks; `persistent`, a program a multiprocessor walking its
+    query tiles in turn (`attention_mosaic_launch._persisted`)."""
 
     block_q: int
     block_k: int
@@ -326,25 +323,45 @@ class Tiles:
     natural_form: bool = False
     columns: int | None = None
     narrow: bool = False
-    """Whether the streams its products read transposed stage at the narrowest swizzle
-    (`transposed_swizzles`), where its family reads operands from registers: a load one instruction's depth
-    of them (`Family.rhs_fragment_depth`), not a wide swizzle tile's, a wide stage's bandwidth traded for
-    registers (ET-CENSUS80: a 64 x 192 forward's keys at the widest 162 of its 291 registers)."""
+    """Whether its transposed streams stage at the narrowest swizzle (`transposed_swizzles`), its family
+    loading register operands an instruction's depth at a time (ET-CENSUS80: a 64 x 192 forward's keys at the
+    widest held 162 of its 291 registers)."""
+    shared: tuple[int, int] | None = None
+    """A rewalk's parent's query and key multiples (`relaunch`), the operands both walks read padded once."""
+    ahead: bool | None = None
+    """Its logits issued a step ahead (`logits_ahead`): where they can by default, never where False."""
+    turns: bool | None = None
+    """Its consumers' turns (`Family.turn`): where it issues none ahead by default, else as pinned."""
+    persistent: bool | None = None
 
     def __post_init__(self):
         if self.stages < 2:
             raise ValueError(f"{self}: two stages or more")
 
+    def main_walk(self) -> "Tiles":
+        """The same main walk with no rewalk requested."""
+        return dataclasses.replace(self, relaunch_k=None, relaunch_q=None, relaunch_consumers=None,
+                                   relaunch_family=None, relaunch_columns=None)
+
+    @property
+    def query_multiple(self) -> int:
+        """Query rows of whole consumer groups of both walks (and of the parent's, `shared`)."""
+        rewalk = (self.relaunch_q or self.block_q) * (self.relaunch_consumers or self.consumers)
+        return math.lcm(self.block_q * self.consumers, rewalk, *(self.shared or (1,))[:1])
+
+    @property
+    def key_multiple(self) -> int:
+        """Key rows of whole key tiles of both walks (and of the parent's, `shared`)."""
+        return math.lcm(self.block_k, self.relaunch_k or self.block_k, *(self.shared or (1, 1))[1:])
+
     @property
     def relaunch(self) -> "Tiles":
-        """The natural form's rewalk's tiles (`algebra.walked_launches`)."""
-        return dataclasses.replace(self, block_q=self.relaunch_q or self.block_q,
-                                   block_k=self.relaunch_k or self.block_k,
-                                   consumers=self.relaunch_consumers or self.consumers,
-                                   family=self.relaunch_family or self.family, relaunch_k=None,
-                                   relaunch_consumers=None, relaunch_columns=None, relaunch_family=None,
-                                   relaunch_q=None, natural_form=True, mode=None,
-                                   columns=self.relaunch_columns)
+        """The natural form's rewalk's tiles (`algebra.walked_launches`), its schedule its own."""
+        return dataclasses.replace(
+            self.main_walk(), block_q=self.relaunch_q or self.block_q, natural_form=True, mode=None,
+            consumers=self.relaunch_consumers or self.consumers, family=self.relaunch_family or self.family,
+            block_k=self.relaunch_k or self.block_k, columns=self.relaunch_columns, ahead=None, turns=None,
+            persistent=None, shared=(self.query_multiple, self.key_multiple))
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -376,10 +393,9 @@ class BackwardTiles:
     each forms the logits of its share of the keys and holds its share of the head's columns of dK, dV and
     dQ, where a consumer's own keys' whole dK and dV sums pass its registers (width 256's)."""
     narrow: bool = False
-    """Whether the streams its products read transposed stage at the narrowest swizzle
-    (`transposed_swizzles`), where its family reads operands from registers: a load one instruction's depth
-    of them (`Family.rhs_fragment_depth`), not a wide swizzle tile's, a wide stage's bandwidth traded for
-    registers (ET-CENSUS80: a 64 x 192 forward's keys at the widest 162 of its 291 registers)."""
+    """Whether its transposed streams stage at the narrowest swizzle (`transposed_swizzles`), its family
+    loading register operands an instruction's depth at a time (ET-CENSUS80: a 64 x 192 forward's keys at the
+    widest held 162 of its 291 registers)."""
     dkv_blocks: tuple[int, int] | None = None
     """The dK/dV launch's own query tile and key block where they are not the config's (`dkv`): a walk whose
     products a role issues (`placed.Tcgen05Walked`) holds a block of its issuer's rows, the dK/dV launch's
@@ -451,11 +467,10 @@ class _Issuing(NamedTuple):
 
 def issued_into(family: mosaic.Family, acc, parts, rhs, interpret: bool, *,
                 shape: tuple[int, int] | None = None):
-    """`acc`, or a fresh fp32 accumulator of `shape` where None, with each of `parts`' products with `rhs`,
-    a tile in shared memory, issued into it in place (`operands.Issuer`'s carried accumulator), each part's
-    left operand in registers and formed as it is taken (`algebra.formed_parts`); an fp16 part's
-    (`product.Scaled`) its own accumulator, restored by its row's power of two (`algebra.restored`) and
-    added in."""
+    """`acc`, or a fresh fp32 accumulator of `shape` where None, with each of `parts`' products with `rhs`, a
+    tile in shared memory, issued into it in place (`operands.Issuer`'s carried accumulator), each part's left
+    operand in registers and formed as it is taken (`algebra.formed_parts`); an fp16 part's (`product.Scaled`)
+    its own accumulator, restored by its row's power of two (`algebra.restored`) and added in."""
     issuer = operands.Issuer(_Issuing(family, interpret), {"part": 1}, restored=algebra.restored)
     right = operands.Parts((rhs,), rhs.dtype)
     products = (("part", part, right) for part in parts)
@@ -474,18 +489,10 @@ def issued_pairs(family: mosaic.Family, acc, pairs: Iterable, interpret: bool, *
     return issuer.summed(products, shape) if acc is None else issuer.summed(products, into=acc)
 
 
-def _block(config: Tiles | BackwardTiles) -> int:
-    """The block a launch at `config` pads a call's queries and keys to: whole programs of query blocks and
-    key tiles (a forward's), or of query blocks and key blocks (a backward's dQ and dK/dV programs), its
-    keys whole blocks of the dK/dV launch's programs too (`dkv_holders`: a layout and consumers of its own,
-    padded to the dQ launch's, its last keys had no program to write them) and its queries whole of its
-    query tiles (`BackwardTiles.dkv_blocks`)."""
-    if isinstance(config, BackwardTiles):
-        keys = math.lcm(config.consumers * config.block_k, dkv_holders(config) * config.dkv.block_k,
-                        config.dkv.block_q)
-    else:
-        keys = config.block_k
-    return math.lcm(config.consumers * config.block_q, keys)
+def _block(config: BackwardTiles) -> int:
+    """The common multiple of the dQ and dK/dV programs' tiles for their shared backward inputs."""
+    return math.lcm(config.consumers * config.block_q, config.consumers * config.block_k,
+                    dkv_holders(config) * config.dkv.block_k, config.dkv.block_q)
 
 
 def split_queries(family: mosaic.Family) -> bool:
@@ -522,21 +529,21 @@ def padding_for(family: mosaic.Family) -> Callable:
 
 
 def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int, int]:
-    """A call's queries and keys as a launch at `config` pads them (`padded_call`, `_block`)."""
-    block = _block(config)
-    return axes.whole(max(queries, 1), block), axes.whole(max(keys, 1), block)
+    """The physical query and key rows the forward or shared backward operands hold."""
+    rows, columns = ((config.query_multiple, config.key_multiple) if isinstance(config, Tiles)
+                     else (_block(config),) * 2)
+    return axes.whole(max(queries, 1), rows), axes.whole(max(keys, 1), columns)
 
 
 def launch_scope(family: mosaic.Family, allocations: tuple, reducing_warpgroups: int, *, reduces: bool = True,
                  products: tuple | None = None, over_rings: bool = False,
                  values: tuple[dict, tuple] | None = None) -> resources.Scope:
-    """A launch's `allocations` (`(scoped, streams)`, `Family.scoped`'s, and those it scopes after its
-    walks where it has them, `after_walks`) by lifetime (`Family.lifetimes`), its issuer's product scratch
-    where its `products` take one (`Family.product_held`, its tensor memory's addresses
-    `Issuer.product_addresses`), its issuer's scratch values where `values` are given
-    (`Issuer.value_scratch`: TPU VMEM live tiles, row 10965), with the algebra's reductions' scratch where it
-    `reduces` (a launch reducing its scores, weights or cotangents across warps) and its
-    `reducing_warpgroups`' scratch (`resources.Scope`)."""
+    """A launch's `allocations` (`(scoped, streams)`, `Family.scoped`'s, and those it scopes after its walks
+    where it has them, `after_walks`) by lifetime (`Family.lifetimes`), its issuer's product scratch where its
+    `products` take one (`Family.product_held`, its tensor memory's addresses `Issuer.product_addresses`), its
+    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles, row 10965),
+    with the algebra's reductions' scratch where it `reduces` (a launch reducing its scores, weights or
+    cotangents across warps) and its `reducing_warpgroups`' scratch (`resources.Scope`)."""
     scoped, streams, *after = allocations
     after_walks = tuple(after[0]) if after else ()
     scratch = () if values is None else family.value_scratch(*values)
@@ -773,6 +780,14 @@ def _off_tile(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> bool:
     return False
 
 
+def _prologue_tile(param: Side, rows: int, width: int) -> tuple[int, ...]:
+    """A query prologue parameter's shape as a consumer's prologue reads it (`attention_mosaic_forward.
+    _prologued`): a head's scalar, a row's entries at their own columns (`Kind.OUTPUT`), else the tile's."""
+    if param.axes == Kind.HEAD:
+        return ()
+    return (rows, param.value.shape[-1]) if param.axes == Kind.OUTPUT else (rows, width)
+
+
 def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
                  differentiated: bool = False, query: tuple | None = None,
                  output: jax_core.Jaxpr | None = None) -> list[jax_core.Jaxpr]:
@@ -785,7 +800,7 @@ def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
         rows, width, dtype = query
         traced.append(jax.make_jaxpr(hooks.query.fn)(
             jax.ShapeDtypeStruct((rows, width), dtype), jax.ShapeDtypeStruct((rows, 1), jnp.int32),
-            *(jax.ShapeDtypeStruct(() if param.axes == Kind.HEAD else (rows, width), param.value.dtype)
+            *(jax.ShapeDtypeStruct(_prologue_tile(param, rows, width), param.value.dtype)
               for param in hooks.query.sides)).jaxpr)
     # A keyed launch's hook is its fingerprint (`tuning.program`), whose lowering its live call established.
     if callable(hooks.score.fn):
@@ -828,8 +843,7 @@ def _score_jaxprs(score_mod, params: tuple, tile: tuple[int, int], *,
 
 TILE_SIDES = (32, 64, 128, 192, 256)
 """The sides a program's score tile may take, at every shape of which a hook's legality traces it
-(`transposable`): a consumer's share of a slot's queries (32 of a 64-row slot, `split_queries`) among
-them."""
+(`transposable`): a consumer's share of a slot's queries (32 of a 64-row slot, `split_queries`) among them."""
 
 
 def score_places(hooks: Hooks | None) -> tuple[bool, bool]:
@@ -961,12 +975,11 @@ def _varies(function: Callable, *arguments: jax.ShapeDtypeStruct) -> bool:
 
 
 def transposable(hooks: Hooks) -> bool:
-    """Whether the score hook and its pullback run on a tile held keys first (`[bk, bq]`, the dK/dV
-    program's) as written for the reference's `[bq, bk]` (`layout.transposed`): traced, never run, at every
-    tile shape a program takes (`TILE_SIDES`), which no operation it has no rule for refuses
-    (`layout.Untransposable`), and at each one entry at a time in the logits and its floating parameters
-    (`_entrywise`), as the slopes the backward multiplies its cotangents by assume
-    (`attention_gradient.scored`)."""
+    """Whether the score hook and its pullback run on a tile held keys first (`[bk, bq]`, the dK/dV program's)
+    as written for the reference's `[bq, bk]` (`layout.transposed`): traced, never run, at every tile shape a
+    program takes (`TILE_SIDES`), which no operation it has no rule for refuses (`layout.Untransposable`), and
+    at each one entry at a time in the logits and its floating parameters (`_entrywise`), as the slopes the
+    backward multiplies its cotangents by assume (`attention_gradient.scored`)."""
     if not callable(hooks.score.fn):
         return True
     params = param_types(hooks.score.sides)
@@ -1615,16 +1628,18 @@ class _Program[T: (Tiles, BackwardTiles)]:
     """Where a forward's values are its keys' leading columns (`MosaicForward.in_key`), the first of the key
     columns its value tile views in the key slot; None where it streams its values."""
     training: bool = False
-    """Whether this launch is a training/backward walk where padding query rows must never see unmasked
-    interior tiles."""
+    """Whether this launch is a training/backward walk, its padding rows seeing no unmasked interior tile."""
+    deferred: bool = False
+    """Whether its walk defers each step's weighted values to the next step (`attention_mosaic_deferred`)."""
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
-    its kernel is (`attention_mosaic_forward._launched`), which its epilogue reads."""
+    its kernel is (`attention_mosaic_launch._launched`), which its epilogue reads."""
+    place: tuple | None = None  # a persistent launch's tile's batch row, head and query tile
 
     @property
     def ahead(self) -> bool:
-        """Whether it issues a product a step ahead of its read: the logits, where it issues each key
-        tile's a step before its softmax reads them (`attention_mosaic_forward.logits_ahead`, row 5368)."""
+        """Whether it issues its logits a step before its softmax reads them, on a family keeping its products
+        in tensor memory (`attention_mosaic_forward.logits_ahead`, row 5368)."""
         return bool(mosaic.ahead_streams(self.products))
 
     def parted(self, tile, rows: int):
@@ -1659,8 +1674,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
         index's complement (`count - 1 - index`, the same tile), which ptxas forms again where it is used:
         subtracted, a B200's forward at width 256 held it and spilled 8 bytes, complemented none (row
         5466)."""
-        if count == 1:
-            return jnp.int32(0)
+        if self.place is not None or count == 1:
+            return self.place[2] if self.place is not None else jnp.int32(0)
         index = self.family.program_index("q_tiles", fresh=fresh)
         if self.splits > 1:
             index = lax.div(index, self.splits)
@@ -2166,14 +2181,20 @@ class BlockPlan(NamedTuple):
 
         return held
 
-    def epilogue_chunk(self, family: mosaic.Family, value_width: int, dtype, *,
+    def epilogue_chunk(self, family: mosaic.Family, value_width: int, dtype, *, rows: int,
                        training: bool = False, masked: bool = False, kept: bool | None = None) -> int:
-        if (training or masked or not family.budgets_registers or (self.output_hook and not self.pointwise)
-                or (family.places_on_role if kept is None else kept) or value_width <= 128):
+        placed = family.places_on_role if kept is None else kept
+        if (training or masked or placed or finishes_whole(family, rows, value_width)
+                or not family.budgets_registers or (self.output_hook and not self.pointwise)):
             return 0
         ed = dtype if self.out_dtype is None else self.out_dtype
         swizzle = output_stage_swizzle(family, value_width, ed) or stores.STAGED_BYTES
         return stores.staged_columns(value_width, (ed,), swizzle=swizzle)
+
+
+def finishes_whole(family: mosaic.Family, rows: int, value_width: int) -> bool:
+    """Whether an epilogue finishes its sums whole: each tile within 64 registers a thread (row 5272)."""
+    return value_width <= 128 if scopes_products(family) else rows * value_width <= 64 * 128
 
 
 def output_stage_swizzle(family: mosaic.Family, value_width: int, out_dtype) -> int | None:
@@ -2191,13 +2212,11 @@ def forward_block_plan(total_v: int, columns: int | None, out_dtype, *, has_outp
                        training: bool, output: tuple | None = None, rows: int | None = None,
                        program: jax_core.Jaxpr | None = None) -> BlockPlan:
     """A forward's one plan of its output hook and value columns, which its pricing, allocation and emission
-    all read (row 9542): the hook's placement decided first, split out of an inference launch of a block of
-    the value columns to run on the joined columns in XLA, else held in the kernel; the block's `out_dtype`;
-    and an in-kernel hook's program, `output` `(hook, kinds, dtypes)`, traced at its launch's tile, `rows`
-    by its value columns, alone, which decides whether it is pointwise. A split hook's
-    program is never traced at a block's columns, where a hook of the whole width fails (train 1375's F5);
-    a launch holding no program of its hook (`output` None) finishes whole. `program` the hook's program
-    as its launch traced it once at that tile (`output_program`), read where given."""
+    all read (row 9542): the hook split out of an inference launch of a block of the value columns to run
+    on the joined columns in XLA, else held in the kernel; the block's `out_dtype`; and an in-kernel hook's
+    program, `output` `(hook, kinds, dtypes)`, traced at its launch's tile (`rows` by its value columns)
+    alone, deciding whether it is pointwise, never at a block's columns (train 1375's F5), or `program` as
+    its launch traced it (`output_program`). A launch holding no program of its hook finishes whole."""
     split = not training and has_output_mod and value_columns(total_v, columns) < total_v
     held = has_output_mod and not split
     plan = BlockPlan(split, jnp.float32 if split else out_dtype, held)
@@ -2221,58 +2240,26 @@ def tile_values(values, tile):
             and (columns is None or v.aval.shape[1] == columns)}
 
 
-def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None]):
+def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], late: Iterable = ()):
     """A live equation, its tile operands still needed before it runs, its unrelated tiles that survive it,
-    and the tiles held as its result is made. Walk backwards so last uses need no separate index."""
+    and the tiles held as its result is made. Walk backwards so last uses need no separate index. An input
+    in `late` (a prologue's parameter its consumer loads where the program first reads it) is held from
+    that first read, not from the program's start."""
+    eqns = live(jaxpr.eqns, jaxpr.outvars)
+    late = set(late)
+    first = {}
+    for index, eqn in enumerate(eqns):
+        for v in eqn.invars:
+            if isinstance(v, jax_core.Var) and v in late:
+                first.setdefault(v, index)
     needed = tile_values(jaxpr.outvars, tile)
-    for eqn in reversed(live(jaxpr.eqns, jaxpr.outvars)):
+    for index in reversed(range(len(eqns))):
+        eqn = eqns[index]
         made = tile_values(eqn.outvars, tile)
         across = needed - made
         needed = across | tile_values(eqn.invars, tile)
         yield eqn, needed, across, needed | made
-
-
-def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None):
-    """The heaviest simultaneous two-dimensional values: output-hook tiles at their replayed chunk
-    width, or query prologue tiles of the candidate's rows and each value's own width."""
-    best = ()
-    peak_bits = 0
-
-    def take(values):
-        nonlocal best, peak_bits
-        tiles = tuple((tile[0], chunk or v.aval.shape[1], v.aval.dtype) for v in values)
-        bits = sum(rows * width * jax.dtypes.itemsize_bits(dtype) for rows, width, dtype in tiles)
-        if bits > peak_bits:
-            best, peak_bits = tiles, bits
-
-    def opened(eq):
-        if eq.primitive is lax.cond_p and isinstance(eq.invars[0], jax_core.Literal):
-            # on_tile runs the selected branch of a literal index, not the more expensive alternative.
-            branch = branches(eq)[int(np.asarray(eq.invars[0].val))]
-            return branch, tuple(branch.consts), eq.invars[1:], None
-        body = called(eq)
-        return None if body is None else (body, tuple(body.consts), eq.invars, None)
-
-    def visit(body, held, aliases):
-        def together(values):
-            return held | {outer for v in values if isinstance(outer := aliases.get(v, v), jax_core.Var)}
-        body, _, _ = flattened(body, opened)
-        # A conditional may return several values of which its caller reads just one. Let JAX prune
-        # the unused branch results and their producers before pricing the surviving program.
-        body, _ = partial_eval.dce_jaxpr(body, used_outputs=True, instantiate=True)
-        take(together(tile_values(body.outvars, tile)))
-        for eq, before, across, during in tile_lifetimes(body, tile):
-            if eq.primitive is lax.cond_p:
-                take(together(before))
-                for branch in branches(eq):
-                    mapped = {v: aliases.get(arg, arg) if isinstance(arg, jax_core.Var) else arg
-                              for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
-                    visit(branch, together(across), mapped)
-            else:
-                take(together(during))
-
-    visit(jaxpr, set(), {})
-    return best
+        needed = needed - {v for v, at in first.items() if at == index}
 
 
 def entrywise_hook(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],

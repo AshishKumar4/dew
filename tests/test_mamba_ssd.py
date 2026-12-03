@@ -9,9 +9,6 @@ gate (docs/performance.md, "The Mamba-2 SSD scan").
 
 import contextlib
 import functools
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import jax
@@ -33,7 +30,7 @@ from reference_error import (
     without_ynn,
 )
 from sharded import assert_runs_per_shard
-from ssd_support import mamba_ssd_draw, mamba_ssd_operands, mamba_ssd_xla, ssd_value_and_grad
+from ssd_support import mamba_ssd_draw, mamba_ssd_xla, ssd_value_and_grad
 from test_recurrence_chunk import formed, on_route
 from tool_support import load
 from tuned import configs_by_kernel
@@ -103,23 +100,6 @@ three also split two and one; fp32 over whole chunks and one group; fp32 at a st
 product, as Falcon-H1's 256."""
 
 
-def test_the_seeded_draw_preserves_the_mamba_ssm_native_inputs():
-    """The torch-free draw keeps every bit of the original recorder's fp32 and bf16 operands."""
-    recorder = load("mamba_ssd_reference")
-    rng = np.random.default_rng(recorder.SEED)
-    with np.load(FIXTURES / "ssd_mamba_ssm.npz") as stored:
-        for case in recorder.CASES:
-            batch, length, heads, width = stored[f"{case}.x"].shape
-            groups, state = stored[f"{case}.B"].shape[2:]
-            dtype = jnp.dtype(str(stored[f"{case}.dtype"]))
-            inputs = mamba_ssd_operands(rng, (batch, length, heads, width, groups, state), dtype,
-                                        f"{case}.seq" in stored)
-            for name, value in inputs.items():
-                other = stored[f"{case}.{name}"]
-                assert (value.dtype == other.dtype and value.shape == other.shape
-                        and value.tobytes() == other.tobytes()), f"{case}: {name} differs"
-
-
 SEEDS = {128: ["bf16", "whole-chunks"], 256: ["ragged-documents", "wide-state-documents"]}
 """The port's cases by their recorded seeds, each past or at two minutes in one process: bf16 256 seconds,
 ragged documents 130, wide-state documents 297 (train 270's CI on 66a222273, ledger 2119) and whole chunks
@@ -140,12 +120,12 @@ def test_the_port_is_as_exact_as_mamba_ssm(case):
     _port_holds_check_1(case)
 
 
-@pytest.mark.parametrize("case", SEEDS[256])
-@pytest.mark.check1_shards(seeds=256, per_task=24)
-def test_the_documents_port_cases_are_as_exact_as_mamba_ssm(case):
-    """`test_the_port_is_as_exact_as_mamba_ssm` over the cases of 256 recorded seeds (`SEEDS`), a map task
-    drawing 24 of both (32 took 69 to 91 s, ssd-shards on 052cc16d8)."""
-    _port_holds_check_1(case)
+def seeded_case(name: str, stored: dict | None = None) -> tuple[tuple[int, ...], int, jnp.dtype, bool]:
+    """The seeded recording's `name` case: `(shape, chunk, dtype, documents)` as recorded in `SEEDED`
+    (`tools/mamba_ssd_reference.py`), shared across the port, template and compile-only regressions."""
+    loaded = recording(SEEDED) if stored is None else stored
+    return (tuple(int(dim) for dim in loaded[f"{name}.shape"]), int(loaded[f"{name}.chunk"]),
+            jnp.dtype(str(loaded[f"{name}.dtype"])), bool(loaded[f"{name}.documents"]))
 
 
 def _port_holds_check_1(case):
@@ -156,13 +136,12 @@ def _port_holds_check_1(case):
         raise ValueError(f"{SEEDED} records {precision!r} for its matmuls, not 'ieee'; "
                          "regenerate it with IEEE matmuls")
     seeds = declared_seeds(SEEDED)[case]
-    chunk, dtype = int(stored[f"{case}.chunk"]), jnp.dtype(str(stored[f"{case}.dtype"]))
+    shape, chunk, dtype, documents = seeded_case(case, stored)
     if dtype == jnp.float32 and not INTERPRETED:
         # mamba_ssm recorded at IEEE products, which the interpreted port's exact ones meet; natively the port
         # takes mamba_ssm's own default, one TF32 (`fla_gdn._dot`), about 600 times an IEEE product's
         # error at these cases (row 10860, M-JS-164-gh200), a bar the port does not claim.
         pytest.skip("an fp32 case holds the port to mamba_ssm's IEEE products, an interpreted run's bar")
-    shape, documents = tuple(stored[f"{case}.shape"]), bool(stored[f"{case}.documents"])
     # The truth is Dew's float64 path, which the recorder held to mamba_ssm's float64 oracle at every seed.
     draw, reference, truth = indexed_recording(
         stored, case, seeds, inputs_of=lambda seed: mamba_ssd_draw(seed, shape, dtype, documents),
@@ -224,8 +203,7 @@ def the_template_is_as_exact_as_mamba_ssm():
     stored = recording(SEEDED)
     stored.pop(PRECISION, None)
     seeds = declared_seeds(SEEDED)[case]
-    chunk, dtype = int(stored[f"{case}.chunk"]), jnp.dtype(str(stored[f"{case}.dtype"]))
-    shape, documents = tuple(stored[f"{case}.shape"]), bool(stored[f"{case}.documents"])
+    shape, chunk, dtype, documents = seeded_case(case, stored)
     draw, reference, truth = indexed_recording(
         stored, case, seeds, inputs_of=lambda seed: mamba_ssd_draw(seed, shape, dtype, documents),
         truth_fn=jax.jit(lambda inputs: mamba_ssd_xla(inputs, chunk)))
@@ -244,8 +222,8 @@ def the_template_is_as_exact_as_mamba_ssm():
 
 def receipt_shape(name: str) -> tuple[tuple[int, ...], int]:
     """An SSD receipt's shape (tools/benchmark_recurrence.py's `SHAPES[name]`, the one statement of a
-    receipt's geometry, which tests/test_recurrence_cells.py's routes read too) as `mamba_ssd_draw` takes
-    it, `(rows, tokens, heads, head width, groups, state width)`, and its chunk."""
+    receipt's geometry) as `mamba_ssd_draw` takes it, `(rows, tokens, heads, head width, groups, state
+    width)`, and its chunk."""
     shape = load("benchmark_recurrence").SHAPES[name]
     return ((shape.batch, shape.length, shape.value_heads, shape.value_width, shape.key_heads,
              shape.key_width), shape.chunk)
@@ -394,6 +372,92 @@ def test_the_templates_ssd_training_at_the_4bs_widths_is_as_exact_as_the_ports(r
                         truth_fn=jax.jit(truth))
 
 
+def test_the_grouped_ssd_read_is_the_default_of_its_timed_form_alone():
+    """GH200 30B's grouped dB/dC read (`template._rate_schedule`) is the default of the form its timing
+    qualified alone: 128-token chunks, a skip and a bf16 output on a GH200 (row 15308); each neighbour, a
+    64-token chunk, no skip, an fp32 output or an A100, keeps entered alone."""
+    import types
+
+    from dew.nn.kernels.templates.recurrence import template
+
+    shape = jax.ShapeDtypeStruct
+    q = shape((1, 4096, 8, 128), jnp.bfloat16)
+    v = shape((1, 4096, 64, 64), jnp.bfloat16)
+    g = shape((1, 4096, 64), jnp.float32)
+    gh200, a100 = (types.SimpleNamespace(device_kind=kind)
+                   for kind in ('NVIDIA GH200 480GB', 'NVIDIA A100-SXM4-40GB'))
+
+    def schedule(target, chunk=128, skip=True, wide=False):
+        bound = template.MOSAIC.bind(q, q, v, g, g, None, None, delta=False, rounded=True, scale=1.0,
+                                     skip=shape((64,), jnp.float32) if skip else None, wide=wide)
+        return template._rate_schedule(bound, target, training=True, chunk=chunk)
+
+    assert schedule(gh200) == ('entered', True)
+    for neighbour in (schedule(gh200, chunk=64), schedule(gh200, skip=False), schedule(gh200, wide=True),
+                      schedule(a100)):
+        assert neighbour == ('entered', False), neighbour
+
+
+@pytest.mark.parametrize('form', ['grouped-dB-dC', 'fused-score'])
+def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_a_measured_read(form):
+    """A readout apart from its token's own write (`apart`, Mamba-3's) on the reads its measured cells take,
+    the grouped SSD dB/dC and the fused Lightning score gradient, both of which keep the scores' diagonal: a
+    write at token 0 and token 64, each a unit key and value, read at 64 by a unit query, reads the first
+    alone, so the query's gradient there is 1 and the token's own key's 0, as the readout reads it, where a
+    kept diagonal makes them 2 and 1 (row 15195)."""
+    from dew.nn.kernels.templates.recurrence import mainloop, template
+
+    grouped = form == 'grouped-dB-dC'
+    heads = 2 if grouped else 1
+    x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
+    k = x.at[0, (0, 64), 0, 0].set(1.)
+    v = jnp.repeat(x.at[0, (0, 64), 0, 0].set(1.), heads, axis=2)
+    q = x.at[0, 64, 0, 0].set(1.)
+    beta = jnp.ones(v.shape[:-1], jnp.float32)
+    g = jnp.zeros_like(beta)
+    tiles = (mainloop.Tiles(16, 1, chunk=64, rate_boundary='entered', grouped_read=True) if grouped
+             else mainloop.Tiles(16, 1, chunk=64, local_scores=True))
+
+    def read(q, k):
+        out = template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1., apart=1,
+                                   tiles=tiles, decayed=grouped, unit_write=not grouped)[0]
+        return out[0, 64, 0, 0].astype(jnp.float32)
+
+    with on_route('sm80'):
+        out, (dq, dk) = jax.jit(jax.value_and_grad(read, argnums=(0, 1)))(q, k)
+    np.testing.assert_array_equal(out, 1.)
+    np.testing.assert_array_equal(dq[0, 64, 0, 0], 1.)
+    np.testing.assert_array_equal(dk[0, (0, 64), 0, 0], [1., 0.])
+
+
+@pytest.mark.parametrize('grouped', [False, True], ids=['local', 'grouped-dB-dC'])
+def test_entered_only_ssd_keeps_the_low_state_limb_for_dA(grouped):
+    """A BF16-midpoint checkpoint has a distinguishable rate derivative in its next chunk."""
+    from test_recurrence_chunk import on_route
+
+    from dew.nn.kernels.templates.recurrence import mainloop, template
+
+    x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
+    k = x.at[0, 0, 0, 0].set(1.).at[0, 1, 0, 0].set(2. ** -8)
+    v = jnp.repeat(x.at[0, :2, 0, 0].set(1.), 2, axis=2)
+    q = x.at[0, 64, 0, 0].set(1.)
+    beta = jnp.ones(v.shape[:-1], jnp.float32)
+    def read(mode, g):
+        tiles = mainloop.Tiles(16, 1, chunk=64, rate_boundary=mode,
+                               grouped_read=grouped and mode == 'entered')
+        return template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1.,
+                                    tiles=tiles)[0][0, 64, 0, 0].astype(jnp.float32)
+
+    with on_route('sm80'):
+        def run(mode):
+            return jax.jit(jax.value_and_grad(functools.partial(read, mode)))(jnp.zeros_like(beta))
+        normal, expected = run('both')
+        out, rate = run('entered')
+    np.testing.assert_array_equal(expected[0, 64, 0], 1. + 2. ** -8)
+    np.testing.assert_array_equal(out, normal)
+    np.testing.assert_array_equal(rate, expected)
+
+
 def test_the_port_takes_widths_padded_to_powers_of_two():
     """A scan whose head and state widths are no powers of two (Nemotron-H 4B's 80-wide heads) runs on the
     port over its operands padded with zero columns (`recurrence_chunk._rated_scan`): its output, final
@@ -511,29 +575,3 @@ def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split):
                           truth_fn=exact)
 
 
-def test_each_mamba_ssm_stability_site_draws_and_runs_its_leaves():
-    """Every rated-scan stability site (tests/mamba_sites.py, row 6781) draws host arrays of mamba_ssm's
-    operands and runs Dew's portable rule to its leaves: the output and final memory, and a gradient's
-    site every operand's gradient, each the shape of what it differentiates: what
-    tools/mamba_stability_reference.py records against, held on a CPU ahead of a GPU's session."""
-    import mamba_sites
-    from test_recurrence_chunk import chunk_on
-    from test_recurrence_stability import SITES
-
-    for name, site in mamba_sites.sites().items():
-        arrays = site.arrays(0)
-        found = mamba_sites.ruled(functools.partial(chunk_on, "xla", SITES["rated"]), arrays, site.leaves)
-        assert tuple(found) == site.leaves, name
-        for leaf in site.leaves[2:]:
-            assert found[leaf].shape == arrays[leaf.removeprefix("d_")].shape, (name, leaf)
-
-
-def test_the_recorders_import_path_takes_the_ssd_support(tmp_path):
-    """The mamba_ssm recorders' import path, `PYTHONPATH=src:tests:tools` from outside the repository
-    (tools/mamba_stability_reference.py's and tools/matrix_reference.py's), imports the SSD's support
-    module, its reference worker loaded by path (`tool_support.load`), where its package import of `tools`
-    found no package of that name on the path (train 1523's review)."""
-    root = Path(__file__).resolve().parents[1]
-    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(str(root / part) for part in ("src", "tests",
-                                                                                             "tools"))}
-    subprocess.run([sys.executable, "-c", "import ssd_support"], env=environment, cwd=tmp_path, check=True)

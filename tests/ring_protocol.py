@@ -63,7 +63,7 @@ from typing import Any, ClassVar
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src.state import discharge
+from jax._src.state import discharge, types as state_types
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
@@ -86,6 +86,10 @@ class Ref:
     num_arrivals: int
     shape: tuple = ()
     value: np.ndarray | None = dataclasses.field(default=None, compare=False)
+    layout: tuple = dataclasses.field(default=(), compare=False)
+    """The transforms its allocation lays its memory out by (`run_scoped`'s `ref_transforms`: a tiling and a
+    swizzle), where its scope states them: its ref is of its logical shape, its memref of the shape they make
+    (`_physical`)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -245,23 +249,29 @@ class _Interpreter:
             # The memory ref operand `index`'s view takes exactly (a body writing through it writes no more).
             return _extent(values[index], transforms[index])
 
-        # Each operand's abstract value (a ref's shape and dtype as the body takes it), where it is, and the
-        # exact extent of the one a reader asks for.
-        read(self, body, [variable.aval for variable in equation.invars[:count]], located, extent_of)
+        # Each operand's abstract value (a ref's shape and dtype as the body takes it: its memref's, laid out
+        # as its allocation states, `_physical`), where it is, and the exact extent of the one a reader asks
+        # for.
+        avals = [_physical(variable.aval, value)
+                 for variable, value in zip(equation.invars[:count], values[:count], strict=True)]
+        read(self, body, avals, located, extent_of)
         return [None] * len(equation.outvars)
 
     def scoped(self, params, values) -> list:
         # Its body's leading inputs its operands (`pallas.run_scoped`), the rest the refs it allocates.
         jaxpr = params["jaxpr"]
         allocated = []
-        for var in jaxpr.invars[len(values):]:
+        for var, layout in zip(jaxpr.invars[len(values):], params["ref_transforms"], strict=True):
             aval = var.aval
             inner = aval.inner_aval
             barrier = hasattr(inner.dtype, "num_arrivals")
             self.refs += 1
+            # A `RefUnion`'s are each member's, a tuple a member (`RefUnion.get_ref_transforms`), which its
+            # members' views select by their aliasing transform: its own memory is laid out by none.
+            union = any(isinstance(each, tuple) for each in layout)
             allocated.append(Ref(f"{'barrier' if barrier else 'smem'}{self.refs}", barrier=barrier,
                                  num_arrivals=inner.dtype.num_arrivals if barrier else 0,
-                                 shape=tuple(inner.shape)))
+                                 shape=tuple(inner.shape), layout=() if union else tuple(layout)))
         self.allocated += allocated
         before = len(self.events)
         found = self.run(jaxpr, [], [*values, *allocated])
@@ -273,6 +283,15 @@ class _Interpreter:
     def emit(self, kind: str, at: tuple = (), argument=None, covers=None) -> list:
         self.events.append(Event(kind, at, argument, covers))
         return []
+
+
+def _physical(aval, value):
+    """An inlined body's operand `aval` as its memref is (`plgpu.inline_mgpu`'s lowering,
+    `_handle_transforms`): a ref its scope lays out (`Ref.layout`: a tiling's tiles and a swizzle) of the
+    shape that layout makes, its other operands as the jaxpr states them."""
+    if isinstance(value, Ref) and value.layout:
+        return state_types.transform_type(value.layout, aval)
+    return aval
 
 
 def _slot(ref, treedef, leaves) -> "tuple | frozenset[tuple]":
@@ -573,8 +592,7 @@ def _access(kind: str, indexed: int) -> Callable:
             at = _slot(ref, tree, values[indexed:])
             # An empty gather touches nothing: no access. A read states what it reads exactly.
             if at != frozenset():
-                covers = _slot_extent(ref, tree, values[indexed:]) if kind == "read" else None
-                self.emit(kind, at, covers=covers)
+                self.emit(kind, at, covers=_slot_extent(ref, tree, values[indexed:]))
             if kind == "read" and ref.value is not None:
                 # A known operand's read, through its transforms as JAX's state discharge reads one.
                 transforms = jax.tree_util.tree_unflatten(tree, values[indexed:])
@@ -593,14 +611,18 @@ def _product_wait(self: _Interpreter, equation, values) -> list:
     return self.emit("product_wait", (), equation.params["n"])
 
 
-def _operand_slots(params, lhs, rhs, leaves) -> tuple:
+def _operand_slots(params, lhs, rhs, leaves, *, extents: bool = False) -> tuple:
     """A product's shared-memory operands, each at its slot (`_slot`, its transforms' leaves of `leaves`,
-    the accumulator's, then `lhs`'s and `rhs`'s, `*_transforms_tree`), an operand in registers none."""
+    the accumulator's, then `lhs`'s and `rhs`'s, `*_transforms_tree`), an operand in registers none; where
+    `extents`, each as `(slot, extent)`, the extent it reads exactly (`_slot_extent`: a consumer's rows)."""
     trees = [params[name] for name in ("acc_transforms_tree", "a_transforms_tree", "b_transforms_tree")]
     split = np.cumsum([0, *(tree.num_leaves if tree is not None else 0 for tree in trees)])
-    return tuple(_slot(ref, tree, leaves[split[index]:split[index + 1]])
-                 for index, (ref, tree) in enumerate(zip((lhs, rhs), trees[1:], strict=True), start=1)
-                 if isinstance(ref, Ref))
+    read = [(ref, tree, leaves[split[index]:split[index + 1]])
+            for index, (ref, tree) in enumerate(zip((lhs, rhs), trees[1:], strict=True), start=1)
+            if isinstance(ref, Ref)]
+    if extents:
+        return tuple((_slot(*each), _slot_extent(*each)) for each in read)
+    return tuple(_slot(*each) for each in read)
 
 
 def _wgmma_product(self: _Interpreter, equation, values) -> list:
@@ -610,7 +632,9 @@ def _wgmma_product(self: _Interpreter, equation, values) -> list:
     was checked against the loads that refill it (row 8680's bounded walk showed none)."""
     acc, lhs, rhs = values[:3]
     del acc
-    return self.emit("product", (), _operand_slots(equation.params, lhs, rhs, values[3:]))
+    read = _operand_slots(equation.params, lhs, rhs, values[3:], extents=True)
+    # Each operand's exact extent beside its slot (`_meets`): two consumers' rows of one slot apart.
+    return self.emit("product", (), tuple(slot for slot, _ in read), covers=tuple(read))
 
 
 def _tcgen05_product(self: _Interpreter, equation, values) -> list:
@@ -1534,7 +1558,7 @@ class _Order:
             return issuer == thread
 
         for where, prior, prior_event in self.writes:
-            if _overlaps(where, at) and not _before(prior, clock):
+            if _meets(prior_event, where, event, at) and not _before(prior, clock):
                 if same_pipeline(prior_event, None):
                     continue
                 raise Violation(
@@ -1551,7 +1575,7 @@ class _Order:
                 raise Violation("unordered", said, [(None, prior_event), (None, event)])
         if write:
             for where, prior, prior_event in self.reads:
-                if _overlaps(where, at) and not _before(prior, clock):
+                if _meets(prior_event, where, event, at) and not _before(prior, clock):
                     if same_pipeline(prior_event, None):
                         continue
                     raise Violation(
@@ -1561,7 +1585,7 @@ class _Order:
             # tcgen05 product no commit's completion has ended) ends after this write, whatever orders the
             # write.
             for _, where, prior_event, _, (prior_thread, _), _ in flying:
-                if _overlaps(where, at):
+                if _meets(prior_event, where, event, at):
                     if same_pipeline(prior_event, prior_thread):
                         continue
                     said = f"write of {at} while the {prior_event.kind} reading {where} is in flight"
@@ -1680,8 +1704,13 @@ class _Order:
         product's operands, each read until the wait that retires it (`retired`) or, a tcgen05 product's, its
         completion (`landed`); each held with its issue's clock and place."""
         sources = (event.at,) if event.kind in ("store", "tmem_load") else event.argument
-        if event.kind == "store" and any(_overlaps(event.at, at) for at in self.unfenced[thread]):
-            raise Violation("unfenced", f"a store reads {event.at} past a generic write no fence follows",
+        # A store's or a product's asynchronous read of shared memory its own thread wrote through the generic
+        # proxy needs a fence between them (`plgpu.commit_smem`), or it may read the memory as it was.
+        if event.kind in ("store", "product") and any(_overlaps(source, at) for source in
+                                                      ((event.at,) if event.kind == "store" else sources)
+                                                      for at in self.unfenced[thread]):
+            read = event.at if event.kind == "store" else sources
+            raise Violation("unfenced", f"a {event.kind} reads {read} past a generic write no fence follows",
                             [(thread, event)])
         for source in sources:
             self.ordered(source, clock, event, write=False)
@@ -1757,6 +1786,26 @@ def _shares(copy: Event, event: Event) -> bool:
     return any(one[0] == other[0] and all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
                                           for a, b in zip(one[1:], other[1:], strict=False))
                for one in _each(mine) for other in _each(theirs))
+
+
+def _meets(prior: Event, where, event: Event, at) -> bool:
+    """Whether an access `event` of `at` and an earlier one `prior` of `where` may touch one entry: by the
+    extents both state exactly of those locations (`_extent_at`: two consumers' rows of one slot apart, their
+    spans meeting on every axis both index), else by the locations (`_overlaps`)."""
+    mine, theirs = _extent_at(prior, where), _extent_at(event, at)
+    if not mine or not theirs:
+        return _overlaps(where, at)
+    return any(one[0] == other[0] and all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
+                                          for a, b in zip(one[1:], other[1:], strict=False))
+               for one in _each(mine) for other in _each(theirs))
+
+
+def _extent_at(event: Event, location) -> "tuple | frozenset[tuple] | None":
+    """The extent `event` states exactly at `location`: a warpgroup product's of that operand (its covers,
+    each operand's slot and extent), a read's or a write's where it is of that location, else None."""
+    if event.kind == "product":
+        return next((extent for slot, extent in event.covers or () if slot == location), None)
+    return event.covers if event.at == location else None
 
 
 def _touched(event: Event) -> "tuple | frozenset[tuple]":

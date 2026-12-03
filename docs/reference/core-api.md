@@ -483,7 +483,6 @@ For a source that ships a checker or an output transform, `finish(params, images
 
 Dew does not run an HTTP server. Install `[inference-clients]` and inject the official client configured for your local or deployed engine. The adapter does not own the SDK client's lifetime.
 
-<!-- not run: needs running Ollama and OpenAI-compatible servers -->
 ```python
 import ollama
 import openai
@@ -590,7 +589,6 @@ The tiny oracles in `tools/diffusers_source_reference.py` run actual Diffusers s
 
 All native source trajectories and VJPs run in float32. Trajectories use a `1e-4` scaled-error bound. Every source VJP is checked with `tests/reference_error.py`: its RMS distance from the exact source evaluation must be at most twice the float32 source's. The exact evaluation builds every scheduler table and does the step arithmetic in float64, from the same initial float32 latent, cotangent and recorded random draws. Its gradient is kept in float64 and not rounded back to float32.
 
-<!-- not run: needs a local diffusion checkpoint directory -->
 ```python
 from dew.interop import PretrainedPipeline
 

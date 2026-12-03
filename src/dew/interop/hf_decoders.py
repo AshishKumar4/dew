@@ -1115,18 +1115,6 @@ def validate_source_aliases(names: Collection[str], read: Callable[[str], Stored
     return _text_aliases(names, read, record, _tied_names(family, record, names))
 
 
-def translate_wrapper_weights(
-    hf_tensors: Mapping[str, Stored],
-    record: WrapperFields,
-    *,
-    param_dtype: str = "float32",
-    lazy: bool = False,
-) -> Variables:
-    """Map wrapper weights into language, tower, projector and audio trees:
-    `read_wrapper`'s."""
-    return read_wrapper(hf_tensors, record, param_dtype=param_dtype, lazy=lazy)[0]
-
-
 def source_depths(record: DecoderFields, model_type: str | DecoderFamily | None = None
                   ) -> Callable[[str], int | None]:
     """The prediction depth (or DSpark stage) each decoder source tensor belongs to, by its name, as

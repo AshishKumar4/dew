@@ -76,16 +76,23 @@ def held_out_measures(objective, optimizer, loader_of: Callable[[int], object],
     return np.asarray(before), np.asarray(after)
 
 
-def covering(axes: Mapping[str, Sequence], admits: Callable[[dict], bool] | None = None) -> list[dict]:
-    """A small covering set over a scenario's settings axes (docs/design/testing.md, settings and devices),
-    chosen pairwise as the kernel matrix chooses its cells (`kernel_matrix.pairwise`): combinations of the
-    axes' values its flow `admits` (every one, where None), in which every two values of two axes that an
-    admitted combination holds meet, chosen greedily in the combinations' order, so a scenario's cells are
-    the same each run; a scenario of one axis, whose values meet no other, each of its values."""
+def covering(axes: Mapping[str, Sequence], admits: Callable[[dict], bool] | None = None, *,
+             pairs: bool = True) -> list[dict]:
+    """A small covering set over settings axes, chosen greedily in the combinations' order, so the cells are
+    the same each run: combinations of the axes' values a flow `admits` (every one, where None) in which
+    every two values of two axes that an admitted combination holds meet, chosen as the kernel matrix
+    chooses its cells (`kernel_matrix.pairwise`), or with `pairs` False every value of every axis occurs
+    (a scenario's, docs/design/testing.md, settings and devices); one axis, each of its values."""
+    import gpu_flow
     from kernel_matrix import combinations, pairwise
 
     every = [combination for combination in combinations(axes) if admits is None or admits(combination)]
-    return every if len(axes) == 1 else pairwise(every, [])
+    if len(axes) == 1:
+        return every
+    if pairs:
+        return pairwise(every, [])
+    left = {item for combination in every for item in gpu_flow.held(combination) if len(item) == 1}
+    return [every[index] for index in gpu_flow.greedy(every, left)]
 
 
 # --- a scenario's runs, each in a fresh process ------------------------------------------------------------
@@ -140,6 +147,15 @@ class Phase:
     def stop(self) -> Pause | None:
         """Where the phase's run stops before its end, as `Trainer.fit` takes it."""
         return None if self.pause is None else Pause(self.pause)
+
+    @property
+    def whole(self) -> bool:
+        """Whether the phase's run trains from its start to its end in its one process: a cell's own
+        (`CELL`), and the resume claim's uninterrupted run (`resumption`), which is a first cell's own where
+        its scenario trains alone (tests/test_scenario_runs.py's `Scenario.trains_alone`). What a cell's run
+        is held to past its steps (a JEPA encoder's average, `scenario_called.jepa_trained`) holds on either
+        (row 15211: held on `CELL` alone, a first cell's encoder went unchecked)."""
+        return self.pause is None and self.resume != "require"
 
     def entered(self) -> None:
         """Compile into the phase's cache from here on, where it names one (`enable_compilation_cache`), and

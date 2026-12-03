@@ -63,7 +63,9 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from check1_wire import DRAWS
 
 FAILURES = 3
 TIMEOUT_SECONDS = 30.0
@@ -100,6 +102,41 @@ SUFFIX = "-cache"
 """What JAX's cache names a program's file after its key (jax/_src/lru_cache.py)."""
 STAGING = ".staging"
 """The directory within the cache where a restored program is written before it is linked in whole."""
+VERDICTS = "verdicts="
+"""A bundle's entries of Dew's kernel certification stores (`dew.nn.kernels.tuning._verdicts_path`: each
+compile target's verdicts and sealed derived choices, `certified <target>`'s file under the cache's autotune
+directory), named by this prefix and their path under the cache directory, quoted into a file name as every
+bundle's key is one (`store_key`, `unpacked`): a file's map task restores the
+verdicts the file's last run certified, so it certifies none of its kernels again (row 15095: 15.4 of train
+1598's 38 check-1 task-hours were first draws, a kernel's certification among them). Each entry is read as
+it is stored, its key the seal certification keys it by (`report._verdict_key`, `_lowered_verdict_key`: the
+kernel's code or IR and config, the target, the installed JAX, jaxlib and plugins, the assemblers and the
+compile's environment), so a verdict no longer this node's is no key it asks. Restoring merges a bundle's
+entries into the local store, the local ones kept (`merged_verdicts`)."""
+
+STORES = "*/kernels/*/certified_*.json"
+"""Where under the cache directory's autotune directory (`dew._cache.autotune_dir`) a process keeps its
+certification stores (`dew._cache.kernel_picks_path` of `certified <target>`): found from there, the cache
+directory itself, which holds every program, listed by no switch of bundle."""
+
+def store_key(relative: str) -> str:
+    """The bundle key of the certification store at `relative` (a POSIX path under the cache directory): its
+    path quoted whole, no separator left in it (`VERDICTS`)."""
+    return VERDICTS + urllib.parse.quote(relative, safe="")
+
+
+def store_path(directory: Path, key: str) -> Path:
+    """Where under `directory` the certification store a bundle names by `key` is kept (`store_key`): a path
+    of the autotune directory's stores (`STORES`) alone, ValueError for any other, so a bundle writes nothing
+    elsewhere."""
+    relative = PurePosixPath(urllib.parse.unquote(key.removeprefix(VERDICTS)))
+    parts = relative.parts
+    if (len(parts) != 5 or parts[0] != "autotune" or not relative.match(STORES)
+            or any(part in (".", "..") or "\\" in part or "\0" in part for part in parts)):
+        raise ValueError(f"a bundle's store {key[:120]!r} names no certification store")
+    return directory.joinpath(*parts)
+
+
 UNREACHABLE = (OSError, r2.R2Error)
 """A request the Worker did not answer as asked (`r2.R2Error`), or a local read or write of the cache
 directory that fails (an OSError)."""
@@ -145,13 +182,14 @@ class RemoteCache:
         self.fetched: dict[str, list[str]] = {}
         """The programs each bundle's GET brought, in the bundle's order."""
         self.held: dict[str, set[str]] = {}
-        """The programs each bundle holds on the Worker, as read or last written."""
+        """The entries each bundle holds on the Worker, as read or last written, each by its identity
+        (`_identity`)."""
         self.queued: dict[str, set[str]] = {}
-        """The compiled programs each bundle's last upload was made for: a bundle the cap cut short is not
-        sent again until its tests compile another."""
+        """The entries each bundle's last upload was made for, by their identities: a bundle the cap cut short
+        is not sent again until its tests compile another or certify another verdict."""
         self.chunked: dict[str, list[list[str]]] = {}
-        """The programs of each chunk of each bundle on the Worker, as read or last written: a chunk that
-        holds the same is not sent again."""
+        """The entries of each chunk of each bundle on the Worker, as read or last written, by their
+        identities: a chunk that holds the same is not sent again."""
         self.unrestored: set[str] = set()
         """The bundles whose fetched programs did not all reach the directory: never written back, so a
         partial restore does not replace a whole bundle."""
@@ -166,6 +204,24 @@ class RemoteCache:
         """The bundles' bytes read and sent, which the summary reports."""
         self.programs_dropped = 0
         """The programs a bundle held that were not the bytes written (`unpacked`), compiled again."""
+        self.verdicts = bool(os.environ.get(DRAWS))
+        """Whether its bundles carry the certification stores (`VERDICTS`): a check-1 map task's alone
+        (DRAWS), whose first draw every task of its site repeats each train (row 15095: 15.4 of train 1598's
+        38 check-1 task-hours); a row, run once a train, certifies as it did."""
+        self.stores: dict[str, tuple[int, int]] = {}
+        """Each certification store's modification time and size as last seen (`_stores`, `VERDICTS`)."""
+        self.store_entries: dict[str, dict[frozenset, str]] = {}
+        """The entries of each certification store as last seen, each's canonical payload's digest by the key
+        it is stored under (`stored_payloads`): those a store gained or replaced while a bundle's tests ran
+        are that bundle's (`_moved_on`)."""
+        self.bundle_entries: dict[str, dict[str, set[frozenset]]] = {}
+        """Each bundle's own entries of each certification store: those its fetch restored and those its
+        tests certified, which it sends of that store and none of another bundle's (`_store_body`)."""
+        self.remote_entries: dict[tuple[str, str], dict[frozenset, str]] = {}
+        """Each bundle's certification store as the remote holds it, by the bundle and the store, each entry's
+        canonical payload's digest by its key (`entry_payloads`): what the bundle holds, which the merge into
+        the local store need not leave locally (`merged_verdicts` keeps a local refusal over a restored
+        acceptance), so a bundle whose store the local one moved past reads as changed (row 15328)."""
         if not self.writes.watching:
             # No program a run compiles could be told from the rest without listing the directory at every
             # switch: the task compiles without the remote.
@@ -216,8 +272,22 @@ class RemoteCache:
             if self.file not in self.sealed:
                 self.used.setdefault(self.file, set()).update(
                     name.removesuffix(SUFFIX) for name in opened if name.endswith(SUFFIX))
+        gained = set()
+        for name, stamp in (self._stores() if self.verdicts else {}).items():
+            if self.stores.get(name) == stamp:
+                continue
+            self.stores[name] = stamp
+            now = stored_payloads(self._path(name))
+            before = self.store_entries.get(name, {})
+            # An entry added, or replaced under its key (a cached acceptance an enclosing compile's refusal
+            # replaced: row 15215).
+            changed = {key for key, payload in now.items() if before.get(key) != payload}
+            self.store_entries[name] = now
+            if changed:
+                self.bundle_entries.setdefault(self.file, {}).setdefault(name, set()).update(changed)
+                gained.add(name)
         written = self.written.setdefault(self.file, [])
-        written += sorted(fresh - set(written))
+        written += sorted((fresh | gained) - set(written))
 
     def mark(self) -> tuple[str | None, int]:
         """Where the current bundle's compiled programs stand now (`compiled_since`), read through the watch
@@ -253,6 +323,8 @@ class RemoteCache:
                     self.file = file
                     if self.seen is None:
                         self.seen = self._programs()
+                        self.stores = self._stores()
+                        self.store_entries = {name: stored_payloads(self._path(name)) for name in self.stores}
                 elif file in self.sealed:
                     self._moved_on()
                 # A bundle written back and now running again (A, B, A) counts what it opens from here on: the
@@ -266,7 +338,8 @@ class RemoteCache:
             if (record := taken_prefetched(self.directory, self._key(file))) is not None:
                 with self.state:
                     self.chunked[file] = record["chunks"]
-                entries = [(key, None) for keys in record["chunks"] for key in keys]
+                stores = {name: body.encode() for name, body in record.get("stores", {}).items()}
+                entries = [(key, stores.get(key)) for keys in record["chunks"] for key in keys]
                 borrowed = [(key, None) for key in record["borrowed"]]
             else:
                 entries = self._fetched(file)
@@ -282,6 +355,14 @@ class RemoteCache:
             try:
                 for key, value in entries:
                     keys.append(key)
+                    if key.startswith(VERDICTS):
+                        # A store restored is merged and taken as read: its verdicts are what the file's
+                        # certifications ask, whichever they do. One that is no store is left out, as every
+                        # store is where the process carries none (`verdicts`).
+                        if value is not None and self.verdicts:
+                            self._restored_store(file, key, value)
+                            self.used.setdefault(file, set()).add(key)
+                        continue
                     # One the directory had already (another file's tests compiled it meanwhile, or a
                     # prepare fetched it, its value None) stays among the programs the current file's
                     # run gained.
@@ -291,6 +372,8 @@ class RemoteCache:
                 # Another cut's programs: fetched for this group, which holds none of them yet, so
                 # `closed` writes them into its own bundle under its own cut, once.
                 for key, value in borrowed:
+                    if key.startswith(VERDICTS):
+                        continue  # another cut's certifications, which this group's tests make its own
                     keys.append(key)
                     if value is not None and self._seeded(key, value):
                         new += 1
@@ -299,7 +382,11 @@ class RemoteCache:
                 self.unrestored.add(file)
                 self._failed(error)
             self.fetched[file] = keys
-            self.held[file] = {key for key, _ in entries}
+            # Each store as the remote holds it (`remote_entries`), so a store the run grows, or a local
+            # payload the restore kept over the remote's, reads as changed.
+            self.held[file] = self._identities(file, (key for key, _ in entries), remote=True)
+            self.chunked[file] = [[self._identity(file, key, remote=True) for key in keys_]
+                                  for keys_ in self.chunked.get(file, [])]
         if keys and file not in self.unrestored:
             self._answered()
         with self.lock:
@@ -336,8 +423,72 @@ class RemoteCache:
             self.programs_dropped += dropped
         return entries
 
+    def _identity(self, file: str, key: str, *, remote: bool = False) -> str:
+        """Entry `key` of bundle `file` as its chunks are compared: a program by its name, which names its
+        bytes (JAX's key); a certification store (`VERDICTS`), whose name stays as its entries change, by its
+        name and each entry the bundle holds of it with its payload's digest (`bundle_entries`,
+        `store_entries`), so one that gained a verdict or replaced one under its key is sent again (rows
+        15209, 15215: compared by name, then by its entries' keys alone, a task that certified a verdict
+        into a store its bundle held, or replaced an acceptance with a refusal, compiling no program, never
+        sent it, and each cold task read what it held before). `remote`, the store as the bundle on the
+        remote holds it (`remote_entries`), where the local one may hold another payload under a key."""
+        if not key.startswith(VERDICTS):
+            return key
+        payloads = (self.remote_entries.get((file, key), {}) if remote
+                    else self.store_entries.get(key, {}))
+        own = sorted([json.dumps(sorted(entry)), payloads.get(entry)]
+                     for entry in self.bundle_entries.get(file, {}).get(key, set()))
+        return f"{key}#{hashlib.sha256(json.dumps(own).encode()).hexdigest()[:16]}"
+
+    def _identities(self, file: str, keys, *, remote: bool = False) -> set[str]:
+        """`keys` of bundle `file` by their identities (`_identity`)."""
+        return {self._identity(file, key, remote=remote) for key in keys}
+
     def _seeded(self, key: str, value: bytes) -> bool:
         return seeded(self.directory, key, value)
+
+    def _path(self, key: str) -> Path:
+        """Where entry `key` of a bundle is kept: a certification store by its path under the directory
+        (`VERDICTS`), a program as JAX keeps it."""
+        if key.startswith(VERDICTS):
+            return store_path(self.directory, key)
+        return self.directory / f"{key}{SUFFIX}"
+
+    def _stores(self) -> dict[str, tuple[int, int]]:
+        """Each certification store under the directory (`STORES`) by its entry's name (`VERDICTS`), with its
+        modification time and size."""
+        found = {}
+        for path in (self.directory / "autotune").glob(STORES):
+            with contextlib.suppress(OSError):
+                stat = path.stat()
+                name = store_key(path.relative_to(self.directory).as_posix())
+                found[name] = (stat.st_mtime_ns, stat.st_size)
+        return found
+
+    def _restored_store(self, file: str, key: str, value: bytes) -> None:
+        """Bundle `file`'s store `key` (`VERDICTS`), its entries merged into the local one (`merged_verdicts`)
+        and held as the bundle's own, the merge seen as no certification of its tests."""
+        try:
+            restored = merged_verdicts(self._path(key), value)
+        except ValueError as error:
+            logger.warning("the shared cache's %s of %s is left out: %s", key, file, error)
+            return
+        self.remote_entries[(file, key)] = entry_payloads(json.loads(value)["data"])
+        self.bundle_entries.setdefault(file, {}).setdefault(key, set()).update(restored)
+        # The store as the merge left it, so what the bundle's tests change of it after reads as theirs.
+        self.store_entries[key] = stored_payloads(self._path(key))
+        with contextlib.suppress(OSError):
+            stat = self._path(key).stat()
+            self.stores[key] = (stat.st_mtime_ns, stat.st_size)
+
+    def _store_body(self, file: str, key: str) -> bytes:
+        """Store `key` (`VERDICTS`) as bundle `file` sends it: the local store's entries that are the
+        bundle's own (`bundle_entries`), none of another bundle's that its process certified."""
+        local = json.loads(self._path(key).read_bytes())
+        own = self.bundle_entries.get(file, {}).get(key, set())
+        return json.dumps({"target": local.get("target"),
+                           "data": [entry for entry in local.get("data", [])
+                                    if isinstance(entry, dict) and stored_key(entry) in own]}).encode()
 
     def closed(self, file: str) -> None:
         """Bundle `file` written back, where its tests compiled a program it lacked or left one it holds
@@ -380,62 +531,67 @@ class RemoteCache:
                 # What it keeps: the fetched programs its run loaded (a recut group's, borrowed from its
                 # file's other cuts, `_siblings`, written under its own cut once), and those it compiled.
                 wanted = {*written, *fetched}
-                if not wanted or wanted == self.queued.get(file) or wanted == self.held.get(file):
+                identities = self._identities(file, wanted)
+                if not wanted or identities in (self.queued.get(file), self.held.get(file)):
                     return
             # Laid out by the programs' sizes alone, no payload read: one bundle's payloads read once, for the
             # chunks it sends.
-            layout, displaced = self._layout([*fetched, *written])
+            layout, displaced = self._layout([*fetched, *written], file)
             # A kept bundle that leaves no room for a program its run compiled drops what the run did not
             # load, where that makes room for it.
             if keeps and displaced & set(written):
-                pruned, still = self._layout([*loaded, *written])
+                pruned, still = self._layout([*loaded, *written], file)
                 if displaced & set(written) - still:
                     fetched, layout = loaded, pruned
                     wanted = {*written, *fetched}
+                    identities = self._identities(file, wanted)
         except UNREACHABLE as error:
             self._failed(error)
             return
-        kept = {key for keys in layout for key in keys}
+        chunks = [[self._identity(file, key) for key in keys] for keys in layout]
+        kept = {identity for keys in chunks for identity in keys}
         with self.state:
             if not kept or kept == self.held.get(file, set()):
-                self.queued[file] = wanted
+                self.queued[file] = identities
                 return  # nothing new fits: the Worker's bundle stays as it is
             held = self.chunked.get(file, [])
-        changed = [index for index, keys in enumerate(layout) if index >= len(held) or keys != held[index]]
+        changed = [index for index, keys in enumerate(chunks) if index >= len(held) or keys != held[index]]
         # Its changed chunks' payloads read before anything is held sent: a close that cannot read one sends
         # nothing, and the next sends it.
         try:
-            bodies = [(index, packed(self._payloads(layout[index]))) for index in changed]
+            bodies = [(index, packed(self._payloads(layout[index], file))) for index in changed]
         except UNREACHABLE as error:
             self._failed(error)
             return
         with self.state:
-            self.queued[file] = wanted
+            self.queued[file] = identities
             self.held[file] = kept
-            self.chunked[file] = [list(keys) for keys in layout]
+            self.chunked[file] = chunks
         for index, body in bodies:
             self.uploads.put((self._chunk(file, index), body))
         # The chunks it held past those it now fills, deleted, so the next fetch ends where this bundle does.
         for index in range(len(layout), len(held)):
             self.uploads.put((self._chunk(file, index), None))
 
-    def _payloads(self, keys: list[str]) -> list[tuple[str, bytes]]:
+    def _payloads(self, keys: list[str], file: str) -> list[tuple[str, bytes]]:
         """`keys`' programs as the directory holds them. One gone since its layout (JAX's cache evicts) or
         that cannot be read fails the whole (OSError): the close sends nothing and holds nothing, so the
         next lays its bundle out again."""
-        return [(key, (self.directory / f"{key}{SUFFIX}").read_bytes()) for key in keys]
+        return [(key, self._store_body(file, key) if key.startswith(VERDICTS)
+                 else self._path(key).read_bytes()) for key in keys]
 
-    def _layout(self, keys: list[str]) -> tuple[list[list[str]], set[str]]:
+    def _layout(self, keys: list[str], file: str) -> tuple[list[list[str]], set[str]]:
         """`keys`' programs of the directory laid out by their sizes in chunks of at most `MAX_BYTES`
         (`CHUNKS` of them), in order, no payload read; and those a full layout displaced. A program past the
         bound, which no chunk holds, goes without and is none displaced."""
         layout: list[list[str]] = [[]]
         size, displaced = 0, set()
         for key in dict.fromkeys(keys):
-            path = self.directory / f"{key}{SUFFIX}"
+            path = self._path(key)
             if not path.exists():
                 continue
-            cost = HEADER.size + len(key.encode()) + path.stat().st_size
+            size_of = len(self._store_body(file, key)) if key.startswith(VERDICTS) else path.stat().st_size
+            cost = HEADER.size + len(key.encode()) + size_of
             if cost > MAX_BYTES:  # a program past the bound goes without; the rest may fit
                 continue
             if size + cost > MAX_BYTES:
@@ -498,6 +654,71 @@ def bundle(node: str, group: str | None, worker: str | None) -> str:
     (tools/armada/split.py's `G/N`) and an xdist worker compile apart, so each keeps its own."""
     parts = (group and group.replace("/", "-of-"), worker)
     return "/".join([GRADING.owning(node), *(part for part in parts if part)])
+
+
+def stored_key(entry: dict) -> frozenset:
+    """The key a certification store's entry is stored under: its string fields (a verdict's `certified`, a
+    derived choice's `priced`)."""
+    return frozenset((name, held) for name, held in entry.items() if isinstance(held, str))
+
+
+def stored_payloads(path: Path) -> dict[frozenset, str]:
+    """The entries the certification store at `path` holds, each's canonical payload's digest by the key it
+    is stored under (`stored_key`), so one replaced under its key reads as changed; none where it holds none
+    or cannot be read."""
+    try:
+        held = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return entry_payloads(held.get("data") if isinstance(held, dict) else None)
+
+
+def entry_payloads(entries) -> dict[frozenset, str]:
+    """Each of a certification store's `entries`, its canonical payload's digest by the key it is stored under
+    (`stored_key`); none where it holds none."""
+    return {stored_key(entry): hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+            for entry in entries or [] if isinstance(entry, dict)}
+
+
+def merged_verdicts(path: Path, value: bytes) -> set[frozenset]:
+    """A bundle's certification store `value` merged into the store at `path` under the lock its writer
+    takes (`dew.nn.kernels.tuning._store_entries`): each of its entries the local store lacks added, by the
+    key it is stored under (its string fields), and each under a key the local store holds too kept as the
+    store's owner keeps one of two (`kept_entry`: a verdict refusing a kernel over one refusing none,
+    whichever arrived first, row 15328); written whole in place, as that writer writes it; the keys of the
+    bundle's entries. A store of another target, or that is no store, is left out (ValueError)."""
+    import filelock
+
+    from dew.nn.kernels.tuning import kept_entry
+
+    incoming = json.loads(value)
+    if not isinstance(incoming, dict) or not isinstance(incoming.get("data"), list):
+        raise ValueError(f"{path.name}: a bundle's certification store holds no entries")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with filelock.FileLock(f"{path}.lock"):
+        local = (json.loads(path.read_bytes()) if path.exists()
+                 else {"target": incoming.get("target"), "data": []})
+        if local.get("target") != incoming.get("target"):
+            raise ValueError(f"{path.name}: a bundle's store of {incoming.get('target')!r} is not this one's")
+
+        data = list(local["data"])
+        held = {stored_key(entry): at for at, entry in enumerate(data) if isinstance(entry, dict)}
+        theirs = [entry for entry in incoming["data"] if isinstance(entry, dict)]
+        changed = False
+        for entry in theirs:
+            at = held.get(stored_key(entry))
+            if at is None:
+                held[stored_key(entry)] = len(data)
+                data.append(entry)
+                changed = True
+            elif (kept := kept_entry(data[at], entry)) is not data[at]:
+                data[at] = kept
+                changed = True
+        if changed:
+            staged = path.with_name(f".{path.name}.{os.getpid()}.partial")
+            staged.write_text(json.dumps({"target": local.get("target"), "data": data}))
+            os.replace(staged, path)
+    return {stored_key(entry) for entry in theirs}
 
 
 def seeded(directory: Path, key: str, value: bytes) -> bool:
@@ -594,25 +815,31 @@ def prefetch(directory: Path, url: str, token: str, prefix: str, bundles: list[s
     written = dropped = 0
     try:
         for name in bundles:
-            chunks, borrowed = [], []
+            chunks, borrowed, stores = [], [], {}
             for index in range(CHUNKS):
                 body = store.get(chunk(key(name), index), limit=MAX_BYTES)
                 if body is None:
                     break
                 entries, lost = unpacked(body)
                 dropped += lost
-                written += sum(seeded(directory, program, value) for program, value in entries)
+                stores.update({name_: value for name_, value in entries if name_.startswith(VERDICTS)})
+                written += sum(seeded(directory, program, value) for program, value in entries
+                               if not program.startswith(VERDICTS))
                 chunks.append([program for program, _ in entries])
             if not chunks:
                 entries, _, lost = siblings(store, key, name, lambda: False)
                 dropped += lost
-                written += sum(seeded(directory, program, value) for program, value in entries)
-                borrowed = [program for program, _ in entries]
+                written += sum(seeded(directory, program, value) for program, value in entries
+                               if not program.startswith(VERDICTS))
+                borrowed = [program for program, _ in entries if not program.startswith(VERDICTS)]
             if chunks or borrowed:
                 path = prefetched_path(directory, key(name))
                 path.parent.mkdir(exist_ok=True)
                 staged = path.with_suffix(".partial")
-                staged.write_text(json.dumps({"chunks": chunks, "borrowed": borrowed}))
+                # Its certification stores kept whole for the run that opens it, which merges them
+                # (`RemoteCache._restored_store`) and so knows them its bundle's.
+                kept = {name_: value.decode() for name_, value in stores.items()}
+                staged.write_text(json.dumps({"chunks": chunks, "borrowed": borrowed, "stores": kept}))
                 staged.replace(path)
     except UNREACHABLE as error:
         logger.warning("the shared XLA cache is unreachable (%s); the run fetches the rest", error)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
@@ -51,6 +51,23 @@ def step_noise(shape: tuple[int, ...], count: int,
                        dtype) for index in range(count)]
 
 
+def reads_draws(walk: Callable[[list[np.ndarray]], Mapping[str, np.ndarray]],
+                noises: list[np.ndarray]) -> bool:
+    """Whether a walk reads its per-step draws: `walk(noises)`, its float32 latents and VJP under the draws
+    Dew's solver makes (`step_noise`), and the walk under zeros differ in a leaf."""
+    drawn, still = walk(noises), walk([np.zeros_like(noise) for noise in noises])
+    return any(not np.array_equal(drawn[leaf], still[leaf]) for leaf in drawn)
+
+
+def kept_apart(recorded: Mapping[str, np.ndarray], again: Iterable[str]) -> dict[str, np.ndarray]:
+    """A recording's arrays, its provenance and those of every case named in `again` (each case's under its
+    `<case>.` prefix) left out: the cases a recording made again of the draw-reading cases alone keeps as it
+    recorded them (`--drawing`)."""
+    prefixes = tuple(f"{name}." for name in again)
+    return {key: value for key, value in recorded.items()
+            if key != "provenance" and not key.startswith(prefixes)}
+
+
 @contextlib.contextmanager
 def fed_noise(module: ModuleType, noises: list[np.ndarray]) -> Iterator[Tape]:
     """Replay draws in the requested dtype, on a tape that counts them.
@@ -84,6 +101,15 @@ def recording(destination: str, cohort: str) -> Path:
     root = Path(destination)
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def written(root: Path, name: str, arrays: dict, record: dict, cases: int) -> None:
+    """A recording's arrays (`name`.npz, compressed) and its record (`name`.json) under `root`, and the
+    directory's size and case count printed."""
+    np.savez_compressed(root / f"{name}.npz", allow_pickle=False, **arrays)
+    (root / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
+    size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+    print(f"{root}: {size / 1e6:.2f} MB, {cases} cases")
 
 
 def float64_paired[M, I, R](run: Callable[[M, I, torch.dtype], R], narrow: M,

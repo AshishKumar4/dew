@@ -74,19 +74,19 @@ def test_a_transposed_read_across_many_tiles_is_the_strided_copy_bit_for_bit(dty
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_an_eager_translation_swaps_kernels_in_tiles_as_the_strided_copy_does(dtype):
-    """`translate_parameters` casts each kernel in its stored layout and
+    """The eager binding (`placed`) casts each kernel in its stored layout and
     swaps it in the same 64x64 tiles as a transposed read; on ragged shapes
     that is numpy's own strided copy, bit for bit. A 4-D convolution kernel,
     whose layout is no swap of the last two axes, keeps numpy's copy."""
     import ml_dtypes
 
-    from dew.interop.weights import translate_parameters
+    from dew.interop.weights import placed
 
     storage = np.dtype(ml_dtypes.bfloat16) if dtype == "bfloat16" else np.dtype(dtype)
     rng = np.random.default_rng(5)
     tensors = {"dense": rng.standard_normal((200, 131)).astype(np.float32),
                "conv": rng.standard_normal((8, 3, 3, 5)).astype(np.float32)}
-    params = translate_parameters(tensors, lambda name: ("params", name, "kernel"), dtype)
+    params = placed(tensors, lambda name: ("params", name, "kernel"), dtype)[0]
     for name, order in (("dense", (1, 0)), ("conv", (2, 3, 1, 0))):
         leaf = params["params"][name]["kernel"]
         expected = np.ascontiguousarray(tensors[name].astype(storage).transpose(order))
@@ -97,7 +97,7 @@ def test_an_eager_translation_swaps_kernels_in_tiles_as_the_strided_copy_does(dt
 @pytest.mark.parametrize("copy", ["equal", "rounds alike", "differs"])
 def test_an_eager_and_a_streamed_binding_bind_aliases_alike(copy):
     """Two source names that fill one leaf (a tied embedding stored twice) bind alike eagerly
-    (`translate_parameters`) and through the streamed binding (`record_layouts`): equal copies
+    (`placed`) and through the streamed binding (`record_layouts`): equal copies
     bind once, each name keeping its layout, and copies that differ are refused before the
     storage cast, even where they round to the same bf16."""
     import ml_dtypes
@@ -219,11 +219,11 @@ def test_a_format_placement_lands_a_source_whole_and_releases_it_whether_or_not_
     """`place_leaf` puts a host source on a physical layout (`Format`, a bank's target) whole,
     in that layout, and releases the source; a placement that fails releases it too."""
     from jax.experimental.layout import Format, Layout as DeviceLayout
-    from jax.sharding import SingleDeviceSharding
+    from jax.sharding import make_single_device_sharding
 
     from dew.distributed.host import place_leaf
 
-    target = Format(DeviceLayout(major_to_minor=(0, 1)), SingleDeviceSharding(jax.devices()[0]))
+    target = Format(DeviceLayout(major_to_minor=(0, 1)), make_single_device_sharding(jax.devices()[0]))
     source = Whole(np.arange(12, dtype=np.float32).reshape(3, 4))
     placed = place_leaf(source, target)
     np.testing.assert_array_equal(np.asarray(placed), source.value)

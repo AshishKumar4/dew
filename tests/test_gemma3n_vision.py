@@ -17,7 +17,7 @@ import pytest
 from model_support import attending
 from safetensors.numpy import load_file
 
-from dew.interop.hf_decoders import translate_wrapper_config, translate_wrapper_weights
+from dew.interop.hf_decoders import read_wrapper, translate_wrapper_config
 from dew.interop.pretrained import Pretrained
 from dew.nn.inputs import ModelInputs
 from dew.nn.mobilenet import MobileConvNormAct
@@ -31,7 +31,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "gemma3n-vision-tiny"
 def bundle():
     config = json.loads((FIXTURE / "config.json").read_text())
     record = translate_wrapper_config(config)
-    variables = translate_wrapper_weights(load_file(str(FIXTURE / "model.safetensors")), record)
+    variables, _, _ = read_wrapper(load_file(str(FIXTURE / "model.safetensors")), record)
     # Match the fp32 reference arithmetic on GPU as well as CPU.
     precision = jax.lax.Precision.HIGHEST
     tower = towers.from_record(record["tower"]).build().clone(precision=precision)

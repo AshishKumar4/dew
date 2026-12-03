@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 _log = logging.getLogger(__name__)
 
@@ -34,11 +35,8 @@ def named(kinds: Iterable[str]) -> list[tuple[str, ...]] | None:
 
 @functools.cache
 def mosaic() -> tuple[str, ...] | None:
-    """The assembler Mosaic GPU assembles a kernel's PTX with, as it names it (`_get_assembler`, Dew's JAX
-    build from post124): its provider's kind and, where that runs a ptxas, the ptxas's build
-    (`ptxas_build`), its path aside, which differs host to host where the build does not. Mosaic GPU finds
-    its ptxas in a CUDA directory of its own (`./cuda_sdk_lib`, `CUDA_HOME`, a system CUDA's, the nvcc
-    wheel's). Read once a process: neither moves while it runs."""
+    """Mosaic's assembly provider and, for subprocess ptxas, its build (not its host-specific path).
+    Mosaic finds its own executable; do not substitute the one on PATH."""
     # JAX's own module of the extension, which loads it from whichever build provides it: its native
     # attributes are read off the module, which no stub states.
     extension = importlib.import_module("jax._src.lib.mosaic_gpu")._mosaic_gpu_ext
@@ -50,30 +48,26 @@ def mosaic() -> tuple[str, ...] | None:
     if (ptxas := re.fullmatch(r"[^(]*\(ptxas: (.*?)(?:, nvlink: .*)?\)", provider)) is None:
         _log.warning("certification stores no verdict: no ptxas path read in %s", provider)
         return None
-    build = ptxas_build(ptxas.group(1))
-    return None if build is None else (kind, build)
+    identity = ptxas_identity(Path(ptxas.group(1)).resolve())
+    return None if identity is None else (kind, identity.build)
 
 
 @functools.cache
 def triton() -> tuple[str, ...] | None:
-    """The assembler XLA assembles a Pallas-Triton kernel's PTX with: the ptxas in the CUDA directory JAX
-    gives each compile (`jax._src.lib.cuda_path`: `CUDA_ROOT`'s, else the nvcc wheel's), by its build
-    (`ptxas_build`), beside the nvJitLink XLA's automatic mode assembles with instead where one loads: the
-    wheels' by version, and each library the loader could open by soname (`nvjitlink_libraries`). None
-    where JAX names no directory (XLA's own search finds its ptxas, which no key states) or the loader's
-    libraries cannot be listed. Read once a process."""
+    """XLA's ptxas build from JAX's CUDA directory and the installed and loadable nvJitLink
+    libraries, or None when the executable or loader cannot be identified."""
     from jax._src.lib import cuda_path
 
     if cuda_path is None:
         _log.info("certification stores no Pallas-Triton kernel's verdict: JAX names XLA no CUDA directory")
         return None
-    if (build := ptxas_build(os.path.join(cuda_path, "bin", "ptxas"))) is None:
+    if (identity := ptxas_identity((Path(cuda_path) / "bin" / "ptxas").resolve())) is None:
         return None
     if (libraries := nvjitlink_libraries()) is None:
         return None
     named = (((distribution.metadata.get("Name") or "").lower(), distribution)
              for distribution in importlib.metadata.distributions())
-    return (build, *sorted(f"{name}=={distribution.version}" for name, distribution in named
+    return (identity.build, *sorted(f"{name}=={distribution.version}" for name, distribution in named
                            if re.fullmatch(r"nvidia-nvjitlink(-cu\d+)?", name)), *libraries)
 
 
@@ -118,9 +112,14 @@ def nvjitlink_libraries() -> list[str] | None:
     return named
 
 
-def ptxas_build(ptxas: str) -> str | None:
-    """The build `ptxas` states of itself (`--version`'s last line), or None, why logged, where it states
-    none: a launch it assembles stores no verdict, its certification run as before."""
+class PtxasIdentity(NamedTuple):
+    version: str
+    build: str
+
+
+@functools.cache
+def ptxas_identity(ptxas: Path) -> PtxasIdentity | None:
+    """The exact release (Vx.y.z) and build reported by one successful invocation of ptxas."""
     try:
         ran = subprocess.run([ptxas, "--version"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -130,4 +129,9 @@ def ptxas_build(ptxas: str) -> str | None:
         _log.warning("certification stores no verdict: %s --version exited %d stating no build: %s", ptxas,
                      ran.returncode, ran.stderr.strip())
         return None
-    return lines[-1]
+    version = re.search(r"\bV(\d+(?:\.\d+)+)\b", ran.stdout)
+    if version is None or not lines[-1].startswith("Build "):
+        _log.warning("certification stores no verdict: %s --version gave no release and build: %s", ptxas,
+                     ran.stdout.strip())
+        return None
+    return PtxasIdentity(version[1], lines[-1])

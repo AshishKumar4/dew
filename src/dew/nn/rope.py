@@ -18,7 +18,7 @@ transformers' float32 `pow`.
 import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
@@ -28,6 +28,9 @@ from jax.typing import DTypeLike
 from dew.registry import from_record
 
 from .precision import at_least_fp32
+
+if TYPE_CHECKING:
+    from .norms import RowNorm
 
 
 def sinusoid_frequencies(count: int, divisor: float, *, dtype: DTypeLike, exponential: bool = False,
@@ -377,17 +380,82 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
     wide = x.astype(at_least_fp32(x.dtype))
     count = cos.shape[-1]
     start = 0 if span == 'leading' else wide.shape[-1] - 2 * count
-    lead, turned, tail = wide[..., :start], wide[..., start:start + 2 * count], wide[..., start + 2 * count:]
+    lead, tail = wide[..., :start], wide[..., start + 2 * count:]
     if pairs == 'half':
-        first, second = turned[..., :count], turned[..., count:]
-        rotated = [first * cos - second * sin, second * cos + first * sin]
+        # Each half sliced from the row itself and the cosine's products formed before the sine is read: a
+        # kernel's prologue holds fewer tiles at once (`attention_mosaic_registers.prologue_registers`).
+        first, second = wide[..., start:start + count], wide[..., start + count:start + 2 * count]
+        first_cos, second_cos = first * cos, second * cos
+        rotated = [first_cos - second * sin, second_cos + first * sin]
     else:
+        turned = wide[..., start:start + 2 * count]
         split = turned.reshape(*turned.shape[:-1], count, 2)
         first, second = split[..., 0], split[..., 1]
         rotated = [jnp.stack([first * cos - second * sin, second * cos + first * sin],
                              axis=-1).reshape(turned.shape)]
     out = jnp.concatenate([part for part in (lead, *rotated, tail) if part.shape[-1]], axis=-1)
     return (out if scale is None else out * scale).astype(x.dtype)
+
+
+def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *,
+                      norm: "RowNorm | None" = None, weight: jax.Array | None = None,
+                      span: Literal['leading', 'trailing'] = 'leading', scale: float | None = None,
+                      after: float | None = None):
+    """An attention call's query or key prologue (`dew.nn.attention.scaled_dot_product_attention`'s
+    `query_prologue`, `key_prologue`: `templates.attention.Hooks.query`'s, `key`'s) of heads `width` wide:
+    each row normed by `norm` (`dew.nn.norms.RowNorm`, `weight` its stored weight `[width]` beside it, a
+    `Kind.WIDTH` side) where given, then rotated as `rotate` rotates it (its halves, its `span`, `scale`
+    inside the rotation), then times `after` in the operand's dtype where given (a latent attention's
+    YaRN scale on its rotated query), at the angles `cos` and `sin` (`[S, P]` or `[B, S, P]`, one a pair,
+    a sequence of one broadcast over the call's `tokens`), its sides `[B or 1, tokens, 1, P]` (`Kind.OUTPUT`,
+    the angles at their own `P` columns, which a kernel holds beside its row tile, not padded to the head's
+    width; a row's every head reading its own row's). Plain jnp, so a kernel taking it where it loads its
+    operand runs it as written and JAX differentiates it."""
+    from .kernels.templates.attention import Kind
+    from .kernels.templates.hooks import Hook, Side
+
+    count = cos.shape[-1]
+
+    def side(table: jax.Array) -> Side:
+        rows = table if table.ndim == 3 else table[None]
+        return Side(jnp.broadcast_to(rows, (rows.shape[0], tokens, count))[:, :, None, :], Kind.OUTPUT)
+
+    weights = () if norm is None or weight is None else (Side(weight[None, :], Kind.WIDTH),)
+    return Hook(_RotatedRows(norm, bool(weights), count, span, scale, after),
+                (*weights, side(cos), side(sin)))
+
+
+@dataclasses.dataclass(frozen=True)
+class _RotatedRows:
+    """`rotation_prologue`'s function, equal where its arithmetic is one, so a call's hooks compare equal: a
+    row tile `[rows, D]` normed (its weight the first side where `weighted`), then rotated at the `count`
+    angles its last two sides lead with, then times `after`; `whole` the same over the whole operand
+    `[B, T, H, D]` as the model's eager program computes it (its norm module's own call, `RowNorm.whole`, and
+    `rotate` over the heads), which a call taking its prologues before it runs."""
+
+    norm: "RowNorm | None"
+    weighted: bool
+    count: int
+    span: Literal['leading', 'trailing']
+    scale: float | None
+    after: float | None
+
+    def __call__(self, tile, positions, *sides):
+        del positions
+        *weight, cos, sin = sides
+        normed = tile if self.norm is None else self.norm(tile, *weight)
+        return self._rotated(normed, cos[..., :self.count], sin[..., :self.count])
+
+    def whole(self, operand, *sides):
+        *weight, cos, sin = sides
+        # Its weight `[D]` as its module stores it (the side `[1, D]` it handed the kernels).
+        normed = operand if self.norm is None else self.norm.whole(operand, *(row[0] for row in weight))
+        # Its angles `[B or 1, T, 1, P]` as `rotate` reads a row's: `[B or 1, T, P]`.
+        return self._rotated(normed, cos[:, :, 0, :self.count], sin[:, :, 0, :self.count])
+
+    def _rotated(self, x, cos, sin):
+        turned = rotate(x, cos, sin, span=self.span, scale=self.scale)
+        return turned if self.after is None else turned * self.after
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,

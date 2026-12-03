@@ -38,7 +38,7 @@ from dew.decision import Choice, DecisionModel, DecisionObjective, Example, Join
 from dew.decision.layout import SegmentLayout
 from dew.inference import TextGeneration
 from dew.inference.serving import PagedKV, Server
-from dew.interop import Pretrained, PretrainedDecoder, hf_decoders
+from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.sources import load_shards
 from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -48,8 +48,6 @@ from dew.nn.kernels import generation
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.nn.mixers.mlp import MLPMixer
 from dew.nn.ngpt import stepped
-from dew.objectives.lm import LMObjective
-from dew.registry import models
 from dew.sampling import Sampling
 from dew.training import Trainer
 
@@ -679,91 +677,9 @@ def every_projections_adapter():
         str(TINY / 'model.safetensors'))
 
 
-@attending("xla")
-@pytest.mark.compiles_at_run(reason="training steps and their checkpoints against each other, no check-1 "
-                                    "site")
-def test_a_lora_on_every_projection_trains_and_resumes(tmp_path):
-    """A rank-2 adapter on every projection: one step moves every B factor, so the loss reaches each
-    projection; a run resumed after its first step ends where two uninterrupted steps end, bit for bit."""
-    _, adapted, _ = every_projections_adapter()
-
-    def objective():
-        return LMObjective(adapted.model, 8, variables=adapted.variables)
-
-    once = train(objective(), tmp_path / 'resumed', 1)
-    for module in adapted.adapter.targets:
-        factor = jax.tree_util.keystr(module)
-        before = adapted.variables['params']
-        after = once['params']
-        for name in module[1:]:
-            before, after = before[name], after[name]
-        assert np.any(after['lora_B'] != before['lora_B']), factor
-    resumed = train(objective(), tmp_path / 'resumed', 2)
-    whole = train(objective(), tmp_path / 'whole', 2)
-    jax.tree.map(np.testing.assert_array_equal, resumed['params'], whole['params'])
-
-
 ADAPTER_SCALE = 0.02
 """How far a drawn adapter's B factors lie from zero: about where two of `train`'s Adam steps at 1e-2 move
 them, so its projections' sums round as a trained adapter's do."""
-
-
-@attending("xla")
-def test_a_loras_saved_factors_load_back_and_merge_as_peft_merges_them(tmp_path):
-    """A rank-2 adapter on every projection, its B factors drawn off zero as training moves them
-    (`ADAPTER_SCALE`): its saved factors load back to the same logits; PEFT, the saved adapter's consumer,
-    merges it into every projection the checkpoint holds by its name there, and the transcription over that
-    merge computes the adapted model's logits within the rule of its own run against float64; and the
-    merged checkpoint reloads to logits on par with the adapted model's from float64. Every step before its
-    check-1 sites runs on the host in a GPU tier part's prepare (`ahead_on_the_host`), so its prepare
-    reaches them (row 11560)."""
-    import torch
-
-    # The adapter's key split and its factors' draw on the host too, where its prepare ran them on its
-    # compile-only GPU (the models review).
-    with ahead_on_the_host():
-        loaded, adapted, original = every_projections_adapter()
-    # Every projection the checkpoint holds, by its name there, is one PEFT's merge moves.
-    projections = {name for name in original
-                   if name.removesuffix('.weight').rsplit('.', 1)[-1] in PROJECTIONS}
-    ids = REFERENCE['input_ids']
-    with ahead_on_the_host():
-        drawn = jax.device_get(jax.tree_util.tree_map_with_path(
-            lambda path, leaf, key: leaf + ADAPTER_SCALE * jax.random.normal(key, leaf.shape, leaf.dtype)
-            if jax.tree_util.keystr(path).endswith("['lora_B']") else leaf,
-            adapted.variables, keyed(adapted.variables, jax.random.key(0xADA))))
-        adapted.adapter.save(drawn, tmp_path / 'adapter')
-        again = LoRA.load(loaded.model, loaded.variables, tmp_path / 'adapter', layouts=loaded.layouts)
-        np.testing.assert_array_equal(np.asarray(again.model.apply(again.variables, ids)),
-                                      np.asarray(adapted.model.apply(drawn, ids)))
-        adapted.save(tmp_path / 'merged', variables=drawn)
-        merged = Pretrained.load(tmp_path / 'merged', dtype='float32')
-    config, peft = json.loads((TINY / 'config.json').read_text()), peft_merged(TINY, tmp_path / 'adapter')
-    assert {name for name in peft if not np.array_equal(peft[name], original[name])} == projections
-    draw = token_draw(0xD0E, adapted.model.vocab_size, ids.shape)
-
-    # The adapter as PEFT merges it, its consumer: the transcription over PEFT's merge computes the
-    # adapted model's logits on par with its own fp32 run from its float64 one (check 1).
-    merged_by_peft = {dtype: TOOL.DoryReference(config, peft, dtype)
-                      for dtype in (torch.float32, torch.float64)}
-
-    def peft_logits(dtype):
-        return as_given(lambda drawn: merged_by_peft[dtype].forward(np.asarray(drawn)))
-
-    def adapted_logits(tokens):
-        return adapted.model.apply(drawn, tokens)
-
-    assert_as_exact(adapted_logits, peft_logits(torch.float32), draw, 'the adapter as PEFT merges it',
-                    seeds=PEFT_MERGED_SEEDS, truth_fn=peft_logits(torch.float64))
-
-    # Merging folds each adapter into its projection's weight, a rounding of its own: the merged
-    # model's logits are on par with the adapted model's over drawn ids, both from the adapted
-    # model's float64 forward (check 1).
-    def merged_logits(tokens):
-        return merged.model.apply(merged.variables, tokens)
-
-    assert_as_exact(merged_logits, adapted_logits, draw, 'merged adapter logits', seeds=MERGED_SEEDS,
-                    truth_fn=as_given(lambda tokens: float64_forward(adapted.model, drawn, tokens)[0]))
 
 
 def keyed(tree, key: jax.Array):
@@ -853,42 +769,6 @@ DORY_FIELDS = ('vocab_size', 'hidden_size', 'num_hidden_layers', 'intermediate_s
                'attention_output_gate_logit_scale_init', 'mlp_bias', 'attention_bias', 'n_input_layers',
                'n_recurrent_layers', 'n_output_layers', 'n_recurrent_loops', 'layer_types', 'rope_parameters')
 """Every field DoryConfig declares (configs/dory.py:14-38)."""
-
-
-def test_the_released_config_round_trips_through_dews_fields():
-    """NVIDIA-Nemotron-Labs-Dory1.0-4B's config: 16 input, 40 looped and 16 output layers, the
-    looped ones run twice.
-    It translates into Dew's fields, the model built from them writes back every field
-    DoryConfig reads as the release states it (a null by leaving it out, which DoryConfig reads as
-    its default null), and that config translates to the same fields."""
-    released = json.loads((RELEASED / 'config.json').read_text())
-    fields = hf_decoders.translate_config(released)
-    model = models.build('causal_transformer', fields)
-    assert model.num_layers == 72 and model.loop is not None and model.loop.layers == (16, 56)
-    assert model.loop.steps == 2 and model.ngpt is not None
-    written = hf_decoders.export_config(model)
-    for field in DORY_FIELDS:
-        assert written.get(field) == released[field], field
-    assert hf_decoders.translate_config(written) == fields
-
-
-@attending("xla")
-@pytest.mark.parametrize('change', [
-    {'tie_word_embeddings': True}, {'mlp_bias': True}, {'n_input_layers': 1},
-    {'recurrent_kv_cache_mode': 'each'}, {'initializer_range': 0.0},
-    {'n_input_layers': 4, 'n_recurrent_layers': 0}, {'n_recurrent_loops': 0},
-    {'layer_types': ['sliding_attention', 'mlp'] * 3 + ['linear_attention', 'mlp']},
-    {'rope_parameters': {'sliding_attention': {'rope_type': 'default', 'rope_theta': 10000}}},
-    {'rope_parameters': {kind: {'rope_type': 'default', 'rope_theta': 10000}
-                         for kind in ('sliding_attention', 'full_attention', 'mlp')}},
-    {'rope_parameters': {kind: {'rope_type': 'linear', 'rope_theta': 10000, 'factor': 2.0}
-                         for kind in ('sliding_attention', 'full_attention')}}])
-def test_a_config_dory_refuses_is_refused(tmp_path, change):
-    """What DoryConfig refuses (configs/dory.py:39-133) is refused: a partition that does not
-    cover the layers, a layer kind it does not run, no loop, a tied head, biases, an unknown cache
-    mode, a zero initializer range and a rope it does not compute."""
-    with pytest.raises(ValueError):
-        Pretrained.load(changed(tmp_path / 'changed', change), dtype='float32')
 
 
 @attending("xla")

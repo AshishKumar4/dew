@@ -60,7 +60,7 @@ def test_a_fetched_grey_or_transparent_image_is_kept_as_rgb(tmp_path, pixels):
     decoded = DecodeImage("image").map(fetched)
     assert not isinstance(decoded, Rejected)
     np.testing.assert_array_equal(decoded["image"], expected)
-    assert images.MinSide(32)(decoded) and images.MaxAspect(2.4)(decoded) and images.NotFlat()(decoded)
+    assert images.MinSide(32)(decoded) and not_elongated(decoded) and not_flat(decoded)
     assert Resize(64).map(decoded)["image"].shape == (64, 64, 3)
 
 
@@ -459,10 +459,23 @@ def rejected(stream) -> dict[str, float]:
             if key.startswith("data/rejected/") and count}
 
 
+def not_elongated(element) -> bool:
+    """Whether an image is at most 2.4 times as long as wide."""
+    shorter, longer = sorted(np.shape(element["image"])[-3:-1])
+    return longer <= 2.4 * shorter
+
+
+def not_flat(element) -> bool:
+    """Whether an image holds more than one value."""
+    pixels = np.asarray(element["image"])
+    return bool(pixels.min() != pixels.max())
+
+
 def worth_training_on(pipeline: Pipeline) -> Pipeline:
-    """The old url loader's checks, as stages."""
-    return (pipeline.filter_map(images.DecodeImage()).filter(images.MinSide(16)).filter(images.MaxAspect(2.4))
-            .filter(images.NotFlat()))
+    """The old url loader's checks, as stages: a library predicate and two of a user's own, each counted
+    under the reason it is given (`Pipeline.filter`)."""
+    return (pipeline.filter_map(images.DecodeImage()).filter(images.MinSide(16))
+            .filter(not_elongated, reason="too_elongated").filter(not_flat, reason="flat"))
 
 
 def test_a_web_image_flow_trains_on_the_good_images_and_counts_each_drop_by_reason(tmp_path):
