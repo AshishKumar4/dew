@@ -75,19 +75,20 @@ def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(widt
 
 
 @COMPILES_ON_CPU
-def test_a_pinned_schedule_leaves_its_natural_rewalk_its_own():
+@pytest.mark.parametrize("width, block_k", [(64, 256), (128, 128)])
+def test_a_pinned_schedule_leaves_its_natural_rewalk_its_own(width, block_k):
     """An H100's forward pinned to defer its weighted values (`Tiles.ahead`) rewalks at the tiles the same
     config unpinned does: the rewalk's candidates are judged at their own schedule, as `Tiles.relaunch`
-    launches them, not the main walk's (row 15201)."""
+    launches them, not the main walk's (row 15201: at width 64 a 64 x 256 rewalk holding deferred weights
+    states 298 registers past 240, so the pin's schedule dropped it)."""
     spans = template.spans(8192, 8192, 2, causal=True)
-    query = jnp.zeros((2, 8192, 32, 128), jnp.bfloat16)
-    key = jnp.zeros((2, 8192, 8, 128), jnp.bfloat16)
+    query = jnp.zeros((2, 8192, 32, width), jnp.bfloat16)
+    key = jnp.zeros((2, 8192, 8, width), jnp.bfloat16)
     with generation.assumed("sm90"):
         op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
                                                   natural=attention_mosaic.NATURAL)
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        walks = [op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=ahead))
+        walks = [op.completed(ba, attention_mosaic.Tiles(64, block_k, 3, 2, family=WGMMA, ahead=ahead))
                  for ahead in (None, True, False)]
     rewalks = {(walk.relaunch_k, walk.relaunch_consumers, walk.relaunch_columns) for walk in walks}
     assert len(rewalks) == 1 and walks[0].relaunch_k is not None, walks
-
