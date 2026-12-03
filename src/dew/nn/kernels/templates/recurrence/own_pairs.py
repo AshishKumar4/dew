@@ -156,7 +156,8 @@ def own_bands(queries, staged: tuple, betas, bands, *, products: tuple[str, ...]
     rows are `reads`' (staged as the keys) where given, each scaled by its write strength."""
     keyed, decayed = staged
     refs = tuple(ref for ref in (queries, keyed, decayed, betas, reads, bands) if ref is not None)
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),) * len(refs), return_type=())(
+    # Every operand only read (`mosaic.READ`, as a launch's read-only input is declared), the bands written.
+    plgpu.inline_mgpu(arg_types=(mosaic.READ,) * (len(refs) - 1) + (plgpu.RefType(),), return_type=())(
         lambda ctx, *refs: _own_bands(*refs, products=products, unit_pairs=unit_pairs,
                                       reads=reads is not None))(*refs)
 
@@ -387,7 +388,9 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
             _own_read(call, products, forms, outs, threaded, bands, landing, row=row, head=h, scale=scale)
 
         def prologue():
-            if shifts:
+            # A staging of its own where the pairs are not taken by thread (`shifts`, `()` there): a ref, no
+            # truth value of its own (JAX 0.12.1.post4's refs take theirs from their array, ambiguous).
+            if not by_thread(call):
                 own_zeroed(call, shifts)
             for summed in threaded[-1:]:
                 for o in range(len(products)):

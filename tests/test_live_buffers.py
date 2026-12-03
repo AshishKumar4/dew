@@ -68,6 +68,36 @@ def test_a_compiles_peak_holds_its_parameters_and_the_temporaries_it_reads_at_on
     assert sum(buffer.bytes for buffer in temporaries) <= compiled.memory_analysis().temp_size_in_bytes
 
 
+def test_an_assignment_of_no_buffer_states_no_live_set():
+    """A compile XLA stopped before optimizing, its entry arguments alone over its memory limit, states an
+    assignment of its arguments' allocations and no buffer: it states no live set, not an empty one."""
+    assignment: Any = empty_assignment()
+    allocation = assignment.buffer_allocations.add()
+    allocation.index, allocation.size = 0, 256 * 256 * 4
+    allocation.is_entry_computation_parameter, allocation.parameter_number = True, 0
+    module = module_bytes(
+        "HloModule stopped\n\nENTRY main {\n  ROOT p0 = f32[256,256]{1,0} parameter(0)\n}\n")
+
+    class Stopped:
+        def buffer_assignment(self):
+            return assignment.SerializeToString()
+
+        def entry_arguments(self):
+            return None
+
+        def runtime_executable(self):
+            return self
+
+        def hlo_modules(self):
+            return [self]
+
+        def as_serialized_hlo_module_proto(self):
+            return module
+
+    assert peak_live(Stopped()) is None
+    assert live_intervals(Stopped()) is None
+
+
 INTERVALS = (FIXTURES / "intervals.hlo").read_text()
 
 

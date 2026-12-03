@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
@@ -49,6 +49,23 @@ def step_noise(shape: tuple[int, ...], count: int,
     key = jax.random.PRNGKey(0)
     return [np.asarray(jax.random.normal(jax.random.fold_in(key, index), shape, jnp.float32),
                        dtype) for index in range(count)]
+
+
+def reads_draws(walk: Callable[[list[np.ndarray]], Mapping[str, np.ndarray]],
+                noises: list[np.ndarray]) -> bool:
+    """Whether a walk reads its per-step draws: `walk(noises)`, its float32 latents and VJP under the draws
+    Dew's solver makes (`step_noise`), and the walk under zeros differ in a leaf."""
+    drawn, still = walk(noises), walk([np.zeros_like(noise) for noise in noises])
+    return any(not np.array_equal(drawn[leaf], still[leaf]) for leaf in drawn)
+
+
+def kept_apart(recorded: Mapping[str, np.ndarray], again: Iterable[str]) -> dict[str, np.ndarray]:
+    """A recording's arrays, its provenance and those of every case named in `again` (each case's under its
+    `<case>.` prefix) left out: the cases a recording made again of the draw-reading cases alone keeps as it
+    recorded them (`--drawing`)."""
+    prefixes = tuple(f"{name}." for name in again)
+    return {key: value for key, value in recorded.items()
+            if key != "provenance" and not key.startswith(prefixes)}
 
 
 @contextlib.contextmanager

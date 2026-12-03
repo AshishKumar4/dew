@@ -8,6 +8,8 @@ state `h_t = a_t h_{t+1} + b_t`. A chunked recurrence's backward walks its chunk
 scan's, mamba_ssm's selective_scan_bwd_kernel.cuh, a BlockScan a state forward and a reverse one back).
 Interpreted, the scan is XLA's (`lax.associative_scan`)."""
 
+import functools
+import operator
 from collections.abc import Callable
 
 import jax
@@ -250,7 +252,7 @@ def summed(values: jax.Array, exchanged, *, interpret: bool = False) -> jax.Arra
     warps' aggregates through `exchanged` (`scratch()`'s)."""
     positions = values.shape[0]
     if interpret:
-        return values.sum()
+        return _tree_summed(values)
     total: Callable[..., jax.Array] = plgpu.inline_mgpu(
         arg_types=(blocked(positions), plgpu.RefType()),
         return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=plgpu.Layout.WG_SPLAT(())),
@@ -296,6 +298,23 @@ def inverse_norm(values: jax.Array, eps: float, exchanged, *, group: int | None 
     if group is not None:
         return 1.0 / jnp.sqrt(grouped_summed(values * values, group, interpret=interpret) + eps)
     return 1.0 / jnp.sqrt(summed(values * values, exchanged, interpret=interpret) + eps)
+
+
+def _tree_summed(values: jax.Array) -> jax.Array:
+    """`summed` interpreted in the order the kernel reduces (`_summed`, Mosaic GPU's
+    `FragmentedArray.reduce`): each thread's positions in turn (its one register, `blocked`'s vector), a
+    warp's lanes by its butterfly from stride 1 up (each lane with its neighbour first), then the warps'
+    aggregates in pairs, `(w0 + w1) + (w2 + w3)`. XLA's own reduction of a block summed its positions in
+    order, a thousand roundings where the kernel takes a few dozen: the selective scan's skip gradient, its
+    every token's product exact, 1.501 times the portable scan's distance from float64 once the portable math
+    summed its skip blocked (`precision.broadcast_summed`, JAX 0.12.1.post6 pin's 5d53963ac7)."""
+    held = values.reshape(THREADS, -1)
+    lanes = functools.reduce(operator.add, (held[:, i] for i in range(held.shape[1])))
+    lanes = lanes.reshape(THREADS // WARP, WARP)
+    while lanes.shape[1] > 1:
+        lanes = lanes[:, 0::2] + lanes[:, 1::2]
+    warps = lanes[:, 0]
+    return (warps[0] + warps[1]) + (warps[2] + warps[3])
 
 
 def _summed(x: fa.FragmentedArray, exchanged):

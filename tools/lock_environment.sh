@@ -21,16 +21,22 @@ RESOLVED=2026-10-12T00:00:00Z
 # Dew's own FlashAttention wheels resolve as they stood when 0.3.12 was published (PyPI's upload times,
 # 2026-11-15T00:58:08-00:58:16Z), past the pins the locks hold (-P); nothing else moves.
 FLASH=2026-11-15T00:59:00Z
-# What of JAX's own builds Dew's package index does not serve (libtpu) resolves as it stood when jaxlib
-# 0.12.0.1 was published, which the jax build Dew carries its patches on pins exactly; jaxlib and the CUDA
-# plugins are the index's (`UNDATED`). Nothing else moves.
-JAXLIB=2026-10-21T22:00:00Z
+# What of JAX's own builds Dew's package index does not serve (libtpu), and ml-dtypes, whose 0.7.0 (PyPI,
+# 2026-11-16T16:20:26Z) jax 0.12.2 requires, resolve as they stood when jaxlib 0.12.1 was published (PyPI,
+# 2026-11-18T13:58:54Z), whose libtpu (0.0.53.*, jax's setup.py) the jax build Dew carries its patches on pins
+# exactly; jaxlib and the CUDA plugins are the index's (`UNDATED`). Nothing else moves.
+JAXLIB=2026-11-18T14:00:00Z
 # The agent environments' SDKs resolve as they stood when their adapters were written: OpenEnv
 # 0.9.0 and Daytona 0.225.0 with the API clients it pins to its own version.
 ENVIRONMENTS=2026-10-17T00:00:00Z
 # certifi resolves past RESOLVED to 2026.10.19, the first without the emSign root whose intermediates'
 # keys were compromised (constraints.txt holds that floor); nothing else moves.
 CERTIFI=2026-10-20T03:00:00Z
+# orbax-checkpoint resolves as it stood when 0.12.9 was published (PyPI, 2026-11-03T01:30:42Z), the first whose
+# save lets go of its source arrays once their host transfer is done, with the etils 1.15.0 it requires
+# (2026-11-02). 0.12.7's commit coroutine held the arrays until the write landed: a full device copy of a scanned
+# run's stacked weights and moments (row 12132). constraints.txt holds that floor; nothing else moves.
+ORBAX=2026-11-03T01:31:00Z
 # Every package Dew's package index (constraints.txt's extra indexes: the index, and a release under test's
 # staging of it) serves its own builds of, as their root pages list them (the fork's patch_stack.py writes
 # them: jax, qwix), takes no date: the index's static pages give no upload times, which a date would need.
@@ -40,15 +46,21 @@ INDEXES=$(sed -n 's/^--extra-index-url //p' constraints.txt)
 UNDATED=$(for index in $INDEXES; do curl -fsS "${index%/}/" | sed -n 's|.*<a href="\([^/"]*\)/">.*|\1|p'; done |
   sort -u)
 [ -n "$UNDATED" ] || { echo "Dew's package index ($INDEXES) lists no package" >&2; exit 1; }
-# Each package of a dated list the index does not serve (`UNDATED`), with its date: `--exclude-newer-package
-# NAME=DATE -P NAME`.
+# Each package of a dated list read again (`-P NAME`), and dated where the index does not serve it (`UNDATED`):
+# `--exclude-newer-package NAME=DATE`. One the index serves is read again too, though undated: each is pinned exactly,
+# so no version moves, and its entry takes every file the index has for it now, where a lock kept the files of its
+# last one (2026-12-02: 0.12.2.post4's jaxlib kept its Linux wheels' hashes alone, its macOS and Windows wheels
+# attached since).
 dated() {
   date=$1
   shift
   for package in "$@"; do
-    case " $(echo $UNDATED) " in *" $package "*) ;; *) echo --exclude-newer-package "$package=$date" -P "$package" ;; esac
+    case " $(echo $UNDATED) " in *" $package "*) echo -P "$package" ;; *) echo --exclude-newer-package "$package=$date" -P "$package" ;; esac
   done
 }
+# fasttext-numpy2-wheel (datatrove[processing]'s, the ci extra's curation) is read again each lock: Dew's package
+# index serves its 0.9.2 alone, PyPI's files with Dew's Windows wheels beside them (the fork's
+# build-fasttext-windows.yml), so its version cannot move and its entry takes every file of it the index has.
 # resolve <python> <output> <uv arguments>: pyproject.toml under constraints.txt, as the locks resolve it.
 resolve() {
   python=$1 output=$2
@@ -58,7 +70,9 @@ resolve() {
     --exclude-newer-package "dew-flash-attn-cu13=$FLASH" -P dew-flash-attn-cu12 -P dew-flash-attn-cu13 \
     $(for package in $UNDATED; do echo --exclude-newer-package "$package=false"; done) \
     --exclude-newer-package "certifi=$CERTIFI" -P certifi --emit-index-url \
-    $(dated "$JAXLIB" jaxlib jax-cuda12-plugin jax-cuda12-pjrt jax-cuda13-plugin jax-cuda13-pjrt libtpu) \
+    -P fasttext-numpy2-wheel \
+    $(dated "$JAXLIB" jaxlib jax-cuda12-plugin jax-cuda12-pjrt jax-cuda13-plugin jax-cuda13-pjrt libtpu ml-dtypes) \
+    $(dated "$ORBAX" orbax-checkpoint etils) \
     $(for package in openenv daytona daytona-api-client daytona-api-client-async daytona-toolbox-api-client \
         daytona-toolbox-api-client-async daytona-analytics-api-client daytona-analytics-api-client-async; do
       echo --exclude-newer-package "$package=$ENVIRONMENTS"; done) \

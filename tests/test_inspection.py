@@ -9,10 +9,9 @@ import numpy as np
 import optax
 import pytest
 import test_run_budgets
-from reference_error import assert_computes_the_oracle
+from reference_error import assert_fp32_reduction_bound
 
 from dew.data.dataset import Loader
-from dew.nn.inspection import statistics
 from dew.training import Inspection, MeshSpec, Trainer, TrainerAdvanced, inspected
 
 BATCH, RATE = 8, 0.25
@@ -194,15 +193,15 @@ def test_a_watched_layers_cotangent_is_summarized_as_the_losses_cotangent_there(
     """With cotangents watched, a sampled step summarizes the loss's cotangent at each watched block's
     output (row 2324): the root mean square, mean and shares it logs are those of the cotangent Linen's
     own perturbation of the block's output receives under the same loss, from a probe's few numbers
-    rather than a tensor of the output's size; its gradients and activations are the unwatched step's to
-    the bit."""
+    rather than a tensor of the output's size, within the float32 rounding of the step that sums them of
+    that cotangent's float64 oracle; its gradients and activations are the unwatched step's to the bit."""
 
     class Perturbed(nn.Module):
-        """`Stacked(scanned=False)`'s layers under its names, the second block's output perturbed."""
+        """`Stacked(scanned=False)`'s layers under its names, the second block's output perturbed, in its
+        input's dtype."""
 
         @nn.compact
         def __call__(self, x):
-            x = x.astype(jnp.float32)
             for index in range(3):
                 x, _ = Block()(x)
                 if index == 1:
@@ -217,17 +216,22 @@ def test_a_watched_layers_cotangent_is_summarized_as_the_losses_cotangent_there(
     watched, unwatched = logged(cotangents=True), logged(cotangents=False)
     state, _, _ = watched_run(Stacked(scanned=False), None).place()
     params = jax.device_get(state.variables)["params"]
-    perturbations = Perturbed().init(jax.random.key(0), jnp.asarray(ROWS))["perturbations"]
+    with jax.enable_x64(new_val=True):
+        wide, rows = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), (params, ROWS))
+        perturbations = Perturbed().init(jax.random.key(0), rows)["perturbations"]
 
-    def loss(perturbations):
-        outputs = Perturbed().apply({"params": params, "perturbations": perturbations}, jnp.asarray(ROWS))
-        return jnp.mean(jnp.square(outputs[:, 0]))
+        def loss(perturbations):
+            outputs = Perturbed().apply({"params": wide, "perturbations": perturbations}, rows)
+            return jnp.mean(jnp.square(outputs[:, 0]))
 
-    expected = statistics(jax.grad(loss)(perturbations)["block_1"])
+        cotangent = np.asarray(jax.grad(loss)(perturbations)["block_1"], np.float64)
+    expected = {"rms": np.sqrt(np.mean(np.square(cotangent))), "mean": np.mean(cotangent),
+                "non_finite": np.mean(~np.isfinite(cotangent)), "zero_fraction": np.mean(cotangent == 0)}
+    # The step's float32 forward, backward and sums of the cotangent's entries: at most ROWS.size roundings
+    # along any of them, each of the entries' size (their RMS).
     for statistic in ("rms", "mean", "non_finite", "zero_fraction"):
-        # Each statistic sums the cotangent's entries, each entry its rows' squared outputs' derivatives.
-        assert_computes_the_oracle(watched[f"inspect/cotangents/Block_1/{statistic}"], expected[statistic],
-                                   f"the watched block's cotangent {statistic}", roundings=ROWS.size)
+        assert_fp32_reduction_bound(watched[f"inspect/cotangents/Block_1/{statistic}"], expected[statistic],
+                                    expected["rms"], ROWS.size)
     assert {name: value for name, value in watched.items() if "/cotangents/" not in name} == unwatched
 
 
