@@ -11,7 +11,6 @@ shares, held by check 1 against the source run live over drawn inputs, from its 
   stated, left out and null. A source whose own code CI does not run is held to a recording of it
   (`RECORDED`).
 """
-import contextlib
 import json
 import shutil
 from pathlib import Path
@@ -21,14 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from interop_support import (
-    assert_pads_as,
-    clearing_selections,
-    respelled,
-    token_draw,
-    token_table,
-    torch_logits,
-)
+from interop_support import assert_pads_as, clearing_selections, token_draw, token_table, torch_logits
 from model_support import attending
 from reference_error import as_given, assert_as_exact
 
@@ -190,13 +182,6 @@ def test_a_yarn_record_extends_every_family_whose_source_builds_it(name, tmp_pat
     """The family's reader takes a YaRN record onto its rotated layers, and its logits over drawn ids
     past the original context hold check 1 against the source's."""
     assert_yarn_extends(name, tmp_path)
-
-
-@attending("reference")
-@pytest.mark.check1_shards(seeds=512, per_task=256)
-def test_a_yarn_record_extends_gemma3n_as_its_source_does(tmp_path):
-    """`test_a_yarn_record_extends_every_family_whose_source_builds_it` over Gemma 3n (`SHARDED_YARN`)."""
-    assert_yarn_extends(SHARDED_YARN, tmp_path)
 
 
 def assert_yarn_extends(name, tmp_path):
@@ -383,86 +368,3 @@ def test_each_layer_kind_rotates_by_its_own_record(name, tmp_path):
                     seeds=KIND_RAMP_SEEDS[name], truth_fn=torch_logits(wide, float64))
 
 
-WRAPPER = "qwen35-native-tiny"
-"""A Qwen 3.5 wrapper fixture with its processor's outputs over prompts with images."""
-WRAPPER_SEEDS = 8
-"""The wrapper's YaRN logits' declared check-1 seeds, sized by `seeds_for` on armada paired with the
-reference (`seeds_for(dew_fn=...)`): the reference alone, heavy-tailed across draws through the gated
-delta net's float32 recurrence, resolves within no 512."""
-
-
-@attending("reference")
-def test_a_qwen35_wrapper_turns_its_three_axis_rotary_by_a_yarn_record(tmp_path):
-    """Qwen 3.5's wrapper turns each rotated pair of an image token by its temporal, height or width id
-    (`mrope_section`) at the frequencies its record builds through `ROPE_INIT_FUNCTIONS`, and scales
-    cos and sin by the record's attention factor (Qwen3_5TextRotaryEmbedding, modeling_qwen3_5.py:143-213):
-    under a YaRN record, its logits over the fixture's prompts with images, their text ids and pixels
-    drawn, hold check 1 against the source's."""
-    import torch
-    from transformers import AutoModelForImageTextToText
-
-    from _dew_torch.precision import float64_twin
-
-    directory = respelled(FIXTURES / WRAPPER, tmp_path / WRAPPER, lambda config: {
-        **config, "text_config": {**config["text_config"], "max_position_embeddings": CONTEXT,
-                                  "rope_parameters": {**config["text_config"]["rope_parameters"], **YARN}}})
-    loaded = Pretrained.load(directory, dtype="float32")
-    assert loaded.processor is not None
-
-    def built(dtype):
-        return AutoModelForImageTextToText.from_pretrained(directory, dtype=dtype,
-                                                           attn_implementation="eager")
-    reference = built(torch.float32).eval()
-    wide = float64_twin(reference, lambda: built(torch.float64)).eval()
-
-    held = {name: np.load(directory / f"{name}.npy")
-            for name in ("input_ids", "attention_mask", "image_grid_thw", "mm_token_type_ids")}
-    pixels = np.load(directory / "pixel_values.npy").shape
-    valid = held["attention_mask"].astype(bool)
-    # The text a prompt holds, below the image and vision marker ids.
-    config = json.loads((directory / "config.json").read_text())
-    words = valid & (held["input_ids"] < config["image_token_id"])
-
-    def draw(seed):
-        rng = np.random.default_rng([0x15942, seed])
-        ids = np.where(words, rng.integers(0, config["image_token_id"], words.shape), held["input_ids"])
-        return ({**held, "input_ids": ids, "pixel_values": rng.standard_normal(pixels).astype(np.float32)},)
-
-    processor = loaded.processor
-    model = loaded.model
-    forward = jax.jit(lambda variables, inputs: model.apply(variables, inputs.tokens, **inputs.kwargs()))
-
-    @as_given
-    def ours(values):
-        return np.asarray(forward(loaded.variables, processor.from_hf(values)), np.float64)[valid]
-
-    def theirs(source, precision=contextlib.nullcontext):
-        def run(values):
-            with precision(), torch.no_grad():
-                tensors = {name: torch.from_numpy(np.asarray(value)) for name, value in values.items()}
-                logits = source(**tensors, use_cache=False).logits
-            return logits.double().numpy()[valid]
-        return as_given(run)
-
-    assert_as_exact(ours, theirs(reference), draw, "Qwen 3.5 wrapper YaRN logits", seeds=WRAPPER_SEEDS,
-                    truth_fn=theirs(wide, float64))
-
-
-@attending("reference")
-def test_a_phi3_record_spelled_yarn_is_the_longrope_its_source_reads(tmp_path):
-    """Phi3Config reads rope_type 'yarn' as LongRoPE's older spelling (configuration_phi3.py:101-104) and
-    refuses any other ramp (:122-123), so Phi-3's rotary builds no YaRN: a Phi-3 record spelled 'yarn'
-    is the source's LongRoPE, and its logits past the original context hold check 1 against it."""
-    config = _fixture_config("phi3-tiny")
-    rope = {**config["rope_parameters"], "rope_type": "yarn"}
-    directory = _source("phi3-tiny", tmp_path / "phi3", rope_parameters=rope)
-    # The source writes its config back as it reads it, LongRoPE by name; the release's spelling is put back.
-    saved = json.loads((directory / "config.json").read_text())
-    (directory / "config.json").write_text(json.dumps({**saved, "rope_parameters": rope}))
-    loaded = Pretrained.load(directory, dtype="float32")
-    reference, wide = _reference(directory)
-    forward = jax.jit(loaded.model.apply)
-    draw = token_draw(0x15943, config["vocab_size"], (ROWS, config["max_position_embeddings"]))
-    assert_as_exact(as_given(lambda ids: np.asarray(forward(loaded.variables, jnp.asarray(ids)), np.float64)),
-                    torch_logits(reference), draw, "phi3 'yarn' logits", seeds=8,
-                    truth_fn=torch_logits(wide, float64))

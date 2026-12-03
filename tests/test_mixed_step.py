@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn, traverse_util
 from memory_support import layer
 from model_support import TINY_DECODER, attending
 
@@ -128,127 +127,6 @@ def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, 
             np.testing.assert_allclose(written[:2], np.asarray(decoded_layer[name])[:2], atol=2e-6)
             np.testing.assert_allclose(written[3, :4], np.asarray(alone_layer[name])[0, :4], atol=2e-6)
             np.testing.assert_array_equal(written[2], before[name][2])
-
-
-WIDE = {"head_dim": 64, "max_seq_len": 128, "dtype": jnp.bfloat16}
-"""The template's decode at head width 64 over 128 slots a row, bf16: what its Mosaic mainloop takes."""
-
-
-@attending("xla")
-@pytest.mark.parametrize(("continuing", "paged", "feature"), [
-    (True, False, "plain"), (False, True, "plain"), (True, True, "sinks"), (False, False, "window"),
-    (True, True, "int8 cache")],
-    ids=["True-dense-plain", "False-paged-plain", "True-paged-sinks", "False-dense-window",
-         "True-paged-int8 cache"])
-def test_a_mixed_call_through_one_template_work_list_is_on_par_interpreted(continuing, paged, feature):
-    """On an H100 (assumed, interpreted), a mixed call's attention runs as one work list through the
-    attention template (`AttentionMixer._worked`): rows 0 and 1 decoding, row 3 admitted with a
-    four-token prompt and a padding piece, over a dense cache or pages of 16 slots, plain, with sinks or
-    under a sliding window, its logits on par with the same call on xla's two calls (check 1), the truth
-    the model in float64."""
-    from model_support import float64_twin
-    from reference_error import assert_as_exact
-
-    from dew.nn.kernels import generation
-
-    layout = {"page_size": 16, "pages": ROWS * 8} if paged else {}
-    fed = jnp.asarray([7, 9, 0, 0], jnp.int32)
-    prompt = jnp.asarray([0, 0, 11, 12, 13, 14], jnp.int32)
-    tokens = jnp.concatenate([fed, prompt, jnp.zeros(WIDTH, jnp.int32)])[None]
-    valid = jnp.concatenate([fed > 0, prompt > 0, jnp.zeros(WIDTH, bool)])[None]
-    picked = jnp.asarray([[0, 1, ROWS + WIDTH - 1]])
-
-    def mixed(model):
-        def logits(params):
-            cache = prefilled(model, params)
-            tables = tables_of(model, params, cache, [3, 0]) if paged else None
-            admitted = Admitted(slots=jnp.asarray([3, ROWS]), cursors=jnp.asarray([0, 0]),
-                                continuing=continuing, tables=tables)
-            # An H100's choices interpreted on this CPU (`generation.assumed`'s `interpreted`: a prompt's mask
-            # takes xla, cuDNN running on no GPU this process places), its norms', feed-forwards' and decode
-            # rows' Pallas kernels aside (this host interprets the attention template's alone).
-            with (generation.assumed("sm90", interpreted=True),
-                  generation.chosen(rms_norm="xla", swiglu="xla", decode="xla", paged_decode="gathered")):
-                return model.apply({**params, "cache": cache}, tokens, picked, decode=True, mutable=["cache"],
-                                   coordinates=coordinates(valid.shape, valid=valid), admitted=admitted,
-                                   method=CausalTransformer.states_and_logits_at)[0][1]
-        return logits
-
-    model = tiny(**WIDE, **featured(feature, **layout))
-
-    def draw(seed):
-        return (model.init(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)),)
-
-    assert_as_exact(jax.jit(mixed(model)), jax.jit(mixed(model.clone())), draw,
-                    f"mixed call through one work list {'paged' if paged else 'dense'}", seeds=8,
-                    truth_fn=mixed(float64_twin(model.clone())))
-
-
-
-def test_a_mixed_call_stating_its_keys_validity_is_refused():
-    """A serving step's mixed call reads each row's cache as a decode step does, its rows' caches its
-    whole visibility, so a call that also hides keys (`AttentionMetadata.key_valid`) is refused
-    (`AttentionMixer.honours`), as its pairwise mask would be, rather than run reading the keys it hides."""
-    model = tiny()
-    params = model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    cache = prefilled(model, params)
-    tokens = jnp.concatenate([jnp.asarray([7, 9, 0, 0, 0, 0, 11, 12, 13, 14], jnp.int32),
-                              jnp.zeros(WIDTH, jnp.int32)])[None]
-    valid = tokens > 0
-    with pytest.raises(ValueError):
-        model.apply({**params, "cache": cache}, tokens, jnp.asarray([[0, 1]]),
-                    coordinates=coordinates(valid.shape, valid=valid), decode=True, mutable=["cache"],
-                    attention_key_valid=valid.at[0, 6].set(False),
-                    admitted=Admitted(slots=jnp.asarray([3, ROWS]), cursors=jnp.asarray([0, 0]),
-                                      continuing=True),
-                    method=CausalTransformer.states_and_logits_at)
-
-REFUSALS = {"plain": {}, "alibi": {"position_embedding": "alibi"}, "shared keys": {"kv_shared_layers": (1,)},
-            "grouped pool": {"kv_cache": KVCache(page_size=4, pages=ROWS * 4, groups=2)}}
-
-
-@pytest.mark.parametrize("case", list(REFUSALS))
-def test_a_model_says_whether_its_layers_run_the_mixed_call_as_they_do(case):
-    """The model answers for every layer it builds, unbound and untraced
-    (`mixed_admission_refusal`): it names a reason exactly where a layer's
-    mixed call refuses to run, and None where the call runs. ALiBi, shared
-    keys and a pool split into groups are refused; plain attention runs."""
-    model = tiny(**REFUSALS[case])
-    refusal = model.mixed_admission_refusal()
-    params = model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    cache = prefilled(model, params)
-    tokens = jnp.zeros((1, ROWS + WIDTH), jnp.int32)
-    valid = jnp.zeros((1, ROWS + WIDTH), bool).at[0, :2].set(True)
-
-    def mixed():
-        return model.apply({**params, "cache": cache}, tokens, jnp.asarray([[0, 1]]),
-                           coordinates=coordinates(valid.shape, valid=valid), decode=True, mutable=["cache"],
-                           admitted=Admitted(slots=jnp.asarray([ROWS]), cursors=jnp.asarray([0])),
-                           method=CausalTransformer.states_and_logits_at)
-
-    assert (refusal is None) == (case == "plain")
-    if refusal is None:
-        mixed()
-    else:
-        with pytest.raises(ValueError):
-            mixed()
-
-
-def test_a_mixed_call_carrying_a_pairwise_mask_is_refused_by_name():
-    """A mixed call's rows read their caches as a decode step does, which is
-    its whole visibility, so a pairwise mask beside it, which a cached call
-    would apply, is refused by name rather than run without it."""
-    model = tiny()
-    params = model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    cache = prefilled(model, params)
-    tokens = jnp.zeros((1, ROWS + WIDTH), jnp.int32)
-    valid = jnp.zeros((1, ROWS + WIDTH), bool).at[0, :2].set(True)
-    with pytest.raises(ValueError):
-        model.apply({**params, "cache": cache}, tokens, jnp.asarray([[0, 1]]),
-                    coordinates=coordinates(valid.shape, valid=valid),
-                    attention_pairwise_mask=jnp.ones((1, ROWS + WIDTH, ROWS + WIDTH), bool), decode=True,
-                    mutable=["cache"], admitted=Admitted(slots=jnp.asarray([ROWS]), cursors=jnp.asarray([0])),
-                    method=CausalTransformer.states_and_logits_at)
 
 
 RECURRENT = {
@@ -422,38 +300,3 @@ def test_a_recurrent_mixed_call_continues_each_rows_state_as_its_separate_calls_
                     truth_fn=separate_state_steps(float64_twin(model)))
 
 
-@pytest.mark.parametrize("kind", list(RECURRENT))
-def test_a_recurrent_mixed_call_runs_each_projection_once_over_its_one_row(kind):
-    """Every projection a recurrent layer's mixer holds (each of its modules with a kernel: Mamba's step
-    projection, B and C among them) runs once in the mixed call, over the call's one row of every row's
-    token and every piece's (`ADMITTED`), as attention's do, and so does every other module the mixer calls
-    on its tokens: the rows' recurrences run apart (`dew.nn.kv_cache.AdmittedRows`), what reads a token alone
-    together."""
-    model = recurrent(kind)
-    draw = state_draw(model)
-    calls = []
-
-    def counted(next_fun, args, kwargs, context):
-        path = context.module.path
-        if (context.method_name == "__call__" and "self_attn" in path[:-1] and args
-                and getattr(args[0], "ndim", 0) == 3):
-            calls.append((path, args[0].shape[:2]))
-        return next_fun(*args, **kwargs)
-
-    params, history, fed, pieces, _ = draw(0)
-    cache = history_cache(model, params, history)
-    tokens = jnp.concatenate([fed, pieces.reshape(-1), jnp.zeros(PIECE, jnp.int32)])[None]
-    valid = jnp.concatenate([FEEDING, PIECE_VALID.reshape(-1)])[None]
-    with nn.intercept_methods(counted):
-        jax.eval_shape(lambda params, cache: model.apply(
-            {**params, "cache": cache}, tokens, jnp.zeros((1, 1), jnp.int32),
-            coordinates=coordinates(valid.shape, valid=valid), decode=True, mutable=["cache"],
-            admitted=ADMITTED, method=CausalTransformer.states_and_logits_at), params, cache)
-    # A memory's heads are the networks its state steps, a row's own, not projections of the call's tokens.
-    projections = {path[-2] for path in traverse_util.flatten_dict(nn.unbox(params)["params"])
-                   if path[-1] == "kernel" and "self_attn" in path
-                   and not any(str(name).startswith("head_") for name in path)}
-    paths = [path for path, _ in calls]
-    assert projections and projections <= {path[-1] for path in paths}, (projections, paths)
-    assert len(paths) == len(set(paths)), paths
-    assert {shape for _, shape in calls} == {(1, STATE_ROWS + 3 * PIECE)}

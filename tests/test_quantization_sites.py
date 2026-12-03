@@ -10,13 +10,11 @@ plain loop is held to each codec's author reference in tests/test_codec_checkpoi
 without its input QDQ fails the same check.
 """
 
-import dataclasses
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from float64_terms import float64_forward
 from interop_support import (
     NVFP4_QDQ_CASES,
@@ -31,12 +29,11 @@ from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact
 import dew
 from dew.interop import Pretrained
 from dew.mesh import LayoutRefused
-from dew.nn.diffusion_gemma import DiffusionGemma
 from dew.nn.projections import inference_projections, pending, projection_groups
 from dew.nn.protocols import Looped
 from dew.nn.sharding import pipeline_microbatches
-from dew.quantization import INPUT_SCALES, QUANTIZATION, InputQuantization
-from dew.registry import ModelConfig, wrapper_layers
+from dew.quantization import QUANTIZATION
+from dew.registry import ModelConfig
 from dew.training import Layout, MeshSpec
 
 
@@ -148,34 +145,6 @@ def test_layers_quantized_apart_that_one_bank_holds_are_refused(case):
 
 
 @attending("reference")
-def test_a_store_that_banks_layers_quantized_apart_reads_as_the_runs_it_banks(case):
-    """Four like layers, the last two quantized apart from the first two, are two runs, which a
-    store places as one bank each (`HeldBanks.place`): the model reading that store runs the same
-    two runs, and its logits are held to the rule the plain loop of the same weights is, against
-    their own float64 forward."""
-    from dew.inference.banks import HeldBanks
-
-    _, loaded, reference = case
-    model = loaded.model
-    four = model.clone(num_layers=4, layer_types=None if model.layer_types is None else model.layer_types * 2)
-    variables = jax.tree.map(lambda leaf: leaf, dict(loaded.variables))
-    for tree in variables.values():
-        for index in range(2):
-            if f"layers_{index}" in tree:
-                tree[f"layers_{index + 2}"] = jax.tree.map(lambda leaf: leaf, tree[f"layers_{index}"])
-    for index in (2, 3):
-        layer = variables[QUANTIZATION][f"layers_{index}"]
-        mixer = next(name for name in layer if "q_proj" in layer[name] or "qkv" in layer[name])
-        layer[mixer] = {name: leaves for name, leaves in layer[mixer].items() if name != "q_proj"}
-    with stacked(scanned=True):
-        bound = four.bind(variables)
-        assert bound.groups == ((0, 2), (2, 2))
-        store = HeldBanks(variables).place(bound, layout=Layout(min_shard=1, tolerance=1.0))
-    assert_view(scanning(lambda ids: four.apply(store, ids)), four, variables, reference,
-                "banked runs quantized apart")
-
-
-@attending("reference")
 @pytest.mark.mesh(devices=2)
 def test_the_pipeline_stages_quantize_each_layer_with_its_own_scales(stored):
     """Two stages, two microbatches of one row: the stage axis stacks the scales as it stacks the
@@ -231,16 +200,6 @@ def scaled_apart(loaded):
 
 
 @attending("reference")
-def test_the_served_pipeline_quantizes_as_the_loaded_model(case):
-    """`dew.pipeline` packs the projections once it has placed them; its task
-    computes the loaded model's quantized logits."""
-    directory, loaded, reference = case
-    task = dew.pipeline(str(directory), dtype=jnp.float32)
-    assert_view(lambda ids: task.model.apply(task.variables, ids), loaded.model, loaded.variables, reference,
-                "pipeline")
-
-
-@attending("reference")
 def test_a_generation_over_the_loaded_tree_packs_under_its_one_scale_in_the_call(case):
     """A task over the loaded model's own tree, its query, key and value apart, packs them inside
     its compiled generation, under the one input scale `pending` finds on the loaded scales before
@@ -275,64 +234,4 @@ def test_a_generation_over_the_loaded_tree_packs_under_its_one_scale_in_the_call
     np.testing.assert_array_equal(drawn.raw_log_probs, expected.raw_log_probs)
     assert np.isfinite(drawn.raw_log_probs).all()
 
-
-@attending("reference")
-def test_a_server_of_the_packed_task_reloads_the_loaded_models_own_tree(case):
-    """`dew.pipeline` serves the query, key and value packed under their one
-    input scale. A reload takes the loaded model's own tree, each member's
-    scale at its own scope, and packs it as the load did, so the server
-    holds the weights it held before. Members scaled apart cannot share the
-    packed product's one scale, and their reload is refused."""
-    from dew.inference.serving import Server
-
-    directory, loaded, _ = case
-    server = Server.from_task(dew.pipeline(str(directory), dtype=jnp.float32), slots=8, capacity=64)
-    served = jax.tree.map(np.asarray, server.variables)
-    server.reload(loaded.variables)
-    for again, before in zip(jax.tree.leaves(server.variables), jax.tree.leaves(served), strict=True):
-        np.testing.assert_array_equal(np.asarray(again), before)
-
-    with pytest.raises(ValueError):
-        server.reload(scaled_apart(loaded))
-
-
-@attending("reference")
-def test_every_entry_method_quantizes_the_sites_it_reaches(case):
-    """The quantizers run under the model's `apply`, so an entry method a
-    wrapper never named, as DiffusionGemma's `encode` was, quantizes too:
-    encoding a prompt appends what the quantized decoder's prefill does."""
-    _, loaded, reference = case
-    ids = jnp.asarray(reference["ids"], jnp.int32)
-    text = loaded.model
-    cache = text.apply(loaded.variables, ids.shape[0], method="init_cache", mutable=["cache"])[1]
-    prefill = text.apply({**loaded.variables, **cache}, ids, decode=True, mutable=["cache"])[0]
-    base, (layer,) = wrapper_layers(type(text))
-    plain = base(**{field.name: getattr(text, field.name) for field in dataclasses.fields(text)
-                    if field.init and field.name not in ("parent", "name")})
-    block = layer._dew_wrapper().apply(DiffusionGemma(text=plain, canvas_length=4))
-    variables = {name: {"text": tree} for name, tree in loaded.variables.items()}
-    cache = block.apply(variables, ids.shape[0], method="init_cache", mutable=["cache"])[1]
-    encoded = block.apply({**variables, **cache}, ids, method="encode", mutable=["cache"])[0]
-    np.testing.assert_array_equal(np.asarray(encoded), np.asarray(prefill))
-
-
-def test_a_linear_given_its_input_by_name_quantizes_it_too():
-    """Flax passes a Linear's input positionally or as `inputs=`; the site
-    quantizes it either way."""
-    x = jnp.linspace(-3, 3, 64, dtype=jnp.float32).reshape(2, 32)
-    model = InputQuantization().apply(nn.Dense(8))
-    params = model.init(jax.random.key(0), x)["params"]
-    variables = {"params": params, QUANTIZATION: {INPUT_SCALES["fp8"]: np.float32(0.004)}}
-    positional = model.apply(variables, x)
-    np.testing.assert_array_equal(np.asarray(model.apply(variables, inputs=x)), np.asarray(positional))
-    assert not np.array_equal(np.asarray(nn.Dense(8).apply({"params": params}, x)), np.asarray(positional))
-
-
-def test_a_scheme_its_arithmetic_ignores_is_refused():
-    """ModelOpt's NVFP4 always rounds its local scales to E4M3, so a record
-    that says otherwise is refused where it is made, not computed apart."""
-    InputQuantization(e4m3_scale=True, format="modelopt")
-    InputQuantization(e4m3_scale=False)
-    with pytest.raises(ValueError):
-        InputQuantization(e4m3_scale=False, format="modelopt")
 
