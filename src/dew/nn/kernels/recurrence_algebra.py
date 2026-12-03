@@ -1442,6 +1442,7 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
 def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
                     blocks: int, gate, low, scale: float, dtype, summed: Callable[[list], jax.Array], *,
                     laid: tuple | None = None, column_scale=None,
+                    value_issue: Callable[..., jax.Array] | None = None,
                     apart: int = 0, behind: int = 0,
                     paired: bool = True) -> tuple[jax.Array, jax.Array | None]:
     """A chunk and value head's scores' gradient under a decay a head, `ds = do v^T` over the value blocks
@@ -1462,7 +1463,14 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     rows past its columns' first, as `chunk_scores`'. Without `paired` no pair terms (a call taking no
     decay gradient, `mainloop.Call.decayed`): no scores' product, None in their place."""
     scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)]) if paired else None
-    ds = summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)])
+    # Where `value_issue` is given (a call's operands in fp32's bf16 parts), the value blocks' products as it
+    # sums them, compensated across the blocks: in one accumulator, a later block's products accumulated onto
+    # the earlier ones' sum lost their bits to a tensor core's truncation, the keys' gradient of an fp32 rated
+    # call 1.548 times the reference's distance from float64 on a GH200 (row 15301), and a residual of the
+    # blocks' cancelling products stayed where float64 has none (row 15314). Where its gradients are not
+    # finite, the backward is taken again with the one accumulator's (`mainloop_backward.gradients`).
+    ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
+          else value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)]))
     if column_scale is not None:
         ds = ds * column_scale[None, :]
     column_gate, column_low = (gate, low) if laid is None else laid

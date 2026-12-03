@@ -17,6 +17,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 
 import gpu_flow
 import jax.numpy as jnp
+import pytest
 
 AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "attention": {
@@ -406,6 +407,43 @@ def covering(family: str) -> list[tuple[str, ...]]:
               if supported(family, tuple(combination.items()))]
     seeded = [dict(zip(AXES[family], case, strict=True)) for _, case in SEEDED.get(family, ())]
     return [tuple(combination.values()) for combination in pairwise(served, seeded)]
+
+
+def product_covering(axes: Mapping[str, Sequence], *, pairs: bool = True) -> list[tuple]:
+    """A test's cases over the product of `axes` (each a parameter's values by its name), as
+    `pytest.mark.parametrize` takes them: the fewest holding every pair of two parameters' values (or, where
+    not `pairs`, every value of each), chosen greedily in the product's order (`gpu_flow.greedy`), so a sweep
+    of axes no case reads together runs its pairs, not its product. Values are compared by position, so any
+    value (a dict, a dtype) serves."""
+    indexed = combinations({name: range(len(values)) for name, values in axes.items()})
+    left = {item for combination in indexed for item in gpu_flow.held(combination)
+            if pairs or len(item) == 1}
+    chosen = gpu_flow.greedy(indexed, left)
+    return [tuple(values[indexed[index][name]] for name, values in axes.items()) for index in chosen]
+
+
+def product_params(axes: Mapping[str, Sequence], *, pairs: bool = True) -> list:
+    """`product_covering`'s cases as `pytest.param`s for the argument names `axes`' keys join (a key naming
+    several, comma-separated, takes a tuple or a `pytest.param` of as many values a case), each case's marks
+    its values' and its id theirs joined: `pytest.mark.parametrize(",".join(axes), product_params(axes))`."""
+    def parts(name: str, value) -> tuple[tuple, tuple, str]:
+        if isinstance(value, type(pytest.param(None))):
+            return tuple(value.values), tuple(value.marks), value.id or "-".join(map(_named, value.values))
+        spread = tuple(value) if "," in name else (value,)
+        return spread, (), "-".join(map(_named, spread))
+
+    params = []
+    for case in product_covering(axes, pairs=pairs):
+        found = [parts(name, value) for name, value in zip(axes, case, strict=True)]
+        params.append(pytest.param(*(value for values, _, _ in found for value in values),
+                                   marks=[mark for _, marks, _ in found for mark in marks],
+                                   id="-".join(label for _, _, label in found)))
+    return params
+
+
+def _named(value) -> str:
+    """A case value's part of its id: a dtype's or function's name, else its text."""
+    return getattr(value, "__name__", None) or str(value)
 
 
 def pairwise(served: list[dict], seeded: list[dict],

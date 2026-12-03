@@ -1292,7 +1292,10 @@ def _abstract(*arrays) -> tuple:
 
 
 def _scaled_case(launch, tile, product, bound):
-    handoff = tile is None and bound is not None and launch.lacks_hook_span(bound, generation.gpu_target())
+    # A scaled launch hands no epilogue off (`HANDED_EPILOGUE`): one no fragment computes runs on XLA's
+    # sums (row 15323), as one the launch's fragment cannot span does (row 15063).
+    handoff = bound is not None and (bound.arguments['hooks'].handed is not None or (
+        tile is None and launch.lacks_hook_span(bound, generation.gpu_target())))
     return ScaledCase(tile, product, handoff)
 
 

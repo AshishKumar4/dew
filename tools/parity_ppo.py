@@ -46,10 +46,9 @@ def main() -> None:
 
     import jax
 
-    native = import_module("test_ppo")
     support = import_module("episode_support")
     policy = import_module("tool_policy")
-    trainer, rollout = native.build_ppo()
+    trainer, rollout = support.build_ppo()
     state = trainer.initial_state()
     episodes = support.collect(rollout.episodes, state)
     # verl reads one left-padded [prompt | response] row per call; rebuild that
@@ -77,19 +76,21 @@ def main() -> None:
     for row, episode in enumerate(episodes):
         episode_rewards[row, np.flatnonzero(token_mask[row])[-1]] = episode.reward
     episode_adv, episode_returns = compute_gae_advantage_return(
-        torch.tensor(episode_rewards), torch.tensor(values.reshape(token_mask.shape)), torch.tensor(token_mask),
-        torch.tensor(gamma), torch.tensor(lam))
+        torch.tensor(episode_rewards), torch.tensor(values.reshape(token_mask.shape)),
+        torch.tensor(token_mask), torch.tensor(gamma), torch.tensor(lam))
     # The small native models have a bigram policy and a diagonal feature
     # scale followed by Dense(1). Evaluate those same weights with torch,
     # then let verl compute every loss term and its autograd pullback.
     policy_table = torch.tensor(np.asarray(state.variables["params"]["policy"]["table"]))
-    policy_table = (policy_table + .4 * torch.sin(torch.arange(policy_table.numel()).reshape(policy_table.shape))).requires_grad_()
+    policy_table = (policy_table + .4 * torch.sin(
+        torch.arange(policy_table.numel()).reshape(policy_table.shape))).requires_grad_()
     weights = state.variables["params"]["critic"]
     kernel = torch.tensor(np.asarray(weights["value"]["kernel"]))
     kernel = (1.2 * kernel + torch.linspace(.5, -.4, kernel.shape[0])[:, None]).requires_grad_()
     scale = torch.tensor(np.asarray(weights["backbone"]["scale"]), requires_grad=True)
     bias = torch.tensor(np.asarray(weights["value"]["bias"]), requires_grad=True)
-    previous = torch.tensor(batch["input_ids"][:, policy.PROMPT - 1:policy.PROMPT + policy.RESPONSE - 1], dtype=torch.long)
+    previous = torch.tensor(batch["input_ids"][:, policy.PROMPT - 1:policy.PROMPT + policy.RESPONSE - 1],
+                            dtype=torch.long)
     actions = torch.tensor(batch["input_ids"][:, policy.PROMPT:], dtype=torch.long)
     policy_probs = torch.log_softmax(policy_table, dim=-1)[previous, actions]
     ref_table = torch.tensor(np.asarray(state.variables["params"]["policy"]["table"]))
@@ -98,7 +99,8 @@ def main() -> None:
     response_mask = torch.tensor(batch["response_mask"])
     pg, _ = compute_policy_loss_vanilla(torch.tensor(batch["old_log_probs"]), policy_probs,
         episode_adv.reshape(values.shape), response_mask, "token-mean", config, None)
-    vf, _ = compute_value_loss(critic_values, episode_returns.reshape(values.shape), torch.tensor(values), response_mask, clip)
+    vf, _ = compute_value_loss(critic_values, episode_returns.reshape(values.shape), torch.tensor(values),
+                               response_mask, clip)
     core = import_module("verl.trainer.ppo.core_algos")
     kl = (core.kl_penalty_forward(policy_probs, ref_probs, "k3") * response_mask).sum() / response_mask.sum()
     objective_loss = pg + coefficient * vf + .03 * kl
