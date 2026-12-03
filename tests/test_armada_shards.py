@@ -170,6 +170,16 @@ def test_a_sites_kept_rows_are_packed_apart_marked_as_the_sites_and_never_taken(
         ci.narrowed(whole, frozenset({holding[0]["key"]}))
 
 
+def test_a_sites_kept_row_a_task_did_not_find_is_stale_never_run_without_its_maps(ci):
+    """A check-1 site's kept row whose record a task did not find is said stale, however much time is left,
+    and never run there, where its judge would read no maps' draws; a cut file's or whole file's kept row
+    that fits still runs."""
+    kept = {"tests/test_site.py": ("AuthenticAMD-25-17", "abc")}
+    runs, stale = ci.afforded("3.12", ["tests/test_site.py"], "test_site", kept, 1e9)
+    assert runs == [] and [row["name"] for row in stale] == ["3.12:tests/test_site.py#test_site"]
+    assert ci.sited("test_site") and not ci.sited("2/4") and not ci.sited("")
+
+
 @KINDS
 def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them(
         ci, tmp_path, monkeypatch, site):

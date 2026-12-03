@@ -1083,6 +1083,12 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
     return sum(own.get(node, 0.0) for node in nodes) + COLD_SECONDS
 
 
+def sited(group: str) -> bool:
+    """Whether a row's `group` is a check-1 site's, its test's own: the plan's rows' groups are a file's whole
+    (""), a cut file's part (`k/n`) or a marked site's test (`plan`)."""
+    return bool(group) and re.fullmatch(r"[0-9]+/[0-9]+", group) is None
+
+
 def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple[str, str]],
              left: float) -> tuple[list[str], list[dict]]:
     """Of `tests` a task still has to run, those it runs and the rows of those it does not: a row its plan
@@ -1093,6 +1099,12 @@ def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple
     another)."""
     fitting, stale_rows, reading = [], [], run_keys.Reading()
     for name in tests:
+        # A check-1 site's kept row not found is never run here, where its judge would read no maps' draws:
+        # said stale, the queue runs its site again whole (review of the train CI's site split).
+        if name in kept and sited(group):
+            stale_rows.append(stale_row(python, name, group,
+                                        f"{KEPT_UNFOUND}a check-1 site's judge runs only beside its maps"))
+            continue
         # A lookup candidate not found on this worker's own key (`run_keys.LIMIT_ONLY`) is never run here.
         if name in kept and kept[name][1] == run_keys.LIMIT_ONLY:
             stale_rows.append(stale_row(python, name, group,
