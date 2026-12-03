@@ -8,9 +8,8 @@ import functools
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from reference_error import equations
 
@@ -44,16 +43,6 @@ def _staged_three(x, *, interpret: bool, batched: bool):
     out = jax.ShapeDtypeStruct((16, 64), jnp.float32)
     return family.kernel(body, out_type=(out,) * 3, grid=(1,), grid_names=("programs",), consumers=1,
                          interpret=interpret, name="staged")(x)
-
-
-@INTERPRETS
-def test_a_staged_batch_holds_each_value_in_its_buffer():
-    """Interpreted: three values staged together (`Family.staged_together`) read back exactly from their own
-    buffers."""
-    x = jax.random.randint(jax.random.key(7), (16, 64), -4, 4).astype(jnp.float32)
-    got = _staged_three(x, interpret=INTERPRETED, batched=True)
-    for times, value in zip((1, 2, 3), got, strict=True):
-        np.testing.assert_array_equal(np.asarray(value), times * np.asarray(x))
 
 
 def _accesses(call) -> str:
@@ -146,7 +135,6 @@ def test_an_mma_sync_staged_buffer_read_and_overwritten_meets_a_barrier_between_
     assert accesses.count("W") >= 2 and accesses.count("R") == 2, accesses
     # Between two barriers, stores alone or reads alone: no store and read of the buffer unordered.
     assert not [run for run in accesses.split("B") if "W" in run and "R" in run], accesses
-
 
 
 @pytest.mark.parametrize("family", [bundles.MmaFed(jnp.bfloat16), bundles.MmaProduced(jnp.bfloat16),

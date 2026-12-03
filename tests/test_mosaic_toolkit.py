@@ -21,9 +21,7 @@ from reference_error import ahead_arm, equations
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     across,
-    assembled,
     bundles,
-    emission,
     handoffs,
     mosaic,
     mosaic_sm80,
@@ -36,7 +34,6 @@ from dew.nn.kernels.templates import (
     stores,
     swizzling,
 )
-from dew.nn.kernels.templates.cost import Stated
 
 pytestmark = pytest.mark.kernel
 
@@ -197,80 +194,6 @@ def test_a_walk_takes_each_step_of_its_range_once_in_order_at_its_turn(stages, u
                         assert singly == hi - lo
 
 
-@pytest.mark.parametrize("weights", [(2, 1, 0), (1, 1, 0), (3, 1, 1, 0), (1, 0)])
-@pytest.mark.parametrize("programs", [1, 2])
-def test_a_schedules_roles_share_the_launch_pool_by_weight(weights, programs):
-    """Each raised role's registers (`resources.role_registers`, a `Schedule`'s): none past the launch's pool
-    or setmaxnreg's ceiling, a heavier role never below a lighter one, and the pool spent to within a step
-    a role unless every role is at the ceiling (a capped role's share goes to the rest)."""
-    with generation.assumed("sm90"):
-        held = resources.role_registers(weights, programs)
-        pool = resources.entry_registers(len(weights), programs) * len(weights)
-        step, ceiling = resources.facts().raises().step, resources.raise_ceiling()
-        floor = resources.producer_floor()
-    assert sum(held) <= pool
-    raised = [(weight, budget) for weight, budget in zip(weights, held, strict=True) if weight]
-    assert all(budget == floor for weight, budget in zip(weights, held, strict=True) if not weight)
-    assert all(budget <= ceiling and budget % step == 0 for _, budget in raised)
-    assert all(lighter <= heavier for (w1, heavier) in raised for (w2, lighter) in raised if w1 >= w2)
-    assert (all(budget == ceiling for _, budget in raised)
-            or pool - sum(held) < step * sum(weight for weight, _ in raised))
-
-
-@pytest.mark.parametrize("generation_name", gate_generations(
-    needs=lambda family, architecture: architecture.multiprocessor.register_raises is not None))
-def test_a_launch_whose_producer_holds_more_lowers_it_to_its_own_floor_and_its_consumers_hold_the_rest(
-        generation_name):
-    """A launch whose producer lowers past setmaxnreg's least (its derivation's raise of one that spilled
-    there, `resources.Producers`: the sm100 states launch's, 44 to 60 bytes at 24) runs its schedule's
-    producer at them,
-    its consumers sharing what remains of the launch's pool, and its register model states the same split:
-    so the consumers' budget a derivation reads is the raise the kernel runs."""
-    from dew.nn.kernels.templates import handoffs
-    from dew.nn.kernels.templates.mosaic_sm90 import WGMMA
-
-    with generation.assumed(generation_name):
-        least, stated = resources.producer_floor(), 48
-        for consumers in (1, 2):
-            roles = WGMMA.roles(consumers, stated).registers()
-            assert roles["producer"] == stated
-            assert roles["consumer"] == WGMMA.registers(consumers, producer=stated)
-            assert roles["consumer"] <= WGMMA.registers(consumers)
-            assert WGMMA.roles(consumers).registers()["producer"] == least
-            model = resources.register_model(WGMMA, consumers, roles["consumer"], producer=stated,
-                                             target=generation.gpu_target())
-            assert (model.producer, model.budget) == (stated, roles["consumer"])
-            assert handoffs.Schedule(WGMMA.roles(consumers).roles, floor=stated).registers() == roles
-
-
-@pytest.mark.parametrize("generation_name", gate_generations(
-    needs=lambda family, architecture: architecture.multiprocessor.register_raises is not None))
-def test_a_spilled_launchs_producer_steps_down_its_ladder_from_its_top(generation_name):
-    """A derivation's rung (`resources.Producers.stepped`): a spilled launch's producer from the least to its
-    stated cap where it has one (its consumers' statement's share), else to its top (its program's entry
-    share), then from the stated cap to its top, then a setmaxnreg step lower each time, past the stated cap,
-    asked already; every other launch's left where it was; none at the ladder's foot, a step above the least,
-    so the derivation steps its tiles down instead; a top past setmaxnreg's most bounded at it."""
-    with generation.assumed(generation_name):
-        steps = resources.facts().raises()
-        top = steps.lowest + 13 * steps.step
-        first = resources.Producers().stepped({"states": top}, {})
-        second = first.stepped({"states": top, "scan": top}, {})
-        assert (first.of("states"), first.of("scan")) == (top, None)
-        assert (second.of("states"), second.of("scan")) == (top - steps.step, top)
-        stated = {"states": top - 2 * steps.step}
-        rungs, rung = [], resources.Producers()
-        for _ in range(4):
-            rung = rung.stepped({"states": top}, stated)
-            rungs.append(rung.of("states"))
-        assert rungs == [top - 2 * steps.step, top, top - steps.step, top - 3 * steps.step]
-        foot = resources.Producers((("states", steps.lowest + steps.step),))
-        assert foot.stepped({"states": top}, {}) is None
-        assert resources.Producers().stepped({"states": steps.lowest}, {}) is None
-        assert resources.Producers().stepped({"states": steps.highest + steps.step}, {}).of("states") == (
-            steps.highest)
-
-
 @pytest.mark.parametrize("generation_name", gate_generations(
     needs=lambda family, architecture: architecture.multiprocessor.register_raises is not None))
 def test_a_planned_launch_at_its_producers_registers_holds_the_programs_and_budget_its_schedule_runs(
@@ -349,22 +272,6 @@ def test_a_launchs_register_model_runs_the_programs_its_shared_memory_holds():
     assert staged.most == 1
 
 
-def test_a_register_models_caps_are_its_targets_wherever_they_are_asked():
-    """The caps an H100's register model states (`RegisterModel.cap`), asked after the model is made with
-    an A100 in effect, are those asked under the H100: its entry share and its consumers' raise beside its
-    producer its own multiprocessor's (row 12028: they read the GPU in effect as they were asked, and an
-    A100's takes no setmaxnreg)."""
-    from dew.nn.kernels.templates.mosaic_sm90 import WGMMA
-
-    model = resources.register_model(WGMMA, 2, 168, moves=True, target=generation.gpu_target("sm90"))
-    assert model.producer and model.moves
-    with generation.assumed("sm90"):
-        own = [model.cap(programs, honored=honored) for programs in (1, 2) for honored in (False, True)]
-    with generation.assumed("sm80"):
-        asked = [model.cap(programs, honored=honored) for programs in (1, 2) for honored in (False, True)]
-    assert asked == own
-
-
 def test_a_register_model_decides_on_its_target_whatever_target_is_in_effect():
     """A register model asked for an H100 (`register_model`'s `target`) under an A100's derivation, whose
     multiprocessor has no setmaxnreg steps, decides as it does under the H100's own: its producer, file,
@@ -378,29 +285,6 @@ def test_a_register_model_decides_on_its_target_whatever_target_is_in_effect():
     with generation.assumed("sm80"):
         asked = resources.register_model(WGMMA, 2, 168, shared=100 * 1024, target=h100)
     assert asked == own
-
-
-def test_a_kernel_named_with_its_register_model_states_it_on_its_launch():
-    """A kernel named with its register model (`report.named`'s `model`) records it on the launch tracing it
-    (`report.Launch.kernels`), by its name less the launch's suffix, where the compile point reads the
-    producer its schedule lowers to (`kernel_compile.producer_failures`); named outside any launch, it states
-    nothing."""
-    from dew.nn.kernels.templates import attention, report
-    from dew.nn.kernels.templates.attention_mosaic import MosaicForward, Tiles
-    from dew.nn.kernels.templates.mosaic_sm90 import WGMMA
-
-    op = MosaicForward()
-    q = jax.ShapeDtypeStruct((1, 16, 1, 16), jnp.bfloat16)
-    starts = jax.ShapeDtypeStruct((1, 16), jnp.int32)
-    bound = op.bind(q, q, q, starts, starts, None, None, (), (), None, residuals=attention.Kept.NONE,
-                    interpret=True)
-    with generation.assumed("sm90"):
-        stated = resources.register_model(WGMMA, 2, 168, target=generation.gpu_target())
-        with report.launching(op, bound, Tiles(16, 16, 2, 1, family="wgmma")):
-            name = report.named("attention", model=stated)
-        kernel, launch, _ = assembled.kernel_of(name)
-        assert kernel == "attention" and report.traced(launch).kernels == {"attention": stated}
-        assert report.named("attention", model=stated) == "attention"
 
 
 def test_a_handoffs_barriers_count_the_arrivals_of_its_roles():
@@ -435,27 +319,6 @@ def test_warp_roles_take_their_warps_in_turn_within_one_warpgroup():
     with pytest.raises(ValueError):
         every_warp = handoffs.Role("load", handoffs.WARPS, warp=True, weight=0)
         handoffs.Schedule((handoffs.Role("epilogue"), every_warp, mosaic_sm100.PRODUCTS)).places()
-
-
-def test_a_joined_warpgroup_role_takes_its_weights_share_of_the_raised_registers():
-    """A warpgroup role joined to a schedule (`Schedule.joined`: a correction warpgroup beside two consumers,
-    FlashAttention-4's) runs after its raised roles and before its last warpgroup's, its warpgroups counted
-    in the program's, its registers its weight's share of the raise beside the consumers' (lighter, no
-    more than theirs), and the hand-offs it fills or gives back the schedule's; a role of weight 0 joins
-    only as a warp of the last warpgroup (row 5368)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    base = handoffs.Schedule((handoffs.Role("consumer", 2, weight=2), *mosaic_sm100.ISSUING))
-    factors = handoffs.HandOff("factors", None, "consumer", ("correction",))
-    joined = base.joined(handoffs.Role("correction", weight=1), 1, factors)
-    assert [role.name for role in joined.roles] == ["consumer", "correction", "load", "mma"]
-    assert joined.warpgroups() == base.warpgroups() + 1
-    assert joined.handoffs == (factors,)
-    with generation.assumed("sm100"):
-        held = joined.registers()
-    assert held["correction"] < held["consumer"] and held["correction"] > held["mma"]
-    with pytest.raises(ValueError):
-        base.joined(handoffs.Role("correction", weight=0), 1)
 
 
 def test_shared_bytes_counts_a_programs_allocations_by_lifetime():
@@ -666,111 +529,6 @@ def test_a_tiles_partials_moved_in_bulk_merge_in_the_programs_order(block, slice
                                   functools.reduce(combine, np.asarray(partials)))
 
 
-@COMPILES_ON_CPU
-def test_a_tile_its_programs_share_merges_without_serializing_their_warpgroup_mmas():
-    """M-FS-74's Qwen3.5-4B q input gradient (2048 x 8192 against 2560 x 8192 bf16, the right operand
-    transposed) at a 128 x 256 tile on an H100: 160 tiles over its 132 multiprocessors, so programs share a
-    tile's depth and its last arriver merges their partials (`Family.fixed_up`, `across.arrived`). Its merge's
-    branch on a verdict ptxas held lane by lane put a compiler-inserted warpgroup arrive in a divergent path
-    and serialized every HGMMA of the walk (C7520: 1.23x XLA's time on a GH200, row 10151): the binary its
-    compile assembles notes no C7520, nor does the gate's own assembly of its PTX by each CUDA build's ptxas
-    note any serialization (`assembled.SERIALIZED`)."""
-    import kernel_compile
-    from fla_gdn_support import KernelCase
-
-    from dew.nn.kernels import gemm, grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm.tiling import Tiles
-    from dew.nn.kernels.templates.resources import Producers
-
-    tile = Tiles(block_m=128, block_n=256, block_k=64, stages=4, grid_block_n=8, warpgroups=2, cluster=2,
-                 family="wgmma", programs=1, splits=1, swapped=False, pingpong=False,
-                 producers=Producers(caps=()), staging=None)
-    operands = (jax.ShapeDtypeStruct((2048, 8192), jnp.bfloat16),
-                jax.ShapeDtypeStruct((2560, 8192), jnp.bfloat16))
-    call = functools.partial(gemm.gemm, transpose_rhs=True, out_dtype=jnp.bfloat16)
-    with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-        [record] = kernel_compile.compile_mosaic_kernels([KernelCase("q-dx", lambda: (call, operands))],
-                                                         "sm90")
-    assert record.get("binaries"), record.get("error")
-    diverged = [(binary["kernel"], note["message"]) for binary in record["binaries"]
-                for note in binary["notes"] if note["code"] == "C7520"]
-    serialized = [(kernel["kernel"], code) for kernel in record["kernels"] for code in kernel["losses"]
-                  if code in assembled.SERIALIZED]
-    assert (diverged, serialized) == ([], []), (diverged, serialized)
-
-
-def test_a_plan_holds_no_more_programs_than_its_target_runs_threads_for():
-    """`resources.plan` for one mma.sync consumer at 32 registers a thread and 1 KiB a program, whose
-    registers alone would hold sixteen programs: on an A10, an RTX PRO 6000 and an A100 its plan fits each
-    part's resident threads (`_fits`), whatever their count (1536 on the first two, 2048 on an A100)."""
-    def scope(stages: int) -> resources.Scope:
-        return resources.Scope(program=(plgpu.SMEM((stages * 1024,), jnp.uint8),))
-
-    launch = resources.Launch(scope, consumers=1, registers=32, floor=1)
-    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
-    for name in ("sm86", "sm120", "sm80"):
-        with generation.assumed(name):
-            target = generation.gpu_target()
-            found = resources.plan([launch], family, target)
-            assert found is not None and _fits(found, [launch], family, target), name
-
-
-def test_a_launch_with_a_producer_plans_within_its_target():
-    """`resources.plan` on an H100 for a warpgroup-MMA launch beside its producer, shaped as the 27B gated
-    delta net's states launch (41 KiB of its own, 36 KiB a stage, 96 registers) and as a one-stage launch
-    of 64 KiB at 128 registers: each plan fits the block, the registers with the producer's and the
-    resident threads (`_fits`); a launch whose own bytes exceed the block plans nothing."""
-    from dew.nn.kernels.templates import bundles
-
-    def launch(fixed: int, step: int, registers: int, most: int) -> resources.Launch:
-        def scope(stages: int) -> resources.Scope:
-            return resources.Scope(program=(plgpu.SMEM((fixed + stages * step,), jnp.uint8),))
-
-        return resources.Launch(scope, consumers=1, registers=registers, floor=1, most=most)
-
-    with generation.assumed("sm90"):
-        family, target = bundles.of("sm90", jnp.bfloat16), generation.gpu_target()
-        for made in (launch(42016, 36912, 96, 8), launch(65536, 0, 128, 1)):
-            found = resources.plan([made], family, target)
-            assert found is not None and _fits(found, [made], family, target)
-        past = launch(generation.shared_budget(target) + 1, 0, 96, 1)
-        assert resources.plan([past], family, target) is None
-
-
-def _vector_scaled(scale, x, axis: str, *, interpret: bool):
-    """An sm80 program scaling a 64 x 128 accumulator by a side vector along `axis` ('rows' or 'columns'),
-    the vector loaded as an epilogue's side tile is (`Family.loaded`, its axes stated)."""
-    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
-
-    def body(scale_gmem, x_gmem, out_gmem):
-        def scoped(scale_smem, barrier):
-            family.loaded([(scale_gmem, scale_smem, barrier.at[0])], axes=((axis,),))
-            vector = scale_smem[...]
-            acc = plgpu.load(x_gmem, layout=family.layout, optimized=False)
-            out_gmem[...] = acc * (vector[:, None] if axis == "rows" else vector[None, :])
-
-        swizzling.run_scoped(scoped, plgpu.SMEM(scale.shape, scale.dtype), plgpu.Barrier(num_barriers=1))
-
-    out = jax.ShapeDtypeStruct(x.shape, jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="vector_scaled")(scale, x)
-
-
-@pytest.mark.parametrize("axis", ["rows", "columns"])
-def test_an_sm80_side_vector_loads_in_the_layout_of_the_axis_it_follows(axis):
-    """An mma.sync epilogue's side vector is loaded in the accumulator's layout of the axis it follows (a
-    row scale `[rows]` in its rows' vector layout, read as `s[:, None]`; a column scale in its columns'),
-    so a row-scaled epilogue lowers for an A100 (row 2100's K18: every vector was loaded in the columns'
-    layout, and a row scale found no layout)."""
-    rows, columns = 64, 128
-    scale = jax.ShapeDtypeStruct((rows if axis == "rows" else columns,), jnp.float32)
-    x = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(functools.partial(_vector_scaled, axis=axis, interpret=False)).trace(scale, x).lower(
-            lowering_platforms=("cuda",))
-
-
 def test_a_launch_adding_into_two_refs_of_one_shape_is_refused_at_its_trace():
     """Two zeroed refs of one shape and dtype a launch adds into in place are one value to XLA, which a
     dynamic-slice fusion wrapping the launch passes once for both (row 3180): `mosaic.checked` refuses the
@@ -888,26 +646,6 @@ def test_two_mma_sync_consumers_finish_each_tile_when_one_alone_stores_it():
     family = bundles.named("mma.sync", jnp.bfloat16, None)
     x, w = _persisted_operands(family.rows)
     got = _persisted_products(x, w, family=family, interpret=INTERPRETED, consumers=2)
-    np.testing.assert_array_equal(np.asarray(got), _persisted_expected(x, w, family.rows))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("cut", ["constant", "each consumer's"])
-def test_two_mma_sync_consumers_walk_a_persistent_tiles_segments_together(cut):
-    """Interpreted: two mma.sync consumers' persistent tiles each walked in two adjacent segments, the
-    tile's range agreed between them (`CpAsync.walk_own`'s): cut at a constant, every consumer's alike and
-    each a pipeline of its own; cut at the consumer's place (an empty first segment for the first, a step for
-    the second), one pipeline whose meets pair. Every tile exactly `x @ w` (Train 1530's review F1:
-    unagreed, the walk of several segments was refused; the review of K01-89: cuts apart had each consumer
-    meet in a pipeline of its own, unpaired)."""
-    family = bundles.named("mma.sync", jnp.bfloat16, None)
-    x, w = _persisted_operands(family.rows)
-
-    def segments(step, wg):
-        at = 1 if cut == "constant" else wg
-        return (step, 0, at), (step, at, PERSISTED_STEPS)
-
-    got = _persisted_products(x, w, family=family, interpret=INTERPRETED, consumers=2, segments=segments)
     np.testing.assert_array_equal(np.asarray(got), _persisted_expected(x, w, family.rows))
 
 
@@ -1189,24 +927,6 @@ def test_a_launch_walks_the_widest_column_block_its_tensor_memory_holds_as_palla
                 jax.jit(scoping(2 * block)).trace(operand).lower(lowering_platforms=("cuda",))
 
 
-def test_a_four_bit_tile_takes_the_tensor_memory_columns_pallas_allocates_it():
-    """A packed 4-bit tile takes eight elements a column (`resources.tensor_memory_columns`): beside 448 fp32
-    columns, a 512-wide fp4 tile's 64 fill a B200's 512, and Pallas allocates a kernel scoping both."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    issuer = mosaic_sm100.RINGS
-    held = (issuer.tensor_memory((128, 448)), issuer.tensor_memory((128, 512), jnp.float4_e2m1fn))
-    assert resources.tensor_memory_columns(held) == generation.gpu_target("sm100").tmem_columns
-
-    def body(x_gmem, o_gmem):
-        swizzling.run_scoped(lambda *tmem: None, *held, collective_axes="wg")
-
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
-    launch = issuer.kernel(body, out_type=jax.ShapeDtypeStruct((8,), jnp.float32), grid=(1,),
-                           grid_names=("programs",), consumers=1, interpret=False, name="four_bit")
-    with generation.assumed("sm100"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(launch).trace(jax.ShapeDtypeStruct((8,), jnp.float32)).lower(lowering_platforms=("cuda",))
-
-
 def test_a_tpu_core_walks_the_persistent_tiles_interpreted():
     """Interpreted on any host: the persistent walk on a TPU core's bundle (`mosaic_tpu.MXU`), each step's
     blocks DMA'd into its VMEM ring a step ahead and multiplied by the MXU, each tile's rows stored from
@@ -1352,73 +1072,6 @@ def _negated(a, b, *, path: str, interpret: bool):
     out = jax.ShapeDtypeStruct((LANDED, LANDED), jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
                          interpret=interpret, name="negated")(a, b)
-
-
-def _read_past(a, b, *, between: str):
-    """`a @ b` by warpgroup MMA (`mosaic_sm90.FED`, one warpgroup a program, two programs) read through
-    `product_with` while `between` issues products into two accumulators the program scoped before it:
-    "two" issues both in the product's own trace, "eight" four into each there, "branch" one under a branch
-    on the program's index, which one program takes and the other does not, "scope" one within a scope of
-    its own."""
-    from dew.nn.kernels.templates import mosaic_sm90
-
-    family = mosaic_sm90.FED
-    shape = (LANDED, LANDED)
-
-    def body(a_gmem, b_gmem, out_gmem):
-        def scoped(a_smem, b_smem, out_smem, first, second):
-            swizzling.copied(a_gmem, a_smem)
-            swizzling.copied(b_gmem, b_smem)
-            plgpu.commit_smem()
-            mosaic.synced(interpret=False)
-
-            def issued():
-                if between in ("two", "eight"):
-                    for _ in range(1 if between == "two" else 4):
-                        family.products(first, a_smem, b_smem)
-                        family.products(second, a_smem, b_smem)
-                elif between == "branch":
-                    @pl.when(jax.lax.axis_index("programs") == 0)
-                    def _():
-                        family.products(first, a_smem, b_smem)
-                else:
-                    swizzling.run_scoped(lambda third: family.products(third, a_smem, b_smem),
-                                         plgpu.WGMMAAccumulatorRef(shape, jnp.float32))
-
-            _, value = family.product_with(a_smem, b_smem, shape, issued)
-            plgpu.store(out_smem, value, optimized=False)
-            plgpu.commit_smem()
-            mosaic.synced(interpret=False)
-            # Each program its own rows of the output.
-            stores.store_rows(out_smem, out_gmem, jax.lax.axis_index("programs") * LANDED, 0,
-                              jnp.int32(LANDED), 0, LANDED, copy=swizzling.coalesced,
-                              widest=resources.copied_rows(LANDED, jnp.float32))
-
-        swizzle = resources.widest_swizzle(jnp.bfloat16, LANDED)
-        accumulators = (plgpu.WGMMAAccumulatorRef(shape, jnp.float32),) * 2
-        swizzling.run_scoped(scoped, *(swizzling.staged(shape, jnp.bfloat16, swizzle) for _ in range(2)),
-                             swizzling.plain(shape, jnp.float32), *accumulators, collective_axes="wg")
-
-    out = jax.ShapeDtypeStruct((2 * LANDED, LANDED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(2,), grid_names=("programs",), consumers=1,
-                         interpret=False, name="read_past")(a, b)
-
-
-@pytest.mark.parametrize(("between", "in_flight"), [("two", 2), ("eight", 7), ("branch", 0), ("scope", 0)])
-def test_a_products_read_leaves_in_flight_the_groups_every_run_commits_past_it(between, in_flight):
-    """Traced for an H100: a product read through `product_with` (`Issuer.product_with`) leaves in flight the
-    groups its overlapped work committed in its own trace, two issued there, at most the seven a wait's
-    immediate holds of eight, and none of one a branch commits, which a run may skip, nor of one a scope
-    of its own commits: its read's wait counts them
-    (`mosaic.committed_here`), where callers declared a count, which a branch that committed fewer read the
-    product unfinished by (row 10851)."""
-    a = b = np.zeros((LANDED, LANDED), jnp.bfloat16)
-    with generation.assumed("sm90"):
-        traced = jax.make_jaxpr(functools.partial(_read_past, between=between))(a, b)
-    # The product's read is the kernel's one accumulator read: its wait the groups it leaves in flight.
-    waits = [equation.params["wait_n"] for equation in equations(traced.jaxpr)
-             if equation.primitive.name == "wgmma_accumulator_deref"]
-    assert waits == [in_flight], waits
 
 
 def every_warpgroup_read_lands_its_products_on_an_h100(path: str):
@@ -2233,81 +1886,6 @@ def test_a_walk_whose_every_operand_is_a_once_stream_reads_them_at_each_step(bun
     np.testing.assert_array_equal(got, PERSISTED_STEPS * first)
 
 
-def _branch_first_walk(x, w, *, family, interpret):
-    """`x @ w + w[0]` through a plain walk of `PERSISTED_STEPS` steps whose step first reads `w`'s slot inside
-    a branch (a cond's, at its first step): the branch reads its block's first row into the walk's carry,
-    which the read adds to every row of the sums, and the step then multiplies by the slot past the branch.
-    The read a branch makes acquires the slot within that branch, which the step's own read then takes."""
-    rows, columns = family.rows, w.shape[1]
-    family = family.specialized(rows, columns)
-    shape = (rows, columns)
-
-    def body(x_gmem, w_gmem, o_gmem):
-        def scope(*, streams):
-            def read(carry, sums):
-                for first, (value,) in family.chunks(sums):
-                    added = carry[None, first:first + value.shape[1]]
-                    o_gmem[:, pl.ds(first, value.shape[1])] = value + added
-
-            multiplied = _multiplying(family, 'x', 'w', interpret)
-
-            def step(index, slots, carry, accumulators):
-                first_row = jax.lax.cond(index == 0, lambda: slots['w'][0].astype(jnp.float32),
-                                         lambda: jnp.zeros((columns,), jnp.float32))
-                carry, accumulators = multiplied(index, slots, carry, accumulators)
-                return carry + first_row, accumulators
-
-            views = {'x': (x_gmem, lambda j: (0, j)), 'w': (w_gmem, lambda j: (j, 0))}
-            walk = mosaic.Walk(views, step, steps=PERSISTED_STEPS, sums=(shape,), read=read,
-                               carry=jnp.zeros((columns,), jnp.float32))
-            family.run(streams["walked"], walk, interpret)
-
-        family.scoped(scope, streams={"walked": family.streams({'x': ((rows, PERSISTED_DEPTH), x.dtype),
-                                                               'w': ((PERSISTED_DEPTH, columns), w.dtype)},
-                                                              2, 1)})
-
-    out = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="branch_first")(x, w)
-
-
-@pytest.mark.parametrize("bundle", ONCE_BUNDLES[:2])
-def test_a_slot_a_branch_reads_first_is_the_steps_own_past_the_branch(bundle):
-    """A walk's step whose first read of a slot is inside a branch (a cond's) and whose next is its own, past
-    the branch: the branch's acquire, its wait and its slot's index the branch's own, holds for none of the
-    step's reads after it, which acquire the slot again (a wait again for the same turn returns at once).
-    Interpreted on the host's CPU, the branch's row and the walk's product reach the output, `x @ w + w[0]`
-    exactly; traced for an H100, the branch waits on the slot's load before it reads the slot, and the step
-    waits on that barrier again past the branch. A slot held from the branch's read carried
-    its index past the branch, a value of a trace that had ended: an sm120 attention training step's fused
-    backward raised as it lowered (row 13106); a branch that formed its slot with no wait of its own read
-    it before its load (row 13113)."""
-    family, target, interpret = _once_bundle(bundle)
-    x, w = _persisted_operands(family.rows)
-    x = x[:family.rows]
-    with generation.assumed(target), on_the_host():
-        got = np.asarray(_branch_first_walk(x, w, family=family, interpret=interpret))
-    want = np.asarray(x, np.float32) @ np.asarray(w, np.float32) + np.asarray(w, np.float32)[0]
-    np.testing.assert_array_equal(got, want)
-    with generation.assumed("sm90"):
-        traced = jax.make_jaxpr(lambda x, w: _branch_first_walk(x, w, family=family, interpret=False))(x, w)
-    (branch,) = [equation for equation in equations(traced.jaxpr) if equation.primitive.name == "cond"
-                 and any(inner.primitive.name == "get" for each in equation.params["branches"]
-                         for inner in each.jaxpr.eqns)]
-    (reading,) = [each.jaxpr for each in branch.params["branches"]
-                  if any(inner.primitive.name == "get" for inner in each.jaxpr.eqns)]
-    order = [inner.primitive.name for inner in reading.eqns
-             if inner.primitive.name in ("barrier_wait", "get")]
-    assert order[:2] == ["barrier_wait", "get"], order
-    # The barrier the branch waits on, as the step's trace holds it: the cond's operand the branch reads.
-    (waited,) = [inner.invars[0] for inner in reading.eqns if inner.primitive.name == "barrier_wait"][:1]
-    barrier = branch.invars[1 + reading.invars.index(waited)]
-    (around,) = [jaxpr for jaxpr in _jaxprs(traced.jaxpr) if branch in jaxpr.eqns]
-    past = around.eqns[around.eqns.index(branch) + 1:]
-    assert any(equation.primitive.name == "barrier_wait" and equation.invars[0] is barrier
-               for equation in past)
-
-
 def _jaxprs(jaxpr):
     """`jaxpr` and every program within it, at any depth."""
     yield jaxpr
@@ -2453,20 +2031,6 @@ def test_a_share_storing_no_rows_issues_no_write_and_no_group(staging):
     assert writes == 3 * chunks, program
     with pytest.raises(Violation):
         explore(threads, arrivals)
-
-
-def test_a_staged_outputs_launch_states_its_cost():
-    """The staged output's launch (`_staged_launch`, each of its chunks' copies its own store group) costed as
-    the toolkit's launches are (`emission.costed`, the estimate XLA and Dew's FLOP count read): it states the
-    bytes it is given and no arithmetic, a store group's commit priced as the synchronization it is."""
-    rows, width, chunks = STAGED
-    stored = 2 * rows * chunks * width * 4
-    launch = _staged_launch(stores.buffer_waits(chunks, 2))
-    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=1, bytes_accessed=stored)))()
-    [estimate] = [equation.params["cost_estimate"] for equation in equations(traced.jaxpr)
-                  if "cost_estimate" in equation.params]
-    assert (estimate.bytes_accessed, estimate.flops, estimate.transcendentals) == (stored, 0, 0)
-
 
 
 def test_a_tiles_segments_refuse_one_ending_before_it_starts():

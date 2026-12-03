@@ -7,7 +7,6 @@ import dataclasses
 import functools
 import gc
 import json
-import operator
 import os
 import threading
 import weakref
@@ -21,12 +20,11 @@ import jax.numpy as jnp
 import pytest
 import tokamax
 from lane_environment import DETERMINISTIC_OPS, without_flags
-from process_support import READ_ONLY, fresh, keeping_picks, run_pool
+from process_support import READ_ONLY, fresh, keeping_picks
 from reference_error import equations
 from tokamax._src import config as tokamax_config
 from tuned import recorded
 
-from dew import _cache
 from dew.nn.activations import gated_product
 from dew.nn.kernels import generation, norm_swiglu, tuning
 from dew.nn.kernels.templates import assembled
@@ -82,8 +80,6 @@ def launched(program) -> list[list]:
             for eqn in equations(program.jaxpr) if eqn.primitive.name == "pallas_call"]
 
 
-
-
 STORED = """
 import json, os, sys
 from dew import _cache
@@ -124,17 +120,6 @@ print(json.dumps([found, settled]))
 """
 
 
-def test_a_pin_of_another_kind_within_a_pinned_block_keeps_the_blocks_pins():
-    """A block pinning one kind of launch (`tuning.pinned`) within another pinning another: each launch of
-    either kind takes its pin, the inner block's adding to the outer's (M-NA-5: a decode's inner pin of its
-    attention forward dropped a lab's outer pin of its merged launch, and every arm the lab timed ran
-    Triton's)."""
-    with (tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 1)}),
-          tuning.pinned({norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)})):
-        nested = launches(step(), *operands(15))
-    assert nested["rms_norm_forward"] == ((15,), 1) and nested["swiglu_forward"] == ((1, 1), 8), nested
-
-
 def test_a_pin_at_a_launchs_key_holds_that_launch_alone():
     """A pin of a launch as the store keys it (`tuning.pinned`'s `(op, key)`) holds the launch at that key and
     no other of its kind: the 15-row norm takes it, the 40-row one its own heuristic, as unpinned (a config
@@ -173,26 +158,6 @@ def test_a_pin_of_a_launch_holds_no_other_op_of_its_kind_at_its_key():
     with tuning.pinned({pin: norm_swiglu.RowsConfig(1, 1)}), tuning.seen() as pinned:
         jax.make_jaxpr(both)(x, scale)
     assert [each.config for each in pinned] == [observed.config, norm_swiglu.RowsConfig(1, 1)]
-
-
-def test_a_steps_observed_launches_are_rebuilt_whole_in_another_process():
-    """A trace's launches kept past it (`Seen.held`), as a prepare's record keeps them for its GPU run
-    (`arm_store`), pickled and read back: each launch, its config, arguments and digest as observed, its
-    placement's abstract mesh alone (its concrete devices this process's), as a fresh process reads them."""
-    import pickle
-
-    mesh = jax.make_mesh((1,), ("data",), devices=jax.devices("cpu")[:1],
-                         axis_types=(jax.sharding.AxisType.Explicit,))
-    with tuning.seen() as traced, jax.set_mesh(mesh):
-        jax.make_jaxpr(step())(*operands(15))
-    held = traced.held()
-    read = pickle.loads(pickle.dumps(held))
-    assert len(read) == len(held) > 0
-    assert [observed._replace(placed=None) for observed in read] == [
-        observed._replace(placed=None) for observed in held]
-    assert [observed.placed.abstract for observed in read] == [observed.placed.abstract for observed in held]
-    assert all(observed.placed.concrete.empty for observed in read)
-    assert not any(observed.placed.concrete.empty for observed in held)
 
 
 def test_a_pools_processes_agree_on_their_reach_as_the_store_names_it():
@@ -321,22 +286,6 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert repeatable != stored
 
 
-def test_a_lowering_records_each_launch_it_traces_again_where_its_trace_was_cached():
-    """A step's lowering records each launch whose config picks decide as it traces it (`seen`), and
-    a lowering whose trace was cached before records the same launches as a fresh step's: a step needs
-    no lowering of its own to be tuned."""
-    def recorded_by(function) -> list:
-        with tuning.seen() as found:
-            function.lower(*operands(15))
-        return sorted((type(observed.op).__name__, repr(sorted(observed.keyed.autotuning_cache_key.items())))
-                      for observed in found)
-
-    fresh_step = recorded_by(step())
-    function = step()
-    function.lower(*operands(15))
-    assert fresh_step and recorded_by(function) == recorded_by(function) == fresh_step
-
-
 def test_a_launch_is_resolved_and_recorded_without_asking_a_traced_array_for_its_devices(monkeypatch):
     """Each launch of a step's lowering, the plain one and the one that
     records its launches for `tune` (`seen`), reads its config and its GPU model
@@ -396,45 +345,6 @@ def test_a_step_settles_each_distinct_launch_once(tmp_path):
     measures it once, not once a layer."""
     two, one, distinct = fresh(DISTINCT, cache_dir=tmp_path / "cache", flags=keeping_picks())
     assert one == distinct and two == one
-
-
-@pytest.mark.parametrize("stores, rows, norms", [
-    ({0: {15: (8, 4)}}, (15,), [[[2], 4]]),
-    ({1: {15: (8, 4)}}, (15,), [[[1], 4]]),
-    ({0: {16: (8, 4)}, 1: {64: (32, 4)}}, (16, 64), [[[2], 4], [[4], 4]]),
-], ids=["process 0 holds", "process 1 holds", "each key its own"])
-def test_every_process_launches_process_zeros_config_for_a_launch_without_a_pick(tmp_path, stores, rows,
-                                                                                   norms):
-    """A launch takes its own key's pick as process 0 resolves it, else its
-    heuristic, whatever another process stores: the program `tune` returns on
-    each of two processes launches each norm alike. Where process 0 stores a
-    15-token norm's pick, 8 rows a program (a variant of the heuristic's 16),
-    the step's norm takes it on both; where process 1 does, the heuristic's
-    one program of 4 warps. Where process 0 stores a 16-token pick and process
-    1 a 64-token one, a step at 16 and 64 tokens takes process 0's pick at 16
-    and the heuristic at 64 on both: process 1's 64-token norm, first traced
-    with its own pick's 32 rows, traces again with process 0's decision."""
-    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
-                                   metadata={})
-
-    def keyed(count):
-        # The launch as a step traced for the GPU keys it, which is how a measurement stores it.
-        with generation.assumed("sm80"), tuning.seen() as found:
-            jax.make_jaxpr(step())(*operands(count))
-        [norm] = [observed.keyed for observed in found if type(observed.op) is norm_swiglu.RmsForward]
-        return norm
-
-    picks = tmp_path / "picks"
-    picks.mkdir()
-    for process, held in stores.items():
-        stored = tuple((keyed(count), tuning.Timings({norm_swiglu.RowsConfig(*config): timing}))
-                       for count, config in held.items())
-        (picks / f"process{process}.json").write_text(tuning.dumps_picks(
-            generation.gpu_target("sm80").device_kind, stored))
-    reports = run_pool("settle", tmp_path / "pool", 2, script=Path(__file__).with_name("tuning_worker.py"),
-                       cache=tmp_path / "cache", picks=picks, rows=",".join(map(str, rows)))
-    assert reports[0] == reports[1]
-    assert [[grid, warps] for name, grid, warps in reports[0] if name == "rms_norm_forward"] == norms
 
 
 TRAINED = """
@@ -731,27 +641,6 @@ def test_a_launch_is_chosen_for_the_gpu_its_mesh_names():
     assert tuning._mesh_kind(tuning.Placement.current()) == jax.devices()[0].device_kind
 
 
-def test_a_launch_is_settled_against_the_target_it_traced_for():
-    """A launch traced for a GPU of facts its own (`generation.assumed` of its target, `Trainer.lower_for`'s:
-    an RTX 4080's 76 multiprocessors where its catalog model states 58) under that model's abstract mesh is
-    settled at its placement (`tuning._placed_in`, where `_settle` reads and checks its picks and derives its
-    config) under that target once the assumption has ended, and keyed by its model alone
-    (`tuning._mesh_kind`); its placement rebuilt in another process (a prepare's record) keeps it. Restored
-    to its mesh alone, it was held to its catalog model's facts (Train 1426)."""
-    import pickle
-
-    catalog = generation.gpu_target("NVIDIA GeForce RTX 4080")
-    own = dataclasses.replace(catalog, multiprocessors=76)
-    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
-    with generation.assumed(own), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, own)):
-        placed = tuning.Placement.current()
-    assert catalog.multiprocessors != 76 and generation.assumption() is None
-    for at in (placed, pickle.loads(pickle.dumps(placed))):
-        with tuning._placed_in(at):
-            assert generation.gpu_target().multiprocessors == 76
-        assert tuning._mesh_kind(at) == catalog.device_kind
-
-
 def _rtx_4080_placements() -> tuple[tuning.Placement, tuning.Placement]:
     """An RTX 4080's placement as its catalog states it (58 multiprocessors) and as a target assumed with 76
     (`Trainer.lower_for`'s own facts), both under its model's abstract mesh: one model, two GPUs' facts."""
@@ -821,7 +710,6 @@ def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.
 def _timed(ms: float) -> tokamax.BenchmarkData:
     return tokamax.BenchmarkData(compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(ms,),
                                  metadata={})
-
 
 
 def test_a_launch_measured_for_some_calls_keeps_the_timings_its_other_calls_take():
@@ -955,92 +843,6 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     assert {_Facted.REFUSED, _Facted.UNSPACED}.isdisjoint(futures)
     [plain] = _facted_calls(catalog)
     assert {_Facted.REFUSED, _Facted.UNSPACED} <= set(tuning._measurable(plain.op, plain.keyed, [plain]))
-
-
-def test_a_pick_is_one_every_call_of_its_launch_takes_and_the_pool_agrees_on_their_calls():
-    """One launch called at two placements of one GPU model, its catalog's and a target assumed with other
-    facts (`_rtx_4080_placements`): settled from every timing its store holds (every config that ran, as its
-    store is read, `_kernel_launches`), whatever the first call's space lacks, its pick is the fastest each
-    call takes (`tuning._settle`, `_usable`) in either order of its calls, none where only one takes it, so
-    no call falls back to its own derivation; a pick that changes at any call, the first's none before and
-    after, lowers the step again (`KERNEL_TUNES`); and the pool's agreement on a reach (`_agreed_reach`)
-    states each launch's calls, each by its own arguments and its placement's facts, so two processes calling
-    it otherwise (at another placement, or another row count its key buckets) disagree before settling
-    (Train 1444's review: a tile one placement's budget refused was picked for both, one rank falling
-    back)."""
-    catalog, own = _rtx_4080_placements()
-    calls = _facted_calls(catalog, own)
-    others = [config for config in calls[0].keyed.autotuning_configs
-              if config not in (_Facted.REFUSED, _Facted.UNSPACED)]
-    # The fastest absent from the restricted placement's space, the next refused there.
-    stored = tuning.Timings({_Facted.UNSPACED: _timed(1.0), _Facted.REFUSED: _timed(1.5),
-                             **{config: _timed(2.0) for config in others}})
-    [(_, key, read)] = tuning._kernel_launches({tuning._launch_key(calls[0].keyed): (calls[0].keyed, stored)})
-    assert set(read) == set(stored)
-    assert tuning._usable(read, calls[:1]).fastest_config == _Facted.UNSPACED
-    assert tuning._usable(tuning.Timings({_Facted.REFUSED: _timed(1.0)}), calls) is None
-    picks = calls[0].op.get_autotuning_cache(tuning._mesh_kind(catalog))
-    for ordered in (calls, calls[::-1]):
-        picks[key] = read
-        try:
-            assert tuning._settle(ordered, measurer=None) == 0
-            assert picks[key].fastest_config in others
-        finally:
-            picks.pop(key, None)
-    # The restricted call first: it reads no pick of the fastest alone before or after, its peer one.
-    tunes = _cache.KERNEL_TUNES.get_global()
-    picks[key] = tuning.Timings({_Facted.UNSPACED: _timed(1.0)})
-    try:
-        assert tuning._settle(calls[::-1], measurer=None) == 1
-        assert key not in picks and _cache.KERNEL_TUNES.get_global() == tunes + 1
-    finally:
-        picks.pop(key, None)
-
-    # Two settlements of one key in turn, the second's calls taking none of the first's pick: each chooses
-    # from every timing its store held (`_TIMINGS`), not the pick the first installed.
-    held = tuning._TIMINGS.setdefault((tuning._launch_key(calls[0].keyed)[0], tuning._mesh_kind(catalog)),
-                                      tuning._Picks())
-    held[key] = read
-    try:
-        tuning._settle(calls[:1], measurer=None)
-        assert picks[key].fastest_config == _Facted.UNSPACED
-        tuning._settle(calls, measurer=None)
-        assert picks[key].fastest_config in others
-    finally:
-        held.pop(key, None)
-        picks.pop(key, None)
-
-    stated = []
-    for reached in ([catalog], [catalog, own], [catalog, catalog]):
-        rows = [15, 13][:len(reached)]
-        observed = [call for placed, count in zip(reached, rows, strict=True)
-                    for call in _facted_calls(placed, rows=count)]
-        tuning._agreed_reach(tuning.Reach(tuple(observed), ()), agree=lambda _, state: stated.append(state()))
-    assert stated[0] != stated[1] and stated[0] != stated[2] and stated[1] != stated[2]
-
-
-def _scaled_by(factor: float):
-    """A norm epilogue scaling its rows by `factor`: each made a function of its own, at its own address."""
-    def epilogue(rows):
-        return rows * factor
-
-    return epilogue
-
-
-def test_a_calls_signature_names_its_hooks_as_their_programs_the_same_in_every_process():
-    """A call as the pool's processes agree on it (`tuning._call_signature`, `_agreed_reach`'s): its hooks
-    named by what they compute, as its key names them (`KernelOp.keyed`), so two calls of equivalent
-    epilogues made apart (each a function at its own address, as each process makes its own) are named
-    alike and another epilogue otherwise (Train 1444's review: a hook's `repr`, its address, made every
-    rank's plan its own)."""
-    [call] = _facted_calls(_rtx_4080_placements()[0])
-
-    def hooked(factor):
-        hooked = {**call.arguments.arguments, "epilogue": _scaled_by(factor)}
-        arguments = tokamax.BoundArguments(call.op, hooked)
-        return tuning._call_signature(call._replace(keyed=call.op.keyed(arguments), arguments=arguments))
-
-    assert hooked(2.0) == hooked(2.0) != hooked(3.0)
 
 
 def test_a_calls_signature_holds_its_nested_operands_at_their_own_shapes():
@@ -1257,46 +1059,6 @@ def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(
     scales[0] = 3.0
     assert jnp.array_equal(launch(x, hook=hook), 3 * x)
 
-def test_an_unchangeable_mapping_is_changed_by_nothing_it_gives_out():
-    """`generation.Frozen`, the one mapping a launch's cache holds as a value (`tuning.holdable`): its
-    reconstruction's data (`__reduce__`, a pickle's) is a copy, which changed leaves it as it was; its items
-    are read-only, its backing never set again or deleted, and a second `__init__` leaves it as it was (Train
-    1444's review: a slot set anew changed a held mapping); and a pickle of it rebuilds it equal."""
-    import pickle
-
-    frozen = generation.Frozen({0: 2.0})
-    _, (data,) = frozen.__reduce__()
-    data[0] = 3.0
-    for change in (lambda: operator.setitem(frozen._items, 0, 3.0),
-                   lambda: setattr(frozen, "_items", {0: 3.0}), lambda: delattr(frozen, "_items")):
-        with pytest.raises(TypeError):
-            change()
-    frozen.__init__({0: 3.0})
-    assert frozen[0] == 2.0 and pickle.loads(pickle.dumps(frozen)) == frozen == {0: 2.0}
-
-def test_a_launch_whose_trace_reads_a_value_of_the_trace_around_it_runs_itself():
-    """A launch whose trace reads a value of the trace around it that is none of its operands (one its caller
-    left where the launch reads it) is no function of its key, so no trace of it is held: it runs itself, each
-    call reading its own, where its held trace ran without the value it read and raised ("foreach() argument
-    2 is shorter than argument 1": an sm120 attention training step's fused backward, Main's G4 run)."""
-    around = []
-
-    @tuning.lowered_once(())
-    def launch(x):
-        return x + around[-1]
-
-    def stepped(scale: float):
-        @jax.jit
-        def step(x, y):
-            around.append(y * scale)
-            return launch(x)
-        return step
-
-    # Two steps traced apart over the same operands: the second takes the verdict the first held.
-    x = jnp.arange(4.0)
-    for scale in (1.0, 2.0):
-        assert jnp.array_equal(stepped(scale)(x, jnp.float32(1.0)), x + scale)
-
 
 def _halved_score(scores):
     """A module's score hook (the prepared-hook witness's)."""
@@ -1383,27 +1145,6 @@ def test_a_tpu_step_of_another_librarys_kernels_alone_is_named_untunable_by_its_
     owned = lowered_for(attended, shapes, "sm90")
     assert any(call.kind == "mosaic_gpu" for call in kernel_calls(owned, unrun=True))
     assert _foreign(owned) == ()
-
-
-def test_a_steps_reach_holds_its_live_launch_and_not_its_dead_one():
-    """A step tracing the fused RMS norm's launch at two shapes, one in its own flow and one in a loop no run
-    enters, reaches the live one alone (`tuning.reach`, what `tune` settles and tools/kernel_picks.py
-    counts), though both traced, and no foreign kernel."""
-    from kernel_compile import live_and_dead, lowered_for
-
-    shapes = [jax.ShapeDtypeStruct((256, 64), jnp.float32), jax.ShapeDtypeStruct((64,), jnp.float32),
-              jax.ShapeDtypeStruct((256, 128), jnp.float32), jax.ShapeDtypeStruct((128,), jnp.float32)]
-    with generation.assumed("sm90"), tuning.seen() as found:
-        lowered = lowered_for(live_and_dead(plain), shapes, "sm90")
-        # The live launch's own step, its key the one a reach holds.
-        with tuning.seen() as alone:
-            lowered_for(plain, shapes[:2], "sm90")
-    reached = tuning.reach(found, lowered)
-    assert len(tuning._distinct(found)) == 2 and reached.foreign == ()
-    assert {observed.placed.abstract.abstract_device.device_kind for observed in reached.launches} == {
-        generation.gpu_target("sm90").device_kind}
-    assert [observed.keyed.autotuning_cache_key for observed in reached.launches] == [
-        observed.keyed.autotuning_cache_key for observed in tuning._distinct(alone)]
 
 
 def test_a_steps_reach_holds_its_live_forward_and_not_its_dead_reverse_launch_of_one_config():

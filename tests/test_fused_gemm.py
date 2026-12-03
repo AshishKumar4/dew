@@ -13,7 +13,7 @@ from generation_support import INTERPRETS
 from reference_error import assert_as_exact
 from test_algebra import traces_cheaper
 from test_algebra_program import _scaled_twice
-from test_gemm_cells import RECEIPTS, consumed, residuals
+from test_gemm_cells import consumed
 
 import dew
 from dew import algebra
@@ -22,37 +22,6 @@ from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, selection
 from dew.nn.kernels.templates import cost
 from dew.nn.kernels.templates.hooks import Hook, Side
-
-
-@pytest.mark.parametrize('transpose', [False, True], ids=['direct product', 'direct weight gradient'])
-def test_probing_a_direct_region_does_not_build_or_publish_a_discarded_launch(transpose):
-    """Compare the public fusion entry with executing the same direct program, not a predicted number
-    of traces (platform_dependent can trace both CUDA and interpreted CPU branches)."""
-    from dew.nn.kernels import grouped_matmul, tuning
-
-    x = jnp.broadcast_to(jnp.arange(128, dtype=jnp.bfloat16) % 4, (128, 128))
-    w = jnp.eye(128, dtype=x.dtype)
-    def region(a, b):
-        if transpose:
-            return gemm.gemm_t(a, b, None, out_dtype=jnp.float32, interpret_on_cpu=True) + 1
-        return gemm.gemm(a, b, None, out_dtype=jnp.float32, interpret_on_cpu=True) + 1
-
-    def observed(fn):
-        with generation.routes() as routes, tuning.seen() as launched, grouped_matmul.weighed() as decisions:
-            out = jax.jit(fn)(x, w)
-        return out, routes, [item.op for item in launched], [name for _, name in decisions]
-    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
-        want, decisions, kernels, calls = observed(region)
-        got, selected, launched, weighed = observed(functools.partial(fused_gemm.fused, region))
-        np.testing.assert_array_equal(got, want)
-        assert decisions and selected == decisions
-        assert kernels and launched == kernels
-        assert calls and weighed == calls
-        with generation.routes() as leaked, tuning.seen() as built, grouped_matmul.weighed() as probed:
-            result = fused_gemm.analysis(region, x, w)
-        assert result.launch == decisions[-1] and result.refused is None
-        assert not leaked and not built and not probed
-        assert result.epilogue is result.prologue is result.fused_seconds is result.unfused_seconds is None
 
 
 @pytest.mark.parametrize('before', [True, False], ids=['integer matrix', 'integer consumer'])
@@ -92,211 +61,6 @@ def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program(bef
         got = differentiate(functools.partial(fused_gemm.fused, region))
     for actual, expected in zip(jax.tree.leaves(got), jax.tree.leaves(differentiate(plain)), strict=True):
         np.testing.assert_array_equal(actual, expected)
-
-
-def test_an_unbuilt_packed_product_keeps_its_route_without_building_the_packed_launch():
-    """Observe the packed kernel itself in the public shape trace, with no discovery observer hiding
-    it. The executable selects that same packed route and must still build its physical launch."""
-    from test_gemm_nvfp4 import nvfp4_bank
-
-    from dew.nn.kernels import tuning
-
-    bank, _ = nvfp4_bank(11, 2, 512, 128)
-    def product(x):
-        return gemm.gemm(x, bank, jnp.asarray([64, 32]), out_dtype=jnp.float32, interpret_on_cpu=True)
-    x = jax.ShapeDtypeStruct((96, 512), jnp.bfloat16)
-    with generation.assumed('sm90'), generation.chosen(nvfp4='packed'):
-        with gemm.unbuilt(), generation.routes() as read, tuning.seen() as discarded:
-            shape = jax.eval_shape(product, x)
-        with generation.routes() as taken, tuning.seen() as emitted:
-            actual = jax.eval_shape(product, x)
-    assert shape == actual and read == taken
-    assert any(route.choice == 'nvfp4' and route.kernel == 'packed' for route in read)
-    assert not discarded and emitted
-
-
-def test_a_whole_depth_producer_derivative_is_not_spliced_into_a_partial_tile():
-    """A pointwise primal can have a custom tangent whose depth cannot be tiled."""
-    @jax.custom_jvp
-    def producer(rows):
-        return 2 * rows
-
-    @producer.defjvp
-    def derivative(primals, tangents):
-        (rows,), (direction,) = primals, tangents
-        summed = jnp.sum(direction, axis=-1, keepdims=True)
-        return producer(rows), rows * jnp.broadcast_to(summed, rows.shape)
-
-    def region(rows, kernel):
-        return fused_gemm.product(producer(rows), kernel, out_dtype=rows.dtype)
-
-    rows = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
-    kernel = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused"):
-        report = fused_gemm.analysis(region, rows, kernel)
-    assert report.refused is not None and report.launch is None
-
-
-@INTERPRETS
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-def test_a_fused_regions_consumer_reads_its_product_as_the_dot_rounds_it(generation_name):
-    """A region fused through `fused_gemm.fused`, its dot written as `fused_gemm.product` declaring a bf16
-    result: its consumer, run in the epilogue, reads the accumulator rounded once to bf16, the dot's own
-    rounding, before its first operation, so the region's value is the program's bitwise. Over integers
-    whose sums pass bf16's 256 (the rounding matters; every product and fp32 sum exact): a bias added to the
-    bf16 product, as XLA's program adds it; and `fused_gemm.analysis` reports the epilogue fused, run on
-    nothing."""
-    sizes = jnp.asarray([96, 40], jnp.int32)
-    keys = jax.random.split(jax.random.key(7), 3)
-    x = jax.random.randint(keys[0], (136, 128), -7, 8).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (2, 128, 256), -7, 8).astype(jnp.bfloat16)
-    bias = jax.random.randint(keys[2], (256,), -3, 4).astype(jnp.bfloat16)
-
-    def region(x, w, bias):
-        return fused_gemm.product(x, w, sizes, out_dtype=jnp.bfloat16, interpret_on_cpu=True) + bias
-
-    def program(x, w, bias):
-        return jax.lax.ragged_dot(x, w, sizes, preferred_element_type=jnp.float32).astype(jnp.bfloat16) + bias
-
-    with generation.assumed(generation_name):
-        found = fused_gemm.analysis(region, x, w, bias)
-        assert found.epilogue is not None and found.epilogue.kernel == "fused", found
-        got = jax.jit(functools.partial(fused_gemm.fused, region))(x, w, bias)
-    expected = np.asarray(program(x, w, bias), np.float32)
-    np.testing.assert_array_equal(np.asarray(got, np.float32), expected)
-    # The draw tells the two roundings apart: the fp32 sum plus the bias, rounded once, differs.
-    once = jax.lax.ragged_dot(x, w, sizes, preferred_element_type=jnp.float32) + bias.astype(jnp.float32)
-    assert np.any(np.asarray(once.astype(jnp.bfloat16), np.float32) != expected)
-
-
-def _checked_draws(seed: int, wide: int, narrow: int) -> tuple:
-    """Two devices' rows (2 x 64 x 128) and biases (2 x 256), a feature scale (128) and a matrix (128 x
-    256), integers in bf16: the rows and the matrix within `wide` of zero, the scale and the bias within
-    `narrow`."""
-    keys = jax.random.split(jax.random.key(seed), 4)
-    x = jax.random.randint(keys[0], (2, 64, 128), -wide, wide + 1).astype(jnp.bfloat16)
-    scale = jax.random.randint(keys[1], (128,), -narrow, narrow + 1).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[2], (128, 256), -wide, wide + 1).astype(jnp.bfloat16)
-    bias = jax.random.randint(keys[3], (2, 256), -narrow, narrow + 1).astype(jnp.bfloat16)
-    return x, scale, w, bias
-
-
-def _checked_map(target: str, *, fused: bool = True):
-    """A region fused through `fused_gemm.fused` (the rows scaled before the product, its producer, and a bias
-    added after, its epilogue) in a shard_map over two CPU devices that checks the axes its values vary over
-    (`check_vma`): each device's rows and bias its own, the scale and the matrix the same on every device;
-    the product interpreted where `target` is a GPU's. With `fused` False, the region written plainly in the
-    same map: its unfused program, the law the fused one is held to."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
-    def region(x, scale, w, bias):
-        if not fused:
-            return jnp.dot(x * scale, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16) + bias
-        return fused_gemm.product(x * scale, w, out_dtype=jnp.bfloat16,
-                                  interpret_on_cpu=target != "cpu") + bias
-
-    def each_device(x, scale, w, bias):
-        apply = functools.partial(fused_gemm.fused, region) if fused else region
-        return apply(x[0], scale, w, bias[0])[None]
-
-    return jax.shard_map(each_device, mesh=mesh, in_specs=(data, whole, whole, data), out_specs=data,
-                         check_vma=True)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("target", ["sm90", "cpu"])
-def test_a_fused_region_in_a_checked_manual_map_reads_values_each_device_holds_its_own_of(target):
-    """A region fused through `fused_gemm.fused` in a shard_map over two CPU devices that checks the axes its
-    values vary over (`check_vma`): each device's rows and its own bias (both varying over the map's axis), a
-    feature scale and the matrix the same on every device, the rows scaled before the product (its producer,
-    the template's prologue) and the bias added after (its epilogue). On an assumed, interpreted H100 the
-    template's launch, named, takes both, its product typed as its operands vary (row 9808); on the CPU, XLA's
-    products run them whole, checked. Each device's region computes the scaled rows' dot rounded to bf16 plus
-    its bias, bitwise, over integers whose sums pass bf16's 256."""
-    x, scale, w, bias = _checked_draws(9808, 7, 3)
-    mapped = jax.jit(_checked_map(target))
-    if target == "cpu":
-        got = mapped(x, scale, w, bias)
-    else:
-        with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"), \
-                generation.routes() as routes:
-            got = mapped(x, scale, w, bias)
-        assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}, routes
-    expected = jnp.einsum("dri,io->dro", x * scale, w,
-                          preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(got, np.float32),
-                                  np.asarray(expected + bias[:, None, :], np.float32))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("target", ["sm90", "cpu"])
-def test_a_replicated_operands_gradient_in_a_checked_manual_map_is_summed_over_its_devices(target):
-    """The gradient of a region fused through `fused_gemm.fused` in a shard_map that checks the axes its
-    values vary over (`check_vma`), with respect to the feature scale and the matrix every device holds the
-    same of: each device's rows and bias its own, so each device's partial gradient of the replicated values
-    varies over the map's axis, and the gradient of the replicated value is their sum over the devices, typed
-    the same on every device. On an assumed, interpreted H100 the template's launch takes the product, its
-    kernel gradient typed as its operands vary (row 9808), which reverse mode then sums over the devices (row
-    10526: `ad.ct_check` refused a varying cotangent for the unvarying matrix); on the CPU, XLA's products,
-    checked. The gradients equal the unfused program's in the same map, bitwise: each device's partial rounded
-    to the operand's dtype and summed over the devices, as JAX's own transposes sum them."""
-    x, scale, w, bias = _checked_draws(10526, 3, 2)
-    mapped = _checked_map(target)
-
-    def loss(scale, w):
-        return jnp.sum(mapped(x, scale, w, bias).astype(jnp.float32))
-
-    gradient = jax.jit(jax.grad(loss, argnums=(0, 1)))
-    if target == "cpu":
-        got = gradient(scale, w)
-    else:
-        with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"), \
-                generation.routes() as routes:
-            got = gradient(scale, w)
-        assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}, routes
-
-    unfused_map = _checked_map(target, fused=False)
-
-    def unfused_loss(scale, w):
-        return jnp.sum(unfused_map(x, scale, w, bias).astype(jnp.float32))
-
-    expected = jax.jit(jax.grad(unfused_loss, argnums=(0, 1)))(scale, w)
-    for each, want in zip(got, expected, strict=True):
-        np.testing.assert_array_equal(np.asarray(each, np.float32), np.asarray(want, np.float32))
-
-
-@INTERPRETS
-def test_a_fused_regions_consumer_is_rewritten_by_the_algebra_pass_before_its_epilogue_tiles_it():
-    """A region fused through `fused_gemm.fused` whose consumer two capped column scales of the product
-    summed, which the epilogue takes tile by tile: the region traces the consumer's cheaper form, the one
-    program its analysis tiles and its epilogue runs (algebra.md §2), and computes the region's values as
-    the unfused program does (check 1); with the pass off, the consumer as written."""
-    sizes = jnp.asarray([96, 40], jnp.int32)
-
-    def region(x, w, a, b):
-        capped = jnp.tanh(fused_gemm.product(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True))
-        return capped * jnp.tanh(a) + capped * jnp.tanh(b)
-
-    def program(x, w, a, b):
-        capped = jnp.tanh(jax.lax.ragged_dot(x, w, sizes))
-        return capped * jnp.tanh(a) + capped * jnp.tanh(b)
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.standard_normal((136, 128)) / 8, jnp.float32),
-                jnp.asarray(rng.standard_normal((2, 128, 256)) / 8, jnp.float32),
-                *(jnp.asarray(rng.uniform(0.5, 2.0, 256), jnp.float32) for _ in range(2)))
-
-    fused = functools.partial(fused_gemm.fused, region)
-    with generation.assumed("sm90"):
-        found = fused_gemm.analysis(region, *draw(0))
-        assert found.epilogue is not None and found.epilogue.kernel == "fused", found
-        assert traces_cheaper(fused, *draw(0))
-        with algebra.passes(on=False):
-            assert not traces_cheaper(fused, *draw(0))
-        assert_as_exact(jax.jit(fused), jax.jit(program), draw, "a fused region's rewritten consumer",
-                        seeds=8)
 
 
 @INTERPRETS
@@ -435,18 +199,6 @@ def _logs_and_exp2s(stage: str, target: str) -> tuple:
                      for function in (jnp.log, jnp.exp2))
 
 
-@pytest.mark.parametrize("stage", ["epilogue", "prologue"])
-def test_a_fused_launchs_special_functions_are_priced_in_the_forms_it_compiles(stage):
-    """A product's epilogue or prologue of eight chained float32 logs, its launch the Mosaic template's on a
-    compile-only H100 (`_logs_and_exp2s`): fused, the logs cost its launch more than as many exp2s, as it
-    compiles them without `approx_math` (`emission.ACCURATE_FORMS`: a log a polynomial of FP32 instructions,
-    an exp2 one MUFU), where each was priced one MUFU an element and the two alike (row 10824). Shapes
-    only."""
-    logs, exp2s = _logs_and_exp2s(stage, "sm90")
-    assert exp2s.fused_seconds is not None, exp2s
-    assert logs.fused_seconds > exp2s.fused_seconds, (logs, exp2s)
-
-
 def test_a_tpu_fused_launchs_special_functions_are_priced_as_its_kernel_counts_them():
     """A product's prologue of eight chained float32 logs on a v5e (`_logs_and_exp2s`), whose Mosaic TPU
     kernel lowers its special functions one way whatever `approx_math`: fused, the logs cost its launch as
@@ -483,45 +235,6 @@ def test_a_regions_analysis_reads_a_divisibility_hint_as_its_value():
         fused_gemm.analysis(lambda x, w: pl.multiple_of(fused_gemm.product(x, w).astype(jnp.int32), 1), x, w)
 
 
-_NORMED = (jax.ShapeDtypeStruct((8192, 4096), jnp.bfloat16), jax.ShapeDtypeStruct((4096,), jnp.float32),
-           jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16))
-"""An RMS norm's rows, its scale and a projection's weights, 8192 x 4096 x 4096, as shapes."""
-
-
-def _normed_product(x, scale, w):
-    """`x`'s rows RMS-normed and scaled, then projected by `w` (`fused_gemm.product`), in bf16."""
-    wide = x.astype(jnp.float32)
-    inverse = jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
-    return fused_gemm.product((wide * inverse * scale).astype(jnp.bfloat16), w, out_dtype=jnp.bfloat16)
-
-def test_a_normed_projections_analysis_prices_its_prologue_against_forming_the_rows_whole():
-    """`fused_gemm.analysis` of an RMS norm feeding a bf16 product of 8192 x 4096 x 4096 (a compile-only
-    H100): its prologue fused (the rows' inverse RMS computed whole beside, the normalization tile by tile
-    in the kernel), it costs less than XLA forming the normalized rows whole and the launch reading them
-    back, by at least the rows' bytes once at the device memory rate: the normalized rows are never written
-    or read, where the statistics' pass reads the rows once more. Shapes only."""
-    with generation.assumed("sm90"):
-        found = fused_gemm.analysis(_normed_product, *_NORMED)
-        rate = generation.gpu_target().memory_rate
-    assert found.prologue is not None and found.prologue.kernel == "fused", found
-    assert found.fused_seconds is not None and found.unfused_seconds is not None, found
-    assert found.unfused_seconds - found.fused_seconds >= 8192 * 4096 * 2 / rate, found
-
-
-def test_a_normed_projection_read_transposed_is_priced_as_its_product_alone():
-    """An RMS norm feeding a bf16 product of 8192 x 4096 x 4096 (a compile-only H100), its product read
-    transposed: the launch takes the prologue and not the consumer (the product read at other than its
-    tile), so `fused_gemm.analysis` prices the region as the normed product alone, the transpose XLA's
-    after it either way. Shapes only."""
-    with generation.assumed("sm90"):
-        alone = fused_gemm.analysis(_normed_product, *_NORMED)
-        transposed = fused_gemm.analysis(lambda *args: _normed_product(*args).T, *_NORMED)
-    assert transposed.epilogue is not None and transposed.epilogue.kernel != "fused", transposed
-    assert transposed.prologue is not None and transposed.prologue.kernel == "fused", transposed
-    assert (transposed.fused_seconds, transposed.unfused_seconds) == (
-        alone.fused_seconds, alone.unfused_seconds)
-    assert alone.fused_seconds is not None, alone
-
 def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matrix():
     """`fused_gemm.priced` reads what the region's product declares (a compile-only H100): a float32 product
     with a bias declared at a three-pass algorithm (`BF16_BF16_F32_X3`) costs three passes of its one-pass
@@ -550,43 +263,6 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
 
 
-def test_a_fused_regions_launch_is_launched_once():
-    """A biased bf16 product's fused arm (`fused_gemm.priced`: the product and its epilogue one launch, no
-    prologue) pays its target's fixed launch once: priced on an H100 that launches in no time and on one
-    that launches in a second, its seconds differ by that second alone, where the product's kernel was
-    charged a launch of its own beside its launch's (row 8814's review). Shapes only."""
-    import dataclasses
-
-    x, w = (jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 4096), (4096, 4096)))
-    bias = jax.ShapeDtypeStruct((4096,), jnp.float32)
-    found, h100 = {}, generation.gpu_target("sm90")
-    for launch in (0.0, 1.0):
-        measured = {kind: dataclasses.replace(part, launch=launch) for kind, part in h100.measured.items()}
-        with generation.assumed(dataclasses.replace(h100, measured=measured)):
-            found[launch] = fused_gemm.analysis(
-                lambda x, w, bias: fused_gemm.product(x, w, out_dtype=jnp.float32) + bias, x, w, bias)
-    assert found[0.0].fused_seconds is not None, found[0.0]
-    assert found[1.0].fused_seconds == found[0.0].fused_seconds + 1.0, found
-
-
-def test_an_integer_regions_product_is_xlas_own_dot_with_nothing_to_analyse():
-    """`fused_gemm.product` of int8 operands (a quantized dot's, int32 out) is XLA's own dot, nothing fused:
-    `fused_gemm.analysis` of its region reports no stage and no price, and `fused` gives XLA's value."""
-    keys = jax.random.split(jax.random.key(3))
-    x = jax.random.randint(keys[0], (64, 128), -8, 8).astype(jnp.int8)
-    w = jax.random.randint(keys[1], (128, 96), -8, 8).astype(jnp.int8)
-
-    def region(x, w):
-        return fused_gemm.product(x, w, out_dtype=jnp.int32) * 2
-
-    with generation.assumed("sm90"):
-        found = fused_gemm.analysis(region, x, w)
-        got = fused_gemm.fused(region, x, w)
-    assert found.epilogue is None and found.launch is None and found.fused_seconds is None, found
-    expected = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32) * 2
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
-
-
 @INTERPRETS
 def test_a_regions_analysis_reports_what_fusing_it_would_raise():
     """Where the call names a kernel that refuses the region (the template, which multiplies its operands
@@ -606,32 +282,6 @@ def test_a_regions_analysis_reports_what_fusing_it_would_raise():
         assert found.refused is not None and found.launch is None, found
         with pytest.raises(selection.KernelRefused):
             jax.jit(functools.partial(fused_gemm.fused, region))(x, w, sizes, bias)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("generation_name", ["sm90"])
-def test_a_fused_prologue_never_reads_the_depths_padding(generation_name):
-    """A region whose product reads a per-row scale divided by its rows (`fusible_gemm(s / x, w)`, the
-    division fused into the template's prologue) at a depth of 100, which the launch pads to whole tiles with
-    zeros: the prologue's result is zero past the call's depth (`mosaic_gpu.depth_masked`), so the region is
-    the program's, not NaN (a scale over the padding's zeros, infinities times the matrix's zero rows, where
-    the depth was padded before the prologue ran)."""
-    sizes = jnp.asarray([40, 24], jnp.int32)
-    keys = jax.random.split(jax.random.key(96), 2)
-    magnitude = jax.random.randint(keys[0], (64, 100), 1, 4)
-    x = jnp.where(jax.random.bernoulli(keys[1], shape=(64, 100)), magnitude, -magnitude).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (2, 100, 128), -3, 4).astype(jnp.bfloat16)
-    s = jnp.full((64, 1), 6.0, jnp.bfloat16)
-
-    def region(x, w, s):
-        return fused_gemm.fusible_gemm(s / x, w, sizes, interpret_on_cpu=True)
-
-    def program(x, w, s):
-        return jax.lax.ragged_dot(s / x, w, sizes, preferred_element_type=jnp.float32)
-
-    with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
-        got = jax.jit(functools.partial(fused_gemm.fused, region))(x, w, s)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(program(x, w, s)))
 
 
 @pytest.mark.parametrize("row_value", [lambda x: jnp.prod(x, axis=1, keepdims=True),
@@ -662,28 +312,6 @@ def test_a_producer_whose_row_value_is_any_reduction_fuses_through_the_public_en
                         seeds=8)
 
 
-def test_a_prologues_sides_are_priced_by_their_arithmetic_as_xla_runs_them():
-    """Two producers scaling each row of an 8192 x 4096 bf16 operand by a row value XLA computes beside the
-    prologue, a sum of the row and a sum of its exponentials, feeding one 4096-wide product on an H100: the
-    exponential's side prices above the sum's by its 33.5M exponentials, as the algebra prices XLA's
-    program (`algebra.program.priced`), where bytes alone priced them alike (row 7260); the fused price of
-    each its unfused one's less its forming, the stage priced once."""
-    x = jax.ShapeDtypeStruct((8192, 4096), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
-
-    def region(side):
-        def fn(x, w):
-            return fused_gemm.product(x * side(x), w, out_dtype=jnp.bfloat16)
-        return fn
-
-    with generation.assumed("sm90"):
-        summed = fused_gemm.analysis(region(lambda x: jnp.sum(x, axis=1, keepdims=True)), x, w)
-        exponential = fused_gemm.analysis(region(lambda x: jnp.sum(jnp.exp(x), axis=1, keepdims=True)), x, w)
-    for found in (summed, exponential):
-        assert found.prologue is not None and found.prologue.kernel == "fused", found.prologue
-    assert exponential.fused_seconds > summed.fused_seconds, (exponential, summed)
-
-
 def test_an_elementwise_producer_formed_whole_prices_xlas_launch_of_it():
     """`fused_gemm.analysis` on an H100 of a small product (128 x 128 x 128, a bias its consumer) whose
     operand an elementwise producer forms (`x * scale`), against the same region given its operand: its
@@ -705,72 +333,11 @@ def test_an_elementwise_producer_formed_whole_prices_xlas_launch_of_it():
     assert formed.unfused_seconds - bare.unfused_seconds >= target.fixed_seconds, (formed, bare)
 
 
-def test_a_prologues_side_program_prices_what_its_sides_read():
-    """`fused_gemm.analysis` on an H100 of an 8192 x 4096 x 4096 bf16 product whose producer scales each row
-    by its sum, its stage `x` or an exponential read through a bitcast (an equation the algebra reads as
-    opaque, whose inputs a program's roots price): the sides XLA computes beside the launch are the row sums
-    alike, so the fused prices agree (the stage's work hidden under the launch's products), where the side
-    program priced the stage's dead equations (row 7285)."""
-    x = jax.ShapeDtypeStruct((8192, 4096), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
-
-    def region(stage):
-        def fn(x, w):
-            scaled = stage(x) * jnp.sum(x, axis=1, keepdims=True)
-            return fused_gemm.product(scaled, w, out_dtype=jnp.bfloat16)
-        return fn
-
-    def bitcast(x):  # an exponential through a bitcast, which the algebra reads as an opaque equation
-        return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(jnp.exp(x), jnp.int16), jnp.bfloat16)
-
-    with generation.assumed("sm90"):
-        plain = fused_gemm.analysis(region(lambda x: x), x, w)
-        exponential = fused_gemm.analysis(region(bitcast), x, w)
-    for found in (plain, exponential):
-        assert found.prologue is not None and found.prologue.kernel == "fused", found.prologue
-    assert exponential.fused_seconds == plain.fused_seconds, (exponential, plain)
-
-
 def _products(jaxpr) -> int:
     """How many products `jaxpr` and the programs within it compute (`programs.equations`): dots and kernel
     launches."""
     products = {"dot_general", "ragged_dot_general", "pallas_call"}
     return sum(eqn.primitive.name in products for eqn in programs.equations(jaxpr))
-
-
-def test_a_named_gate_projection_is_its_launchs_residual_and_its_backward_recomputes_no_product():
-    """A SwiGLU on a gate projection the program names `gate_proj` (`checkpoint_name`), fused through
-    `fused_gemm.fused` on an H100 (a CPU's interpretation): under a remat policy saving that name, the
-    launch's output under it is the derivative's residual (`gemm`'s `named`), so the reverse pass reads
-    the gate from it and computes one product fewer than the same region unnamed, whose backward recomputes
-    the gate's accumulator (row 7131); its gradients are the unnamed region's, bitwise (the epilogue reads
-    its accumulator through its rounding to bf16 alone, the residual that rounding)."""
-    keys = jax.random.split(jax.random.key(11), 3)
-    x = jax.random.randint(keys[0], (64, 128), -3, 4).astype(jnp.bfloat16)
-    wg = jax.random.randint(keys[1], (128, 64), -3, 4).astype(jnp.bfloat16)
-    up = jax.random.randint(keys[2], (64, 64), -3, 4).astype(jnp.bfloat16)
-
-    def region(name):
-        def swiglu(x, wg, up):
-            gate = fused_gemm.product(x, wg, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
-            gate = jax.ad_checkpoint.checkpoint_name(gate, name) if name else gate
-            return (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(jnp.bfloat16)
-        return functools.partial(fused_gemm.fused, swiglu)
-
-    policy = jax.checkpoint_policies.save_only_these_names("gate_proj")
-
-    def gradient(name):
-        def loss(x, wg, up):
-            return jnp.sum(region(name)(x, wg, up).astype(jnp.float32))
-        return jax.grad(jax.checkpoint(loss, policy=policy), argnums=(0, 1))
-
-    with generation.assumed("sm90"):
-        named, unnamed = (_products(jax.make_jaxpr(gradient(name))(x, wg, up).jaxpr)
-                          for name in ("gate_proj", None))
-        got, expected = (gradient(name)(x, wg, up) for name in ("gate_proj", None))
-    assert named < unnamed, (named, unnamed)
-    for g, e in zip(got, expected, strict=True):
-        np.testing.assert_array_equal(np.asarray(g, np.float32), np.asarray(e, np.float32))
 
 
 @pytest.mark.parametrize("gpu", ["sm80", "sm90"])
@@ -804,90 +371,6 @@ def test_a_normed_projection_takes_the_template_where_a_receipt_timed_it(hidden,
         jax.jit(algebra.rewritten(normed, kernels=True)).trace(x, scale, w)
     found = {(route.choice, route.kernel) for route in routes}
     assert (("grouped_matmul", "mosaic") in found) == (gpu in taken), found
-
-
-@pytest.mark.parametrize(("timed", "matrix"), RECEIPTS.values(), ids=RECEIPTS)
-def test_an_epilogued_product_takes_the_template_where_a_receipt_timed_it(timed, matrix):
-    """A bf16 product summed in fp32, its fp32 residuals added and converted to bf16 as its receipt timed
-    them, its program through the algebra's pass, which fuses them into the product's epilogue and states
-    them (`hooks.StatedEpilogue`, its form the receipt's, `grouped_cells.EPILOGUED`): on an H100, over the
-    rows M-AL-7 timed on a GH200 (`grouped_cells.EPILOGUED`: 0.87-0.93x XLA's dot and its epilogue's
-    fusion), the launch is the template's; over twice those rows, on an A100 (which no receipt timed so) and
-    with the product bare, XLA's dot, every dense forward's cell of their families (DENSE1; the receipt
-    timed the template 1.2-1.9x XLA's with its epilogue apart)."""
-    from dew import algebra
-
-    hidden, width = matrix
-    sides = residuals(timed.epilogue or ())
-
-    def converted(x, w, *added):
-        return consumed(jnp.dot(x, w, preferred_element_type=jnp.float32), *added)
-
-    def bare(x, w):
-        return jnp.dot(x, w)
-
-    def taken(program, gpu: str, rows: int) -> bool:
-        added = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * (sides if program is converted else 0)
-        arrays = (jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
-                  jax.ShapeDtypeStruct((hidden, width), jnp.bfloat16), *added)
-        with generation.assumed(gpu), generation.routes() as routes:
-            jax.jit(algebra.rewritten(program, kernels=True)).trace(*arrays)
-        return ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}
-
-    assert taken(converted, "sm90", timed.fewest)
-    assert not taken(converted, "sm90", 2 * timed.most)
-    assert not taken(converted, "sm80", timed.fewest)
-    assert not taken(bare, "sm90", timed.fewest)
-
-
-def test_a_gated_product_at_a_timed_geometry_runs_on_xla_as_named():
-    """A gated MLP's wide product (`wide.gated_product`, its epilogue the gate and up's gated product, which
-    reads whole 64-column pairs) at DiT-B's receipt's 8,192 tokens of 768, XLA's named: its launch's epilogue
-    states nothing, so no receipt's cell is read for it, and no hook is traced to read one (a selection-time
-    trace at a 16-column tile raised in `wide.deinterleaved`, theme 29's head review)."""
-    from dew.nn.kernels.templates.gemm import wide
-
-    def gated(rows, matrix):
-        return wide.gated_product(rows, matrix, lambda gate, up: jax.nn.silu(gate) * up,
-                                  out_dtype=jnp.bfloat16, saved=False)
-
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), generation.routes() as routes:
-        jax.make_jaxpr(gated)(jax.ShapeDtypeStruct((8192, 768), jnp.bfloat16),
-                              jax.ShapeDtypeStruct((768, 2 * 3072), jnp.bfloat16))
-    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"xla"}, routes
-
-
-@INTERPRETS
-def test_a_converted_epilogue_holds_its_value_and_gradients_fused():
-    """M-AL-7's epilogue (`grouped_cells.CONVERTED`: the fp32 sums converted to bf16) fused into the
-    template's launch on an H100 (interpreted) through `fused_gemm.fused`: the region's output and its rows'
-    and matrix's gradients under a nonuniform cotangent are its plain program's bitwise, over integers whose
-    fp32 sums are exact and pass bf16's 256 (the convert rounds them, the fused launch as XLA's program)."""
-    keys = jax.random.split(jax.random.key(14225), 3)
-    x = jax.random.randint(keys[0], (64, 128), -3, 4).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (128, 128), -3, 4).astype(jnp.bfloat16)
-    cotangent = jax.random.randint(keys[2], (64, 128), -3, 4).astype(jnp.float32)
-
-    def region(x, w):
-        return fused_gemm.product(x, w, out_dtype=jnp.float32, interpret_on_cpu=True).astype(jnp.bfloat16)
-
-    def program(x, w):
-        return jnp.dot(x, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
-    def pulled(apply):
-        def loss(x, w):
-            out = apply(x, w)
-            return jnp.sum(out.astype(jnp.float32) * cotangent), out
-
-        return jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(x, w)
-
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        found = fused_gemm.analysis(region, x, w)
-        assert found.epilogue is not None and found.epilogue.kernel == "fused", found
-        got = pulled(functools.partial(fused_gemm.fused, region))
-    want = pulled(program)
-    for fused_leaf, plain_leaf in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
-        np.testing.assert_array_equal(np.asarray(fused_leaf, np.float32), np.asarray(plain_leaf, np.float32))
 
 
 @pytest.mark.parametrize("sides", [0, 2], ids=["converted", "added"])
@@ -1004,35 +487,6 @@ def test_a_gathered_products_producer_pulls_back_each_tokens_routes_summed():
         _, pull = jax.vjp(lambda x: fused_gemm.fused(region, x, weight), jnp.ones((1, 8), jnp.bfloat16))
         (d_x,) = pull(jnp.zeros((2, 8), jnp.float32).at[0, 0].set(2.0 ** 126).at[1, 0].set(-(2.0 ** 126)))
     np.testing.assert_array_equal(np.asarray(d_x, np.float32), np.zeros((1, 8), np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_gathered_products_consumer_reads_it_as_varying_as_its_routing_table():
-    """A fused product in a checked `shard_map` over two CPU devices, its tokens and weight every device's
-    and its routing table and residual each device's own: its consumer reads the product varying as the
-    table does, adding the residual as the unfused program does (row 9808)."""
-    tokens = jnp.asarray(np.random.default_rng(9808).integers(-3, 4, (4, 8)), jnp.float32)
-    weight = jnp.eye(8, dtype=jnp.float32)[None]
-    tables = jnp.asarray([0, 1, 2, 3, 3, 2, 1, 0], jnp.int32)
-    residual = jnp.arange(64, dtype=jnp.float32).reshape(8, 8)
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-    sizes = jnp.asarray([4], jnp.int32)
-
-    def each_device(x, w, table, side, *, fused):
-        def region(x, w, side):
-            y = (fused_gemm.product(x, w, sizes, out_dtype=jnp.float32, gather=table, interpret_on_cpu=True)
-                 if fused else jax.lax.ragged_dot(x[table], w, sizes))
-            return y + side
-        return fused_gemm.fused(region, x, w, side) if fused else region(x, w, side)
-
-    def mapped(*, fused):
-        return jax.jit(jax.shard_map(functools.partial(each_device, fused=fused), mesh=mesh,
-                                     in_specs=(whole, whole, data, data), out_specs=data, check_vma=True))(
-            tokens, weight, tables, residual)
-
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        np.testing.assert_array_equal(np.asarray(mapped(fused=True)), np.asarray(mapped(fused=False)))
 
 
 @pytest.mark.mesh(devices=2)

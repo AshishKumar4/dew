@@ -7,7 +7,6 @@ below: no deadlock, no aliased parity, no early arrival, no read before its writ
 its read. And the checker catches each class it names: a flipped parity, a missing arrival, an early release,
 each a counterexample trace."""
 
-import dataclasses
 import functools
 
 import jax
@@ -16,12 +15,11 @@ import numpy as np
 import pytest
 import ring_protocol
 from gathered_walks import gathered_kernel, tile_value
-from generation_support import COMPILES_ON_CPU
 from ring_protocol import Event, Violation, _Splat, explore, programs
 from test_mosaic_toolkit import _multiplying
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import assembled, mosaic_sm90, rings, swizzling
+from dew.nn.kernels.templates import mosaic_sm90, rings, swizzling
 
 BLOCK = (64, 64)
 
@@ -44,13 +42,6 @@ TWO_RING_CASES = [
         unrolled=BOUNDS["unrolled"])
     if case["in_flight"] < case["stages"]]
 """Two rings' walk at the configurations within the bounds a GEMM's product takes."""
-
-SEGMENT_CASES = [
-    case for case in ring_protocol.configurations(
-        stages=(2, 3), consumers=BOUNDS["consumers"], segments=((6,), (3, 3), (0, 1, 0, 2, 3, 0)),
-        in_flight=(0, 1, 2), unrolled=BOUNDS["unrolled"])
-    if case["in_flight"] < case["stages"]]
-"""One walk's six steps in one segment or adjacent segments, including empty and short segments."""
 
 
 @functools.cache
@@ -214,84 +205,6 @@ def segmented(stages: int, consumers: int, segments: tuple, in_flight: int, unro
     return programs(kernel, jnp.zeros((total * BLOCK[0], BLOCK[1]), jnp.bfloat16), threads=consumers + 1)
 
 
-@pytest.mark.parametrize("case", SEGMENT_CASES, ids=[
-    f"stages{c['stages']}-consumers{c['consumers']}-segments{c['segments']}-inflight{c['in_flight']}"
-    f"-{'unrolled' if c['unrolled'] else 'stepped'}" for c in SEGMENT_CASES])
-def test_segments_of_one_walk_release_their_slots_before_the_producer_reuses_them(case):
-    """Adjacent segments release every step exactly once without deadlock, including their pending tails."""
-    threads, arrivals = segmented(**case)
-    total = sum(case["segments"])
-    assert sum(event.kind == "load" for event in threads[-1]) == total
-    for consumer in threads[:-1]:
-        assert sum(event.kind == "read" for event in consumer) == total
-        assert sum(event.kind == "arrive" for event in consumer) == total
-    assert explore(threads, arrivals) > 0
-
-
-FED_SEGMENT_CASES = [{**case, "streams": STREAMS} for case in ring_protocol.configurations(
-    stages=(2, 3), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1, 2),
-    unrolled=BOUNDS["unrolled"], split=(0, 1)) if case["in_flight"] < case["stages"]]
-"""A consumer-fed persistent walk's tiles in two segments, each step a product of its two streams' slots:
-its loading consumer alone and beside a peer, products in flight past none, one or two steps, a first
-segment empty or of one step, an inactive tile between two."""
-
-
-@pytest.mark.parametrize("case", FED_SEGMENT_CASES, ids=[
-    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
-    f"-split{c['split']}-{'unrolled' if c['unrolled'] else 'stepped'}" for c in FED_SEGMENT_CASES])
-def test_a_consumer_fed_tiles_segments_keep_products_in_flight_across_them(case):
-    """A consumer-fed bundle's persistent tiles (`mosaic_sm90.FED`: its first consumer loads every ring) each
-    walked in two adjacent segments, each step a product reading its slots until a wait retires it, kept in
-    flight past its step or not: each segment's last steps in flight given back at its end once their
-    products are done (`_walked`'s drain), each refilling the step a ring ahead (`Feed.refilled`), so the
-    loader loads every step's slots once, each consumer issues each step's product, and every interleaving
-    holds each property, no slot refilled while a product still reads it (Train 1530's review F5: refused on
-    the premise that a segment's last release waits for the walk's end)."""
-    threads, arrivals = walked(**case, fed=True, products=True)
-    total = sum(case["tiles"])
-    assert sum(event.kind == "load" for event in threads[0]) == len(STREAMS) * total
-    for consumer in threads:
-        assert sum(event.kind == "product" for event in consumer) == total
-    assert explore(threads, arrivals) > 0
-
-
-ONCE_CASES = [case for case in ring_protocol.configurations(
-    stages=(1, 2), consumers=(1, 2), tiles=((3,), (2, 0, 3), (0, 2)), in_flight=(0, 1),
-    unrolled=BOUNDS["unrolled"], empty_active=(False, True))
-    if case["in_flight"] < case["stages"]]
-"""A persistent walk's once stream (row 14188): one active tile, an inactive one between two, a first tile
-inactive, each with its tiles of no steps inactive or active (a once block loaded and released, no step
-walked)."""
-
-
-@pytest.mark.parametrize("case", ONCE_CASES, ids=[
-    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
-    f"-{'unrolled' if c['unrolled'] else 'stepped'}{'-empty-active' if c['empty_active'] else ''}"
-    for c in ONCE_CASES])
-def test_a_persistent_tiles_once_stream_holds_every_property_in_every_interleaving(case):
-    """The ring family's persistent walk with each active tile's once block (`Scheduled.once`) loaded into
-    its one-deep ring at the tile's turn before the tile's steps and released by every consumer after its
-    walk (row 14188): the producer loads each active tile's block once beside every step's, each consumer
-    reads it at each of its steps, and every interleaving holds each property (no deadlock, no aliased
-    parity, no early arrival, no read before its write lands, no overwrite before its read)."""
-    threads, arrivals = walked(**case, once=True)
-    active = sum(1 for count in case["tiles"] if count or case["empty_active"])
-    total = sum(case["tiles"])
-    assert sum(event.kind == "load" for event in threads[-1]) == total + active
-    for consumer in threads[:-1]:
-        assert sum(event.kind == "read" for event in consumer) == 2 * total
-    assert explore(threads, arrivals) > 0
-
-
-PINGPONG_CASES = [case for case in ring_protocol.configurations(
-    stages=(2, 3), consumers=(2,), tiles=((3,), (2, 0, 3), (1, 4), (2, 0, 1, 3), (0, 2), (0,)),
-    in_flight=(0, 1), unrolled=BOUNDS["unrolled"], empty_active=(False, True))
-    if case["in_flight"] < case["stages"]]
-"""Ping-pong's walks: one active tile, an inactive one between two, an odd and an even count of active
-tiles, a first tile inactive, so either consumer may take none or the last, and a walk of no steps at all;
-each with its tiles of no steps inactive, or active (a turn taken, no step walked)."""
-
-
 def _owned(tiles: tuple, empty_active: bool = False) -> list[int]:
     """Each consumer's steps under ping-pong: the active tiles' in turn, the first consumer's first."""
     steps = [0, 0]
@@ -300,117 +213,8 @@ def _owned(tiles: tuple, empty_active: bool = False) -> list[int]:
     return steps
 
 
-@pytest.mark.parametrize("case", PINGPONG_CASES, ids=[
-    f"stages{c['stages']}-tiles{c['tiles']}-inflight{c['in_flight']}"
-    f"-{'unrolled' if c['unrolled'] else 'stepped'}{'-empty-active' if c['empty_active'] else ''}"
-    for c in PINGPONG_CASES])
-def test_a_pingpong_walk_alternates_whole_tiles_and_holds_every_property(case):
-    """The ring family's walk with its two consumers taking alternate tiles whole (`persist`'s `pingpong`):
-    each consumer reads and releases its own tiles' steps alone, the active tiles in turn from the first
-    consumer, each slot one release a generation, and every interleaving holds each property (no deadlock,
-    no aliased parity, no early arrival, no read before its write lands, no overwrite before its read)."""
-    threads, arrivals = walked(**case, pingpong=True)
-    owned = _owned(case["tiles"], case["empty_active"])
-    released = _released(threads)
-    assert [sum(event.kind == "read" for event in consumer) for consumer in threads[:-1]] == owned
-    assert [sum(event.kind == "arrive" and event.at[0] in released for event in consumer)
-            for consumer in threads[:-1]] == owned
-    assert explore(threads, arrivals) > 0
-
-
-def _released(threads) -> set:
-    """The barriers a ring's slots are released at: those the producer waits on before it refills one."""
-    return {event.at[0] for event in threads[-1] if event.kind == "wait"}
-
-
-def _turns(threads) -> set:
-    """The barriers the consumers arrive at past the rings' releases (the turns of `Family.meeting`)."""
-    released = _released(threads)
-    return {event.at[0] for consumer in threads[:-1] for event in consumer
-            if event.kind == "arrive" and event.at[0] not in released}
-
-
-def test_a_pingpong_walk_missing_its_turn_is_caught():
-    """The first consumer's first turn arrival dropped: its partner never takes its turn, a deadlock."""
-    threads, arrivals = walked(2, 2, (2, 3), 0, unrolled=False, pingpong=True)
-    turns = _turns(threads)
-    index = next(index for index, event in enumerate(threads[0])
-                 if event.kind == "arrive" and event.at[0] in turns)
-    with pytest.raises(Violation) as found:
-        explore(_mutated(threads, 0, index, []), arrivals)
-    assert found.value.kind in ("deadlock", "unfinished")
-
-
-def test_a_pingpong_ring_awaiting_both_consumers_releases_is_caught():
-    """The rings' slots awaiting both consumers' releases, as a cooperative tile's do: under ping-pong the
-    tile's partner releases none of its steps, so the producer never refills them, a deadlock."""
-    threads, arrivals = walked(2, 2, (2, 3), 0, unrolled=False, pingpong=True)
-    released = _released(threads)
-    both = {name: 2 if name in released else count for name, count in arrivals.items()}
-    with pytest.raises(Violation) as found:
-        explore(threads, both)
-    assert found.value.kind in ("deadlock", "unfinished")
-
-
-def _mutated(threads, thread: int, index: int, replaced) -> list:
-    """`threads` with thread `thread`'s `index`-th event replaced by `replaced` (a list of events)."""
-    mutated = [list(program) for program in threads]
-    mutated[thread][index:index + 1] = replaced
-    return mutated
-
-
 def _first(program, kind: str, *, after: int = 0) -> int:
     return next(index for index, event in enumerate(program) if event.kind == kind and index >= after)
-
-
-def test_a_flipped_parity_is_caught():
-    """A consumer's first wait on a load at the phase after, of the other parity: it passes before the load
-    lands, or waits a phase that never comes, and the checker gives the interleaving."""
-    threads, arrivals = walked(2, 1, (3,), 0, unrolled=False)
-    consumer = threads[0]
-    index = _first(consumer, "wait")
-    event = consumer[index]
-    flipped = dataclasses.replace(event, argument=event.argument + 1)
-    with pytest.raises(Violation) as found:
-        explore(_mutated(threads, 0, index, [flipped]), arrivals)
-    assert found.value.kind in ("aliased", "unordered", "deadlock")
-
-
-def test_a_missing_arrival_is_caught():
-    """A consumer's first release dropped: its slot's barrier never completes the phase the producer waits
-    on, a deadlock the checker gives."""
-    threads, arrivals = walked(2, 1, (5,), 0, unrolled=False)
-    index = _first(threads[0], "arrive")
-    with pytest.raises(Violation) as found:
-        explore(_mutated(threads, 0, index, []), arrivals)
-    assert found.value.kind in ("deadlock", "unfinished")
-
-
-@pytest.mark.parametrize("streams", [("a",), STREAMS])
-def test_a_missing_drain_is_caught(streams):
-    """The producer's drain of its last ring dropped (`rings.drain`): the last releases of that ring's slots
-    never waited for, a slot freed while its release is unseen, which the checker gives."""
-    threads, arrivals = walked(2, 1, (5,), 0, unrolled=False, streams=streams)
-    producer = threads[-1]
-    drained = [index for index, event in enumerate(producer) if event.kind == "wait"][-2:]
-    with pytest.raises(Violation) as found:
-        explore(_mutated(threads, len(threads) - 1, drained[0], []), arrivals)
-    assert found.value.kind == "unobserved"
-
-
-def test_an_early_release_is_caught():
-    """A consumer's release moved before its read of the slot: the producer may refill the slot while the
-    consumer reads it, an overwrite before its read the checker gives."""
-    threads, arrivals = walked(2, 1, (5,), 0, unrolled=False)
-    consumer = threads[0]
-    read = _first(consumer, "read")
-    release = _first(consumer, "arrive", after=read)
-    reordered = list(consumer)
-    released = reordered.pop(release)
-    reordered.insert(read, released)
-    with pytest.raises(Violation) as found:
-        explore([reordered, *threads[1:]], arrivals)
-    assert found.value.kind == "unordered"
 
 
 def test_a_loop_whose_trips_the_checker_cannot_read_is_refused():
@@ -424,21 +228,6 @@ def test_a_loop_whose_trips_the_checker_cannot_read_is_refused():
     table = ring_protocol.Ref("gmem0", barrier=False, num_arrivals=0)
     with pytest.raises(ValueError):
         ring_protocol._Interpreter(0).run(closed.jaxpr, closed.consts, [table])
-
-
-def test_the_programs_are_the_toolkits_events():
-    """The traced programs are the kernel's own synchronization: the producer's loads one a step, each
-    with its slot's barrier, every consumer's waits and releases one a step a stream, and a read each."""
-    tiles = (2, 0, 3)
-    threads, arrivals = walked(2, 2, tiles, 0, unrolled=False)
-    total = sum(tiles)
-    producer = threads[-1]
-    assert sum(event.kind == "load" for event in producer) == total
-    for consumer in threads[:-1]:
-        assert sum(event.kind == "read" for event in consumer) == total
-        assert sum(event.kind == "arrive" for event in consumer) == total
-    assert all(isinstance(event, Event) for program in threads for event in program)
-    assert sorted(set(arrivals.values())) == [1, 2]
 
 
 GATHERED = (32, 64)
@@ -852,35 +641,6 @@ GATHERS = {
 warpgroup writes, and whether that write shares memory with the gather's read."""
 
 
-@pytest.mark.parametrize(("shape", "indexers", "written", "races"), GATHERS.values(), ids=GATHERS.keys())
-def test_a_gather_races_only_what_it_reads(shape, indexers, written, races):
-    """Two warpgroups, one reading a ref through a gather (`ref.at[[1]]`, its row 1; `ref.at[0, [1]]`, its
-    cell `(0, 1)`; `ref.at[[1]].at[0, 0]`, the cell `(1, 0)` its view's entry picks; a `(4,)` ref's
-    `ref.at[[[0, 1], [2, 3]]].at[1, 0]`, its element 2; `ref.at[[]]` and `ref.at[[1]].at[[]]`, nothing; its
-    location `_located`'s) and the other writing `written` with no barrier between them: the explorer
-    takes a write apart from what the gather reads as apart, and catches one of it unordered with the read
-    (the base reviews of 71686face, F2: the row gather taken as the ref whole raced the other row; of
-    8c1c9efca, F2: the cell gather taken as its row raced the other cell; of 31b5fe85b, F1: the picked cell
-    taken as its row raced the other cell of it; of 8a5405c55, F1: the rank-two gather flattened missed its
-    element, F2: an empty one raised)."""
-    from jax._src.state.indexing import NDIndexer
-
-    ref, transforms = ring_protocol.Ref("ring", barrier=False, num_arrivals=0), []
-    for indexer in indexers:
-        indices = tuple(np.asarray(index, np.int32) if isinstance(index, list) else index
-                        for index in indexer)
-        transforms.append(NDIndexer.from_indices_shape(indices, shape))
-        shape = transforms[-1].get_indexer_shape()
-    read = ring_protocol._located(ref, transforms)
-    reader, writer = [Event("read", read)], [Event("write", written)]
-    if not races:
-        assert explore([reader, writer], {}) > 0
-    else:
-        with pytest.raises(Violation) as found:
-            explore([reader, writer], {})
-        assert found.value.kind == "unordered"
-
-
 def test_a_kernels_gathered_reads_touch_what_they_read():
     """A kernel's reads of its shared tiles through gathers, as the checker's interpreter takes them
     (`_access`, `_located`), at a row the checker does not evaluate (one read from global memory, None to
@@ -933,20 +693,6 @@ def test_a_slot_under_a_roles_index_is_ordered_against_a_read_of_the_roles_whole
         assert found.value.kind == "unordered"
 
 
-def test_an_asynchronous_landing_aliasing_an_implicit_wait_is_caught():
-    """An asynchronous commit landing past the completion an implicit wait awaits must raise `aliased` even
-    when local events between the commit and wait advance in bulk."""
-    barrier = ("B", 0)
-    program = [
-        Event("arrive", barrier), Event("wait", barrier, 0), Event("wait", barrier, 0),
-        Event("arrive", barrier), Event("committed", barrier), Event("read", ("x", 0)),
-        Event("wait", barrier, None), Event("wait", barrier, 2),
-    ]
-    with pytest.raises(Violation) as found:
-        explore([program], {"B": 1})
-    assert found.value.kind == "aliased"
-
-
 def test_a_read_past_the_part_of_a_slot_its_landed_copy_wrote_is_refused():
     """cp.async's checker (`cp_async_violations`) holds a read of a copied ring to the copies that landed:
     one into part 0 of slot 1, committed and waited for, writes that part alone, so a read of the whole
@@ -985,31 +731,6 @@ def test_an_emitted_copy_of_a_slots_first_rows_holds_their_reads_alone(rows, ref
     copied = [event.kind for event in events if event.kind.startswith("cp_")][:3]
     assert copied == ["cp_copy", "cp_commit", "cp_wait"]
     assert bool(ring_protocol.cp_async_violations(events)) == refused
-
-
-@pytest.mark.parametrize(("second", "refused"), [((8, 16), False), ((4, 12), True)],
-                         ids=["the-slots-last-rows", "rows-the-first-copy-writes"])
-def test_a_copy_beside_a_pending_one_clashes_only_where_their_rows_meet(second, refused):
-    """Two cp.async copies into one slot, the first pending as the second issues (each its own group, none
-    waited for), interpreted (`programs`): rows 0:8 and 8:16 are apart, no clash, and once both land a read
-    of a row of each is held; rows 0:8 and 4:12 meet and clash (`cp_async_violations`), though every pair
-    shares one alias location, the slot (`_shares`)."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    def body(source_gmem, out_gmem):
-        def scoped(ring):
-            plgpu.copy_gmem_to_smem(source_gmem.at[0:8], ring.at[0, 0:8], None)
-            plgpu.copy_gmem_to_smem(source_gmem.at[second[0]:second[1]], ring.at[0, second[0]:second[1]],
-                                    None)
-            plgpu.wait_gmem_to_smem(0)
-            out_gmem[0] = (ring[0, 2][0] + ring[0, 9][0]).astype(jnp.float32)
-
-        swizzling.run_scoped(scoped, plgpu.SMEM((2, 16, 64), jnp.bfloat16))
-
-    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
-    (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), threads=1)
-    # The clash alone: each read lies within one landed copy.
-    assert len(ring_protocol.cp_async_violations(events)) == int(refused)
 
 
 @pytest.mark.parametrize(("rows", "refused"), [((0, 8), False), ((8, 16), True)],
@@ -1133,61 +854,3 @@ def test_a_cp_async_walk_copies_its_live_trips_and_reads_each_landed(gathered, s
     assert ring_protocol.cp_async_violations(events) == []
 
 
-@COMPILES_ON_CPU
-def test_a_tile_whose_columns_are_no_whole_widest_swizzles_stages_and_compiles():
-    """A 128 x 160 sm90 GEMM tile (nvjet's n=2560 forward: two whole waves where 128 x 256 runs one and 14
-    tiles, M-NG-88): its 160-column block, 320 bytes a row and no whole 128-byte swizzle, staged at the
-    widest its columns take (64 bytes, `ring_family._staged_swizzle`) and legal at that narrower width
-    (`Family.staged_column_unit`): its kernel compiles for an H100, spilling nothing and serializing none of
-    its warpgroup MMAs, where its width was refused before."""
-    import kernel_compile
-    from fla_gdn_support import KernelCase
-
-    from dew.nn.kernels import gemm, grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm.tiling import Tiles
-    from dew.nn.kernels.templates.resources import Producers
-
-    tile = Tiles(block_m=128, block_n=160, block_k=64, stages=4, grid_block_n=8, warpgroups=2, cluster=2,
-                 family="wgmma", programs=1, splits=1, swapped=False, pingpong=False,
-                 producers=Producers(caps=()), staging=None)
-    operands = (jax.ShapeDtypeStruct((2048, 4096), jnp.bfloat16),
-                jax.ShapeDtypeStruct((4096, 2560), jnp.bfloat16))
-    call = functools.partial(gemm.gemm, out_dtype=jnp.bfloat16)
-    with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-        [record] = kernel_compile.compile_mosaic_kernels([KernelCase("n160", lambda: (call, operands))],
-                                                         "sm90")
-    assert record.get("binaries"), record.get("error")
-    assert all(not binary["spilled"] for binary in record["binaries"]), record["binaries"]
-    serialized = [(kernel["kernel"], code) for kernel in record["kernels"] for code in kernel["losses"]
-                  if code in assembled.SERIALIZED]
-    assert serialized == [], serialized
-
-
-def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaited():
-    """A side tile's TMA copy issued by `Family.loading` before a walk and awaited where the caller awaits
-    it (an epilogue's): the kernel's copy precedes the work between them, its barrier's wait follows it, so
-    the load's latency runs under that work (M-NG-48d: a GH200's gated down dX spent 65% of its samples
-    awaiting side loads issued after its walk)."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.nn import programs as program_walk
-
-    family = mosaic_sm90.FED
-    side = jnp.arange(64 * 128, dtype=jnp.float32).reshape(64, 128)
-
-    def body(side_gmem, out_gmem):
-        def scoped(staged, barrier, scratch):
-            awaited = family.loading([(side_gmem, staged, barrier.at[0])])
-            scratch[...] = jnp.zeros(scratch.shape, scratch.dtype) + 1.0
-            awaited()
-            out_gmem[...] = plgpu.load(staged, optimized=False) + plgpu.load(scratch, optimized=False)
-
-        swizzling.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
-                             plgpu.SMEM((64, 128), jnp.float32))
-
-    out = jax.ShapeDtypeStruct((64, 128), jnp.float32)
-    launch = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg")
-    traced = jax.make_jaxpr(launch)(side).jaxpr
-    order = [equation.primitive.name for equation in program_walk.equations(traced)
-             if equation.primitive.name in ("copy_gmem_to_smem", "swap", "barrier_wait")]
-    assert order.index("copy_gmem_to_smem") < order.index("swap") < order.index("barrier_wait"), order

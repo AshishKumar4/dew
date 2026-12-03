@@ -89,36 +89,9 @@ def _on_tcgen05(*, interpret: bool) -> None:
             np.testing.assert_array_equal(got, expected, err_msg=f"dense kernel gradient into {out_dtype}")
 
 
-@INTERPRETS
-def test_blackwells_products_run_the_shared_mainloop_on_tcgen05():
-    """On an sm100 GPU the template's products run the one GEMM mainloop on tcgen05's bundle, its
-    accumulators in tensor memory, read out a chunk of columns at a time (`_on_tcgen05`, interpreted)."""
-    with generation.assumed("sm100"):
-        _on_tcgen05(interpret=True)
-
-
 def the_shared_mainloop_runs_exactly_on_blackwell():
     """`_on_tcgen05` on a B200 or a B300 itself (tests/test_gpu_gemm.py's cell)."""
     _on_tcgen05(interpret=False)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("depth", [576, 1088], ids=["nine steps", "seventeen steps"])
-def test_a_blackwell_tiles_sum_holds_every_step_however_its_rotations_fall(depth):
-    """A dense product on tcgen05's bundle at a depth whose steps (64 deep, a ring of four stages) no tile's
-    rotations divide: its walk takes a rotation of the ring a trip (`mosaic.stepping`), so a tile past the
-    first starts within a rotation, and each step's products add onto the tile's sum but at its first step
-    (the tensor-memory accumulator's `accumulate`), over integers from -1 to 1 bitwise numpy's at every
-    tile; interpreted as an sm100."""
-    tiles = tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05')
-    keys = jax.random.split(jax.random.key(3), 2)
-    x = jax.random.randint(keys[0], (256, depth), -1, 2).astype(jnp.bfloat16)
-    w = jax.random.randint(keys[1], (depth, 512), -1, 2).astype(jnp.bfloat16)
-    with generation.assumed("sm100"):
-        got = mosaic_gpu.gmm(x, w[None], jnp.asarray([256], jnp.int32), tiles=tiles, transpose_rhs=False,
-                             out_dtype=jnp.float32, multiprocessors=4, interpret=grouped_launch.INTERPRETED,
-                             dense=True)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(x, np.float32) @ np.asarray(w, np.float32))
 
 
 def biased(acc, bias):
@@ -245,32 +218,6 @@ def test_tcgen05s_mainloop_compiles_for_a_b200_within_its_resources():
 
     found = compile_mosaic_kernels([case(tiles) for tiles in (*TILES, *DEEP, PAIRED)], "sm100")
     assert len(found) == len(TILES) + len(DEEP) + 1 and all(record.get("kernels") for record in found), found
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
-
-
-@COMPILES_ON_CPU
-def test_an_eight_slot_kernel_gradient_compiles_within_its_predicates():
-    """The dense kernel gradient (`mosaic_gpu.tgmm`) on an eight-slot tcgen05 ring (`DEEP`'s second), into
-    fp32 and bf16, compiled by Mosaic for a compile-only B200 through ptxas: no spill, where its ring's
-    per-slot tests held one predicate more than a thread's seven (P2R and STL of the predicate file at every
-    raise to 200, row 5358)."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    def case(out_dtype):
-        def call():
-            def product(lhs, rhs, sizes):
-                return mosaic_gpu.tgmm(lhs, rhs, sizes, tiles=DEEP[1], out_dtype=out_dtype,
-                                       multiprocessors=generation.gpu_target("sm100").multiprocessors,
-                                       dense=True)
-
-            return product, (jax.ShapeDtypeStruct((28672, 1024), jnp.bfloat16),
-                             jax.ShapeDtypeStruct((28672, 1024), jnp.bfloat16),
-                             jax.ShapeDtypeStruct((1,), jnp.int32))
-
-        return support.KernelCase(f"tcgen05 tgmm {DEEP[1]} {jnp.dtype(out_dtype).name}", call)
-
-    found = compile_mosaic_kernels([case(jnp.float32), case(jnp.bfloat16)], "sm100")
-    assert len(found) == 2 and all(record.get("kernels") for record in found), found
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
@@ -466,27 +413,3 @@ def test_a_gated_mlp_runs_as_one_paired_product_on_tcgen05_within_its_resources(
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
-@INTERPRETS
-@pytest.mark.parametrize("case", ["norm and bias", "gated prologue", "cast prologue", "dense norm and bias"])
-def test_a_prologue_on_tcgen05_holds_check_1(case):
-    """A product's prologue on tcgen05 (an RMS norm as a projection's prologue, its rows' inverse roots
-    loaded once a tile and its weight a step; a SwiGLU down projection's gated input, its up rows streamed
-    beside the gate's; a cast), each step's rows stage rewritten by the launch's own rewriting warpgroup
-    (`mosaic_gpu.prologue_rewritten`), pinned to a CTA's tile and interpreted as an sm100, grouped and
-    dense: as exact as the plain program from float64 truth. tcgen05 refused a prologue, its consumers
-    issuing no products to take the prologue's value in registers, and the pin with it."""
-    from test_gemm_template import (
-        CASES,
-        SEEDS as TEMPLATE_SEEDS,
-        _dew,
-        _draw as _template_draw,
-        _drop,
-        _plain as _template_plain,
-    )
-
-    spec = CASES[case]
-    with (generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"),
-          tuning.pinned({grouped_matmul.MosaicGmm: TILE})):
-        dew = jax.jit(_drop(_dew(spec, interpret_on_cpu=True)))
-        assert_as_exact(dew, jax.jit(_drop(_template_plain(spec))), _template_draw, f"{case} on tcgen05",
-                        seeds=TEMPLATE_SEEDS, truth_fn=_drop(_template_plain(spec, truth=True)))

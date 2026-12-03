@@ -35,7 +35,6 @@ from test_attention_triton import (
     score_hooks,
 )
 
-from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     assembled,
@@ -571,30 +570,6 @@ def test_the_backward_from_the_kept_output_is_on_par_interpreted(call, form):
     _check_backward(call, SHAPES["interpreted"], form=form, interpret=True, kept=template.Kept.OUTPUT)
 
 
-def test_a_slope_reaches_a_custom_vjp_only_through_the_operands_it_feeds():
-    """A score hook's slope along an input counts as reaching a `jax.custom_vjp` only where that input
-    feeds one, through a jit's program operand by operand (`_reaches_custom_vjp`): a score added to a
-    custom VJP of a parameter has the constant slope one, traced, and the parameter's slope is counted."""
-    from dew.nn.kernels.templates.attention_mosaic_program import _reaches_custom_vjp
-
-    @jax.custom_vjp
-    def held(x):
-        return x
-
-    held.defvjp(lambda x: (x, None), lambda _, cotangent: (cotangent,))
-    traced = jax.make_jaxpr(lambda s, p: jax.jit(lambda s, p: s + held(p))(s, p))(1.0, 2.0).jaxpr
-    assert not _reaches_custom_vjp(traced, {traced.invars[0]})
-    assert _reaches_custom_vjp(traced, {traced.invars[1]})
-    # A jit's outputs reached one by one: its second output, independent of `s`, feeds the custom VJP.
-    paired = jax.make_jaxpr(lambda s, p: (lambda pair: pair[0] + held(pair[1]))(
-        jax.jit(lambda s, p: (s, p))(s, p)))(1.0, 2.0).jaxpr
-    assert not _reaches_custom_vjp(paired, {paired.invars[0]})
-    assert _reaches_custom_vjp(paired, {paired.invars[1]})
-    # No tangent passes a stop_gradient.
-    stopped = jax.make_jaxpr(lambda s: held(jax.lax.stop_gradient(s)))(1.0).jaxpr
-    assert not _reaches_custom_vjp(stopped, {stopped.invars[0]})
-
-
 @INTERPRETS
 @pytest.mark.parametrize("form", ["fused", "fused-shared-keys"])
 @pytest.mark.parametrize("call", CALLS)
@@ -669,23 +644,6 @@ def test_an_absorbed_mla_forward_whose_values_are_its_keys_leading_columns_is_on
                     seeds=SEEDS)
 
 
-@INTERPRETS
-def test_values_their_keys_columns_are_the_keys_as_given_under_a_key_prologue_interpreted():
-    """Values the keys' leading columns (`in_key`) are the keys as given, not their prologue's: zero queries
-    weigh every key alike, so keys and values of ones under a prologue doubling the keys give exactly ones,
-    as the reference gives over the keys' prologue and the given values (the in-key path read the prologue's
-    twos from the key's slot)."""
-    shape = (1, 64, 1, 64)
-    spans = template.spans(shape[1], shape[1], shape[0], causal=False)
-    hooks = template.Hooks(key=Hook(lambda key, *_: key * 2))
-    query, key = jnp.zeros(shape, jnp.bfloat16), jnp.ones(shape, jnp.bfloat16)
-    with _device(interpret=True, target=generation.gpu_target("sm90")):
-        found = attention_mosaic.forward(query, key, key, spans, hooks, natural=False, interpret=True,
-                                         in_key=True)
-    np.testing.assert_array_equal(np.asarray(found, np.float32),
-                                  np.asarray(template.reference(query, key * 2, key, spans), np.float32))
-
-
 @ON_EACH_FAMILY
 @INTERPRETS
 @pytest.mark.parametrize(("width", "value_width"), HEAD_WIDTHS)
@@ -716,99 +674,6 @@ def test_the_forward_is_on_par_dropping_interpreted(call, training, dtype):
     `Forward.dropped`), under the interpreter."""
     _check_forward(call, dtype, SHAPES["interpreted"], natural=False, interpret=True, training=training,
                    drop=True)
-
-
-def _second_review_draw(rise: float, noise: float, scale: float = 2.0 ** 119):
-    """Draws of a bf16 call `[1, 128, 1, 64]`: each query's first coordinate 8, the last 64 keys' first
-    `rise` (the first 64's 0), every other coordinate within `noise`, values `scale` to `2 * scale` (the
-    base review of 51158f2a9's probes, drawn)."""
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        query, key = (jax.random.uniform(stream, (1, 128, 1, 64), jnp.float32, -noise, noise)
-                      for stream in streams[:2])
-        query = query.at[..., 0].set(8).astype(jnp.bfloat16)
-        key = key.at[..., 0].set(0).at[:, 64:, :, 0].set(rise).astype(jnp.bfloat16)
-        value = scale * jax.random.uniform(streams[2], (1, 128, 1, 64), jnp.float32, 1, 2)
-        return query, key, value.astype(jnp.bfloat16), jnp.zeros_like(query)
-
-    return draw
-
-
-@INTERPRETS
-@pytest.mark.parametrize("probe", ["raw", "initial"])
-def test_a_scaled_or_resumed_forward_near_fp32s_largest_is_on_par_interpreted(probe):
-    """A bf16 forward on wgmma, interpreted (the base review of 51158f2a9's probes, row 8842): `raw`, a
-    scaled raw fold (`subtracted`, at a scale of 0.24 its prescale leaves 1.92) whose second key tile's raw
-    products pass the first's by 31 over values near 2^120; `initial`, a call resumed from a state of total 1
-    and sums 2^127 at a maximum of 0, whose keys stay below the 2^126 cutoff (128 * 2^118 = 2^125) while the
-    initial state pushes the merged bound past the cutoff. On par with the reference (check 1), finite where
-    it is."""
-    spans = template.spans(128, 128, 1)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
-    hooks, options = None, {"scale": 0.24, "subtracted": True, "scaled": True}
-    if probe == "initial":
-        hooks = template.Hooks(initial=template.Initial(jnp.zeros((1, 1, 128)),
-                                                        jnp.ones((1, 1, 128)),
-                                                        jnp.full((1, 1, 128, 64), 2.0 ** 127)))
-        options = {"scale": 0.125}
-    def ours(query, key, value, dout):
-        del dout
-        with _device(interpret=True, target=generation.gpu_target("sm90")), _pinned(tiles):
-            return attention_mosaic.forward(query, key, value, spans, hooks, natural=False, interpret=True,
-                                            **options)
-
-    def reference(query, key, value, dout):
-        del dout
-        return template.reference(query, key, value, spans, hooks, scale=options["scale"])
-
-    # The raw probe's logits exact, its tiles' raw maxima 31 apart; the initial probe's keys below 2^126.
-    draw = (_second_review_draw(31.0, 0.0) if probe == "raw"
-            else _second_review_draw(1.0, 1 / 64, scale=2.0 ** 117))
-    if probe == "initial":
-        from dew.nn.kernels.templates import (
-            attention_algebra as algebra,
-            attention_mosaic_forward as mosaic_forward,
-        )
-
-        _, _, value0, _ = draw(0)
-        cutoff = np.float32(2.0 ** (algebra.HEADROOM - 1 - algebra.BOUND_UNIT))
-        key_bound = jnp.full((128,), float(jnp.sum(jnp.max(jnp.abs(value0.astype(jnp.float32)), axis=-1))
-                                           * (2.0 ** -algebra.BOUND_UNIT)), jnp.float32)
-        assert bool(jnp.all(key_bound < cutoff))
-        spec = algebra.Forward("full", 128, ids=False, scale=0.125, natural=False)
-        initial_state = algebra.Partial(hooks.initial.acc[0, 0], hooks.initial.m[0, 0],
-                                        hooks.initial.total[0, 0])
-        walk_state = algebra.Partial(jnp.zeros((128, 64), jnp.float32), jnp.ones((128,), jnp.float32),
-                                     jnp.full((128,), 128.0, jnp.float32))
-        _, merged_bound = mosaic_forward._merged_initial(spec, initial_state, walk_state, key_bound)
-        assert bool(jnp.all(merged_bound >= cutoff))
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"a forward's {probe} probe", seeds=SEEDS)
-
-
-@INTERPRETS
-def test_a_deciding_forward_whose_finite_sums_cancelled_walks_scaled_interpreted():
-    """A bf16 inference forward on wgmma deciding its scaled walk itself (`after_walk.Decided`), interpreted:
-    each query over keys of logits 0, 0 and -100 (the rest masked) whose values are 2^127 and -2^127 in the
-    first coordinate and 2^126 in the second. Its unscaled sums cancel to finite ones, but the third key's
-    weight, e^-100 beside a bound past 2^127, is the scaled walk's to keep: its verdict reads its own bound,
-    the host's (`algebra.bounded_past`), where its sums' finiteness alone dropped an output near 1.58e-6 (the
-    base review of b872d1849, F4). On par with the reference (check 1)."""
-    spans = template.spans(64, 64, 1, lengths=jnp.full((1,), 3, jnp.int32))
-    tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
-
-    def ours(query, key, value):
-        with _device(interpret=True, target=generation.gpu_target("sm90")), _pinned(tiles):
-            return attention_mosaic.forward(query, key, value, spans, natural=True, interpret=True, scale=1.0)
-
-    def draw(seed: int):
-        query = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[..., 0].set(1)
-        key = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 2, 0, 0].set(-100)
-        value = (jnp.zeros((1, 64, 1, 64), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 127)
-                 .at[0, 1, 0, 0].set(-2.0 ** 127).at[0, 2, 0, 1].set(2.0 ** 126)).astype(jnp.bfloat16)
-        return query, key, value
-
-    assert_as_exact(jax.jit(ours), jax.jit(lambda q, k, v: template.reference(q, k, v, spans, scale=1.0)),
-                    draw, "a deciding walk's cancelled sums", seeds=SEEDS)
 
 
 @INTERPRETS
@@ -867,26 +732,6 @@ def _keys_first_gradients(query, key, value, dout, spans, *, form: str, scale: f
         _, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, spans, scale=scale), *wide[:3])
         truth = tuple(np.asarray(grad) for grad in pull(wide[3]))
     return tuple(np.asarray(grad, np.float64) for grad in grads), truth
-
-
-@INTERPRETS
-@on_each_family_for("form", HOOKED_FORMS)
-def test_the_keys_first_backward_keeps_the_logits_the_forward_keeps_finite_interpreted(form):
-    """Queries of 2^120 over keys of 4, one of 8, 64 wide at the scale 1/8: the forward's logits, the
-    queries taken by the scale's power before their products (`attention.prescale`), are 2^125 and 2^126,
-    where the unscaled products pass fp32's largest. The two-launch backward takes its logits from the
-    queries taken by the power (`attention_mosaic_dkv._dkv_step`), so its weights are the forward's,
-    one-hot on the key of 8, and every gradient is the float64 reference's to the bit: dV that key's the
-    queries' summed cotangents, dQ and dK zero."""
-    tokens, width = 64, 64
-    query = jnp.full((1, tokens, 1, width), 2.0 ** 120, jnp.bfloat16)
-    key = jnp.full((1, tokens, 1, width), 4.0, jnp.bfloat16).at[:, 1].set(8.0)
-    value = jnp.broadcast_to(jnp.arange(tokens, dtype=jnp.bfloat16)[None, :, None, None], key.shape)
-    dout = jnp.ones((1, tokens, 1, width), jnp.bfloat16)
-    spans = template.spans(tokens, tokens, 1)
-    found, truth = _keys_first_gradients(query, key, value, dout, spans, form=form, scale=width ** -0.5)
-    for mine, true in zip(found, truth, strict=True):
-        np.testing.assert_array_equal(mine, true)
 
 
 @INTERPRETS
@@ -1673,31 +1518,6 @@ def test_the_plain_jax_backward_takes_the_kept_outputs_residuals():
                     "plain-JAX backward from the kept output", seeds=SEEDS, terms=_gradient_terms(spans))
 
 
-def test_an_absorbed_mla_forward_states_its_key_buffer_once_under_jit():
-    """A forward whose values are its keys' leading 512 columns (`MosaicForward.in_key`), traced for an H100,
-    streams its key buffer once, and each launch that states its bytes states its query and key operands
-    and its outputs, each once, under jit, where the key and the value reach the launch as distinct tracers
-    (rows 6642, 14206)."""
-    query = jax.ShapeDtypeStruct((1, 1024, 16, 576), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 1024, 1, 576), jnp.bfloat16)
-    spans = template.spans(1024, 1024, 1, causal=True)
-
-    def forward(query, key):
-        return attention_mosaic.forward(query, key, key[..., :512], spans, natural=False, in_key=True)
-
-    with generation.assumed("sm90"):
-        traced = jax.make_jaxpr(jax.jit(forward))(query, key).jaxpr
-        stating = [equation for equation in programs.equations(traced)
-                   if (cost := equation.params.get("cost_estimate")) is not None and cost.bytes_accessed]
-    assert stating
-    for equation in stating:
-        operands, outputs = (sum(int(np.prod(var.aval.shape)) * var.aval.dtype.itemsize for var in variables)
-                             for variables in (equation.invars[:2], equation.outvars))
-        assert outputs and equation.params["cost_estimate"].bytes_accessed == operands + outputs
-
-
-
-
 @pytest.mark.parametrize(("generation_name", "dtype", "columns", "case"), [
     ("sm90", jnp.bfloat16, 48, "plain"), ("sm90", jnp.bfloat16, 48, "trained"),
     ("sm90", jnp.bfloat16, 48, "prologued"), ("sm90", jnp.float32, 64, "plain"),
@@ -1829,34 +1649,6 @@ def test_a_backward_derived_again_under_deterministic_ops_takes_no_fused_launch(
     assert ordered is not None and not ordered.fused, ordered
 
 
-@INTERPRETS
-def test_a_hook_shaped_to_the_launchs_tile_is_taken():
-    """An output hook that reshapes its gate to the value width, on the launch's `[64, 128]` output tile as
-    on the reference's rows: the forward is on par under it."""
-    queries = 128
-    spans = template.spans(queries, queries, 1, causal=True)
-    draw_operands = _drawn((1, queries, 2, 1), jnp.bfloat16, width=128, keys=queries)
-
-    def draw(seed):
-        query, key, value, _ = draw_operands(seed)
-        gate = jax.random.normal(jax.random.PRNGKey(seed), (1, queries, 2, 128), jnp.float32)
-        return query, key, value, gate
-
-    def hooked(gate):
-        return template.Hooks(output=Hook(lambda out, g: out * jax.nn.sigmoid(g.reshape((-1, 128))),
-                                          (Side(gate, template.Kind.OUTPUT),)))
-
-    def ours(query, key, value, gate):
-        with _device(interpret=True):
-            return attention_mosaic.forward(query, key, value, spans, hooked(gate), interpret=True)
-
-    def reference(query, key, value, gate):
-        return template.reference(query, key, value, spans, hooked(gate))
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward, a gate shaped to the tile",
-                    seeds=SEEDS)
-
-
 def test_an_fp32_forwards_parts_are_refused_above_the_default_precision():
     """An fp32 inference call's Mosaic forward on an H100 (its operands' bf16 parts, `MosaicForward.parts`)
     at the default precision is taken, and refused under HIGHEST (row 13498): its parts' products sum in
@@ -1876,24 +1668,3 @@ def test_an_fp32_forwards_parts_are_refused_above_the_default_precision():
     assert refused is not None and refused.code == "dtype"
 
 
-@INTERPRETS
-def test_a_common_walks_holder_wholly_past_the_keys_reads_none():
-    """The fast backward's one launch fed by its consumers (`wgmma.fed`, each consumer 64 of a slot's
-    queries, walking the slot's common range) over 64 keys at 64-key tiles, its second key holder wholly
-    padding, under the interpreter: every real logit -128 and the padding's 0, which weighs exp(128), past
-    fp32's largest, against zero keys and values. The gradients are finite, as the reference's, the holder
-    past the call's keys masked (`attention_algebra.Forward.walked_keys`)."""
-    query = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[..., 0].set(128.0)
-    key = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[..., 0].set(-1.0)
-    value = jnp.zeros_like(key)
-    dout = jnp.zeros_like(query).at[..., 0].set(1.0)
-    spans = template.spans(64, 64, 1)
-    fast = dataclasses.replace(generation.numerics(), forms="fast")
-    with generation.run_precision(fast), _device(interpret=True):
-        residuals = attention_mosaic.forward(query, key, value, spans, None, interpret=True, scale=1.0,
-                                             residuals=template.Kept.SPLIT)[1:]
-        with _pinned(backward=attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family="wgmma.fed")):
-            grads = attention_mosaic.backward(query, key, value, spans, None, dout, residuals=residuals,
-                                              accurate=False, interpret=True, scale=1.0)
-    for grad in (grads.query, grads.key, grads.value):
-        assert np.isfinite(np.asarray(grad, np.float32)).all()

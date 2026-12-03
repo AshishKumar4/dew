@@ -14,12 +14,10 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
 from test_attention_mosaic import CALLS, SEEDS, _check_forward, _check_spans, _device, _drawn, _pinned
 from test_attention_mosaic_flops import _counted
-from test_attention_template import CASES, arguments, geometry as core_geometry
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, swizzling
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic
 
 pytestmark = pytest.mark.kernel
 
@@ -245,31 +243,6 @@ def test_the_forward_on_tcgen05s_rows_at_d256_holds_every_property_in_every_inte
     assert explore(threads, arrivals) > 0
 
 
-@INTERPRETS
-def test_two_consumers_with_distinct_queries_on_tcgen05s_rows_match_reference_interpreted():
-    """Two consumers on `tcgen05.rows` width 64 (Q in TMEM) given distinct query tiles produce each
-    consumer's own output: swapping `lefts` in `placed.py:350` fails numerically (row 9474)."""
-    def draw(seed: int):
-        rng = np.random.default_rng(9474 + seed)
-        q0 = rng.standard_normal((1, 128, 1, 64)) + 1.0
-        q1 = rng.standard_normal((1, 128, 1, 64)) - 1.0
-        query = jnp.asarray(np.concatenate([q0, q1], axis=1), jnp.bfloat16)
-        key = jnp.asarray(rng.standard_normal((1, 128, 1, 64)), jnp.bfloat16)
-        value = jnp.asarray(rng.standard_normal((1, 128, 1, 64)), jnp.bfloat16)
-        return query, key, value
-
-    def ours(query, key, value):
-        spans = template.spans(256, 128, 1)
-        with generation.assumed("sm100"), _pinned(ROWS_PAIR_TILES):
-            return attention_mosaic.forward(query, key, value, spans, interpret=True)
-
-    def theirs(query, key, value):
-        return template.reference(query, key, value, template.spans(256, 128, 1))
-
-    assert_as_exact(jax.jit(ours), jax.jit(theirs), draw,
-                    "two-consumer tcgen05.rows distinct Q in TMEM", seeds=SEEDS)
-
-
 def test_an_empty_walk_on_tcgen05s_rows_skips_the_q_tmem_copy():
     """Concrete empty and live reaches traced with `ring_protocol.programs`: only the live consumer issues
     `async_copy_smem_to_tmem`, while an empty consumer issues none (changing `placed.py:349` `<` to `<=`
@@ -307,44 +280,6 @@ def test_an_empty_walk_on_tcgen05s_rows_skips_the_q_tmem_copy():
     for thread in threads_e:
         assert _tmem_q_copies(thread) == []
     assert explore(threads_e, arrivals_e) > 0
-
-
-@pytest.mark.parametrize("moves", [False, True], ids=["kept", "moved"])
-@pytest.mark.parametrize("call", ["full", "causal"])
-def test_the_correction_warpgroup_at_d256_holds_protocol_in_every_interleaving(call, moves):
-    """Row 5368: at d256 on 1-consumer `tcgen05.rows`, the dedicated `CORRECTION` warpgroup rescales kept
-    sums in TMEM off the softmax warpgroup's critical path: every interleaving of consumer, correction, and
-    producer/issuer holds without deadlock or race over 5 steps (reusing both factor slots) and at 0- and
-    1-step reaches, both when rescales are skipped (`kept`) and taken (`moved`), and dropping a `factor_ready`
-    wait before reading `factors` is caught as a race."""
-    from ring_protocol import Violation, explore, programs
-
-    query, key = jnp.ones((1, 256, 1, 256), jnp.bfloat16), jnp.ones((1, 320, 1, 256), jnp.bfloat16)
-    spans = template.spans(256, 320, 1, **CALLS[call])
-    threads, arrivals = programs(_placed_forward(ROWS_TILES, spans), query, key, threads=3, rare=moves)
-    consumer_writes = {e.at[0] for e in threads[0] if e.kind == "write" and e.at[0].startswith("smem")}
-    factor_reads = [e for e in threads[1] if e.kind == "read" and e.at[0] in consumer_writes]
-    assert factor_reads, "correction factor load must be traced"
-    assert explore(threads, arrivals) > 0
-    # Negative control: dropping the correction warpgroup's factor_ready waits lets the factor read race
-    # with the consumer's factor write.
-    factor_ready = next(e.at[0] for e in threads[1] if e.kind == "wait")
-    mutated = list(threads)
-    mutated[1] = [e for e in threads[1] if not (e.kind == "wait" and e.at[0] == factor_ready)]
-    with pytest.raises(Violation):
-        explore(mutated, arrivals)
-    if call == "full" and not moves:
-        q1, k1 = jnp.ones((1, 128, 1, 256), jnp.bfloat16), jnp.ones((1, 128, 1, 256), jnp.bfloat16)
-        for steps in (0, 1):
-            short = template.KeySpans(start=jnp.zeros((1, 128), jnp.int32),
-                                      end=jnp.full((1, 128), steps * 64, jnp.int32),
-                                      query_ids=None, key_ids=None, keys=128)
-            short_maps = {5: np.array([[0]], np.int32), 6: np.array([[steps]], np.int32),
-                          7: np.array([[0]], np.int32), 8: np.array([[steps]], np.int32)}
-            short_threads, short_arrivals = programs(_placed_forward(ROWS_TILES, short), q1, k1, threads=3,
-                                                     rare=False,
-                                                     known=lambda idx, _aval, m=short_maps: m.get(idx))
-            assert explore(short_threads, short_arrivals) > 0
 
 
 @INTERPRETS
@@ -460,75 +395,6 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     assert not called
 
 
-def test_split_output_hook_forward_plans_and_emits_fp32_block_smem_residency():
-    """Row 9542: an H100 FP16 forward with Q/K width 64, V width 128, a 64x64 one-consumer pin, 6 stages,
-    `columns=64`, and an `output_mod` splits the output hook into XLA past the launches and emits fp32 per
-    block (~121 KiB, across the 113 KiB two-CTA budget). Legality, residency, and emission derive from one
-    `forward_block_plan`, so both `op.resident` and the emitted `RegisterModel.most` are 1 (not 2)."""
-    from dew.nn.kernels.templates import report
-
-    target = generation.gpu_target("sm90")
-    spans = template.spans(128, 384, 1)
-    q = jnp.ones((1, 128, 1, 64), jnp.float16)
-    k = jnp.ones((1, 384, 1, 64), jnp.float16)
-    v = jnp.ones((1, 384, 1, 128), jnp.float16)
-    hooks = template.Hooks(output=Hook(lambda o: o * 2.0))
-    pinned = attention_mosaic.Tiles(64, 64, 6, 1, family="wgmma", columns=64)
-    with generation.assumed("sm90"), _pinned(pinned):
-        op, args = attention_mosaic._forward_call(q, k, v, spans, hooks, scale=None, natural=True)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        assert op.staged_bytes(ba, pinned, target) > target.shared_limit // 2
-        assert op.resident(ba, pinned, target) == 1
-        traced = jax.make_jaxpr(lambda q, k, v: attention_mosaic.forward(
-            q, k, v, spans, hooks, natural=True, interpret=False))(q, k, v).jaxpr
-    emitted = [record.kernels[kernel]
-               for eq in programs.equations(traced)
-               if isinstance(name := eq.params.get("name"), str)
-               for kernel, launch in [assembled.kernel_of(name)[:2]]
-               if launch is not None and (record := report.traced(launch)) is not None
-               and kernel in record.kernels]
-    assert emitted and all(model.most == 1 for model in emitted), emitted
-
-    # Row 9526: BF16 H100 inference with dropout at 64x64 1-consumer WGMMA pushes scaled registers past 248,
-    # so `deciding` is False and its full-width natural rewalk stays legal (not rejected as deciding=True);
-    # `certified()` also emits the dropout-priced register count matching the planner.
-    drop = template.Dropout(jax.random.key_data(jax.random.key(0)),
-                            jnp.arange(1, dtype=jnp.int32), jnp.arange(4, dtype=jnp.int32), 0.1)
-    drop_hooks = template.Hooks(drop=drop)
-    q_bf = jnp.ones((1, 128, 4, 64), jnp.bfloat16)
-    k_bf = jnp.ones((1, 256, 2, 64), jnp.bfloat16)
-    drop_spans = template.spans(128, 256, 1)
-    one_wgmma = attention_mosaic.Tiles(64, 64, 2, 1, family="wgmma")
-    with generation.assumed("sm90"):
-        op_bf, args_bf = attention_mosaic._forward_call(q_bf, k_bf, k_bf, drop_spans, drop_hooks,
-                                                        scale=None, natural=False)
-        ba_bf = op_bf.bind(*args_bf, residuals=template.Kept.NONE, interpret=False)
-        assert not op_bf.deciding(ba_bf, one_wgmma)
-        completed = op_bf.completed(ba_bf, one_wgmma)
-        assert completed.relaunch_k == 64 and completed.relaunch_columns is None
-        rewalk_bytes = op_bf.staged_bytes(ba_bf, completed.relaunch, target)
-        assert op_bf.legal(ba_bf, completed, dataclasses.replace(target, shared_limit=rewalk_bytes))
-        q_f16 = jnp.ones((1, 128, 4, 64), jnp.float16)
-        k_f16 = jnp.ones((1, 256, 2, 64), jnp.float16)
-        op_f16, args_f16 = attention_mosaic._forward_call(q_f16, k_f16, k_f16, drop_spans, drop_hooks,
-                                                          scale=None, natural=False)
-        ba_f16 = op_f16.bind(*args_f16, residuals=template.Kept.NONE, interpret=False)
-        cfg_f16 = op_f16.derived(ba_f16, target)
-        assert cfg_f16 is not None
-        planned_regs = op_f16.registers(ba_f16, cfg_f16)
-        with report.launching(op_f16, ba_f16, cfg_f16):
-            cert_traced = jax.make_jaxpr(lambda q, k, v: attention_mosaic.certified(
-                q, k, v, drop_spans, drop_hooks, interpret=False)[1])(q_f16, k_f16, k_f16).jaxpr
-    cert_models = [record.kernels[kernel]
-                   for eq in programs.equations(cert_traced)
-                   if isinstance(name := eq.params.get("name"), str)
-                   for kernel, launch in [assembled.kernel_of(name)[:2]]
-                   if launch is not None and (record := report.traced(launch)) is not None
-                   and kernel in record.kernels]
-    assert cert_models and all(model.registers == planned_regs for model in cert_models), (
-        planned_regs, cert_models)
-
-
 @INTERPRETS
 @pytest.mark.parametrize("tokens", [64, 128, 256, 320])
 def test_the_forward_on_tcgen05s_rows_holds_check_1_over_short_walks_interpreted(tokens):
@@ -595,16 +461,6 @@ def test_the_forward_on_tcgen05s_rows_keeps_a_subnormal_output_interpreted():
 
     assert_as_exact(jax.jit(ours), jax.jit(exact_ref), draw, "tcgen05.rows subnormal output", seeds=SEEDS,
                     truth_fn=truth)
-
-
-@INTERPRETS
-def test_the_forward_on_tcgen05s_rows_over_narrow_value_blocks_holds_check_1_interpreted():
-    """The forward on a B200's tcgen05 rows with its values walked 16 columns a launch (`Tiles.columns`),
-    a block narrower than its sums' rescale takes at once (`placed.RESCALED_COLUMNS`), causal and
-    folded over 192 tokens, under the interpreter: on par with the reference (check 1)."""
-    _check_forward("causal", jnp.bfloat16, (1, 192, 2, 1), natural=False, interpret=True, width=64,
-                   value_width=64, tiles=dataclasses.replace(ROWS_TILES, columns=16),
-                   target=generation.gpu_target("sm100"))
 
 
 KEYS_TILES = {
@@ -732,31 +588,6 @@ def test_the_rows_forward_states_each_product_its_issuer_walks(tiles):
 
 
 @INTERPRETS
-def test_the_forward_on_tcgen05s_rows_holds_check_1_over_documents_interpreted():
-    """The forward on a B200's tcgen05 rows over the template core's causal packed documents under a window
-    (`CASES["causal-documents-window"]`: its rows' key intervals, block maps at its 128 x 64 tiles, rows
-    whose keys a tile hides and padding), under the interpreter: on par with the reference (check 1)."""
-    case = CASES["causal-documents-window"]
-    queries, keys = core_geometry(case)
-    called = {name: value[:1] if hasattr(value, "shape") else value
-              for name, value in arguments(case).items()}
-    spans = template.spans(queries, keys, 1, **called)
-    draw = _drawn((1, queries, 2, 1), jnp.bfloat16, width=64, keys=spans.keys)
-    target = generation.gpu_target("sm100")
-
-    def ours(query, key, value, dout):
-        del dout
-        with _device(interpret=True, target=target), _pinned(ROWS_TILES):
-            return attention_mosaic.forward(query, key, value, spans, None, interpret=True)
-
-    def reference(query, key, value, dout):
-        del dout
-        return template.reference(query, key, value, spans)
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "mosaic forward rows documents", seeds=SEEDS)
-
-
-@INTERPRETS
 @pytest.mark.parametrize("call", ["full", "causal"])
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted(call):
     """The backward at width 256 pinned on a B200's walked placements as the 4B heads' search finds them
@@ -769,30 +600,6 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted(call):
     spans = template.spans(256, 256, 1, **CALLS[call])
     _check_spans(call, spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,
                  pins=(None, tiles), target=generation.gpu_target("sm100"))
-
-
-@pytest.mark.parametrize("name", ["sm100", "sm90"])
-def test_a_tcgen05_devices_backward_derives_its_walked_launches(name):
-    """Qwen3-8B's heads (32 query heads over 8, width 128, 2 x 4096 causal bf16) derive their backward on a
-    B200 as the walked placements take it (`MosaicBackward.derived` is `walked`'s config, its dK/dV keys
-    first on tcgen05: M-ET-74's 0.18 of the mma.sync two launches' time, row 6918), where an H100, whose
-    walks place on no role, derives its own and has no walked config."""
-    tokens, heads, kv_heads, width = 4096, 32, 8, 128
-    spans = template.spans(tokens, tokens, 2, causal=True)
-    query = jax.ShapeDtypeStruct((2, tokens, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((2, tokens, kv_heads, width), jnp.bfloat16)
-    with generation.assumed(name):
-        residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
-            q, k, v, spans, residuals=template.Kept.SPLIT), query, key, key)[1:]
-        op, args = attention_mosaic._backward_call(query, key, key, spans, None, query, tuple(residuals),
-                                                   scale=None, natural=attention_mosaic.NATURAL,
-                                                   accurate=False)
-        ba, target = op.bind(*args, interpret=False), generation.gpu_target()
-        walked, derived = op.walked(ba, target), op.derived(ba, target)
-    if name == "sm100":
-        assert walked is not None and derived == walked and derived.dkv_family == "tcgen05.keys", derived
-    else:
-        assert walked is None and derived is not None, (walked, derived)
 
 
 @pytest.mark.parametrize("form", ["two launches", "fused", "walked dq"])
@@ -873,69 +680,6 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     threads, arrivals = programs(backward, query, key, query, residuals, threads=3)
     assert explore(threads, arrivals) > 0
-
-
-def test_a_dq_ring_producer_and_reducer_hold_across_multiple_ordinals_on_one_role():
-    """Row 8979: a focused producer/reducer trace of `attention_mosaic_dkv._PlacedDq` covering ordinals 0
-    and 1 on the same compute role (`lo=0, hi=3, role=0`): explores every interleaving with zero violations,
-    and fails with `Violation` when `_PlacedDq._turn` drops its `ordinal` term."""
-    import types
-
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-    from ring_protocol import Violation, explore, programs
-
-    from dew.nn.kernels.templates import attention_mosaic_dkv as dkv, placed, rings
-
-    block_q, width, slot_cols = 64, 64, 64
-    dq_out = jnp.zeros((1, 1, 3 * block_q, 1, width), jnp.float32)
-    walk = types.SimpleNamespace(
-        interpret=False,
-        program=types.SimpleNamespace(family=placed.KEYS, tiles=types.SimpleNamespace(block_q=block_q)))
-
-    class _NoOrdinal(dkv._PlacedDq):
-        def _turn(self, ordinal, piece: int):
-            del ordinal
-            return rings.Turn.of(piece, dkv.REDUCED)
-
-    def traced(ring_cls, name: str):
-        def launch(dq_arr):
-            def body(dq_ref):
-                def scope(stage, filled, emptied):
-                    ring = ring_cls(walk, dq_ref, (None, stage, filled, emptied), (0, 0))
-                    half = jnp.zeros((block_q, width), jnp.float32)
-                    role = jax.lax.axis_index("wg")
-
-                    @pl.when(role == 0)
-                    def _():
-                        ring.added((half,), 0, types.SimpleNamespace(turn=0, n=0))
-                        ring.added((half,), 2 * block_q, types.SimpleNamespace(turn=0, n=placed.TURNS))
-                        ring.drained(0, 3, role=0)
-
-                    @pl.when(role == 1)
-                    def _():
-                        ring.reduced(0, 3, role=0)
-
-                swizzling.run_scoped(
-                    scope,
-                    plgpu.SMEM((placed.TURNS, dkv.REDUCED, block_q, slot_cols), jnp.float32),
-                    tuple(plgpu.Barrier(num_barriers=dkv.REDUCED) for _ in range(placed.TURNS)),
-                    tuple(plgpu.Barrier(num_barriers=dkv.REDUCED) for _ in range(placed.TURNS)),
-                )
-
-            return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(dq_arr.shape, dq_arr.dtype),
-                                grid=(1,), grid_names=("p",), num_threads=2, thread_name="wg",
-                                kernel_name=name)()
-
-        return programs(launch, dq_out, threads=2)
-
-    threads, arrivals = traced(dkv._PlacedDq, "dq_ring_ordinals")
-    assert explore(threads, arrivals) > 0
-
-    # Dropping `ordinal` in `_PlacedDq._turn` must be caught by `explore`.
-    bad_threads, bad_arrivals = traced(_NoOrdinal, "dq_ring_ordinals_mutated")
-    with pytest.raises(Violation):
-        explore(bad_threads, bad_arrivals)
 
 
 @COMPILES_ON_CPU

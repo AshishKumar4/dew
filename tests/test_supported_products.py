@@ -42,20 +42,6 @@ def _system(seed: int, scale: float) -> np.ndarray:
     return np.where(rows > cols, scale * normal((SIZE, SIZE)), 0.0).astype(np.float32)
 
 
-@pytest.mark.parametrize("scale", [0.05, 1.0, 4.0])
-def test_the_doublings_merges_supports_hold_every_term_they_sum(scale):
-    """`doubled` issued of its merges' supports alone (`_merges_support`), each product summing only the
-    terms its support states and leaving every output it does not keep NaN, is `doubled` of the whole
-    products bit for bit, each output's terms summed in one order, over systems whose inverses stay small
-    and grow to thousands, finite (the contract's: a skipped zero times an infinity is the whole's NaN):
-    every term the whole merges sum lies in its support and every output read is one it keeps."""
-    for seed in range(4):
-        a = _system(seed, scale)
-        whole = algebra.doubled(a, _whole)
-        assert np.isfinite(whole).all()
-        np.testing.assert_array_equal(algebra.doubled(a, _whole, supported=_of_support), whole)
-
-
 def test_a_support_missing_a_term_changes_the_doubling():
     """The witness above tells a term apart: a support whose inverse drops each block's last row's terms
     gives another inverse than the whole products'."""

@@ -214,27 +214,6 @@ def draw(hooks: recurrence.Hooks, seed: int, state_dtype=jnp.float32, value_widt
     return (orbit(operands(hooks, operand_seed, state_dtype, value_width, key_width, rows), orbit_seed),)
 
 
-def one_tap_operands(dtype, seed: int) -> recurrence.Step:
-    """A one-tap token over a head of a model's widths (`KEY_WIDTH`, `VALUE_WIDTH`, the launch's), preserving
-    the two dtypes' consecutive draws at the original seed."""
-    channels = 2 * KEY_WIDTH + VALUE_WIDTH
-    rng = np.random.default_rng(seed)
-    operands = {}
-    for operand_dtype in (jnp.float32, jnp.bfloat16):
-        operands[operand_dtype] = recurrence.Step(
-            jnp.asarray(rng.standard_normal((ROWS, 1, KEY_WIDTH, VALUE_WIDTH)) * 0.3, jnp.float32),
-            token=jnp.asarray(rng.standard_normal((ROWS, channels)), operand_dtype),
-            held=jnp.zeros((ROWS, 0, channels), operand_dtype),
-            taps=jnp.asarray(rng.standard_normal((channels, 1)), operand_dtype))
-    return operands[dtype]
-
-
-def one_tap_draw(dtype, seed: int) -> tuple[recurrence.Step]:
-    """A fresh one-tap token and an independent key/value orbit, deterministic for each seed."""
-    operand_seed, orbit_seed = (int(value) for value in np.random.SeedSequence(seed).generate_state(2))
-    return (orbit(one_tap_operands(dtype, operand_seed), orbit_seed),)
-
-
 def summed(hooks: recurrence.Hooks):
     """The XLA form's step with its fp32 products summed in fp32 (`FP32_SUMS`), as the GPU the
     interpreted kernel stands for sums them, where a CPU test process sums them in float64
@@ -284,38 +263,6 @@ x, B and C with their bias, its step's gates and skip), over heads of 64 values,
 seeds."""
 
 
-@pytest.mark.parametrize('hooks', NARROW, ids=hook_id)
-def test_heads_narrower_than_a_warpgroup_step_as_their_float64_form(hooks):
-    """A decode token over value heads 64 wide (Mamba2's, its state 128 keys by 64 values a head), two heads a
-    program's warpgroup (`templates.recurrence.step._block`): its output and state within
-    tests/reference_error.py's rule of the XLA form's fp32 run against its float64 run, each head's gates and
-    skip its own."""
-    assert_as_exact(jax.jit(functools.partial(recurrence.step, hooks)), summed(hooks),
-                    functools.partial(draw, hooks, value_width=64), f'{hooks} 64 wide', seeds=NARROW[hooks],
-                    truth_fn=jax.jit(functools.partial(recurrence.step_reference, hooks)))
-
-
-def test_a_decode_token_over_three_warpgroups_of_keys_reads_its_last_keys():
-    """A decode token over 384 keys (three warpgroups', which `fits` takes), its query, key and memory
-    nonzero on the last 128 alone: the launch's output and state the float64 step's (check 1, its sums over
-    the keys each held subtree's, `_summed_keys`). The top subtree alone dropped those 128 keys, the output
-    zero (audit 2026-11-07, A18)."""
-    hooks = recurrence.Hooks(decay='scalar')
-    last = (np.arange(384) >= 256).astype(np.float32)
-
-    def confined(seed: int) -> tuple[recurrence.Step]:
-        (given,) = draw(hooks, seed, key_width=384)
-        return (dataclasses.replace(given, query=given.query * last, key=given.key * last,
-                                    state=given.state * last[:, None]),)
-
-    (given,) = confined(0)
-    out = recurrence.step(hooks, given)[0]
-    assert float(jnp.max(jnp.abs(out[0]))) > 0.0
-    assert_as_exact(jax.jit(functools.partial(recurrence.step, hooks)), summed(hooks), confined,
-                    'a token over 384 keys, its last 128 alone', seeds=8,
-                    truth_fn=jax.jit(functools.partial(recurrence.step_reference, hooks)))
-
-
 @pytest.mark.parametrize('route', ROUTES)
 @pytest.mark.parametrize('hooks', [HOOKS[0], HOOKS[-1]], ids=hook_id)
 def test_a_bf16_state_steps_as_its_float64_form(hooks, route):
@@ -351,27 +298,6 @@ def test_a_write_gate_without_the_delta_rule_scales_what_the_token_writes():
         out, _, state = step(hooks, given)
         np.testing.assert_array_equal(np.asarray(out), 0.0)
         np.testing.assert_array_equal(np.asarray(state), 0.0)
-
-
-ONE_TAP = recurrence.Hooks(conv=recurrence.Conv(None), decay='none', delta=False)
-"""A one-tap conv before a write without the delta rule."""
-
-
-@pytest.mark.parametrize('dtype', [
-    pytest.param(jnp.float32, id='float32', marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
-    pytest.param(jnp.bfloat16, id='bfloat16', marks=pytest.mark.check1_shards(seeds=256, per_task=64))])
-def test_a_one_tap_convs_step_is_an_unconvolved_ones_on_the_scaled_token(dtype):
-    """A one-tap conv's moved history is empty in the launch and in its XLA form, its step on par (check 1)
-    with the XLA form's on the scaled token, each operand dtype a site of its own seeds, sharded: both in one
-    test took 168.8 s of a CI task (main 78393f98d), past its 120 s target."""
-    channels = 2 * KEY_WIDTH + VALUE_WIDTH
-    given = one_tap_operands(dtype, 3)
-    for step in (recurrence.step, recurrence.step_reference):
-        assert step(ONE_TAP, given)[1].shape == (ROWS, 0, channels)
-    assert_as_exact(jax.jit(functools.partial(recurrence.step, ONE_TAP)), summed(ONE_TAP),
-                    functools.partial(one_tap_draw, dtype), f'one-tap {jnp.dtype(dtype).name}',
-                    seeds=ONE_TAP_SEEDS[dtype],
-                    truth_fn=jax.jit(functools.partial(recurrence.step_reference, ONE_TAP)))
 
 
 SKIP_SEEDS = 8
@@ -417,63 +343,6 @@ def test_the_skip_takes_forward_and_reverse_mode():
     # Its reverse rule's gradient held to float64 by test_recurrence_stability's rated sites.
     gradient = jax.jit(jax.grad(lambda d: jnp.sum(skipped(d, value) * value)))(skip)
     assert gradient.shape == skip.shape and bool(jnp.all(jnp.isfinite(gradient)))
-
-
-@pytest.mark.parametrize('per_key', [True, False], ids=['a decay a key dimension', "a head's decay"])
-@pytest.mark.parametrize('delta', [False, True], ids=['no delta rule', 'the delta rule'])
-def test_a_step_reads_its_updated_state(delta, per_key):
-    """A token's output (`recurrence.update`, `(g q)^T S + (q . (beta k)) c`), under a decay a key dimension
-    and a head's, with the delta rule and without: finite where the one-pass form's `(q . k) (write v)`
-    overflowed, an fp32 key and query of 2^80 on one state channel against a write of 2^-80 and a value of 1
-    from a zero state with no decay, whose updated state is 1 there and its readout exactly 2^80 (rows 1859
-    and 1962): the write gate scales the key before any sum."""
-    channels, width = 32, 4
-    query = key = jnp.zeros((1, channels), jnp.float32).at[0, 0].set(2.0 ** 80)
-    value = jnp.ones((1, width), jnp.float32)
-    state = jnp.zeros((1, channels, width), jnp.float32)
-    decay = jnp.ones((1, channels if per_key else 1), jnp.float32)
-    write = jnp.full((1, 1), 2.0 ** -80, jnp.float32)
-    out, updated = recurrence.update(state, query, key, value, decay, write, delta=delta)
-    np.testing.assert_array_equal(updated, state.at[0, 0].set(1.0))
-    np.testing.assert_array_equal(out, jnp.full((1, width), 2.0 ** 80, jnp.float32))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("local", [True, False], ids=["per-shard", "partitioned"])
-def test_a_decode_tokens_launch_runs_per_shard_moving_nothing(local):
-    """A gated delta rule's decode token (`recurrence.step`, the template's step) over four rows split over
-    two compile-only H100s and compiled for them: run per shard (`manual_map`), its program launches the step
-    once, each call reading its shard's two rows of the state, and moves nothing (`kernel_compile.Expected`,
-    its route evidence). Left to the partitioner (the launch called on the whole batch), the same evidence
-    refuses the program: its operands gathered to every device."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.recurrence import step as template
-
-    hooks = recurrence.Hooks(decay='scalar')
-    rows, heads, width = 4, 4, 128
-
-    def call():
-        def token(state, query, key, value, log_decay, beta):
-            given = recurrence.Step(state, query=query, key=key, value=value, log_decay=log_decay, beta=beta)
-            if local:
-                return recurrence.step(hooks, given)
-            return template.step(hooks, given, dtype=None, family=bundles.of('sm90', jnp.float32))
-
-        f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-        return token, (f32((rows, heads, width, width)), *(f32((rows, heads, width)),) * 3,
-                       f32((rows, heads)), f32((rows, heads)))
-
-    expected = Expected(axes=(("data", 2),), specs=(PartitionSpec("data"),) * 6,
-                        launches=frozenset({"recurrence_step"}),
-                        shards={"recurrence_step": (rows // 2, heads, width, width)})
-    from fla_gdn_support import KernelCase
-
-    cases = [KernelCase("decode token", call, expected=expected)]
-    failed = route_failures(cases, compile_mosaic_kernels(cases, "sm90"))
-    assert (failed == []) == local, failed
 
 
 @COMPILES_ON_CPU

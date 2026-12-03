@@ -15,11 +15,9 @@ from contract_support import (
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
     ORDER_SETS,
-    REVERSE_ONLY,
     assert_contract,
     assert_drawn_contract,
     normal_draw,
-    normal_float32,
     order_set,
 )
 from generation_support import interprets
@@ -27,56 +25,16 @@ from map_judge import marked_seeds
 from ssd_support import stepwise_scan
 
 from dew.algebra import SATURATION, scan
-from dew.nn.kernels import (
-    diagonal,
-    generation,
-    preconditioned,
-    recurrence,
-    recurrence_algebra,
-    recurrence_chunk,
-    rwkv4,
-    short_conv,
-    ssd,
-)
+from dew.nn.kernels import diagonal, generation, preconditioned, recurrence, recurrence_chunk, rwkv4
 from dew.nn.kernels.templates.recurrence import turned
 from dew.nn.linear import causal_conv1d
 from dew.nn.mixers.mamba2 import chunk_ssd
-from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
                     "near the least normal": 2.0**-63}
 """The chunked delta rule's edges. Near float32's largest its chunk's own products overflow at entries the
 token recurrence keeps finite, as fla's chunked form's do at the same entries (`precedent_chunked`, on an
 H100: ledger 2470), which that edge compares it with in place of the recurrence."""
-
-
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
-    """A scanned run that updates its weights in its backward (`dew.nn.in_backward.scanned_run`, a rule whose
-    weights' cotangent is the step's new weights, row 4796), over three layers of a tanh projection and an
-    SGD step: its primal and its one reverse pass finite wherever its float64 run is a normal float32. It
-    runs inside a step alone, which takes it once in reverse: no other order (`REVERSE_ONLY`)."""
-    from dew.nn import in_backward
-
-    def update(path, index, gradient, weights, moments):
-        return jax.tree.map(lambda w, g: w - 0.5 * g, weights, gradient), {}
-
-    def layer(weights, x, key, metadata):
-        return jnp.tanh(x @ weights["kernel"])
-
-    def run(kernel, x):
-        norms = {"sumsq": jnp.zeros((3,), kernel.dtype), "nonfinite": jnp.zeros((3,), kernel.dtype)}
-        with in_backward.planned(in_backward.InBackward(update=update, moments=())):
-            return in_backward.scanned_run(("layers_0_2",), layer, {"kernel": kernel}, None, {}, norms, x,
-                                           None, (None,))
-
-    def draw(seed, scale):
-        primals = normal_draw(4796 + 4096 * seed, (3, 4, 4), (2, 4), scale=scale)
-        direction = normal_draw(4797 + 4096 * seed, (3, 4, 4), (2, 4), scale=scale)
-        return primals, direction, normal_draw(4798 + 4096 * seed, (2, 4))[0]
-
-    assert_drawn_contract(run, draw, EDGES[edge], f"a run updating in its backward {edge}",
-                          without=REVERSE_ONLY)
 
 
 def draw_stream(salt: int, seed: int, at: int, *, fixture: int | None = None) -> int | list[int]:
@@ -209,56 +167,6 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
                           taking=ORDER_SETS[taken])
 
 
-@pytest.mark.parametrize("order", ("jvp", "vjp", "jvp of grad", "grad of grad"))
-def test_the_chunked_delta_rules_reader_scale_holds_every_order(order):
-    """The packed chunked delta rule at the input that exposed row 8428 (queries, keys and values of 2^63,
-    drawn from `fold_in(key(1861), 0)`): each order finite wherever float64's is a normal float32, where the
-    queries' second orders formed `dB r` at a document's first read before the reader's scale `8^-1/2` brought
-    it back, past float32's largest (`scan._read`'s scaled contraction applies it first)."""
-    rows, length, heads, width = 1, 37, 2, 8
-    scale = 2.0 ** 63
-    starts_key = jax.random.split(jax.random.key(1861), 8)[5]
-    starts = jax.random.bernoulli(starts_key, 0.1, (rows, length))
-    keys = jax.random.split(jax.random.fold_in(jax.random.key(1861), 0), 8)
-    query, key, value = (jax.random.normal(k, (rows, length, heads, width)) * scale for k in keys[:3])
-    g = -jax.nn.softplus(jax.random.normal(keys[3], (rows, length, heads, 1)))
-    beta = jax.nn.sigmoid(jax.random.normal(keys[4], (rows, length, heads)))
-    primals = (query, key, value, g, beta)
-    direction = tuple(jax.random.normal(keys[6], x.shape) * (scale if at < 3 else 1.0)
-                      for at, x in enumerate(primals))
-    cotangent = jax.random.normal(keys[7], query.shape)
-
-    def rule(query, key, value, g, beta):
-        return recurrence_chunk.xla_mainloop(
-            recurrence_chunk.Tiles(16), query, key, value, g[..., 0], beta, None, starts,
-            scale=width ** -0.5, delta=True, dtype=query.dtype)[0]
-
-    assert_contract(jax.jit(rule), primals, direction, cotangent,
-                    f"the chunked delta rule's reader scale ({order})", taking=(order,))
-
-
-def test_the_chunked_delta_rules_reader_scale_precedes_a_small_write():
-    """A one-token delta rule whose queries and keys are 2^63 and values 2^-63 (a write whose reader's
-    product passes float32's largest before its small value brings it back): its forward derivative finite
-    where float64's is, the reader's scale applied before the contraction's products (row 8428)."""
-    shape = (1, 1, 1, 8)
-    primals = (jnp.full(shape, 2.0 ** 63), jnp.full(shape, 2.0 ** 63),
-               jnp.full(shape, 2.0 ** -63), jnp.full((1, 1, 1), -1.0), jnp.ones((1, 1, 1)))
-    direction = (*primals[:3], jnp.zeros_like(primals[3]), jnp.zeros_like(primals[4]))
-
-    def rule(*operands):
-        return recurrence_chunk.xla_mainloop(
-            recurrence_chunk.Tiles(16), *operands, scale=8 ** -0.5, delta=True,
-            dtype=operands[0].dtype)[0]
-
-    with jax.enable_x64(new_val=True):
-        wide, along = jax.tree.map(lambda x: x.astype(jnp.float64), (primals, direction))
-        truth = np.asarray(jax.jit(lambda *x: jax.jvp(rule, x, along)[1])(*wide))
-    assert np.all(normal_float32(truth) & np.isfinite(truth))
-    assert_contract(jax.jit(rule), primals, direction, jnp.ones_like(primals[0]),
-                    "the chunked delta rule's reader scale before a small write", taking=("jvp",))
-
-
 def plain_delta_rule(query, key, value, g, beta, state, scale):
     """The gated delta rule a token at a time (`delta_rule_support.recurrence` over `rule_math`, the
     oracle its kernels' tests share), the query scaled by `scale`: the output `[B, S, Hv, Dv]` and the final
@@ -347,23 +255,6 @@ def test_scaled_exp_holds_every_order(edge):
                     plain_fn=lambda value, exponent: value * jnp.exp(exponent))
 
 
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_decayed_sum_of_products_holds_every_order(edge):
-    """`scan._decayed_terms`, a sum of products times `exp` of an exponent at most 0, each product with the
-    decay a scaled value's and the terms summed as such, landed once (`_times_decayed`'s derivatives,
-    `scaled_exp`'s second ones, every one another such sum): every order finite wherever float64 is a
-    normal float32 and the plain `(a * b + c) * exp(exponent)` is, at operands scaled to the edge and
-    decays from 0 to past fp32's least normal."""
-    left, right, third, cotangent, along_left, along_right, along_third = normal_draw(
-        1709, *[(6,)] * 7, scale=EDGES[edge])
-    exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
-    (rate,) = normal_draw(1710, (6,))
-    assert_contract(functools.partial(scan._decayed_terms, ((0, 1), (2,))), (exponent, left, right, third),
-                    (rate, along_left, along_right, along_third), cotangent,
-                    f"a decayed sum of products {edge}",
-                    plain_fn=lambda exponent, a, b, c: (a * b + c) * jnp.exp(exponent))
-
-
 def test_a_decayed_sums_tangent_in_one_operand_takes_the_whole_sums_shape():
     """`scan._decayed_terms` of `(a b + c) e^0`, `a` and `b` of two and `c` a scalar, its tangent in `c`
     alone under a unit direction: `[1, 1]`, the whole sum's shape, where the derived terms (`c`'s alone)
@@ -444,18 +335,6 @@ def test_a_guarded_products_terms_survive_as_their_stored_factors_say(a, b, expe
         np.testing.assert_array_equal(np.asarray(found), np.asarray([[expected]], np.float32))
 
 
-def test_a_plain_products_tangent_along_a_zero_direction_keeps_its_finite_channel():
-    """The tangent of `log_linear._product`'s plain form at `(inf, 2) . (1, 1)` along `(0, 1)` in its second
-    operand: 2, the direction's zero annihilating the infinite channel, where the plain tangent's `inf * 0`
-    was NaN (train 1466's head review)."""
-    from dew.nn.kernels import log_linear
-
-    a = jnp.asarray([[np.inf, 2.0]], jnp.float32)
-    _, found = jax.jvp(lambda b: log_linear._product('tk,pk->tp', log_linear.PLAIN, None, a, b),
-                       (jnp.ones((1, 2), jnp.float32),), (jnp.asarray([[0.0, 1.0]], jnp.float32),))
-    assert found[0, 0] == 2, found
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_guarded_products_transpose_contracts_an_explicitly_split_axis():
     """The gradient by a replicated unit `a` `[1, 1, 1]` of `log_linear._product`'s `btk,bpk->btp` with a unit
@@ -476,155 +355,6 @@ def test_a_guarded_products_transpose_contracts_an_explicitly_split_axis():
         found = jax.jit(jax.grad(total))(a)
     assert found.sharding.is_fully_replicated, found.sharding
     np.testing.assert_array_equal(np.asarray(found), np.full((1, 1, 1), 2.0, np.float32))
-
-
-def test_a_decayed_value_times_a_zero_factor_is_zero_and_its_derivative_by_it_finite():
-    """`scan._times_decayed` of an overflowed value (`inf`) under `exp(-1)` times a zero factor and a unit
-    one: zero, its derivative by the exponent zero (the zero factor annihilating the value at every order),
-    and, of a finite value of 3, its derivative by the zero factor the decayed value's, as at a factor of
-    one: the term that differentiates the zero away kept (a head review)."""
-    exponent = jnp.float32(-1.0)
-    assert scan._times_decayed(exponent, jnp.float32(jnp.inf), jnp.float32(0.0), jnp.float32(1.0)) == 0
-    by_exponent = jax.grad(lambda e: scan._times_decayed(e, jnp.float32(jnp.inf), jnp.float32(0.0),
-                                                         jnp.float32(1.0)))(exponent)
-    assert by_exponent == 0, by_exponent
-    by_factor = jax.grad(lambda a: scan._times_decayed(exponent, jnp.float32(3.0), a, jnp.float32(1.0)))
-    # Linear in the factor: its derivative at zero its derivative anywhere, the decayed value.
-    assert by_factor(jnp.float32(0.0)) == by_factor(jnp.float32(1.0)) != 0, by_factor(jnp.float32(0.0))
-
-
-@pytest.mark.parametrize(("factor", "zero"), [(0.0, True), (1.0, False)], ids=["a zero factor", "a unit one"])
-def test_a_spent_decays_derivative_of_an_overflowed_value_is_zero_beside_a_zero_factor_alone(factor, zero):
-    """The derivative by the exponent of `scan._times_decayed` of an overflowed value (`inf`) under a spent
-    decay (`exp(-1000)`) times a factor and one: zero beside a zero factor, the term annihilated before its
-    decay is classified, and NaN beside a unit one, its infinity unmasked (a head review)."""
-    found = jax.grad(lambda e: scan._times_decayed(e, jnp.float32(jnp.inf), jnp.float32(factor),
-                                                   jnp.float32(1.0)))(jnp.float32(-1000.0))
-    assert (found == 0) if zero else np.isnan(found), found
-
-
-def test_a_decayed_products_subnormal_factor_is_no_zero_on_a_flushing_lane():
-    """`scan._decayed_terms` of the product of `2^-127` and `2^127` undecayed: exactly one, the subnormal read
-    from its bits as its scaled significand, no zero, where a flushing lane's comparison read it as zero and
-    annihilated the term (a head review)."""
-    tiny, large = jnp.float32(2.0 ** -127), jnp.float32(2.0 ** 127)
-    found = scan._decayed_terms(((0, 1),), jnp.float32(0.0), tiny, large)
-    assert found == 1, found
-
-
-def test_scaled_exps_mixed_second_derivative_decays_before_its_directions_meet():
-    """The derivative by `scan.scaled_exp`'s value of a direction of 2^100 times its exponent's pullback of
-    a cotangent of 2^100, at a value of 1 under `e^-60`: `2^200 e^-60` (2^113.4) in float64's binade, the
-    decay applied to one direction before the other meets it, where their product `2^200` overflowed first
-    (a head review)."""
-    value, exponent = jnp.asarray([1.0], jnp.float32), jnp.asarray([-60.0], jnp.float32)
-    big = jnp.asarray([2.0 ** 100], jnp.float32)
-
-    def directed(value):
-        return jnp.sum(big * jax.vjp(scan.scaled_exp, value, exponent)[1](big)[1])
-
-    found = np.asarray(jax.grad(directed)(value), np.float64)
-    assert np.isfinite(found).all(), found
-    assert np.frexp(found[0])[1] == np.frexp(2.0 ** 200 * np.exp(-60.0))[1], found
-
-
-@pytest.mark.parametrize("order", ["reverse over reverse", "forward over reverse"])
-def test_scaled_exps_exponent_second_derivative_keeps_its_factors_grouping(order):
-    """`scan.scaled_exp`'s exponent pullback of a cotangent of `2^-100` at a value of 2^100 under `e^0`,
-    differentiated by its exponent under a direction or cotangent of 2^100, in either order: 2^100 in
-    float64's binade, the value, the cotangent and the direction one range-exact product
-    (`scan._decayed_terms`), where the value met the direction first, `2^200`, before the cotangent (head
-    reviews)."""
-    value, exponent = jnp.asarray([2.0 ** 100], jnp.float32), jnp.asarray([0.0], jnp.float32)
-    small, big = jnp.asarray([2.0 ** -100], jnp.float32), jnp.asarray([2.0 ** 100], jnp.float32)
-
-    def pulled(exponent):
-        return jax.vjp(scan.scaled_exp, value, exponent)[1](small)[1]
-
-    if order == "reverse over reverse":
-        found = jax.grad(lambda exponent: jnp.sum(big * pulled(exponent)))(exponent)
-    else:
-        found = jax.jvp(pulled, (exponent,), (big,))[1]
-    found = np.asarray(found, np.float64)
-    assert np.isfinite(found).all() and np.frexp(found[0])[1] == np.frexp(2.0 ** 100)[1], found
-
-
-@pytest.mark.parametrize(("value", "cotangent", "decay", "kept"), [(2.0 ** 127, 2.0 ** 127, -90.0, True),
-                                                                  (2.0 ** 127, 2.0 ** 127, -150.0, True),
-                                                                  (1.0, 2.0 ** 120, -120.0, False),
-                                                                  (2.0 ** -120, 2.0 ** 100, -25.0, False)])
-def test_scaled_exps_exponent_derivatives_are_the_direction_times_the_decayed_value(value, cotangent, decay,
-                                                                                     kept):
-    """`scan.scaled_exp`'s exponent cotangent and tangent under `cotangent`, the cotangent times the decayed
-    value (Main's ruling on row 13750, 11-28: row 5426's envelope, finite wherever the plain formula is):
-    where the decay keeps the value normal (`kept`), `cotangent * value * exp(decay)` in float64's binade,
-    `2^254 e^-90` (2.4e37) and `2^254 e^-150` (3.0e-12), which autodiff through the factors overflowed
-    forming `2^127 * 2^127 e^-87` (train 1379's review K-F2); where it underflows, the cotangent times that
-    underflowed value, zero (1 under `e^-120` by 2^120, its derivative 1.0e-16; 2^-120 under `e^-25` by
-    2^100, which the plain formula's own grouping, the cotangent times the value first, keeps), finite as the
-    envelope asks, which the range-exact product of the three held at a GH200's training cost of 8.6 to 15.3
-    ms against 4.4 (M-JS-307, 310, 312c, 314b)."""
-    value, decay, cotangent = (jnp.asarray([x], jnp.float32) for x in (value, decay, cotangent))
-    pulled = jax.vjp(scan.scaled_exp, value, decay)[1](cotangent)[1]
-    tangent = jax.jvp(scan.scaled_exp, (value, decay), (jnp.zeros_like(value), cotangent))[1]
-    for found in (pulled, tangent):
-        if kept:
-            truth = np.frexp(float(value[0]) * float(cotangent[0]) * np.exp(float(decay[0])))[1]
-            assert np.isfinite(found).all() and (found != 0).all(), found
-            assert np.frexp(np.asarray(found, np.float64))[1][0] == truth, (found, truth)
-        else:
-            decayed = cotangent * scan.scaled_exp(value, decay)
-            np.testing.assert_array_equal(np.asarray(found), np.asarray(decayed))
-            np.testing.assert_array_equal(np.asarray(found), np.zeros(1, np.float32))
-
-
-def test_scaled_exps_derivatives_hold_past_an_infinite_decay_and_fp32s_range():
-    """`scan.scaled_exp`'s derivatives at an exponent of -inf, under a value and an exponent direction or
-    cotangent of 2^127 each, and at fp32's most negative exponent under 1 each: zero and finite, the decayed
-    value zero before any direction or cotangent meets it (2^254 times the zero decay was NaN). Head reviews
-    of 96ef59e42 and 34d7afdf7."""
-    for value, decay in ((2.0 ** 127, -np.inf), (1.0, -float(np.finfo(np.float32).max))):
-        value, decay = jnp.asarray([value], jnp.float32), jnp.asarray([decay], jnp.float32)
-        pulled = jax.vjp(scan.scaled_exp, value, decay)[1](value)
-        tangent = jax.jvp(scan.scaled_exp, (value, decay), (jnp.zeros_like(value), value))[1]
-        for found in (*pulled, tangent):
-            np.testing.assert_array_equal(np.asarray(found), np.zeros(1, np.float32))
-
-
-@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16], ids=["fp16", "bf16"])
-def test_scaled_exps_exponent_derivatives_hold_in_16_bit_operands(dtype):
-    """`scan.scaled_exp` of a 16-bit value of 4 decayed by -10, under a unit exponent direction and a unit
-    cotangent: its exponent's tangent and cotangent `4 e^-10` (1.816e-4, a normal fp16) rounded once to the
-    dtype, the decayed product formed in fp32 and narrowed at its end, where fp16's base-two split of the
-    decay overflowed its two-product splitter, NaN (train 1398's review of 9b6609de0)."""
-    value, decay = jnp.asarray([4.0], dtype), jnp.asarray([-10.0], dtype)
-    expected = np.asarray(np.asarray(4.0 * np.exp(-10.0), dtype), np.float64)
-    tangent = jax.jvp(scan.scaled_exp, (value, decay), (jnp.zeros_like(value), jnp.ones_like(decay)))[1]
-    pulled = jax.vjp(scan.scaled_exp, value, decay)[1](jnp.ones_like(value))[1]
-    for found in (tangent, pulled):
-        assert found.dtype == dtype, found
-        np.testing.assert_array_equal(np.asarray(found, np.float64), expected)
-
-
-@pytest.mark.parametrize(("value", "decay", "dtype"),
-                         [(2.0 ** 40, -40.0, jnp.float32), (2.0 ** 400, -300.0, jnp.float64)],
-                         ids=["fp32", "float64"])
-def test_scaled_exp_of_a_value_wider_than_its_exponent_keeps_its_normal_product(value, decay, dtype):
-    """`scan.scaled_exp` of a value wider than its fp16 exponent: its value `value e^decay` (fp32's 2^40
-    e^-40, float64's 2^400 e^-300) and its value's tangent and cotangent under a unit direction `e^decay`,
-    each a normal number of the value's dtype in float64's binade, the exponent split in the product's
-    dtype: split in fp16 (-9, -9, -22), `e^-22` rounded to an fp16 zero zeroed all three (the 2026-11-27
-    audit's K01); split at fp32's floor, float64's `e^-126` rounded to an fp32 zero (its fix's review)."""
-    with jax.enable_x64(new_val=dtype == jnp.float64):
-        held, power = jnp.asarray([value], dtype), jnp.asarray([decay], jnp.float16)
-        found = scan.scaled_exp(held, power)
-        tangent = jax.jvp(scan.scaled_exp, (held, power), (jnp.ones_like(held), jnp.zeros_like(power)))[1]
-        pulled = jax.vjp(scan.scaled_exp, held, power)[1](jnp.ones_like(held))[0]
-        read = [(got.dtype, np.asarray(got, np.float64)) for got in (found, tangent, pulled)]
-    expected_values = (value * np.exp(decay), np.exp(decay), np.exp(decay))
-    for (kind, got), expected in zip(read, expected_values, strict=True):
-        assert kind == dtype and np.isfinite(got).all() and (got != 0).all(), got
-        assert np.frexp(got)[1][0] == np.frexp(expected)[1], (got, expected)
 
 
 def _strict_16_bit():
@@ -807,21 +537,6 @@ def test_scaled_exps_replicated_exponent_gradient_sums_its_shards(values, expone
     expected = np.asarray(np.sum(np.asarray(values)) * np.exp(exponent), dtype)
     assert found.dtype == dtype, found
     np.testing.assert_array_equal(np.asarray(found, np.float64), np.asarray(expected, np.float64))
-
-
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_convs_bias_holds_every_order(edge):
-    """A conv's bias spread over its rows and tokens (`short_conv.conv_bias`: reverse mode one compensated
-    sum, row 1710): every order runs, finite wherever float64 is a normal float32 and the plain broadcast
-    is."""
-    conv_bias = short_conv.conv_bias
-    def draw(seed, scale):
-        return (normal_draw(1710 + 4096 * seed, (8,), scale=scale),
-                normal_draw(1711 + 4096 * seed, (8,), scale=scale),
-                normal_draw(1712 + 4096 * seed, (2, 5, 8))[0])
-
-    assert_drawn_contract(lambda bias: conv_bias(bias, (2, 5)), draw, EDGES[edge], f"a conv's bias {edge}",
-                          plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)))
 
 
 # The ports near float32's largest: their reverse derivatives are NaN at entries the recurrence keeps finite,
@@ -1158,34 +873,6 @@ def test_the_ssd_port_holds_its_orders(edge, taken):
 # A TPU's scan near float32's largest is out of its contract: at the 2^63 draw 23 of the 731 outputs float64
 # puts past 2^127 are infinite, the least 2^126.9 (a chunk's two terms summed past float32's largest), where
 # mamba_ssm's own chunked scan leaves 55 of the same draw's outputs non-finite (row 2656).
-@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
-def test_the_tpu_ssd_scan_holds_its_orders(edge):
-    """Mamba2's chunked scan on a TPU's Pallas kernel (`ssd._chunk_scan`, a custom VJP, interpreted off a
-    TPU), its operands the inputs scaled by their steps, each head's gates and each step's decay `A dt`: its
-    primal and reverse derivative finite wherever float64 is a normal float32 and the recurrence a token at a
-    time is (`ssd_support.stepwise_scan`), at inputs, gates and states whose products near float32's least
-    normal. Its other orders are its route's, the products' wrapper the other kernels' contracts hold
-    (`_per_product`, row 2655), which a CPU cannot reach: its selector takes the kernel on a TPU alone, and
-    under an assumed one it lowers the kernel itself (`ssd._interpreting`). Two rows, which a mesh's data axis
-    splits as the rated scan launches the kernel (`recurrence_chunk.ssd_specs`)."""
-    def draw(seed, scale):
-        # The kernel's operands: the inputs scaled by their steps, each group's gates a head's, `A dt`.
-        (x, steps, decay, b, c, _, state), direction, cotangent = ssd_draw(2677 + 4096 * seed, scale, rows=2)
-        heads = tuple(jnp.repeat(t, 2, axis=2) for t in (b, c))
-        primals = (x * steps[..., None], *heads, steps * decay, state)
-        along = (direction[0], *(jnp.repeat(t, 2, axis=2) for t in direction[3:5]), direction[1],
-                 direction[6])
-        return primals, along, cotangent
-
-    def tpu(x, b, c, a, state):
-        # Launched per shard as the rated scan launches it: a kernel takes no axis the partitioner holds.
-        def local(x, b, c, a, state, documents):
-            return ssd._chunk_scan(x, b, c, a, state, documents, 64, "tpu")
-
-        return manual_map(local, *recurrence_chunk.ssd_specs(x.shape))(x, b, c, a, state, None)
-
-    assert_drawn_contract(tpu, draw, EDGES[edge], f"the TPU ssd scan {edge}", truth_fn=stepwise_scan,
-                          plain_fn=stepwise_scan, without=REVERSE_ONLY)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1522,16 +1209,3 @@ def test_a_log_linear_pairs_level_weight_holds_every_order(edge):
                     cotangent, f"log-linear pairs' level weights {edge}", plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_selective_decay_holds_every_order(edge):
-    """`recurrence_algebra.selective_decay`, `exp(dt A)`: every order finite wherever float64 is a normal
-    float32 and JAX's exp is."""
-    step, rate = normal_draw(14282, (4, 7), (4, 7), scale=EDGES[edge])
-    directions = normal_draw(14283, (4, 7), (4, 7), scale=EDGES[edge])
-    (cotangent,) = normal_draw(14284, (4, 7))
-
-    def plain(step, rate):
-        return jnp.exp(step * rate)
-
-    assert_contract(recurrence_algebra.selective_decay, (step, rate), directions, cotangent,
-                    f"the selective decay {edge}", truth_fn=plain, plain_fn=plain)

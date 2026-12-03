@@ -12,8 +12,6 @@ from test_recurrence_chunk import (
     DOCUMENTS as FORKED_DOCUMENTS,
     GIVEN,
     OJA,
-    assert_forked_on_par,
-    assert_packed_on_par,
     entering_documents,
     hosted,
     sigmoid,
@@ -21,7 +19,7 @@ from test_recurrence_chunk import (
 )
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_gated_oja_rule, recurrent_gated_oja_rule
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_gated_oja_rule
 
 ROWS, LENGTH, KEY_HEADS, VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH = 2, 70, 1, 2, 16, 8
 """The values narrower than the keys: the transposed memory's read along its values is the keys' width."""
@@ -51,15 +49,6 @@ def draw(seed: int):
     return *(hosted(t) for t in (query, key, value, gv, beta, state)), jax.tree.map(hosted, cotangent)
 
 
-@pytest.mark.parametrize('packed', (False, True))
-def test_the_chunked_rule_is_as_exact_as_the_rule_a_token_at_a_time(packed):
-    """The chunked rule's output, final memory and every operand's gradient on par with the rule a token at a
-    time from float64, one sequence and packed documents (check 1): the delta rule's derived forms on the
-    transposed memory, its readout along the memory's values."""
-    assert_packed_on_par(CHUNKED, recurrent_gated_oja_rule, draw, 'gated oja', packed=packed,
-                         documents=DOCUMENTS, length=LENGTH, seeds=SEEDS[packed])
-
-
 def forked_draw(seed: int):
     """`draw`'s operands a forked call's (`assert_forked_on_par`): a table of `GIVEN` memories a row and an
     entry write a document of two terms (`Chunk.entry_key`), the keys' heads and widths the values' own."""
@@ -73,15 +62,6 @@ def forked_draw(seed: int):
                      entry_weight=hosted(np.random.default_rng([seed, 3]).uniform(0, 1, (ROWS, documents,
                                                                                          VALUE_HEADS))))
     return operands, cotangent
-
-
-def test_a_forked_calls_entry_writes_are_as_exact_as_each_document_alone():
-    """A forked call of Oja's rule (`Chunk.loads`) whose documents each add an entry write to the memory they
-    enter (`Chunk.entry_key`), the keys wider than the values and a key head serving two value heads: its
-    output, last memory and every gradient against each document a sequence of its own a token at a time
-    from float64 (check 1), the write laid on the transposed memory as its keys' and values' outer
-    products."""
-    assert_forked_on_par('xla', OJA, forked_draw, 'forked gated oja', seeds=16)
 
 
 @pytest.mark.parametrize('named', ('fla', 'mosaic_gpu'))

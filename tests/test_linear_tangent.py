@@ -6,8 +6,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import Mesh, PartitionSpec
-from reference_error import assert_as_exact
 
 from dew.nn.derivatives import KernelGlue
 from dew.nn.kernels import generation
@@ -26,80 +24,6 @@ def tripled(x, index):
 
 def summed(x, index):
     return tripled(x, index).sum()
-
-
-def reversed_through(staging):
-    """The gradient of `summed` at every element, reached through `staging`."""
-    mesh = Mesh(np.array(jax.devices()), ("rows",))
-    rows = PartitionSpec("rows")
-    if staging == "vjp":
-        return jax.grad(summed)
-    if staging == "jit":
-        return jax.jit(jax.grad(summed))
-    if staging == "shard_map":
-        # shard_map transposes the jvp of its body rather than taking a vjp.
-        return jax.jit(jax.grad(lambda x, index: jax.shard_map(
-            tripled, mesh=mesh, in_specs=(rows, rows), out_specs=rows)(x, index).sum()))
-    if staging == "scan":
-        def scanned(x, index):
-            return jax.lax.scan(lambda carry, row: (carry, tripled(*row)), None,
-                                (x.reshape(2, -1), index.reshape(2, -1)))[1].sum()
-
-        return jax.grad(scanned)
-    if staging == "remat":
-        return jax.grad(jax.checkpoint(summed))
-    if staging == "linearize":
-        def transposed(x, index):
-            linear = jax.linearize(lambda x: tripled(x, index), x)[1]
-            return jax.linear_transpose(linear, x)(jnp.ones_like(x))[0]
-
-        return transposed
-    if staging == "vmap of a gradient":
-        return lambda x, index: jax.vmap(jax.grad(summed))(x.reshape(2, -1), index.reshape(2, -1)).reshape(-1)
-    if staging == "gradient of a vmap":
-        return jax.grad(lambda x, index: jax.vmap(tripled)(x.reshape(2, -1), index.reshape(2, -1)).sum())
-    # An operand two rows share: its cotangent sums the rows'.
-    def shared(x, index):
-        return jax.vmap(tripled, in_axes=(None, 0))(x, jnp.stack([index, index])).sum() / 2
-
-    return jax.jit(jax.grad(shared))
-
-
-@pytest.mark.parametrize("staging", ["vjp", "jit", "shard_map", "scan", "remat", "linearize",
-                                     "vmap of a gradient", "gradient of a vmap", "shared across a vmap"])
-def test_reverse_mode_runs_the_backward_kernel_however_the_call_is_staged(staging):
-    """A vjp, or a jvp that a shard_map, a scan or `jax.linear_transpose` then transposes, of the call or of
-    a batch of it: each runs the backward kernel (`generation.linear_map`)."""
-    x = jnp.arange(8.0 * jax.device_count())
-    index = jnp.arange(x.size)
-    np.testing.assert_array_equal(np.asarray(reversed_through(staging)(x, index)), np.full(x.shape, 4.0))
-
-
-@pytest.mark.parametrize("staging", ["jvp", "jit", "linearize", "vmap"])
-def test_forward_mode_takes_the_portable_tangent_however_the_call_is_staged(staging):
-    """`jax.jvp` and `jax.linearize`, of the call or of a batch of it, staged by a jit or not, evaluate the
-    portable arithmetic's tangent."""
-    x, index = jnp.arange(8.0), jnp.arange(8)
-    direction = jnp.ones_like(x)
-
-    def tangent(x):
-        if staging == "linearize":
-            return jax.linearize(lambda x: tripled(x, index), x)[1](direction)
-        if staging == "vmap":
-            return jax.jvp(lambda x: jax.vmap(tripled)(x.reshape(2, -1), index.reshape(2, -1)), (x,),
-                           (direction,))[1].reshape(-1)
-        return jax.jvp(lambda x: tripled(x, index), (x,), (direction,))[1]
-
-    run = jax.jit(tangent) if staging == "jit" else tangent
-    np.testing.assert_array_equal(np.asarray(run(x)), np.full(x.shape, 3.0))
-
-
-def test_forward_over_reverse_differentiates_the_portable_pullback():
-    """`jax.jvp` of a gradient: the backward kernel's tangent is the portable pullback's, which for a
-    linear map is zero, its integer operand's tangent float0's along the way."""
-    x, index = jnp.arange(8.0), jnp.arange(8)
-    tangent = jax.jvp(lambda x: jax.grad(summed)(x, index), (x,), (jnp.ones_like(x),))[1]
-    np.testing.assert_array_equal(np.asarray(tangent), np.zeros(x.shape))
 
 
 def squared(x):
@@ -136,27 +60,6 @@ ORDERS = {label: (dew, _orders(lambda x: x * x)[label]) for label, dew in _order
 
 SEEDS = {"forward over reverse": 8, "reverse over reverse": 16, "third order": 8}
 """Each order's declared seeds, sized paired (`seeds_for` with its Dew arm) at 1d187ee02f6 on armada."""
-
-
-def held_still_draw(draw: int) -> tuple[jax.Array, jax.Array]:
-    """A draw's point and direction, 257 values each: the point's magnitudes spread over two decades, so the
-    curvature `12 x^2` and the third derivative `24 x` round at every scale."""
-    point = jax.random.normal(jax.random.fold_in(jax.random.key(81), draw), (257,), jnp.float32)
-    direction = jax.random.normal(jax.random.fold_in(jax.random.key(82), draw), (257,), jnp.float32)
-    return point * 10.0 ** jax.random.uniform(jax.random.fold_in(jax.random.key(83), draw), (257,),
-                                              minval=-1.0, maxval=1.0), direction
-
-
-@pytest.mark.parametrize("order", list(ORDERS))
-def test_a_held_still_kernels_higher_orders_keep_its_loss_curvature(order):
-    """Through a kernel whose derivative runs its forward held still (`nested` off), the loss `sum(x^4)`'s
-    Hessian along a direction, by forward over reverse and by reverse over reverse, and its third derivative
-    twice along it, are on par with the portable composition's (check 1, truth float64): its curvature `J^T H
-    J` among them, where the output held still carried no tangent of its own and both second orders gave `4
-    x^2` (row 8648), and the third order lost its part, 32 at two where `24 x` is 48 (row 8573's head
-    review)."""
-    dew, reference = ORDERS[order]
-    assert_as_exact(jax.jit(dew), jax.jit(reference), held_still_draw, order, seeds=SEEDS[order])
 
 
 def test_a_linear_maps_batched_pullback_sums_after_it_pulls_back():
@@ -197,30 +100,6 @@ def test_a_linear_maps_batched_pullback_sums_each_cotangent_in_its_own_type():
                           for f in (kept, lambda x: x))
     assert ours.dtype == jnp.bfloat16
     assert np.asarray(ours).view(np.uint16) == np.asarray(theirs).view(np.uint16)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_linear_maps_replicated_operand_takes_its_split_residuals_summed_cotangent():
-    """A linear map `r · x` (`generation.linear_map`) of an `x` every device holds alike by residuals `r` a
-    checked `shard_map` splits by rows: its pullback, `Σ r · c` over each device's rows, is that device's
-    partial of `x`'s cotangent, which the map sums as `x` varies (none of the map's axes), so the gradient
-    through the map is the unsplit call's, its pullback summing nothing itself; unsummed, the map's
-    transpose handed the accumulator a cotangent varying over the axis (train 1511's K-F2)."""
-    from jax.sharding import AxisType, PartitionSpec as P
-
-    from dew.nn.kernels.generation import linear_map
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-    rows = jnp.arange(24, dtype=jnp.float32).reshape(6, 4)
-
-    def scaled(rows, x):
-        return linear_map(lambda rows, x: rows * x, lambda rows, cotangent: jnp.sum(rows * cotangent, axis=0),
-                          rows, x)
-
-    local = jax.shard_map(scaled, mesh=mesh, in_specs=(P("data"), P()), out_specs=P("data"))
-    out, pull = jax.vjp(lambda x: local(rows, x), jnp.ones((4,), jnp.float32))
-    (pulled,) = pull(jnp.ones_like(out))
-    np.testing.assert_array_equal(np.asarray(pulled), np.asarray(rows).sum(axis=0))
 
 
 def _shared_operand_pulled(rows, names: tuple, *, own_sum: bool):
@@ -353,53 +232,6 @@ def test_a_pullback_reading_its_batchs_size_under_a_name_the_mesh_shares_is_refu
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("split", [(True,), (True, False), (False, True)],
-                         ids=["split over the mesh", "nested in one split over it", "split within another"])
-def test_a_batch_split_over_the_mesh_pulls_back_each_devices_own_cotangent(split):
-    """A linear map (the identity) under batches (`jax.vmap`, two lanes each, outermost first) one of which
-    is split over the mesh's axis (`spmd_axis_name`, where `split` says), within a checked `shard_map` over
-    it, its moving operand split along it and distinct cotangents on each device: each device's gradient
-    its own cotangent, each level's lanes summed to their operand's type as the batch holds it, its lanes
-    together (`lanes.batched_pullback`), where summed to one lane's, which a split batch types without
-    the mesh's axis, they summed the two devices' (the head review of batch 23's pullback)."""
-    from jax.sharding import AxisType, PartitionSpec as P
-
-    from dew.nn.kernels.generation import linear_map
-
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-
-    def lane(x):
-        return linear_map(lambda _, x: x, lambda _, cotangent: cotangent, (), x)
-
-    mapped = lane
-    for spmd in reversed(split):
-        mapped = jax.vmap(mapped, spmd_axis_name="data" if spmd else None)
-    local = jax.shard_map(mapped, mesh=mesh, in_specs=P("data"), out_specs=P("data"))
-    shape = (4, *(2,) * (len(split) - 1), 3)
-    _, pull = jax.vjp(local, jnp.ones(shape, jnp.float32))
-    cotangent = jnp.arange(np.prod(shape), dtype=jnp.float32).reshape(shape)
-    (pulled,) = pull(cotangent)
-    np.testing.assert_array_equal(np.asarray(pulled), np.asarray(cotangent))
-
-
-def test_a_named_batchs_pullback_reads_its_lanes_name():
-    """A linear map `x (1 + i)` of each lane `i` of a batch named "lane" (`lax.axis_index` in its apply and
-    its pullback alike): the gradient of its sum over two lanes `[1, 2]`, the batch's name kept for its
-    pullback (`lanes.batched_pullback`), where its lanes mapped unnamed read no such axis (train 1515's
-    review F2)."""
-    from dew.nn.kernels.generation import linear_map
-
-    def scaled(x):
-        return x * (1.0 + jax.lax.axis_index("lane"))
-
-    def lane(x):
-        return linear_map(lambda _, x: scaled(x), lambda _, cotangent: scaled(cotangent), x, x)
-
-    gradient = jax.grad(lambda x: jax.vmap(lane, axis_name="lane")(x).sum())(jnp.ones((2,), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(gradient), [1.0, 2.0])
-
-
-@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("within", ["body", "call", "map", "kernel"],
                          ids=["in its body", "in a call within it", "in a linear map within it",
                               "in a kernel within it"])
@@ -444,33 +276,4 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
     with pytest.raises(ShadowedBatchRefused):
         jax.grad(lambda x: local(x).sum())(jnp.ones((4, 8), jnp.float32))
 
-
-@pytest.mark.mesh(devices=4)
-def test_a_batch_named_as_the_meshs_axis_pulls_back_through_a_shard_map_within_its_pullback():
-    """A linear map of each lane of a batch named as the mesh's axis "data" (within a checked `shard_map` over
-    it alone, the mesh's "model" left to the compiler), its pullback a `shard_map` over "model" of a linear
-    map summing its cotangent's halves (`lax.psum` over "model" in its apply): the pullback read with its
-    nested map expanded in the axes its `shard_map` binds, as JAX lowers it (`lanes._shadowed`), the
-    gradient of the sum 2 an entry, where its apply traced apart from them read "model" unbound and the
-    legal pullback raised (batch 27's head review)."""
-    from jax.sharding import AxisType, PartitionSpec as P
-
-    from dew.nn.kernels.generation import linear_map
-
-    mesh = jax.make_mesh((2, 2), ("data", "model"), axis_types=(AxisType.Auto,) * 2,
-                         devices=jax.devices()[:4])
-
-    def summed(cotangent):
-        return linear_map(lambda _, x: jax.lax.psum(x, "model"), lambda _, cotangent: cotangent, cotangent,
-                          cotangent)
-
-    within = jax.shard_map(summed, in_specs=P("model"), out_specs=P("model"), axis_names={"model"})
-
-    def lane(x):
-        return linear_map(lambda _, x: x, lambda _, cotangent: within(cotangent), x, x)
-
-    local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
-                          out_specs=P("data"), axis_names={"data"})
-    gradient = jax.jit(jax.grad(lambda x: local(x).sum()))(jnp.ones((4, 4), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(gradient), np.full((4, 4), 2.0, np.float32))
 

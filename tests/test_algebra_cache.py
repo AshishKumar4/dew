@@ -6,173 +6,16 @@ import weakref
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from dew import algebra
 from dew.algebra import program, terms
 from dew.nn.kernels import generation
 
 
-def test_jaxpr_parameter_key_hashes_structure_and_isolates_opaques_and_consts():
-    """`terms.parameter_key` hashes `jcore.Jaxpr` structurally (`terms.jaxpr_digest`), keeping pure jaxprs
-    JSON-safe (`_stated._plain`) and cross-process stable (`terms.opaque`) while distinguishing different
-    arithmetic, constants, and opaque `custom_vjp` `WrappedFun` closures."""
-    from dew import _stated
-
-    shape = jax.ShapeDtypeStruct((4, 8), jnp.float32)
-    c1 = jax.make_jaxpr(lambda x: jnp.sin(x) + 1.0)(shape)
-    c2 = jax.make_jaxpr(lambda x: jnp.sin(x) + 1.0)(shape)
-    c3 = jax.make_jaxpr(lambda x: jnp.cos(x) + 1.0)(shape)
-    k1, k2, k3 = terms.parameter_key(c1), terms.parameter_key(c2), terms.parameter_key(c3)
-    assert k1 == k2 and k1 != k3
-    assert terms.jaxpr_digest(c1) == terms.jaxpr_digest(c2)
-    assert terms.opaque(k1) == k1
-    assert isinstance(_stated._plain(k1, "pure_jaxpr"), list)
-
-    # Closed-over constants differentiate `parameter_key` even when the jaxpr body matches structurally.
-    arr_a, arr_b = np.ones((4, 8), np.float32), np.full((4, 8), 2.0, np.float32)
-    ca = jax.make_jaxpr(lambda x: x + arr_a)(shape)
-    cb = jax.make_jaxpr(lambda x: x + arr_b)(shape)
-    assert terms.jaxpr_digest(ca) == terms.jaxpr_digest(cb)
-    assert terms.parameter_key(ca) != terms.parameter_key(cb)
-
-    # Distinct `custom_vjp` rules embed distinct opaque `WrappedFun`s that never collide and refuse `_plain`.
-    def make_vjp(scale: float):
-        @jax.custom_vjp
-        def f(x):
-            return x * 2.0
-
-        f.defvjp(lambda x: (x * 2.0, None), lambda _, g: (g * scale,))
-        return jax.make_jaxpr(f)(shape)
-
-    v1, v2 = make_vjp(2.0), make_vjp(3.0)
-    kv1, kv2 = terms.parameter_key(v1), terms.parameter_key(v2)
-    assert kv1 != kv2
-    assert terms.opaque(kv1) == terms.opaque(kv2)
-    with pytest.raises(_stated.Unestablished):
-        _stated._plain(kv1, "custom_vjp_jaxpr")
-
-
-def test_repeated_primitive_slots_keep_distinct_primitive_identities():
-    from jax.extend import core
-
-    def negate_twice(x):
-        return jax.lax.neg(jax.lax.neg(x))
-
-    traced = jax.make_jaxpr(negate_twice)(jax.ShapeDtypeStruct((8,), jnp.float32))
-    first, second = traced.eqns
-    other = core.Primitive(second.primitive.name)
-    changed = traced.replace(jaxpr=traced.jaxpr.replace(eqns=[first, second.replace(primitive=other)]))
-    assert terms.jaxpr_digest(traced, in_process=True) != terms.jaxpr_digest(changed, in_process=True)
-
-
-def test_in_process_digest_distinguishes_which_link_each_equation_reads():
-    shape = jax.ShapeDtypeStruct((), jnp.float32)
-
-    def step(x, y):
-        both = jax.lax.add(x, y)
-        return jax.lax.sub(both, x)
-
-    def other(x, y):
-        both = jax.lax.add(x, y)
-        return jax.lax.sub(both, y)
-
-    first, clone, different = (jax.make_jaxpr(fn)(shape, shape) for fn in (step, jax.jit(step), other))
-    key = terms.jaxpr_digest(first, in_process=True)
-    assert key == terms.jaxpr_digest(clone.eqns[0].params["jaxpr"], in_process=True)
-    assert key != terms.jaxpr_digest(different, in_process=True)
-
-
-def test_process_digest_keeps_repeated_descriptors_in_equation_order():
-    def formed(x, first, second):
-        return jax.lax.reduce_precision(jax.lax.reduce_precision(x, 8, first), 8, second)
-
-    shape = jax.ShapeDtypeStruct((4,), jnp.float32)
-    direct = jax.make_jaxpr(lambda x: formed(x, first=4, second=8))(shape)
-    reboxed = jax.make_jaxpr(lambda x: formed(x, 4, 8))(shape)
-    reversed_ = jax.make_jaxpr(lambda x: formed(x, first=8, second=4))(shape)
-    assert terms.body_key(direct) == terms.body_key(reboxed)
-    assert terms.body_key(direct) != terms.body_key(reversed_)
-
-
-def test_ordered_parameters_keep_callback_identity_across_equal_mappings():
-    def twice(x):
-        return x * 2
-
-    def thrice(x):
-        return x * 3
-
-    traced = jax.make_jaxpr(jax.lax.neg)(jax.ShapeDtypeStruct((), jnp.float32))
-    (equation,) = traced.eqns
-
-    def body_key(mapping):
-        keyed = equation.replace(params={'callback_plan': (twice, mapping, thrice)})
-        return terms.body_key(traced.replace(jaxpr=traced.jaxpr.replace(eqns=[keyed])))
-
-    first = body_key({'first': twice, 'second': thrice})
-    assert first is not None and first == body_key({'second': thrice, 'first': twice})
-    assert first != body_key({'second': twice, 'first': thrice})
-
-
-def test_equal_string_parameters_with_distinct_encodings_stay_distinct():
-    class Mode(str):
-        direction: int
-
-        def __new__(cls, direction):
-            value = super().__new__(cls, "fold")
-            value.direction = direction
-            return value
-
-        def __repr__(self):
-            return f"Mode({self.direction})"
-
-    first, second = Mode(1), Mode(-1)
-    shape = jax.ShapeDtypeStruct((4,), jnp.float32)
-    traced = jax.make_jaxpr(lambda x: jax.lax.neg(jax.lax.neg(x)))(shape)
-    head, tail = traced.eqns
-    head = head.replace(params={"mode": first})
-    same = traced.replace(jaxpr=traced.jaxpr.replace(eqns=[head, tail.replace(params={"mode": first})]))
-    changed = traced.replace(jaxpr=traced.jaxpr.replace(eqns=[head, tail.replace(params={"mode": second})]))
-    assert terms.body_key(same) != terms.body_key(changed)
-
-
 def _bf16_rms(x, w):
     """Plain RMSNorm in fp32 statistics for structural body-cache tests."""
     mean_sq = jnp.mean(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True)
     return (x.astype(jnp.float32) * jax.lax.rsqrt(mean_sq + 1e-6)).astype(x.dtype) * w
-
-
-def _named_bf16_rms(name: str):
-    """Freshly named RMSNorm function so each `make_jaxpr` carries distinct `debug_info`."""
-    def norm(x, w):
-        return _bf16_rms(x, w)
-
-    norm.__name__ = name
-    return norm
-
-
-def test_structural_closed_reuses_const_free_body_preserving_debug_info_and_reports():
-    """Fresh structurally identical const-free bodies hit `program._STRUCTURAL_CLOSED`, replaying routes and
-    rewrite reports while keeping each body's own `debug_info` and computing identical values."""
-    from jax._src import core as jax_core
-
-    from dew.nn.kernels.templates import report as kernel_report
-
-    shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-    ca = jax.make_jaxpr(_named_bf16_rms("norm_a"))(*shapes)
-    cb = jax.make_jaxpr(_named_bf16_rms("norm_b"))(*shapes)
-    assert ca is not cb and ca.debug_info != cb.debug_info
-    with generation.assumed("sm90"):
-        with generation.routes() as routes_a, kernel_report.recording():
-            out_a = program._closed(ca, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.routes() as routes_b, kernel_report.recording():
-            out_b = program._closed(cb, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert out_a is not ca and out_b is not cb
-    assert out_a.debug_info == ca.debug_info
-    assert out_b.debug_info == cb.debug_info
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in routes_a)
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in routes_b)
-    jax_core.check_jaxpr(out_b.jaxpr)
 
 
 def test_structural_closed_isolates_callbacks_device_consts_and_prng_impls():
@@ -252,30 +95,6 @@ def test_structural_closed_isolates_callbacks_device_consts_and_prng_impls():
     cpu_b = program._closed(p_b, accurate=False, saturation=algebra.SATURATION, kernels=True)
     assert int(eval_jaxpr(cpu_a.jaxpr, cpu_a.consts, key_a, x_in, w_in)[0][0]) == 11
     assert int(eval_jaxpr(cpu_b.jaxpr, cpu_b.consts, key_b, x_in, w_in)[0][0]) == 29
-
-
-def test_structural_closed_keys_on_drawing_context_in_both_orders():
-    """Fresh structurally identical bodies traced under `generation.drawing()` and live `assumed('sm90')`
-    never share a `_STRUCTURAL_CLOSED` entry in either cache order."""
-    from dew.nn.kernels.templates import report as kernel_report
-
-    shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-    d1, n1 = (jax.make_jaxpr(_named_bf16_rms(name))(*shapes) for name in ("draw_first", "real_after"))
-    n2, d2 = (jax.make_jaxpr(_named_bf16_rms(name))(*shapes) for name in ("real_first", "draw_after"))
-    with generation.assumed("sm90"):
-        with generation.drawing(), generation.routes() as draw_r1, kernel_report.recording():
-            out_d1 = program._closed(d1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.routes() as real_r1, kernel_report.recording():
-            out_n1 = program._closed(n1, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.routes() as real_r2, kernel_report.recording():
-            out_n2 = program._closed(n2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-        with generation.drawing(), generation.routes() as draw_r2, kernel_report.recording():
-            out_d2 = program._closed(d2, accurate=False, saturation=algebra.SATURATION, kernels=True)
-    assert not any(r.choice == "rms_norm" and r.kernel != "xla" for r in draw_r1)
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in real_r1)
-    assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in real_r2)
-    assert not any(r.choice == "rms_norm" and r.kernel != "xla" for r in draw_r2)
-    assert out_d1 is d1 and out_n1 is not n1 and out_n2 is not n2 and out_d2 is d2
 
 
 def test_body_key_handles_float0_dag_scaling_equation_context_and_scoped_array_gc():

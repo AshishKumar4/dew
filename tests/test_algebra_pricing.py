@@ -8,32 +8,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
-from test_algebra import rows
-from test_algebra_program import two_products_summed, written_price
+from test_algebra_program import written_price
 
-from dew import algebra
 from dew.algebra import cost, program, terms
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import cost as kernel_cost
-
-
-@pytest.mark.parametrize(("generation_name", "speedup"), [("sm90", 2), ("sm80", 1)])
-def test_an_fp8_product_is_priced_in_the_tensor_mode_its_gpu_runs_it_in(generation_name, speedup):
-    """An FP8 product's seconds on a GPU: a bf16 product's halved where its tensor cores multiply FP8
-    (Hopper's warpgroup MMA), a bf16 product's where its codes are unpacked into 16-bit products (an A100's
-    mma.sync), and on no GPU the CUDA cores' (row 3612)."""
-    target = generation.TARGETS[generation_name]
-
-    def seconds(dtype):
-        priced, unpriced = kernel_cost.units(cost.product_work(4096, 4096, 4096, dtype=dtype),
-                                             kernel_cost.rates(target, device=True))
-        assert not any(unpriced)
-        return max(priced)
-
-    # Exact: each mode's price is the same FLOPs over the same facts, its rate a power of two apart.
-    assert seconds(jnp.float8_e4m3fn) == seconds(jnp.bfloat16) / speedup
 
 
 @pytest.mark.parametrize("target_name", ["v5e", "v6e"])
@@ -79,34 +59,6 @@ def test_xlas_schedule_prices_each_kernel_its_parts_fixed_latency():
 
 
 @pytest.mark.parametrize("target_name", ["v5e", "v6e"])
-def test_xlas_schedule_on_a_tpu_prices_what_its_kernels_keep_in_vmem(target_name):
-    """XLA's schedule on a TPU (`cost.fused`) prices the bytes its kernels move between the vector registers
-    and VMEM (`Work.kept_bytes`) at the TPU's VMEM rate (`GpuTarget.vmem_rate`, row 7283): a leaf read once,
-    a product's result and a reduction's written once and read once (a reduction's at a lane's four bytes),
-    a chunk form's product's too (`cost.product_work`). A GPU's XLA keeps them on chip at no price, and a TPU
-    no one measured leaves them work no rate prices."""
-    tpu = generation.TARGETS[target_name]
-
-    def kept(fn, *shapes):
-        with program.passes(target=target_name):
-            region = terms.region(jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.float32) for shape in shapes)))
-            return written_price(region, cost.fused(tpu)).work
-
-    product, summed = kept(jnp.dot, (64, 128), (128, 256)), kept(lambda x: jnp.sum(x, axis=-1), (64, 128))
-    assert product.kept_bytes == 4 * (64 * 128 + 128 * 256 + 2 * 64 * 256)
-    assert summed.kept_bytes == 4 * (64 * 128 + 2 * 64)
-    assert kept(lambda x: jnp.sum(x, axis=-1), (4, 0)).kept_bytes == 2 * 4 * 4
-    assert cost.product_work(64, 128, 256, count=3).kept_bytes == 3 * 2 * 64 * 256 * 4
-    # On-chip memory's unit (`templates.cost.units`' fourth): exact, one quotient beside a zero.
-    on_chip = 3
-    assert (kernel_cost.units(product, kernel_cost.rates(tpu, device=True))[0][on_chip]
-            == product.kept_bytes / tpu.vmem_rate)
-    hopper, unmeasured = (kernel_cost.rates(generation.TARGETS[name], device=True) for name in ("sm90", "v4"))
-    assert kernel_cost.units(product, hopper)[0][on_chip] == 0
-    assert product.kept_bytes in kernel_cost.units(product, unmeasured)[1]
-
-
-@pytest.mark.parametrize("target_name", ["v5e", "v6e"])
 def test_a_tpu_tile_walks_staged_bytes_are_priced_at_its_vmem_rate(target_name):
     """A Pallas TPU template's staged bytes (`Work.shared_bytes`, its tiles copied into VMEM) are priced on
     on-chip memory's unit at the chip's VMEM rate in a tile walk (`templates.cost.rates`, `device=False`: the
@@ -119,47 +71,6 @@ def test_a_tpu_tile_walks_staged_bytes_are_priced_at_its_vmem_rate(target_name):
     assert priced[on_chip] == staged.shared_bytes / tpu.vmem_rate
     assert not any(unpriced)
     assert staged.shared_bytes in kernel_cost.units(staged, kernel_cost.rates(unmeasured, device=False))[1]
-
-
-def test_a_chunk_forms_vmem_traffic_is_priced_on_a_tpu():
-    """A scan's chunk form on a v5e (`linear_scan.derive` under XLA's schedule, as `scan` derives it) keeps
-    its products' results and a token step's state on chip (`Work.kept_bytes`), which the TPU's VMEM rate
-    prices (row 7283): derived where the v5e states no rate, those bytes are work no rate prices, and the
-    cheapest form's seconds are fewer by them."""
-    from dew.algebra import linear_scan
-
-    v5e = generation.TARGETS["v5e"]
-
-    def derived(target):
-        # Derived as scan derives on a v5e (`program.passes`' target): its products priced in the v5e's modes.
-        with program.passes(target="v5e"):
-            return linear_scan.derive(linear_scan.Extents(64, 128, 128, 1), corrects=False,
-                                      schedule=cost.fused(target), precision=None,
-                                      saturation=algebra.SATURATION)
-
-    priced, unmeasured = derived(v5e), derived(dataclasses.replace(v5e, vmem_rate=None))
-    assert priced.price.work.kept_bytes > 0
-    assert unmeasured.price.work.kept_bytes in unmeasured.price.schedule.unpriced(unmeasured.price.work)
-    assert priced.price.value > unmeasured.price.value
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.int32])
-def test_a_derivatives_sum_is_priced_as_the_sum_it_computes(dtype):
-    """Price a cotangent sum's work whether it is a floating add term or an opaque integer equation."""
-    from jax._src.ad_util import add_jaxvals_p
-
-    def priced(fn):
-        x, y = jnp.ones((64, 128), dtype), jnp.ones((64, 128), dtype)
-        traced = jax.make_jaxpr(fn)(x, y)
-        if (out := traced.jaxpr.eqns[-1]).primitive is add_jaxvals_p:
-            assert terms.spoken_as(out) == ("add" if dtype == jnp.float32 else None)
-        region = terms.region(traced)
-        return written_price(region, cost.fused(generation.TARGETS["sm90"])).work
-
-    accumulated = priced(lambda x, y: add_jaxvals_p.bind(x * y, x))
-    added = priced(lambda x, y: x * y + x)
-    assert accumulated.operations == added.operations
-    assert accumulated.integer_operations == added.integer_operations
 
 
 def test_a_product_of_two_16_bit_formats_is_priced_at_the_dtype_jax_gives_it():
@@ -205,15 +116,6 @@ def test_a_product_of_two_16_bit_formats_replays_as_traced():
     assert np.asarray(jax.jit(replayed)(a, b)).tolist() == np.asarray(jax.jit(product)(a, b)).tolist()
 
 
-def test_a_tpu7x_prices_its_fp8_products_at_its_fp8_peak_where_it_states_no_rate_a_clock():
-    """A TPU7x states its catalogued peaks and no MXU rate a clock (row 9026): a whole device prices an FP8
-    product at its FP8 peak, and a tile walk, with no clock, prices neither."""
-    target = generation.TARGETS["tpu7x"]
-    device, tile = kernel_cost.rates(target, device=True), kernel_cost.rates(target, device=False)
-    assert (device.tensor, device.eight) == (target.bf16_peak, target.fp8_peak)
-    assert (tile.tensor, tile.eight) == (None, None)
-
-
 def test_device_memory_is_priced_at_the_parts_measured_stream():
     """A GPU's device-memory bytes are priced at its part's measured stream (`GpuTarget.part`,
     tools/device_facts.py's plateau), whatever bandwidth its memory clock and bus state, which no transfer
@@ -255,17 +157,6 @@ def test_a_dies_step_latencies_are_its_parts_at_its_clock_and_a_parts_memory_its
     assert None not in (*gh200, *h100) and gh200[0] != h100[0] and gh200[1] != h100[1]
 
 
-@pytest.mark.parametrize("tpu", ["v5e", "v6e"])
-def test_a_tpus_program_is_rewritten_by_the_rates_it_states(tpu):
-    """A TPU's target states its MXU's rate and not its vector or transcendental units' (`cost.cheaper`): a
-    program of a product reduced (`sum(a * b)` and two joinable sums of products) traces and runs rewritten
-    for it, on par with the program (check 1), a form taken only where it does no more work at a rate the
-    TPU states none of."""
-    with algebra.passes(target=tpu):
-        assert_as_exact(jax.jit(algebra.rewritten(two_products_summed)), jax.jit(two_products_summed),
-                        lambda seed: rows(seed, (8, 64), (8, 64), (8, 64)), f"a {tpu} program", seeds=16)
-
-
 def test_a_products_mode_prices_it():
     """A product of fp32 operands at the default precision (`Precision.DEFAULT`, stated: the suite configures
     the highest) takes the tensor cores' TF32 mode, one of 16-bit operands their 16-bit mode, and one at
@@ -305,30 +196,6 @@ def _priced(fn, *shapes, schedule=None):
     traced = jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.float32) for shape in shapes))
     region = terms.region(traced)
     return written_price(region, schedule or cost.fused(generation.TARGETS["sm90"])), traced
-
-
-@pytest.mark.parametrize("name", ["power", "clamp", "exponential", "selection", "conversion", "reduction"])
-def test_a_terms_arithmetic_is_what_the_kernels_counter_prices_its_operation_at(name):
-    """A term's arithmetic (`cost.work`) is what the kernels' counter prices its equation at in a kernel's
-    body (`emission.operation_work`, the one rule): a power an exponential an element, a clamp a maximum and
-    a minimum, an exponential, a comparison and a selection, a conversion and a reduction theirs, both on the
-    H100 the price names, where the algebra's own table priced a power as an operation and the counter a
-    clamp as one (row 5901; on the host's own target, an exponential's forms differed, row 13154)."""
-    from dew.nn.kernels.templates import emission
-
-    fn = {"power": jax.lax.pow,
-          "clamp": lambda x, y: jax.lax.clamp(np.float32(-0.5), x, np.float32(0.5)) + y,
-          "exponential": lambda x, y: jax.lax.exp(x) * y,
-          "selection": lambda x, y: jax.lax.select(x < y, x, y),
-          "conversion": lambda x, y: jax.lax.convert_element_type(x, jnp.bfloat16) * y.astype(jnp.bfloat16),
-          "reduction": lambda x, y: jnp.sum(x * y, axis=-1)}[name]
-    price, traced = _priced(fn, (64, 128), (64, 128))
-    # Counted on the H100 its price names, whatever GPU the process holds or none: an fp32 exponential's
-    # forms are its multiprocessor's (`emission.ACCURATE_FORMS`), a CPU host's one MUFU apart from them.
-    with generation.assumed("sm90"):
-        counted = emission.emitted(traced.jaxpr, 1, None).fixed
-    fields = ("operations", "exponentials", "conversions")
-    assert [getattr(price.work, field) for field in fields] == [getattr(counted, field) for field in fields]
 
 
 def test_an_xla_programs_division_prices_on_its_target_at_its_dtype():

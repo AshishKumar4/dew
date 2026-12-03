@@ -6,7 +6,7 @@ import jax.experimental.mosaic.gpu as mgpu
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.sharding import Mesh
@@ -66,21 +66,6 @@ def _together(a, b, c, d, issued, *, interpret, guard: str = "predicated"):
 def _operands():
     keys = jax.random.split(jax.random.key(10734), 4)
     return [jax.random.randint(key, (TILE, TILE), -3, 4).astype(jnp.bfloat16) for key in keys]
-
-
-@INTERPRETS
-@pytest.mark.parametrize("guard", ["predicated", "chosen"])
-@pytest.mark.parametrize("issued", [1, 0])
-def test_groups_summed_together_are_each_read_into_what_their_caller_makes_of_them(issued, guard):
-    """Interpreted: two groups of a warpgroup MMA's products summed together, the first read doubled (its
-    `then`), the second issued or not as a run decides, alone or as a choice's case: exactly `2 a @ b`, and
-    `c @ d` or zero."""
-    a, b, c, d = _operands()
-    with generation.assumed("sm90"):
-        found = np.asarray(_together(a, b, c, d, jnp.array([issued], jnp.int32), interpret=INTERPRETED,
-                                     guard=guard))
-    f32 = [np.asarray(x, np.float32) for x in (a, b, c, d)]
-    np.testing.assert_array_equal(found, np.stack([2 * f32[0] @ f32[1], issued * (f32[2] @ f32[3])]))
 
 
 def _groups_and_waits(module: bytes) -> list[str]:

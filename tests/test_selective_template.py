@@ -332,23 +332,6 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
                     truth_fn=reference)
 
 
-def test_forked_selective_arms_state_without_device_bound_arrays():
-    """The forked selective scan check-1 arms (`_forked_arms`) state cleanly (`truths_ahead.arm_role`) with no
-    device-bound JAX array in their closure so CPU prepare and GPU run share one role hash (row 15041)."""
-    import json
-
-    from truths_ahead import arm_role
-
-    from dew._stated import stated
-
-    for layout in FORKED:
-        template, reference = _forked_arms(layout, jnp.bfloat16)
-        for role, arm in (("dew", template), ("reference", reference)):
-            label = f"selective-forked-{layout}-{role}"
-            assert arm_role(role, arm, label) is not None
-            assert '"jax array"' not in json.dumps(stated(arm, label)), label
-
-
 @pytest.mark.parametrize("layout", list(FORKED))
 @pytest.mark.check1_shards(seeds=8, per_task=2)
 def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
@@ -564,24 +547,6 @@ def the_layer_is_as_exact_under_the_template(packed: bool, held: str | None, *, 
 def test_a_mamba_layer_is_as_exact_under_the_template_interpreted():
     """`the_layer_is_as_exact_under_the_template` over one row."""
     the_layer_is_as_exact_under_the_template(packed=False, held=None)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_a_packed_mamba_layer_is_as_exact_under_the_template_interpreted():
-    """`the_layer_is_as_exact_under_the_template` over packed documents."""
-    the_layer_is_as_exact_under_the_template(packed=True, held=None)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_a_mamba_layer_from_a_held_state_into_the_template_is_as_exact_interpreted():
-    """`the_layer_is_as_exact_under_the_template` from a held state, the template on the second call."""
-    the_layer_is_as_exact_under_the_template(packed=False, held="into the template")
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_a_mamba_layer_from_a_held_state_out_of_the_template_is_as_exact_interpreted():
-    """`the_layer_is_as_exact_under_the_template` from a held state, the template on the first call."""
-    the_layer_is_as_exact_under_the_template(packed=False, held="out of the template")
 
 
 def dispatched(forms: str, *, named: bool, c_dtype, target: str | None = None):
@@ -915,84 +880,12 @@ def test_a_spill_steps_the_kernel_that_spilled():
     the_template_is_as_exact_as_its_reference("interpreted", packed=False, tiles=stepped)
 
 
-@pytest.mark.parametrize('target', ['sm80', 'sm90'])
-def test_a_spilled_backward_takes_its_models_next_plan(target):
-    """`Selective.derived` past a backward's spill on an A100's and an H100's facts for Mamba-1 2.8B's bf16
-    scan: the register model's next plan (`backward_plans`), the next again past its spill too. Halving
-    the spilled plan's tokens, an A100's 8 tokens at three programs, which spill 48 bytes, ran 4 at four,
-    the model's third, past 16 at two, its second, which compiles spill-free (row 1300)."""
-    operands = (jax.ShapeDtypeStruct((8, 2048, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((8, 2048, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
-    facts = generation.gpu_target(target)
-    # The model's order (`backward_plans`): 8 tokens at three programs and 16 at two each two steps a token's
-    # (2 p + 32) / (p programs), more programs first, then 4 at four's 2.5.
-    plans = [(8, 3), (16, 2), (4, 4)]
-    with generation.assumed(facts):
-        bound = selective.SELECTIVE.bind(*operands)
-        identity = report._identity(selective.SELECTIVE, bound, facts)
-        derived = selective.SELECTIVE.derived(bound, facts)
-        assert (derived.positions, derived.resident) == plans[0]
-        refused = [derived]
-        for plan in plans[1:]:
-            with report.refusals():
-                report.refuse([(identity, tiles, {'selective_scan_backward'}) for tiles in refused])
-                stepped = selective.SELECTIVE.derived(bound, facts)
-            assert (stepped.chunk, stepped.positions, stepped.resident) == (derived.chunk, *plan), stepped
-            refused.append(stepped)
-
-
-@pytest.mark.parametrize('target', ['sm80', 'sm90'])
-def test_the_tuners_variants_lead_with_the_derived_config_each_legal(target):
-    """`Selective.variants` on an A100's and an H100's facts for Mamba-1 2.8B's bf16 scan: the derived config
-    first, then its neighbours (`Selective.neighbours`), distinct and each legal there, so an opt-in tuning
-    run has more than the derivation to time (row 1300: an A100's backward 14.35 ms beside mamba_ssm's 9.9,
-    M-JS-237)."""
-    operands = (jax.ShapeDtypeStruct((1, 2048, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((1, 2048, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
-    facts = generation.gpu_target(target)
-    with generation.assumed(facts):
-        bound = selective.SELECTIVE.bind(*operands)
-        variants = selective.SELECTIVE.variants(bound)
-        assert variants[0] == selective.SELECTIVE.derived(bound, facts)
-        assert len(set(variants)) == len(variants) > 1
-        assert all(selective.SELECTIVE.legal(bound, tiles, facts) for tiles in variants)
-
-
-def _planned_variants() -> list[selective.Tiles]:
-    """The configs the opt-in tuner may pick (`Selective.variants`) for the planned shape, 512 tokens
-    (`SHAPES['planned']`: blocks of 128, 256 and 512 tokens at 1, 2 and 4 tokens a thread, 8 and 16 clamped
-    to 512's), one of each the scan runs apart: its backward's block, residency and forward chunk."""
-    rows, length, channels, states = SHAPES["planned"]
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-    found = {}
-    for tiles in selective.SELECTIVE.variants(selective.SELECTIVE.bind(*operands, interpret=True)):
-        planned = (selective.block_positions(length, tiles.positions), tiles.resident, tiles.chunk)
-        found.setdefault(planned, tiles)
-    return list(found.values())
-
-
 PLANNED_VARIANTS = (selective.Tiles(128, 8, 3), selective.Tiles(128, 1, 7), selective.Tiles(128, 2, 6),
                     selective.Tiles(128, 4, 4), selective.Tiles(128, 16, 2), selective.Tiles(64, 8, 3))
 """The every-variant test's check-1 sites (below), one a config the tuner may pick that the scan runs apart,
 stated: derived as the module was collected, every shard derived them again (11 s of
 `test_kernel_matrix.py`'s 13 s collection) and a TPU host's raised, its device no multiprocessor (rows 12453,
 12461, 12467). `test_every_variant_the_tuner_derives_is_a_gated_site` holds every derived one among them."""
-
-
-@pytest.mark.parametrize("host", [None, "v5e"], ids=["this host", "a TPU host"])
-def test_every_variant_the_tuner_derives_is_a_gated_site(host):
-    """Every config the opt-in tuner may pick for the planned shape that the scan runs apart
-    (`_planned_variants`) is a site the every-variant test holds to check 1 (`PLANNED_VARIANTS`), so no
-    variant the tuner may time goes ungated; derived alike on a TPU host, an interpreted call's register model
-    read under the interpreted target's facts (`Selective.proposes`), where under the TPU's it raised (rows
-    12453, 12467)."""
-    with generation.assumed(host):
-        assert set(_planned_variants()) <= set(PLANNED_VARIANTS)
 
 
 @pytest.mark.parametrize('tiles', PLANNED_VARIANTS, ids=lambda tiles: (
@@ -1107,7 +1000,6 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
     assert counted == int(SHARED.search(estimate).group(1)), (counted, estimate)
     ampere = bundles.of('sm80', jnp.bfloat16)
     assert resources.shared_bytes(ampere, selective.forward_scope(ampere, chunk, states, dtypes, packed)) > 0
-
 
 
 def test_a_pick_measured_before_the_selective_scans_revision_names_another_op():

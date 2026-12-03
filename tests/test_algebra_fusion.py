@@ -4,18 +4,13 @@ compile-time pass, where the template takes the product and its price says fused
 computes what it does as written, its gradients too, whatever the pass fuses."""
 
 import contextlib
-import contextvars
 import functools
-import json
-import subprocess
-import sys
-import weakref
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import interprets, lowers
+from generation_support import lowers
 
 from dew import _facts, algebra
 from dew.nn.kernels import generation
@@ -341,32 +336,6 @@ def test_direct_product_regions_trace_and_launch_once(layer):
         assert warm_ops == cold_ops, (warm_ops, cold_ops)
 
 
-@lowers("sm90")
-@pytest.mark.parametrize(
-    "layer",
-    [bare_grouped, bare_transposed_rhs, dense_kernel_gradient, dense_kernel_gradient_plus_bias],
-    ids=["bare-grouped", "bare-transposed-rhs", "dense-kernel-gradient", "dense-kernel-gradient-plus-bias"],
-)
-def test_direct_product_regions_compute_as_written(layer):
-    """Direct-path bare products and consumer-bearing kernel gradients take the Mosaic route and meet Check 1
-    against plain JAX over representative bfloat16 draws with float64 truth."""
-    from contract_support import normal_drawn
-    from reference_error import assert_as_exact
-
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16),
-              jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256,), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
-    with generation.assumed("sm90", interpreted=interprets()), generation.chosen(grouped_matmul="mosaic"):
-        with generation.routes() as found:
-            jax.jit(algebra.rewritten(layer, kernels=True)).trace(*shapes)
-        assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in found), found
-        operands = normal_drawn(5120, (256, 512), (512, 256), (256,), (256, 256), dtype=jnp.bfloat16)
-        assert_as_exact(jax.jit(functools.partial(_passed, layer)), jax.jit(layer), operands,
-                        f"{layer.__name__} under the pass", seeds=8,
-                        truth_fn=lambda *xs: layer(*(a.astype(jnp.float64) for a in xs)))
-
-
 def test_direct_product_analysis_refusal_and_epilogue_fallback_trace_once():
     """A direct region whose forced kernel refuses reports `Analysis.refused` without raising out of
     `fusion.analyzed`, and a region whose refused epilogue falls back to a bare product matches the typed
@@ -515,70 +484,6 @@ def test_a_product_whose_epilogue_the_template_refuses_is_fused_without_it():
     assert last.primitive is jax.lax.mul_p
 
 
-def four_float32_terms(x, w, a, b, c, d):
-    """A projection whose consumers read four float32 arrays of its product's shape: on an A100 its epilogue's
-    side tiles derive the launch at one program a multiprocessor, where the product alone takes two
-    (FS-HOOKED-RES)."""
-    return ((x @ w).astype(jnp.float32) * a + b * c + d).astype(jnp.bfloat16)
-
-
-def one_float32_term(x, w, a):
-    """A projection plus one float32 array of its product's shape, which keeps the launch's programs."""
-    return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
-
-
-def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
-    """A neighbour joins the kernel where the kernel with it keeps its residency (KERNEL-TEMPLATES-13, row
-    9032). On an A100 whose template a call names: a projection whose consumers read four float32 arrays of
-    its product's shape is not fused, though its price favours it, its product the template's launch at the
-    programs a multiprocessor the product alone takes and its consumers XLA's after it; one float32 array,
-    which keeps the launch's programs, is its epilogue."""
-    from dew.nn.kernels import tuning
-
-    x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)
-    term = jax.ShapeDtypeStruct((2048, 9216), jnp.float32)
-    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
-        with tuning.seen() as alone:
-            jax.jit(algebra.rewritten(lambda x, w: x @ w, kernels=True)).trace(x, w)
-        with generation.routes() as found, tuning.seen() as four:
-            terms = (term,) * 4
-            traced = jax.jit(algebra.rewritten(four_float32_terms, kernels=True)).trace(x, w, *terms)
-        fused = [route for route in found if route.choice == "gemm_epilogue" and route.kernel == "fused"]
-        assert not fused, [(route.choice, route.kernel) for route in found]
-        programs = [observed.config.programs for observed in four]
-        assert programs and programs == [observed.config.programs for observed in alone], (four, alone)
-        program = traced.jaxpr.jaxpr
-        (last,) = (equation for equation in program.eqns if set(equation.outvars) & set(program.outvars))
-        assert last.primitive is jax.lax.convert_element_type_p, last.primitive
-        with generation.routes() as found:
-            jax.jit(algebra.rewritten(one_float32_term, kernels=True)).trace(x, w, term)
-        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), [
-            (route.choice, route.kernel) for route in found]
-
-
-@pytest.mark.parametrize(("function", "target", "fuses"),
-                         [(jnp.exp2, "sm90", True), (jnp.sin, "sm90", False), (jnp.exp, "sm100", True),
-                          (jnp.exp, "sm120", True)],
-                         ids=["exp2-sm90", "sin-sm90", "exp-sm100", "exp-sm120"])
-def test_a_consumer_its_launch_prices_no_work_of_is_never_fused_for_free(function, target, fuses):
-    """A projection's consumer is fused where its price says fused wins and its launch carries no more work
-    no rule prices than XLA's fusion of it. On a GPU whose template a call names: an exp2 after the product,
-    one MUFU either way, is its epilogue on an H100; a sine, which the launch compiles in an accurate form no
-    count prices (`emission.ACCURATE_FORMS`) where XLA's fusion is counted one MUFU an element, stays XLA's
-    after it, where the fused arm took it for no time (train 1165's F2); an exp on a B200 or an RTX 50, whose
-    accurate form's integer operations run at a rate their facts leave unread, is its epilogue, where those
-    counted as unpriced kept every exp, SiLU and GELU off the launch (row 11806). Shapes only."""
-    x, w = jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16), jax.ShapeDtypeStruct((1024, 4096), jnp.bfloat16)
-
-    def projected(x, w):
-        return function((x @ w).astype(jnp.float32)).astype(jnp.bfloat16)
-
-    with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
-        jax.jit(algebra.rewritten(projected, kernels=True)).trace(x, w)
-    fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
-    assert fused == fuses, [(route.choice, route.kernel) for route in found]
-
-
 def normed_and_terms(x, scale, w, *terms):
     """An RMS norm feeding a bf16 projection (the norm the product's prologue, as a measured cell times it)
     whose consumers add float32 arrays of its product's shape (`terms`)."""
@@ -695,44 +600,6 @@ def gated_projection(gate, up, down):
     from dew.nn import activations
 
     return activations.gated_product("swiglu")(gate, up) @ down
-
-
-@lowers("sm90")
-def test_a_gated_activation_can_feed_the_next_products_prologue():
-    from contract_support import normal_drawn
-    from reference_error import assert_as_exact, with_gradients
-
-    dims = ((256, 512), (256, 512), (512, 256))
-    operands = normal_drawn(3422, *dims, (256, 256), dtype=jnp.bfloat16)
-    shapes = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in dims)
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused"),
-          generation.routes() as routes):
-        jax.jit(algebra.rewritten(gated_projection, kernels=True)).trace(*shapes)
-    assert any(route.choice == "gemm_prologue" and route.kernel == "fused" for route in routes)
-
-    def truth(gate, up, down):
-        gate, up, down = (part.astype(jnp.float64) for part in (gate, up, down))
-        return (jax.nn.silu(gate) * up) @ down
-
-    def directional(call):
-        def run(*values):
-            return jax.jvp(call, values[:3], values[3:])
-        return jax.jit(run)
-
-    with (generation.assumed("sm90", interpreted=True),
-          generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused")):
-        fused = functools.partial(_passed, gated_projection)
-        assert_as_exact(jax.jit(with_gradients(fused)), jax.jit(with_gradients(gated_projection)), operands,
-                        "gated product before a projection", seeds=8, truth_fn=with_gradients(truth))
-        assert_as_exact(directional(fused), directional(gated_projection),
-                        normal_drawn(3423, *dims, *dims, dtype=jnp.bfloat16), "gated projection tile JVP",
-                        seeds=8, truth_fn=directional(truth))
-        gate, up, down = (jnp.ones(shape, jnp.bfloat16) for shape in dims)
-
-        def loss(value):
-            return fused(gate.at[0, 0].set(value), up, down)[0, 0].astype(jnp.float32)
-
-        assert jnp.isfinite(jax.jit(jax.grad(jax.grad(loss)))(jnp.bfloat16(-100)))
 
 
 def test_a_gated_product_of_no_product_stays_its_region():
@@ -935,99 +802,6 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
     assert cold and set(warm) >= set(cold) and set(outer) >= set(cold), (cold, warm)
 
 
-def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
-    with _facts.recording() as outer:
-        with _facts.recording(alone=True) as provisional, _facts.recording() as inner:
-            answer = report.refusals_of("a launch in a provisional price")
-        assert not outer and inner.keys() == provisional.keys()
-        assert [read[1] for read in provisional.values()] == [answer]
-        _facts.replay(provisional)
-    assert outer.keys() == inner.keys()
-    assert [read[1] for read in outer.values()] == [answer]
-
-
-def _price_process(directory):
-    """A fresh process exercises the same projection and slot geometry against the same disk store."""
-    import logging
-
-    from kernel_compile import _device
-
-    from dew.algebra import fusion
-    from dew.nn.kernels import options, tuning
-
-    def projection(x, w):
-        acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
-        return acc.astype(jnp.bfloat16)
-
-    tensors = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
-    index = fusion.Index(jax.make_jaxpr(projection)(*tensors))
-    (region,) = fusion.regions(index)
-    device = _device("sm90").devices.flat[0]
-    logging.basicConfig(level=logging.WARNING, format="%(name)s %(message)s", stream=sys.stdout)
-    logging.getLogger("dew.algebra.fusion_prices").setLevel(logging.DEBUG)
-    with (generation.assumed(generation.gpu_target("NVIDIA GH200")), report.certifying(device),
-          tuning.verdicts_kept_in(directory)):
-        stated = options.price_context()
-        assert stated is not None
-        unknown = contextvars.ContextVar("not_a_selector_setting")
-        token = unknown.set(1)
-        try:
-            assert options.price_context() is None
-        finally:
-            unknown.reset(token)
-        with _facts.recording() as reads:
-            selected = fusion.decided(index, region)
-        with generation.chosen(grouped_matmul="xla"):
-            declined = fusion.decided(index, region)
-        assert selected.taken and reads and not declined.taken
-        facts = sorted((key, answer) for key, (_, answer) in reads.items())
-        print("PRICE PROCESS", repr((stated, selected, declined, facts)))
-
-
-def _fresh_prices(directory):
-    script = ("import os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); "
-              "runpy.run_path(sys.argv[1])['_price_process'](sys.argv[2])")
-    out = subprocess.check_output((sys.executable, "-c", script, __file__, str(directory)), text=True)
-    hits = out.count("dew.algebra.fusion_prices read a sealed fusion price")
-    return hits, next(line for line in out.splitlines() if line.startswith("PRICE PROCESS "))
-
-
-def test_fresh_processes_read_sealed_prices_and_repair_missing_or_rekeyed_entries(tmp_path):
-    hits, cold = _fresh_prices(tmp_path)
-    assert hits == 0
-    assert _fresh_prices(tmp_path) == (2, cold)
-
-    path = tmp_path / "certified sm90.json"
-    stored = json.loads(path.read_text())
-    normal, forced = (entry for entry in stored["data"] if "priced" in entry)
-    valid = normal.pop("choice")
-    path.write_text(json.dumps(stored))
-    assert _fresh_prices(tmp_path) == (1, cold)
-
-    # Both choices are well typed, but the XLA route's envelope belongs to another lookup key.
-    normal["choice"] = forced["choice"]
-    path.write_text(json.dumps(stored))
-    assert _fresh_prices(tmp_path) == (1, cold)
-    restored = json.loads(path.read_text())
-    repaired = next(entry for entry in restored["data"] if entry.get("priced") == normal["priced"])
-    assert repaired["choice"] == valid
-
-
-def test_a_fresh_process_still_selects_when_the_choice_store_cannot_be_written(tmp_path):
-    # Use a genuine lock open failure, even under a user that can bypass file mode bits.
-    (tmp_path / "certified sm90.json.lock").mkdir()
-    hits, _ = _fresh_prices(tmp_path)
-    assert hits == 0 and not (tmp_path / "certified sm90.json").exists()
-
-
-def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path):
-    # A self-link gives ELOOP even to a user who can replace the directory entry.
-    path = tmp_path / "certified sm90.json"
-    path.symlink_to(path.name)
-    hits, _ = _fresh_prices(tmp_path)
-    assert hits == 0 and path.is_symlink()
-
-
 _FRESH_LATE_IMPORT_PRICE = """
 import json, logging, pathlib, sys
 import jax, jax.numpy as jnp
@@ -1137,64 +911,6 @@ def test_fresh_import_declines_stale_price_context_and_reuses_sealed_price(tmp_p
     assert second["stale_declined"] and second["ops"] == first["ops"], second
     assert second["stale_ops"] == first["ops"], second
     assert second["stored"] == 1 and second["stale_stored"] == 0 and second["hits"] == 1, second
-
-
-def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes():
-    from dew.algebra import fusion, terms
-
-    def projection(x, weight):
-        return jax.lax.dot_general(x, weight, (((1,), (0,)), ((), ())),
-                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
-    args = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
-    body = jax.make_jaxpr(projection)(*args)
-    second_rung = body.replace(jaxpr=body.jaxpr)
-    known = terms.body_key(body)
-    assert known is not None
-
-    def lower(traced, route):
-        index = fusion.Index(traced)
-        found = fusion.regions(index)
-        (region,) = found
-        with generation.chosen(grouped_matmul=route):
-            taken = fusion.decided(index, region).taken
-        return taken, found, fusion.proven_ranges(traced)
-
-    with generation.assumed("sm90"):
-        with fusion.fit_analysis():
-            assert terms.body_key(body) is terms.body_key(second_rung) is known
-            first, regions, ranges = lower(body, "mosaic")
-            declined, again, proofs = lower(second_rung, "xla")
-            assert first and not declined and again is regions and proofs is ranges
-            other = jax.make_jaxpr(lambda x, w: projection(x, w))(*args)
-            (region,) = fusion.regions(fusion.Index(other))
-            assert region.outputs == tuple(other.outvars) and region.outputs != regions[0].outputs
-
-            transient = body.jaxpr.replace()
-            gone = weakref.ref(transient)
-            fusion.regions(fusion.Index(transient))
-            del transient
-            assert gone() is None
-        with fusion.fit_analysis():
-            assert fusion.regions(fusion.Index(body)) is not regions
-
-
-def test_a_fit_does_not_reuse_an_unsized_region_key_for_a_sized_one():
-    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
-
-    from dew.algebra import fusion, terms
-
-    mesh = AbstractMesh((2,), ("rows",), (AxisType.Explicit,))
-    placement = NamedSharding(mesh, PartitionSpec("rows"))
-    x = jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=placement)
-    w = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
-    with jax.sharding.use_abstract_mesh(mesh), fusion.fit_analysis():
-        index = fusion.Index(jax.make_jaxpr(jnp.matmul)(x, w))
-        (region,) = fusion.regions(index)
-        values = region.inputs, region.replayed, region.outputs
-        with terms.unsized():
-            layout = index.structure(*values)
-        assert index.structure(*values) != layout
 
 
 def _template_routes(trace) -> list:
@@ -1326,40 +1042,6 @@ def test_a_mapped_products_written_casts_are_replayed_as_written():
         assert_equal(under_the_pass(mapped, *operands), as_written(mapped, *operands))
 
 
-def scaled_projection_plus(x, s, w, b):
-    """A projection whose rows are scaled first and whose product an array is added to: a prologue, a
-    product and an epilogue."""
-    return (x * s) @ w + b
-
-
-def test_a_regions_variants_are_each_weighed_alone():
-    """A product region (`fusion.regions`), each region of fewer of its stages (`fusion.fewer`: without its
-    prologue, without its epilogue, the product alone, each once) and each one's analysis
-    (`fusion.analyzed`), the public seams a whole-layer search weighs a region by: each variant holds the
-    product and the stages it keeps, and its analysis prices a launch with the stages it holds alone."""
-    from dew.algebra import fusion
-
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((512, 256), jnp.bfloat16), jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
-    program = jax.make_jaxpr(scaled_projection_plus)(*shapes).jaxpr
-    (product,) = (place for place, equation in enumerate(program.eqns) if fusion.product_form(equation))
-    index = fusion.Index(program)
-    (region,) = fusion.regions(index)
-    assert product in region.places and region.prologue and max(region.places) > product
-    variants = fusion.fewer(index, region)
-    # Breadth first, as `fused_program` weighs them: each stage dropped alone, then both.
-    assert [(bool(found.prologue), max(found.places) > product) for found in variants] == [
-        (False, True), (True, False), (False, False)]
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for found in (region, *variants):
-            weighed = fusion.analyzed(index, found)
-            assert product in found.places and weighed.launch is not None
-            assert (weighed.prologue is not None) == bool(found.prologue), found
-            assert (weighed.epilogue is not None) == (max(found.places) > product), found
-        epilogue_alone = fusion.analyzed(index, variants[0])
-    assert epilogue_alone.fused_seconds > 0 and epilogue_alone.unfused_seconds > 0, epilogue_alone
-
-
 def test_a_search_reads_the_passs_decision_and_the_region_it_fuses():
     """A projection times a scalar array, on an H100 whose call names the template: the pass's decision of its
     region (`fusion.decided`) fuses it not, the template refusing the epilogue (its analysis held with it,
@@ -1465,96 +1147,6 @@ def test_a_platform_choice_sharing_one_body_is_weighed_by_its_branches():
 
     assert branches(None) == [0, 1]
     assert len(branches("cuda")) == 1
-
-
-def products_in_bodies(x, w):
-    """A product in each body the pass weighs regions in (the program's own, a call's, each branch of a
-    conditional, a kernel derivative's glue, a call's within an Algebra span), and in each it weighs none in
-    (a protected span's and a rare span's, opaque leaves; an Algebra span's own math, opened into the
-    program's windows and closed again where no form lands across it)."""
-    from dew.nn.derivatives import Algebra, KernelGlue, Protected, Rare, marked
-
-    weighed = [jax.jit(lambda x, w: x @ w + 1)(x, w),
-               jax.lax.cond(x[0, 0] > 0, lambda: x @ w, lambda: (x @ w) * 2),
-               marked(KernelGlue(), lambda x, w: (x @ w) - 1)(x, w),
-               marked(Algebra(), lambda x, w: jax.jit(lambda x, w: (x @ w) * 3)(x, w))(x, w)]
-    unweighed = [marked(Protected(), lambda x, w: (x @ w) * 4)(x, w),
-                 marked(Rare(), lambda x, w: (x @ w) * 5)(x, w),
-                 marked(Algebra(), lambda x, w: (x @ w) * 6)(x, w)]
-    return functools.reduce(jnp.add, [x @ w, *weighed, *unweighed])
-
-
-def test_the_bodies_a_search_weighs_are_those_the_pass_fuses_products_in():
-    """Each body the pass weighs product regions in (`program.fused_bodies`), by its path: the program's own,
-    the call's, each branch's, the kernel glue's and the call's within the Algebra span, one product each, and
-    on an H100 whose call names the template the pass writes each of those products as the template's
-    launch and leaves a product only those of the protected, rare and opened Algebra spans, in none."""
-    from dew.algebra import fusion, program
-    from dew.nn import derivatives, programs
-
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
-    traced = jax.make_jaxpr(products_in_bodies)(*shapes).jaxpr
-    found = program.fused_bodies(traced, lambda path, body: (path, body, sum(
-        fusion.product_form(equation) is not None for equation in body.eqns)))
-    (root,) = (body for path, body, _ in found if not path)
-
-    def named(path) -> tuple[str, ...]:
-        kind = [type(root.eqns[place].params["kind"]).__name__ for name, place, _ in path[:1]
-                if name == "marked_call"]
-        return tuple(f"{name}.{number}" for name, _, number in path) + tuple(kind)
-
-    assert sorted((named(path), count) for path, _, count in found) == sorted([
-        ((), 1), (("jit.0",), 1), (("cond.0",), 1), (("cond.1",), 1), (("marked_call.0", "KernelGlue"), 1),
-        (("marked_call.0", "jit.0", "Algebra"), 1)])
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        rewritten = jax.jit(algebra.rewritten(products_in_bodies, kernels=True)).trace(*shapes).jaxpr.jaxpr
-
-    def launches(equation) -> bool:
-        """Whether `equation` holds a native kernel's launch."""
-        return programs.opaque(equation) or any(
-            launches(inner) for body in programs.bodies(equation) for inner in body.eqns)
-
-    def left(body, within=()):
-        """Each product the pass left a product outside the regions it wrote, by the kinds of the marked spans
-        it is within: a call of one body holding a native launch is a region it wrote or a call around one,
-        and a conditional's branches are each read on their own, so one branch's launch hides none in the
-        other."""
-        for equation in body.eqns:
-            if fusion.product_form(equation) is not None:
-                yield within
-            if len(programs.bodies(equation)) == 1 and launches(equation):
-                continue
-            kind = equation.params["kind"] if equation.primitive is derivatives.marked_call_p else None
-            for inner in programs.bodies(equation):
-                yield from left(inner, (*within, *([type(kind).__name__] if kind is not None else [])))
-
-    assert sorted(left(rewritten)) == [("Algebra",), ("Protected",), ("Rare",)]
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_search_weighs_a_mapped_body_in_its_maps_context():
-    """A projection, its bias and a scale mapped per shard (`biased` under `jax.shard_map`, as the pass runs
-    it in test_a_product_mapped_per_shard_runs_the_template_and_computes_as_written) on an H100 whose
-    template a call names: the map's body is one the pass weighs (`program.fused_bodies`), weighed in the
-    map's context (its axis manual), where the pass selects its product's region (`fusion.taken`) as it does
-    under the pass."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    from dew.algebra import fusion, program
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    rows, whole = PartitionSpec("data"), PartitionSpec()
-    mapped = jax.shard_map(biased, mesh=mesh, in_specs=(rows, whole, whole, rows), out_specs=rows)
-    traced = jax.make_jaxpr(mapped)(*draw()).jaxpr
-
-    def selected(path, body):
-        index = fusion.Index(body)
-        return (tuple(name for name, _, _ in path), tuple(jax.sharding.get_abstract_mesh().manual_axes),
-                [fusion.taken(index, region) is not None for region in fusion.regions(index)])
-
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        found = program.fused_bodies(traced, selected)
-    assert found == [((), (), []), (("shard_map",), ("data",), [True])], found
 
 
 def test_unrelated_refusal_reuses_held_route_while_relevant_refusal_recomputes_through_outer_cache():

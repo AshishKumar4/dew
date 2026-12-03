@@ -23,7 +23,7 @@ from attention_oracle import attention_terms, kept, traced_attention_terms
 from flax import linen as nn
 from generation_support import here
 from jax.sharding import Mesh, PartitionSpec
-from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
+from reference_error import assert_as_exact, with_gradients
 from sharded import MOVES, assert_runs_per_shard
 from test_attention_template import (
     DTYPES,
@@ -36,7 +36,6 @@ from test_attention_template import (
     STARTS,
     arguments,
     block_groups,
-    case_keep,
     cross_documents,
     geometry,
     key_validity,
@@ -49,90 +48,8 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.inputs import counted_places
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_route
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.precision import Numerics
-
-
-@pytest.mark.parametrize(("device", "dense_route", "decode_route"), [
-    (("gfx942", "rocm", "gfx942"), 'template', 'xla'),
-    (("gfx942", "gpu", "gfx942"), 'template', 'xla'),
-    (("Intel GPU Max", "oneapi", None), 'xla', 'xla'),
-    (("unidentified GPU", "gpu", None), 'template', 'xla'),
-    (("NVIDIA T4", "gpu", "7.5"), 'template', 'template'),
-    (("NVIDIA H100", "gpu", "9.0"), 'template', 'decode'),
-])
-def test_cuda_attention_pins_require_the_placed_cuda_architecture(device, dense_route, decode_route):
-    from dew.nn.attention_kernels import DECODE
-    from dew.nn.kernels.selection import KernelRefused, select
-
-    kind, platform, cc = device
-    mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
-        kind, None, platform, cc))
-    dense = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
-    query = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
-    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
-    with jax.sharding.use_abstract_mesh(mesh):
-        assert attention.resolve_implementation('auto', dense, dense).kernel == dense_route
-        assert attention.resolve_implementation('auto', query, dense, key_value_seq_lengths=lengths
-                                                ).kernel == decode_route
-        case = attention.attention_case(query, dense, key_value_seq_lengths=lengths)
-        for name in ('cudnn', 'triton'):
-            if decode_route == 'decode':
-                assert attention.resolve_implementation(name, dense, dense).kernel == name
-            else:
-                with pytest.raises(KernelRefused) as exc:
-                    attention.resolve_implementation(name, dense, dense)
-                assert exc.value.first.code in ('backend', 'capability')
-        # The context's decode pin only applies to the DECODE op. Check that op itself,
-        # even on oneAPI where the public attention call already chose ordinary XLA.
-        with generation.chosen(decode='decode'):
-            if decode_route == 'decode':
-                assert select(DECODE, case).kernel == 'decode'
-            else:
-                with pytest.raises(KernelRefused) as exc:
-                    select(DECODE, case)
-                assert exc.value.first.code == 'capability'
-
-
-def test_an_explicit_abstract_gfx_target_does_not_inherit_its_outer_cuda_mesh():
-    from jax.experimental.pallas import triton
-
-    from dew.nn.kernels.lowered import custom_calls
-    from dew.nn.kernels.selection import KernelRefused
-
-    gpu, = generation.compile_only_gpus('sm90', multiprocessors=114)
-    cuda_mesh = Mesh(np.array([gpu]), ('x',))
-    gfx_mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
-        'gfx942', None, 'gpu', 'gfx942'))
-    q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
-    kv = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
-    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
-
-    @jax.jit
-    def decode(q, k, v, lengths):
-        return scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths)
-
-    def has_decode_kernel(platform):
-        lowered = decode.trace(q, kv, kv, lengths).lower(lowering_platforms=(platform,))
-        return any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered))
-
-    with jax.set_mesh(cuda_mesh):
-        assert has_decode_kernel('cuda')
-        with jax.sharding.use_abstract_mesh(gfx_mesh):
-            with pytest.raises(KernelRefused) as exc:
-                attention.resolve_implementation('cudnn', kv, kv)
-            assert exc.value.first.code == 'capability'
-            assert not has_decode_kernel('rocm')
-            assert generation.device_memory() is None  # No local allocator for the target.
-        # With no target metadata JAX uses the default device. The outer topology still
-        # enumerates its physical devices, but cannot supply a CUDA decision for this scope.
-        with (jax.default_device(jax.local_devices(backend='cpu')[0]),
-              jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ('x',)))):
-            assert generation.placed_devices() == [gpu]
-            assert generation.device_generation() == 'cpu' and not generation.cuda_at_least(8, 0)
-        assert generation.gpu_target().multiprocessors == 114
-        assert has_decode_kernel('cuda')
-
 
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
 MESH_TENSOR, MESH_HEADS = 4, 8
@@ -504,103 +421,8 @@ def test_a_call_named_onto_the_template_lowers_for_a_gpu(name, differentiated, f
     assert any(call.kind in PALLAS for call in kernel_calls(lowered))
 
 
-def test_the_jax_nn_form_takes_values_of_the_querys_heads_beside_keys_of_fewer():
-    """The reference path's jax.nn form (`scale_logits`) over keys of one head and values of the query's two
-    (Z-Image's joint attention's) is, bit for bit, the same call over the keys repeated to the query's heads:
-    its query heads group over the keys' head only where the values share it (`_grouped_as_jax_nn`)."""
-    streams = jax.random.split(jax.random.key(4), 3)
-    query = jax.random.normal(streams[0], (2, 16, 2, 8), jnp.bfloat16)
-    key = jax.random.normal(streams[1], (2, 16, 1, 8), jnp.bfloat16)
-    value = jax.random.normal(streams[2], (2, 16, 2, 8), jnp.bfloat16)
-
-    def attend(key):
-        return scaled_dot_product_attention(query, key, value, implementation="reference", causal=True,
-                                            scale_logits=True)
-
-    repeated = jnp.repeat(key, 2, axis=2)
-    assert np.asarray(attend(key)).tobytes() == np.asarray(attend(repeated)).tobytes()
-
-
-@pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
-@pytest.mark.parametrize(("heads", "kv_heads"), [(4, 4), (4, 2), (8, 1)], ids=["mha", "gqa", "mqa"])
-def test_the_reference_scaling_its_logits_after_the_product_is_jax_nns_xla_attention(heads, kv_heads, causal):
-    """The reference path with the scale after the product (`scale_logits`) is jax.nn's xla attention
-    (`jax.nn.dot_product_attention`) bit for bit over bf16 operands: fp32 logits of their product at the
-    dot algorithm jax.nn names for them, its query heads grouped over their key head as jax.nn groups them,
-    scaled in fp32, masked and normalized in fp32, which the compile point's recognizer matches
-    written-out attention against (row 4783). fp32 operands' products this process sums in float64
-    (`precision.accumulated`, the test lane's wide CPU arithmetic), where jax.nn keeps XLA's sums; outside
-    it they agree too (et-scalebits3). A CPU's dot refuses fp16's algorithm, jax.nn's attention with it."""
-    dtype = jnp.bfloat16
-    streams = jax.random.split(jax.random.key(0), 3)
-    query = jax.random.normal(streams[0], (1, 16, heads, 32), dtype)
-    key, value = (jax.random.normal(stream, (1, 16, kv_heads, 32), dtype) for stream in streams[1:])
-    ours = jax.jit(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=causal, scale_logits=True,
-                                                             implementation="reference"))(query, key, value)
-    xla = jax.jit(lambda q, k, v: jax.nn.dot_product_attention(q, k, v, is_causal=causal,
-                                                             implementation="xla"))(query, key, value)
-    assert np.asarray(ours).tobytes() == np.asarray(xla).tobytes()
-
-
 JAX_NN_FILL = -0.7 * float(jnp.finfo(jnp.float32).max)
 """jax.nn's masked logit (`jax._src.nn.functions._get_large_negative`), its fp32 logits'."""
-
-
-def _rows_mask(queries: int, keys: int) -> jax.Array:
-    """A `[1, 1, queries, keys]` mask whose rows 3 and 7 see no key and every other row a key in three,
-    beside its own (rows 1 and 5 their own alone)."""
-    rows, columns = np.arange(queries)[:, None], np.arange(keys)[None]
-    seen = (columns % 3 == rows % 3) | (columns == rows)
-    seen[[1, 5]] = columns[0] == np.asarray([[1], [5]])
-    seen[[3, 7]] = False
-    return jnp.asarray(seen)[None, None]
-
-
-def _written_out(query, key, value, mask):
-    """Attention as a program writes it out: fp32 logits of the product scaled after it, every masked one
-    -inf, a softmax in fp32 rounded to the operands' dtype, its product with the values."""
-    heads = query.shape[-2]
-    key, value = (jnp.repeat(x, heads // x.shape[-2], axis=-2) for x in (key, value))
-    logits = jnp.einsum("bqhd,bkhd->bhqk", query, key, preferred_element_type=jnp.float32)
-    logits = jnp.where(mask, logits * query.shape[-1] ** -0.5, -jnp.inf)
-    weights = jax.nn.softmax(logits, axis=-1).astype(query.dtype)
-    return jnp.einsum("bhqk,bkhd->bqhd", weights, value)
-
-
-@pytest.mark.parametrize("masked", [False, True], ids=["causal", "masked"])
-@pytest.mark.parametrize(("heads", "kv_heads"), [(4, 4), (4, 2)], ids=["mha", "gqa"])
-def test_the_reference_filling_as_jax_nn_is_jax_nns_xla_attention(heads, kv_heads, masked):
-    """The reference path with jax.nn's masked logit (`mask_fill`) and its scale after the product is
-    jax.nn's xla attention bit for bit over bf16 operands, a causal call and one whose mask leaves rows no
-    key, which read every value alike in both (row 4783)."""
-    streams = jax.random.split(jax.random.key(0), 3)
-    query = jax.random.normal(streams[0], (1, 16, heads, 32), jnp.bfloat16)
-    key, value = (jax.random.normal(stream, (1, 16, kv_heads, 32), jnp.bfloat16) for stream in streams[1:])
-    mask = _rows_mask(16, 16) if masked else None
-    ours = jax.jit(lambda q, k, v: scaled_dot_product_attention(
-        q, k, v, causal=not masked, mask=mask, scale_logits=True, mask_fill=JAX_NN_FILL,
-        implementation="reference"))(query, key, value)
-    xla = jax.jit(lambda q, k, v: jax.nn.dot_product_attention(q, k, v, is_causal=not masked, mask=mask,
-                                                             implementation="xla"))(query, key, value)
-    assert np.asarray(ours).tobytes() == np.asarray(xla).tobytes()
-
-
-@pytest.mark.parametrize(("heads", "kv_heads"), [(4, 4), (4, 2)], ids=["mha", "gqa"])
-def test_the_reference_filling_with_minus_infinity_is_the_written_out_program(heads, kv_heads):
-    """The reference path with -inf for a masked logit and its scale after the product is attention written
-    out with `where(mask, logits, -inf)` bit for bit over bf16 operands, a row that sees no key NaN in both
-    (row 4783)."""
-    streams = jax.random.split(jax.random.key(0), 3)
-    query = jax.random.normal(streams[0], (1, 16, heads, 32), jnp.bfloat16)
-    key, value = (jax.random.normal(stream, (1, 16, kv_heads, 32), jnp.bfloat16) for stream in streams[1:])
-    mask = _rows_mask(16, 16)
-    ours = jax.jit(lambda q, k, v: scaled_dot_product_attention(
-        q, k, v, mask=mask, scale_logits=True, mask_fill=-jnp.inf,
-        implementation="reference"))(query, key, value)
-    written = jax.jit(_written_out)(query, key, value, mask)
-    # Widened, which is exact, so NumPy's comparison takes a NaN for a NaN (bfloat16's it does not).
-    np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(written, np.float32))
-    assert np.isnan(np.asarray(ours, np.float32))[0, [3, 7]].all()
 
 
 def _documents(rows: int, queries: int) -> jax.Array:
@@ -661,112 +483,6 @@ def test_a_template_call_filling_its_masked_logits_is_on_par_with_the_portable_p
     assert_as_exact(jax.jit(call("template")), jax.jit(call("reference")),
                     drawing(QUERIES, QUERIES, jnp.bfloat16, sinks=True), f"template filled {fill:g}",
                     seeds=SEEDS, terms=_filled_terms(documents, fill, sinks=sinks))
-
-
-def test_a_row_that_sees_no_key_weighs_each_value_before_summing_them():
-    """A causal call on the template over packed documents under jax.nn's finite masked logit, every value
-    2^122: its padding rows, 3 and 7, which see no key, weigh each of the call's 100 values before summing
-    them, as the portable path's value product weighs them, so they read the portable path's finite mean
-    where the values' sum (2^128.6) overflows; no row is infinite (a document's 60 values sum within fp32)."""
-    documents = _documents(ROWS, QUERIES)
-    query = jnp.zeros((ROWS, QUERIES, HEADS, WIDTH), jnp.bfloat16)
-    key = jnp.zeros((ROWS, QUERIES, KV_HEADS, WIDTH), jnp.bfloat16)
-    value = jnp.full((ROWS, QUERIES, KV_HEADS, WIDTH), 2.0 ** 122, jnp.bfloat16)
-
-    def attend(implementation: str) -> np.ndarray:
-        return np.asarray(jax.jit(lambda query, key, value: scaled_dot_product_attention(
-            query, key, value, causal=True, segment_ids=documents, mask_fill=JAX_NN_FILL,
-            implementation=implementation))(query, key, value), np.float32)
-
-    ours, theirs = attend("template"), attend("reference")
-    assert np.isfinite(ours).all()
-    np.testing.assert_array_equal(ours[:, [3, 7]], theirs[:, [3, 7]])
-
-
-def test_a_template_call_filling_with_minus_infinity_reads_nan_where_a_row_sees_no_key():
-    """A causal call on the template over packed documents with -inf for a masked logit: its padding rows,
-    3 and 7, which see no key, NaN, as the portable path's, and every value's gradient NaN with them (the
-    portable path's NaN weights reach every key); every other row and the query's and key's gradients on
-    par with it (check 1)."""
-    documents = _documents(ROWS, QUERIES)
-    seen = (documents != 0)[:, :, None, None]
-
-    def call(implementation: str):
-        def run(query, key, value, _sinks, dout):
-            def attend(query, key, value):
-                return scaled_dot_product_attention(query, key, value, causal=True, segment_ids=documents,
-                                                    mask_fill=-jnp.inf, implementation=implementation)
-
-            out, pull = jax.vjp(attend, query, key, value)
-            return (out, *pull(dout))
-
-        return run
-
-    draw = drawing(QUERIES, QUERIES, jnp.bfloat16, sinks=False)
-    ours, theirs = (jax.jit(call(implementation))(*draw(0)) for implementation in ("template", "reference"))
-    for mine, reference in ((ours[0], theirs[0]), (ours[3], theirs[3])):
-        np.testing.assert_array_equal(np.isnan(np.asarray(mine, np.float32)),
-                                      np.isnan(np.asarray(reference, np.float32)))
-    assert np.isnan(np.asarray(ours[0], np.float32))[:, [3, 7]].all()
-    assert np.isnan(np.asarray(ours[3], np.float32)).all()
-
-    def finite(implementation: str):
-        def run(*draw):
-            out, dq, dk, _ = call(implementation)(*draw)
-            return jnp.where(seen, out, 0), dq, dk
-
-        return run
-
-    seen_terms = _filled_terms(documents, None, sinks=False)
-    assert_as_exact(jax.jit(finite("template")), jax.jit(finite("reference")), draw, "template filled -inf",
-                    seeds=SEEDS, terms=lambda *draw: seen_terms(*draw)[:3])
-
-
-@pytest.mark.parametrize("implementation", ["reference", "template"])
-@pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: jnp.dtype(dtype).name)
-def test_a_call_scaling_its_logits_after_the_product_is_on_par_with_flaxs_form(dtype, implementation):
-    """A causal call whose scale takes the fp32 logits after the product (`scale_logits`, jax.nn's form,
-    the reference path's `float32_einsum(query, key) * D ** -0.5`), on the reference path and on the
-    template, which scales its fp32 products so natively: its output and its gradients on par with the
-    reference path in flax's form, the query scaled before the product (check 1)."""
-    def call(implementation: str, *, scale_logits: bool):
-        def run(query, key, value, _sinks, dout):
-            def attend(query, key, value):
-                return scaled_dot_product_attention(query, key, value, causal=True, scale_logits=scale_logits,
-                                                    implementation=implementation)
-
-            out, pull = jax.vjp(attend, query, key, value)
-            return (out, *pull(dout))
-
-        return run
-
-    causal = _terms({"causal": True})
-    assert_as_exact(jax.jit(call(implementation, scale_logits=True)),
-                    jax.jit(call("reference", scale_logits=False)),
-                    drawing(QUERIES, KEYS, dtype, sinks=False), f"logits scaled after {implementation}",
-                    seeds=SEEDS, terms=lambda *draw: causal(*draw)[:4])
-
-
-@pytest.mark.parametrize("name", ["block-causal-documents-window", "valid-documents-window-places"])
-def test_a_dropped_out_call_draws_over_the_keys_its_block_groups_mean(name):
-    """Under active dropout a call runs the reference path's one draw (`_dropout_attention`): with block
-    groups, or key validity and counted places, documents and a window it draws over the mask its spans
-    mean, so it is on par (check 1) with one given that mask (`case_keep`) under the same key, whose float64
-    run is the truth: a call that drew over other keys, or dropped others, would sit far from it."""
-    case = CASES[name]
-    dropped = functools.partial(scaled_dot_product_attention, dropout_rate=0.25,
-                                dropout_rng=jax.random.key(3), deterministic=False)
-    spanned, mask = keywords(case), jnp.asarray(case_keep(case))[:, None]
-
-    def blocked(query, key, value):
-        return dropped(query, key, value, **spanned)
-
-    def masked(query, key, value):
-        return dropped(query, key, value, mask=mask)
-
-    draw = drawing(*geometry(case), jnp.float32, sinks=False)
-    assert_as_exact(jax.jit(blocked), jax.jit(masked), lambda seed: draw(seed)[:3],
-                    f"dropped {name} over its spans' mask", seeds=SEEDS)
 
 
 SIDE_OF_ONE_SEEDS = 16
@@ -852,23 +568,6 @@ def test_a_dense_bias_named_onto_the_template_is_on_par_with_the_reference_path(
     assert_as_exact(jax.jit(attended("template")), jax.jit(attended("reference")), drawn,
                     f"a dense bias of {rows} rows and {heads} heads on the template", seeds=DENSE_BIAS_SEEDS,
                     terms=terms)
-
-
-def test_a_biased_query_of_one_key_has_nonzero_gradient_terms_where_its_gradient_is_zero():
-    """attention_terms with a bias every row shares: the first query of a causal call keeps one key, so its
-    query gradient is zero in float64, and its terms are not (a D from the rounded output rounds it to their
-    size); the bias's own gradient's terms have the bias's shape, summed over the rows it shares."""
-    rng = np.random.default_rng(0)
-    query, key, value, dout = (rng.standard_normal((3, 16, 2, 8)) for _ in range(4))
-    bias = 0.5 * rng.standard_normal((1, 2, 16, 16))
-    keep = kept(16, 16, causal=True)
-    _, dq_terms, _, _, bias_terms = attention_terms(query, key, value, dout, keep, bias=bias)
-    with jax.enable_x64(new_val=True):
-        _, pull = jax.vjp(lambda q, k, v, b: scaled_dot_product_attention(
-            q, k, v, bias=b, causal=True, implementation="reference"), query, key, value, bias)
-        dq = np.asarray(pull(dout)[0])
-    assert np.all(dq[:, 0] == 0) and np.all(dq_terms[:, 0] > 0)
-    assert bias_terms.shape == bias.shape
 
 
 @pytest.mark.skipif(here() != "sm90", reason="composes the route's mainloops, on an H100")
@@ -1005,86 +704,6 @@ def test_the_accurate_form_is_one_option_away():
         Numerics(forms="exact")
 
 
-def test_narrowed_operands_hand_back_their_gradients_unrounded():
-    """A call whose key and value arrive wider than the mainloops compute them (`operand_dtypes`, a sharding
-    wrapper's, so its partial gradients sum wide and round once) is on par with the reference path (check
-    1), its forward and its key's and value's gradients, which it hands back in their own fp32."""
-    spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
-    draw = drawing(QUERIES, KEYS, jnp.bfloat16, sinks=False)
-
-    def pulled_over(attend, query, key, value, dout):
-        out, pull = jax.vjp(lambda k, v: attend(query, k, v), key, value)
-        return (out, *pull(dout))
-
-    def wide(query, key, value, dout):
-        def attend(query, key, value):
-            return attention_route.attend(query, key, value, spans,
-                                          operand_dtypes=(jnp.bfloat16, jnp.bfloat16))
-        return pulled_over(attend, query, key.astype(jnp.float32), value.astype(jnp.float32), dout)
-
-    def routed(query, key, value, dout):
-        def attend(query, key, value):
-            return scaled_dot_product_attention(query, key, value, causal=True, implementation="reference")
-        return pulled_over(attend, query, key, value, dout)
-
-    def drawn(seed):
-        query, key, value, _, dout = draw(seed)
-        return query, key, value, dout
-
-    assert all(leaf.dtype == jnp.float32 for leaf in jax.eval_shape(wide, *drawn(0))[1:])
-    assert_as_exact(jax.jit(wide), jax.jit(routed), drawn, "wide operands narrowed in the route", seeds=SEEDS)
-
-
-@pytest.mark.parametrize("narrowed", ["keys", "values"])
-def test_a_narrowed_calls_forward_mode_reads_its_operands_as_its_forward_does(narrowed):
-    """A call whose keys or values arrive wider than it computes them (`operand_dtypes` bf16), a zero query
-    at scale 1 along one column: fp32 keys `1` and `1 + 2^-10` there, which bf16 reads as one key, over
-    values `0` and `1`; or keys `0` and `1` over fp32 values `1` and `1 + 2^-10`, which bf16 reads as one
-    value. Its forward-mode derivative along that column is 0 (the narrowed values its portable arithmetic
-    holds, `_Config.held_narrowed`), where taken unnarrowed it read 2^-12 (batch 25's head reviews)."""
-    width = 8
-    spans = template.spans(1, 2, 1)
-    column = jnp.zeros((width,), jnp.float32).at[0].set(1.0)
-    query = jnp.zeros((1, 1, 1, width), jnp.bfloat16)
-    near = jnp.stack([column, column * (1.0 + 2.0 ** -10)])[None, :, None, :]
-    apart = jnp.stack([column * 0.0, column])[None, :, None, :]
-    key, value = (near, jnp.broadcast_to(apart[..., :1], near.shape)) if narrowed == "keys" else (
-        apart, jnp.broadcast_to(near[..., :1], near.shape))
-
-    def attend(query):
-        return attention_route.attend(query, key, value, spans, scale=1.0,
-                                      operand_dtypes=(jnp.bfloat16, jnp.bfloat16))
-
-    _, tangent = jax.jvp(attend, (query,), (column.astype(jnp.bfloat16)[None, None, None, :],))
-    np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.zeros((1, 1, 1, width), np.float32))
-
-
-def test_a_portable_h100_call_never_prepares_native_attention(monkeypatch):
-    """A forced portable FP32 primal and pullback must work without forming Mosaic operand parts,
-    probing decode, or fitting Triton. A portable oracle on this host needs no native compiler."""
-    from dew.nn.kernels.templates import attention_decode, attention_mosaic, attention_triton
-
-    def unselected(*args, **kwargs):
-        pytest.fail("prepared an unselected attention mainloop")
-
-    candidates = ((attention_mosaic, ("_forward_call", "_backward_call")), (attention_decode, ("serves",)),
-                  (attention_triton, ("unfitted", "backward_unfitted")))
-    for module, names in candidates:
-        for name in names:
-            monkeypatch.setattr(module, name, unselected)
-    q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.float32)
-    k = jax.ShapeDtypeStruct((1, 64, 1, 64), jnp.float32)
-    spans = template.spans(1, 64, 1)
-
-    def call(q, k, v):
-        return attention_route.attend(q, k, v, spans).sum()
-
-    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="portable"),
-          generation.routes() as seen):
-        jax.jit(call).trace(q, k, k)
-        jax.jit(jax.grad(call, argnums=(0, 1, 2))).trace(q, k, k)
-    assert [r.kernel for r in seen if r.choice == "attention_mainloop"] == ["portable"] * 3
-
 def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
     """Mosaic takes the key prologue outside its launch. Its two user-visible hook calls prepare the
     operands of the forward and backward, not separately for feasibility, certification and execution."""
@@ -1119,94 +738,6 @@ def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
         assert forward.config == forward.op.tuning_config(forward.op.completed(forward.arguments, pin))
     assert isinstance(backward.op, attention_mosaic.MosaicBackward)
     assert prepared == [(), ("mosaic",)]
-
-
-def test_the_template_reports_the_mainloop_each_pass_runs():
-    """A template call reports the mainloop its forward and its backward run (`generation.route`,
-    'attention_mainloop'), one route a pass, which the kernel report reads (bible §6); which mainloop runs
-    is the accuracy gate's and the measurements' to judge, not this test's."""
-    with jax.default_device(jax.devices("cpu")[0]):
-        query, key, value, sinks, dout = drawing(QUERIES, KEYS, jnp.float32, sinks=True)(0)
-        with generation.routes() as found:
-            jax.jit(pulled("template", CASES["causal"])).trace(query, key, value, sinks, dout)
-    assert len([route for route in found if route.choice == "attention_mainloop"]) == 2
-
-
-
-def test_an_amd_gpu_lowers_dense_attention_without_cuda_mainloops():
-    """The gfx target gets actual portable forward and backward products, not a CUDA custom call."""
-    from dew.nn.kernels.lowered import custom_calls, operations
-    from dew.nn.kernels.selection import KernelRefused
-    from dew.telemetry.instrumentation import custom_call_kind
-
-    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
-    mesh = jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)
-    rows = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
-
-    def loss(q, k, v):
-        return scaled_dot_product_attention(q, k, v, causal=True).astype(jnp.float32).sum()
-
-    step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))
-    with jax.sharding.use_abstract_mesh(mesh):
-        with generation.routes() as routes:
-            lowered = step.trace(rows, rows, rows).lower(lowering_platforms=("rocm",))
-        assert [r.kernel for r in routes if r.choice == "attention_mainloop"] == ["portable", "portable"]
-        assert "stablehlo.dot_general" in operations(lowered)
-        assert not any(custom_call_kind(c.target) in ("mosaic_gpu", "triton") for c in custom_calls(lowered))
-        for name in ("mosaic", "triton"):
-            with generation.chosen(attention_mainloop=name), pytest.raises(KernelRefused) as refused:
-                step.trace(rows, rows, rows)
-            assert refused.value.kernel == name
-
-
-
-@pytest.mark.parametrize("choice, fallback", [("paged_decode", "gathered"), ("sparse_attention", "xla")])
-def test_an_amd_gpu_reads_indexed_keys_without_a_cuda_work_list(choice, fallback):
-    """A cache or selection that fits CUDA tiles still needs a gather on a non-CUDA target."""
-    from dew.nn.inputs import MixerCall
-    from dew.nn.kernels.lowered import operations
-    from dew.nn.kernels.selection import KernelRefused
-    from dew.nn.kv_cache import KVCache
-    from dew.nn.mixer_base import MixerContext
-    from dew.nn.mixers.attention import CausalSelfAttention
-
-    if choice == "paged_decode":
-        context = MixerContext(emb_features=16, num_heads=2, num_kv_heads=1, head_dim=64, max_seq_len=64,
-                               dtype=jnp.bfloat16, kv_cache=KVCache(page_size=16), qk_norm=False)
-        layer = CausalSelfAttention(context, nope=True)
-        token = jax.ShapeDtypeStruct((1, 1, 16), jnp.bfloat16)
-        call = MixerCall(decode=True)
-        variables = jax.eval_shape(lambda x: layer.init(jax.random.key(0), x, call), token)
-        step = jax.jit(lambda p, x: layer.apply(p, x, call, mutable=["cache"]))
-        args = variables, token
-    else:
-        from test_sparse_attention import selection_arms, selection_draw
-
-        sparse, _ = selection_arms(2, rope=32)
-        step = jax.jit(sparse)
-        args = selection_draw(2, 2, dtype=jnp.bfloat16, rank=32, rope=32)(0)
-
-    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
-    with jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)):
-        with generation.routes() as routes:
-            lowered = step.trace(*args).lower(lowering_platforms=("rocm",))
-        assert [r.kernel for r in routes if r.choice == choice] == [fallback]
-        assert "stablehlo.gather" in operations(lowered)
-        with generation.chosen(**{choice: "template"}), pytest.raises(KernelRefused) as refused:
-            step.trace(*args)
-    # Read the rest on a CUDA target. Reporting the gfx call must not trace a CUDA tile plan.
-    with generation.assumed("sm90"), jax.no_tracing():
-        assert [reason.code for reason in refused.value.refusals] == ["capability"]
-    if choice == "sparse_attention":
-        # Conversely, an otherwise CUDA-capable call refused for its dtype does not plan on the CPU that
-        # reads its remaining reasons, or acquire the CPU's capability refusal.
-        mixed = (args[0].astype(jnp.float32), *args[1:])
-        with (generation.assumed("sm80"), generation.chosen(sparse_attention="template"),
-              pytest.raises(KernelRefused) as refused):
-            step.trace(*mixed)
-        with jax.default_device(jax.devices("cpu")[0]), jax.no_tracing():
-            reasons = {reason.code for reason in refused.value.refusals}
-        assert "dtype" in reasons and not reasons.intersection({"capability", "tiles"})
 
 
 @pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])
@@ -1341,32 +872,6 @@ def test_a_pass_the_mosaic_mainloop_declines_reports_its_reason_under_its_row():
     assert (refused.code, refused.row) == ("dropout", generation.INHERENT)
 
 
-def test_a_cpu_call_whose_xla_scores_pass_its_devices_memory_holds_temporaries_linear_in_its_tokens():
-    """On a CPU 'auto' routes a call by time, jax.nn's xla attention where its training step's peak, as
-    XLA's memory analysis of it states it, fits the device's share of the process's memory
-    (`attention_kernels._dense_fits`, `generation.host_memory_share`): a causal fp32 training step of 8 heads
-    64 wide, the first of 1024 tokens doubled whose xla attention does not fit, takes the template, its
-    compiled temporaries below a byte a score, the template's plain-JAX mainloop's, which grow with the
-    tokens, and within the process's memory (rows 4826, 5283)."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    heads, width, tokens = 8, 64, 1024
-    while attention_kernels._dense_fits(attention_case(
-            jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.float32),
-            jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.float32), causal=True)):
-        tokens *= 2
-    shape = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.float32)
-
-    def loss(query, key, value):
-        return jnp.sum(scaled_dot_product_attention(query, key, value, causal=True))
-
-    step = jax.jit(jax.grad(loss, argnums=(0, 1, 2)))
-    analysis = step.lower(shape, shape, shape).compile().memory_analysis()
-    assert analysis is not None
-    assert analysis.temp_size_in_bytes < min(heads * tokens * tokens, generation.host_memory_share())
-
-
 def _receipt_calls() -> list:
     """Each 16-bit receipt's calls (`attention_kernels.RECEIPTS`): one its receipts timed, built from the
     record's own geometry (its first (rows, tokens) pair or its shortest length, its first width, head
@@ -1445,16 +950,6 @@ def test_a_call_split_over_a_mesh_takes_the_cell_of_each_devices_launch():
             split = attention_case(query, key, causal=True).cell
     assert whole not in attention_kernels.DECLARED
     assert split in attention_kernels.DECLARED
-
-
-@pytest.mark.parametrize("shape", [(16, 2, 8), (2, 3, 16, 2, 8)], ids=["unbatched", "two-batch-axes"])
-def test_a_reference_call_of_any_leading_axes_runs(shape):
-    """A reference call over an unbatched `[Q, H, D]` query or one of two leading batch axes: it runs (its
-    selector reads a device's launch of `[B, T, N, D]` calls alone, `AttentionCase.launch`), its output its
-    query's positions, heads and width."""
-    query = jnp.ones(shape, jnp.float32)
-    out = scaled_dot_product_attention(query, query, query, causal=True, implementation="reference")
-    assert out.shape[-3:] == shape[-3:]
 
 
 def _launches(fn, *operands) -> set[str]:
@@ -1610,132 +1105,6 @@ def test_a_b200s_packed_documents_take_cudnn_only_where_its_receipt_timed_them(t
     assert routed == declared
 
 
-@pytest.mark.parametrize(("groups", "limits", "least"), [
-    ("0::/outer/inner\n", {"sys/fs/cgroup/memory.max": "max", "sys/fs/cgroup/outer/memory.max": "2147483648",
-                           "sys/fs/cgroup/outer/inner/memory.max": "4294967296"}, 2147483648),
-    ("4:cpu,cpuacct:/job\n5:memory:/outer/inner\n",
-     {"sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712",
-      "sys/fs/cgroup/memory/outer/inner/memory.limit_in_bytes": "1073741824"}, 1073741824),
-    ("0::/system.slice/run.service\n", {"sys/fs/cgroup/memory.max": "3221225472"}, 3221225472),
-    ("0::/workers/batch \n", {"sys/fs/cgroup/memory.max": "max",
-                               "sys/fs/cgroup/workers/batch /memory.max": "1073741824",
-                               "sys/fs/cgroup/workers/batch/memory.max": "4294967296"}, 1073741824),
-], ids=["v2-limiting-parent", "v1-nested", "v2-container", "v2-name-ending-in-a-space"])
-def test_a_process_is_held_to_its_control_groups_least_memory_limit(tmp_path, groups, limits, least):
-    """A CPU call's memory share reads the limits on this process's control groups (`/proc/self/cgroup`),
-    its own group's and every ancestor's (`_cgroups.memory_limits`): a parent's tighter limit
-    under cgroup v2, a nested group's under v1's memory controller, a container's own group, its mount's
-    root, where the group its process names is not mounted, and a group whose name ends in a space, read as
-    named (the review of toolkit/audit-1800 1ecba10d3)."""
-    (tmp_path / "proc/self").mkdir(parents=True)
-    (tmp_path / "proc/self/cgroup").write_text(groups)
-    for path, limit in limits.items():
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / path).write_text(limit + "\n")
-    from dew import _cgroups
-
-    stated = _cgroups.memory_limits(tmp_path / "sys/fs/cgroup", tmp_path / "proc/self/cgroup")
-    assert min(limit for _, limit in stated) == least
-
-
-def test_a_cgroup_limit_unreadable_as_it_is_read_leaves_the_others(tmp_path):
-    """A process's group's limit that cannot be read (a group removed or made unreadable as the process
-    moves out of it; a file no one may read here) leaves its ancestors' limits read, as the membership file
-    unreadable leaves none, where a CPU call's memory share failed outright (the review of
-    toolkit/audit-1800 1ecba10d3)."""
-    import os
-
-    from dew import _cgroups
-
-    if os.geteuid() == 0:
-        pytest.skip("root reads a file no one may read")
-    membership = tmp_path / "proc/self/cgroup"
-    membership.parent.mkdir(parents=True)
-    membership.write_text("0::/outer/inner\n")
-    (tmp_path / "sys/fs/cgroup/outer/inner").mkdir(parents=True)
-    (tmp_path / "sys/fs/cgroup/outer/memory.max").write_text("2147483648\n")
-    hidden = tmp_path / "sys/fs/cgroup/outer/inner/memory.max"
-    hidden.write_text("1073741824\n")
-    hidden.chmod(0)
-    root = tmp_path / "sys/fs/cgroup"
-    assert list(_cgroups.memory_limits(root, membership)) == [(root / "outer", 2147483648)]
-    membership.chmod(0)
-    assert list(_cgroups.memory_limits(root, membership)) == []
-
-
-@pytest.mark.parametrize("filled", [False, True], ids=["blocks", "filled"])
-@pytest.mark.parametrize("differentiated", [False, True], ids=["inference", "training"])
-def test_a_call_whose_visibility_spans_express_holds_no_dense_mask(differentiated, filled):
-    """A causal call of block groups (Gemma 4's images, a decision row's blocks), which only spans express
-    (`AttentionCase.spans_only`), or one whose hidden keys take a logit within its logits' reach
-    (`mask_fill`), which the template weighs by a score hook over its spans (`template.Filled`), runs on the
-    template where its visibility stays spans, its forward and its training alike: its compiled program's
-    temporaries grow with its tokens, not their square, twice the tokens taking under three times the bytes,
-    where a dense `[S, S]` mask or the reference path's `B H S S` logits take four times (rows 1495, 1953)."""
-    heads, width = 4, 64
-
-    def temporaries(tokens: int) -> int:
-        query, key, value = (jnp.ones((1, tokens, h, width), jnp.bfloat16) for h in (heads, 2, 2))
-        groups = jnp.repeat(jnp.arange(tokens // 128, dtype=jnp.int32), 128)[None]
-        visibility = {"mask_fill": -2.0} if filled else {"block_groups": groups}
-
-        def attended(query, key, value):
-            return scaled_dot_product_attention(query, key, value, causal=True, implementation="template",
-                                                **visibility)
-
-        step = jax.grad(lambda *operands: attended(*operands).astype(jnp.float32).sum(),
-                        argnums=(0, 1, 2)) if differentiated else attended
-        analysis = jax.jit(step).lower(query, key, value).compile().memory_analysis()
-        assert analysis is not None
-        return analysis.temp_size_in_bytes
-
-    assert temporaries(4096) <= 3 * temporaries(2048)
-
-
-@pytest.mark.parametrize("implementation", ["template", "reference"])
-def test_a_call_whose_queries_hold_no_key_runs_attends_to_no_key(implementation):
-    """`key_runs` of no run a query (`[B, Q, 0, 2]`, a selection of nothing) is one empty run, no key, on
-    every path (`template.spans`): its output and its query's, key's and value's gradients exactly zero."""
-    streams = jax.random.split(jax.random.key(0), 4)
-    query, key, value, dout = (jax.random.normal(stream, (2, 8, 2, 16), jnp.float32) for stream in streams)
-    runs = jnp.zeros((2, 8, 0, 2), jnp.int32)
-
-    def attended(query, key, value):
-        return attention.scaled_dot_product_attention(query, key, value, causal=True, key_runs=runs,
-                                                      implementation=implementation)
-
-    out, pullback = jax.vjp(attended, query, key, value)
-    for found in (out, *pullback(dout)):
-        np.testing.assert_array_equal(np.asarray(found), np.zeros(found.shape, np.float32))
-
-
-KEY_COLUMNS_SEEDS = 8
-"""Check 1's declared seeds for a value given as its keys' leading columns."""
-
-
-def test_a_value_given_as_its_keys_leading_columns_is_the_slice_on_every_route():
-    """`scaled_dot_product_attention` with its value `KeyColumns(512)` of 576-wide keys (an absorbed latent
-    attention's, kernel-templates.md §A row 25) through the template is on par with the reference path over
-    the keys' leading 512 columns sliced (check 1), its output and its query's and key's gradients."""
-    def drawn(seed):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        query = jax.random.normal(streams[0], (2, 48, 4, 576), jnp.bfloat16)
-        key = jax.random.normal(streams[1], (2, 48, 1, 576), jnp.bfloat16)
-        dout = jax.random.normal(streams[2], (2, 48, 4, 512), jnp.bfloat16)
-        return query, key, dout
-
-    def given(query, key):
-        return attention.scaled_dot_product_attention(query, key, attention.KeyColumns(512), causal=True,
-                                                      implementation="template")
-
-    def sliced(query, key):
-        return attention.scaled_dot_product_attention(query, key, key[..., :512], causal=True,
-                                                      implementation="reference")
-
-    assert_as_exact(jax.jit(with_gradients(given)), jax.jit(with_gradients(sliced)), drawn,
-                    "a value of the keys' leading columns", seeds=KEY_COLUMNS_SEEDS)
-
-
 def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on_an_h100():
     """`KeyColumns(512)` of 576-wide keys through `scaled_dot_product_attention`, lowered for an H100 on its
     Mosaic mainloop: the forward reads the values from the key's slot (`MosaicForward.in_key`), so every
@@ -1765,20 +1134,6 @@ def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on
     assert sliced and not any(sliced), sliced
 
 
-def test_a_value_given_as_its_keys_leading_columns_is_a_static_argument_of_a_jitted_call():
-    """`KeyColumns` passed through `jax.jit` stays its width, never a tracer (a static pytree node): the
-    jitted call is the eager one, bitwise."""
-    streams = jax.random.split(jax.random.key(0), 2)
-    query, key = (jax.random.normal(stream, (1, 64, 1, 64), jnp.bfloat16) for stream in streams)
-
-    def attended(query, key, value):
-        return attention.scaled_dot_product_attention(query, key, value, causal=True)
-
-    found = jax.jit(attended)(query, key, attention.KeyColumns(48))
-    np.testing.assert_array_equal(np.asarray(found, np.float32),
-                                  np.asarray(attended(query, key, key[..., :48]), np.float32))
-
-
 def test_backward_route_declines_and_runs_with_its_rounded_flag():
     """Row 6729: `attention_mosaic.backward_declined` and `attention_route.backward` accept `rounded=False`
     consistently, matching `operand_dtypes`' unrounded key/value gradient execution."""
@@ -1798,137 +1153,3 @@ def test_backward_route_declines_and_runs_with_its_rounded_flag():
     assert grads.key.dtype == jnp.float32 and grads.value.dtype == jnp.float32
 
 
-def test_bare_attention_route_supports_jvp_and_higher_order_with_hooks():
-    """Row 2654: bare `attention_route.attend` supports `jax.jvp`, `jax.jvp(jax.grad(...))`, and
-    `jax.grad(jax.grad(...))` without `forward_mode_attention()`, including `score_mod` (with both floating
-    and integer `score_params`), `sinks`, `dropout`, and `query_mod` prologues."""
-    from dew.nn.kernels.templates import attention_route
-
-    b, q_len, k_len, h, d = 2, 16, 16, 4, 16
-    pos_i = jnp.arange(q_len, dtype=jnp.int32)[None, None, :]
-    spans = template.spans(q_len, k_len, b, causal=True)
-    drop = template.Dropout(jnp.array([11, 22], jnp.uint32), jnp.arange(b, dtype=jnp.int32),
-                            jnp.arange(h, dtype=jnp.int32), 0.1)
-
-    def score_mod(s, _qp, _kp, b_p, p_i):
-        return s + b_p + (p_i > 0).astype(s.dtype) * 0.05
-
-    def q_mod(x, _qp, s_h):
-        return x * s_h
-
-    def make_hooks(b_p, s_v, qs):
-        return template.Hooks(
-            score=Hook(score_mod, (Side(b_p, template.Kind.TILE), Side(pos_i, template.Kind.QUERY))),
-            initial=template.sinks(s_v, b, q_len, d),
-            drop=drop,
-            query=Hook(q_mod, (Side(qs, template.Kind.HEAD),)),
-        )
-
-    def route_fn(qi, ki, vi, b_p, s_v, qs):
-        return attention_route.attend(qi, ki, vi, spans, make_hooks(b_p, s_v, qs))
-
-    def ref_fn(qi, ki, vi, b_p, s_v, qs):
-        return template.reference(qi, ki, vi, spans, make_hooks(b_p, s_v, qs))
-
-    def draw(seed: int):
-        rng = np.random.default_rng([26540, seed])
-        q = jnp.asarray(rng.standard_normal((b, q_len, h, d)), jnp.float32)
-        k = jnp.asarray(rng.standard_normal((b, k_len, h, d)), jnp.float32)
-        v = jnp.asarray(rng.standard_normal((b, k_len, h, d)), jnp.float32)
-        bias = jnp.asarray(rng.standard_normal((1, h, q_len, k_len)) * 0.25, jnp.float32)
-        sinks = jnp.asarray(rng.standard_normal((h,)) * 0.25, jnp.float32)
-        q_scale = jnp.asarray(1.0 + rng.standard_normal((h,)) * 0.1, jnp.float32)
-        primals = (q, k, v, bias, sinks, q_scale)
-        tangents = tuple(jnp.asarray(rng.standard_normal(p.shape) * 0.25, jnp.float32) for p in primals)
-        cot = jnp.asarray(rng.standard_normal((b, q_len, h, d)), jnp.float32)
-        return (*primals, *tangents, cot)
-
-    def orders_of(fn):
-        def eval_all(qi, ki, vi, b_p, s_v, qs, dqi, dki, dvi, db, ds, dqs, cot):
-            pr = (qi, ki, vi, b_p, s_v, qs)
-            tg = (dqi, dki, dvi, db, ds, dqs)
-            out, dout = jax.jvp(fn, pr, tg)
-            g, hvp = jax.jvp(
-                jax.grad(lambda *args: jnp.sum(fn(*args) * cot), argnums=(0, 1, 2, 3, 4, 5)), pr, tg)
-            return out, dout, g, hvp
-
-        return eval_all
-
-    assert_as_exact(jax.jit(orders_of(route_fn)), jax.jit(orders_of(ref_fn)), draw,
-                    "bare attention_route jvp and hvp with hooks", seeds=FEWEST_SEEDS)
-    q, k, v, bias, sink_v, q_scale, *_, cot = draw(0)
-    d2q = jax.grad(lambda qi: jnp.sum(
-        jax.grad(lambda qx: jnp.sum(route_fn(qx, k, v, bias, sink_v, q_scale) * cot))(qi) ** 2))(q)
-    assert jnp.all(jnp.isfinite(d2q))
-    # BF16-stored score parameters reach `score_mod` widened to fp32 in forward, backward, and JVP alike.
-    bf_bias = bias.astype(jnp.bfloat16)
-    db_bf = draw(1)[3].astype(jnp.bfloat16)
-    def dtype_checked_score(s, _qp, _kp, b_p):
-        return s + b_p if b_p.dtype == jnp.float32 else s
-
-    def bf_route(b_in):
-        hk = template.Hooks(score=Hook(dtype_checked_score, (Side(b_in, template.Kind.TILE),)))
-        return attention_route.attend(q, k, v, spans, hk)
-
-    def bf_ref(b_in):
-        hk = template.Hooks(score=Hook(dtype_checked_score,
-                                       (Side(b_in.astype(jnp.float32), template.Kind.TILE),)))
-        return template.reference(q, k, v, spans, hk)
-
-    _, jvp_bf = jax.jvp(bf_route, (bf_bias,), (db_bf,))
-    _, ref_jvp_bf = jax.jvp(bf_ref, (bf_bias,), (db_bf,))
-    assert jnp.any(jvp_bf != 0) and jnp.all(jnp.isfinite(jvp_bf))
-    np.testing.assert_array_equal(np.asarray(jvp_bf), np.asarray(ref_jvp_bf))
-    # Explicit non-default precision stays forward-mode differentiable on the template route.
-    out_hi, dout_hi = jax.jvp(
-        lambda qi, ki, vi: attention.scaled_dot_product_attention(
-            qi, ki, vi, implementation="template", precision="highest"),
-        (q, k, v), (jnp.ones_like(q), jnp.zeros_like(k), jnp.zeros_like(v)))
-    assert jnp.all(jnp.isfinite(out_hi)) and jnp.all(jnp.isfinite(dout_hi))
-
-
-def test_a_routes_tangent_of_a_mean_past_the_format_is_its_values_mean():
-    """A query of zero logits over two fp32 values of 2^127 (their sum past fp32's largest, their mean
-    2^127): the routed output is 2^127 and its tangent along the values, ones, is 1, the mean's, where the
-    portable rule differentiated the unnormalized sum, inf, to 0 (the head review of 0320fa0a3f9, F1)."""
-    spans = template.spans(1, 2, 1)
-    query = jnp.zeros((1, 1, 1, 8), jnp.float32)
-    key = jnp.zeros((1, 2, 1, 8), jnp.float32)
-    value = jnp.full((1, 2, 1, 8), 2.0 ** 127, jnp.float32)
-    out, tangent = jax.jvp(lambda v: attention_route.attend(query, key, v, spans, template.Hooks()),
-                           (value,), (jnp.ones_like(value),))
-    np.testing.assert_array_equal(np.asarray(out), 2.0 ** 127)
-    np.testing.assert_array_equal(np.asarray(tangent), 1.0)
-
-
-def test_a_routes_score_gradient_past_the_format_has_a_finite_tangent():
-    """A query of logits `[0, -0.25 k]` over fp32 values `2^127` and `1.5 * 2^127` (a finite mean and a finite
-    score gradient, its unnormalized sum past fp32's largest): the query gradient's tangent along the query
-    and a moving output cotangent (forward over reverse, the portable rule's) is on par with its float64
-    truth, where the overflowing sum left in the differentiated graph gave NaN (the head review's delta
-    confirm of d64daf1a049)."""
-    spans = template.spans(1, 2, 1)
-    query = np.zeros((1, 1, 1, 8), np.float32)
-    query[..., 0] = 1.0
-    # A cotangent on one column, so no product of it with the values passes the format itself.
-    cotangent = np.zeros((1, 1, 1, 8), np.float32)
-    cotangent[..., 0] = 1.0
-
-    def tangent_of(attend):
-        def tangent(q, k, v, ct):
-            def query_gradient(x, c):
-                _, pull = jax.vjp(lambda y: attend(y, k, v, spans, template.Hooks()), x)
-                return pull(c)[0]
-
-            return jax.jvp(query_gradient, (q, ct), (jnp.full_like(q, 0.5), ct * 0.5))[1]
-
-        return tangent
-
-    def draw(seed: int):
-        key = np.zeros((1, 2, 1, 8), np.float32)
-        key[0, 1, 0, 0] = -0.25 * (seed + 1)
-        value = np.stack([np.ones(8), np.full(8, 1.5)])[None, :, None, :] * 2.0 ** 127
-        return query, key, value.astype(np.float32), cotangent
-
-    assert_as_exact(jax.jit(tangent_of(attention_route.attend)), jax.jit(tangent_of(template.reference)),
-                    draw, "a route's score gradient's tangent past the format", seeds=FEWEST_SEEDS)

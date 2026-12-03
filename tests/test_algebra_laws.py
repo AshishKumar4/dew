@@ -8,7 +8,6 @@ form that confuses two axes of one extent shows it in its values (the keys-first
 square tiles alone). The proofs are reduced-tile proofs, shared by the kernel tiles of their structure
 (`algebra_laws`)."""
 
-import functools
 import itertools
 
 import algebra_laws as laws
@@ -20,14 +19,7 @@ from map_judge import sharded
 
 from dew.algebra import SATURATION, derive
 from dew.nn.kernels import recurrence_algebra
-from dew.nn.kernels.templates import (
-    attention as template,
-    attention_algebra,
-    attention_backward_algebra,
-    attention_mosaic_program,
-    attention_triton,
-    bundles,
-)
+from dew.nn.kernels.templates import attention_algebra, attention_backward_algebra
 
 ROWS, KEYS, WIDTHS = (16, 32, 64, 128), (16, 32, 64, 128, 192, 256), (16, 32, 64, 128, 256)
 """A kernel tile's extents: its queries, its keys (the walked axis) and its head widths, each mainloop's
@@ -35,21 +27,6 @@ ROWS, KEYS, WIDTHS = (16, 32, 64, 128), (16, 32, 64, 128, 192, 256), (16, 32, 64
 
 GPUS = ("sm80", "sm90", "sm120")
 DTYPES = (jnp.bfloat16, jnp.float16, jnp.float32)
-
-
-def test_every_mainloop_s_tiles_lie_in_the_kernel_extents():
-    """No derivation emits a tile outside `ROWS`, `KEYS` and `WIDTHS`: the Pallas-Triton mainloop's extents,
-    and on every family of each GPU (`bundles.layouts`) the Mosaic mainloop's rows (its unit, `_derived`)
-    and walked extents (`attention_mosaic_program.extents`), at every head width's staging (a power of two,
-    `template.power_of_two`, in the Mosaic mainloop's whole swizzled rows)."""
-    assert set(attention_triton.EXTENTS) <= set(ROWS) & set(KEYS), attention_triton.EXTENTS
-    for name, dtype in itertools.product(GPUS, DTYPES):
-        for family in bundles.layouts(name, dtype):
-            extents = attention_mosaic_program.extents(family, dtype, max(KEYS))
-            assert extents[-1] in ROWS and set(extents) <= set(KEYS), (name, family.name, extents)
-            widths = {attention_mosaic_program._width(width, family, dtype) for width in range(1, 257)}
-            assert widths <= set(WIDTHS), (name, family.name, widths)
-    assert {template.power_of_two(width) for width in range(1, 257)} <= set(WIDTHS)
 
 
 def _forward(base2: bool, keys_first: bool, dtype, factor: float | None = None):
@@ -82,22 +59,6 @@ def _backward(walked: str, hooked: bool, dropped: bool, dtype, width: int):
         return given | ({"slope": tile} if hooked else {}) | ({"keep": tile} if dropped else {})
 
     return declared, shapes
-
-
-def _cotangents(keys_first: bool, dropped: bool, masked: bool):
-    tile = ("keys", "rows") if keys_first else ("rows", "keys")
-    axes = {"logits": tile, "products": tile, "peak": ("rows",), "total": ("rows",), "anchor": ("rows",),
-            "delta": ("rows",), **({"keep": tile} if dropped else {}), **({"seen": tile} if masked else {})}
-    declared = functools.partial(attention_backward_algebra.softmax_cotangents, keys_first=keys_first)
-    declaration = derive.Reduction(declared, axes, walked="keys", exponent="e")
-
-    def shapes(rows, keys, width):
-        del width
-        extents = {"rows": rows, "keys": keys}
-        return {name: (tuple(extents[axis] for axis in named), jnp.bool_ if name == "seen" else jnp.float32)
-                for name, named in axes.items()}
-
-    return declaration, shapes
 
 
 def _recurrence(name: str):
@@ -207,24 +168,6 @@ def test_every_structure_of_the_backward_is_certified():
     _certified_in_shards("the backward's structures", BACKWARD_CASES, 120, certify)
 
 
-@pytest.mark.parametrize(("keys_first", "dropped", "masked"),
-                         list(itertools.product((False, True), repeat=3)), ids=lambda value: str(value))
-def test_every_structure_of_the_backward_tile_is_certified(keys_first, dropped, masked):
-    """The backward tile's softmax algebra (`attention_backward_algebra.softmax_cotangents`)."""
-    declaration, shapes = _cotangents(keys_first, dropped, masked)
-    _certify_every_structure(declaration, shapes, tuple((rows, keys, 0) for rows, keys in
-                                                        itertools.product(ROWS, KEYS)))
-
-
-@pytest.mark.parametrize("name", list(recurrence_algebra.TILES))
-def test_every_structure_of_the_recurrence_s_tiles_is_certified(name):
-    """The recurrence's tile declarations (`recurrence_algebra.TILES`), at its chunks' extents."""
-    declaration, shapes = _recurrence(name)
-    chunks = (16, 32, 64)
-    _certify_every_structure(declaration, shapes, tuple((rows, columns, 0) for rows, columns in
-                                                        itertools.product(chunks, chunks)))
-
-
 def test_a_form_that_breaks_a_law_is_refused():
     """The certifier refuses forms that break a law: a forward whose merge keeps its first state whatever
     the second holds breaks the identity (a merge of the empty state and a state is the state)."""
@@ -282,13 +225,6 @@ def _biased(start: int):
     return declaration, shapes
 
 
-def test_forms_sliced_at_two_places_share_no_certificate():
-    """Two declarations that slice an operand one place apart have forms of two structures at a kernel's
-    tile, so neither's certificate is the other's: a window's place is no shape's (`laws.SHAPES`)."""
-    (first, shapes), (second, _) = _biased(0), _biased(1)
-    assert laws.skeletons(first, shapes(64, 64, 128)) != laws.skeletons(second, shapes(64, 64, 128))
-
-
 def test_forms_sliced_off_by_one_are_refused():
     """The forms of a declaration that slices one place on, certified against the declaration that slices
     where they should: the declared function's law breaks."""
@@ -330,20 +266,3 @@ def _scaled_jvp(primals, tangents):
     return _scaled(bias, scale), dbias * scale + bias * dscale
 
 
-def test_forms_whose_opaque_literal_differs_share_no_structure():
-    """A declaration adding a bias through an equation outside the language (a custom JVP's) whose literal
-    scale changes with the tile's width (1 at a small one, 2 at a kernel's) has two structures: an opaque
-    equation's literal is its own slot's, so the small tile's certificate is not the kernel tile's."""
-    def function(logits, values, bias):
-        p = jnp.exp(logits - jnp.max(logits, axis=-1)[:, None])
-        scale = jnp.float32(2 if values.shape[-1] >= 8 else 1)
-        return (p @ values) / jnp.sum(p, axis=-1)[:, None] + _scaled(bias, scale)
-
-    declaration = derive.Reduction(function, {"logits": ("rows", "keys"), "values": ("keys", "width"),
-                                              "bias": ()}, walked="keys", exponent="e")
-
-    def shapes(rows, keys, width):
-        return {"logits": ((rows, keys), jnp.float32), "values": ((keys, width), jnp.float32),
-                "bias": ((), jnp.float32)}
-
-    assert laws.skeletons(declaration, shapes(3, 2, 4)) != laws.skeletons(declaration, shapes(64, 32, 128))

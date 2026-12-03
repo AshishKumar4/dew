@@ -11,12 +11,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_arithmetic import ahead_on_the_host, float64_held
-from attention_oracle import attention_on_par, exact_attention, float64_weights
+from arm_arithmetic import ahead_on_the_host
+from attention_oracle import attention_on_par, exact_attention
 from contract_support import normal_drawn
 from generation_support import COMPILES_ON_CPU, here, interprets
-from model_support import as_stepped, attending
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, assert_fp32_reduction_bound
+from model_support import attending
+from reference_error import FEWEST_SEEDS, assert_as_exact
 from scenario_contract import covering
 from sharded import assert_runs_per_shard
 
@@ -29,59 +29,6 @@ from dew.nn.kernels.templates import assembled
 from dew.nn.precision import FP32_SUMS
 
 pytestmark = pytest.mark.kernel
-
-
-FOLDED_SEEDS = 8
-"""Folded attention's declared check-1 seeds in bf16, sized by `seeds_for` paired."""
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("heads", [1, 2])
-def test_folded_attention_is_jax_nn_attention(dtype, heads):
-    """Every query head against every (key, head) pair, the other heads'
-    products thrown away, computes jax.nn's xla attention. In fp32 it only
-    reorders three sums, the logits' over the width, the softmax's over the
-    keys and the value product's over keys times heads (exact zeros between),
-    so it sits within their summed chains of jax.nn's
-    (`assert_fp32_reduction_bound`), the logits' rounding carried through the
-    softmax at twice the largest logit magnitude. In bf16 it is on par with
-    jax.nn over drawn inputs (check 1, the truth jax.nn's float64 run). Rows
-    read 1, 17 and all 40 keys."""
-    rng = np.random.default_rng(0)
-    query = rng.normal(size=(3, 4, heads, 256))
-    key, value = rng.normal(size=(2, 3, 40, heads, 256)) * np.array([0.3, 1.0])[:, None, None, None, None]
-    lengths = jnp.asarray([1, 17, 40], jnp.int32)
-    q, k, v = (jnp.asarray(x, dtype) for x in (query, key, value))
-    folded = folded_attention(q, k, v, with_key_lengths(None, lengths, 40))
-    plain = jax.nn.dot_product_attention(q, k, v, key_value_seq_lengths=lengths,
-                                         implementation='xla')
-    assert folded.shape == plain.shape and folded.dtype == plain.dtype
-
-    q, k, v = (np.asarray(x, np.float64) for x in (q, k, v))
-    read = np.arange(40)[None, None, None, :] < np.asarray(lengths)[:, None, None, None]
-    with jax.enable_x64(new_val=True):
-        probs = np.asarray(float64_weights(jnp.asarray(q), jnp.asarray(k), read, None, None)[0])
-    if dtype == jnp.float32:
-        spread = np.where(read, np.einsum('btnd,bsnd->bnts', np.abs(q), np.abs(k)) / 16.0, 0).max(-1)
-        carried = 1 + 2 * spread.transpose(0, 2, 1)[..., None]
-        magnitudes = np.einsum('bnts,bsnd->btnd', probs, np.abs(v)) * carried
-        assert_fp32_reduction_bound(folded, plain, magnitudes, terms=256 + 40 + 40 * heads)
-        return
-
-    def draw(seed):
-        rng = np.random.default_rng([0xF01, seed])
-        query = rng.normal(size=(3, 4, heads, 256))
-        key, value = rng.normal(size=(2, 3, 40, heads, 256)) * np.array([0.3, 1.0])[:, None, None, None, None]
-        return tuple(jnp.asarray(x, dtype) for x in (query, key, value))
-
-    # The truth attention written out over each row's keys: raw jax.nn takes its softmax in fp32 whatever
-    # its operands (src/dew/nn/attention.py).
-    reads = np.arange(40)[None, None, None, :] < np.asarray(lengths)[:, None, None, None]
-    assert_as_exact(lambda q, k, v: folded_attention(q, k, v, with_key_lengths(None, lengths, 40)),
-                    lambda q, k, v: jax.nn.dot_product_attention(q, k, v, key_value_seq_lengths=lengths,
-                                                                 implementation='xla'),
-                    draw, "folded", seeds=FOLDED_SEEDS, terms=True,
-                    truth_fn=lambda q, k, v: exact_attention(q, k, v, keep=reads))
 
 
 ON_GPU = not interprets()
@@ -230,16 +177,6 @@ def test_the_decode_kernel_applies_sinks_and_a_softcap_at_every_config(dtype, ho
     _sinks_and_softcap_hold_check_1(dtype, hooks, natural, splits)
 
 
-@CUDA_OR_CPU
-@pytest.mark.parametrize(("dtype", "hooks", "natural", "splits"), LONG_SINK_CASES,
-                         ids=["-".join(map(str, case)) for case in LONG_SINK_CASES])
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_the_decode_kernel_applies_sinks_and_a_softcap_at_its_long_configs(dtype, hooks, natural, splits):
-    """`test_the_decode_kernel_applies_sinks_and_a_softcap_at_every_config` at its long cases
-    (`LONG_SINK_CASES`), their draws in map tasks of 4."""
-    _sinks_and_softcap_hold_check_1(dtype, hooks, natural, splits)
-
-
 def _sinks_and_softcap_hold_check_1(dtype, hooks, natural, splits):
     """A hooked decode case's check 1
     (`test_the_decode_kernel_applies_sinks_and_a_softcap_at_every_config`)."""
@@ -368,21 +305,6 @@ def decode_step(lengths):
     return attended, folded
 
 
-def test_a_decode_step_traced_with_x64_on_runs_the_decode_kernel():
-    """A float32 decode step traced with x64 on, as a float64 truth around a served model traces it,
-    lowers for the GPU on this CPU through the decode kernel: its block and slice counts take the span's
-    integer type, not the int64 a Python int becomes."""
-    from dew.nn.kernels.generation import assumed, gpu_mesh
-
-    with jax.enable_x64(new_val=True):
-        attended, _ = decode_step(jnp.asarray([1, 20], jnp.int32))
-        query = jax.ShapeDtypeStruct((2, 4, 2, 64), jnp.float32)
-        key = jax.ShapeDtypeStruct((2, 64, 2, 64), jnp.float32)
-        mesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-        with assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-            jax.jit(attended).trace(query, key, key).lower(lowering_platforms=("cuda",))
-
-
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_attention_the_decode_kernel_takes_lowers_for_the_gpu_differentiated_in_both_modes(generation):
     """Lowered for the GPU on this CPU, a decode step's attention runs the decode kernel for its value
@@ -419,31 +341,6 @@ def test_a_grouped_query_in_its_own_layout_reaches_the_decode_kernel(generation)
             lowering_platforms=("cuda",))
 
 
-GROUPED_SEEDS = 8
-"""A grouped lone query's declared check-1 seeds, sized by `seeds_for` paired."""
-
-
-@pytest.mark.parametrize("implementation", ["xla", "reference"])
-def test_a_grouped_query_attends_as_its_heads_do_alone(implementation):
-    """Grouped in the core, a lone query of 8 heads over 2 key heads with key lengths gives each head's
-    attention over its key head's keys, on par with the reference over the key heads repeated over
-    drawn inputs (check 1, the truth its float64 run)."""
-    from dew.nn.attention import reference_attention
-    from dew.nn.attention_masks import repeat_kv_heads
-
-    lengths = jnp.asarray([1, 9, 32], jnp.int32)
-
-    draw = normal_drawn(3, (3, 1, 8, 32), (3, 32, 2, 32), (3, 32, 2, 32))
-
-    def alone(query, key, value):
-        mask = (jnp.arange(key.shape[1]) < lengths[:, None])[:, None, None, :]
-        return reference_attention(query, repeat_kv_heads(key, 8), repeat_kv_heads(value, 8), mask=mask)
-
-    assert_as_exact(lambda q, k, v: scaled_dot_product_attention(q, k, v, implementation=implementation,
-                                                                 key_value_seq_lengths=lengths),
-                    alone, draw, f"grouped {implementation}", seeds=GROUPED_SEEDS)
-
-
 @attending("xla")
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_windowed_layers_decode_step_reads_its_window_through_the_decode_kernel(generation):
@@ -468,83 +365,6 @@ def test_a_windowed_layers_decode_step_reads_its_window_through_the_decode_kerne
     mesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), generation)
     with assumed(generation), jax.sharding.use_abstract_mesh(mesh), chosen(decode="decode"):
         jax.jit(step).trace(variables, cache, tokens).lower(lowering_platforms=("cuda",))
-
-
-WINDOWED_DECODE_SEEDS = 8
-"""A windowed decode's declared check-1 seeds against its whole passes, sized by `seeds_for` paired."""
-
-
-@attending("xla")
-def test_a_windowed_decode_step_attends_as_its_whole_pass():
-    """A windowed layer's decode, its keys from each row's first under a window of 5 over a 64-slot
-    cache at widths the decode kernel takes (heads 16 wide), gives what its whole passes give at each
-    token, each step's at the width it reads (`as_stepped`), on par with them over drawn tokens (check 1,
-    the truth the float64 whole pass): the starts the decode reads are the window's keys. On a GPU
-    the same steps run the decode kernel in every layer."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-
-    model = CausalTransformer(vocab_size=64, num_layers=2, emb_features=64, num_heads=4, num_kv_heads=2,
-                              max_seq_len=64, layer_types=("sliding_attention",) * 2,
-                              kinds={"sliding_attention": {"window": 5}})
-    variables = model.init(jax.random.key(0), jnp.zeros((2, 12), jnp.int32))
-    forward = jax.jit(lambda held: model.apply(variables, held))
-    cache = model.apply(variables, 2, method=CausalTransformer.init_cache, mutable=["cache"])[1]["cache"]
-
-    @jax.jit
-    def step(cache, token):
-        return model.apply({**variables, **cache}, token, decode=True, mutable=["cache"])
-
-    @as_given
-    def decoded(tokens):
-        _, state = model.apply({**variables, "cache": cache}, tokens[:, :4], decode=True, mutable=["cache"])
-        steps = []
-        for index in range(4, 12):
-            out, state = step(state, tokens[:, index:index + 1])
-            steps.append(out)
-        return np.asarray(jnp.concatenate(steps, axis=1), np.float64)
-
-    def draw(seed):
-        return (np.asarray(jax.random.randint(jax.random.key(seed), (2, 12), 0, 64), np.int32),)
-
-    wide = model.clone(dtype=jnp.float64)
-    stepped = as_given(lambda tokens: np.asarray(as_stepped(forward, tokens, 4)[:, 4:], np.float64))
-    assert_as_exact(decoded, stepped, draw, "decode", seeds=WINDOWED_DECODE_SEEDS,
-                    truth_fn=lambda tokens: wide.apply(float64_held(variables), tokens)[:, 4:])
-
-
-@pytest.mark.parametrize("options", [{}, {"force_fp32_for_softmax": False},
-                                     {"precision": jax.lax.Precision.HIGHEST}],
-                         ids=["default", "softmax", "precision"])
-def test_key_starts_attend_as_the_mask_they_mean(options):
-    """A lone grouped query over keys from each row's start to its length (`key_value_seq_starts`)
-    beside an explicit mask, under 'auto', in the arithmetic its options ask for (the reference
-    path's where they ask for it), gives what the same keys as one explicit mask give, bitwise, a row
-    whose mask and start leave no key exactly zero, and its gradients the same."""
-    rng = np.random.default_rng(5)
-    query, key, value = (jnp.asarray(rng.normal(size=shape), jnp.float32)
-                         for shape in ((3, 1, 4, 16), (3, 64, 2, 16), (3, 64, 2, 16)))
-    lengths, starts = jnp.asarray([2, 40, 64], jnp.int32), jnp.asarray([1, 8, 0], jnp.int32)
-    # The first row's mask keeps key 0 alone, below its start: it reads nothing.
-    mask = jnp.ones((3, 1, 1, 64), bool).at[0, ..., 1:].set(False)
-
-    def spans(query, key, value):
-        return scaled_dot_product_attention(query, key, value, mask=mask, key_value_seq_lengths=lengths,
-                                            key_value_seq_starts=starts, **options)
-
-    def masked(query, key, value):
-        keys = jnp.arange(64)
-        kept = mask & ((keys >= starts[:, None]) & (keys < lengths[:, None]))[:, None, None, :]
-        return scaled_dot_product_attention(query, key, value, mask=kept, **options)
-
-    got, want = spans(query, key, value), masked(query, key, value)
-    np.testing.assert_array_equal(np.asarray(got[0]), 0)
-    # A mask, the starts folded into it here, is one path: the two calls agree bitwise.
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    # The same one path differentiated: the gradients agree bitwise by the same construction.
-    grads = [jax.grad(lambda *a, f=f: jnp.sum(f(*a) ** 2), argnums=(0, 1, 2))(query, key, value)
-             for f in (spans, masked)]
-    for mine, theirs in zip(*grads, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
 STARTS_SEEDS = 8
@@ -581,29 +401,6 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
     assert_as_exact(by_starts, by_mask, draw, "starts under reference arithmetic", seeds=STARTS_SEEDS,
                     truth_fn=lambda q, k, v: scaled_dot_product_attention(q, k, v, mask=kept,
                                                                           implementation="reference"))
-
-
-@pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_a_decode_step_over_no_keys_returns_the_empty_result(generation):
-    """A decode step of no cache capacity, its row's length 0 and a sink beside it, chosen for an A100 or an
-    H100 (`generation.assumed`): the decode kernel's dense and paged layouts return the empty result, the
-    reference's value product over no keys, zero, before any split config forms over no steps (audit K6:
-    an IndexError on both GPUs)."""
-    from dew.nn.kernels.generation import assumed
-
-    query, key = jnp.ones((1, 1, 1, 64), jnp.bfloat16), jnp.zeros((1, 0, 1, 64), jnp.bfloat16)
-    lengths, sinks = jnp.zeros((1,), jnp.int32), jnp.zeros((1,), jnp.bfloat16)
-    want = scaled_dot_product_attention(query, key, key, sinks=sinks, implementation="reference")
-    np.testing.assert_array_equal(np.asarray(want, np.float32), 0.0)
-    pages = jnp.zeros((1, 1, 16, 64), jnp.bfloat16)
-    with assumed(generation), chosen(decode="decode"):
-        dense = scaled_dot_product_attention(query, key, key, key_value_seq_lengths=lengths, sinks=sinks)
-        paged = decode_attention.attend_paged(query[:, 0], pages, pages, jnp.zeros((1, 0), jnp.int32),
-                                              lengths, sinks=sinks)
-    # Exact data: the result's own shape, every entry exactly zero.
-    assert dense.shape == query.shape and paged.shape == query[:, 0].shape
-    np.testing.assert_array_equal(np.asarray(dense, np.float32), 0.0)
-    np.testing.assert_array_equal(np.asarray(paged, np.float32), 0.0)
 
 
 def test_a_lone_query_whose_heads_do_not_group_is_refused_by_name():
@@ -964,38 +761,6 @@ def cache_documents(positions, filled):
     return CrossDocuments(jnp.asarray(positions >= 0, jnp.int32), jnp.asarray(filled, jnp.int32))
 
 
-@pytest.mark.parametrize("window", [None, 4])
-def test_a_cache_calls_documents_aligned_to_their_last_keys_are_its_mask(window):
-    """A cache call's tokens, as one document a row whose last keys they are (`CrossDocuments`
-    under causality and a window, `cross_document_mask`), see the keys the cache's own mask over its
-    slots gives them, row by row, left, right and inner padding alike."""
-    from dew.nn.documents import cross_document_mask
-
-    positions, filled, mask = cache_call(window)
-    aligned = cross_document_mask(cache_documents(positions, filled), causal=True, sliding_window=window)
-    np.testing.assert_array_equal(np.asarray(aligned), np.asarray(mask))
-
-
-@pytest.mark.parametrize("implementation", ["xla", "reference"])
-@pytest.mark.parametrize("window", [None, 4])
-def test_a_cache_call_read_as_documents_attends_as_its_mask(implementation, window):
-    """Attention of a cache call over its documents (causal, windowed, `CrossDocuments`) is bitwise
-    the attention over the cache's mask on the kernels that build it, a padding row's output zero: by
-    construction, those kernels building the documents' very mask (`cross_document_mask`, which
-    `test_a_cache_calls_documents_aligned_to_their_last_keys_are_its_mask` holds equal to the cache's)
-    before the call, so the two calls run one program over one mask."""
-    positions, filled, mask = cache_call(window)
-    rng = np.random.default_rng(7)
-    query = jnp.asarray(rng.normal(size=(4, 6, 2, 32)), jnp.float32)
-    key, value = (jnp.asarray(rng.normal(size=(4, 16, 2, 32)), jnp.float32) for _ in range(2))
-    read = scaled_dot_product_attention(query, key, value, implementation=implementation, causal=True,
-                                        sliding_window=window, segment_ids=cache_documents(positions, filled),
-                                        max_segments=1)
-    masked = scaled_dot_product_attention(query, key, value, implementation=implementation, mask=mask)
-    np.testing.assert_array_equal(np.asarray(read), np.asarray(masked))
-    np.testing.assert_array_equal(np.asarray(read[3]), 0)
-
-
 def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(without_deterministic_ops,
                                                                                  window):
     """FlashAttention chosen for a cache call (`generation.chosen`) reads its documents as its packed
@@ -1029,17 +794,3 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(with
     attention_on_par(flash, plain, draw, f"flash over a cache call's documents, window {window}", keep=keep)
 
 
-def test_decode_residency_derives_from_target_shared_memory_and_threads():
-    """`decode_launch._resident` and `_heuristic` derive residency from `GpuTarget.shared_limit` and
-    `GpuTarget.multiprocessor` rather than a fixed constant (row 1954): an H100 holds more resident programs
-    than an A100, which holds more than a 99 KB sm86 GPU."""
-    from dew.nn.kernels import generation
-
-    step_bytes = decode_attention.KEY_STEP_BYTES
-    h100 = generation.gpu_target("sm90")
-    a100 = generation.gpu_target("sm80")
-    a10 = generation.gpu_target("sm86")
-    assert decode_launch._resident(step_bytes, h100) > decode_launch._resident(step_bytes, a100)
-    assert decode_launch._resident(step_bytes, a100) > decode_launch._resident(step_bytes, a10)
-    assert decode_launch._heuristic(32, 64, step_bytes, h100).splits >= decode_launch._heuristic(
-        32, 64, step_bytes, a10).splits

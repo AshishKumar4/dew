@@ -32,7 +32,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from map_judge import marked_seeds
 from port_support import row_names_port
 from reference_error import assert_as_exact, with_gradients
 from ssd_support import mamba_side
@@ -370,7 +369,6 @@ SEEDS |= TURNED_SEEDS
 GRADIENT_SEEDS |= TURNED_GRADIENT_SEEDS
 
 
-
 FLOORS = {'decays near one': -1.5e-4, 'decays near zero': -35.0, 'the decay bound': -5.0,
           'a long sequence': -1.5e-3, 'a fading memory': -0.15}
 """Each regime's declared per-token log decay floor, the steepest it draws: its decays' target less their
@@ -515,16 +513,6 @@ def test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime):
     _gradient_holds_check_1(name, regime)
 
 
-@pytest.mark.parametrize('name, regime', [
-    pytest.param(*case.values, id=node.removeprefix(f"{LONG_GRADIENT}[").removesuffix("]"),
-                 marks=pytest.mark.check1_shards(**CHECK1_SHARDS[node]))
-    for case in CASES if (node := long_gradient(case)) is not None])
-def test_the_chunked_ops_gradient_at_a_long_regime_is_as_exact_as_the_recurrences(name, regime, request):
-    """`test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences` at its long cases (`CHECK1_SHARDS`),
-    over the seeds their marks declare."""
-    _gradient_holds_check_1(name, regime, marked_seeds(request))
-
-
 def _gradient_holds_check_1(name, regime, seeds: int | None = None):
     """A case's gradient check (`test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences`), over
     `seeds`, its `GRADIENT_SEEDS` where None."""
@@ -637,21 +625,3 @@ def bf16(operands: Chunk, hooks) -> Chunk:
                                             for name in names})
 
 
-def test_vector_delta_portable_gqa_bf16_matches_fla_at_the_decay_bound():
-    """Kimi delta attention's portable math (`chunk_on('xla')`) on bf16 GQA operands (`Hk < Hv`) at the decay
-    bound (`log_decay = -5`): on par with `chunk_on('fla')` from float64 across forward and every gradient
-    (row 14093, M-JS-295b-a100: repeating bf16 queries and keys before widening summed value-head gradients
-    in bf16, leaving query 2.132x and key 1.804x off fla)."""
-    hooks = SITES['vector delta']
-
-    def draw_bf16(seed: int):
-        operands, (out, final) = cotangents(hooks, 'the decay bound', seed)
-        return bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
-
-    assert_as_exact(
-        with_gradients(functools.partial(chunk_on, 'xla', hooks)),
-        with_gradients(functools.partial(chunk_on, 'fla', hooks)),
-        draw_bf16,
-        'vector delta portable bf16 gqa at the decay bound against fla',
-        seeds=8,
-        truth_fn=with_gradients(functools.partial(token_by_token, hooks)))

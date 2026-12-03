@@ -133,14 +133,11 @@ UPSTREAM_SEEDS = 8 * MOST_SEEDS
 reference against itself reads four times its count, from offsets past it)."""
 
 
-
 def _op(hooks) -> generation.Choice:
     """The choice a form's call takes its kernel from: the rated scan's (`recurrence_chunk.SCAN`) or the
     delta rule's (`GATED_DELTA`)."""
     op = recurrence_chunk.SCAN if hooks.rated and not hooks.delta else recurrence_chunk.GATED_DELTA
     return op.choice
-
-
 
 
 PARAMETER_HEADS = 16

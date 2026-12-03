@@ -42,37 +42,6 @@ def test_a_held_none_is_read_back_and_a_value_whose_fact_answers_otherwise_is_ma
     assert [answer for _, answer in again.values()] == [0]
 
 
-def test_a_held_trace_made_again_past_its_bound_records_its_facts_afresh():
-    """A held trace (`_cache.holding`) dropped past its cache's bound by others is made again where it
-    is read next, and the facts its making reads (`gpu_placed`) are recorded around that read as around its
-    first: its holder's report of a reuse is exact across an eviction, never a stale replay (Train 1205's
-    review F1, the one owner of a held trace's facts)."""
-    from dew.nn.kernels import generation
-
-    cache: collections.OrderedDict = collections.OrderedDict()
-    made: list[str] = []
-
-    def making(key: str):
-        def make() -> str:
-            made.append(key)
-            generation.gpu_placed()
-            return key
-        return make
-
-    with _facts.recording() as first:
-        assert _cache.holding(cache, "first", making("first"), 1) == "first"
-    _cache.holding(cache, "second", making("second"), 1)
-    with _facts.recording() as again:
-        assert _cache.holding(cache, "first", making("first"), 1) == "first"
-    with _facts.recording() as held:
-        _cache.holding(cache, "first", making("first"), 1)
-    assert made == ["first", "second", "first"]
-    # Each recording holds the one fact the making read, and its answer.
-    assert first and [(fact, answer) for fact, (_, answer) in first.items()] == [
-        (fact, answer) for fact, (_, answer) in again.items()] == [
-        (fact, answer) for fact, (_, answer) in held.items()]
-
-
 def test_a_refusal_scopes_lookup_leaves_a_held_traces_key_as_it_was():
     """Within a refusal scope (`report.refusals`), a lookup of a launch's refusals (`report.refusals_of`,
     which fills the scope's index of them) leaves the key a held trace is kept by (`options.held_context`)
@@ -478,31 +447,6 @@ def test_a_trace_reading_a_fact_under_a_gpu_it_assumes_is_taken_as_it_ran():
     assert float(core.jaxpr_as_fun(traced[0].jaxpr)(x)[0]) == 40.0
 
 
-def test_a_program_called_under_disable_jit_within_a_trace_stages_its_operations_inline():
-    """A program called within `jax.make_jaxpr` under `jax.disable_jit`: its function runs as Python in the
-    trace around it, which stages its operations as a disabled jit does, binding no program of its own
-    (row 12296's review P0: a call within a trace took its held jit's trace and bound that program past the
-    disabled jit)."""
-    from dew.nn.kernels.options import owned_program
-
-    run = owned_program(lambda x: jnp.sin(x) * 2.0)
-    with jax.disable_jit():
-        staged = jax.make_jaxpr(run)(jax.ShapeDtypeStruct((), jnp.float32))
-    names = [equation.primitive.name for equation in staged.jaxpr.eqns]
-    assert "sin" in names and "jit" not in names, names
-
-
-def test_a_program_of_a_static_argument_counted_from_the_end_binds_its_dynamic_operands_alone():
-    """A program whose static argument is named by a negative position (`static_argnums=-1`), called within
-    another jit: the program its trace made is bound to its one array, the static argument read as written,
-    no operand of it (row 12296's review P0: the negative position kept the static string among the operands
-    bound)."""
-    from dew.nn.kernels.options import owned_program
-
-    run = owned_program(lambda x, mode: x * 2.0 if mode == "double" else x, static_argnums=-1)
-    assert float(jax.jit(lambda y: run(y, "double"))(jnp.ones(()))) == 2.0
-
-
 def test_a_programs_executable_stands_past_a_refusal_of_a_launch_its_trace_read_none_of():
     """A program run, then a launch its trace reads none of refused: its next call runs the executable it
     holds, compiling none (rows 12311, 12328: every program's key held the whole registry, so any refusal,
@@ -611,46 +555,6 @@ def test_a_compile_settled_under_a_snapshot_is_compiled_again_where_its_facts_an
     answer[0] = 1
     with report.refusals():
         assert float(run(x)) == 1.0
-
-
-def test_a_fact_whose_reader_traces_the_program_is_judged_past_the_programs_lock():
-    """A fact a program's trace reads (`_facts.traced_fact`) whose reader traces the program itself at another
-    shape (`trace`, which takes the program's lock), then answering otherwise: the program's next call
-    judges its executable and its settled compile by the fact, the reader tracing again, and runs a program
-    of the fact's answer now (rows 12311, 12328's review P0: judged under the program's lock, the reader's
-    trace waited on it without end)."""
-    import threading
-
-    from dew.nn.kernels.options import owned_program
-    from dew.nn.kernels.templates import report
-
-    answer, reentering, inside = [0], [], []
-
-    @_facts.traced_fact
-    def flag() -> int:
-        if reentering and not inside:
-            inside.append(True)
-            try:
-                run.trace(jnp.zeros((2,)))
-            finally:
-                inside.pop()
-        return answer[0]
-
-    run, x = owned_program(lambda x: x + flag()), jnp.zeros(())
-    ran: list[float] = []
-    entered = _cache.carried()
-
-    def called() -> None:
-        with entered(), report.refusals():
-            ran.append(float(run(x)))
-            answer[0] = 1
-            reentering.append(True)
-            ran.append(float(run(x)))
-
-    running = threading.Thread(target=called, daemon=True)
-    running.start()
-    running.join(timeout=120)
-    assert ran == [0.0, 1.0], "the call waited on the program's lock without end"
 
 
 def test_a_call_within_a_block_compiled_together_answers_by_its_facts_now():

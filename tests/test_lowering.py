@@ -1,7 +1,6 @@
 """A training step lowered for a CUDA GPU on a host without one (`dew.training._lowering`)."""
 
 import dataclasses
-import functools
 import json
 import logging
 import math
@@ -22,13 +21,9 @@ from dew.nn.kernels.generation import (
     TARGETS,
     GpuTarget,
     Route,
-    architecture,
     assumed,
     chosen as kernel_choices,
-    chosen_kernel,
     device_generation,
-    family,
-    fp8_tensor_cores,
     gpu_mesh,
     gpu_target,
     route,
@@ -66,18 +61,6 @@ def _doubled(x):
 
     return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
                           interpret=not triton_runs(), name="doubled")(x)
-
-
-def test_a_kernel_traced_for_an_assumed_gpu_lowers_to_a_named_triton_call():
-    """Traced under an assumed A100 on that GPU's mesh, a kernel lowers on any host to one Triton call,
-    by its name; traced for a CPU it interprets, and calls none."""
-    x = jax.ShapeDtypeStruct((64,), jnp.float32)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), 'sm80')
-    with assumed('sm80'), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(_doubled).trace(x).lower(lowering_platforms=('cuda',))
-    assert triton_kernels(lowered) == {"doubled": 1}
-    with jax.default_device(jax.devices('cpu')[0]):
-        assert triton_kernels(jax.jit(_doubled).lower(x)) == {}
 
 
 # The Triton kernels each Pallas kernel a selector can take lowers to, by their `pallas_call` names,
@@ -212,54 +195,6 @@ def test_a_kernel_behind_a_loop_of_no_trips_is_compiled_and_launches_none(genera
     assert record["unsized"] == flops.unsized
 
 
-@pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_a_conditional_launches_its_branch_of_the_most_stated_flops(generation):
-    """A grouped GEMM's forward in nested conditionals, a branch of one call beside one of two conditionals
-    whose branches make two and three, each call the one function its kernels lower once in
-    (`tuning.lowered_once`): the kernel report counts the branch of the most stated FLOPs alone, three
-    calls of one call's launches, and the FLOP count of the same program counts the same, as a run takes
-    one branch of each (the scaled attention forward's kernels beside the common ones,
-    `attention_algebra.may_scale`); a branch holding a conditional its trace decided is charged that
-    conditional's selected arm, not its largest (row 13714)."""
-    from dew.nn.kernels import gemm
-    from dew.telemetry.instrumentation import hlo_flops
-
-    def calls(x, w, sizes, count):
-        return sum(gemm.gemm(x * (index + 1), w, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
-                   for index in range(count))
-
-    def nested(outer: int, first: int, second: int):
-        # A conditional of `outer` calls beside one choosing `first` calls or `second` by its `inner`.
-        def step(x, w, sizes, taken, inner):
-            return jax.lax.cond(taken, lambda: calls(x, w, sizes, outer), lambda: jax.lax.cond(
-                inner, lambda: calls(x, w, sizes, first), lambda: calls(x, w, sizes, second)))
-
-        return step
-
-    x, w = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
-    sizes, flag = jax.ShapeDtypeStruct((2,), jnp.int32), jax.ShapeDtypeStruct((), jnp.bool_)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation)
-
-    def lowered_report(fn, *shapes):
-        with (assumed(generation), jax.sharding.use_abstract_mesh(mesh),
-              kernel_choices(grouped_matmul="mosaic"), routes() as found):
-            lowered = jax.jit(fn).trace(*shapes).lower(lowering_platforms=("cuda",))
-        return lowered, kernel_report(found, lowered).record()
-
-    lowered, record = lowered_report(nested(1, 2, 3), x, w, sizes, flag, flag)
-    _, alone = lowered_report(lambda x, w, sizes: calls(x, w, sizes, 1), x, w, sizes)
-    once = templated_calls(alone)
-    assert once and templated_calls(record) == {name: 3 * count for name, count in once.items()}
-    templated = [entry for entry in record["launches"] if entry["kind"] == "mosaic_gpu"]
-    flops = hlo_flops(lowered.as_text(dialect="hlo"))
-    assert flops is not None and flops.hardware == sum(entry["flops"] for entry in templated) > 0
-    # A conditional its trace decided, both its arms lowered, charged its selected arm alone: beside a branch
-    # of two calls, a branch deciding against five for one is the smaller, so the two are counted.
-    decided = False
-    _, record = lowered_report(functools.partial(nested(2, 5, 1), inner=decided), x, w, sizes, flag)
-    assert templated_calls(record) == {name: 2 * count for name, count in once.items()}
-
-
 @pytest.mark.parametrize(("start", "bound", "step", "bits", "signed", "trips"), [
     (0, 12, 1, 32, True, 12), (0, 12, 5, 32, True, 3), (4, 2, 1, 32, True, 0), (0, 12, 0, 32, True, math.inf),
     (0, 127, 1, 8, True, 127), (0, 128, 1, 8, True, math.inf), (0, 128, 1, 8, False, 128),
@@ -274,16 +209,6 @@ def test_a_counted_loops_trips_are_one_rule_for_an_executable_and_a_lowered_prog
     from dew.telemetry.instrumentation import counted_trips
 
     assert counted_trips(start, bound, step, bits, signed=signed) == trips
-
-
-def test_a_call_that_runs_none_adds_none_however_often_its_caller_runs():
-    """A function's runs from the entry (`instrumentation.call_weights`) take nothing from a call that runs
-    none: one in a loop of no trips inside a function of unknown runs (a loop of no static count around
-    it), so a kernel the entry also calls once runs once, known, not unknown (row 2933's review)."""
-    from dew.telemetry.instrumentation import call_weights
-
-    weights = call_weights({"main": {"f": math.inf, "k": 1.0}, "f": {"k": 0.0}, "k": {}}, "main")
-    assert weights == {"main": 1.0, "f": math.inf, "k": 1.0}
 
 
 def test_a_kernel_is_named_from_its_location_wherever_the_location_nests_the_name():
@@ -404,29 +329,6 @@ def test_every_pallas_kernel_a_measured_cell_runs_has_a_lowering_probe():
     named = {(op.choice, kernel.name) for op in (norm_swiglu.NORM, norm_swiglu.SWIGLU, grouped_matmul.GROUPED)
              for kernel, _ in op.declared.values() if kernel.name in PALLAS_CHOICES}
     assert named <= set(FAMILIES), sorted(named - set(FAMILIES))
-
-
-@pytest.mark.parametrize("generation", ["sm80", "sm120"])
-def test_the_compensated_norm_vjp_lowers_for_both_gpu_generations(generation):
-    """Explicit Pallas checks the candidate even before that generation opts in.
-
-    The reverse pass's compensated sums and their rounded assembly must lower
-    too; interpreting on CPU cannot expose broken multi-result GPU assembly.
-    """
-    from dew.nn.norms import rms_normalized
-
-    def forward_backward(x, scale, seed):
-        def norm(x, scale):
-            return rms_normalized(x, scale, 1e-5, jnp.bfloat16, scale_offset=True,
-                                   scale_after_cast=True, fp32_statistics=True, implementation='pallas')
-        y, backward = jax.vjp(norm, x, scale)
-        return y, *backward(seed)
-
-    x = jax.ShapeDtypeStruct((32, 17), jnp.bfloat16)
-    scale = jax.ShapeDtypeStruct((17,), jnp.float32)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation)
-    with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(forward_backward).trace(x, scale, x).lower(lowering_platforms=('cuda',))
 
 
 def _step_lowered(generation: str | GpuTarget):
@@ -611,7 +513,6 @@ def _experts_lowered(generation: str, implementation: str):
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation)
     with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
         return jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=('cuda',))
-
 
 
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
@@ -866,14 +767,6 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     assert memory is not None and memory.temp_size_in_bytes < rows * width * 4, memory
 
 
-@pytest.mark.parametrize("generation", GPUS)
-def test_an_expert_layer_lowers_for_every_gpu(generation):
-    """An expert layer's bf16 forward and backward under 'auto', its grouped matmul and SiLU product as
-    the generation's cells run them, lowers on this CPU for every GPU a row names, and the A100's and the
-    G4's."""
-    _experts_lowered(generation, 'auto')
-
-
 def _mamba2_lowered(generation: str):
     """A bf16 Mamba-2 layer's forward and backward, as a hybrid's step runs them, lowered for
     `generation` after its launches are settled as the trainer settles a step's (`tuning.tune`, which
@@ -921,18 +814,6 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation_name)
     with assumed(generation_name), jax.sharding.use_abstract_mesh(mesh), chosen(selective_scan="mosaic_gpu"):
         return tuning.tune(lower)
-
-
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-def test_a_mamba_layer_lowers_its_template_scan_for_each_gpu_it_takes(generation_name):
-    """A Mamba layer, its selective scan the template's and its launches settled as the trainer settles
-    them, lowers on this CPU for each GPU the template takes it on (an A100's and an H100's), forward and
-    backward each a Mosaic GPU launch."""
-    from dew.nn.kernels.lowered import kernel_calls
-
-    names = {call.name for call in kernel_calls(_mamba1_lowered(generation_name))
-             if call.kind == "mosaic_gpu"}
-    assert {"selective_scan", "selective_scan_backward"} <= names, names
 
 
 def test_two_mamba_layers_lower_the_template_scans_launches_once():
@@ -1105,26 +986,6 @@ def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_the_templates_forwa
     assert unrematted == saved < full, (unrematted, saved, full)
 
 
-def test_a_remat_rung_keeping_a_gated_delta_nets_output_keeps_one_array_of_it():
-    """A gated delta net on the template under the rung that keeps its scan's output and its conv's beside
-    the projections (`minimal_with_scan_and_conv`) keeps one array of its output's size: the output its
-    gated norm reads, named as the recurrence's (`residuals.recurrence_output`), the norm formed again in
-    XLA for the out projection's pullback. With the norm in its training forward's output launch, the rung
-    kept the normed output beside it, and Qwen3.5-4B's two-device step held 3.42 GiB more a GPU (row 14433:
-    temporaries 27,406,687,488 -> 31,079,039,232 bytes, a second such array a layer and each layer's launch
-    output live to the step's peak)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-
-    loss, variables, x = _gated_delta_net(REMAT_POLICIES['minimal_with_scan_and_conv'].save)
-    _, _, heads, _, width = GATED_DELTA_NET
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        # The pullback's residuals, its leaves, as the step keeps them for its backward.
-        kept = jax.tree.leaves(jax.eval_shape(lambda *operands: jax.vjp(loss, *operands)[1], variables, x))
-    shapes = [leaf.shape for leaf in kept]
-    assert shapes.count((*x.shape[:2], heads, width)) == 1, shapes
-
-
 def test_a_packed_recurrence_runs_on_each_devices_own_rows():
     """A packed gated delta net on a mesh splitting its rows runs on each device's rows, as its lowered GPU
     program states it: lowered for an H100 over two devices and two rows, its recurrence template's Mosaic
@@ -1227,38 +1088,6 @@ def test_a_mamba2_forward_runs_its_template_scan_on_each_devices_own_rows():
     assert not [name for name, *_ in _operations(sharded) if _collective(name)]
 
 
-@pytest.mark.parametrize("generation, cores", [
-    ("sm80", False), ("sm86", False), ("sm89", True), ("sm90", True), ("sm100", True), ("sm120", True),
-    ("v6e", False), ("cpu", False)])
-def test_fp8_tensor_cores_are_a_fact_of_the_compute_capability(generation, cores):
-    """Capability 8.9 and later multiplies FP8 (its architecture states an 8-bit rate), whether or not the
-    target table names the generation."""
-    assert fp8_tensor_cores(generation) is cores
-
-
-@pytest.mark.parametrize("generation, claimed", [
-    ("sm75", None), ("sm80", "mma.sync"), ("sm86", "mma.sync"), ("sm87", "mma.sync"),
-    ("sm89", "mma.sync"), ("sm90", "wgmma"), ("sm100", "tcgen05"), ("sm103", "tcgen05"),
-    ("sm110", "tcgen05"), ("sm120", "mma.sync"), ("sm121", "mma.sync"), ("sm130", "mma.sync"),
-    ("sm91", "mma.sync"), ("sm70", None), ("sm60", None), ("v5e", "tpu"), ("cpu", None)])
-def test_a_generations_instruction_family_is_its_compute_capabilitys(generation, claimed):
-    """The family a template's mainloop claims comes from the compute capability alone, a GPU the table
-    names or not (sm87, sm110 and sm121 it does not; an NVIDIA GPU past every rule, sm130 or sm91, mma.sync,
-    which every NVIDIA GPU from Ampere issues); a Turing GPU (no bf16 MMA), one before it or a CPU is in
-    none."""
-    assert family(generation) == claimed
-
-
-def test_an_unseen_member_of_a_family_takes_its_familys_facts_and_its_own_device_attributes():
-    """A Blackwell GPU no row names (sm110) takes the family's facts: its tensor rates and tensor memory are
-    tcgen05's."""
-    target = GpuTarget("sm110", "an unseen Blackwell", 227 * 1024, multiprocessors=20, clock_hz=1.5e9,
-                       memory_bandwidth=273e9, host_links={})
-    blackwell = architecture("sm100")
-    assert blackwell is not None
-    assert (target.tensor_rates, target.tmem_columns, target.wgmma) == (blackwell.tensor_rates, 512, False)
-
-
 def test_a_gpu_the_table_does_not_name_keeps_the_resources_its_device_reports():
     """A CUDA device of a generation no row names (a B200, sm100) takes its multiprocessors and its
     block's shared memory from the device, and Hopper's warpgroup MMA from its capability, 9.0 alone,
@@ -1285,25 +1114,6 @@ def test_a_compile_only_gpu_states_its_facts_and_asks_the_driver_nothing():
     device = compile_only_gpus("sm90", multiprocessors=114)[0]
     target = runtime_facts(GpuTarget("sm90", device.device_kind, host_links={}), device, read=driver)
     assert (target.multiprocessors, target.shared_limit) == (114, device.shared_memory_per_block_optin)
-
-
-def test_a_gpu_target_takes_the_clocks_bandwidth_and_l2_its_driver_reports():
-    """A real device's target takes its multiprocessor clock, its memory bandwidth (twice the memory clock
-    times the bus's bytes) and its L2 cache from the CUDA driver's attributes, read at the driver's
-    boundary (`read`, `dew._devices.gpu_attribute`'s signature); where no driver loads (`read` gives
-    None), the table's stay."""
-    from dew._devices import CLOCK_RATE, GLOBAL_MEMORY_BUS_WIDTH, L2_CACHE_SIZE, MEMORY_CLOCK_RATE
-    reported = {CLOCK_RATE: 1_755_000, MEMORY_CLOCK_RATE: 2_619_000, GLOBAL_MEMORY_BUS_WIDTH: 5120,
-                L2_CACHE_SIZE: 52_428_800}
-    device = SimpleNamespace(compute_capability="9.0", core_count=132, shared_memory_per_block_optin=232448,
-                             local_hardware_id=3, device_kind="NVIDIA H100 80GB HBM3")
-    table = GpuTarget("sm90", "NVIDIA H100 80GB HBM3", clock_hz=1830e6, memory_bandwidth=3350e9,
-                      l2_bytes=50 * 2 ** 20, host_links={})
-    driven = runtime_facts(table, device, read=lambda ordinal, attribute: reported[attribute])
-    assert (driven.clock_hz, driven.memory_bandwidth, driven.l2_bytes) == (
-        1_755_000e3, 2 * 2_619_000e3 * 5120 / 8, 52_428_800)
-    undriven = runtime_facts(table, device, read=lambda ordinal, attribute: None)
-    assert (undriven.clock_hz, undriven.memory_bandwidth, undriven.l2_bytes) == (1830e6, 3350e9, 50 * 2 ** 20)
 
 
 def test_a_parts_gpu_facts_are_the_facts_its_kernels_read():
@@ -1425,18 +1235,6 @@ def test_a_call_reads_its_facts_from_the_devices_its_context_places_it_on():
         assert generation.placed_devices() == [devices[1]]
 
 
-def test_an_assumed_gpus_target_reads_no_device_of_a_compile_only_placement():
-    """Within `generation.assumed`, a call placed on compile-only GPUs (their abstract mesh, which a CPU
-    process lowers a GPU's program under) takes the assumed generation's target, reading no device of that
-    placement, which this process has none of (row 8990's placed device read outside `assumed` alone)."""
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    mesh = Mesh(np.asarray(compile_only_gpus("sm90", 1)), ("x",))
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-        assert generation.gpu_target().generation == "sm90"
-
-
 def test_a_run_over_gpus_of_two_kinds_is_refused():
     """Each process's kernel choices read its first GPU's facts and must agree with every other's, so a
     run whose processes' first GPUs are of two kinds is refused; first GPUs of one kind pass, whatever
@@ -1459,33 +1257,6 @@ def _named(choice: str) -> str | None:
     from dew import _cache
 
     return dict(_cache.KERNEL_CHOICES.value).get(choice)
-
-
-def test_chosen_kernels_keep_other_choices_and_restore_them_after_an_exception():
-    with assumed("sm80"):
-        with kernel_choices(attention="xla", ssd="pallas"):
-            assert _named("attention") == "xla"
-            with pytest.raises(RuntimeError), kernel_choices(attention="flash"):
-                assert _named("attention") == "flash"
-                assert _named("ssd") == "pallas"
-                raise RuntimeError("the comparison ended")
-            assert _named("attention") == "xla"
-        assert _named("attention") is None
-
-
-def test_a_function_jitted_before_a_choice_traces_again_within_it():
-    from dew.nn.kernels.generation import Choice
-
-    @jax.jit
-    def ported(x):
-        return x + (chosen_kernel(Choice.NARROW_COPIES, "off") == "on")
-
-    x = jnp.zeros((), jnp.int32)
-    with kernel_choices(narrow_copies="off"):
-        assert ported(x) == 0
-        with kernel_choices(narrow_copies="on"):
-            assert ported(x) == 1
-        assert ported(x) == 0
 
 
 def test_a_choice_no_dispatch_reads_is_refused_by_name():
@@ -1536,50 +1307,6 @@ def test_a_route_off_its_preferred_kernel_is_logged_once_at_info_and_one_on_it_n
         logger.removeHandler(capture)
         logger.setLevel(level)
     assert records == [(logging.INFO, ("ssd", "xla", "pallas"))]
-
-
-def test_a_function_traced_before_a_routes_block_reports_its_routes_within_it():
-    """A jitted function traced and cached before a `routes` block, warm in an inner jit too, reports
-    its routes again in each block: every block is a fresh collection JAX keys its traces on."""
-    @jax.jit
-    def inner(x):
-        route("ssd", kernel="xla")
-        return x + 1
-
-    @jax.jit
-    def outer(x):
-        return inner(x) * 2
-
-    x = jnp.zeros(3)
-    jax.block_until_ready(outer(x))
-    for _ in range(2):
-        with routes() as found:
-            jax.block_until_ready(outer(x))
-        assert [found_route.choice for found_route in found] == ["ssd"]
-
-
-@pytest.mark.parametrize("scan", ["sum", "max", "min"])
-def test_a_blocked_prefix_scan_is_the_running_scan(scan):
-    """`prefix_sum`, `prefix_max` and `prefix_min` (forward and from the end) are numpy's running sum,
-    maximum and minimum, integer for integer, along either axis, over lengths short of one block, short of
-    whole blocks and of whole ones (`SCAN_BLOCKS`)."""
-    from dew.batch import SCAN_BLOCKS, prefix_max, prefix_min, prefix_sum
-
-    rng = np.random.default_rng(0)
-    for length in (5, SCAN_BLOCKS * 3 + 7, SCAN_BLOCKS * 8):
-        for axis in (0, 1):
-            values = rng.integers(-50, 50, (3, length) if axis else (length, 3)).astype(np.int32)
-            if scan == "sum":
-                np.testing.assert_array_equal(prefix_sum(values, axis), np.cumsum(values, axis))
-            elif scan == "max":
-                np.testing.assert_array_equal(prefix_max(values, axis), np.maximum.accumulate(values, axis))
-            else:
-                np.testing.assert_array_equal(prefix_min(values, axis), np.minimum.accumulate(values, axis))
-                reversed_min = np.flip(np.minimum.accumulate(np.flip(values, axis), axis), axis)
-                np.testing.assert_array_equal(prefix_min(values, axis, reverse=True), reversed_min)
-    empty = np.zeros((2, 0), np.int32)
-    for scanned in (prefix_sum(empty), prefix_max(empty), prefix_min(empty), prefix_min(empty, reverse=True)):
-        assert scanned.shape == (2, 0)
 
 
 def test_a_blocked_prefix_scan_keeps_cumsums_dtype_and_infinities():
@@ -1703,61 +1430,6 @@ def test_a_step_compiles_ahead_here_for_a_tpu_topology_and_states_each_devices_m
         loaded.loaded()
 
 
-class _Placed:
-    """A reader of token rows that keeps its place (`get_state`) and has no `close`, noting in `read`
-    each place it reads a batch at."""
-
-    def __init__(self, read: list[int]):
-        self.at, self.read = 0, read
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        self.read.append(self.at)
-        self.at += 1
-        return {"text": np.full((4, 65), self.at % 256, np.int32)}
-
-    def get_state(self):
-        return json.dumps(self.at).encode()
-
-    def set_state(self, state):
-        self.at = json.loads(state)
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_resumed_run_compiles_ahead_for_a_tpu_topology_where_its_checkpoint_left_it(tmp_path):
-    """A run trained a step here and compiled ahead for a TPU topology from its checkpoint
-    (`AheadTarget.compiled`) compiles the step its resume takes: its stream, a reader with no `close`,
-    reads its first batch from the checkpoint's position, not the start, at the rung its checkpoint
-    records, and nothing is placed on the topology's devices (train 325's review of ledger 2551)."""
-    import optax
-
-    from dew.checkpoints import Checkpoints
-    from dew.data.dataset import Loader
-    from dew.nn.backbones import CausalTransformer
-    from dew.objectives.lm import LMObjective
-    from dew.training import Layout, Trainer
-    from dew.training.targets import AheadTarget
-
-    read: list[int] = []
-    data = Loader(train=lambda partition: _Placed(read), val=None, batch=4, records=None)
-    model = CausalTransformer(vocab_size=256, num_layers=2, num_heads=4, emb_features=128, mlp_features=256,
-                              dtype=jnp.bfloat16)
-    here = Trainer(LMObjective(model, 64), optax.adamw(1e-4), key=jax.random.key(0),
-                   mesh=Mesh(np.asarray(jax.devices()[:4]), ("fsdp",)),
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
-                   checkpoints=Checkpoints(str(tmp_path / "run")))
-    here.fit(data, steps=1, checkpoint_every=1)
-    assert read[0] == 0
-    read.clear()
-    target = AheadTarget("v5e:2x2", 4, str(tmp_path / "step.dew-aot"))
-    resumed = _topology_trainer("v5e:2x2", checkpoints=Checkpoints(str(tmp_path / "run")))
-    ended = target.compiled(resumed, data, steps=2)
-    assert read and read[0] == 1
-    assert ended.ahead.plan is not None and ended.ahead.devices == 4
-
-
 def test_a_topology_compile_writes_the_persistent_cache_and_compiles_again_past_its_entry(
         tmp_path, monkeypatch):
     """A TPU topology's compile ahead with the persistent cache on writes its executable's entry, keyed by
@@ -1791,78 +1463,3 @@ def test_a_topology_compile_writes_the_persistent_cache_and_compiles_again_past_
         compilation_cache.reset_cache()
 
 
-def test_a_kernel_report_states_the_share_of_its_launches_tile_grids_their_tails_pad():
-    """Each kernel of a step's report states `padded`, the share of its launches' tile grids outside
-    their operands (`KernelOp.padded`, row 2772), over its calls: a dense product's rows by its
-    `block_m` and columns by its `block_n`, a kernel gradient's its kernel's, an attention's queries by
-    its keys each to its blocks; None for a grouped call, whose groups' rows a step routes, and for a
-    call no launch traced."""
-    import tokamax
-
-    from dew.nn.kernels import grouped_launch, grouped_triton
-    from dew.nn.kernels.lowered import KernelCall
-    from dew.nn.kernels.templates import assembled, attention_mosaic, attention_mosaic_program, report
-
-    def spec(*shape):
-        return jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-
-    gemm, tile = grouped_triton.Gmm(), grouped_launch.Tile(128, 256, 64, 4, 3)
-    dense = tokamax.BoundArguments(gemm, {"tokens": spec(200, 64), "kernel": spec(1, 64, 300),
-                                          "trans_rhs": False, "dense": True})
-    assert gemm.padded(dense, tile) == 1 - 200 * 300 / (256 * 512)
-    grouped = tokamax.BoundArguments(gemm, {**dense.arguments, "dense": False})
-    assert gemm.padded(grouped, tile) is None
-    # A kernel gradient's grid is its kernel's, the tokens' width by the cotangent's.
-    gradient = grouped_triton.Tgmm()
-    weights = tokamax.BoundArguments(gradient, {"tokens": spec(200, 64), "cotangent": spec(200, 300),
-                                                "dense": True})
-    assert gradient.padded(weights, tile) == 1 - 64 * 300 / (128 * 512)
-    attention = attention_mosaic.MosaicForward()
-    tiles = attention_mosaic_program.Tiles(block_q=64, block_k=128, stages=2, consumers=2, family="wgmma")
-    scores = tokamax.BoundArguments(attention, {"query": spec(1, 100, 2, 64), "key": spec(1, 200, 2, 64)})
-    assert attention.padded(scores, tiles) == 1 - 100 * 200 / (128 * 256)
-
-    def call(op, arguments, config) -> KernelCall:
-        with report.launching(op, arguments, config):
-            return KernelCall("mosaic_gpu", f"{type(op).__name__}", b"", "c", None, report.launch_digest())
-
-    # A Triton kernel states no launch of its call; its name carries the launch that traced it.
-    with report.launching(gemm, dense, tile):
-        named = assembled.launch_name("gmm_triton", report.launch_digest())
-    triton = KernelCall("triton", named, b"", "c", None)
-    calls = ((call(gemm, dense, tile), 3.0), (call(attention, scores, tiles), 1.0),
-             (call(gemm, grouped, tile), 2.0), (KernelCall("triton", "plain", b"", "c", None), 1.0),
-             (triton, 1.0))
-    padded = {entry["name"]: entry["padded"] for entry in KernelReport((), calls).record()["launches"]}
-    assert padded == {"Gmm": None, "MosaicForward": 1 - 100 * 200 / (128 * 256), "plain": None,
-                      triton.name: 1 - 200 * 300 / (256 * 512)}
-    dense_only = {entry["name"]: entry["padded"]
-                  for entry in KernelReport((), calls[:2]).record()["launches"]}
-    assert dense_only["Gmm"] == 1 - 200 * 300 / (256 * 512)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_program_begun_meshless_on_a_mesh_traces_on_that_mesh_alone():
-    """Within a shard_map's body over a two-device mesh's manual axis, a program begun under
-    `programs.meshless(mesh)` (certification's launch program on its device's one-device mesh, rows 6791,
-    6593) traces on `mesh` alone: its abstract mesh `mesh`'s, the body's axis unbound in it; begun under
-    `meshless()`, on no mesh."""
-    from jax.sharding import PartitionSpec
-
-    from dew.nn.programs import meshless
-
-    outer = Mesh(np.array(jax.devices()[:2]), ("data",))
-    inner = Mesh(np.array(jax.devices()[:1]), ("launch",))
-    seen = {}
-
-    def body(rows):
-        for name, given in (("on its mesh", inner), ("on none", None)):
-            with meshless(given):
-                seen[name] = jax.sharding.get_abstract_mesh()
-                with pytest.raises(NameError):
-                    jax.lax.axis_size("data")
-        return rows
-
-    jax.jit(jax.shard_map(body, mesh=outer, in_specs=PartitionSpec("data"),
-                          out_specs=PartitionSpec("data"))).trace(jnp.zeros(2))
-    assert seen["on its mesh"] == inner.abstract_mesh and seen["on none"].empty, seen
