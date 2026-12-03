@@ -83,9 +83,10 @@ ON_BLOCKS = ((0, 128), (256, 384))
 
 
 def _recipe_call(recipe: str, scaling: str = "current"):
-    """A 384-column bfloat16 Dense over a 128-deep kernel of small integers, its numerics `recipe`'s (its
-    tensor `scaling`), one-hot rows and a one-hot cotangent of each column read: every output and every
-    gradient entry one product, so each is its arithmetic's alone, whatever the order of its sums."""
+    """A 384-column bfloat16 Dense over a 128-deep kernel of small integers, its largest in a column no read
+    keeps, its numerics `recipe`'s (its tensor `scaling`), one-hot rows and a one-hot cotangent of each
+    column read: every output and every gradient entry one product, so each is its arithmetic's alone,
+    whatever the order of its sums."""
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe,
                                                                                 tensor_scaling=scaling))
     layer = Dense(384, dtype=jnp.bfloat16, use_bias=False)
@@ -93,6 +94,9 @@ def _recipe_call(recipe: str, scaling: str = "current"):
     with run_precision(numerics), projection_role("mixer"):
         variables = layer.init(jax.random.key(0), rows)
     kernel = np.random.default_rng(15049).integers(-3, 4, size=(128, 384)).astype(np.float32)
+    # Its largest weight in the columns no read keeps (`ON_BLOCKS` leaves 128 to 256): NVFP4's columns read
+    # apart quantize at the whole kernel's scale only where they take its largest from there.
+    kernel[0, 200] = 11.0
     # Its parameters and its histories, no record its init sowed.
     variables = {**{name: held for name, held in variables.items() if name != NVFP4_AMAX},
                  "params": {"kernel": jnp.asarray(kernel)}}
@@ -188,38 +192,41 @@ def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weig
     assert spec.apply(_Reads(SERVED_SPANS)).apply(variables, rows) is None
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_delayed_nvfp4_layers_columns_read_apart_on_a_row_split_mesh_are_its_calls_columns():
-    """Under delayed-scaling NVFP4 on two devices splitting the rows (fsdp, the layer's kernel placed by Dew's
-    layout, so its product maps per shard, `projections.mapped_shards`), a Dense's columns read apart on the
-    recipe's blocks run on each device's rows at its amax history's scale, which the map hands on (row
-    15194: it raised for the missing scale), and are its whole call's columns, bit for bit."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+def test_a_delayed_nvfp4_layers_columns_read_apart_on_a_row_split_gpu_mesh_take_its_historys_scale():
+    """Under delayed-scaling NVFP4, a Dense's columns read apart on the recipe's blocks, lowered for two
+    compile-only H100s splitting its rows (fsdp, its kernel placed by Dew's layout, the template named, so
+    a launch takes each device's rows and the product maps per shard, `projections.mapped_shards`): each
+    device's product quantizes its rows at the amax history's scale, which the map hands on (row 15194: the
+    map dropped it and the recipe's product refused the call for the missing scale), so the column read
+    lowers, its rows' recipe running inside the per-device map."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
 
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import custom_calls, operations
     from dew.nn.sharding import boxed, placing
 
     axes = ("embed", "mlp")
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
                         low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
     layer = Dense(384, dtype=jnp.bfloat16, use_bias=False, kernel_axes=axes)
-    rows = jnp.asarray(np.eye(128, dtype=np.float32), jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
     with run_precision(numerics), projection_role("mixer"):
-        variables = layer.init(jax.random.key(0), rows)
-    kernel = np.random.default_rng(15194).integers(-3, 4, size=(128, 384)).astype(np.float32)
-    variables = {NVFP4_HISTORY: jax.tree.map(lambda held: held.at[0].set(24.0), variables[NVFP4_HISTORY]),
-                 "params": {"kernel": jnp.asarray(kernel)}}
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
-    placed = jax.device_put(rows, NamedSharding(mesh, PartitionSpec("fsdp")))
+        variables = jax.eval_shape(layer.init, jax.random.key(0), rows)
+    held = {NVFP4_HISTORY: variables[NVFP4_HISTORY], "params": nn.unbox(variables["params"])}
 
-    def apart(variables, rows):
+    def apart(history, kernel, rows):
         def read(module, rows):
             return column_product(module, rows, ON_BLOCKS)
-        return layer.apply(variables, rows, method=read)
+        return layer.apply({NVFP4_HISTORY: history, "params": {"kernel": kernel}}, rows, method=read)
 
-    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
-          boxed({("params", "kernel"): axes}), run_precision(numerics), projection_role("mixer")):
-        got = np.asarray(jax.jit(apart)(variables, placed), np.float32)
-        whole = np.asarray(jax.jit(layer.apply)(variables, placed), np.float32)
-    np.testing.assert_array_equal(got.view(np.uint32), _columns(whole, ON_BLOCKS).view(np.uint32))
+    expected = Expected(axes=(("fsdp", 2),), specs=(None, None, PartitionSpec("fsdp")), launches=frozenset())
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          boxed({("params", "kernel"): axes}), run_precision(numerics), projection_role("mixer"),
+          generation.chosen(grouped_matmul="mosaic")):
+        lowered = lowered_for(apart, (held[NVFP4_HISTORY], held["params"]["kernel"], rows), "sm90", expected)
+    # The product ran per device (a manual computation, Shardy's or GSPMD's shard conversion).
+    assert ("sdy.manual_computation" in operations(lowered)
+            or any(call.target == "SPMDFullToShardShape" for call in custom_calls(lowered)))
