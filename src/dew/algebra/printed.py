@@ -131,7 +131,12 @@ class Binding:
             names += ","
         head = f"    {names} = " if names else "    "
         if isinstance(self.value, Call):
-            return wrapped(head + _callee(self.value.callee) + "(", _arguments(self.value), ")")
+            callee = _callee(self.value.callee) + "("
+            arguments = _arguments(self.value)
+            if len(self.targets) > 1 and len(head + callee) > WIDTH:
+                lhs = wrapped("    (", list(self.targets), ",")
+                return [*lhs, *wrapped("    ) = " + callee, arguments, ")")]
+            return wrapped(head + callee, arguments, ")")
         if self.constant and isinstance(self.value, Literal):
             assert isinstance(self.value.dtype, str)
             held = np.frombuffer(self.value.data, np.dtype(self.value.dtype)).reshape(self.value.shape)

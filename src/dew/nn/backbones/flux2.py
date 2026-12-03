@@ -198,11 +198,8 @@ class Flux2Transformer(TextStream, nn.Module):
         """Return the flow for the latents `x` at `time` under `conditioning`.
 
         `train` is part of the objective's standard call; the published
-        transformer has no dropout, so it changes nothing here. Raises
-        `ValueError` for latents that are not NHWC.
+        transformer has no dropout, so it changes nothing here.
         """
-        if x.ndim != 4:
-            raise ValueError(f"FLUX.2 takes NHWC latents, got shape {x.shape}")
         batch, rows, columns, _ = x.shape
         dense = {"use_bias": False, "dtype": self.dtype, "precision": self.precision}
         image = Dense(self.features, name="x_embedder", **dense, kernel_axes=(None, "embed"),

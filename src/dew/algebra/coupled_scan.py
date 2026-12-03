@@ -30,7 +30,7 @@ document's first token (`Scan.reset`) enters a zero pair: its decays and its cor
 pair selected to zero.
 
 The declaration names ranges for the operands its decays and `lam` read (`Scan.ranges`), which bound the
-chunk's sums (`_bounded`); a pair whose decays or `lam` no declared range bounds, whose sums pass float32's
+chunk's sums (`_bounds`); a pair whose decays or `lam` no declared range bounds, whose sums pass float32's
 range at its chunk, whose decays are a key's own, or whose readout reads otherwise than after its token is
 refused, named, as every other pair's update is (`linear_scan.coupled_parts`). Its walks do not merge, and a
 document's window or a walk's own hooks it takes none of."""
@@ -57,11 +57,11 @@ from dew.algebra.scan import (
     _exp,
     _read as _read_token,
     _replay_backward,
-    _traced,
+    _token_types,
+    _traces,
     _walked_tokens,
     subnormal_reader_scale,
     token_terms,
-    token_type,
 )
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import at_least_fp32, power2
@@ -85,16 +85,20 @@ def derive_coupled(declaration, *, saturation: program.Saturation) -> Derived:
     decomposed: collections.OrderedDict = collections.OrderedDict()
 
     def affine_of(chunk: Mapping) -> linear_scan.Coupled:
-        key = (tuple((tuple(chunk[name].shape), str(chunk[name].dtype)) for name in names), derive.context())
+        tokens = _token_types(declaration, names, chunk)
 
         def made():
-            parts = linear_scan.coupled_parts(_traced(declaration, declaration.update, names, chunk),
-                                              _traced(declaration, declaration.readout, names, chunk),
-                                              saturation)
-            _bounded(declaration, names, chunk, parts)
-            return parts
+            parts = linear_scan.coupled_parts(*_traces(declaration, names, tokens), saturation)
+            return parts, _bounds(declaration, names, tokens, parts)
 
-        return _cache.holding(decomposed, key, made, derive.FORMS_HELD)
+        parts, (decay, weight) = _cache.holding(
+            decomposed, (tokens, derive.context()), made, derive.FORMS_HELD)
+        length = next(chunk[name].shape[axes.index(declaration.walked)] for name, axes in
+                      declaration.operands.items() if declaration.walked in axes)
+        if math.log2(length) + weight + length * max(decay, 0) >= 127:
+            raise Refused(f"a pair's chunk of {length} tokens sums past float32's range under its declared "
+                          "ranges")
+        return parts
 
     def init(shapes):
         del shapes
@@ -137,7 +141,7 @@ def _token(parts: linear_scan.Coupled, token: tuple) -> tuple:
         if np.size(value) != 1:
             raise Refused("a pair's decays and its second state's weight are scalars a token, not a key's "
                           "own")
-        # A scalar as it is: reshaped, its declared interval no longer bounds its exponential (`_bounded`).
+        # Reshaping a scalar would lose its declared interval in `_bounds`.
         return value if jnp.ndim(value) == 0 else jnp.reshape(value, ())
 
     keys, values = shape
@@ -190,11 +194,8 @@ def _decayed(state, exponent, base2: bool, cut) -> tuple:
     return jnp.where(cut | faint, 0.0, decay), jnp.where(faint, split, 0.0)
 
 
-def _bounded(declaration, names: Sequence[str], chunk: Mapping, parts: linear_scan.Coupled) -> None:
-    """Refused unless the declared ranges (`Scan.ranges`, `terms.region`'s magnitudes) bound the decays and
-    `lam`, and the chunk's sums they bound stay within float32's range: each `g(s, t)` at most the chunk's
-    tokens times `lam`'s bound times the larger decay's to the chunk's length."""
-    tokens = [token_type(declaration, chunk, name) for name in names]
+def _bounds(declaration, names: Sequence[str], tokens, parts: linear_scan.Coupled) -> tuple[int, int]:
+    """Upper binary exponents of the larger decay and the momentum weight, independent of length."""
 
     def bounded(*xs):
         # The language's exponentials, whose bound an exponent's declared interval states (`terms.region`).
@@ -219,12 +220,7 @@ def _bounded(declaration, names: Sequence[str], chunk: Mapping, parts: linear_sc
     if any(magnitude is None for magnitude in magnitudes):
         raise Refused("a pair's decays and its second state's weight need declared ranges (`Scan.ranges`) "
                       "that bound them")
-    length = next(iter(chunk[name].shape[declaration.operands[name].index(declaration.walked)]
-                       for name in names if declaration.walked in declaration.operands[name]))
-    decay, lam = max(magnitudes[:2]), magnitudes[2]
-    if math.log2(length) + lam + length * max(decay, 0) >= 127:
-        raise Refused(f"a pair's chunk of {length} tokens sums past float32's range under its declared "
-                      "ranges")
+    return max(magnitudes[:2]), magnitudes[2]
 
 
 def _finite(declared: float | tuple[float, float]) -> float | tuple[float, float]:
@@ -242,7 +238,7 @@ term it weighs (a float32's or a float64's, at most `2^1024`) lands at zero bene
 
 SUMS_REACH = -FLOOR + 1
 """The bound a decayed sum's exponent is held within (`scaled.Scaled.reach`): `FLOOR` below, the declared
-ranges' bound on the sums above (`_bounded`, under float32's range)."""
+ranges' bound on the sums above (`_bounds`, under float32's range)."""
 
 
 def _exponential(exponent, base2: bool, cut) -> scaled.Scaled:
