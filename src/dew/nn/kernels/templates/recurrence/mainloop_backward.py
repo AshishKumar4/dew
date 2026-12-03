@@ -21,7 +21,7 @@ from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, product, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
-from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, prepared
+from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, prepared
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
@@ -69,7 +69,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     turn_load_scale,
 )
 from dew.nn.kernels.templates.resources import largest_live_set
-from dew.nn.precision import compensated_sum
+from dew.nn.precision import compensated_sum, compensated_total, two_sum
 
 
 def fast_backward_form(delta: bool, rounded: bool, dtype, *, per_key: bool = False,
@@ -102,7 +102,7 @@ class Kept(NamedTuple):
     for them: what check 2's witness holds each launch to (tests/recurrence_witness.py). Without the delta
     rule the system's, values' and keys' launches take none (their fields None)."""
 
-    run: object
+    run: _Run
     """The prepared call (`chunk_forward.prepared`): its laid operands, decay prefix, inverse, corrected
     values and stored memories, which the launches read."""
     local: jax.Array | None
@@ -140,8 +140,61 @@ class Kept(NamedTuple):
 
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
-    """The fast backward's gradients (`kept_backward`'s first)."""
-    return kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)[0]
+    """The fast backward's gradients (`kept_backward`'s first). Where its scores' gradient compensates its
+    value products (`_compensates`), each batch row whose stored scores' gradient escaped fp32's range (not
+    finite, or a bf16 part's largest: a score past the range its parts clip, `product.formed`) or any of whose
+    gradients is not finite at the `narrowest` operand dtype the rule's cotangents return to
+    (`template.mosaic_rule`) takes the backward with the one accumulator's value sum
+    (`Call.compensated_values`) instead, run behind a branch an ordinary call does not take; a gradient
+    without a batch row (a decay or skip a head's, summed over rows) takes it where any row does and its own
+    is valid. A more accurate score near a dtype's largest can read past its overflow midpoint where the one
+    accumulator's, as float64's rounded, stayed below (row 15301's reviews)."""
+    narrowest = options.pop("narrowest", None)
+    out, kept_ = kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)
+    # A decay a key dimension's backward (`key_backward.KeyKept`) takes no compensated value products.
+    if not isinstance(kept_, Kept):
+        return out
+    run = kept_.run
+    if not _compensates(run.call):
+        return out
+    batch, returned = q.shape[0], jnp.dtype(narrowest or jnp.float32)
+
+    def valid(x):
+        return jnp.isfinite(x.astype(returned)) if jnp.dtype(x.dtype).itemsize >= returned.itemsize \
+            else jnp.isfinite(x)
+
+    def rowed(x) -> bool:
+        return jnp.issubdtype(x.dtype, jnp.floating) and x.ndim >= 3 and x.shape[0] == batch
+
+    rows = jnp.zeros((batch,), bool)
+    for x in jax.tree.leaves(out):
+        if rowed(x):
+            rows = rows | jnp.any(~valid(x), axis=tuple(range(1, x.ndim)))
+    if kept_.ds is not None:
+        stored = kept_.ds.astype(jnp.float32).reshape(-1, run.call.rows, kept_.ds.shape[-1])
+        escaped = jnp.any(~(jnp.abs(stored) < float(jnp.finfo(jnp.bfloat16).max)), axis=(0, 2))
+        rows = rows | jnp.any(run.unlaid(escaped), axis=1)
+    taken = jnp.any(rows)
+
+    def again():
+        return kept_backward(q, k, v, g, beta, h0, do, dfinal, compensated_values=False, **options)[0]
+
+    retried = jax.lax.cond(taken, again, lambda: out)
+
+    def merged(x, again):
+        if not jnp.issubdtype(x.dtype, jnp.floating):
+            return x
+        if rowed(x):
+            return jnp.where(rows.reshape(-1, *(1,) * (x.ndim - 1)), again, x)
+        return jnp.where(taken & valid(again), again, x)
+
+    return jax.tree.map(merged, out, retried)
+
+
+def _compensates(call) -> bool:
+    """Whether the scores' gradient compensates its value products across the value blocks: operands in
+    fp32's parts (`_compensated_values`), as the call asks (`Call.compensated_values`)."""
+    return call.compensated_values and max(call.given.parts, call.held.parts) > 2
 
 
 def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None, firsts=None,
@@ -151,8 +204,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                   rounded: bool = False, apart: int = 0, values_gated: bool = False,
                   unit_pairs: bool = False, decay_bound: float | None = None, ranged: bool = False,
                   skip=None, forked: ForkedTable | None = None,
-                  reads=None, decayed: bool = True, unit_write: bool = False
-                  ) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
+                  reads=None, decayed: bool = True, unit_write: bool = False,
+                  compensated_values: bool = True) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
     """The fast backward of the gated delta rule, a decay a head (`forward`'s, `g` `[B, T, HV]`), in a 16-bit
     call, or of a call without it whose form it takes (`fast_backward_form`): `(dq, dk, dv, dg, dbeta, dh0,
     dskip, dentries, dreads)` for `do`, `dfinal`, fla's DAG through the algebra's backward tile functions
@@ -177,7 +230,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                    firsts=firsts, rounded=rounded, apart=apart, values_gated=values_gated,
                    unit_pairs=unit_pairs, decay_bound=decay_bound, ranged=ranged, forked=forked,
                    skipped=skip is not None, reads=reads, unit_write=unit_write)
-    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write))
+    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write,
+                                                            compensated_values=compensated_values))
     call = run.call
     rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
     laid_do = call.given.split(run.laid(zero_padded(do.astype(run.dtype), 3, columns)).reshape(rows, -1))
@@ -728,6 +782,38 @@ def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> alg
         return issuer
     issuer.buffers["coarse_reads"] = (second,)
     return functools.partial(_coarse_read_issue, issuer, scale=scale)
+
+
+def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
+    """The sum of `blocks`' products `lhs @ rhs` (`algebra.scores_gradient`'s `ds`, operands in bf16 parts)
+    compensated across the blocks: each block's smaller parts' products in an accumulator of their own, then
+    its leading parts' product in another, each such partial halved and added as it is read to a running total
+    with its rounding carried (TwoSum, as `templates.attention`'s compensated blocks), the total and its carry
+    rounded once and doubled (`precision.compensated_total`). A cancellation among the blocks' products leaves
+    no residual the compensated sum's precision does not (rows 15301, 15314); halved, neither the running
+    total nor TwoSum's difference passes fp32's range before a later partial brings it back (review of
+    1e59bb2bf: a finite score near fp32's largest read NaN or inf in fp32's own frame). Within one product the
+    tensor core's own order and truncation stand (row 15315)."""
+    def part(operand: Parts, index: int) -> Parts:
+        return Parts((operand.refs[index],), operand.dtype if len(operand.refs) == 1 else jnp.bfloat16)
+
+    terms = product.terms(len(blocks[0][0].refs), len(blocks[0][1].refs))
+    (lead_left, lead_right), smaller = terms[-1], terms[:-1]
+
+    def partials():
+        for lhs, rhs in blocks:
+            if smaller:
+                yield issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller])
+            yield issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))])
+
+    half = jnp.float32(0.5)
+    read = partials()
+    first = next(read)
+    total, carried = first * half, None
+    for partial in read:
+        total, dropped = two_sum(total, partial * half)
+        carried = dropped if carried is None else carried + dropped
+    return first if carried is None else compensated_total((total, carried), total) * 2
 
 
 def _reverse_products(call: Call, bv: int) -> list:
@@ -1699,6 +1785,9 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
                 grads.store(ds_ref, ds, first + r * pair, pair, h * chunk + c * pair, pair, family=family,
                             smem=landing["square"])
 
+            issuer = Issuer(call)
+            # A call's value products in fp32's parts compensated across the value blocks (rows 15301, 15314).
+            value_issue = functools.partial(_compensated_values, issuer) if _compensates(call) else None
             before: list = [None] * blocks
             for c in range(blocks):
                 span = pl.ds(first + c * pair, pair)
@@ -1712,9 +1801,10 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
                         functools.partial(tile, "keys", given, c), width // call.block,
                         functools.partial(tile, "values", held, c, width=call.value_block),
                         functools.partial(tile, "out", given, r, width=call.value_block), value_blocks, gate,
-                        low, scale, grads.dtype, Issuer(call).summed, laid=columns_of(c),
+                        low, scale, grads.dtype, issuer.summed, laid=columns_of(c),
                         column_scale=family.columns_of(beta_ref.at[h, span]) if call.gated_keys else None,
-                        apart=call.apart, behind=(r - c) * pair, paired=call.decayed)
+                        value_issue=value_issue, apart=call.apart, behind=(r - c) * pair,
+                        paired=call.decayed)
                     if summing is not None and pairs is not None:
                         # Its rows' terms carried to the next column block taken before the pairs' sum, so
                         # the pairs are gone with it; the pairs' sum before the scores' gradient's store, so

@@ -21,7 +21,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from model_support import TINY_DECODER, stacked
-from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, widened
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, dew_programs, widened
 from token_support import token_rows
 
 from dew.batch import FROZEN, freeze, merge
@@ -241,12 +241,13 @@ def stepped(model, optimizer, mesh: MeshSpec, devices: int, initial, *, variable
     `mesh`, its pipelined runs stage-local or whole on every stage (`stage_local`), its step compiled
     once for every draw, returning the variables, optimizer state and EMA as a checkpoint holds them,
     every layer its own (`StageLocal.saved`). `exact` runs in float64 from the state widened, under the
-    caller's float64. With `per_step`, each step's loss (`losses`) and the optimizer state each step leaves
-    (`moments`: an Adam step's first moment holds its gradient), so a run is held step by step, not by its
-    end alone."""
+    caller's float64, as given; else an arm of Dew's own programs (`dew_programs`), which the gate compiles
+    beside another under the same CPU compiler options. With `per_step`, each step's
+    loss (`losses`) and the optimizer state each step leaves (`moments`: an Adam step's first moment holds
+    its gradient), so a run is held step by step, not by its end alone."""
     built = []
 
-    @as_given
+    @(as_given if exact else dew_programs)
     def run(tokens, seed):
         if not built:
             held = model.clone(dtype=jnp.float64) if exact else model
@@ -1087,13 +1088,16 @@ def test_a_frozen_base_read_where_it_lies_holds_no_more_than_the_layers_unscanne
 
 @pytest.mark.mesh(devices=1)
 def test_a_frozen_base_under_a_saving_rung_holds_no_more_than_naming_none():
-    """A LoRA run over a frozen base read where it lies, its eight layers scanned on one stage, holds no more
+    """A LoRA run over a frozen base read where it lies, its 24 layers scanned on one stage, holds no more
     temporaries for its step under the saving rung `minimal` than naming none: its blocks' own remat drops
-    the CSE barriers a scanned body's separate loops make needless (`decoder_block.scanned_remat`), where it
-    held one more of every value it saved (row 4751: 12.97 MB against 12.58 MB here)."""
+    the CSE barriers a scanned body's separate loops make needless (`decoder_block.scanned_remat`), where its
+    backward's body held one more of every value it saved (row 4751; 0.23 MB more than naming none here).
+    The rung spares a layer's stacks each layer and recomputes the values it drops once an iteration, so it
+    saves only past a depth: on XLA:CPU's own dot the recomputed attention scores' float32 temporaries
+    outweigh eight layers' stacks, and 24 layers' spare 0.18 MB (train 1533)."""
     held = {}
     for remat in (None, "minimal"):
-        model = decoder(dtype="bfloat16", num_layers=8, emb_features=256, mlp_features=1024, num_heads=4,
+        model = decoder(dtype="bfloat16", num_layers=24, emb_features=256, mlp_features=1024, num_heads=4,
                         num_kv_heads=4, remat=remat)
         base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
         adapter = LoRA(rank=4, modules=("q_proj", "v_proj")).apply(model, base, key=1)
@@ -1406,4 +1410,64 @@ def test_a_staged_runs_state_handed_to_a_run_keeping_every_layer_whole_frees_its
     restarted = whole.fit(stream(), steps=2, log_every=1, state=trained)
     assert int(restarted.step) == 2
     assert all(leaf.is_deleted() for leaf in jax.tree.leaves(trained.variables["params"]))
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_scanned_saves_rows_leave_the_devices_while_its_write_is_pending(tmp_path, monkeypatch):
+    """A one-stage scanned run's state after a step, saved as its fit saves it (its runs cut into their
+    stored layers' rows on the devices, `StageLocal.saved`), its write held from landing: while it is held,
+    none of the arrays the save made remains on the devices once the save has returned; the next step,
+    taken while the write is pending and donating the saved state, updates as a run that saved nothing
+    does; and, the write landed, the step reads back as the state was (row 12132: Orbax 0.12.7's write held
+    every array it was handed until it landed, the rows a device copy of the stacked weights and moments
+    beside them, 14.3 GB of a 4B run's GPU at the step after a save)."""
+    import asyncio
+    import threading
+
+    from orbax.checkpoint._src.serialization import jax_array_handlers as handlers
+
+    run = trainer(decoder(), ADAM, MeshSpec(), 1, checkpoints=Checkpoints(str(tmp_path / "run")))
+    run.validate(steps=3)
+    placed, _, _ = run.place()
+    batch = shard_batch(run.device_mesh, token_rows(VOCAB, BATCH, SEQ + 1))
+    step = run.compile(placed, batch)
+    state, *_ = step(placed, batch)
+    expected, *_ = step(jax.tree.map(jnp.copy, state), batch)
+    written = jax.device_get(run.stored(state))
+    reached, landing = threading.Event(), threading.Event()
+    write = handlers._async_serialize_replica_slices
+
+    async def held(*arguments, **keywords):
+        reached.set()
+        await asyncio.to_thread(landing.wait)
+        return await write(*arguments, **keywords)
+
+    def on_devices() -> dict[int, jax.Array]:
+        return {id(array): array for array in jax.live_arrays()
+                if array.sharding.memory_kind != "pinned_host"}
+
+    monkeypatch.setattr(handlers, "_async_serialize_replica_slices", held)
+    before = set(on_devices())
+    try:
+        laid = _Laid(held_apart=run._staging.apart, staging=run._staging)
+        run.checkpoints.save(1, state, None, _laid=laid)
+        assert reached.wait(timeout=120) and not landing.is_set()
+        made = sum(array.nbytes for key, array in on_devices().items() if key not in before)
+        state, *_ = step(state, batch)
+    finally:
+        landing.set()
+    run.checkpoints.wait()
+    assert made == 0, made
+    def hosted(leaf) -> np.ndarray:
+        # A typed key by its words.
+        return np.asarray(jax.random.key_data(leaf) if jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key)
+                          else leaf)
+
+    for mine, theirs in zip(jax.tree.leaves(state), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(hosted(mine), hosted(theirs))
+    read, _ = run.checkpoints.restore(None, 1)
+    for name in ("variables", "opt_state"):
+        leaves = zip(jax.tree.leaves(read[name]), jax.tree.leaves(getattr(written, name)), strict=True)
+        for mine, theirs in leaves:
+            np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 

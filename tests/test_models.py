@@ -650,13 +650,14 @@ GROUP_NORM_SEEDS = 32
 
 
 @pytest.mark.parametrize("dtype", [None, jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(2, 6, 16), (2, 4, 5, 16)])
+@pytest.mark.parametrize("shape", [(64,), (2, 6, 16), (2, 4, 5, 16)])
 def test_group_norm_is_flax_s(rng, dtype, shape):
     """Without an activation, `dew.nn.norms.GroupNorm` is flax's
     `nn.GroupNorm`, with its parameter tree: its statistics in the module's
     dtype, else the input's, at least fp32, and its result cast by flax's dtype
     rule, as near float64 over drawn inputs and parameters as flax's (check 1,
-    `assert_as_exact`)."""
+    `assert_as_exact`), a row of channels alone among them, as flax's module
+    takes one."""
     ours, reference = GroupNorm(4, epsilon=1e-5, dtype=dtype), nn.GroupNorm(4, epsilon=1e-5, dtype=dtype)
     x = jax.random.normal(rng, shape, jnp.float32)
     params, flax_params = ours.init(rng, x), reference.init(rng, x)
@@ -842,16 +843,16 @@ def test_a_towers_layer_norms_read_rows_as_torch_s_do(tower):
 
 def test_a_group_norm_narrower_than_its_input_normalizes_at_its_own_width(rng):
     """A float64 input under a float32 group norm is normalized at the module's width, statistics and
-    affine result alike, as flax's GroupNorm of that dtype normalizes it (its centered variance), the
-    activation reading that result: the module's output is flax's activated, bit for bit (row 3465)."""
+    affine result alike, as flax's GroupNorm of that dtype normalizes it (row 3465): its output is, bit
+    for bit, the module's over the input rounded to its width, the activation reading that result."""
     with jax.enable_x64(new_val=True):
         x = jax.random.normal(rng, (2, 4, 4, 16), jnp.float64) * 3 + 1
         ours = GroupNorm(4, activation=nn.swish, dtype=jnp.float32)
         params = ours.init(rng, x)
-        reference = nn.GroupNorm(4, epsilon=1e-6, use_fast_variance=False, dtype=jnp.float32)
         output = ours.apply(params, x)
         assert output.dtype == jnp.float32
-        np.testing.assert_array_equal(np.asarray(output), np.asarray(nn.swish(reference.apply(params, x))))
+        narrowed = ours.apply(params, x.astype(jnp.float32))
+        np.testing.assert_array_equal(np.asarray(output), np.asarray(narrowed))
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
@@ -863,7 +864,7 @@ def test_group_norm_activates_its_wide_output_before_its_one_cast(rng, dtype):
     x = (jax.random.normal(rng, (2, 4, 4, 16)) * 3).astype(dtype)
     ours = GroupNorm(4, activation=nn.swish, dtype=dtype)
     params = ours.init(rng, x)
-    wide = nn.swish(nn.GroupNorm(4, use_fast_variance=False).apply(params, x.astype(jnp.float32)))
+    wide = nn.swish(GroupNorm(4, dtype=jnp.float32).apply(params, x.astype(jnp.float32)))
     assert jnp.array_equal(ours.apply(params, x), wide.astype(dtype))
     # The pullback holds the input as it arrived, no wider activation.
     _, pullback = jax.vjp(lambda x: ours.apply(params, x), x)

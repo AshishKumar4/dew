@@ -31,7 +31,7 @@ WARPGROUP_WARPS = 4
 
 def _pages_hold(page: int, tile: int, family: mosaic.Family) -> bool:
     """Whether a paged call's key tiles of `tile` keys lie in its pages of `page`: whole tiles a page, each
-    read where it lies (`attention_mosaic_forward._paged_views`), or whole pages a tile, any page, its rows
+    read where it lies (`attention_mosaic_launch._paged_views`), or whole pages a tile, any page, its rows
     gathered through the table where `family` gathers rows (`attention_mosaic_forward.paged_reads`)."""
     return page % tile == 0 or (tile % page == 0 and family.gathers_rows)
 

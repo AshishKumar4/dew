@@ -304,7 +304,8 @@ class Tiles:
     where None, `relaunch`), its launches' value columns (`relaunch_columns`, all where None), on a family
     and query block it names (`relaunch_family`, `relaunch_q`: where its program takes no masked rewalk in
     place, `Issuer.rewalks`); `natural_form` marks the natural form's tiles (`MosaicForward.registers`), and
-    `columns` the value columns a launch at them walks."""
+    `columns` the value columns a launch at them walks; `persistent`, a program a multiprocessor walking its
+    query tiles in turn (`attention_mosaic_launch._persisted`)."""
 
     block_q: int
     block_k: int
@@ -331,6 +332,7 @@ class Tiles:
     """Its logits issued a step ahead (`logits_ahead`): where they can by default, never where False."""
     turns: bool | None = None
     """Its consumers' turns (`Family.turn`): where it issues none ahead by default, else as pinned."""
+    persistent: bool | None = None
 
     def __post_init__(self):
         if self.stages < 2:
@@ -359,7 +361,7 @@ class Tiles:
             self.main_walk(), block_q=self.relaunch_q or self.block_q, natural_form=True, mode=None,
             consumers=self.relaunch_consumers or self.consumers, family=self.relaunch_family or self.family,
             block_k=self.relaunch_k or self.block_k, columns=self.relaunch_columns, ahead=None, turns=None,
-            shared=(self.query_multiple, self.key_multiple))
+            persistent=None, shared=(self.query_multiple, self.key_multiple))
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -1631,7 +1633,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
     """Whether its walk defers each step's weighted values to the next step (`attention_mosaic_deferred`)."""
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
-    its kernel is (`attention_mosaic_forward._launched`), which its epilogue reads."""
+    its kernel is (`attention_mosaic_launch._launched`), which its epilogue reads."""
+    place: tuple | None = None  # a persistent launch's tile's batch row, head and query tile
 
     @property
     def ahead(self) -> bool:
@@ -1671,8 +1674,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
         index's complement (`count - 1 - index`, the same tile), which ptxas forms again where it is used:
         subtracted, a B200's forward at width 256 held it and spilled 8 bytes, complemented none (row
         5466)."""
-        if count == 1:
-            return jnp.int32(0)
+        if self.place is not None or count == 1:
+            return self.place[2] if self.place is not None else jnp.int32(0)
         index = self.family.program_index("q_tiles", fresh=fresh)
         if self.splits > 1:
             index = lax.div(index, self.splits)
