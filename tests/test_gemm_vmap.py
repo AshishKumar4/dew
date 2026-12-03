@@ -328,7 +328,8 @@ def test_a_folded_vmap_calls_its_hook_at_each_calls_own_rows(site):
         mapped = jax.vmap(hooked)(x, side)
         each = jnp.stack([hooked(x[i], side[i]) for i in range(3)])
     np.testing.assert_array_equal(np.asarray(mapped), np.asarray(each))
-    grads = jax.vjp(jax.vmap(hooked), x, side)[1](jnp.ones((3, 64, 64), jnp.float32))
-    each_grads = [jax.vjp(hooked, x[i], side[i])[1](jnp.ones((64, 64), jnp.float32)) for i in range(3)]
+    with generation.assumed("sm90"):
+        grads = jax.vjp(jax.vmap(hooked), x, side)[1](jnp.ones((3, 64, 64), jnp.float32))
+        each_grads = [jax.vjp(hooked, x[i], side[i])[1](jnp.ones((64, 64), jnp.float32)) for i in range(3)]
     for got, want in zip(grads, zip(*each_grads, strict=True), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.stack([np.asarray(g) for g in want]))
