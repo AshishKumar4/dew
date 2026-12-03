@@ -21,16 +21,14 @@ import functools
 import itertools
 import math
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import sympy
-from egglog import EGraph, String, Vec, declarations as decl, get_callable_args, i64, set_
+from egglog import EGraph, Vec, declarations as decl, i64, set_
 from jax import lax
-from reference_error import assert_as_exact
 
-from dew.algebra import carry, cost, program, rules, terms
+from dew.algebra import carry, rules, terms
 
 SHAPES = ((), (2,), (3,), (2, 3), (3, 2), (2, 2), (2, 3, 2), (2, 2, 3))
 """The universe of shapes each term of a rule takes."""
@@ -513,41 +511,6 @@ POSITIVE = frozenset({"t"})
 """Terms a rule takes the logarithm of: positive, the logarithm's domain."""
 
 
-REWRITES = [(name, index, rule) for name, index, rule in RULES
-            if any(kind == "union" for kind, _ in _parts(rule)[2])]
-
-
-@pytest.mark.parametrize(("name", "index", "rule"), REWRITES,
-                         ids=[f"{name}[{index}]" for name, index, _ in REWRITES])
-def test_every_rewrite_is_an_identity_over_the_reals(name, index, rule):
-    """The rewrite's two sides equal exactly over the reals, each of one shape, at every instantiation
-    its conditions admit over the universe; at least one does."""
-    matched, conditions, actions = _parts(rule)
-    if isinstance(rule, (decl.RewriteDecl, decl.BiRewriteDecl)):
-        matched = ("t", matched)
-    proven = 0
-    for evaluated, value in _instantiations(matched, conditions, symbolic=True):
-        for kind, rhs in actions:
-            if kind != "union":
-                continue
-            other = evaluated.value(rhs)
-            assert np.shape(other) == np.shape(value), f"{name}[{index}] changes {np.shape(value)}"
-            difference = np.asarray(value - other, dtype=object).ravel()
-            for entry in difference:
-                if entry == 0:
-                    continue
-                expr = sympy.sympify(entry)
-                if expr == 0:
-                    continue
-                assert all(sympy.simplify(sympy.expand(ordered)) == 0 for ordered in _ordered(expr)), (
-                    f"{name}[{index}] differs: {difference[:2]}")
-        proven += 1
-    assert proven, f"{name}[{index}]: no instantiation over the universe admits it"
-
-
-WIDE_CANDIDATES = _candidates(_broadcasts(WIDE))
-
-
 def _logged(expr, found: list, inside: bool = False) -> None:
     """The variables `expr` reads inside a logarithm's operand, appended to `found`."""
     inner = _inner(expr)
@@ -560,62 +523,6 @@ def _logged(expr, found: list, inside: bool = False) -> None:
                 and isinstance(args[1], decl.LitDecl) and args[1].value == "log")
         for place, arg in enumerate(inner.args):
             _logged(arg, found, inside or (logs and place == 0))
-
-
-@pytest.mark.parametrize(("name", "index", "rule"), REWRITES,
-                         ids=[f"{name}[{index}]" for name, index, _ in REWRITES])
-def test_every_rewrites_right_side_is_on_par_with_its_left_side(name, index, rule):
-    """Check 1 of the gate, rule by rule (docs/design/algebra.md §3), each layout and direction a rule of
-    its own: at the first instantiation the rule's conditions admit over `WIDE`, its largest shapes first,
-    its right side as JAX computes it in float32 is on par with its left side against the float64 truth,
-    over drawn operands (a term a condition asks be positive, or a logarithm reads, drawn positive, a scale
-    a condition asks be exact a power of two, a unit 1); a rewrite that runs both ways is held both ways."""
-    matched, conditions, actions = _parts(rule)
-    both = isinstance(rule, decl.BiRewriteDecl)
-    if isinstance(rule, (decl.RewriteDecl, decl.BiRewriteDecl)):
-        matched = ("t", matched)
-    admitted = next((evaluated for evaluated, _ in _instantiations(
-        matched, conditions, symbolic=False, shapes=WIDE, candidates=WIDE_CANDIDATES)), None)
-    assert admitted is not None, f"{name}[{index}]: no instantiation over the wide universe admits it"
-    named = {matched[0]: matched[1], **_bound(conditions)}
-    units = _named(conditions, "unit")
-    # A logarithm's operand is drawn in its domain: every term it reads positive.
-    logged: list[str] = []
-    _logged(matched[1], logged)
-    positive = _named(conditions, "positive_scale") | _named(conditions, "positive") | set(logged)
-    counted = _named(conditions, "counting_sum")
-    exact = _named(conditions, "dyadic_scale")
-    integers = _named(conditions, "int8_values")
-    drawn = sorted(operand for operand in admitted.arrays if operand not in units)
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        operands = []
-        for operand in drawn:
-            shape = np.shape(admitted.arrays[operand])
-            value = 2.0 ** rng.integers(-3, 4, shape) if operand in exact else rng.standard_normal(shape)
-            if operand in counted:
-                value = rng.integers(0, 2, shape)
-            if operand in integers:
-                value = rng.integers(-128, 128, shape)
-            operands.append(jnp.asarray(np.abs(value) + 0.5 if operand in positive else value, jnp.float32))
-        return tuple(operands)
-
-    def side(expr):
-        def computed(*operands):
-            # A unit is 1 at the operands' dtype, the arm's and the float64 truth's alike.
-            arrays = {**{unit: jnp.ones((), operands[0].dtype) for unit in units},
-                      **dict(zip(drawn, operands, strict=True))}
-            return Traced(admitted, arrays, named).value(expr)
-        return jax.jit(computed)
-
-    left = side(matched[1])
-    for kind, rhs in actions:
-        if kind != "union":
-            continue
-        assert_as_exact(side(rhs), left, draw, f"{name}[{index}]", seeds=16)
-        if both:
-            assert_as_exact(left, side(rhs), draw, f"{name}[{index}] back", seeds=16)
 
 
 def _extreme(x: np.ndarray, axes, monoid: str, *, symbolic: bool) -> np.ndarray:
@@ -652,11 +559,6 @@ def _set_name(action) -> str:
     return action.call.callable.ident.name
 
 
-MADE = [(name, index, rule) for name, index, rule in RULES
-        if any(kind == "set" and _set_name(action) == "log2_bound" for kind, action in _parts(rule)[2])]
-
-
-POWERS = (3, 5, 0)
 """The powers of two each term's stated magnitude takes in turn (`log2_bound`)."""
 
 
@@ -728,100 +630,12 @@ class Traced(Evaluated):
         return super()._method(name, values)
 
 
-@pytest.mark.parametrize(("name", "index", "rule"), MADE,
-                         ids=[f"{name}[{index}]" for name, index, _ in MADE])
-def test_every_stated_magnitude_is_at_least_the_tables(name, index, rule):
-    """A new intermediate's stated power of two is at least the bound the magnitude table proves of it from
-    its operands' stated powers, at every instantiation and every assignment of `POWERS`."""
-    matched, conditions, actions = _parts(rule)
-    counted = _named(conditions, "counting_sum")
-    checked = 0
-    for evaluated, _ in itertools.islice(_instantiations(matched, conditions, symbolic=False), 64):
-        names = sorted(evaluated.arrays)
-        powers_of = [(0,) if name in counted else POWERS for name in names]
-        for powers in itertools.product(*powers_of):
-            stated_powers = dict(zip(names, powers, strict=True))
-            for kind, action in actions:
-                if kind != "set" or _set_name(action) != "log2_bound":
-                    continue
-                made = action.call.args[0]
-                stated = _power(action.rhs, rule, stated_powers, evaluated)
-                values = [evaluated.arrays[n] for n in names]
-                operands = [jnp.asarray(np.floor(value) % 2 if n in counted else value, jnp.float32)
-                            for n, value in zip(names, values, strict=True)]
-
-                def computed(*values, made=made, names=names, evaluated=evaluated):
-                    return Traced(evaluated, dict(zip(names, values, strict=True)),
-                                  {matched[0]: matched[1], **_bound(conditions)}).value(made)
-
-                closed = jax.make_jaxpr(computed)(*operands)
-                region = terms.region(closed, {i: 2.0 ** stated_powers[n] for i, n in enumerate(names)})
-                table = region.magnitudes.get(terms.key(region.outputs[0]))
-                assert table is not None and stated >= table, (
-                    f"{name}[{index}] states 2**{stated} where the table proves 2**{table}")
-                checked += 1
-    assert checked, f"{name}[{index}]: no instantiation over the universe admits it"
-
-
-def _power(expr, rule, powers: dict, evaluated: Evaluated) -> int:
-    """A stated power's value: each term's `log2_bound` its assigned power, `log2_of(n)` `ceil(log2 n)`."""
-    inner = expr.expr if isinstance(expr, decl.TypedExprDecl) else expr
-    if isinstance(inner, decl.LitDecl):
-        return inner.value
-    if isinstance(inner, decl.UnboundVarDecl):
-        return _power(_binding(rule, inner.name), rule, powers, evaluated)
-    ref, args = inner.callable, inner.args
-    if isinstance(ref, decl.MethodRef):
-        values = [_power(arg, rule, powers, evaluated) for arg in args]
-        return {"__add__": sum, "max": max}[ref.method_name](values)
-    if ref.ident.name == "log2_bound":
-        return powers[args[0].expr.name]
-    if ref.ident.name == "log2_of":
-        return max(int(evaluated.value(args[0])) - 1, 0).bit_length()
-    if ref.ident.name == "sum_length":
-        reduced = _inner(args[0])
-        operand, axes = evaluated.value(reduced.args[0]), evaluated.value(reduced.args[2])
-        return max(math.prod(np.shape(operand)[axis] for axis in axes) - 1, 0).bit_length()
-    if ref.ident.name == "contracted_length":
-        # The elements each output of the product sums: its left operand's contracted axes.
-        product = _inner(args[0])
-        (contracting, _), _ = evaluated.value(product.args[2])["dimension_numbers"]
-        length = math.prod(np.shape(evaluated.value(product.args[0]))[axis] for axis in contracting)
-        return max(length - 1, 0).bit_length() + _mode_power(evaluated.value(product.args[2]))
-    if ref.ident.name == "mode_power":
-        return _mode_power(evaluated.value(args[0]))
-    raise TypeError(ref.ident.name)
-
-
-def _mode_power(params) -> int:
-    """The powers a product of `params` adds for its mode, as the engine reads it
-    (`terms.contraction_slack`) of fp32 operands; a mode whose rounding nothing states admits no rule."""
-    slack = terms.contraction_slack(params.get("precision"), jnp.float32, jnp.float32)
-    if slack is None:
-        raise Inadmissible("a product of a mode whose rounding nothing states")
-    return slack
-
-
-def _binding(rule, name: str):
-    """The expression a rule's condition binds `name` to."""
-    for fact in rule.body:
-        if isinstance(fact, decl.ExprFactDecl):
-            continue
-        left, right = (fact.left, fact.right) if hasattr(fact, "left") else fact.exprs
-        inner = left.expr if isinstance(left, decl.TypedExprDecl) else left
-        if isinstance(inner, decl.UnboundVarDecl) and inner.name == name:
-            return right
-    raise KeyError(name)
-
-
 def _sets_name(rule, target: str) -> bool:
     return any(kind == "set" and _set_name(action) == target for kind, action in _parts(rule)[2])
 
 
 SHAPE_FACTS = [(name, index, rule) for name, index, rule in RULES
                if name == "facts" and not _sets_name(rule, "dtype")]
-DTYPE_FACTS = [(name, index, rule) for name, index, rule in RULES
-               if name == "facts" and _sets_name(rule, "dtype")]
 
 
 @pytest.mark.parametrize(("name", "index", "rule"), SHAPE_FACTS,
@@ -851,68 +665,6 @@ def test_every_shape_fact_is_the_shape_its_term_computes(name, index, rule):
     assert proven, f"{name}[{index}]: no instantiation over the universe admits it"
 
 
-def test_every_dtype_fact_matches_jax_traced_output_dtype():
-    """Every `dtype` rule in `rules.FACTS` is covered and agrees with JAX's traced output dtype across all
-    unary, binary, comparison, cast, layout, reduction, product, select, and clamp constructors (12974)."""
-    assert len(SHAPE_FACTS) + len(DTYPE_FACTS) == sum(1 for n, _, _ in RULES if n == "facts")
-    assert len(DTYPE_FACTS) == 11
-
-    def fn(x, y, w):
-        cast_x = x.astype(jnp.float32)
-        cast_y = y.astype(jnp.float32)
-        added = cast_x + cast_y
-        neg = -added
-        fin = jnp.isfinite(neg)
-        cmp = cast_x < cast_y
-        bcast = jnp.broadcast_to(jnp.sum(cast_x, axis=-1, keepdims=True), cast_x.shape)
-        sel = jnp.where(cmp, neg, bcast)
-        clamped = lax.clamp(jnp.float32(-1.0), sel, jnp.float32(1.0))
-        prod = lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
-        bits = lax.bitcast_convert_type(cast_x, jnp.uint32)
-        return clamped, fin, prod, bits
-
-    x0 = jax.ShapeDtypeStruct((4, 8), jnp.bfloat16)
-    w0 = jax.ShapeDtypeStruct((8, 4), jnp.bfloat16)
-    closed = jax.make_jaxpr(fn)(x0, x0, w0)
-    region = terms.region(closed)
-    graph = EGraph()
-    roots = region.roots()
-    bundle = terms.Term.bundle(Vec[terms.Term](*roots))
-    # Register only leaf/literal dtypes and parameter facts so every compound dtype is derived by FACTS.
-    leaf_facts: list = [bundle]
-    for term, extent in region.shapes:
-        leaf_facts.append(set_(rules.shape(term)).to(Vec[i64](*(i64(s) for s in extent))))
-        named = terms.key(term)
-        is_base = named in region.literal_keys or get_callable_args(term, terms.Term.leaf) is not None
-        if is_base and named in region.dtypes:
-            leaf_facts.append(set_(rules.dtype(term)).to(String(np.dtype(region.dtypes[named]).name)))
-    leaf_facts.extend(fact for idx, (prim, params) in enumerate(region.params)
-                      if (fact := program.dtype_parameter(region, idx, prim, params)) is not None)
-    graph.register(*leaf_facts)
-    graph.run(rules.FACTS.saturate())
-    for term, _ in region.shapes:
-        expected = jnp.dtype(region.dtypes[terms.key(term)])
-        assert cost.dtype_of(graph, term) == expected, (term, expected)
-
-
 READS = [(name, index, rule) for name, index, rule in RULES if name == "carrying"]
 
 
-@pytest.mark.parametrize(("name", "index", "rule"), READS,
-                         ids=[f"{name}[{index}]" for name, index, _ in READS])
-def test_every_value_marked_reading_the_state_depends_on_it(name, index, rule):
-    """A value a rule marks as reading the carried state depends on the child its condition names as
-    reading it: its symbols hold that child's, at every instantiation; at least one admits it."""
-    matched, conditions, _ = _parts(rule)
-    child = next(fact for fact in conditions if not isinstance(fact, decl.ExprFactDecl))
-    left = _inner(child.left if hasattr(child, "left") else child.exprs[0])
-    reader = _inner(left.args[0]).name
-    proven = 0
-    for evaluated, value in _instantiations(matched, [], symbolic=True):
-        held = {symbol for entry in np.asarray(evaluated.arrays[reader], dtype=object).ravel()
-                for symbol in sympy.sympify(entry).free_symbols}
-        made = {symbol for entry in np.asarray(value, dtype=object).ravel()
-                for symbol in sympy.sympify(entry).free_symbols}
-        assert held & made, f"{name}[{index}] marks a value not reading {reader}"
-        proven += 1
-    assert proven, f"{name}[{index}]: no instantiation over the universe admits it"

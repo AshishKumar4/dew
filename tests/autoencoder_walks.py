@@ -35,11 +35,6 @@ def _image_walks(image, latent, *, stream: int, pixels: tuple[float, float]) -> 
             "decode": walk_draw(latent, [image], stream=stream + 1)}
 
 
-DC_AE = {
-    variant: {**_image_walks((2, 3, 32, 48), (2, 8, 8, 12), stream=100 + 10 * index, pixels=(-1.0, 1.0)),
-              **{f"small {walk}": draw for walk, draw in _image_walks(
-                  (2, 3, 8, 16), (2, 8, 2, 4), stream=105 + 10 * index, pixels=(-1.0, 1.0)).items()}}
-    for index, variant in enumerate(("conv", "shuffle", "plain"))}
 """Each tiny DC-AE's walks (tools/diffusers_dc_ae_reference.py): a rectangular batch's, and one small enough
 that the deepest level's attention takes its quadratic path."""
 

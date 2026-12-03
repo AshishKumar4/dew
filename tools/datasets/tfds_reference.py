@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the tiny TFDS fixtures the tests read: images (tests/test_tfds_read.py) and text passages
-(tests/test_text_backends.py).
+"""Prepare the tiny TFDS fixtures: images (tests/test_tfds_read.py) and text passages.
 
 Run preparation separately from the Dew training environment:
 

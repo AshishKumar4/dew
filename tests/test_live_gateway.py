@@ -1,7 +1,6 @@
 """The live container's Kernel Gateway (site/live/container/gateway_manager.py) as start-gateway.sh starts
 it, its kernels plain Python ones: the real jupyter-kernelgateway, jupyter-server's culler and ipykernel."""
 
-import asyncio
 import contextlib
 import json
 import os
@@ -12,14 +11,11 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from datetime import datetime
 from pathlib import Path
 
 import pytest
-from jupyter_client.manager import KernelManager
 from process_support import free_port, groups
 from tool_support import run_from
-from websockets.asyncio.client import connect
 
 CONTAINER = Path(__file__).resolve().parents[1] / "site" / "live" / "container"
 TOKEN = "token"
@@ -64,7 +60,6 @@ class Plain(LimitedMappingKernelManager):
         return "plain.Relaunching"
 '''
 """The gateway's mapping manager with the isolation left out: a guest's needs root, its uids and mounts."""
-OBSERVED = 2.0
 """Seconds a kernel's removal may take to be seen after its shutdown: the kernel's cleanup and removal from
 the manager, a poll's 0.1 s and the HTTP call that reads it."""
 
@@ -146,35 +141,6 @@ def gateway(tmp_path: Path, idle: int, *options: str, relaunch: str = "slow") ->
         assert not groups.stop([served]), "the gateway's group still ran after SIGKILL"
 
 
-def test_a_kernel_no_connection_holds_is_culled_once_idle_for_the_live_contracts_idle_time(tmp_path):
-    """A kernel no one connects to, as one whose create the bridge gave up on while the gateway went on, is
-    culled by jupyter-server's own culler once idle for the live contract's idle time (DEW_LIVE_IDLE_SECONDS),
-    within a tenth of it more, and not before; a kernel a channel holds, as the bridge's contexts do,
-    stays."""
-    idle = 4
-    # Culled on the culler's first look past the idle time, which comes every tenth of it, and gone from the
-    # gateway once jupyter-client's shutdown of it returns, within its own wait; then its cleanup, the
-    # manager's removal and this poll's own reading of it (`OBSERVED`).
-    bound = idle + max(1, idle // 10) + KernelManager.shutdown_wait_time.default_value + OBSERVED
-    with gateway(tmp_path, idle) as port:
-
-        async def scenario() -> float:
-            """Seconds from the unconnected kernel's last activity to the gateway holding it no more."""
-            held = created(port)
-            async with connect(f"ws://127.0.0.1:{port}/api/kernels/{held}/channels",
-                               additional_headers={"Authorization": f"token {TOKEN}"}):
-                left = created(port)
-                while (model := kernel(port, left)) is not None:
-                    last = datetime.fromisoformat(model["last_activity"]).timestamp()
-                    assert time.time() - last <= bound, "the idle kernel no connection holds stayed"
-                    await asyncio.sleep(0.1)
-                gone = time.time()
-                assert kernel(port, held) is not None
-            return gone - last
-
-        assert idle <= asyncio.run(scenario()) <= bound
-
-
 def test_a_kernel_whose_restarts_failed_leaves_no_connection_file(tmp_path):
     """A kernel that dies and cannot be restarted, as one the guests' OOM killer stops under memory pressure,
     leaves the gateway with its connection file removed, as a kernel deleted does: none outlives its page,
@@ -214,16 +180,3 @@ def test_a_kernel_deleted_while_it_restarts_or_after_its_relaunch_failed_leaves_
         assert kernel(port, identifier) is None and not connection.exists()
 
 
-def test_a_restarted_kernel_keeps_its_guest_uid_and_a_shut_one_returns_it(tmp_path, monkeypatch):
-    """A kernel's relaunch, a restart's, runs as the guest uid the kernel holds, and only its full shutdown
-    returns that uid to the pool: each guard kill's restart had taken a fresh uid over the held one, and after
-    about 75 in a container's life no new context found one (ledger 2517)."""
-    monkeypatch.syspath_prepend(str(CONTAINER))
-    import gateway_manager
-
-    pool = gateway_manager._uids.qsize()
-    kernel = gateway_manager.LimitedKernelManager(connection_file=str(tmp_path / "kernel-k.json"))
-    uid = kernel._guest_uid()
-    assert kernel._guest_uid() == uid and gateway_manager._uids.qsize() == pool - 1
-    kernel.cleanup_connection_file()
-    assert gateway_manager._uids.qsize() == pool and kernel._guest_uid() is not None

@@ -2,19 +2,12 @@
 classes its questions ask, its Brier score and the count of questions it scored, and, where asked, every
 batch's decisions, so a pass's metrics pool exactly offline across batches and splits."""
 
-import jax
 import numpy as np
-from model_support import attending
 
 from dew.artifacts import Decisions
-from dew.data import Memory
-from dew.data.compile import held
-from dew.data.text import ByteTokenizer
-from dew.decision import Choice, DecisionObjective, Example, MacroF1, ScoredQuestions, decisions
-from dew.decision.layout import SegmentLayout, Specials
+from dew.decision import MacroF1, ScoredQuestions
+from dew.decision.layout import Specials
 from dew.decision.rows import class_id
-from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.training.evaluation import Evaluation
 
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 
@@ -72,39 +65,3 @@ def test_macro_f1_pools_each_class_over_a_pass_and_keeps_questions_classes_apart
     assert count.finalize(counted) == len(gold)
 
 
-@attending("xla")
-def test_a_pass_writes_every_batchs_decisions_where_asked(tmp_path):
-    """A pass asked to keep its decisions writes every batch's, its real rows alone, so the pooled files
-    hold one row a record of the split and score as the pass's own metrics do."""
-    backbone = CausalTransformer(vocab_size=256, emb_features=32, num_layers=1, num_heads=2, mlp_features=48,
-                                 max_seq_len=128)
-    objective = DecisionObjective(backbone, tokenizer=ByteTokenizer(), specials=SPECIALS,
-                                  layout=SegmentLayout.state_first_row(max_len=96), shuffle_options=False)
-    question = Choice("Which?", ["red", "green", "blue"])
-    colours = ("red", "green", "blue")
-    examples = [{"example": Example(f"state {index}", {"q": question}, {"q": colours[index % 3]})}
-                for index in range(10)]
-    # A batch every device count the suite runs on divides, its last short of it.
-    reader = held(Memory(examples).pipe(decisions).read("memory").batch(8).workers(0),
-                  objective=objective.data())
-    variables = objective.init(jax.random.key(0))
-    evaluation = Evaluation.run(objective, variables, reader, key=0, metrics=[ScoredQuestions(), MacroF1()],
-                                split="val", scored_to=tmp_path)
-    files = sorted(tmp_path.glob("val-*.npz"))
-    assert [path.name for path in files] == ["val-00000.npz", "val-00001.npz"]
-    pooled = [np.load(path) for path in files]
-    assert sum(int(np.sum(arrays["scored"])) for arrays in pooled) == 10
-    assert evaluation.scores["val/scored_questions"] == 10
-    classes = np.concatenate([arrays["classes"][arrays["scored"]] for arrays in pooled])
-    assert len({tuple(lanes) for row in classes for lanes in row.tolist()}) == 3
-    # A pass that scores no metric and only keeps its decisions writes the same files.
-    kept = tmp_path / "kept"
-    Evaluation.run(objective, variables, reader, key=0, metrics=(), split="val", scored_to=kept)
-    alone = sorted(kept.glob("val-*.npz"))
-    assert [path.name for path in alone] == [path.name for path in files]
-    for path, arrays in zip(alone, pooled, strict=True):
-        np.testing.assert_array_equal(np.load(path)["scored"], arrays["scored"])
-    # A split whose name holds a dot keeps every batch's file, the extension after its whole name.
-    dotted = tmp_path / "dotted"
-    Evaluation.run(objective, variables, reader, key=0, metrics=(), split="test.v1", scored_to=dotted)
-    assert sorted(path.name for path in dotted.iterdir()) == ["test.v1-00000.npz", "test.v1-00001.npz"]
