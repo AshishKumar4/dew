@@ -446,7 +446,8 @@ class _RotatedRows:
 
     def whole(self, operand, *sides):
         *weight, cos, sin = sides
-        normed = operand if self.norm is None else self.norm.whole(operand, *weight)
+        # Its weight `[D]` as its module stores it (the side `[1, D]` it handed the kernels).
+        normed = operand if self.norm is None else self.norm.whole(operand, *(row[0] for row in weight))
         # Its angles `[B or 1, T, 1, P]` as `rotate` reads a row's: `[B or 1, T, P]`.
         return self._rotated(normed, cos[:, :, 0, :self.count], sin[:, :, 0, :self.count])
 
