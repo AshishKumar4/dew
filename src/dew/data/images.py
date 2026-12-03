@@ -120,9 +120,6 @@ class DecodeImage(grain.MapTransform):
         else:
             # A record's own fields: one missing is the chain's mistake, which the read raises, naming it.
             field, row = conventional(element, self.field, IMAGE_FIELDS), element
-            if field not in row:
-                raise KeyError(f"{type(self).__name__} reads {field!r}, which a record holding "
-                               f"{sorted(row)} has none of; name its image's field (field=)")
         try:
             image = _payload(row[field])
             pixels = decode_image(image, at_least=self.at_least) if isinstance(image, bytes) \

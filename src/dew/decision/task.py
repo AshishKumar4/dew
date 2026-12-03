@@ -480,10 +480,12 @@ class Decide(SavedRunTask, InItsForm):
 
     @classmethod
     def from_pretrained(cls, name: str | Path = LAYA, *, subfolder: str | None = None,
-                        revision: str | None = None, dtype: str = "float32", param_dtype: str = "float32",
+                        revision: str | None = None, dtype: str = "float32", param_dtype: str | None = None,
                         trust: Sequence[str] = ()) -> Self:
         """Load a released Laya or joint-head checkpoint through `Pretrained.load` as a task.
 
+        `dtype` sets the computation dtype; `param_dtype` the weights' storage, None each tensor's stored
+        dtype (a release stored in bfloat16 serves in it), as `dew.inference.pipeline`'s.
         `trust` names the sources whose own code the load may run (a backbone's media processor's), as
         `dew.inference.load`'s does (`dew.registry.import_trusted`).
 
@@ -498,7 +500,7 @@ class Decide(SavedRunTask, InItsForm):
 
         import_trusted(None, trust)
         bundle = Pretrained.load(name, subfolder=subfolder, revision=revision, dtype=dtype,
-                                  param_dtype=param_dtype)
+                                  param_dtype="auto" if param_dtype is None else param_dtype)
         if not isinstance(bundle, PretrainedDecision):
             raise TypeError(f"{name} declares no decision task")
         # The name a caller asked for, a Hub folder included, not the cache path it resolved to.

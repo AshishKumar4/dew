@@ -52,10 +52,9 @@ def _routed(kernel: str):
 
 def _step(case: dict[str, str], kernel: str):
     """`case`'s conv on `kernel`: its pieces and the gradients of the projection and the taps."""
-    (_, length), parts = CONV_SHAPES[case["model"]]
-    segments = documents(2, length) if case["documents"] == "packed" else None
+    _, parts = CONV_SHAPES[case["model"]]
 
-    def step(x, weights, grads):
+    def step(x, weights, grads, segments=None):
         out, found = run(_routed(kernel), x, weights, None, None, parts, jnp.dtype(case["dtype"]), grads,
                          segments=segments)
         return out, found[:2]
@@ -64,9 +63,20 @@ def _step(case: dict[str, str], kernel: str):
 
 
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s two rows, taps and cotangents by seed (`test_short_conv.operands`)."""
+    """A draw of `case`'s two rows, taps and cotangents by seed (`test_short_conv.training_draw`), with its
+    packed documents drawn on the host where packed (`documents`, so compile-only prepare never allocates on
+    a compile-only GPU, row 14226)."""
     (_, length), parts = CONV_SHAPES[case["model"]]
-    return functools.partial(training_draw, length, parts, jnp.dtype(case["dtype"]))
+    packed = case["documents"] == "packed"
+
+    def draw(seed: int):
+        x, weights, grads = training_draw(length, parts, jnp.dtype(case["dtype"]), seed)
+        if not packed:
+            return x, weights, grads
+        with jax.default_device(jax.devices("cpu")[0]):
+            return x, weights, grads, jax.device_get(documents(2, length))
+
+    return draw
 
 
 @functools.cache
@@ -106,11 +116,10 @@ def a_short_convs_training_step_is_on_par(case: tuple[str, ...]) -> None:
     a time the truth): its pieces and the gradients of the projection and the taps. Its routes are its
     family's (`CHOICES`)."""
     named = dict(zip(AXES["short_conv"], case, strict=True))
-    (_, _), parts = CONV_SHAPES[named["model"]]
-    segments = documents(2, CONV_SHAPES[named["model"]][0][1]) if named["documents"] == "packed" else None
+    _, parts = CONV_SHAPES[named["model"]]
 
     @as_given
-    def exact(x, weights, grads):
+    def exact(x, weights, grads, segments=None):
         # A row at a time on the host (`row_truth`), which the gate runs as it is (`as_given`).
         pieces, gradients = row_truth(x, weights, parts, grads, segments)
         return pieces, gradients[:2]

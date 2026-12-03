@@ -470,13 +470,44 @@ SHARDED_SEEDS = 8
 
 def per_shard(choice: str, kernel: str) -> dict:
     """`kernel`'s per-shard cells (`sharded.Shard`, tests/test_per_shard.py): `choice`'s form (the delta
-    rule's Qwen3.5 gated delta net, the scan's Mamba-2 rated scan) over packed bf16 rows, through the chunked
-    op on `kernel` (`chunk_on`) over the rows a two-device mesh splits as data or fsdp parallelism does,
-    every operand led by its rows split (queries, keys, values, gates, steps, cotangents) and each per-head
-    parameter whole: the output, the final memory and every operand's gradient on par with one device's from
-    the recurrence a token at a time in float64, as an H100's, a TPU's as a v6e's over fp32."""
+    rule's Qwen3.5 gated delta net, the turned forked call for `gated_delta_rule` on TPU, the scan's Mamba-2
+    rated scan) over packed rows, through the chunked op on `kernel` (`chunk_on`) over the rows a two-device
+    mesh splits as data or fsdp parallelism does, every operand led by its rows split (queries, keys, values,
+    gates, steps, entries, cotangents) and each per-head parameter whole: the output, the final memory and
+    every operand's gradient on par with one device's from the recurrence a token at a time in float64, as an
+    H100's, a TPU's as a v6e's over fp32."""
     from jax.sharding import PartitionSpec
     from sharded import Shard
+
+    if choice == recurrence_chunk.GATED_DELTA.choice and kernel == "tpu":
+        from test_recurrence_chunk import TURNED, document_by_document, entered_draw, entering_documents
+
+        target, hooks = "v6e", TURNED
+
+        def turned_step(operands, cotangents):
+            return with_gradients(
+                lambda given: _wide(chunk_on(kernel, hooks, entering_documents(given), chunk_size=64))
+            )(operands, cotangents)
+
+        def turned_truth(operands, cotangents):
+            return with_gradients(
+                lambda given: _wide(document_by_document(hooks, given))
+            )(operands, cotangents)
+
+        def turned_specs(axis: str):
+            def placed(leaf) -> PartitionSpec:
+                return PartitionSpec(axis) if leaf.ndim >= 2 else PartitionSpec()
+
+            def laid(mesh) -> list:
+                del mesh
+                operands, cotangents = entered_draw(hooks, 0, entries=True)
+                return [jax.tree.map(placed, operands), jax.tree.map(placed, cotangents)]
+
+            return laid
+
+        return {axis: Shard(turned_step, functools.partial(entered_draw, hooks, entries=True),
+                            turned_specs(axis), turned_truth, SHARDED_SEEDS, axis, target=target)
+                for axis in ("data", "fsdp")}
 
     form = "rated scan" if choice == recurrence_chunk.SCAN.choice else "gated delta net"
     # A TPU's scan over fp32, as its cases run it (`TPU_CASES`).

@@ -191,7 +191,7 @@ def _joint_runs(tmp_path):
                 for state, label, hurry in answered * 2]
     # Training pads every row to the layout's max_len, which holds every row whole; the release serves up
     # to 16384. The runs score no split, which nothing here reads.
-    objective = DecisionObjective(Decide.from_pretrained(release),
+    objective = DecisionObjective(Decide.from_pretrained(release, param_dtype="float32"),
                                   layout=SegmentLayout.joint_row(max_len=768))
     data = decision_rows(examples, 8, objective=objective.data())
     start = jax.jit(objective.init)(jax.random.key(0))
