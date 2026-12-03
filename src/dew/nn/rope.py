@@ -422,8 +422,8 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
 
 
 @functools.cache
-def _rotated_rows(norm: Callable | None, weighted: bool, count: int, span: str, scale: float | None,
-                  after: float | None):
+def _rotated_rows(norm: Callable | None, weighted: bool, count: int, span: Literal['leading', 'trailing'],
+                  scale: float | None, after: float | None):
     """`rotation_prologue`'s function, one a configuration, so a call's hooks compare equal where their
     arithmetic is one: a row tile `[rows, D]` normed (its weight the first side where `weighted`), then
     rotated at the `count` angles its last two sides lead with, then times `after`."""
