@@ -15,6 +15,7 @@ read-out holds a pair of: the epilogue splits its accumulator by selecting regis
 
 import dataclasses
 from collections.abc import Callable
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -78,6 +79,8 @@ class Gated:
     dtype: jnp.dtype
     saved: bool = False
     returned: bool = False
+    rows_local: ClassVar[bool] = True
+    """Each row and `GROUP` of columns of its outputs its own (`locality.bound` binds it as it is)."""
 
     def __post_init__(self):
         if self.returned and not self.saved:

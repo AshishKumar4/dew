@@ -57,7 +57,7 @@ _ENTERED_RATE_CELLS = {
 }
 
 
-def _rate_boundary(ba, target, training):
+def _rate_schedule(ba, target, training, chunk: int):
     args = ba.arguments
     q, v = args['query'], args['value']
     if (not training or _dtype(ba) != jnp.bfloat16 or q.shape[0] != 1 or args.get('delta', True)
@@ -65,9 +65,18 @@ def _rate_boundary(ba, target, training):
             or not args.get('decayed', True) or args['g'].ndim != 3
             or any(args.get(n) is not None for n in ('starts', 'forked', 'state', 'firsts', 'reads',
                                                      'normed', 'gate'))):
-        return 'both'
+        return 'both', False
     cell = (target.device_kind, q.shape[1], q.shape[2], v.shape[2], q.shape[-1], v.shape[-1])
-    return 'entered' if cell in _ENTERED_RATE_CELLS else 'both'
+    if cell not in _ENTERED_RATE_CELLS:
+        return 'both', False
+    # GH200 30B at its 128-token chunks, a skip and its bf16 output (the timed training form): the grouped
+    # dB/dC programs reading the state planes in place took training from entered alone's 1.0265 to 0.8712
+    # ms (mamba_ssm 0.8651), its live bytes 364,007,272 to 318,918,232, every leaf and dA as entered's. An
+    # A100's, as fast (1.9348 against 2.2653, mamba_ssm 1.9387), held 461,540,952 against 404,918,120 bytes at
+    # its 64-token chunks and keeps entered alone (REC-P0-SSD30-peak-{a100,gh200}-58d07e93).
+    grouped = (cell == ('NVIDIA GH200 480GB', 4096, 8, 64, 128, 64) and args.get('scale') == 1.
+               and chunk == 128 and args.get('skip') is not None and not args.get('wide', False))
+    return 'entered', grouped
 
 
 def measured_lightning_slope(target, shape, dtype):
@@ -1185,11 +1194,11 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # Widest first: the first legal width whose output launch hides latency, else the first legal, each
         # width's launches planned once, for its fit, its output's latency and its rings alike.
         widest = shallowest = None
-        boundary = _rate_boundary(ba, target, training)
+        boundary, grouped = _rate_schedule(ba, target, training, chunk)
         local_scores = _local_score_head(ba, target, training)
         for width in widths:
             tiles = mainloop.Tiles(block, 1, None if width == block else width, walkers, chunk=chunk,
-                                   rate_boundary=boundary, local_scores=local_scores)
+                                   rate_boundary=boundary, grouped_read=grouped, local_scores=local_scores)
             if tiles in refused:
                 continue
             launches = self._product_launches(ba, tiles, target, training=training)

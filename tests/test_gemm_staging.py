@@ -106,41 +106,32 @@ def test_sm120_output_staging_admits_three_stage_128x256_and_compiles():
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("hook", [None, "centered rows", "column then row reduction"])
+@pytest.mark.parametrize("hook", [None, "centered rows", "two row reductions"])
 def test_a_g4_epilogue_is_priced_at_its_emitted_shared_allocation(hook):
-    """The same two-consumer tile with no hook, a reducing hook, or two successive reductions.
-    Compare the plan to the assembled launch, including its rings and barriers. The row hook only
-    reduces at its real 64 x 256 readout, not at the square hook-admission probe."""
+    """The same two-consumer tile with no hook, a reducing hook, or two successive reductions, each over
+    the call's every column, which its one 256-column tile covers (a hook's whole program its fragment's,
+    `templates.gemm.locality`, row 15063). Compare the plan to the assembled launch, including its rings
+    and barriers."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels
 
     def centered(acc):
-        if acc.shape != (64, 256):
-            return acc
         return acc - jnp.mean(acc, axis=1, keepdims=True)
 
     def reduced(acc):
-        return centered(acc + jnp.sum(acc, axis=0, keepdims=True))
+        return centered(acc - jnp.max(acc, axis=1, keepdims=True))
 
     gmm = grouped_matmul.MosaicGmm()
     tile = tiling.Tiles(128, 256, 32, 3, 8, warpgroups=2, family="mma.sync.fed", staging=(64, 1))
     operand = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    functions = {None: None, "centered rows": centered, "column then row reduction": reduced}
+    functions = {None: None, "centered rows": centered, "two row reductions": reduced}
     hooks = Hooks(epilogue=functions[hook])
     with generation.assumed("sm120"):
-        ba = gmm.bind(operand((8192, 9728)), operand((1, 9728, 2560)), jax.ShapeDtypeStruct((1,), jnp.int32),
+        ba = gmm.bind(operand((8192, 9728)), operand((1, 9728, 256)), jax.ShapeDtypeStruct((1,), jnp.int32),
                       out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True, hooks=hooks)
         shared = gmm.staged_bytes(ba, tile, generation.gpu_target())
         case = KernelCase("fed epilogue scratch", lambda: gmm.lowering(ba, tile))
         (record,) = compile_mosaic_kernels([case], "sm120")
-        # At n160 only the column-reducing hook still reduces. Its scratch puts the five-stage
-        # ring past the real G4 limit, which the unhooked and shape-conditioned finishes still fit.
-        edge = dataclasses.replace(tile, block_n=160, stages=5, staging=(32, 1))
-        assert gmm.legal(ba, edge, generation.gpu_target()) is (hook != "column then row reduction")
-        if hook == "column then row reduction":
-            (refused,) = compile_mosaic_kernels([KernelCase("over budget", lambda: gmm.lowering(ba, edge))],
-                                                "sm120")
-            assert refused["shared"] == gmm.staged_bytes(ba, edge, generation.gpu_target())
     (binary,) = record["binaries"]
     assert binary["shared"] == shared and not binary["spilled"], binary
 

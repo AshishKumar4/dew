@@ -182,13 +182,14 @@ class RemoteCache:
         self.fetched: dict[str, list[str]] = {}
         """The programs each bundle's GET brought, in the bundle's order."""
         self.held: dict[str, set[str]] = {}
-        """The programs each bundle holds on the Worker, as read or last written."""
+        """The entries each bundle holds on the Worker, as read or last written, each by its identity
+        (`_identity`)."""
         self.queued: dict[str, set[str]] = {}
-        """The compiled programs each bundle's last upload was made for: a bundle the cap cut short is not
-        sent again until its tests compile another."""
+        """The entries each bundle's last upload was made for, by their identities: a bundle the cap cut short
+        is not sent again until its tests compile another or certify another verdict."""
         self.chunked: dict[str, list[list[str]]] = {}
-        """The programs of each chunk of each bundle on the Worker, as read or last written: a chunk that
-        holds the same is not sent again."""
+        """The entries of each chunk of each bundle on the Worker, as read or last written, by their
+        identities: a chunk that holds the same is not sent again."""
         self.unrestored: set[str] = set()
         """The bundles whose fetched programs did not all reach the directory: never written back, so a
         partial restore does not replace a whole bundle."""
@@ -209,9 +210,10 @@ class RemoteCache:
         38 check-1 task-hours); a row, run once a train, certifies as it did."""
         self.stores: dict[str, tuple[int, int]] = {}
         """Each certification store's modification time and size as last seen (`_stores`, `VERDICTS`)."""
-        self.store_entries: dict[str, set[frozenset]] = {}
-        """The entries of each certification store as last seen, by the key each is stored under
-        (`stored_keys`): those a store gained while a bundle's tests ran are that bundle's (`_moved_on`)."""
+        self.store_entries: dict[str, dict[frozenset, str]] = {}
+        """The entries of each certification store as last seen, each's canonical payload's digest by the key
+        it is stored under (`stored_payloads`): those a store gained or replaced while a bundle's tests ran
+        are that bundle's (`_moved_on`)."""
         self.bundle_entries: dict[str, dict[str, set[frozenset]]] = {}
         """Each bundle's own entries of each certification store: those its fetch restored and those its
         tests certified, which it sends of that store and none of another bundle's (`_store_body`)."""
@@ -270,11 +272,14 @@ class RemoteCache:
             if self.stores.get(name) == stamp:
                 continue
             self.stores[name] = stamp
-            now = stored_keys(self._path(name))
-            added = now - self.store_entries.get(name, set())
+            now = stored_payloads(self._path(name))
+            before = self.store_entries.get(name, {})
+            # An entry added, or replaced under its key (a cached acceptance an enclosing compile's refusal
+            # replaced: row 15215).
+            changed = {key for key, payload in now.items() if before.get(key) != payload}
             self.store_entries[name] = now
-            if added:
-                self.bundle_entries.setdefault(self.file, {}).setdefault(name, set()).update(added)
+            if changed:
+                self.bundle_entries.setdefault(self.file, {}).setdefault(name, set()).update(changed)
                 gained.add(name)
         written = self.written.setdefault(self.file, [])
         written += sorted((fresh | gained) - set(written))
@@ -314,7 +319,7 @@ class RemoteCache:
                     if self.seen is None:
                         self.seen = self._programs()
                         self.stores = self._stores()
-                        self.store_entries = {name: stored_keys(self._path(name)) for name in self.stores}
+                        self.store_entries = {name: stored_payloads(self._path(name)) for name in self.stores}
                 elif file in self.sealed:
                     self._moved_on()
                 # A bundle written back and now running again (A, B, A) counts what it opens from here on: the
@@ -372,7 +377,10 @@ class RemoteCache:
                 self.unrestored.add(file)
                 self._failed(error)
             self.fetched[file] = keys
-            self.held[file] = {key for key, _ in entries}
+            # Each store as restored (`_restored_store`), so a store the run grows reads as changed.
+            self.held[file] = self._identities(file, (key for key, _ in entries))
+            self.chunked[file] = [[self._identity(file, key) for key in keys_]
+                                  for keys_ in self.chunked.get(file, [])]
         if keys and file not in self.unrestored:
             self._answered()
         with self.lock:
@@ -409,6 +417,25 @@ class RemoteCache:
             self.programs_dropped += dropped
         return entries
 
+    def _identity(self, file: str, key: str) -> str:
+        """Entry `key` of bundle `file` as its chunks are compared: a program by its name, which names its
+        bytes (JAX's key); a certification store (`VERDICTS`), whose name stays as its entries change, by its
+        name and each entry the bundle holds of it with its payload's digest (`bundle_entries`,
+        `store_entries`), so one that gained a verdict or replaced one under its key is sent again (rows
+        15209, 15215: compared by name, then by its entries' keys alone, a task that certified a verdict
+        into a store its bundle held, or replaced an acceptance with a refusal, compiling no program, never
+        sent it, and each cold task read what it held before)."""
+        if not key.startswith(VERDICTS):
+            return key
+        payloads = self.store_entries.get(key, {})
+        own = sorted([json.dumps(sorted(entry)), payloads.get(entry)]
+                     for entry in self.bundle_entries.get(file, {}).get(key, set()))
+        return f"{key}#{hashlib.sha256(json.dumps(own).encode()).hexdigest()[:16]}"
+
+    def _identities(self, file: str, keys) -> set[str]:
+        """`keys` of bundle `file` by their identities (`_identity`)."""
+        return {self._identity(file, key) for key in keys}
+
     def _seeded(self, key: str, value: bytes) -> bool:
         return seeded(self.directory, key, value)
 
@@ -439,7 +466,8 @@ class RemoteCache:
             logger.warning("the shared cache's %s of %s is left out: %s", key, file, error)
             return
         self.bundle_entries.setdefault(file, {}).setdefault(key, set()).update(restored)
-        self.store_entries.setdefault(key, set()).update(restored)
+        # The store as the merge left it, so what the bundle's tests change of it after reads as theirs.
+        self.store_entries[key] = stored_payloads(self._path(key))
         with contextlib.suppress(OSError):
             stat = self._path(key).stat()
             self.stores[key] = (stat.st_mtime_ns, stat.st_size)
@@ -494,7 +522,8 @@ class RemoteCache:
                 # What it keeps: the fetched programs its run loaded (a recut group's, borrowed from its
                 # file's other cuts, `_siblings`, written under its own cut once), and those it compiled.
                 wanted = {*written, *fetched}
-                if not wanted or wanted == self.queued.get(file) or wanted == self.held.get(file):
+                identities = self._identities(file, wanted)
+                if not wanted or identities in (self.queued.get(file), self.held.get(file)):
                     return
             # Laid out by the programs' sizes alone, no payload read: one bundle's payloads read once, for the
             # chunks it sends.
@@ -506,16 +535,18 @@ class RemoteCache:
                 if displaced & set(written) - still:
                     fetched, layout = loaded, pruned
                     wanted = {*written, *fetched}
+                    identities = self._identities(file, wanted)
         except UNREACHABLE as error:
             self._failed(error)
             return
-        kept = {key for keys in layout for key in keys}
+        chunks = [[self._identity(file, key) for key in keys] for keys in layout]
+        kept = {identity for keys in chunks for identity in keys}
         with self.state:
             if not kept or kept == self.held.get(file, set()):
-                self.queued[file] = wanted
+                self.queued[file] = identities
                 return  # nothing new fits: the Worker's bundle stays as it is
             held = self.chunked.get(file, [])
-        changed = [index for index, keys in enumerate(layout) if index >= len(held) or keys != held[index]]
+        changed = [index for index, keys in enumerate(chunks) if index >= len(held) or keys != held[index]]
         # Its changed chunks' payloads read before anything is held sent: a close that cannot read one sends
         # nothing, and the next sends it.
         try:
@@ -524,9 +555,9 @@ class RemoteCache:
             self._failed(error)
             return
         with self.state:
-            self.queued[file] = wanted
+            self.queued[file] = identities
             self.held[file] = kept
-            self.chunked[file] = [list(keys) for keys in layout]
+            self.chunked[file] = chunks
         for index, body in bodies:
             self.uploads.put((self._chunk(file, index), body))
         # The chunks it held past those it now fills, deleted, so the next fetch ends where this bundle does.
@@ -622,15 +653,17 @@ def stored_key(entry: dict) -> frozenset:
     return frozenset((name, held) for name, held in entry.items() if isinstance(held, str))
 
 
-def stored_keys(path: Path) -> set[frozenset]:
-    """The keys of the entries the certification store at `path` holds (`stored_key`), none where it holds
-    none or cannot be read."""
+def stored_payloads(path: Path) -> dict[frozenset, str]:
+    """The entries the certification store at `path` holds, each's canonical payload's digest by the key it
+    is stored under (`stored_key`), so one replaced under its key reads as changed; none where it holds none
+    or cannot be read."""
     try:
         held = json.loads(path.read_bytes())
     except (OSError, ValueError):
-        return set()
+        return {}
     entries = held.get("data") if isinstance(held, dict) else None
-    return {stored_key(entry) for entry in entries or [] if isinstance(entry, dict)}
+    return {stored_key(entry): hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+            for entry in entries or [] if isinstance(entry, dict)}
 
 
 def merged_verdicts(path: Path, value: bytes) -> set[frozenset]:
