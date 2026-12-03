@@ -33,7 +33,7 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 
 import numpy as np
 import torch
-from diffusers_reference_helpers import recording, restore_transformers_names, saved_pipeline
+from diffusers_reference_helpers import recording, restore_transformers_names, saved_pipeline, written
 from diffusers_sd3_reference import bundle, clip_tokenizers, t5_tokenizer
 
 from _dew_torch.precision import float64
@@ -184,10 +184,7 @@ def main(destination: str) -> None:
                           "default_steps": defaults["num_inference_steps"].default,
                           "default_guidance": defaults["guidance_scale"].default,
                           "true_cfg": defaults["true_cfg_scale"].default}
-    np.savez_compressed(root / "flux_transformer.npz", allow_pickle=False, **arrays)
-    (root / "flux_transformer.json").write_text(json.dumps(record, indent=1) + "\n")
-    size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
-    print(f"{root}: {size / 1e6:.2f} MB, {len(CASES)} cases")
+    written(root, "flux_transformer", arrays, record, len(CASES))
 
 
 # The pipeline half: one tiny Flux pipeline, saved the way a published
