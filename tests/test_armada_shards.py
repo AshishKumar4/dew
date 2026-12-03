@@ -156,8 +156,8 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
 
 
 def test_judges_sharing_a_later_map_are_one_site_taken_whole_or_refused_and_another_stays_apart(ci):
-    """Two judges reading one later map hold one site between them: narrowing takes it only with both judges and
-    every map either reads, refusing any part, while a site of its own stays wholly on the other side."""
+    """Two judges reading one later map hold one site between them: narrowing takes it only with both judges
+    and every map either reads, refusing any part, while a site of its own stays wholly on the other side."""
     def entry(name: str, after: list[str] | None = None) -> dict:
         return {"name": name, "key": f"key-{name}", **({"after": after} if after else {})}
 
