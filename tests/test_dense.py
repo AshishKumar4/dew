@@ -755,7 +755,7 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
         hooked.append(projections.bias_hook(rows, kernel, bias, jnp.bfloat16, None) is not None)
         return rows
 
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), jax.sharding.use_mesh(mesh):
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), jax.set_mesh(mesh):
         for bias in (whole, split):
             jax.jit(decided).trace(rows, kernel, bias)
     assert hooked == [True, False], hooked
