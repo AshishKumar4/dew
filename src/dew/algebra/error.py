@@ -12,7 +12,7 @@ import dataclasses
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 
 import jax
-from egglog import DagCostModel, Vec
+from egglog import DagCostModel, Vec, union
 
 from dew.algebra import cost, extract, forms, printed, program, rules, terms
 from dew.nn import programs
@@ -54,7 +54,8 @@ cheapest, with the cheapest and the most stable extractions."""
 
 def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accurate: bool,
            saturation: program.Saturation, admits: Callable[[Callable, Callable], bool],
-           in_range: Callable[[Callable], bool] | None = None) -> Choice:
+           in_range: Callable[[Callable], bool] | None = None,
+           equal: Sequence[tuple[int, int]] = ()) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
     forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole, `_priced`), then each
@@ -66,7 +67,10 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     accurate than any admissible form proposed, and a form that is not (one past the float's range) blocks
     none. With `in_range` (whether a candidate is finite wherever its float64 truth is), a candidate out of
     range is never proposed, the form as written with it: the first in range in price order is then the
-    reference every other is admitted against; none in range is refused, as a rule the engine lacks."""
+    reference every other is admitted against; none in range is refused, as a rule the engine lacks.
+    `equal` holds pairs `(output, operand)`, each output equal to that operand in the reals (a derived
+    tangent's recomputed meaning and the forward's value, `dew.algebra.tangents.derivative`), so a form may
+    read the operand wherever it read the output's computation."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = cost.target()
@@ -75,6 +79,8 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     tree = jax.tree.structure(shaped)
     with program.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
         bundle, roots = program.graphed(region, graph)
+        for output, operand in equal:
+            graph.register(union(roots[output]).with_(terms.Term.leaf(len(closed.consts) + operand)))
         _, written_seconds = extract.cheapest(graph, bundle, timed)
         program.saturate(graph, region, admitted, saturation, facts_settled=True)
         cheapest, _ = program.extracted(graph, bundle, timed)

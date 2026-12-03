@@ -525,8 +525,12 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
         if (signature := _generated.dtypes_of(operands)) in signatures:
             raise ValueError(f"{qualified}: a second case of the dtype signature {signature}")
         signatures.add(signature)
-        function = tangents.derived_function(form.meaning, primals)
+        whole = tangents.derived_function(form.meaning, primals, values=True)
+        count = len(jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
+        function = tangents.sliced(whole, count)
         truth = tangents.true_tangent(form.meaning, len(primals))
+        # Each recomputed meaning output equal to its forward value operand (`error.choose`'s `equal`).
+        equal = [(count + index, 2 * len(primals) + index) for index in range(len(values))]
         cases = dataclasses.replace(form.cases, operands=(operands,),
                                     draw=tangents.drawn(form.meaning, form.cases.draw, len(primals)),
                                     families={label: tangents.drawn(form.meaning, drawn, len(primals))
@@ -536,24 +540,30 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
         for target in form.cases.targets:
             for policy in form.cases.policies:
                 label = f"{qualified} ({policy}, {target}, {case})"
-                gate = admits(function, operands, cases, label, truth=truth)
+                checked = admits(function, operands, cases, label, truth=truth)
+
+                def gate(candidate: Callable, reference: Callable, checked=checked, count=count) -> bool:
+                    return checked(tangents.sliced(candidate, count), tangents.sliced(reference, count))
                 key = (policy, tangents.TARGET, signature)
                 single = not isinstance(jax.eval_shape(function, *operands), tuple)
 
-                def own(candidate: Callable, key=key, single=single, held=held) -> bool:
+                def own(candidate: Callable, key=key, single=single, held=held, count=count) -> bool:
                     # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
                     # differentiates as itself: its own form stands in for the site's while it is held.
+                    candidate = tangents.sliced(candidate, count)
                     with _provisional(name, single, {**made, key: candidate}):
                         return held(candidate)
 
                 # Anywhere else the site is differentiated while its form is chosen, the meaning's own
                 # derivative, the form as written, stands in for it.
                 with _generating(policy, target), _provisional(name, single, {**made, key: function}):
-                    choice = error.choose(function, operands, accurate=policy == "accurate",
-                                          saturation=algebra.SATURATION, admits=gate, in_range=own)
+                    choice = error.choose(whole, operands, accurate=policy == "accurate",
+                                          saturation=algebra.SATURATION, admits=gate, in_range=own,
+                                          equal=equal)
                     candidate = choice.chosen
-                    closed = jax.make_jaxpr(candidate.form or candidate.function)(*operands)
-                made[key] = candidate.function
+                    chosen = tangents.sliced(candidate.form or candidate.function, count)
+                    closed = jax.make_jaxpr(chosen)(*operands)
+                made[key] = tangents.sliced(candidate.function, count)
                 text, _ = printed.source(closed, "form", compensated=candidate.compensated,
                                          borrow_shapes=True)
                 found.append(_Chosen(name, policy, target, case, operands, text,
