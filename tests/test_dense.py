@@ -756,9 +756,17 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
 
     rows, kernel = placed((16, 256), PartitionSpec()), placed((256, 128), PartitionSpec())
     whole, split = placed((128,), PartitionSpec()), placed((128,), PartitionSpec("data"))
+    hooked = []
+
+    def decided(rows, kernel, bias):
+        # The decision on the traced operands, placed as the step places them.
+        hooked.append(projections.bias_hook(rows, kernel, bias, jnp.bfloat16, None) is not None)
+        return rows
+
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        assert projections.bias_hook(rows, kernel, whole, jnp.bfloat16, None) is not None
-        assert projections.bias_hook(rows, kernel, split, jnp.bfloat16, None) is None
+        for bias in (whole, split):
+            jax.jit(decided).trace(rows, kernel, bias)
+    assert hooked == [True, False], hooked
 
 
 def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutlass_launch(monkeypatch):
