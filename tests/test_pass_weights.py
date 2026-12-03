@@ -583,6 +583,26 @@ def test_a_phased_fit_steps_each_phase_as_a_run_of_its_own_pass_count_does(tmp_p
     assert_same(parameters(whole), parameters(apart), "the phased fit is not its phases' runs")
 
 
+@attending("xla")
+def test_a_one_phase_fit_over_a_loader_that_marks_no_phase_trains_past_its_first_step():
+    """A looped LM's fit whose one phase states its pass count (`phase_passes`) over a loader of one reader,
+    which marks no phase on its batches (`dew.batch.PHASE`: such a batch is its one phase's), trains on past
+    its first step, no later phase to plan off the loop (row 15192: the phase read off its first batch as
+    marked raised once it had stepped)."""
+    from affine_run import Replaying
+
+    from dew.data.dataset import Loader
+    from dew.training import Layout, Trainer
+
+    rows = jax.device_count() * PHASED_ROWS
+    tokens = np.random.default_rng(4).integers(0, 256, (rows, 17)).astype(np.int32)
+    loader = Loader(lambda partition: Replaying(lambda position: {"text": tokens}), None, batch=rows,
+                    records=None)
+    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), phase_passes=(STEPS,))
+    trainer = Trainer(LMObjective(looped(), 16), optax.sgd(0.1), key=jax.random.key(0), advanced=advanced)
+    assert int(trainer.fit(loader, steps=3, log_every=100, checkpoint_every=None).step) == 3
+
+
 class Flops:
     """A tracker of each logged step's `train/flops`."""
 
