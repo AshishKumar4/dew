@@ -2,7 +2,7 @@
 
 Declarations: dew.algebra.tangent_cases.exp, dew.algebra.tangent_cases.exp2,
   dew.algebra.tangent_cases.softplus, dew.algebra.tangent_cases.logistic,
-  dew.algebra.tangent_cases.gelu_exact.
+  dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.largest_peak.
 Rule sets: identities, contracted, stable, linear, reuse, joined.
 egglog 14.0.0.post2; measured on cpu.
 
@@ -31,6 +31,7 @@ from jax import lax
 
 from dew.algebra import _generated
 from dew.nn import activations
+from dew.nn import precision
 
 
 def _exp_0(x1, x2, x3):
@@ -459,6 +460,81 @@ def _gelu_exact_4(x1, x2, x3):
     return (v32,)
 
 
+def _largest_peak_0(x1, x2, x3):
+    v4 = lax.abs_p.bind(x1)
+    v5 = lax.ge_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v6 = lax.neg_p.bind(x2)
+    v7 = lax.select_n_p.bind(v5, v6, x2)
+    v8 = lax.reshape_p.bind(x3, new_sizes=(64, 1), dimensions=None, sharding=None)
+    v9 = lax.eq_p.bind(v4, v8)
+    v10 = lax.convert_element_type_p.bind(v9, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v11 = lax.reduce_sum_p.bind(v10, axes=(1,), out_sharding=None)
+    v12 = lax.mul_p.bind(v7, v10, out_dtype=None)
+    v13 = lax.reduce_sum_p.bind(v12, axes=(1,), out_sharding=None)
+    v14 = lax.div_p.bind(v13, v11)
+    return (v14,)
+
+
+def _largest_peak_1(x1, x2, x3):
+    v4 = lax.abs_p.bind(x1)
+    v5 = lax.ge_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('bfloat16')))
+    v6 = lax.neg_p.bind(x2)
+    v7 = lax.select_n_p.bind(v5, v6, x2)
+    v8 = lax.reshape_p.bind(x3, new_sizes=(64, 1), dimensions=None, sharding=None)
+    v9 = lax.eq_p.bind(v4, v8)
+    v10 = lax.convert_element_type_p.bind(v9, new_dtype=jnp.dtype('bfloat16'), weak_type=False, sharding=None)
+    v11 = lax.reduce_sum_p.bind(v10, axes=(1,), out_sharding=None)
+    v12 = lax.mul_p.bind(v7, v10, out_dtype=None)
+    v13 = lax.reduce_sum_p.bind(v12, axes=(1,), out_sharding=None)
+    v14 = lax.div_p.bind(v13, v11)
+    return (v14,)
+
+
+def _largest_peak_2(x1, x2, x3):
+    v4 = lax.abs_p.bind(x1)
+    v5 = lax.ge_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float16')))
+    v6 = lax.neg_p.bind(x2)
+    v7 = lax.select_n_p.bind(v5, v6, x2)
+    v8 = lax.reshape_p.bind(x3, new_sizes=(64, 1), dimensions=None, sharding=None)
+    v9 = lax.eq_p.bind(v4, v8)
+    v10 = lax.convert_element_type_p.bind(v9, new_dtype=jnp.dtype('float16'), weak_type=False, sharding=None)
+    v11 = lax.reduce_sum_p.bind(v10, axes=(1,), out_sharding=None)
+    v12 = lax.mul_p.bind(v7, v10, out_dtype=None)
+    v13 = lax.reduce_sum_p.bind(v12, axes=(1,), out_sharding=None)
+    v14 = lax.div_p.bind(v13, v11)
+    return (v14,)
+
+
+def _largest_peak_3(x1, x2, x3):
+    v4 = lax.abs_p.bind(x1)
+    v5 = lax.ge_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float16')))
+    v6 = lax.neg_p.bind(x2)
+    v7 = lax.select_n_p.bind(v5, v6, x2)
+    v8 = lax.reshape_p.bind(x3, new_sizes=(64, 1), dimensions=None, sharding=None)
+    v9 = lax.eq_p.bind(v4, v8)
+    v10 = lax.convert_element_type_p.bind(v9, new_dtype=jnp.dtype('float16'), weak_type=False, sharding=None)
+    v11 = precision.compensated_sum(v10, (1,))
+    v12 = lax.mul_p.bind(v7, v10, out_dtype=None)
+    v13 = precision.compensated_sum(v12, (1,))
+    v14 = lax.div_p.bind(v13, v11)
+    return (v14,)
+
+
+def _largest_peak_4(x1, x2, x3):
+    v4 = lax.abs_p.bind(x1)
+    v5 = lax.ge_p.bind(x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')))
+    v6 = lax.neg_p.bind(x2)
+    v7 = lax.select_n_p.bind(v5, v6, x2)
+    v8 = lax.reshape_p.bind(x3, new_sizes=(64, 1), dimensions=None, sharding=None)
+    v9 = lax.eq_p.bind(v4, v8)
+    v10 = lax.convert_element_type_p.bind(v9, new_dtype=jnp.dtype('float64'), weak_type=False, sharding=None)
+    v11 = lax.reduce_sum_p.bind(v10, axes=(1,), out_sharding=None)
+    v12 = lax.mul_p.bind(v7, v10, out_dtype=None)
+    v13 = lax.reduce_sum_p.bind(v12, axes=(1,), out_sharding=None)
+    v14 = lax.div_p.bind(v13, v11)
+    return (v14,)
+
+
 _exp_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32',) * 3,)):
         _exp_0,
@@ -516,6 +592,31 @@ _gelu_exact_forms = _generated.Forms(single=True, cases={
 def gelu_exact(*operands, policy: str = 'default', target: str = 'sm90'):
     """gelu_exact's generated form for `policy` and `target` at its operands' case."""
     return _generated.call(_gelu_exact_forms, operands, policy, target)
+
+
+_largest_peak_forms = _generated.Forms(single=True, cases={
+    ('default', 'sm90', (*('float32',) * 3,)):
+        _largest_peak_0,
+    ('accurate', 'sm90', (*('float32',) * 3,)):
+        _largest_peak_0,
+    ('default', 'sm90', (*('bfloat16',) * 3,)):
+        _largest_peak_1,
+    ('accurate', 'sm90', (*('bfloat16',) * 3,)):
+        _largest_peak_1,
+    ('default', 'sm90', (*('float16',) * 3,)):
+        _largest_peak_2,
+    ('accurate', 'sm90', (*('float16',) * 3,)):
+        _largest_peak_3,
+    ('default', 'sm90', (*('float64',) * 3,)):
+        _largest_peak_4,
+    ('accurate', 'sm90', (*('float64',) * 3,)):
+        _largest_peak_4,
+}, shaped=False)
+
+
+def largest_peak(*operands, policy: str = 'default', target: str = 'sm90'):
+    """largest_peak's generated form for `policy` and `target` at its operands' case."""
+    return _generated.call(_largest_peak_forms, operands, policy, target)
 
 
 _logistic_forms = _generated.Forms(single=True, cases={
