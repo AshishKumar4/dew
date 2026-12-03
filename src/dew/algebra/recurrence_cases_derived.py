@@ -41,10 +41,10 @@ from dew.algebra.shared_derived import (
     shared_component_9,
     shared_component_10,
     shared_component_14,
-    shared_component_19,
+    shared_component_20,
     shared_component_28,
     shared_component_35,
-    shared_component_42,
+    shared_component_43,
 )
 
 
@@ -239,7 +239,7 @@ def _scores_0(x1, x2, x3):
 
 def _selective_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
     v11, v13, v16 = shared_component_28(x1, x2, x3, x7, x5, x6, x9)
-    v18, v21, v22 = shared_component_42(x1, x5, x6, x3, x2, x4, x8, v11)
+    v18, v21, v22 = shared_component_43(x1, x5, x6, x3, x2, x4, x8, v11)
     return (v13, v16, v18, v21, v22)
 
 
@@ -284,7 +284,7 @@ def _selective_dx_scale_0(x1, x2, x3):
 
 def _selective_lifted_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10):
     v12, v14, v17 = shared_component_28(x1, x2, x3, x7, x10, x6, x9)
-    v19, v22, v23 = shared_component_42(x1, x5, x6, x3, x2, x4, x8, v12)
+    v19, v22, v23 = shared_component_43(x1, x5, x6, x3, x2, x4, x8, v12)
     return (v14, v17, v19, v22, v23)
 
 
@@ -378,7 +378,7 @@ def _skipped_back_1(x1, x2, x3):
 
 
 def _ssd_chunk_forward_0(x1, x2, x3, x4, x5):
-    _, _, v22, v24, v32, v34, v36 = shared_component_19(
+    _, _, v22, v24, v32, v34, v36 = shared_component_20(
         x4, x2, x3, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), (1, x1.shape[0]), (1,),
         jnp.dtype('float32'), (0, 1), (), 63, (0,), (1, 0))
     v37 = lax.mul_p.bind(v36, v22, out_dtype=None)
@@ -407,7 +407,7 @@ def _ssd_chunk_forward_0(x1, x2, x3, x4, x5):
 
 
 def _ssd_chunk_pullback_0(x1, x2, x3, x4, x5, x6, x7):
-    v10, v11, v24, v26, v34, v36, v38 = shared_component_19(
+    v10, v11, v24, v26, v34, v36, v38 = shared_component_20(
         x4, x2, x3, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), (1, x1.shape[0]), (1,),
         jnp.dtype('float32'), (0, 1), (), 63, (0,), (1, 0))
     v39 = lax.transpose_p.bind(x1, permutation=(1, 0))

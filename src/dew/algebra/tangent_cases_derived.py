@@ -31,7 +31,7 @@ import numpy as np
 from jax import lax
 
 from dew.algebra import _generated
-from dew.algebra.shared_derived import shared_component_21, shared_component_47
+from dew.algebra.shared_derived import shared_component_18, shared_component_38
 from dew.nn import activations
 
 
@@ -50,33 +50,48 @@ def _compensated_sum_2(x1, x2, x3):
     return (v4,)
 
 
+def _compensated_sum_3(x1, x2, x3):
+    v4 = lax.reduce_sum_p.bind(x2, axes=(1, 2, 3, 4), out_sharding=None)
+    return (v4,)
+
+
 def _compensated_pair_sum_0(x1, x2, x3, x4, x5):
-    v7, = shared_component_47(x3, x4, (1,))
+    v7, = shared_component_38(x3, x4, (1,))
     return (v7,)
 
 
 def _compensated_pair_sum_1(x1, x2, x3, x4, x5):
-    v7, = shared_component_47(x3, x4, (1, 2))
+    v7, = shared_component_38(x3, x4, (1, 2))
     return (v7,)
 
 
 def _compensated_pair_sum_2(x1, x2, x3, x4, x5):
-    v7, = shared_component_47(x3, x4, (1, 2, 3))
+    v7, = shared_component_38(x3, x4, (1, 2, 3))
+    return (v7,)
+
+
+def _compensated_pair_sum_3(x1, x2, x3, x4, x5):
+    v7, = shared_component_38(x3, x4, (1, 2, 3, 4))
     return (v7,)
 
 
 def _largest_peak_0(x1, x2, x3):
-    v14, = shared_component_21(x1, x2, x3, (x1.shape[0], 1), jnp.dtype('float32'), (1,))
+    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1), jnp.dtype('float32'), (1,))
     return (v14,)
 
 
 def _largest_peak_1(x1, x2, x3):
-    v14, = shared_component_21(x1, x2, x3, (x1.shape[0], 1, 1), jnp.dtype('float32'), (1, 2))
+    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1, 1), jnp.dtype('float32'), (1, 2))
     return (v14,)
 
 
 def _largest_peak_2(x1, x2, x3):
-    v14, = shared_component_21(x1, x2, x3, (x1.shape[0], 1, 1, 1), jnp.dtype('float32'), (1, 2, 3))
+    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1, 1, 1), jnp.dtype('float32'), (1, 2, 3))
+    return (v14,)
+
+
+def _largest_peak_3(x1, x2, x3):
+    v14, = shared_component_18(x1, x2, x3, (x1.shape[0], 1, 1, 1, 1), jnp.dtype('float32'), (1, 2, 3, 4))
     return (v14,)
 
 
@@ -97,7 +112,7 @@ def _softplus_0(x1, x2, x3):
     v4 = lax.eq_p.bind(x1, np.array(float('inf'), dtype=jnp.dtype('float32')))
     v5 = lax.broadcast_in_dim_p.bind(
         np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
-        broadcast_dimensions=(), sharding=None)
+        broadcast_dimensions=(), sharding=_generated.placed_like(x1))
     v6 = lax.select_n_p.bind(v4, x1, v5)
     v7 = lax.eq_p.bind(x3, np.array(float('inf'), dtype=jnp.dtype('float32')))
     v8 = lax.select_n_p.bind(v7, x3, v5)
@@ -188,6 +203,10 @@ _compensated_pair_sum_forms = _generated.Forms(single=True, cases={
         _compensated_pair_sum_2,
     ('accurate', 'sm90', (*('float32[4]',) * 4, 'float32[1]')):
         _compensated_pair_sum_2,
+    ('default', 'sm90', (*('float32[5]',) * 4, 'float32[1]')):
+        _compensated_pair_sum_3,
+    ('accurate', 'sm90', (*('float32[5]',) * 4, 'float32[1]')):
+        _compensated_pair_sum_3,
 }, shaped=False)
 
 
@@ -209,6 +228,10 @@ _compensated_sum_forms = _generated.Forms(single=True, cases={
         _compensated_sum_2,
     ('accurate', 'sm90', (*('float32[4]',) * 2, 'float32[1]')):
         _compensated_sum_2,
+    ('default', 'sm90', (*('float32[5]',) * 2, 'float32[1]')):
+        _compensated_sum_3,
+    ('accurate', 'sm90', (*('float32[5]',) * 2, 'float32[1]')):
+        _compensated_sum_3,
 }, shaped=False)
 
 
@@ -269,6 +292,10 @@ _largest_peak_forms = _generated.Forms(single=True, cases={
         _largest_peak_2,
     ('accurate', 'sm90', (*('float32[4]',) * 2, 'float32[1]')):
         _largest_peak_2,
+    ('default', 'sm90', (*('float32[5]',) * 2, 'float32[1]')):
+        _largest_peak_3,
+    ('accurate', 'sm90', (*('float32[5]',) * 2, 'float32[1]')):
+        _largest_peak_3,
 }, shaped=False)
 
 

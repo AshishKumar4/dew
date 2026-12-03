@@ -44,15 +44,15 @@ from dew.algebra.shared_derived import (
     shared_component_4,
     shared_component_12,
     shared_component_13,
-    shared_component_18,
+    shared_component_19,
     shared_component_24,
     shared_component_25,
     shared_component_29,
     shared_component_30,
     shared_component_34,
-    shared_component_40,
     shared_component_41,
-    shared_component_46,
+    shared_component_42,
+    shared_component_47,
     shared_component_49,
     shared_component_50,
 )
@@ -64,7 +64,7 @@ def _decode_e4m3_0(x1):
         jnp.dtype('float32'))
     v15 = lax.mul_p.bind(
         v14, np.array(float.fromhex('0x1.0000000000000p-9'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v20, v21 = shared_component_40(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
+    v20, v21 = shared_component_41(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
     v29, = shared_component_34(
         v21, v7, v20, 126, jnp.dtype('uint32'), 0, lax.shift_left_p, 31, 2143289344, jnp.dtype('float32'))
     return (v29,)
@@ -76,7 +76,7 @@ def _decode_e5m2_0(x1):
         jnp.dtype('float32'))
     v15 = lax.mul_p.bind(
         v14, np.array(float.fromhex('0x1.0000000000000p-16'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v20, v21 = shared_component_40(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
+    v20, v21 = shared_component_41(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
     v22 = lax.or_p.bind(v7, np.array(2139095040, dtype=jnp.dtype('uint32')))
     v23 = lax.bitcast_convert_type_p.bind(v22, new_dtype=jnp.dtype('float32'))
     v24 = lax.eq_p.bind(v21, np.array(124, dtype=jnp.dtype('uint32')))
@@ -196,7 +196,7 @@ def _mxfp8_block_decode_1(x1, x2):
 
 
 def _mxfp8_block_decode_bf16_0(x1, x2):
-    v132, = shared_component_46(
+    v132, = shared_component_47(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
         (x1.shape[0], x2.shape[1], x1.shape[0]), (0, 1), (x1.shape[0], x1.shape[1]),
         jnp.dtype('float8_e4m3fn'), jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p,
@@ -205,7 +205,7 @@ def _mxfp8_block_decode_bf16_0(x1, x2):
 
 
 def _mxfp8_block_decode_bf16_1(x1, x2):
-    v132, = shared_component_46(
+    v132, = shared_component_47(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
         (x1.shape[0], x2.shape[1], 32), (0, 1), (x1.shape[0], x1.shape[1]), jnp.dtype('float8_e4m3fn'),
         jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p, (), 16,
@@ -222,7 +222,7 @@ def _mxfp8_scale_0(x1):
 
 
 def _nvfp4_scale_0(x1):
-    v71, = shared_component_18(
+    v71, = shared_component_19(
         x1, jnp.dtype('uint32'), lax.shift_right_logical_p, 3, lax.shift_left_p, 20, 27, 2280652800,
         jnp.dtype('float32'), jnp.dtype('int32'), 127, 128, 0, 31, 2143289344)
     v72 = lax.bitcast_convert_type_p.bind(v71, new_dtype=jnp.dtype('uint32'))
@@ -469,7 +469,7 @@ def nvfp4_block_decode(*operands, policy: str = 'default', target: str = 'sm90')
 _nvfp4_payload_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (((16, 32), 'uint32'),)):
         functools.partial(
-        shared_component_41, p1=(1, 0), p2=(32, 2, 8), p3=(0, 0, 0), p4=(32, 2, 1), p5=(2,),
+        shared_component_42, p1=(1, 0), p2=(32, 2, 8), p3=(0, 0, 0), p4=(32, 2, 1), p5=(2,),
         p6=lax.shift_left_p, p8=jnp.dtype('uint32'), p9=(0, 0, 1), p10=(32, 2, 2), p12=(0, 0, 2),
         p13=(32, 2, 3), p15=(0, 0, 3), p16=(32, 2, 4), p18=(0, 0, 4), p19=(32, 2, 5), p21=(0, 0, 5),
         p22=(32, 2, 6), p24=(0, 0, 6), p25=(32, 2, 7), p27=(0, 0, 7), p28=(32, 2, 8), p30=(32, 2), p31=(),
@@ -477,7 +477,7 @@ _nvfp4_payload_forms = _generated.Forms(single=True, cases={
         p57=jnp.dtype('float32'), p58=jnp.dtype('int32')),
     ('default', 'sm90', (((32, 64), 'uint32'),)):
         functools.partial(
-        shared_component_41, p1=(1, 0), p2=(64, 4, 8), p3=(0, 0, 0), p4=(64, 4, 1), p5=(2,),
+        shared_component_42, p1=(1, 0), p2=(64, 4, 8), p3=(0, 0, 0), p4=(64, 4, 1), p5=(2,),
         p6=lax.shift_left_p, p8=jnp.dtype('uint32'), p9=(0, 0, 1), p10=(64, 4, 2), p12=(0, 0, 2),
         p13=(64, 4, 3), p15=(0, 0, 3), p16=(64, 4, 4), p18=(0, 0, 4), p19=(64, 4, 5), p21=(0, 0, 5),
         p22=(64, 4, 6), p24=(0, 0, 6), p25=(64, 4, 7), p27=(0, 0, 7), p28=(64, 4, 8), p30=(64, 4), p31=(),
