@@ -954,10 +954,11 @@ def extents(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...], dimension_nu
 
 def _bias_added(acc: jax.Array, bias: jax.Array) -> jax.Array:
     """A dense product's bias added to its accumulator in the GEMM's epilogue (`bias_epilogue`), the bias
-    held at least fp32 (float64 under the test lane's wide CPU arithmetic), so the sum rounds once to the
-    output's. Its gradient is the epilogue's reverse pass, which sums a `[1, N]` side's cotangent over the
-    rows as the bias's own rule does (`precision.broadcast_summed`)."""
-    return acc + bias
+    held at least fp32 and taken at the accumulator's width (float64 under the test lane's wide CPU
+    arithmetic), so the sum rounds once to the output's. Its gradient is the epilogue's reverse pass, which
+    sums a `[1, N]` side's cotangent over the rows as the bias's own rule does
+    (`precision.broadcast_summed`)."""
+    return acc + bias.astype(acc.dtype)
 
 
 def bias_epilogue(bias: jax.Array, width: int) -> Hook | None:
