@@ -625,7 +625,7 @@ def test_grouped_gated_experts_hands_off_default_a100_cutlass_down():
             assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, scatter=table)
 
 
-def test_retained_4b_gh200_selects_paired_only_for_the_measured_geometry_and_rung():
+def test_4b_gh200_selects_paired_only_for_its_measured_geometries_and_rungs():
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import Residual, recomputing
     from tools.timing_cases import DENSE, TOKENS
@@ -655,7 +655,10 @@ def test_retained_4b_gh200_selects_paired_only_for_the_measured_geometry_and_run
     # The measured cell's training step, its reverse mode's products too, runs M-AL-15's Mosaic launches.
     assert route(products=True) == {"mosaic"}
     assert route(tokens=TOKENS // 2) == ["apart"]
-    assert route(keep=False) == ["apart"]
+    # The ordinary rung's measured cell (M-AL-16): paired, its products Mosaic's.
+    assert route(keep=False) == ["fused"]
+    assert route(keep=False, products=True) == {"mosaic"}
+    assert route(keep=False, tokens=TOKENS // 2) == ["apart"]
     assert route(device="NVIDIA H100 80GB HBM3") == ["apart"]
     assert route(limit=7.0) == ["apart"]
     assert route(precision="highest") == ["apart"]
