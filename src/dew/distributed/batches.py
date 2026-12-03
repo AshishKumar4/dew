@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import functools
 import json
 import logging
 import pickle
@@ -163,7 +164,13 @@ def placed_abstract(mesh: Mesh, batch: Batch, *, whole: bool = False) -> Batch:
     return jax.tree.map(shape, batch, batch_shardings(mesh, batch))
 
 
-def shard_batch(mesh: Mesh, batch: Batch, reads: Mapping[Signature, tuple[bool, ...]] | None = None) -> Batch:
+type Reads = Callable[[Batch, Signature], tuple[bool, ...] | None]
+"""Which leaves of a batch the step compiled for it reads (`step_reads`), found by the batch's host fields
+(`split_fields`; the phase it was read in, `dew.batch.PHASE`, which says which step) and its signature as
+placed (`batch_signature`); None where no step was compiled for it yet."""
+
+
+def shard_batch(mesh: Mesh, batch: Batch, reads: Reads | None = None) -> Batch:
     """Assemble this process's share of each array into a globally sharded one.
 
     The placed batch owns its memory because reader buffers are borrowed until
@@ -183,15 +190,16 @@ def shard_batch(mesh: Mesh, batch: Batch, reads: Mapping[Signature, tuple[bool, 
     drew. One process changes nothing and keeps the omission the fused
     attention kernel wants.
 
-    `reads` holds, by the signature of a batch as placed (`batch_signature`
-    of what this returns), which of its leaves the step compiled for it reads
-    (`step_reads`); one it does not read stays on the host, no transfer
-    made, the reader's buffer still released at the next read: a copy of its
-    own where this process holds every row, else a stand-in of the placed
-    shape, which the executable checks and drops, its values unread. A
-    batch whose placed signature it lacks is placed whole. The lookup is
-    here, where the placed shapes are made, so the step that publishes a
-    mask and the placement that reads it name one batch alike.
+    `reads` says, by the batch's host fields and its signature as placed
+    (`batch_signature` of what this returns), which of its leaves the step
+    compiled for it reads (`step_reads`); one it does not read stays on the
+    host, no transfer made, the reader's buffer still released at the next
+    read: a copy of its own where this process holds every row, else a
+    stand-in of the placed shape, which the executable checks and drops, its
+    values unread. A batch whose step it names no mask of is placed whole.
+    The lookup is here, where the host fields are set apart and the placed
+    shapes are made, so the step that publishes a mask and the placement that
+    reads it name one batch alike, the phase it was read in among it.
 
     The rule is deliberately local. Placement runs on
     `DevicePrefetchIterator`'s worker thread while the step's collectives run
@@ -201,16 +209,21 @@ def shard_batch(mesh: Mesh, batch: Batch, reads: Mapping[Signature, tuple[bool, 
     request, belongs where the caller's own collectives are issued.
     """
     device, host = split_fields(batch)
-    if host:
-        # A field no device holds (`placeable`) stays on the host, where host code reads it.
-        return with_host(shard_batch(mesh, device, reads), host)
+    placed = _shard_device(mesh, device, None if reads is None else functools.partial(reads, host))
+    # A field no device holds (`placeable`) stays on the host, where host code reads it.
+    return with_host(placed, host) if host else placed
+
+
+def _shard_device(mesh: Mesh, batch: Batch, reads: Callable[[Signature], tuple[bool, ...] | None] | None
+                  ) -> Batch:
+    """`shard_batch` of a batch's device fields, `reads` the mask of its step by its placed signature."""
     batch = filled_validity(batch) if jax.process_count() > 1 else batch
     cpu = all(device.platform == "cpu" for device in mesh.devices.flat)
     leaves, tree = jax.tree.flatten(batch)
     placed = _placed_rows(mesh)
     signature = tree, tuple(jax.ShapeDtypeStruct(placed(np.shape(leaf)), jnp.result_type(leaf))
                             for leaf in leaves)
-    read = (reads or {}).get(signature, (True,) * len(leaves))
+    read = (None if reads is None else reads(signature)) or (True,) * len(leaves)
     # An unread leaf is still an argument the executable checks against the placed shapes before it
     # drops it, so in a pool, whose process holds a share of the rows, it is a zero-cost stand-in
     # of the placed shape; a process that holds every row keeps its own copy.
@@ -358,9 +371,9 @@ class DevicePrefetchIterator:
     placement, on the same worker and after its checkpoint position is read.
     `peek` returns the first batch so prepared, on the host, before the worker
     places anything; the worker places it, and reads on, from the first `next`.
-    `reads` holds, by the placed batch's signature, which leaves a compiled
-    step reads (`step_reads`); a batch of a signature it lacks, its step not
-    yet compiled, is placed whole (`shard_batch`).
+    `reads` says which leaves the compiled step of a batch reads, by its host
+    fields and its placed signature (`Reads`, `step_reads`); a batch whose
+    step is not yet compiled is placed whole (`shard_batch`).
     Analytical per-row telemetry therefore travels with its own batch and
     never requires a synchronous device-to-host read in the step loop.
 
@@ -373,7 +386,7 @@ class DevicePrefetchIterator:
 
     def __init__(self, iterator: Iterator, mesh: Mesh, depth: int = PREFETCH_DEPTH,
                  source_state: bytes | None = None, *, prepare: Callable[[Batch], Batch] | None = None,
-                 reads: Mapping[Signature, tuple[bool, ...]] | None = None,
+                 reads: Reads | None = None,
                  restore: Callable[[Checkpointable, bytes], None] = restore_position,
                  primed: tuple[Batch, Position | None] | None = None):
         if depth <= 0:
@@ -407,7 +420,7 @@ class DevicePrefetchIterator:
         # The worker places batches by the rules its creator reads, which flax
         # keeps per thread (`batch_shardings`).
         self._rules = nn.get_logical_axis_rules()
-        self._reads = {} if reads is None else reads
+        self._reads = reads
         # The first batch, read and prepared and held on the host while `_placing` is unset, which the
         # first `next` sets (`peek`).
         self._first: Batch | None = None

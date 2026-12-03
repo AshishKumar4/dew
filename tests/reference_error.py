@@ -162,9 +162,8 @@ from dew.parity import (
     _staged,
     _term_leaves,
     _verdict,
-    float_leaf,
-    heavy_masks,
     log_errors,
+    modelled_heavy_masks,
     recorded_kinds,
 )
 from dew.parity_stages import REDRAW, staged_units
@@ -921,13 +920,10 @@ def _over_orders(first: list[Paired], later: list[Paired]) -> list[Paired]:
 def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioning:
     """Check 1's conditioning of `reference_fn` (dew.parity's `Conditioning`): its rounding scale at a draw as
     its arm runs (`summed_as_run`, a window loop's by window), or `scale(inputs, seed)` where its program is
-    not one here (`assert_as_exact`'s `conditioning_scale`), and its heavy elements over `seeds`: each
-    element's share of the reference's modelled squared rounding error there (its scale squared, the
-    float64 model every arm is weighed by) past its uniform share of its row (`heavy_masks`). Modelled, the
-    classes are the same in every process on every host, as the judge of a site whose map tasks ran on
-    several host classes needs (`Conditioning.digest`): read off the reference's own float32 errors, they
-    were its host's arithmetic, and a map task on an EPYC 7713 classed chunk_adaptation's one-token window
-    apart from those on a 9684X (train 1597). A recording that keeps no outputs gives its conditioning whole
+    not one here (`assert_as_exact`'s `conditioning_scale`), and its heavy elements over `seeds`, classed by
+    the reference's modelled rounding there as a recording classes them (`parity.modelled_heavy_masks`),
+    the same in every process on every host, as the judge of a site whose map tasks ran on several host
+    classes needs (`Conditioning.digest`). A recording that keeps no outputs gives its conditioning whole
     (`recorded_weighing`: the scale, the heavy elements and the reference's weighed evidence, each read when
     it was made), and nothing here is run."""
     from rounding_bound import rounding_scale
@@ -949,21 +945,13 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
                                 is_leaf=lambda leaf: leaf is None)
 
     def modelled(seed):
-        # The scale beside a truth of zeros of its shape, each output leaf's: a leaf no rounding scale is
-        # stated for (a non-floating output's) a truth of its own dtype, which classes none.
+        # Its float64 truth beside the scale there, by the truth's leaves.
         inputs = draw(seed)
         with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
             truth = jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
-        structure = jax.tree.structure(truth)
-        scales = structure.flatten_up_to(scale_of(inputs, seed))
-        leaves = structure.flatten_up_to(truth)
-        filled = [np.zeros(np.shape(leaf), np.float64) if scale is None else np.asarray(scale)
-                  for leaf, scale in zip(leaves, scales, strict=True)]
-        return (structure.unflatten(filled),
-                structure.unflatten([np.zeros(np.shape(leaf), np.float64) if float_leaf(leaf) else leaf
-                                     for leaf in leaves]))
+        return truth, jax.tree.structure(truth).flatten_up_to(scale_of(inputs, seed))
 
-    return Conditioning(scale_of, heavy_masks(map(modelled, seeds)))
+    return Conditioning(scale_of, modelled_heavy_masks(map(modelled, seeds)))
 
 
 def _truth_and_terms(truth_fn, terms_fn, inputs):

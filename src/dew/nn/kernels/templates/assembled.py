@@ -243,7 +243,7 @@ def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spill
 
 def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> list[Binary]:
     """`binaries`' reading of an executable as XLA serializes it (a program's, or a kernel's compiled alone,
-    `report.compiled_alone`)."""
+    `lowered.compiled_alone`)."""
     return _decode_entries(carried_entries(_thunk_protos(serialized)), decoded=decoded, spills=spills)
 
 def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, int]]:
