@@ -881,18 +881,6 @@ class Normalized(grain.MapTransform):
         return {**element, self.field: unicodedata.normalize(self.form, text)}
 
 
-@dataclasses.dataclass(frozen=True)
-class MinChars:
-    """Whether the text in `field` holds at least `count` characters."""
-
-    count: int
-    field: str = "text"
-    reason = "too_short"
-
-    def __call__(self, element: Batch) -> bool:
-        return len(str(element[self.field])) >= self.count
-
-
 class Curated(abc.ABC):
     """A record step over one of DataTrove's document filters: the record where the filter keeps the
     text in `field`, else `Rejected` with the reason the filter names, or the step's own. The filter
