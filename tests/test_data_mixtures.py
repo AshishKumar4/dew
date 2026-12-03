@@ -1027,8 +1027,7 @@ def test_a_ramped_stream_reads_the_records_the_flat_stream_reads():
     stream = ramped(indexed_data(64, 4), Ramp(start=2, increment=1, samples=6)).train(DataPartition())
     ramp = taken(stream, 24)
 
-    # Two steps of two, one of three, then the run's own four: the schedule
-    # `test_the_ramp_reads_the_batch_maxtext_reads_at_every_step` pins.
+    # Two steps of two, one of three, then the run's own four.
     assert [len(step) for step in ramp] == [2, 2, 3] + [4] * 21
     assert [value for step in ramp for value in step] == flat[:sum(
         len(step) for step in ramp)]

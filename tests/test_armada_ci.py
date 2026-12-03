@@ -225,6 +225,23 @@ def test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on(ci
     assert run("GenuineIntel-6-143") == 12
 
 
+def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path):
+    """A CPU task's shared key holds the lock its environment is built from (.armada.json's key) and no other,
+    so a CUDA or site lock's change reuses every CPU row; a GPU lane's (`lane_inputs`) holds every lock, so
+    the same change reruns its files on the new wheels (Main, 2026-11-20: a CUDA wheel bump ran a train's CPU
+    suite cold)."""
+    for name, text in {".armada.json": '{"environment": {"base": "debian", "key": ["locks/cpu.txt"]}}\n',
+                       "locks/cpu.txt": "jax==1\n", "locks/cuda12.txt": "jax-cuda12-plugin==1\n"}.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    cpu, gpu = ci.shared("3.12"), ci.lane_inputs("3.12")
+    (tmp_path / "locks/cuda12.txt").write_text("jax-cuda12-plugin==2\n")
+    assert ci.shared("3.12") == cpu and ci.lane_inputs("3.12") != gpu
+    gpu = ci.lane_inputs("3.12")
+    (tmp_path / "locks/cpu.txt").write_text("jax==2\n")
+    assert ci.shared("3.12") != cpu and ci.lane_inputs("3.12") != gpu
+
+
 def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp_path, monkeypatch,
                                                                          cache_worker):
     """A fixture's arrival reruns the files whose runs opened it, listed its directory, or asked whether it

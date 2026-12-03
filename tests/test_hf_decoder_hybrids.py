@@ -19,9 +19,10 @@ from dew.interop import Pretrained
 from dew.interop.hf_decoders import translate_config, translate_weights
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
-DECODE_SEEDS = {"qwen35": 8, "qwen3_next": 8, "gemma3n": 32}
+DECODE_SEEDS = {"qwen35": 8, "qwen3_next": 32, "gemma3n": 64}
 """Each checkpoint's declared check-1 seeds for its cached decode against its parallel forward, sized by
-`seeds_for` on armada."""
+`seeds_for` on armada; Qwen3-Next's and Gemma 3n's (over two rows) on an EPYC 7713, the level that needs
+most, beside a 9684X."""
 
 # --------------------------------------------------------------------------
 # Gemma 4 gaps: per-layer input embeddings and cross-layer KV sharing
@@ -412,16 +413,6 @@ def test_the_fused_delta_net_projection_is_read_by_key_head_group():
     assert float(np.abs(np.asarray(split.apply({"params": whole}, x)) - wanted).max()) > 1e-2
 
 
-@attending("reference")
-def test_a_qwen3_next_checkpoint_decodes_as_it_scores_in_parallel():
-    """The fused delta net's conv and recurrent states through the cache: a prefill and single-token
-    steps on par with the parallel forward at each step's width from float64 over drawn rows that clear
-    its routing (check 1, ledger 2739)."""
-    assert_decodes_as_it_scores(Pretrained.load(QWEN3_NEXT, dtype="float32", max_seq_len=16),
-                                "qwen3_next decode", seeds=DECODE_SEEDS["qwen3_next"], prefill=4, length=12,
-                                salt=0x2739)
-
-
 # ---------------------------------------------------------------------------
 # Gemma 3n: AltUp's residual copies, LAuReL, activation sparsity, per-layer widths
 # ---------------------------------------------------------------------------
@@ -448,11 +439,17 @@ def test_gemma3n_logits_match_the_reference_implementation():
     assert "k_proj" not in params["layers_3"]["self_attn"]
 
 
+DECODED = {"qwen3_next": (QWEN3_NEXT, 4), "gemma3n": (GEMMA3N, 1)}
+"""Each checkpoint whose cached decode rides a state of its own, and its prefill's tokens: Qwen3-Next's fused
+delta net's conv and recurrent states, Gemma 3n's stream of copies through its KV cache."""
+
+
 @attending("reference")
-def test_gemma3n_decodes_through_the_cache_as_it_scores_in_parallel():
-    """The stream of copies rides the decode path: single-token steps through the KV cache on par with
-    the whole sequence at each step's width from float64 over drawn rows that clear its gaussian top-k
-    (check 1, ledger 2739)."""
-    assert_decodes_as_it_scores(Pretrained.load(GEMMA3N, dtype="float32", max_seq_len=16),
-                                "gemma3n decode", seeds=DECODE_SEEDS["gemma3n"], prefill=1, length=12,
-                                salt=0x2739, rows=1)
+@pytest.mark.parametrize("name", sorted(DECODED))
+def test_a_checkpoint_decodes_through_its_cache_as_it_scores_in_parallel(name):
+    """A checkpoint's state through its decode cache (`DECODED`): a prefill and single-token steps on par
+    with the parallel forward at each step's width from float64 over drawn rows that clear its selections,
+    Qwen3-Next's routing, Gemma 3n's gaussian top-k (check 1, ledger 2739)."""
+    fixture, prefill = DECODED[name]
+    assert_decodes_as_it_scores(Pretrained.load(fixture, dtype="float32", max_seq_len=16), f"{name} decode",
+                                seeds=DECODE_SEEDS[name], prefill=prefill, length=12, salt=0x2739)

@@ -4,6 +4,8 @@ import json
 import threading
 from pathlib import Path
 
+import jax
+import numpy as np
 import optax
 import pytest
 from decision_support import decision_rows
@@ -29,7 +31,8 @@ def example():
 @pytest.fixture(scope="module")
 @attending("xla")
 def decide() -> Decide:
-    return Decide.from_pretrained(FIXTURES / "tiny")
+    # Float32 masters, as a decision run trains (`DecisionObjective` keeps a task's weights as loaded).
+    return Decide.from_pretrained(FIXTURES / "tiny", param_dtype="float32")
 
 
 class Counted:
@@ -61,6 +64,51 @@ class Counted:
 
     def answer(self, payload, outputs):
         return self.task.answer(payload, outputs)
+
+
+@attending("xla")
+def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_float32_masters(tmp_path):
+    """A release stored in bfloat16 (as GLiDE-9B's is) loads as a task in its stored dtype unless told
+    another (`Decide.from_pretrained`'s `param_dtype`, as `dew.inference.pipeline`'s): its weights' dtypes
+    a bfloat16 load's, its floating weights fewer resident bytes than a float32 load's of the same values,
+    which holds each exactly widened; and a run from that float32 load steps float32 masters: one Adam step
+    at a rate below the weights' bfloat16 resolution moves weights a bfloat16 weight's rounding keeps."""
+    import jax.numpy as jnp
+
+    Decide.from_pretrained(FIXTURES / "tiny", param_dtype="bfloat16").save_pretrained(tmp_path / "release")
+    release = tmp_path / "release"
+    served = Decide.from_pretrained(release, dtype="bfloat16")
+    narrow = Decide.from_pretrained(release, dtype="bfloat16", param_dtype="bfloat16")
+    wide = Decide.from_pretrained(release, dtype="bfloat16", param_dtype="float32")
+
+    def floating(task):
+        return [leaf for leaf in jax.tree.leaves(task.variables) if jnp.issubdtype(leaf.dtype, jnp.floating)]
+
+    def resident(task):
+        return sum(leaf.size * leaf.dtype.itemsize for leaf in floating(task))
+
+    assert jax.tree.map(lambda leaf: leaf.dtype, served.variables) == jax.tree.map(
+        lambda leaf: leaf.dtype, narrow.variables)
+    assert resident(served) < resident(wide)
+    for held, widened in zip(floating(served), floating(wide), strict=True):
+        assert widened.dtype == jnp.float32
+        np.testing.assert_array_equal(np.asarray(held, np.float32), np.asarray(widened))
+
+    asked = Example("the card was charged twice", {"q": Choice("Which team?", ["cards", "loans", "fraud"])},
+                    {"q": "cards"})
+    objective = DecisionObjective(wide)
+    start = objective.init(jax.random.key(0))
+    state = Trainer(objective, optax.adam(1e-5), key=0).fit(
+        decision_rows([asked] * 8, 8, objective=objective.data()), steps=1, log_every=100)
+    before, after = (jax.tree.leaves(tree["params"]) for tree in (start, state.variables))
+    lost = 0
+    for first, stepped in zip(before, after, strict=True):
+        first, stepped = np.asarray(first), np.asarray(stepped)
+        assert stepped.dtype == np.float32
+        # A weight the step moved whose move a bfloat16 weight rounds away: rounded to bfloat16, the stepped
+        # master is the weight it started from (each a bfloat16 value, the release's).
+        lost += int(np.sum((stepped != first) & (stepped.astype(jnp.bfloat16) == first.astype(jnp.bfloat16))))
+    assert lost > 0
 
 
 @attending("xla")

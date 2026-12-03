@@ -5,6 +5,7 @@ table's and the given memories' cotangents are the walk's: the chunked op's port
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.algebra import scan
 from dew.nn.sharding import varying_like
@@ -44,26 +45,29 @@ def taken_up(h, added: bool = False, turned: bool = False):
     return h, None
 
 
-def _opened(given, table, slot, adds, entry, document, turning=None):
-    """The memory a document's first token enters (the chunked op's `_walk`): its table slot's (`table_read`),
-    the slot it adds to it where the call gives them (`adds` `[D]`, `Chunk.adds`: zero, none), turned by its
-    document's load rotation where the call gives one (`Forked.turning` `(cos, sin)` `[D, A]`: minus its own
-    turns, so it reads in its own last token's frame, `templates.recurrence.turned`), and where the call gives
-    one, its entry write (its keys turned so already), `weight sum_r key_r value_r^T` of document `document`'s
-    operands (`entry` `(key [D, R, Dk], value [D, R, Dv], weight [D])`), formed for that document alone."""
-    taken = table_read(given, table, slot)
-    if adds is not None:
-        taken = taken + table_read(given, table, adds[document])
-    if turning is not None:
-        taken = scan.rotated(taken, *(part[document] for part in turning), axis=-2)
-    if entry is None:
-        return taken
-    key, value, weight = (x[document] for x in entry)
-    # The weight inside the contraction, so its gradient is one too (`dot_general`'s accumulation): summed
-    # after, the SSD port's took 1.6 to 1.9 times the error each document alone takes from float64.
-    # Its terms summed aligned to the largest, which may leave fp32's range where the sum is in it.
-    written = entry_write(key, value, weight)
-    return taken + written.astype(taken.dtype)
+def _opened_scaled(given, table, slot, adds, entry, document, turning=None):
+    """`_opened` with an exact power-of-two scale (`1.0` or `4.0`) carried out of a turned load whenever
+    the opening sum or entry write exceeds `2^125` in fp32, so rotating into the document's last-token frame
+    cannot overflow before the walk applies the decay."""
+    first = table_read(given, table, slot)
+    second = None if adds is None else table_read(given, table, adds[document])
+    written = None if entry is None else entry_write(*(x[document] for x in entry)).astype(first.dtype)
+    one = jnp.asarray(1., first.dtype)
+    if turning is None:
+        taken = first if second is None else first + second
+        return (taken if written is None else taken + written), one
+    # Pick one representation from the individual terms: the sum itself may already be infinite.
+    peak = jnp.max(jnp.abs(first))
+    for term in (second, written):
+        if term is not None:
+            peak = jnp.maximum(peak, jnp.max(jnp.abs(term)))
+    large = (jax.lax.stop_gradient(peak) > np.float32(2. ** 125)) & (first.dtype == jnp.float32)
+    scale = jnp.where(large, jnp.asarray(4., first.dtype), one)
+    taken = first / scale
+    if second is not None:
+        taken = taken + second / scale
+    taken = scan.rotated(taken, *(part[document] for part in turning), axis=-2)
+    return (taken if written is None else taken + written / scale), scale
 
 
 def _hooks(given, entry, adds, loads, stores, begun, turning=None):
@@ -71,14 +75,25 @@ def _hooks(given, entry, adds, loads, stores, begun, turning=None):
     the call's given memories and entry operands beside it, so their cotangents are the walk's: before a
     document's first token, the state it enters its memory (`_opened`); after its last, its state left in
     its stored slot (`table_stored`)."""
-    def before(t, h, carried):
-        table, given, entry = carried
-        taken = _opened(given, table, loads[t], adds, entry, begun[t], turning)
-        return jnp.where(loads[t] >= 0, taken.astype(h.dtype), h), carried
+    def before(t, h, step, carried):
+        table, given, entry, *units = carried
+        taken, scale = _opened_scaled(given, table, loads[t], adds, entry, begun[t], turning)
+        opened = loads[t] >= 0
+        if units:
+            scale = jnp.where(opened, scale, units[0])
+            step = {**step, 'v': step['v'] / scale.astype(step['v'].dtype)}
+            carried = (table, given, entry, scale)
+        return jnp.where(opened, taken.astype(h.dtype), h), step, carried
 
-    def after(t, h, carried):
-        table, given, entry = carried
-        return table_stored(table, stores[t], h), given, entry
+    def after(t, h, output, carried):
+        table, given, entry, *units = carried
+        if units:
+            # A discarded slot and an internal continuation never need a physical FP32 word.
+            write_scale = jnp.where(stores[t] > 0, units[0], 1.)
+            h = h * write_scale
+            if output is not None:
+                output = output * units[0].astype(output.dtype)
+        return output, (table_stored(table, stores[t], h), given, entry, *units)
 
     return before, after
 
@@ -111,6 +126,7 @@ def forked_steps(forms, operands, given, forked, held: int, documents: int, deca
     reaching = (given, *jax.tree.leaves(operands), *jax.tree.leaves(forked))
     decayed = varying_like(decayed, *reaching)
     zero_decay, zero = jnp.zeros_like(decayed), varying_like(jnp.zeros_like(given[0]), *reaching)
+    one = varying_like(jnp.asarray(1.0, zero.dtype), *reaching)
 
     def segment(carried, first, after):
         """The walk past the segment from token place `first` up to `after` (the next segment's origin, or
@@ -121,29 +137,51 @@ def forked_steps(forms, operands, given, forked, held: int, documents: int, deca
         # Entering a new chunk, its memory is the one the chunk before left.
         new = chunk != held_chunk
         memory_in = jax.tree.map(lambda a, b: jnp.where(new, a, b), leaving, chunk_in)
-        entering = entering.at[chunk].set(jnp.where(new, memory_in[1], entering[chunk]))
+        if turning is None:
+            entering = entering.at[chunk].set(jnp.where(new, memory_in[1], entering[chunk]))
+        else:
+            entering = tuple(buf.at[chunk].set(jnp.where(new, part, buf[chunk]))
+                             for buf, part in zip(entering, memory_in[1:], strict=True))
         continuing = ~starts[chunk, origin]
-        memory = jnp.where(continuing, memory_in[1],
-                           _opened(given, table, loads[chunk, origin], adds, entry, begun[chunk, origin],
-                                   turning))
-        window = forms.prepare(jax.tree.map(lambda x: x[chunk], operands), window=(origin, through))
+        opened, open_scale = _opened_scaled(given, table, loads[chunk, origin], adds, entry,
+                                            begun[chunk, origin], turning)
+        memory = jnp.where(continuing, memory_in[1], opened)
+        mem_scale = jnp.where(continuing, memory_in[2], open_scale)
+        chunk_ops = jax.tree.map(lambda x: x[chunk], operands)
+        if turning is not None:
+            inv_scale = (one / mem_scale).astype(chunk_ops["v"].dtype)
+            chunk_ops = {**chunk_ops, "v": chunk_ops["v"] * inv_scale}
+        window = forms.prepare(chunk_ops, window=(origin, through))
         decay = jnp.where(continuing, memory_in[0], zero_decay)
         left, kept = forms.step((decay, memory), window)
         out = forms.mapped(window, (decay, memory), kept)
+        if turning is not None:
+            out = out * mem_scale.astype(out.dtype)
+            peak = jax.lax.stop_gradient(jnp.max(jnp.abs(left[1])))
+            can_unscale = ((mem_scale == one) | (peak <= np.float32(3.5 * 2.0 ** 126) / mem_scale)
+                           | (stores[chunk, through] > 0))
+            left_h = jnp.where(can_unscale, left[1] * mem_scale, left[1])
+            left_scale = jnp.where(can_unscale, one, mem_scale)
+        else:
+            left_h, left_scale = left[1], mem_scale
         rows = (place >= origin) & (place <= through)
         outputs = outputs.at[chunk].set(jnp.where(rows[:, None], out, outputs[chunk]))
-        table = table_stored(table, stores[chunk, through], left[1])
+        table = table_stored(table, stores[chunk, through], left_h)
         ends = through == count - 1
-        leaving = jax.tree.map(lambda a, b: jnp.where(ends, a, b), left, leaving)
+        left_state = (left[0], left_h, left_scale)
+        leaving = jax.tree.map(lambda a, b: jnp.where(ends, a, b), left_state, leaving)
         return (memory_in, chunk, leaving), table, outputs, entering
 
     # A forked walk's forms are a single state's, which keep nothing for their outputs (a pair walks none).
     shaped = jax.eval_shape(lambda chunk: forms.mapped(forms.prepare(chunk), (decayed, zero), None),
                             jax.tree.map(lambda x: x[0], operands))
     table = varying_like(jnp.zeros((held, *given.shape[1:]), given.dtype), *reaching)
-    start = (((decayed, zero), varying_like(jnp.asarray(-1), origins), (decayed, zero)), table,
-             varying_like(jnp.zeros((chunks, *shaped.shape), shaped.dtype), *reaching),
-             varying_like(jnp.zeros((chunks, *zero.shape), zero.dtype), *reaching))
+    empty_state = (decayed, zero, one)
+    checkpoint = varying_like(jnp.zeros((chunks, *zero.shape), zero.dtype), *reaching)
+    if turning is not None:
+        checkpoint = (checkpoint, varying_like(jnp.ones((chunks,), zero.dtype), *reaching))
+    start = ((empty_state, varying_like(jnp.asarray(-1), origins), empty_state), table,
+             varying_like(jnp.zeros((chunks, *shaped.shape), shaped.dtype), *reaching), checkpoint)
     def walked(carried, at):
         first = origins[at]
         moved = segment(carried, first, origins[at + 1])
@@ -153,7 +191,7 @@ def forked_steps(forms, operands, given, forked, held: int, documents: int, deca
         return jax.lax.cond(at < segments, walked, lambda carried, at: carried, carried, at), None
 
     ((_, _, last), table, outputs, entering), _ = jax.lax.scan(step, start, jnp.arange(chunks + documents))
-    return outputs, entering, last[1], table
+    return outputs, entering, last[1] * last[2], table
 
 
 def most_segments(h, added: bool, turned: bool):
@@ -175,18 +213,19 @@ def forked_replay(replay, operands, given, forked, held: int):
     table = varying_like(jnp.zeros((held, *given.shape[1:]), given.dtype), *reaching)
 
     def chunked(carried, chunk):
-        h, table = carried
+        h, table, *units = carried
         chunk, load, store, begin = chunk
         before, after = _hooks(given, entry, adds, load, store, begin, turning)
-        outputs, h, (table, _, _) = replay(chunk, h, (before, after, (table, given, entry)))
-        return (h, table), outputs
+        outputs, h, (table, _, _, *units) = replay(chunk, h, (before, after, (table, given, entry, *units)))
+        return (h, table, *units), outputs
 
-    (h, _), outputs = jax.lax.scan(chunked, (varying_like(jnp.zeros_like(given[0]), *reaching), table),
-                                   (operands, loads, stores, begun))
-    return outputs, h
+    units = () if turning is None else (varying_like(jnp.asarray(1., given.dtype), *reaching),)
+    (h, _, *units), outputs = jax.lax.scan(chunked, (varying_like(jnp.zeros_like(given[0]), *reaching),
+                                                     table, *units), (operands, loads, stores, begun))
+    return outputs, h if not units else h * units[0]
 
 
-def forked_adjoint(backward, operands, given, forked, entering, table, d_outputs, d_final):
+def forked_adjoint(forms, operands, given, forked, entering, table, d_outputs, d_final):
     """A forked walk backward (the chunked op's `_walk`'s adjoint), from the row's last memory: each chunk's
     token walk from the memory entering it differentiated with its hooks (`_hooks`), the table it reads the
     walk's last (each slot stored once, before every document that loads it), so a stored slot's cotangent
@@ -201,8 +240,33 @@ def forked_adjoint(backward, operands, given, forked, entering, table, d_outputs
         d_h, d_walked = carried
         chunk, h, d_out, load, store, begin = chunk
         before, after = _hooks(given, entry, adds, load, store, begin, turning)
-        d_entering, d_chunk, d_walked = backward(chunk, (None, h), d_h, d_out,
-                                                 (before, after, (table, given, entry), d_walked))
+        if turning is None:
+            d_entering, d_chunk, d_walked = forms.backward(chunk, (None, h), d_h, d_out,
+                                                           (before, after, (table, given, entry), d_walked))
+        else:
+            normalized, unit = h
+            def propagated(h, ops, own):
+                y, left, (*tables, scale) = forms.replay(
+                    ops, h, (before, after, (*own, unit)))
+                return (y, left, tuple(tables)), scale
+
+            # The token replay may leave a document in different units than it entered. Pass
+            # physical cotangents across chunk boundaries; only the pullback of this chunk uses
+            # the normalized coordinate. Divide very large seeds before multiplying by the
+            # outgoing unit, to avoid 4 * 2^127 in a representable identity pullback.
+            _, pull, left_unit = jax.vjp(propagated, normalized, chunk, (table, given, entry), has_aux=True)
+            peak = jnp.maximum(jnp.max(jnp.abs(d_h)), jnp.max(jnp.abs(d_out)))
+            for cot in jax.tree.leaves(d_walked):
+                if cot.size:
+                    peak = jnp.maximum(peak, jnp.max(jnp.abs(cot)))
+            cot_unit = jnp.where(jax.lax.stop_gradient(peak) > np.float32(2. ** 125),
+                                 jnp.asarray(4., left_unit.dtype), jnp.ones_like(left_unit))
+            d_entering, d_chunk, d_walked = pull((d_out / cot_unit, d_h * (left_unit / cot_unit),
+                                                  jax.tree.map(lambda x: x / cot_unit, d_walked)))
+            d_entering = d_entering * (cot_unit / unit)
+            d_chunk = {key: value * cot_unit for key, value in d_chunk.items()
+                       if jnp.issubdtype(value.dtype, jnp.inexact)}
+            d_walked = jax.tree.map(lambda x: x * cot_unit, d_walked)
         return (d_entering, d_walked), d_chunk
 
     zeros = jax.tree.map(jnp.zeros_like, (table, given, entry))

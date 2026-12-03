@@ -46,6 +46,7 @@ from diffusers_reference_helpers import (
     returned,
     saved_pipeline,
     tiny_qwen3_encoder,
+    written,
 )
 from float64_schedulers import oracle_of
 from reference_releases import RELEASES
@@ -391,10 +392,7 @@ def main(destination: str) -> None:
                            "width": WIDTH, "steps": STEPS}, "tokens": TOKENS, "seed": SEED,
               "cases": {name: {"config": {**BASE, **case.config}, "grid": list(case.grid),
                                "guidance": list(case.guidance)} for name, case in CASES.items()}}
-    np.savez_compressed(root / "flux2_transformer.npz", allow_pickle=False, **arrays)
-    (root / "flux2_transformer.json").write_text(json.dumps(record, indent=1) + "\n")
-    size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
-    print(f"{root}: {size / 1e6:.2f} MB, {len(CASES)} cases")
+    written(root, "flux2_transformer", arrays, record, len(CASES))
 
 
 if __name__ == "__main__":

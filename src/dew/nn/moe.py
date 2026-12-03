@@ -216,7 +216,7 @@ def expert_softmax(logits: jax.Array) -> jax.Array:
     (`compensated_sum`) and divided by IEEE division (`divided`). A float32 sum of the exponentials in one
     running order left a softmax router's weights 1.74 times as far from float64 as torch's softmax, whose
     vectorized sum rounds less, over vLLM's grouped_topk (tests/test_router_source.py's `softmax`); summed
-    so, 0.66 times. Differentiated as a softmax is (`categorical.softmax_tangent`), as PyTorch's softmax
+    so, 0.66 times. Differentiated as a softmax is (`categorical.tangent_at_logits`), as PyTorch's softmax
     backward takes it, never through its division, whose derivatives were most of a sparse decoder's
     programs (row 12805: 258k of the 376k operations its test's programs held)."""
     return _expert_softmax(logits)
@@ -231,13 +231,13 @@ def _expert_probabilities(logits: jax.Array) -> jax.Array:
 def _expert_tangent(primals, tangents):
     (logits,), (d_logits,) = primals, tangents
     probability = _expert_softmax(logits)
-    return probability, categorical.softmax_tangent(probability, d_logits)
+    return probability, categorical.tangent_at_logits(logits, probability, d_logits)
 
 
 _expert_softmax = contracted("test_an_expert_softmax_holds_every_order")(
     declared_tangent(Protected(), _expert_probabilities, _expert_tangent))
-"""`expert_softmax`'s value with a softmax's tangent (`categorical.softmax_tangent`), its rule reading the
-probabilities again, so a second order meets the rule."""
+"""`expert_softmax`'s value with a softmax's tangent at its logits (`categorical.tangent_at_logits`), its rule
+reading the probabilities again, so a second order meets the rule."""
 
 
 def renormalized_softmax(logits: jax.Array, indices: jax.Array) -> jax.Array:
@@ -512,7 +512,18 @@ class Router(nn.Module):
                 EXPERT_BIAS_COLLECTION, 'tid2eid', declared(jnp.zeros, (None, None)),
                 (self.hash_vocab, self.top_k), jnp.int32)
 
-    def __call__(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None):
+    def __call__(self, x, tokens=None, media=None, routes: Routes | None = None,
+                 blocks=None) -> tuple[jax.Array, jax.Array]:
+        """Each token's chosen experts' weights and the experts `[..., top_k]`."""
+        weights, indices, _ = self.counted(x, tokens, media, routes, blocks, counting=False)
+        return weights, indices
+
+    def counted(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None, *,
+                counting: bool = True) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+        """`__call__`'s weights and experts, and each expert's count of the slots chosen `[E]` int32 where the
+        fused router counts them in its launch (one token row, `kernels.router.routed`'s) and `counting`,
+        else None: the group sizes a dispatch of these slots reads (`expert_dispatch`'s `sizes`, row
+        14176)."""
         logits = self.logits(x)
         if weighs_one(self.top_k, self.normalize_weights, self.weight_sum_min,
                       single_softmax=self.num_experts == 1 and self.score_function == 'softmax'):
@@ -520,14 +531,17 @@ class Router(nn.Module):
         case = RouterCase(whole=not automatic_axes(), plain=self._plain(tokens, media, routes, blocks),
                           experts=self.num_experts, top_k=self.top_k, dtype=jnp.dtype(logits.dtype))
         if select(ROUTER, case).kernel == 'fused':
-            # The softmax router's choice and weights in one launch (`kernels.router`).
-            weights, indices, scores = routed(logits, top_k=self.top_k, normalized=self.normalize_weights)
+            # The softmax router's choice and weights in one launch (`kernels.router`), one token row's
+            # counts beside them where asked.
+            counting = counting and math.prod(logits.shape[:-1]) == 1
+            weights, indices, scores, *counts = routed(logits, top_k=self.top_k,
+                                                       normalized=self.normalize_weights, counted=counting)
             # What it chose by, stated as the unfused router states it (`selection`, a plain router's scores
             # themselves): a capture of its choice reads that call (tests/selection_margins.py, train 1536's
             # review), and a program computes nothing of it.
             self.selection(scores)
             self._sown(logits, scores, indices)
-            return weights * self.routed_scaling_factor, indices
+            return weights * self.routed_scaling_factor, indices, (counts[0] if counts else None)
         scores = self._activated(logits)
         indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
                                  (*scores.shape[:-1], self.top_k), routes)
@@ -543,7 +557,7 @@ class Router(nn.Module):
                 if self.weight_sum_min:
                     total = jnp.maximum(total, self.weight_sum_min)
                 weights = weights / total
-        return weights * self.routed_scaling_factor, indices
+        return weights * self.routed_scaling_factor, indices, None
 
     def _plain(self, tokens, media, routes: Routes | None, blocks) -> bool:
         """Whether this call chooses as a softmax's top-k over its own scores and weighs the chosen by their
@@ -1126,8 +1140,8 @@ def expert_dispatch[Parameters](
         num_experts: int, dispatch: str, output_dtype: Dtype,
         input_weights: jax.Array | None = None, initializing: bool = False,
         capacity_factor: float | None = None,
-        gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None
-        ) -> Projected:
+        gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
+        sizes: jax.Array | None = None) -> Projected:
     """Run every routed token through its expert, and return the slots in
     token order.
 
@@ -1165,6 +1179,13 @@ def expert_dispatch[Parameters](
     scales no input as the tokens, the rows each reads and the slots each
     lands at, no sorted copy of the tokens made, and returns its rows in slot
     order, no un-permute (row 1376).
+
+    `sizes`, each expert's count of the slots `indices` routes `[E]` int32 where the routing's producer
+    counted them in its own launch (`kernels.router.routed`'s `counted`, row 14176), are the group sizes a
+    dispatch that sorts the slots where they are reads in place of counting them again, on one device or on
+    a mesh whose every device holds every row. Where a device's slots are not the routing's whole (a
+    capacity's dropped slots, an exchange's padding and its shards' counts, rows split over the devices),
+    it counts its own, as without them.
     """
     if dispatch not in EXPERT_DISPATCHES:
         raise ValueError(f"dispatch must be one of {EXPERT_DISPATCHES}, got {dispatch!r}")
@@ -1183,6 +1204,10 @@ def expert_dispatch[Parameters](
         # A dropped slot takes the sentinel id past the last expert, which
         # no group counts and no bucket sends.
         indices = jnp.where(positions < capacity, indices, num_experts)
+        # Its dropped slots are counted by no group: the routing's counts no longer its slots'.
+        sizes = None
+    # The slots and their counts where given, as one argument the dispatch's rule holds undifferentiated.
+    routing = indices if sizes is None else (indices, sizes)
     run = functools.partial(
         _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts,
         dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
@@ -1192,9 +1217,9 @@ def expert_dispatch[Parameters](
         # axes, which a jvp rule traced outside them cannot hold; and a
         # pipeline trains, so its forward has nothing to save by reading
         # the kernels as stored.
-        return run(x, indices, _widened(parameters), input_weights)
+        return run(x, routing, _widened(parameters), input_weights)
     at_rung = functools.partial(_at_rung, run, RECOMPUTED.get(), RETAINED.get())
-    return _stored_primal(at_rung, x, indices, parameters, input_weights)
+    return _stored_primal(at_rung, x, routing, parameters, input_weights)
 
 
 def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...], *operands):
@@ -1274,19 +1299,22 @@ _stored_primal = contracted("test_a_stored_expert_primal_holds_every_order")(
 
 def _dispatched[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
-        x: jax.Array, indices: jax.Array, parameters: Parameters,
+        x: jax.Array, indices: jax.Array | tuple[jax.Array, jax.Array], parameters: Parameters,
         input_weights: jax.Array | None, *, parameter_axes: Sequence[LogicalAxes],
         num_experts: int, dispatch: str, output_dtype: Dtype, initializing: bool,
         capacity: int | None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None
         ) -> Projected:
-    """`expert_dispatch` past its checks, over the parameters it is given."""
+    """`expert_dispatch` past its checks, over the parameters it is given, `indices` the slots or the slots
+    and their counts (`expert_dispatch`'s `sizes`), which a dispatch sorting them where they are reads
+    alone."""
+    indices, sizes = indices if isinstance(indices, tuple) else (indices, None)
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     if not exchanging and (initializing or mesh.empty):
         return _sorted_locally(project, x, indices, parameters, input_weights,
-                               num_experts=num_experts, gathered_project=gathered_project)
+                               num_experts=num_experts, gathered_project=gathered_project, sizes=sizes)
     rows = x.shape[0]
     if exchanging:
         # Each expert shard sends tokens of its own: the rows are padded until
@@ -1337,8 +1365,12 @@ def _dispatched[Parameters](
     else:
         inner = functools.partial(_sorted_locally, project, num_experts=num_experts,
                                   gathered_project=gathered_project)
+    # Every device holds every row where no axis larger than one splits them: its slots are the routing's
+    # whole, and the routing's counts its groups' sizes (`expert_dispatch`'s `sizes`).
+    whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
+    counted = sizes if not exchanging and whole else None
 
-    def body(x, indices, parameters, input_weights):
+    def body(x, indices, parameters, input_weights, sizes):
         def gathers(spec: P) -> list[tuple[int, tuple[str, ...]]]:
             """The dimensions a parameter of `spec` gathers over the manual axes, but its experts under
             the exchange."""
@@ -1362,7 +1394,7 @@ def _dispatched[Parameters](
             return checkpoint_name(parameter, GATHERED_WEIGHTS)
 
         projected, observed = inner(x, indices, jax.tree.map(gathered, parameters, held, is_leaf=_layered),
-                                    input_weights)
+                                    input_weights, **({} if sizes is None else {"sizes": sizes}))
         # The largest magnitudes over every device's rows, each stage's its own (a pipeline's stages run
         # other layers).
         return projected, jax.lax.pmax(observed, tuple(sorted(manual - {STAGE_AXIS})))
@@ -1371,9 +1403,10 @@ def _dispatched[Parameters](
     # MaxText hosts its gmm the same way.
     projected, observed = jax.shard_map(
         body, mesh=mesh, axis_names=manual,
-        in_specs=(tokens, routing, held, None if input_weights is None else routing),
+        in_specs=(tokens, routing, held, None if input_weights is None else routing,
+                  None if counted is None else P()),
         out_specs=(P(*routing, None), P()), check_vma=False)(
-            x, indices, parameters, input_weights)
+            x, indices, parameters, input_weights, counted)
     return projected[:rows], observed
 
 
@@ -1381,19 +1414,20 @@ def _sorted_locally[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters,
         input_weights: jax.Array | None, *, num_experts: int,
-        gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None
-        ) -> Projected:
+        gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
+        sizes: jax.Array | None = None) -> Projected:
     """Project every slot of `x`'s tokens where they are: sort the slots by
     expert, gather their token rows and put the results back in slot order
     (or hand `gathered_project` the tokens, the rows each slot reads, the
     slot each lands at and each row's input weight where the input is scaled,
     `Gathered`, and take its rows in slot order). A dropped slot's sentinel id
-    sorts last, outside every group, and its row comes back zero."""
+    sorts last, outside every group, and its row comes back zero. The groups' sizes are `sizes` where the
+    routing counted them (`expert_dispatch`'s), else counted here."""
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     experts = indices.ravel()
     order = jnp.argsort(experts).astype(jnp.int32)
-    sizes = jnp.bincount(experts, length=num_experts)
+    sizes = jnp.bincount(experts, length=num_experts) if sizes is None else sizes
     if gathered_project is not None:
         rows = Gathered(tokens, order // top_k, order,
                         None if input_weights is None else input_weights.ravel()[order])
@@ -1650,7 +1684,10 @@ class ExpertMLP(nn.Module):
         return float32_einsum('...ke,...k->...e', slots.astype(wide),
                           weights.astype(wide), precision=self.precision).astype(slots.dtype)
 
-    def __call__(self, x: jax.Array, weights: jax.Array, indices: jax.Array) -> jax.Array:
+    def __call__(self, x: jax.Array, weights: jax.Array, indices: jax.Array,
+                 sizes: jax.Array | None = None) -> jax.Array:
+        """The routed experts' rows of `x` weighed and summed, each slot of `indices` its expert's; `sizes`,
+        where its router counted them, each expert's count of the slots (`expert_dispatch`'s)."""
         if weights.shape != indices.shape:
             raise ValueError(f"routing {indices.shape} does not describe weights {weights.shape}")
         names = ('up_proj', 'down_proj') if self.activation == 'relu2' else tuple(EXPERT_AXES)
@@ -1667,7 +1704,7 @@ class ExpertMLP(nn.Module):
             project, x, indices, kernels, axes, num_experts=self.num_experts, dispatch=self.dispatch,
             initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights if self.scale_inputs else None,
-            capacity_factor=self.capacity_factor, gathered_project=project)
+            capacity_factor=self.capacity_factor, gathered_project=project, sizes=sizes)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]
@@ -1809,11 +1846,12 @@ class SparseMLP(nn.Module):
         return True
 
     def __call__(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None):
-        weights, indices = self.gate(x, tokens, media, routes, blocks)
+        # The router's counts of its slots where it counts them, the experts' group sizes (row 14176).
+        weights, indices, sizes = self.gate.counted(x, tokens, media, routes, blocks)
         if self.latent_features is None:
-            routed = self.experts(x, weights, indices)
+            routed = self.experts(x, weights, indices, sizes)
         else:
-            routed = self.experts(self.routed_expert_down_proj(x), weights, indices)
+            routed = self.experts(self.routed_expert_down_proj(x), weights, indices, sizes)
             if self.latent_norm is not None:
                 routed = self.routed_expert_norm(routed)
             routed = self.routed_expert_up_proj(routed)

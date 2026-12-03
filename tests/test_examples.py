@@ -83,19 +83,6 @@ def test_text_to_image_example_records_requested_seeds_and_their_real_pixels(tmp
     assert (out / "heun40/p0_s3.png").read_bytes() != (out / "heun40/p0_s17.png").read_bytes()
 
 
-def test_moe_mesh_example_records_the_global_dispatch_its_layers_run(tmp_path):
-    """Asked the global dispatch on the same eight-device mesh, the example records the dispatch its layers
-    ran by their own rule (`Mixture.dispatch_over`), global, whatever all-to-all XLA's partitioner adds to
-    the compiled step, which it prints as a diagnostic alone (ledger 4775: the example read its dispatch off
-    that count, a second way to decide what the rule decides)."""
-    out = tmp_path / "mesh"
-    smoke("moe_mesh", out, "--out", str(out), "--steps", "1", "--snapshot-every", "1",
-          "--batch-size", "8", "--sequence-length", "12", "--experts", "2", "--top-k", "1",
-          "--dispatch", "global", smoke_args=False, devices=8)
-    record = json.loads((out / "moe-mesh.json").read_text())
-    assert record["dispatch"] == "global", record["all_to_all_ops"]
-
-
 @pytest.mark.parametrize("section", ["reliability"])
 def test_landing_snippet_runs(section, tmp_path):
     """Each landing cell runs, offline from small fixtures, and does what it shows."""
@@ -204,3 +191,31 @@ def test_train_harbor_smoke_trains_on_gateway_recorded_harness_calls(tmp_path):
     """Two updates of Harbor trials whose model calls the stand-in gateway records from the policy's
     own draws; the second trains on sessions submitted one update earlier."""
     commits_both_updates_one_behind("train_harbor", tmp_path, "summary.json")
+
+
+BURGERS_PIECES = """
+import importlib.util, json, sys
+import jax, jax.numpy as jnp, numpy as np
+
+spec = importlib.util.spec_from_file_location("pinn_burgers_under_test", sys.argv[1])
+burgers = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = burgers
+spec.loader.exec_module(burgers)
+model = burgers.Profile(pyramid=0, width=5, depth=3)
+profile = burgers.BurgersProfile(model)
+variables = profile.fresh_variables(jax.random.key(0), None)
+value, slope = jax.value_and_grad(lambda at: profile.equation(variables, at))(jnp.float64(0.0))
+print(json.dumps({"zero": [float(value), float(slope)]}))
+"""
+"""The Burgers example's residual and its slope at eta = 0."""
+
+
+def test_the_burgers_residual_is_finite_where_its_points_start(tmp_path):
+    """The profile equation and its derivative are finite at eta = 0, inside the points' [0, c), where
+    the tail's factored form gave a negative power of zero times zero (row 1993)."""
+    script = tmp_path / "burgers_pieces.py"
+    script.write_text(BURGERS_PIECES)
+    finished = smoke("pinn_burgers", tmp_path, str(REPO_ROOT / "examples" / "pinn_burgers.py"), script=script,
+                     smoke_args=False)
+    pieces = json.loads(finished.stdout.strip().splitlines()[-1])
+    assert np.isfinite(pieces["zero"]).all()

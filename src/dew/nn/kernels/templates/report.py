@@ -173,7 +173,7 @@ record of both, a kernel once a refusal (`_record` joins its roles), so whatever
 refusal (`derivation_inputs`, `_proposing`, `refusal_snapshot`) carries what a launch's ladder steps by."""
 
 
-StoredOutcome = Literal["hit", "miss", "invalid", "unstorable"]
+StoredOutcome = Literal["hit", "miss", "unstorable"]
 """A stored derivation's lookup (`dew.algebra.stored`): read from the store, derived afresh and written,
 derived afresh past an entry that failed to read, or derived afresh and not written (a program or a value
 its key or codec does not state)."""
