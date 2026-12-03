@@ -586,6 +586,21 @@ def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> alg
     return functools.partial(_coarse_read_issue, issuer, scale=scale)
 
 
+def _leading_apart(issuer: Issuer, name: str, lhs: Parts, rhs: Parts) -> jax.Array:
+    """`lhs @ rhs`, both in fp32's three bf16 parts, as two sums: the parts' smaller products in one
+    accumulator, the leading parts' product in one of its own, added after (row 15301: in one accumulator
+    the leading product accumulated onto the corrections lost their bits to a tensor core's truncation; each
+    of the six its own, the turned fp32 call's launches spilled at every config on an H100)."""
+    terms = product.terms(len(lhs.refs), len(rhs.refs))
+
+    def part(operand: Parts, index: int) -> Parts:
+        return Parts((operand.refs[index],), jnp.bfloat16)
+
+    (lead_left, lead_right), smaller = terms[-1], terms[:-1]
+    corrections = issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller])
+    return corrections + issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))])
+
+
 def _reverse_products(call: Call, bv: int) -> list:
     """The fragments of `_reverse`'s step's products, issued in turn (`algebra.reverse_carried`): the keys
     against the memory's gradient staged ('values_dv'); the queries read transposed against the output's
@@ -1442,7 +1457,9 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
                 functools.partial(value_column, "out", given), blocks, gate, low, scale, grads.dtype,
                 issuer.summed, laid=laid,
                 column_scale=family.columns_of(beta_ref.at[h, span]) if call.gated_keys else None,
-                value_issue=issuer if max(given.parts, held.parts) > 2 else None, apart=call.apart)
+                value_issue=(functools.partial(_leading_apart, issuer) if max(given.parts, held.parts) > 2
+                             else None),
+                apart=call.apart)
             # The pairs' sum before the scores' gradient's store, so an fp32 call's parts form after the
             # pairs are gone.
             decay_ref.at[h, span][...] = algebra.summed_pairs(pairs, summed, column_sums)
