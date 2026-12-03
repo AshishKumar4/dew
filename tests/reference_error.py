@@ -79,7 +79,9 @@ from arm_arithmetic import (
     FORMATTED,
     Truth,
     drawn_on_the_host,
+    once,
     rounds_nothing,
+    shared,
     summed_as_run,
     unrewritten,
     widened,
@@ -313,9 +315,11 @@ def _truth_program(fn, device=None):
         return fn if device is None or fn.device is not None else Truth(fn.fn, device)
     if isinstance(fn, _Windowed):
         return _Windowed(_truth_program(fn.fn, device))
+    # One program for each truth identity, however many labels built it (`shared`).
+    fn = None if fn is None else shared(fn)
     if fn is None or not _holds_program(fn) or (device is None and hasattr(fn, "lower")):
         return unrewritten(fn)
-    return Truth(fn, device)
+    return once(Truth, fn, device)
 
 
 def with_gradients(fn, *, has_aux: bool = False):
