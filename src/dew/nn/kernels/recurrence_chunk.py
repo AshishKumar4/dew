@@ -2091,9 +2091,9 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     walked = () if forked is None else forked.walked
     if normed is None:
         return _per_product(SCAN.bound(product_kernel), run, *operands, *walked, parameters=(5, 6))
-    # A launch reads what it stores (the norm's read dtype the operands'), a head split each group whole.
-    eligible = (_shard_specs(value.shape, key.shape[2], g.ndim)[0][2] is None
-                or (value.shape[2] // key.shape[2]) % normed.heads == 0) and forced(Choice.RMS_NORM) is None
+    # A launch reads what it stores (the norm's read dtype the operands'), each shard's heads whole groups.
+    (local,) = shard_shapes((value,), (_shard_specs(value.shape, key.shape[2], g.ndim)[0],))
+    eligible = local.shape[2] % normed.heads == 0 and forced(Choice.RMS_NORM) is None
     fuses = jnp.dtype(dtype) == operand == jnp.dtype(normed.read_in or work) and eligible
     return _normed(hooks, normed, SCAN.bound(product_kernel), run, product_kernel, operands, walked,
                    given['z'], given['weight'], work=work, dtype=dtype, fuses=fuses, parameters=(5, 6),
