@@ -104,22 +104,27 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family,
 
 @pytest.mark.parametrize("implementation", ["template", "xla"])
 def test_a_loaded_wider_norm_scale_is_taken_before_the_call(implementation):
-    """A float32 Qwen3 layer whose query norm's scale was loaded float64 at 2^130 (training keeps a loaded
-    leaf as wide as it came): the layer takes that norm itself, before the attention call, as its eager call
-    does (`RMSNorm.rows`; row 15217: narrowed to the fp32 a kernel keeps its sides at it was inf, the query
-    NaN), so its output is the eager call's (the layer with nothing deferred) bit for bit, the template's
-    finite (its operands kept as wide as they come; XLA's softmax narrows the logits to fp32, inf there)."""
+    """A float32 Qwen3 layer whose query norm's scale was loaded float64 (training keeps a loaded leaf as
+    wide as it came), 2^130 on one head column the query projection makes 2^-30 of the others: the
+    portable norm multiplies wide and its product, 2^100, is a float32, where the weight narrowed to the
+    fp32 a kernel keeps its sides at first was inf and the query NaN (row 15217). The deferred call takes
+    that norm before the attention call (`RMSNorm.rows`), as its eager call does: finite, and the eager
+    call's (the layer with nothing deferred) bit for bit."""
     layer = CausalSelfAttention(dataclasses.replace(_context(norm_eps=1e-6, scale_after_cast=True),
                                                     dtype=jnp.float32))
     with jax.enable_x64(new_val=True):
         x = jax.random.normal(jax.random.key(0), (ROWS, TOKENS, WIDTH), jnp.float32)
         params = nn.unbox(layer.init(jax.random.key(1), x))
+        projected = params["params"]["q_proj"]["kernel"]
+        column = jnp.arange(projected.shape[-1]) % layer.ctx.head_dim == 0
+        params["params"]["q_proj"]["kernel"] = jnp.where(column, projected * 2.0 ** -30, projected)
         scale = params["params"]["q_norm"]["scale"]
-        params["params"]["q_norm"]["scale"] = jnp.full(scale.shape, 2.0 ** 130, jnp.float64)
+        params["params"]["q_norm"]["scale"] = jnp.where(jnp.arange(scale.shape[0]) == 0, 2.0 ** 130,
+                                                        1.0).astype(jnp.float64)
         with generation.chosen(attention=implementation):
             deferred = layer.apply(params, x)
             eager = _probed(layer)(params, x)
-    assert implementation != "template" or bool(jnp.all(jnp.isfinite(deferred))), "its output is finite"
+    assert bool(jnp.all(jnp.isfinite(eager))), "the eager call's output is finite"
     np.testing.assert_array_equal(np.asarray(deferred), np.asarray(eager))
 
 
