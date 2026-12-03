@@ -105,18 +105,22 @@ def drawn(meaning: Callable, draw: Callable, count: int, *, largest: bool = Fals
           least: bool = False) -> Callable:
     """A derived tangent's draw over `(*primals, *directions, *values)` from its primals' (`draw`): each
     direction standard normal at its primal's shape and dtype (`largest`: scaled to a sixteenth of its
-    dtype's largest, as the every-order contract's edge draws them; `least`, to four times its least
-    normal, `generate.LEAST_NORMAL`), each value the meaning's in float64
+    dtype's largest, as the every-order contract's edge draws them; `least`, normal at one to a few least
+    normals, `generate.LEAST_NORMAL`), each value the meaning's in float64
     rounded once to its dtype, as an accurate forward computes it."""
     def drawing(seed: int, operands):
         primals = tuple(draw(seed, operands[:count]))
         rng = np.random.default_rng([seed, 1])
-        def scale(primal) -> float:
-            info = jnp.finfo(np.asarray(primal).dtype)
-            return float(info.max) / 16 if largest else float(info.tiny) * 4 if least else 1.0
+        def direction(primal):
+            dtype = np.asarray(primal).dtype
+            normal = rng.standard_normal(np.shape(primal))
+            if least:
+                # Normal directions of one to a few least normals, either sign.
+                least_normal = float(jnp.finfo(dtype).tiny)
+                return np.asarray(np.sign(normal) * (1 + np.abs(normal)) * least_normal, dtype)
+            return np.asarray(normal * (float(jnp.finfo(dtype).max) / 16 if largest else 1.0), dtype)
 
-        directions = tuple(np.asarray(rng.standard_normal(np.shape(primal)) * scale(primal),
-                                      np.asarray(primal).dtype) for primal in primals)
+        directions = tuple(direction(primal) for primal in primals)
         with jax.enable_x64(new_val=True):
             wide = (jnp.asarray(primal).astype(jnp.float64) for primal in primals)
             values = jax.tree.leaves(meaning(*wide))

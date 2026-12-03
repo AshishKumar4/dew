@@ -473,9 +473,9 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
 
 LEAST_NORMAL = "directions near the least normal"
-"""A derived tangent's range family (`in_range`) of directions a few times its dtype's least normal, each
-candidate computed as an FTZ target computes it (`_flushing`): a normal tangent its form flushes to zero
-(exact GELU's halved direction, row 15213) refuses it."""
+"""An elementwise derived tangent's range family (`in_range`) of normal directions one to a few times its
+dtype's least normal, each candidate computed as an FTZ target computes it (`_flushing`): a normal tangent its
+form flushes to zero (exact GELU's halved direction, row 15213) refuses it."""
 
 
 def _flushing(function: Callable) -> Callable:
@@ -618,7 +618,10 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
                              for label, drawn in form.ranges.items()},
         "directions near the largest": tangents.drawn(form.meaning, form.cases.draw, len(primals),
                                                       largest=True),
-        LEAST_NORMAL: tangents.drawn(form.meaning, form.cases.draw, len(primals), least=True)})
+        # An elementwise form's alone: a reduction's sum of least normal directions can cancel into
+        # subnormals an FTZ target flushes whatever its order.
+        **({LEAST_NORMAL: tangents.drawn(form.meaning, form.cases.draw, len(primals), least=True)}
+           if form.layout == "elementwise" else {})})
     # Held finite wherever the truth is; where no candidate is, excused where the meaning's own derivative
     # is not finite either (`TangentForm.excused`).
     strict = in_range(function, operands, edged, truth=truth, primals=len(primals))
