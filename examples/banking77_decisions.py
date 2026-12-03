@@ -76,7 +76,8 @@ def main(options: Options) -> None:
     test = examples(Hub(BANKING77[0], revision=BANKING77[1], split="test"), options=tuple(intents))
 
     if options.backbone == "laya":
-        laya = Decide.from_pretrained(LAYA[0], revision=LAYA[1], dtype="bfloat16")
+        # Float32 masters for the fine-tune below, computing in bfloat16.
+        laya = Decide.from_pretrained(LAYA[0], revision=LAYA[1], dtype="bfloat16", param_dtype="float32")
         report(options.out, {"backbone": "laya", "stage": "released", "test": laya.score(test)})
         # 77 options at Laya's 192-token budget keep three or four tokens each.
         laya = replace(laya, layout=replace(laya.layout, max_len=768, head_max_len=640))
