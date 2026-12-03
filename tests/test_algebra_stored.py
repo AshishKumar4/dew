@@ -1,6 +1,6 @@
 """A template's trace-time derivations stored across processes (`dew.algebra.stored`): a derivation read back
 is the one derived, every term, appended parameter, literal and shape of it (its values the evaluator's of
-those alone); a corrupt entry, or one not its own, is derived afresh past; a shared term is written once; a
+those alone); a corrupt entry, or one not its own, raises; a shared term is written once; a
 primitive its name does not identify keys nothing; the extractor's oracle neither reads nor writes; each
 outcome is counted (`report.stored`)."""
 
@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -188,11 +189,11 @@ def _corrupted(record, corrupt):
                                      "a literal no array", "a product of another operation's parameters",
                                      "a report's admitted sets a string", *RETAGGED,
                                      "nested past depth", "a flipped byte", "another entry's"])
-def test_a_corrupt_entry_is_derived_afresh_and_counted(storing, corrupt):
-    """An entry that fails to read, is not its own, or whose forms are not its region's, leaves its region as
-    traced and is derived afresh past, then written whole again."""
+def test_a_corrupt_entry_raises_and_is_never_read(storing, corrupt):
+    """An entry that fails to open, is not its own, or whose forms are not its region's raises, naming its
+    path, and leaves nothing read in its region's place."""
     name = RETAGGED[corrupt][0] if corrupt in RETAGGED else "walk"
-    fresh = _derived(name)
+    _derived(name)
     entry, record = _entry()
     text = entry.read_text()
     if corrupt == "unreadable":
@@ -214,16 +215,10 @@ def test_a_corrupt_entry_is_derived_afresh_and_counted(storing, corrupt):
         entry.write_text(f"{stored._summed(entry.stem, body)}\n{body}")
     else:
         _written(entry, _corrupted(record, corrupt))
-    again = _derived(name)
-    # Derived afresh past it, and written again (a directory in its place: not written, `unstorable`).
-    assert storing.stored == ({"miss": 1, "invalid": 1, "unstorable": 1} if corrupt == "unreadable"
-                              else {"miss": 2, "invalid": 1})
-    assert _terms(again) == _terms(fresh)
-    assert len(again.region.params) == len(fresh.region.params)
-    assert len(again.region.shapes) == len(fresh.region.shapes)
-    if corrupt != "unreadable":  # a directory in the entry's place is not written over
-        assert _terms(_derived(name)) == _terms(fresh)
-        assert storing.stored == {"miss": 2, "invalid": 1, "hit": 1}
+    with pytest.raises(OSError if corrupt == "unreadable" else ValueError,
+                       match=None if corrupt == "unreadable" else re.escape(str(entry))):
+        _derived(name)
+    assert storing.stored == {"miss": 1}
 
 
 def test_a_shared_term_is_written_once_and_read_back():
@@ -423,10 +418,10 @@ def test_a_proposals_stored_outcomes_reach_the_scopes_opened_within_it():
                 kernel_report.record_stored("miss")
                 assert kernel_report.stored() == {"miss": 1}
             with kernel_report._proposing([]):
-                kernel_report.record_stored("invalid")
+                kernel_report.record_stored("unstorable")
         assert inner.stored == {"hit": 1}
-        assert outer.stored == {"hit": 1, "miss": 1, "invalid": 1}
-        assert kernel_report.stored() == {"hit": 1, "invalid": 1}
+        assert outer.stored == {"hit": 1, "miss": 1, "unstorable": 1}
+        assert kernel_report.stored() == {"hit": 1, "unstorable": 1}
 
 
 def test_a_fused_multiply_adds_terms_read_as_the_operations_they_bind():
@@ -481,19 +476,17 @@ def test_the_store_is_read_before_the_shipped_entries(storing, shipped):
 def test_shipped_entries_another_build_derived_are_derived_afresh_past(storing, shipped):
     """Shipped entries keyed otherwise (another derivation's, or another build's code, egglog or JAX) are
     none of a derivation's: it is derived afresh and written to Dew's cache. One shipped under its name but
-    not its own (another's text) is counted invalid and derived afresh past."""
+    not its own (another's text) raises."""
     _derived("weights")
     _ship(shipped)
     (other,) = shipped.glob("*.json")
-    fresh = _derived("walk")
+    _derived("walk")
     assert storing.stored == {"miss": 2}
     entry, _ = _entry()
     entry.unlink()
     (shipped / entry.name).write_text(other.read_text())
-    again = _derived("walk")
-    assert storing.stored == {"miss": 3, "invalid": 1}
-    assert _terms(again) == _terms(fresh)
-    assert [path.name for path in Path(stored.directory()).glob("*.json")] == [entry.name]
+    with pytest.raises(ValueError, match="not its own"):
+        _derived("walk")
 
 
 def _manual(sizes, names=("data",)):

@@ -470,25 +470,16 @@ def _compensated(printer: _Printer, equation: jcore.JaxprEqn, transform: str) ->
         printer.emit(pair, "_generated.added_words", [left, signed_right])
 
 
-def refused(closed: core.Jaxpr, *, compensated: bool = False) -> str | None:
-    """Why no plain call writes `closed` (`Unprintable`'s reason), compensated where asked (a compensated
-    sum returns its result strong, so a weak one's print is refused), None where it is printable."""
-    try:
-        source(closed, "printable", compensated=compensated)
-    except Unprintable as refusal:
-        return str(refusal)
-    return None
-
-
 def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None:
     """`function` over operands of `operands`' shapes as its printed text computes it (`source`, `loaded`),
     returning its outputs in their structure `tree`: what a generated module of it would compute, where a
     platform's choice takes its default branch; and that text, the program it computes. None where it is not
-    printable (`refused`)."""
+    printable (`Unprintable`)."""
     closed = jax.make_jaxpr(function)(*operands)
-    if refused(closed) is not None:
+    try:
+        text = source(closed, "reprinted")[0]
+    except Unprintable:
         return None
-    text = source(closed, "reprinted")[0]
     flat = loaded(text, "reprinted")
     return (lambda *values: jax.tree.unflatten(tree, list(flat(*values)))), text
 

@@ -129,9 +129,10 @@ def compensated(candidate: Candidate, operands: Sequence[jax.ShapeDtypeStruct], 
     underflow. Proposed after uncompensated forms at its written form's price (`Candidate.compensated`).
     Return None when there is no transform to apply, or the candidate cannot be printed."""
     closed = jax.make_jaxpr(candidate.function)(*operands)
-    if printed.refused(closed, compensated=True) is not None:
+    try:
+        text, used = printed.source(closed, "compensated", compensated=True)
+    except printed.Unprintable:
         return None
-    text, used = printed.source(closed, "compensated", compensated=True)
     if not used:
         return None
     flat = printed.loaded(text, "compensated")
