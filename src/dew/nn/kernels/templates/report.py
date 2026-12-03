@@ -658,6 +658,29 @@ _UNCERTIFIED: dict[tuple, str] = {}
 product: why."""
 
 
+_JUDGED_ALIKE: contextvars.ContextVar[dict[tuple, tuple[dict, str | None]] | None] = _cache.untraced(
+    contextvars.ContextVar("judged_alike", default=None))
+"""Within `judged_alike`, each launch's compile alone (`certified`'s), by its key apart from its judge and the
+placement it lowered on (`_certifying_placement`)."""
+
+
+@contextlib.contextmanager
+def judged_alike() -> Iterator[None]:
+    """Within the block, a launch certified in turn under one judge (`judging`) and again under another, on
+    the same placement, is lowered and compiled alone once: each later judge watches no compile
+    (`Judge.compiling` over none, so it binds no dump) and remakes its own copy of that compile's kernels as
+    its build assembles them, as it remakes its own compile's (`Judge.__call__`), its verdict its own. A
+    launch certified aside (`capture`) compiles as ever. A gate judging a case under each CUDA build GPUs of
+    its generation run, one build after the other, lowers each launch once, where its second build lowered
+    and compiled every launch again: 15 to 20% of a GEMM gate cell's seconds (FS-KC-sm80-input-gradient,
+    17.5 of 97.5 s)."""
+    token = _JUDGED_ALIKE.set({})
+    try:
+        yield
+    finally:
+        _JUDGED_ALIKE.reset(token)
+
+
 _PULLED: contextvars.ContextVar = contextvars.ContextVar("certified_pulled", default=False)
 """Whether a launch traced here runs as reverse mode runs it (`pulled`)."""
 
@@ -1030,11 +1053,12 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     block names), which the program's compile then reuses (Mosaic compiles a module once a process). A
     launch's derivation refuses a config that spills and takes its next (`tuning.KernelOp.taken`), with no
     program retraced, where a compile's refusal retraces the whole program (`settled`): a B200's 4B step
-    stepped its attention forward 19 times that way, 42 minutes, every rewalk a step's trace. None on a
-    process compiling for no GPU or an interpreted launch; None, read nowhere, for a launch XLA or the GPU's
-    compiler refuses to compile alone though it lowered (a collective's, its devices the program's; an
-    assembly the PTX compiler rejects), which its program's compile reads as before (`settled`) and
-    `uncertified` names;
+    stepped its attention forward 19 times that way, 42 minutes, every rewalk a step's trace. A Triton
+    launch XLA refuses alone for a block past the GPU's is refused for it (`_launch_binaries`), as a spill
+    is. None on a process compiling for no GPU or an interpreted launch; None, read nowhere, for a launch
+    XLA or the GPU's compiler refuses to compile alone otherwise though it lowered (a collective's, its
+    devices the program's; an assembly the PTX compiler rejects), which its program's compile reads as
+    before (`settled`) and `uncertified` names;
     a launch Mosaic refuses as it lowers (a block past its shared memory) raises here as its program's
     lowering would. Once a process, by launch (`certifications`), and once a compile target a
     machine: each verdict, an accepted config's and a refused one's, is stored beside the kernel picks
@@ -1081,16 +1105,27 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
         aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         return ()
     def lowered_here() -> tuple[dict, str | None, bool]:
+        judged = _cache.KERNEL_JUDGED.value
+        # Another judge's compile of it on this placement (`judged_alike`), this one watching none and
+        # remaking its own copy as it keeps it.
+        alike = _JUDGED_ALIKE.get()
+        alike_key = (key[:-1], _certifying_placement(device))
+        if alike is not None and (compiled := alike.get(alike_key)) is not None:
+            with contextlib.nullcontext() if judged is None else judged[1].compiling():
+                pass
+            return dict(compiled[0]), compiled[1], False
         # Its verdict where its kernels' was stored however their Dew tree named it (`_lowered_verdict_key`),
         # stored by this tree's key too, so its next start reads it tracing nothing.
         lowered, modules, lowered_key = _lowered_launch(op, arguments, config, device, reverse)
         verdict = None if lowered_key is None else tuning.stored_verdict(target, lowered_key)
         if isinstance(verdict, dict):
             return verdict, lowered_key, True
-        judged = _cache.KERNEL_JUDGED.value
         # Compiled under its judge's watch (`Judge.compiling`), which reads what this compile alone prints.
         with contextlib.nullcontext() if judged is None else judged[1].compiling():
-            return _launch_binaries(lowered, modules), lowered_key, False
+            kernels = _launch_binaries(lowered, modules)
+        if alike is not None:
+            alike[alike_key] = (dict(kernels), lowered_key)
+        return kernels, lowered_key, False
 
     # Lowered once a process (`lowerings`): another's lowering under way read (a block's capture still queued
     # run here), else this one's, reserved here before any other thread asks.
@@ -1109,6 +1144,14 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
         return None
     unstored = (stored,) if read else (stored, lowered_key)
     return _kept_certification(key, op, config, reverse, kernels, unstored, device, read=read).refused
+
+
+def _blocked(name: str, asked: int) -> "Binary":
+    """Kernel `name`'s (`launch_name`'s) binary where XLA refused its launch, compiled alone, for asking
+    `asked` shared bytes past a block (`certified`): refused for them (`Binary.blocked`)."""
+    kernel, launch, index = kernel_of(name)
+    return Binary(kernel, launch, registers=0, frame=0, kind="triton", shared=asked, index=index,
+                  blocked=asked)
 
 
 def _traced_for(device) -> bool:
@@ -1462,14 +1505,22 @@ def capture(key: tuple, closed) -> None:
 
 def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tuple[str, "Binary"]]:
     """A launch `_lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
-    and launch, none for a launch of none."""
+    and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
+    memory than a block (Triton's figure, which XLA names, no kernel with it): each of its kernels refused at
+    those bytes (`Binary.blocked`), so its derivation steps down as from a spill, before its program's
+    compile, which would refuse the whole program."""
     if not modules:
         return {}
     # Compiled to be read, never run (`kernels_read`): its kernels' binaries are what it states, so a prepare
     # for devices no run has tuned (`for_devices`) certifies as any compile does, its fusions untuned, and an
     # attached GPU's certification is the compile a deviceless build of its generation made (row 8372).
-    with kernels_read():
-        compiled = xla_compiled(lowered, None)
+    try:
+        with kernels_read():
+            compiled = xla_compiled(lowered, None)
+    except jax.errors.JaxRuntimeError as error:
+        if (asked := shared_asked(error)) is None:
+            raise
+        return {name: (module, _blocked(name, asked)) for name, module in modules.items()}
     return {name: (modules[name], binary.with_model(traced)) for binary in binaries(compiled, spills=True)
             if (name := launch_name(binary.kernel, binary.launch)) in modules}
 
@@ -2175,17 +2226,15 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     relowering's refused launches compile alone until none spills (`_stepped_alone`), the whole program once
     after them. Refusals commit only as a replacement compiles,
     so a later process derives the program kept here. A program loaded from the persistent compilation
-    cache carries its kernels' binaries as one compiled here does. A program whose block XLA refuses steps
-    its asking Triton launches down (`_unblocked`). A relowering that launches every refused config again
+    cache carries its kernels' binaries as one compiled here does. A program XLA refuses (a block a Triton
+    launch asks past, which certification steps that launch down from before, `_launch_binaries`) raises
+    its refusal. A relowering that launches every refused config again
     is the program just compiled: it is kept as compiled, its spills misses not stepped, each refusal that
     did not take named (`_untaken`). `kept_from` given, the lowering the kept executable was compiled from
     is appended to it: `lowered`, or the relowering it kept (a caller keys the executable by what that one
     traced, row 12165)."""
     if first.error is not None:
-        asked = shared_asked(first.error)
-        if asked is None:
-            raise first.error
-        return _unblocked(lowered, options, relower, asked, first.error, kept_from)
+        raise first.error
     executable = first.executable
     assert executable is not None
     found, compiled_from = _misses_of(_refused_binaries(lowered, executable, read)), lowered
@@ -2233,17 +2282,6 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     return executable
 
 
-def refused_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None
-                  ) -> dict[str, int]:
-    """The Pallas-Triton kernels of `lowered` XLA refuses for their shared memory each compiled alone
-    (`lowered.compiled_alone`), by name, with the bytes each asked (`shared_asked`). A kernel alone that
-    compiles, or that XLA refuses for another reason, is none of them; a Triton call reads no collective
-    metadata, so none is left to its program's compile (`compiled_alone`'s None)."""
-    from dew.nn.kernels.lowered import compiled_alone
-
-    alone = compiled_alone(lowered, options, lambda call: call.kind == "triton") or {}
-    return {name: asked for name, each in alone.items()
-            if each.error is not None and (asked := shared_asked(each.error)) is not None}
 
 
 def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stages.CompilerOptions | None,
@@ -2341,54 +2379,8 @@ def _untaken(program: jax.stages.Lowered, refusals: list[tuple[tuple[str, Hashab
     return untaken
 
 
-def _unblocked(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
-               relower: Callable[[], jax.stages.Lowered], asked: int, error: Exception,
-               kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
-    """The program XLA refused for a Triton kernel asking `asked` shared bytes past a block, compiled once
-    more with the configs of the Triton launches XLA refuses each compiled alone refused (`refused_alone`,
-    each its next derived config, as a spill refuses one, `kept`), or every Triton launch's where none is
-    refused alone: XLA's refusal names no kernel, and a search compiling the whole program a launch at a
-    time costs a program's compile a launch (row 3584), where a kernel's call compiled alone costs its own
-    (audit group 71). Each launch's miss is recorded and logged at the bytes it asked; where the relowered
-    program is refused again, or a derivation finds no config left (`Exhausted`), the refusal stands, each
-    a miss not stepped. `kept_from` given, the relowering it keeps is appended to it (`settled`'s)."""
-    from dew.nn.kernels.lowered import kernel_calls
-
-    tried: dict[tuple[str, Hashable], tuple[str, Launch]] = {}
-    alone = refused_alone(lowered, options)
-    # Every Triton kernel XLA compiles, a branch no run reaches too (a guarded forward's rewalk).
-    for call in kernel_calls(lowered, unrun=True):
-        kernel = kernel_of(call.name)[0]
-        launch = called(call) if call.kind == "triton" else None
-        if launch is not None and (not alone or call.name in alone):
-            tried.setdefault((launch.identity, launch.config), (kernel, launch))
-    asked_by = {kernel_of(name)[0]: bytes_asked for name, bytes_asked in alone.items()}
-    try:
-        with _proposing([(refusal, (kernel, None)) for refusal, (kernel, _) in tried.items()]) as proposal:
-            program = relower()
-            replacement, spilling = _compiled_reported(program, options)
-    except (Exhausted, jax.errors.JaxRuntimeError) as again:
-        if isinstance(again, jax.errors.JaxRuntimeError) and shared_asked(again) is None:
-            raise
-        for kernel, launch in tried.values():
-            _missed_block(kernel, launch, asked_by.get(kernel, asked), stepped=False)
-        raise error from again
-    _commit(proposal)
-    for refusal, (kernel, launch) in tried.items():
-        _record(refusal, None, frozenset({(kernel, None)}))
-        _missed_block(kernel, launch, asked_by.get(kernel, asked), stepped=True)
-    _recorded(_misses_of(spilling), stepped=False)
-    if kept_from is not None:
-        kept_from.append(program)
-    return replacement
 
 
-def _missed_block(kernel: str, launch: Launch, asked: int, *, stepped: bool) -> None:
-    """A Triton launch's shared-memory miss recorded and logged (`_unblocked`), under its first kernel's
-    name: XLA's refusal names none."""
-    if _record(None, Miss(kernel, launch.op, launch.config, None, None, stepped, shared=asked)):
-        _log.warning("a program asks %d shared bytes past its block; Triton kernel %s (%s at %s): %s", asked,
-                     kernel, launch.op, launch.config, "its launch steps down" if stepped else "no step-down")
 
 
 def _misses_of(refused: list["Binary"]
@@ -2408,7 +2400,7 @@ def _recorded(found: list, *, stepped: bool) -> None:
     for _, report, launch in found:
         miss = Miss(report.kernel, None if launch is None else launch.op,
                     None if launch is None else launch.config, report.registers, report.spills,
-                    stepped and launch is not None,
+                    stepped and launch is not None, shared=report.blocked,
                     serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
                     modelled=report.with_model(traced).modelled)
         if _record(None, miss):

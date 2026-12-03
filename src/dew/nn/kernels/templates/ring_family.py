@@ -19,27 +19,28 @@ from dew.nn.kernels.templates import after_walk, handoffs, persistent, resources
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.mosaic import (
     Family,
-    Loop,
     Product,
-    ahead_stages,
     ahead_streams,
     commits,
     kernel,
     stepped,
-    stepping,
     sure_commits,
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
+    Loop,
     Ring,
     Slots,
     Turn,
     drain,
     loads,
+    loads_rewritten,
     opened_joined,
     passed,
+    publish_barriers as rings_published,
     released,
     released_once,
+    stepping,
     streamed,
 )
 from dew.nn.kernels.templates.stores import (
@@ -86,6 +87,15 @@ def _staged_swizzle(shape: tuple, dtype, consumers: int) -> int | None:
     return swizzling.swizzle_for(dtype, columns, *shares)
 
 
+def _published(ring: Ring, masked) -> Ring:
+    """`ring` as its consumers read it where a rewriting role publishes its slots (`RingFamily.persist`'s
+    `prepared`): each slot awaited at `masked`, the rewrite's publish barrier, in its loads' place, and
+    released as a slot is (`Ring.release`); a ring whose loads arrive at barriers of its own kind refused."""
+    if not (dataclasses.is_dataclass(ring) and "full" in {field.name for field in dataclasses.fields(ring)}):
+        raise NotImplementedError(f"a {type(ring).__name__}'s slots are published by no rewriting role")
+    return dataclasses.replace(ring, full=masked)
+
+
 class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     """A family whose loads a producer warpgroup issues by TMA into `Ring`s, beside one or two consumer
     warpgroups at `setmaxnreg` budgets (`roles`): sm90's and sm100's. Its walk acquires each step's slots as
@@ -104,7 +114,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                         pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
         scratch, addresses = super().persist_scratch(consumers, rewrites, pingpong=pingpong)
         moving = exchanged and self.bulk_exchange
-        return ((*scratch, exchange_barriers(consumers)) if moving else scratch), addresses
+        # Each rewritten ring's slots' publish barriers (`persist`'s `prepared`).
+        return ((*scratch, *(exchange_barriers(consumers),) * moving, *rings_published(rewrites)),
+                addresses)
     bounded_loads = True
     fixes_up = True
     gathers_rows = True
@@ -244,18 +256,32 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
+                once: dict | None = None, whole: bool = False, exchanged: bool = False,
+                prepared: Callable | None = None) -> None:
+        """`mosaic.Family.persist`. With `prepared` (`rewrite_producer`), `prepared(tile, index, slots)`
+        rewrites each step's slots in shared memory before the consumers' products read them, run by the
+        producer warpgroup behind its loads (`rings.loads_rewritten`), at `producer` registers no fewer
+        than the family's `rewrite_producer`: each step's publish barrier, arrived at once its slots are
+        rewritten, is what the consumers wait for in the loads' place, releasing the slots as they would;
+        their products read the stage as a plain product's (warpgroup MMA's SS form, where a transform in
+        their registers takes its RS form, which ran an H100's Llama-3-8B qkv at 1.44x its plain product,
+        FS-PRENORM4)."""
         del accumulators, whole  # its consumers' walks carry their own; its stores read no window back
         self.pingponged(pingpong)
         if once is not None and pingpong:
             # A tile's once slot is released by each consumer that walks it, its owner's alone under
             # ping-pong, whose partner passes its tiles by no once ring of its own.
             raise NotImplementedError(f"{self.name}'s ping-pong tiles hold no once streams")
+        if prepared is not None and (self.rewrite_producer is None or pingpong or once is not None
+                                     or (producer or 0) < self.rewrite_producer):
+            raise NotImplementedError(f"{self.name}'s producer rewrites no step's slots under ping-pong or "
+                                      f"once streams, nor below {self.rewrite_producer} registers")
         # The producer loads every tile's steps into the rings at a counter running across the tiles, so
         # a tile's first loads go out while the consumers store the last one (`_tiled`); a tile's once
         # streams into their one-deep rings at its turn, before its steps (`rings.loads`).
         rings = self.opened(streams)
         held = {} if once is None else self.opened(once)
+        rewrites = () if prepared is None else tuple(ring.stages for ring in rings.values())
         staging = self.output_staging(outputs, consumers, chunks)
         forms = tuple(map(Output.of, outputs))
         # A balanced tail's partials moved in bulk through its first output's staging bytes where they hold
@@ -269,14 +295,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`).
         turns = [self.meeting(consumers)] if pingpong else []
 
-        def loading():
-            loaded, turned = persistent.tiled(tiles, schedule, functools.partial(loads, rings, once=held),
-                                              axis=axis)
+        def loading(masked):
+            visit = (functools.partial(loads_rewritten, rings, masked, prepared)
+                     if masked and prepared is not None else functools.partial(loads, rings, once=held))
+            loaded, turned = persistent.tiled(tiles, schedule, visit, axis=axis)
             drain(rings.values(), loaded)
             drain(held.values(), turned)
 
-        def consuming(smems, turns, exchanges):
-            return self._tiled(rings, held, tiles, schedule, issue, finish, smems, axis=axis,
+        def consuming(smems, turns, exchanges, read):
+            return self._tiled(read, held, tiles, schedule, issue, finish, smems, axis=axis,
                                interpret=interpret, in_flight=in_flight, unrolled=unrolled, turns=turns,
                                forms=forms, exchanges=exchanges)
 
@@ -288,10 +315,14 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 if union is not None:
                     (smems[0], moved) = smems[0]
                     exchanges = (moved, held)
-            consumer = consuming(smems, rest[0] if rest else None, exchanges)
-            self.scheduled(consumers, consumer, loading, floor=producer)
+            # The consumers wait for each rewritten slot's publish in its loads' place (`prepared`).
+            masked = dict(zip(rings, rest[len(turns):], strict=True)) if rewrites else {}
+            read = {name: _published(ring, masked[name]) for name, ring in rings.items()} if masked else rings
+            consumer = consuming(smems, rest[0] if turns else None, exchanges, read)
+            self.scheduled(consumers, consumer, functools.partial(loading, masked), floor=producer)
 
-        swizzling.run_scoped(scoped, *staging, *barriers, *turns, collective_axes="wg")
+        swizzling.run_scoped(scoped, *staging, *barriers, *turns, *rings_published(rewrites),
+                             collective_axes="wg")
 
     def _tiled(self, rings: dict[str, Ring], held: dict[str, Ring], tiles: tuple[int, ...],
                schedule: Callable, issue: Callable, finish: Callable, smems, *, axis: str, interpret: bool,
@@ -366,11 +397,12 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         steps, walked = scheduled.steps, jnp.where(scheduled.active, scheduled.steps, 0)
         streams = self._tile_streams(rings, counter, walked, scheduled.views, wg)
 
-        def walk(step, start, shapes, *, initial=None, products=(), deferred=(), drain=None):
+        def walk(step, start, shapes, *, initial=None, **given):
+            # A step's products, the streams it reads ahead and those it defers (`walk`'s), as the issuing
+            # body states them.
             segments = persistent.at_counter(persistent.segmented(step, steps, walked), counter)
             return self.walk(streams, segments, start, shapes, interpret, in_flight=in_flight,
-                             initial=initial, unrolled=unrolled, products=products, deferred=deferred,
-                             drain=drain)
+                             initial=initial, unrolled=unrolled, **given)
 
         acquire, release = once if once is not None else (None, None)
         return persistent.PersistentWalk(walk, acquire=acquire, release=release)
@@ -389,17 +421,23 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[Product] = (), deferred: Sequence[str] = (),
-                drain: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
+                unrolled: bool = False, products: Sequence[Product] = (), reads_ahead: tuple[str, ...] = (),
+                deferred: Sequence[str] = (), drain: Callable | None = None
+                ) -> tuple[C, tuple[jax.Array, ...]]:
+        """`mosaic.Family.walk`, its steps reading `reads_ahead`'s streams a step early beside its declared
+        products' (`Slots.following`, `Slots.own`): a consumer rewriting its rows of the next step's slot in
+        shared memory while this step's products run (its own writes published by `plgpu.commit_smem`, the
+        warpgroup's), so its products read the stage as a plain product's (warpgroup MMA's SS form)."""
         return self._walked(streams, segments, start, shapes, interpret, first=first, in_flight=in_flight,
-                            initial=initial, unrolled=unrolled, products=products, deferred=deferred,
-                            drain=drain)
+                            initial=initial, unrolled=unrolled, products=products, reads_ahead=reads_ahead,
+                            deferred=deferred, drain=drain)
 
     def _walked[C](self, streams: dict[str, Ring], segments, start: C, shapes: tuple, interpret: bool, *,
                    first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
                    freed: Callable | None = None, unrolled: bool = False,
-                   products: Sequence[Product] = (), deferred: Sequence[str] = (),
-                   drain: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
+                   products: Sequence[Product] = (), reads_ahead: tuple[str, ...] = (),
+                   deferred: Sequence[str] = (), drain: Callable | None = None
+                   ) -> tuple[C, tuple[jax.Array, ...]]:
         """`walk`, `freed(counter)` run after each step's slots are given back (step `counter`'s). Each
         segment walks its steps a step a trip or, `unrolled`, a rotation of the rings (`stepping`). A step
         issuing a product ahead (`Product.ahead`) holds the next step's slot of its stream beside its own,
@@ -419,14 +457,17 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         step after the last's, `previous` the last's), its products awaited and its slots given back, under
         no guard: a walk deferred takes at least one step, its segments contiguous."""
         segments = stepped(segments)
-        ahead = ahead_streams(products)
+        ahead = tuple(dict.fromkeys((*ahead_streams(products), *reads_ahead)))
         stages = min((ring.stages for ring in streams.values()), default=1)
         if not 0 <= in_flight < stages:
             raise ValueError(f"a walk keeps fewer steps' products in flight than its rings' {stages} slots, "
                              f"none or some, not {in_flight}")
-        if ahead and stages < ahead_stages(products):
+        if ahead and stages < 2:
             raise ValueError(f"a walk reading {ahead} a step ahead holds two steps' slots of rings of "
                              f"{stages}")
+        if reads_ahead and in_flight:
+            raise ValueError(f"a walk rewriting {reads_ahead} a step ahead keeps no step's products in "
+                             f"flight past it, not {in_flight}")
         if deferred and (in_flight or ahead or freed is not None or drain is None or not segments):
             raise ValueError(f"a walk deferring {tuple(deferred)} keeps no other product in flight nor reads "
                              "ahead, its rings refilled by a producer, and drains its last step")

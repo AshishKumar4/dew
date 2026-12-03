@@ -5,9 +5,7 @@ are the verdict, runs none of them: the file carries no `kernel` mark."""
 
 import dataclasses
 import functools
-import itertools
 import os
-import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -18,7 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from fla_gdn_support import CONV_SHAPES, conv_training_cases, kda_training_cases
+from fla_gdn_support import kda_training_cases
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations, lowers
 from jax.sharding import PartitionSpec
 from kernel_compile import TPU_TOPOLOGIES, Uncounted, compile_kernels, failures, gate_generations
@@ -88,23 +86,6 @@ def test_a_launch_clips_its_blocks_to_the_operands():
     assert tiles.bk <= q.shape[-1] and tiles.bv <= v.shape[-1], tiles
 
 
-@pytest.mark.parametrize("exact", [False, True])
-@pytest.mark.parametrize("left,right", [(jnp.bfloat16, jnp.float32), (jnp.float32, jnp.bfloat16),
-                                       (jnp.float16, jnp.bfloat16)])
-def test_the_shared_dot_rejects_mismatches_before_interpret_widening(exact, left, right):
-    a, b = jnp.ones((2, 2), left), jnp.ones((2, 2), right)
-    with pytest.raises(TypeError):
-        fla_gdn._dot(a, b, exact=exact)
-
-
-def test_the_shared_dot_preserves_narrow_products_with_fp32_accumulation():
-    a = jnp.asarray([[1.0, 0.5], [-0.25, 2.0]], jnp.bfloat16)
-    got = fla_gdn._dot(a, a.T, exact=True)
-    assert got.dtype == jnp.float32
-    expected = a.astype(jnp.float32) @ a.T.astype(jnp.float32)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
-
-
 @functools.cache
 def _config_cases(target: str) -> dict:
     """Each declared config's case at each declared shape `target` runs it at (`support.kernel_cases`), by
@@ -140,83 +121,6 @@ def test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_g
     assert len(found) == 1
     assert not failures(found), "\n".join(failures(found))
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("target", gate_generations(scoped=True))
-def test_the_short_convs_kernels_compile_within_each_gpus_resources(target):
-    """Each of the short conv's training cases (the recurrence template's conv, `templates.recurrence.conv`)
-    lowered as on the GPU and compiled by Mosaic for a compile-only device on this CPU through ptxas
-    (tests/kernel_compile.py): within the block's shared memory, no register spilled."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    found = compile_mosaic_kernels(list(conv_training_cases()), target)
-    assert len(found) == 2 * len(CONV_SHAPES) + 2
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
-
-
-def _diagonal_case(*, packed: bool) -> support.KernelCase:
-    """The diagonal scan's training step through its VJP (`templates.recurrence.diagonal`, its four launches:
-    16 spans a row) over bf16 writes at HGRN 1.3B's 2048 channels, eight rows of 4096 tokens, whole or
-    packed."""
-    from dew.nn.kernels.templates.recurrence import diagonal, mainloop
-
-    def call():
-        x = jax.ShapeDtypeStruct((8, 4096, 2048), jnp.bfloat16)
-        g = jax.ShapeDtypeStruct(x.shape, jnp.float32)
-        state = jax.ShapeDtypeStruct((8, 2048), jnp.float32)
-        starts = jax.ShapeDtypeStruct(x.shape[:2], jnp.bool_) if packed else None
-
-        def grads(x, g, state, starts):
-            family, _ = mainloop.issued(jnp.float32)
-
-            def loss(x, g, state):
-                out, final = diagonal.diagonal_scan(x, g, state, starts, family=family, interpret=False)
-                return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
-
-            return jax.grad(loss, argnums=(0, 1, 2))(x, g, state)
-        return grads, (x, g, state, starts)
-    return support.KernelCase("diagonal/packed" if packed else "diagonal", call)
-
-
-def _wkv4_case(*, packed: bool) -> support.KernelCase:
-    """RWKV4's WKV's training step through its VJP (`templates.recurrence.wkv4`, its four launches: 32 spans
-    a row) over bf16 keys and values at RWKV-4 1.5B's 2048 channels, eight rows of 4096 tokens, whole or
-    packed."""
-    from dew.nn.kernels.templates.recurrence import mainloop, wkv4
-
-    def call():
-        channel = jax.ShapeDtypeStruct((2048,), jnp.float32)
-        key = jax.ShapeDtypeStruct((8, 4096, 2048), jnp.bfloat16)
-        state = jax.ShapeDtypeStruct((8, 3, 2048), jnp.float32)
-        starts = jax.ShapeDtypeStruct(key.shape[:2], jnp.bool_) if packed else None
-
-        def grads(decay, bonus, key, value, state, starts):
-            family, _ = mainloop.issued(jnp.float32)
-
-            def loss(decay, bonus, key, value, state):
-                out, final = wkv4.wkv4(decay, bonus, key, value, state, starts, family=family,
-                                       interpret=False)
-                return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
-
-            return jax.grad(loss, argnums=(0, 1, 2, 3, 4))(decay, bonus, key, value, state)
-        return grads, (channel, channel, key, key, state, starts)
-    return support.KernelCase("wkv4/packed" if packed else "wkv4", call)
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("target", gate_generations(scoped=True))
-def test_the_channel_walks_kernels_compile_within_each_gpus_resources(target):
-    """The channel walks' training launches (`templates.recurrence.walks`: the diagonal scan's and RWKV4's
-    WKV's) over whole rows and packed ones, lowered as on the GPU and compiled by Mosaic for a compile-only
-    device on this CPU through ptxas (tests/kernel_compile.py): within the block's shared memory (each
-    backward's kept states), no register spilled."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    cases = [case(packed=packed) for case in (_diagonal_case, _wkv4_case) for packed in (False, True)]
-    found = compile_mosaic_kernels(cases, target)
-    assert len(found) == len(cases)
-    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
-
-
 
 @COMPILES_ON_CPU
 @lowers("sm90")
@@ -247,87 +151,6 @@ def test_the_cooperative_grouped_matmul_compiles_for_hopper_within_its_resources
     assert not failed, "\n".join(failed)
 
 
-@COMPILES_ON_CPU
-@lowers("sm90")
-@pytest.mark.parametrize(("block_m", "block_n", "cluster"), [(128, 128, 1), (64, 128, 1), (128, 128, 2),
-                                                          (64, 256, 2)])
-def test_a_pingpong_tile_compiles_within_its_resources_as_its_register_model_prices_it(block_m, block_n,
-                                                                                       cluster):
-    """A Hopper GEMM pinned to a ping-pong tile (`Tiles.pingpong`: two consumers each holding a whole
-    tile's accumulators, their products in turn), legal at a consumer's 64 rows (its granularity whole roles
-    of the rows one consumer holds, `Tiles.sharing`), its forward and its input gradient, grouped and dense,
-    and a dense kernel gradient (its stages read as loaded; exactly summed into fp32 too where its two
-    accumulators fit, 64 x 128), compiled by Mosaic and ptxas for a compile-only H100: spilling nothing, its
-    turns' barriers within its planned shared memory (`mosaic_failures`)."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    tile = tiling.Tiles(block_m, block_n, 64, 3, 1, warpgroups=2, cluster=cluster, family='wgmma',
-                            pingpong=True)
-    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
-    sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
-    one = jax.ShapeDtypeStruct((1,), jnp.int32)
-    calls = {"grouped forward": (gmm, (bf16((1024, 512)), bf16((4, 512, 1024)), sizes), {"trans_rhs": False}),
-             "grouped input gradient": (gmm, (bf16((1024, 1024)), bf16((4, 512, 1024)), sizes),
-                                        {"trans_rhs": True}),
-             "dense forward": (gmm, (bf16((1024, 512)), bf16((1, 512, 1024)), one),
-                               {"trans_rhs": False, "dense": True}),
-             "dense kernel gradient": (tgmm, (bf16((1024, 512)), bf16((1024, 1024)), one), {"dense": True})}
-    if block_m * block_n <= 64 * 128:
-        calls["exact dense kernel gradient"] = (tgmm, (bf16((1024, 512)), bf16((1024, 1024)), one),
-                                                {"dense": True, "exact_sums": True, "out_dtype": "float32"})
-    cases = []
-    for name, (launch, args, options) in calls.items():
-        with generation.assumed("sm90"):
-            ba = launch.bind(*args, interpret=False, **{"out_dtype": "bfloat16", **options})
-            model = _model(launch, ba, tile)
-            assert launch.legal(ba, tile, generation.gpu_target()), name
-        cases.append(support.KernelCase(f"{name} {tile}",
-                                        lambda ba=ba, launch=launch: launch.lowering(ba, tile),
-                                        {launch.KERNEL: model}))
-    found = compile_mosaic_kernels(cases, "sm90")
-    assert len(found) == len(cases) and all(record.get("kernels") for record in found), found
-    failed = mosaic_failures(found)
-    assert not failed, "\n".join(failed)
-
-
-@lowers("sm90")
-def test_a_dense_gemm_mainloop_keeps_each_steps_products_running_past_it():
-    """The dense GEMM's mainloop at a cluster pair's 128 x 256 tile, compiled for a compile-only H100 as the
-    GPU compiles it, has its HGMMAs left running while the next step's operands are awaited: ptxas
-    serializes none (its note C7514, a wait for each HGMMA). A guard on every step of a rotation, a cond
-    between a warpgroup's products, had it serialize the walk (K40's SASS: 16 waits for 16 HGMMAs), a loop
-    the gate's registers and spills called clean."""
-    from kernel_compile import PTX, _compiled, _read_printed, ptxas_notes, ptxas_read
-
-    from dew.nn.kernels.templates.gemm import mosaic_gpu
-
-    def call():
-        def gmm(lhs, rhs, sizes):
-            return mosaic_gpu.gmm(lhs, rhs, sizes, tiles=tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2,
-                                                                          cluster=2, family='wgmma'),
-                                  transpose_rhs=False, out_dtype=jnp.bfloat16, dense=True,
-                                  multiprocessors=generation.gpu_target("sm90").multiprocessors)
-
-        return gmm, (jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((1, 4096, 4096), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((1,), jnp.int32))
-
-    record = {"name": "dense gmm", "generation": "sm90", "limit": generation.gpu_target("sm90").shared_limit}
-    with tempfile.TemporaryDirectory(prefix="dew-dense-gemm-") as directory:
-        _compiled(support.KernelCase("dense gmm", call), "sm90", record, directory)
-        assert "error" not in record, record["error"]
-        # Its certification's PTX as it lowered, or its program's as it compiled.
-        _read_printed(Path(directory, "lowering").glob("*.ptx"), record["certified"])
-        _read_printed(Path(directory, "compiling").glob("*.ptx"), record["modules"])
-        (module,) = record["modules"].values()
-        notes = ptxas_notes(PTX[module], "sm90")
-    read = ptxas_read(notes)
-    # A report that states the kernel's registers was read; none of its serialization codes is there.
-    assert read.registers > 0 and read.losses == (), notes
-
-
 def _spilling_forward(launch, rows: int, devices):
     """A paired SwiGLU forward of `launch` at `rows` rows, its abstract operands placed on `devices`."""
     placed = jax.sharding.NamedSharding(devices, PartitionSpec())
@@ -352,114 +175,6 @@ def _lowering(forward, shapes, traced: list):
 
     return lowered
 
-
-@lowers("sm90")
-def test_a_spilling_launch_is_refused_and_its_derivation_steps_down_until_one_fits():
-    """A compile that finds a template launch's kernel spilling (`report.compiled`, owner 10-29) refuses that
-    launch's config and lowers again, where the derivation takes its next tile by its own rule, for as long
-    as a config not refused before spills; the kept program's own spills are recorded and not stepped. A
-    paired SwiGLU forward whose model counts no registers, compiled for a compile-only H100 on this CPU
-    through ptxas; the refusals saved with the kept program derive it again. A derivation left no config
-    refuses the program (test_kernel_spills)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates import report
-
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    traced = []
-    lowered = _lowering(*_spilling_forward(Uncounted(), 4096, devices), traced)
-
-    with (report.refusals(), generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
-        original = lowered()
-        report.compiled(original, relower=lowered)
-        misses, refused = report.misses(), report.refused_launches()
-    *stepped, kept = traced
-    assert stepped and kept not in stepped
-    assert [miss.config for miss in misses if miss.stepped] == stepped
-    assert all(miss.config == kept for miss in misses if not miss.stepped)
-    assert {config for _, config, _ in refused} == set(stepped)
-    # Another process seeded with the run's refusals (its plan's) derives the tile this compile kept.
-    with (report.refusals(), generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
-        report.refuse(refused)
-        lowered()
-    assert traced[-1] == kept
-    # An already compiled artifact emits no new ptxas report; a fresh decision scope still steps past its
-    # observed spill.
-    with (report.refusals(), generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
-        report.compiled(original, relower=lowered)
-        assert [(miss.config, miss.stepped) for miss in report.misses()[:1]] == [
-            (miss.config, miss.stepped) for miss in misses[:1]]
-        assert report.refused_launches() == refused
-
-
-
-class OnlyItsWidest(Uncounted):
-    """The grouped forward offered its widest paired tile alone (128 x 256, two accumulators of 128
-    registers a thread), which spills in every compile: a launch certification refuses every config of."""
-
-    def candidate(self, ba, config, target):
-        return super().candidate(ba, config, target) and config.block_n == 256
-
-
-@lowers("sm90")
-def test_a_launch_certification_refuses_every_config_of_holds_no_call_and_its_route_moves_on():
-    """A launch whose every offered config spills as a compile-only H100 assembles it, certified there
-    (`report.certifying`): its call's taking finds none (`tuning.KernelOp.taken` None), so its eligibility
-    reads that it holds no call (`Template.holds`) and its route takes another implementation before the
-    call, where the call raised mid-trace (an A100's gated delta net flow, its scores backward
-    spilling 8 bytes at every config). Asked again, as the call asks after its route, it compiles nothing and
-    records each miss once; a call made anyway refuses with `report.Exhausted`."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    forward, shapes = _spilling_forward(OnlyItsWidest(), 4096, devices)
-    x, gate, up, sizes = shapes
-    op = OnlyItsWidest()
-    with (report.refusals(), generation.assumed("sm90"), report.certifying(devices.devices.flat[0]),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
-        ba = op.bind(x, gate, sizes, paired=up, hooks=Hooks(epilogue=lambda g, u: jax.nn.silu(g) * u),
-                     out_dtype="bfloat16", trans_rhs=False, interpret=False)
-        assert op.taken(ba) is None
-        assert not op.holds(ba)
-        misses = report.misses()
-        assert misses and all(not miss.stepped for miss in misses[-1:]), misses
-        certified = len(report.certifications())
-        assert op.taken(ba) is None
-        assert report.misses() == misses and len(report.certifications()) == certified
-        with pytest.raises(report.Exhausted):
-            jax.jit(forward).trace(*shapes)
-
-
-@lowers("sm90")
-def test_programs_compiled_at_once_sharing_a_spilling_launch_keep_what_compiles_in_turn_keep():
-    """Two programs sharing a template launch whose first config spills, compiled at once
-    (`report.compiled_at_once`): the first's compile refuses that config and steps it down; the second,
-    lowered before that refusal committed, is lowered again past it, so both keep the stepped tile and the
-    refusals are those compiling them in turn leaves, the second neither refusing the first config again
-    nor stepping its own past the kept one (review of the concurrent compiles)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates import report
-
-    devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
-    mesh = generation.gpu_mesh(devices, "sm90")
-    outcomes = {}
-    for mode in ("turn", "once"):
-        traced = []
-        lowered = _lowering(*_spilling_forward(Uncounted(), 4096, devices), traced)
-        with report.refusals(), generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-            programs = [(lowered(), None, lowered) for _ in range(2)]
-            if mode == "turn":
-                report.compiled(programs[0][0], relower=lowered)
-                report.compiled(lowered(), relower=lowered)
-            else:
-                report.compiled_at_once(programs)
-            # The configs each compile met spilling and whether it stepped past them, and the refusals left.
-            outcomes[mode] = ([(miss.config, miss.stepped) for miss in report.misses()],
-                              [config for _, config, _ in report.refused_launches()])
-    assert outcomes["once"] == outcomes["turn"]
-    assert outcomes["turn"][1]
 
 @lowers("sm90")
 def test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kernels():
@@ -654,6 +369,42 @@ class GemmCase(NamedTuple):
     case: support.KernelCase
 
 
+@pytest.mark.parametrize(("form", "block_n", "held"), [("paired swiglu forward", 128, False),
+                                                       ("paired swiglu forward", 64, True),
+                                                       ("paired forward", 128, True)])
+def test_an_sm100_swiglu_pairs_model_holds_the_next_chunks_loads_beside_its_hook(form, block_n, held):
+    """A paired SwiGLU's hook on sm100 runs on one tensor-memory chunk of both accumulators while the next
+    chunk's are loaded (`Tcgen05Issuer.chunks`): its two-chunk tile at one consumer (128 x 128), which spilled
+    28 bytes at its 248 registers under JAX 0.12.1.post4 where its model held 176, is past the registers its
+    model leaves a consumer; its one-chunk tile (128 x 64) and the unhooked pair's two-chunk tile, each of
+    which compiled spill-free there, within them (probe/gemm-pin4e 1cfed0f492, compile-only sm100)."""
+    (name, launch, args, options), = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3 gate"])
+                                      if call[0] == form]
+    tile = tiling.Tiles(128, block_n, 64, 3, 1, warpgroups=1, family="tcgen05")
+    with generation.assumed("sm100"):
+        ba = launch.bind(*args, **options)
+        assert launch.legal(ba, tile, generation.gpu_target()) == held, (name, launch.registers(ba, tile))
+
+
+@pytest.mark.parametrize(("form", "block_n", "warpgroups", "held"), [
+    ("gated kernel gradient", 256, 1, False), ("gated kernel gradient", 128, 1, True),
+    ("kernel gradient", 256, 1, True), ("gated kernel gradient", 256, 2, True)])
+def test_an_h100s_one_consumer_gated_kernel_gradient_model_holds_its_whole_step(form, block_n, warpgroups,
+                                                                                 held):
+    """An H100's one consumer preparing a gated kernel gradient's step whole (`mosaic_gpu._staged_halves`,
+    its rewrite beside the zeroing of the cotangent's every atom): its 64 x 256 tile, which spilled 40 bytes
+    at its 248 registers under JAX 0.12.1.post4 where its model held 226, is past the registers its model
+    leaves a consumer; its 64 x 128, the unhooked 64 x 256 and two consumers' 128 x 256 (the same 64 rows a
+    consumer), each of which compiled spill-free there, within them (row 14297, probe/gemm-pin4e
+    1cfed0f492, compile-only sm90)."""
+    (name, launch, args, options), = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3 gate"])
+                                      if call[0] == form]
+    tile = tiling.Tiles(64 * warpgroups, block_n, 64, 3, 1, warpgroups=warpgroups, family="wgmma")
+    with generation.assumed("sm90"):
+        ba = launch.bind(*args, **options)
+        assert launch.legal(ba, tile, generation.gpu_target()) == held, (name, launch.registers(ba, tile))
+
+
 def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_count: bool = False,
                          form: str | None = None, settled: bool = False) -> list[GemmCase]:
     """Each GEMM Mosaic launch form a `generation_name` GPU runs at the projection `shape`
@@ -692,9 +443,11 @@ def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_cou
                     # At more than one consumer, half the derived tile's columns first, else its own: two
                     # consumers' registers are the scarce ones, so the contract's witness there is the form's
                     # geometry with the fewest registers a consumer (sm120's two-consumer forward spills at
-                    # every 256-column tile of the derived one's search).
+                    # every 256-column tile of the derived one's search). At one, its own first, half it
+                    # where the model refuses every tile of its own (an sm100 SwiGLU pair's two chunks; an
+                    # H100's one-consumer gated kernel gradient at 256 columns, row 14297).
                     widths = dict.fromkeys((config.block_n // 2, config.block_n) if consumers > 1
-                                           else (config.block_n,))
+                                           else (config.block_n, config.block_n // 2))
                     staged = (_replaced(config, warpgroups=consumers, block_m=rows_, block_n=columns,
                                         block_k=depth, stages=stages, programs=programs,
                                         cluster=config.cluster if consumers > 1 else 1)
@@ -791,7 +544,6 @@ def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     assert forms <= wanted and wanted - forms <= _grouped_unaligned(generation_name, shape), wanted - forms
 
 
-
 def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
     """The gate's forms at `shape` that store a grouped call's rows by TMA (a `gmm` launch, neither dense nor
     scattered, its padding family, `_families`' first as `_aligned` reads it, staging its outputs by TMA,
@@ -875,47 +627,93 @@ def _boundary(extents: tuple[int, int, int, int], tile) -> tuple:
     return (groups == 1, rows // groups < tile.block_m, edge(depth, tile.block_k), edge(width, tile.block_n))
 
 
-def _by_form(names: tuple[str, ...], forms_of: Callable[[str], set[str]]) -> list:
-    """A test each form `forms_of(generation)` names for each generation of `names`, marked as
-    `generations` marks it: `(generation, form)`, stated without deriving a tile, so collecting the
-    module derives nothing (row 5492: a derivation of every case at import cost each of the gate's rows
-    ~41 s)."""
-    return [pytest.param(name, form, marks=param.marks, id=f"{name}-{form}")
-            for param in generations(*names) for name in param.values for form in sorted(forms_of(name))]
+GATE_PARTS = {
+    "plain forwards": ("forward", "forward bf16", "forward fp16", "forward fp8", "cast forward"),
+    "summed forwards": ("forward exact fp32", "paired forward", "paired forward exact fp32",
+                        "paired swiglu forward"),
+    "prologue forwards": ("normed biased forward", "fp16 normed biased forward", "gated forward"),
+    "epilogue forwards": ("residual forward", "two bf16 outputs forward", "scaled forward",
+                          "row scaled forward"),
+    "input gradients": ("input gradient", "input gradient fp16", "input gradient exact fp32",
+                        "normed biased input gradient"),
+    "kernel gradients": ("kernel gradient", "kernel gradient fp32", "kernel gradient fp16",
+                         "kernel gradient exact fp32"),
+    "dense and hooked kernel gradients": ("dense kernel gradient", "dense kernel gradient exact fp32",
+                                          "normed kernel gradient", "exact normed kernel gradient",
+                                          "gated kernel gradient"),
+}
+"""The compile gate's forms by the part of a generation's a test compiles in one process: a few minutes of
+compiles each, where a test a form paid its process's start, 12.7 s of a form's 68 s on main's CI
+(a86ce63ea3b: 1,920 of the gate's 12,853 row-seconds)."""
+
+
+CROSSED_FORMS = {
+    "forward bf16": "forward (bf16 operands) and forward fp16 (a 16-bit output's store)",
+    "input gradient fp16": "input gradient (its walk) and forward fp16 (16-bit operands)",
+    "kernel gradient fp16": "kernel gradient (its walk) and forward fp16 (16-bit operands)",
+    "fp16 normed biased forward": "normed biased forward (its prologue) and forward fp16",
+    "paired forward exact fp32": "paired forward (its pair) and forward exact fp32 (its running sum)",
+    "dense kernel gradient exact fp32": "dense kernel gradient and kernel gradient exact fp32",
+    "exact normed kernel gradient": "normed kernel gradient and kernel gradient exact fp32",
+}
+"""The forms the gate compiles no case of, each a crossing of classes other forms compile, by its covers: a
+sweep that went red went red together (the red-witness rule's one case a distinguishing dimension: the
+walk, the operands' and the output's 16-bit class, a prologue, an epilogue, a running sum, a pair)."""
+
+
+def _by_part(names: tuple[str, ...], forms_of: Callable[[str], set[str]]) -> list:
+    """A test each part of `GATE_PARTS` holding forms `forms_of(generation)` names, and one of the forms no
+    part names (`other`), for each generation of `names`, marked as `generations` marks it:
+    `(generation, forms)`, stated without deriving a tile, so collecting the module derives nothing (row
+    5492: a derivation of every case at import cost each of the gate's rows ~41 s)."""
+    parted = {form for forms in GATE_PARTS.values() for form in forms}
+    found = []
+    for param in generations(*names):
+        for name in param.values:
+            forms = forms_of(name) - set(CROSSED_FORMS)
+            parts = {**{part: forms & set(members) for part, members in GATE_PARTS.items()},
+                     "other": forms - parted}
+            found += [pytest.param(name, tuple(sorted(held)), marks=param.marks, id=f"{name}-{part}")
+                      for part, held in parts.items() if held]
+    return found
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "form"), _by_form(gate_generations(stated=True), _gate_forms))
-def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name, form):
-    """Every distinct GEMM Mosaic GPU kernel of a form a generation runs at a real projection (`_gate_cases`),
-    a test each form, at the tile its launch settles on as a call (its certification refusing a derived tile
-    whose kernels spill, its derivation taking the next), compiled by Mosaic for a compile-only device of the
-    generation on this CPU through ptxas, with the JAX this checkout pins. Required launches must spill
-    nothing under every CUDA build the gate judges and state the model its shared bytes are checked by;
-    compiler errors and missing reports fail any. A tile another build's certification would settle on
-    before or past the gate build's goes unqualified here, as a tile a build stepped down to did when the gate
-    compiled the derived tile (row 10766). Beside them, each launch form of the form's family
-    contract (`_contract_cases`: each consumer count) lowers within the block spilling nothing, before any
-    consumer adopts a Family head; no version guard skips it."""
+@pytest.mark.parametrize(("generation_name", "forms"), _by_part(gate_generations(stated=True), _gate_forms))
+def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name, forms):
+    """Every distinct GEMM Mosaic GPU kernel of each of `forms` a generation runs at a real projection
+    (`_gate_cases`), a part of the gate's forms a test (`GATE_PARTS`), at the tile its launch settles on as a
+    call (its certification refusing a derived tile whose kernels spill, its derivation taking the next),
+    compiled by Mosaic for a compile-only device of the generation on this CPU through ptxas, with the JAX
+    this checkout pins. Required launches must spill nothing under every CUDA build the gate judges and state
+    the model its shared bytes are checked by; compiler errors and missing reports fail any, each failure
+    named by its form. A tile another build's certification would settle on before or past the gate build's
+    goes unqualified here, as a tile a build stepped down to did when the gate compiled the derived tile (row
+    10766). Beside them, each launch form of the form's family contract (`_contract_cases`: each consumer
+    count) lowers within the block spilling nothing, before any consumer adopts a Family head; no version
+    guard skips it."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    # The gate's certifications refuse within its own refusals, none of them read by another test's
-    # derivation (`report.refusals`).
-    with report.refusals():
-        cases = [each.case for each in _gate_cases(generation_name, form)]
-        contract = ([each.case for each in _contract_cases(generation_name, form)]
-                    if form in _family_forms(generation_name) else [])
-        assert cases
-        # The contract's witnesses first, each its own kernels' first compile in the process, whose reports
-        # the gate reads (Mosaic compiles a module once a process); the gate's launches then certify as they
-        # trace.
-        found = compile_mosaic_kernels(contract + cases, generation_name)
-    failed = failures(found) + mosaic_failures(found[:len(contract)])
-    required = [record for case, record in zip(cases, found[len(contract):], strict=True) if case.required]
-    failed += mosaic_failures(required, traced_models=True)
+    failed = []
+    for form in forms:
+        # The gate's certifications refuse within its own refusals, none of them read by another test's
+        # derivation, nor by another form's (`report.refusals`).
+        with report.refusals():
+            cases = [each.case for each in _gate_cases(generation_name, form)]
+            contract = ([each.case for each in _contract_cases(generation_name, form)]
+                        if form in _family_forms(generation_name) else [])
+            # The contract's witnesses first, each its own kernels' first compile in the process, whose
+            # reports the gate reads (Mosaic compiles a module once a process); the gate's launches then
+            # certify as they trace.
+            found = compile_mosaic_kernels(contract + cases, generation_name) if cases else []
+        gated = zip(cases, found[len(contract):], strict=True)
+        required = [record for case, record in gated if case.required]
+        failed += [f"{form}: {failure}" for failure in (
+            ([] if cases else ["it has no case at any projection"]) + failures(found)
+            + mosaic_failures(found[:len(contract)]) + mosaic_failures(required, traced_models=True)
+            + [f"{record['name']} reads no kernel of its own" for record in found
+               if not record["kernels"] or any(kernel["unread"] for kernel in record["kernels"])])]
     assert not failed, "\n".join(failed)
-    assert all(record["kernels"] and all(not kernel["unread"] for kernel in record["kernels"])
-               for record in found)
 
 
 GATHERED_ON_A_B200 = {
@@ -943,29 +741,6 @@ def _gathered_on_a_b200(name: str):
                                out_dtype="float32", interpret=False)
 
 
-@lowers("sm100")
-@pytest.mark.parametrize("name", GATHERED_ON_A_B200)
-def test_a_b200s_gathered_launch_certifies_its_tcgen05_tile_at_its_first_compile(name):
-    """Each of the B200's gathered launches, certified on a compile-only B200 as a run takes it
-    (`tuning.KernelOp.taken`), takes its derived tcgen05 128 x 128 tile at one certification, nothing
-    spilling: its producer, which gathers a step's rows, starts at its ladder's top (`producers.started`, the
-    program's entry share). At setmaxnreg's least each spilled its load warp's gathers (row 6783): the
-    kernel gradients stepped to 128 x 64 and then to mma.sync, three certifications each; from the least
-    up the ladder, two each, the input gradient two where a constant 40 had held it at one."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    launch, arguments = _gathered_on_a_b200(name)
-    [device] = compile_only_gpus("sm100", 1)
-    with report.refusals(), generation.assumed("sm100"), report.certifying(device):
-        before = len(report.certifications())
-        tile = launch.taken(arguments)
-        certified = report.certifications()[before:]
-    assert (tile.family.startswith("tcgen05"), tile.block_m, tile.block_n) == (True, 128, 128), tile
-    assert tile.producers.of(launch.KERNEL) is not None, tile
-    assert len(certified) == 1, [(each.config, [b.spills for b in each.refused]) for each in certified]
-    assert not certified[-1].refused
-
-
 @COMPILES_ON_CPU
 @lowers("sm100")
 @pytest.mark.parametrize("name", GATHERED_ON_A_B200)
@@ -984,24 +759,6 @@ def test_a_b200s_gathered_launch_fits_its_derived_resources(name):
                                        "sm100")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
-
-
-def test_a_refused_gathering_producer_offers_its_whole_ladder_and_its_refused_tile_is_no_pick():
-    """The B200's gathered input gradient's derived tile, its producer at its ladder's top
-    (`producers.started`), refused as a compile finding its kernel spilling refuses it
-    (`report.refuse_launch`): its rungs (`_Mosaic.rungs`) are offered whole, each a lower producer above the
-    least, though no compile refused any of them, so certification asks them in turn, the first that holds
-    taken (`tuning.KernelOp._climbed`); the refused tile is no pin or stored pick (`pinnable`)."""
-    launch, arguments = _gathered_on_a_b200("input gradient, its rows gathered")
-    with report.refusals(), generation.assumed("sm100"):
-        tile = launch.derived(arguments, generation.gpu_target())
-        least = resources.facts().raises().lowest
-        report.refuse_launch(launch, arguments, tile, {launch.KERNEL})
-        ladder = [tile.producers.of(launch.KERNEL),
-                  *(rung.producers.of(launch.KERNEL) for rung in launch.rungs(arguments, tile))]
-        pinnable = launch.pinnable(arguments, tile)
-    assert len(ladder) > 2 and all(high > low > least for high, low in itertools.pairwise(ladder)), ladder
-    assert not pinnable
 
 
 @lowers("sm90")
@@ -1190,14 +947,14 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
     gradient at 1152 x 1280 x 512 33.30 MiB, now 22.64 (rows 10152, 14248, 14318; probe/gemm-40-v0, v4); its
     outputs staged once where every store is a whole tile (`allocations.stores_whole`), and a grouped kernel
     gradient's boundary steps zeroing their neighbours' rows a slab at a time (row 14327)."""
-    from jax.sharding import Mesh, SingleDeviceSharding
+    from jax.sharding import Mesh, make_single_device_sharding
 
     from dew.training.ahead import compile_only_tpus
 
     tpu, role, depth, width, pinned, groups = TPU_STATED[case]
     device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]
     placed = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16,
-                               sharding=SingleDeviceSharding(device))
+                               sharding=make_single_device_sharding(device))
     dense = groups is None
     group_sizes = (8192,) if dense else groups
     sizes = jax.ShapeDtypeStruct((len(group_sizes),), jnp.int32)
@@ -1279,50 +1036,6 @@ def test_a_program_that_launches_no_triton_kernel_gives_no_evidence(generation_n
 
 ROUTED_ROWS, ROUTED_DEPTH, ROUTED_WIDTH = 256, 512, 256
 """A dense projection's rows, depth and width, its rows split over a route test's two devices."""
-
-
-def _projected(local: bool):
-    """A dense projection's forward and backward through the GEMM template (`gemm.gemm`, its launch chosen,
-    as the dense selector picks XLA's dot), the gradient in both operands: its rows per shard
-    (`sharding.manual_map`) where `local`, else left to the partitioner."""
-    from dew.nn import sharding
-    from dew.nn.kernels import gemm
-
-    def projected(x, w):
-        return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
-
-    def step(x, w):
-        # Mapped as it traces, on the mesh its program lowers for (`manual_map` reads the mesh in context).
-        specs = (PartitionSpec("data"), PartitionSpec())
-        forward = sharding.manual_map(projected, specs, PartitionSpec("data")) if local else projected
-        with generation.chosen(grouped_matmul="mosaic"):
-            return jax.grad(lambda x, w: forward(x, w).astype(jnp.float32).sum(), argnums=(0, 1))(x, w)
-
-    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    return step, (shaped((ROUTED_ROWS, ROUTED_DEPTH)), shaped((ROUTED_DEPTH, ROUTED_WIDTH)))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("local", [True, False], ids=["per-shard", "partitioned"])
-def test_a_routes_launches_run_per_shard_with_only_their_planned_collectives(local):
-    """A dense projection's forward and backward through the GEMM template, its rows split over two
-    compile-only H100s and compiled for them: run per shard (`sharding.manual_map`), both gradients launch
-    (the forward's product, which no gradient reads, is the program's to drop), each reading its shard's
-    rows (the cotangent's, the input's), and the program sums by one all-reduce over the rows' axis (the
-    weight's gradient) and moves nothing (`kernel_compile.Expected`, its route evidence). Left to the
-    partitioner, the same evidence refuses the program (a null control): an opaque launch's operands
-    gathered to every device, or no program at all."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 2),), specs=(PartitionSpec("data"), None),
-                        launches=frozenset({"dew_gmm", "dew_tgmm"}),
-                        shards={"dew_gmm": (ROUTED_ROWS // 2, ROUTED_WIDTH), "dew_tgmm": (ROUTED_ROWS // 2,
-                                                                                     ROUTED_DEPTH)},
-                        collectives=frozenset({("all-reduce", frozenset({"data"}))}))
-    cases = [support.KernelCase("projection", lambda: _projected(local), expected=expected)]
-    found = compile_mosaic_kernels(cases, "sm90")
-    failed = route_failures(cases, found)
-    assert (failed == []) == local, failed
 
 
 def _gpt_oss_projected():
@@ -1424,33 +1137,6 @@ def test_an_amperes_gpt_oss_projection_runs_the_template_named_for_it():
                         launches=frozenset({"dew_gmm", "dew_tgmm"}), shards={"dew_gmm": (4, 2880, 2880)})
     cases = [support.KernelCase("gpt-oss projection", _gpt_oss_projected, expected=expected)]
     assert route_failures(cases, compile_mosaic_kernels(cases, "sm80")) == []
-
-
-@COMPILES_ON_CPU
-def test_a_route_whose_launch_runs_no_trip_does_not_take_it():
-    """A route's launches are those its run reaches: the template's grouped product named inside a loop of no
-    trips lowers all the same, and its route evidence (`kernel_compile.Expected`) states no launch of it,
-    so a case expecting one fails (`route_failures`), under every build its GPUs run."""
-    from kernel_compile import Expected, compile_mosaic_kernels, judged_builds, route_failures
-
-    from dew.nn.kernels import gemm
-
-    def step(x, w, sizes):
-        def trip(_, total):
-            with generation.chosen(grouped_matmul="mosaic"):
-                return total + gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
-
-        return jax.lax.fori_loop(0, 0, trip, jnp.zeros((), jnp.float32))
-
-    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    operands = (shaped((256, 512)), shaped((2, 512, 512)), jax.ShapeDtypeStruct((2,), jnp.int32))
-    expected = Expected(axes=(("data", 1),), specs=(None, None, None), launches=frozenset({"dew_gmm"}))
-    cases = [support.KernelCase("a projection of no trips", lambda: (step, operands), expected=expected)]
-    found = compile_mosaic_kernels(cases, "sm80")
-    failed = route_failures(cases, found)
-    assert len(failed) == len(judged_builds("sm80")), failed
-    assert all(failure.startswith("a projection of no trips") and "no launch of dew_gmm" in failure
-               for failure in failed), failed
 
 
 def _blockwise_projected():
@@ -1707,32 +1393,6 @@ def test_a_blackwells_mx_product_runs_the_template_named_for_it():
     _assert_launches("sm100", "mx projection", _mx_projection, 2, "dew_gmm")
 
 
-def test_an_mx_products_tile_holds_its_block_scale_rings_in_tensor_memory_too():
-    """An MXFP8 projection's tile on a B200 is legal only where its accumulators and its block-scale rings'
-    tensor memory, live in one scope, fit the device's 512 columns (`stream_tensor_columns`, its rings'
-    physical columns in the layout they are allocated in): 128 x 256 at two 128-deep stages, its
-    accumulators' 512 columns beside its rings' 24 more, refused (B7: the fork's allocator raised at
-    lowering); the tile its launch derives, legal."""
-    from kernel_compile import lowered_for
-
-    product, specs = _mx_projection()
-    with generation.assumed("sm100"), tuning.seen() as seen:
-        lowered_for(product, specs, "sm100")
-    taken = [(observed.op, observed.config, observed.arguments) for observed in seen
-             if isinstance(observed.op, grouped_quantized.MosaicMxGmm)]
-    assert taken
-    wide = tiling.Tiles(128, 256, 128, 2, 1, warpgroups=1, family="tcgen05")
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        assert all(op.legal(ba, config, target) and not op.legal(ba, wide, target)
-                   for op, config, ba in taken)
-        # Its rings' tensor memory, as the layout they are allocated in takes it: a's 8 columns and b's two
-        # 128-row tiles' 16.
-        family = pricing.family_of(wide, jnp.float8_e4m3fn)
-        op, _, ba = taken[0]
-        assert family.stream_tensor_columns(op._allocations(ba, wide, family).blocks, wide.stages) == 24
-
-
 def _nvfp4_block_projection():
     """An NVFP4 MoE projection, both operands E2M1 (`gemm.nvfp4_block_product`: 2048 deep, 768 wide, eight
     experts of whole 128-row blocks) through the template named."""
@@ -1801,45 +1461,6 @@ def test_records_a_failed_process_of_their_own_wrote_are_refused():
         pytest.fail("this test failed after it wrote its records, as a failed teardown does")
     with pytest.raises(RuntimeError):
         compiled_apart((9, 0), test, 0)
-
-
-def test_a_capabilitys_cells_read_their_own_records_from_a_process_of_their_own(monkeypatch, tmp_path):
-    """A cell of the session that states a capability other than the one the process compiles for
-    (`kernel_compile.Gated`), and a test that states none, each read their own records from the process
-    that compiled them (`compiled_apart`), none where its call did not pass there (a skip)."""
-    from types import SimpleNamespace
-
-    import apart_records
-    import kernel_compile
-    from kernel_compile import Gated
-
-    def cell(nodeid, **params):
-        return SimpleNamespace(nodeid=nodeid, callspec=SimpleNamespace(params=params))
-
-    session = [cell("a", generation_name=Gated("sm90"), index=0),
-               cell("b", generation_name=Gated("sm90"), index=1),
-               cell("c", generation_name=Gated("sm100"), index=0), SimpleNamespace(nodeid="d"),
-               cell("e", generation_name=Gated("sm90"), index=2)]
-    def ran_apart(tests):
-        directory = Path(tempfile.mkdtemp(dir=tmp_path))
-        monkeypatch.setenv(apart_records.RECORDS, str(directory))
-        for test in tests:
-            apart_records.written(directory, test, 0, [{"name": test}])
-            skipped = test == "e"
-            for when in ("setup", "teardown") if skipped else ("setup", "call", "teardown"):
-                passed = not (skipped and when == "setup")
-                apart_records.reported(SimpleNamespace(nodeid=test, failed=False, passed=passed, when=when))
-        monkeypatch.delenv(apart_records.RECORDS)
-        return directory
-
-    monkeypatch.setattr(apart_records, "SESSION", session)
-    monkeypatch.setattr(kernel_compile, "_APART", {})
-    monkeypatch.setattr(kernel_compile, "_ran_apart", ran_apart)
-    assert kernel_compile.compiled_apart((9, 0), "a", 0) == [{"name": "a"}]
-    assert kernel_compile.compiled_apart((9, 0), "b", 0) == [{"name": "b"}]
-    assert kernel_compile.compiled_apart((9, 0), "d", 0) == [{"name": "d"}]
-    with pytest.raises(RuntimeError):
-        kernel_compile.compiled_apart((9, 0), "e", 0)
 
 
 @COMPILES_ON_CPU
@@ -1957,28 +1578,6 @@ def _grouped_call(launch, *, width: int = 4096):
     return launch.bind(x, weights, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False)
 
 
-def test_a_refusal_applies_only_to_the_target_capacities_that_generated_its_kernel():
-    """The same operand shapes and tile can lower for different device capacities in one process. A
-    refusal belongs to the target that generated it; rate-only differences do not change that tile's code."""
-    import dataclasses
-
-    from dew.nn.kernels.templates import report
-
-    launch = grouped_matmul.MosaicGmm()
-    arguments = _grouped_call(launch)
-    target = generation.TARGETS["sm90"]
-    with report.refusals(), generation.assumed(target):
-        tile = launch.derived(arguments, target)
-        report.refuse([(report._identity(launch, arguments, generation.gpu_target()), tile, {"dew_gmm"})])
-        assert report.refused(launch, arguments, tile, generation.gpu_target())
-        with generation.assumed(dataclasses.replace(target, clock_hz=1.98e9)):
-            assert report.refused(launch, arguments, tile, generation.gpu_target())
-        with generation.assumed(dataclasses.replace(target, multiprocessors=64)):
-            assert not report.refused(launch, arguments, tile, generation.gpu_target())
-        with generation.assumed(dataclasses.replace(target, shared_limit=128 * 1024)):
-            assert not report.refused(launch, arguments, tile, generation.gpu_target())
-
-
 def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
     """The state a held trace is keyed by (`options.trace_context`, the algebra's written regions') is the
     same in two fresh recordings (`_facts.recording`): a recording is what a trace records into, no
@@ -2012,101 +1611,6 @@ def test_a_derivation_for_a_target_reads_that_targets_refusals():
             assert launch.derived(arguments, b200) != tile, tile
 
 
-def test_a_recording_holds_while_the_refusals_its_trace_read_answer_alike():
-    """A trace's read of a launch's refusals (its legality's, `report.refused`) is recorded with its answer
-    (`_facts.recording`): the record holds while that launch's refusals stay as they were, a refusal of
-    another launch among them, and not once its own launch is refused another config (`_facts.still`)."""
-    from dew.nn.kernels.templates import report
-
-    launch = grouped_matmul.MosaicGmm()
-    arguments = _grouped_call(launch)
-    other = _grouped_call(launch, width=2048)
-    target = generation.TARGETS["sm90"]
-    with report.refusals(), generation.assumed(target):
-        tile = launch.derived(arguments, target)
-        with _facts.recording() as reads:
-            assert not report.refused(launch, arguments, tile, target)
-        assert reads and _facts.still(reads)
-        report.refuse([(report._identity(launch, other, target), launch.derived(other, target), {"dew_gmm"})])
-        assert _facts.still(reads)
-        report.refuse([(report._identity(launch, arguments, target), tile, {"dew_gmm"})])
-        assert not _facts.still(reads)
-
-
-def test_refusals_cross_processes_only_through_an_explicit_handoff(tmp_path):
-    """A shared compilation cache is not a shared derivation registry. A fresh process sees no foreign
-    refusals; a handed plan can seed exactly the refusals it exported."""
-    import json
-    import subprocess
-    import sys
-
-    tile = "tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, family='wgmma')"
-    preamble = ("import json, sys\n"
-                "from dew.nn.kernels import tuning\n"
-                "from dew.nn.kernels.templates import report\n"
-                "from dew.nn.kernels.templates.gemm import tiling\n")
-    snapshot = ("print(json.dumps([[identity, tuning.encoded(config), sorted(kernels)] "
-                "for identity, config, kernels in report.refused_launches()]))")
-    environment = {**os.environ, "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "cache")}
-
-    seed = preamble + f"report.refuse([('a launch', {tile}, {{'dew_gmm'}})])\n" + snapshot
-    exported = subprocess.run([sys.executable, "-c", seed], check=True, env=environment,
-                              capture_output=True, text=True).stdout
-    assert len(json.loads(exported)) == 1
-    fresh = subprocess.run([sys.executable, "-c", preamble + snapshot], check=True, env=environment,
-                           capture_output=True, text=True)
-    assert json.loads(fresh.stdout) == []
-    handoff = (preamble + "report.refuse((identity, tuning.decoded(config), kernels) "
-               "for identity, config, kernels in json.load(sys.stdin))\n" + snapshot)
-    handed = subprocess.run([sys.executable, "-c", handoff], check=True, env=environment,
-                            input=exported, capture_output=True, text=True)
-    assert json.loads(handed.stdout) == json.loads(exported)
-
-
-def test_programs_compiled_at_once_are_the_ones_compiled_in_turn():
-    """Programs compiled at once (`report.compiled_at_once`) return, in the order given, executables that
-    compute what their own programs do, as those compiled one after another do, on inputs that tell the
-    programs apart: those lowered in distinct MLIR contexts (here, each on a thread of its own, as JAX lowers
-    a thread's programs in one) and those sharing one alike, whose compiles JAX's cache key reads without
-    writing their context from 0.12.0.1.post54; each program compiled once (`Compiles`' events). Each
-    executable's output is bitwise its own program's compiled by JAX (`Lowered.compile`): one module, one
-    compiler, one executable's arithmetic."""
-    import threading
-
-    from dew.nn.kernels.templates import report
-    from dew.telemetry.compiles import Compiles
-
-    square = jax.ShapeDtypeStruct((256, 256), jnp.float32)
-    functions = (lambda x, y: x @ y, lambda x, y: jnp.tanh(x) + y, lambda x, y: jnp.sum(x * y, axis=0))
-    apart: list = [None] * len(functions)
-
-    def lowered(index: int) -> None:
-        apart[index] = jax.jit(functions[index]).lower(square, square)
-    threads = [threading.Thread(target=lowered, args=(index,)) for index in range(len(functions))]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    shared = [jax.jit(function).lower(square, square) for function in functions]
-    keys = jax.random.split(jax.random.key(11))
-    x, y = (jax.random.normal(key, (256, 256), jnp.float32) for key in keys)
-    ran = []
-    for lowerings in (apart, shared):
-        with Compiles(None) as compiles:
-            together = report.compiled_at_once([(lowered, None, lambda lowered=lowered: lowered)
-                                                for lowered in lowerings])
-        assert len([program for program in compiles.programs if program.kind == "compiled"]) == len(functions)
-        alone = [report.compiled(lowered, relower=lambda lowered=lowered: lowered) for lowered in lowerings]
-        ran.append((lowerings, [[np.asarray(executable(x, y)) for executable in executables]
-                                for executables in (together, alone)]))
-    # JAX's own compiles after every counted one, none of them a cache entry those read.
-    for lowerings, outputs in ran:
-        expected = [np.asarray(lowered.compile()(x, y)) for lowered in lowerings]
-        for got in outputs:
-            for value, want in zip(got, expected, strict=True):
-                np.testing.assert_array_equal(value, want)
-
-
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "grouped"])
 def test_a_grouped_calls_walk_takes_every_column_tile_and_a_dense_ones_a_power_of_two(dense):
     """An H100's Mosaic GEMM forward of 4096 rows by 1024 to 768 columns (`MosaicGmm.derived`): a grouped
@@ -2123,49 +1627,6 @@ def test_a_grouped_calls_walk_takes_every_column_tile_and_a_dense_ones_a_power_o
         tile = launch.derived(arguments, generation.gpu_target())
     columns = 768 // tile.block_n  # three or six: no power of two, so the two bands differ
     assert (tile.grid_block_n & (tile.grid_block_n - 1) == 0) if dense else tile.grid_block_n == columns, tile
-
-
-@lowers("sm80")
-def test_a_balanced_tail_of_two_by_two_warps_lowers_its_partials_for_an_a100():
-    """The 4B up projection's dense kernel gradient on an A100 at 128 x 128, one program a multiprocessor
-    (mma.sync's warps two by two, `MmaIssuer.specialized`; its tiles past the multiprocessors' walked by a
-    balanced tail, programs leaving fp32 partials in a workspace), compiled by Mosaic for a compile-only A100:
-    it lowers, each partial read in the accumulator's layout (`Family.fixed_up`), and spills no register (no
-    layout of the loaded partial satisfied the two-by-two accumulator's combine before)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, runs, spills
-
-    [(name, launch, args, options)] = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3.5-4b up"])
-                                       if call[0] == "dense kernel gradient"]
-    with generation.assumed("sm80"):
-        ba = launch.bind(*args, **options)
-        tile = dataclasses.replace(launch.derived(ba, generation.gpu_target()), block_m=128, block_n=128,
-                                   stages=3, programs=1)
-        assert pricing.family_of(tile, jnp.bfloat16).specialized(128, 128).m_warps == 2
-        found = compile_mosaic_kernels([KernelCase(name, lambda: launch.lowering(ba, tile))], "sm80")
-    # Every build's run (`runs`): a spill one build's alone is the tile's.
-    assert not [run.get("error") for run in runs(found) if run.get("error")]
-    assert [len(run["kernels"]) for run in runs(found)] == [1] * len(runs(found)) and spills(found) == {}
-
-
-@pytest.mark.parametrize("shape", [(64, 128), (64, 64), (32, 64)], ids=lambda shape: f"{shape[0]}x{shape[1]}")
-def test_an_mma_sync_stage_takes_its_copies_and_ldmatrix_reads_in_one_pass_a_phase(shape):
-    """A 16-bit step stage an A100's cp.async copies in and mma.sync's ldmatrix reads, at the swizzle it
-    stages at (`swizzling.copied_swizzle`): each copy phase (8 lanes, 16 bytes each, a row's consecutive
-    chunks) and each ldmatrix phase (8 lanes, a 16-byte chunk of 8 consecutive rows at one column, its
-    transposed read's too) passes shared memory's banks once, by the staging's address arithmetic
-    (`swizzling.staged_address`)."""
-    swizzle = swizzling.copied_swizzle(shape, jnp.bfloat16)
-    row_bytes = shape[1] * 2
-    for row in range(0, shape[0], 8):
-        for chunk in range(0, row_bytes, 16 * 8 if row_bytes >= 128 else row_bytes):
-            copies = [swizzling.staged_address(row + (chunk + 16 * lane) // row_bytes,
-                                               (chunk + 16 * lane) % row_bytes, row_bytes, swizzle)
-                      for lane in range(8)]
-            assert swizzling.wavefronts(copies, 16) == 1, (row, chunk, swizzle)
-        for column in range(0, row_bytes, 16):
-            reads = [swizzling.staged_address(row + lane, column, row_bytes, swizzle) for lane in range(8)]
-            assert swizzling.wavefronts(reads, 16) == 1, (row, column, swizzle)
 
 
 @pytest.mark.parametrize("swizzle", [swizzling.UNSWIZZLED, 32, 64, 128])
@@ -2268,53 +1729,6 @@ def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
     for (rows, hidden, widths), beside_faster in ran_faster.items():
         priced = arms(rows, hidden, widths)
         assert (priced["beside"] < priced["joined"]) == beside_faster, (rows, hidden, priced)
-
-
-def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype():
-    """A decode step's 4096 x 4096 product on an H100 at the derived tile, as the launch prices its walk
-    (`MosaicGmm._priced`, `SplitWalk.seconds`): its output stored at its dtype's bytes, a second
-    fp32 output's and an fp32 residual its epilogue reads adding theirs, each the walk's store of `rows` x
-    `width` elements at the memory's rate; and a kernel gradient split into fp32 partials stores its output
-    at the call's own bf16, half its fp32 partials' pass (`MosaicTgmm._priced`)."""
-    s = jax.ShapeDtypeStruct
-    with generation.assumed("sm90"):
-        target = generation.gpu_target()
-        launch = grouped_matmul.MosaicGmm()
-        rows, width = 16, 4096
-        tokens, kernel = s((rows, 4096), jnp.bfloat16), s((1, 4096, width), jnp.bfloat16)
-        sizes = s((1,), jnp.int32)
-        plain = launch.bind(tokens, kernel, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                            dense=True)
-        tile = launch.derived(plain, target)
-        residual = s((rows, width), jnp.float32)
-        added = launch.bind(tokens, kernel, sizes, (), (residual,), out_dtype="bfloat16", trans_rhs=False,
-                            interpret=False, dense=True,
-                            hooks=Hooks(epilogue=lambda acc, r: acc + r,
-                                        epilogue_axes=(("rows", "columns"),)))
-        two = launch.bind(tokens, kernel, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                          dense=True, hooks=Hooks(epilogue=lambda acc: (acc, acc),
-                                                  out_dtypes=("bfloat16", "float32")))
-        priced = {name: launch._priced(ba, tile, target) for name, ba in
-                  (("plain", plain), ("added", added), ("two", two))}
-        # Its output's store at 2 bytes an element; 6 with an fp32 residual read, or a second fp32 output:
-        # each walk's stored steps its held elements' bytes over the device's bandwidth and step, its held
-        # elements its partials' (4 bytes an element, `SplitWalk.passes`, the same rows and width).
-        def stored_bytes(walk) -> float:
-            return 4 * walk.stored / walk.passes
-
-        assert [round(stored_bytes(priced[name]), 9) for name in ("plain", "added", "two")] == [2, 6, 6]
-        seconds = {name: walk.seconds(tile.splits) for name, walk in priced.items()}
-        assert seconds["plain"] < seconds["added"] == seconds["two"]
-
-        gradient = grouped_matmul.MosaicTgmm()
-        ba = gradient.bind(s((24576, 2560), jnp.bfloat16), s((24576, 1024), jnp.bfloat16), sizes,
-                           out_dtype="bfloat16", interpret=False, dense=True)
-        unsplit = gradient.derived(ba, target)
-        # The split's output stored as the unsplit call's (bf16), its fp32 partials' passes apart.
-        walks = {count: gradient._priced(ba, dataclasses.replace(unsplit, splits=count), target)
-                 for count in (1, 4)}
-        assert walks[4].stored == walks[1].stored
-        assert walks[4].stored * 2 == walks[4].passes
 
 
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():

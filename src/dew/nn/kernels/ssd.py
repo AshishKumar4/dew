@@ -294,7 +294,12 @@ def _decayed_dot(rows, matrix, decay):
     contraction that keeps it (2^-64 times exp(-65), row 15307). Where the contraction exceeds fp32, the
     decay moves into the rows before it, as `_entered_dot` moves the entered state's."""
     raw = _mm(rows, matrix)
-    return jnp.where(jnp.isfinite(raw), raw * decay[:, None], _mm(rows * decay[:, None], matrix))
+
+    def rescued():
+        return jnp.where(jnp.isfinite(raw), raw * decay[:, None], _mm(rows * decay[:, None], matrix))
+
+    # The second contraction behind a tile's branch, run where some entry is not finite (row 15321).
+    return jax.lax.cond(jnp.all(jnp.isfinite(raw)), lambda: raw * decay[:, None], rescued)
 
 
 def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax.Array = 1.0):
@@ -349,14 +354,18 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     dnext_live = _gate_matrix(alpha_live, dnext)
     carry = ((dnext_live * af1) * af2) * af3
     dstate = reads + carry
-    # Past fp32's range, the reads and the carry summed at half (exact for all but subnormals) and doubled
-    # after: reads of one sign past 2^128 that the carry brings back in range stay finite (review of row
-    # 15306's fix).
-    halved = jnp.float32(0.5)
-    half_reads = _mm(dy_f1[last:].T * halved, wc[last:])
-    for k in range(last - step, -1, -step):
-        half_reads = half_reads + _mm(dy_f1[k:k + step].T * halved, wc[k:k + step])
-    dstate = jnp.where(jnp.isfinite(dstate), dstate, (half_reads + carry * halved) * 2)
+
+    def rescued():
+        # Past fp32's range, the reads and the carry summed at half (exact for all but subnormals) and
+        # doubled after: reads of one sign past 2^128 that the carry brings back in range stay finite (review
+        # of row 15306's fix); a second read walk, behind the tile's branch (row 15321).
+        halved = jnp.float32(0.5)
+        half_reads = _mm(dy_f1[last:].T * halved, wc[last:])
+        for k in range(last - step, -1, -step):
+            half_reads = half_reads + _mm(dy_f1[k:k + step].T * halved, wc[k:k + step])
+        return jnp.where(jnp.isfinite(dstate), dstate, (half_reads + carry * halved) * 2)
+
+    dstate = jax.lax.cond(jnp.all(jnp.isfinite(dstate)), lambda: dstate, rescued)
 
     dleaving = jnp.sum(db_write * b_live, axis=1)
     dsegments = (jnp.where(active, outer * gram * decay, 0.0)
