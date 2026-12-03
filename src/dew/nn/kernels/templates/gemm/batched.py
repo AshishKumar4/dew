@@ -89,8 +89,9 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
     - Named `cutlass` / `xla` and native (non-interpreted) `triton` run through `dispatch_fn` so CUTLASS FFI
       sequential batching (row 4389), Triton `pallas_call` batching, and route selection stay active
       (raising `KernelRefused` when the named route refuses the call).
-    - Non-batchable forced kernels (`mosaic`, or CPU-interpreted `triton`) raise typed
-      `selection.KernelRefused` rather than silently falling back to XLA.
+    - Non-batchable forced kernels (`mosaic`, or CPU-interpreted `triton`) run the named kernel once a batch
+      element (`lax.map`), as the unmapped calls run: a nested vmap's outer map over a grouped call's side (a
+      bias the inner one made a group's) never silently falls back to XLA.
     - Auto selection (`forced is None`) maps `portable_fn` cleanly."""
     from dew.nn.kernels import generation, selection, xla_products
 
@@ -101,12 +102,16 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
     if batchable:
         mapped = jax.vmap(dispatch_fn, in_axes=in_axes)(*args)
     elif chosen is not None:
-        raise selection.KernelRefused(
-            generation.Choice.GROUPED_MATMUL, chosen,
-            selection.Refusal('batched',
-                              f"unfoldable vmapped GEMM cannot lower through kernel {chosen!r}",
-                              'ledger 6104'),
-            iter(()))
+        leaves, structure = jax.tree.flatten(args)
+        flags = jax.tree.leaves(tuple(in_batched))
+        mapped_leaves = [leaf for leaf, flag in zip(leaves, flags, strict=True) if flag]
+
+        def one(sliced):
+            taken = iter(sliced)
+            each = [next(taken) if flag else leaf for leaf, flag in zip(leaves, flags, strict=True)]
+            return dispatch_fn(*jax.tree.unflatten(structure, each))
+
+        mapped = jax.lax.map(one, mapped_leaves)
     else:
         mapped = jax.vmap(portable_fn, in_axes=in_axes)(*args)
     return mapped, jax.tree.map(lambda _: True, mapped)
