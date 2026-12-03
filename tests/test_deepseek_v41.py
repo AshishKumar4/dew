@@ -27,7 +27,7 @@ import pytest
 from deepseek_v41_support import ROOT, TINY
 from flax.traverse_util import flatten_dict, unflatten_dict
 from model_support import attending, decode_through, float64_twin, unrolled
-from quantized_arms import QUANTIZERS
+from quantized_arms import QUANTIZERS, fake_quant_fp4, fake_quant_fp8
 from quantized_basis import dequantized_in_own_basis
 from reference_error import FACTOR, as_given, assert_as_exact, distance, widened
 
@@ -460,7 +460,6 @@ def test_the_decode_ops_draft_what_dspark_drafts_over_the_history(source):
     a float32 one to clear it beside a float64 one to judge it (ledger 4374)."""
     import selection_margins
     from arm_arithmetic import Truth, widened
-    from model_support import float64_twin
 
     from dew.sampling.text import decode_ops, prefill_state
 

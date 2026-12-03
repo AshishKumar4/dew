@@ -837,18 +837,21 @@ def released(rings: dict[str, Ring], turn: Turn, given: tuple[str, ...] = ()) ->
     """Every ring's slot of `turn` given back, once a barrier pair (`held_together`): a step's slots its walk
     held past it (`Slots.held`), but the streams' `given` back by the step itself (those it read ahead)."""
     for group in held_together(rings):
-        _lead(group).release(turn)
+        if not any(name in given for name in group):
+            _lead(group).release(turn)
 
 
 class Loop(NamedTuple):
     """A loop a walk runs in turn (`Family.accumulated`): `step(index, carry, accumulators)` from `lo` to
-    `hi`, then `then()` once inside the walk's scope where it is given (a ring segment's products done and
-    its slots given back before the next segment's steps wait for them, `ring_family.RingFamily._walked`)."""
+    `hi`, then, where given, `finish(carry, accumulators) -> (carry, accumulators)` (a deferred walk's
+    drain) and `then()` inside the walk's scope (a segment's products done and slots given back,
+    `ring_family.RingFamily._walked`)."""
 
     step: Callable
     lo: Any
     hi: Any
     then: Callable[[], None] | None = None
+    finish: Callable | None = None
 
 
 def looped[C](segments, start: C, accumulators: tuple) -> C:
@@ -861,6 +864,8 @@ def looped[C](segments, start: C, accumulators: tuple) -> C:
             return step(index, carry, accumulators)[0]
 
         carry = lax.fori_loop(loop.lo, loop.hi, stepped, carry)
+        if loop.finish is not None:
+            carry = loop.finish(carry, accumulators)[0]  # its accumulators refs, issued into in place
         if loop.then is not None:
             loop.then()
     return carry

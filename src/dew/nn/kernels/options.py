@@ -35,7 +35,7 @@ from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
 from dew._devices import deviceless, run_flag
-from dew._facts import Facts, stated, traced_fact
+from dew._facts import Facts, stated
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged

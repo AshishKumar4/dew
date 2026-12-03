@@ -25,6 +25,7 @@ from dew.nn.kernels.templates.mosaic import (
     commits,
     kernel,
     stepped,
+    sure_commits,
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
