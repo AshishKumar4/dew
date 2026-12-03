@@ -301,8 +301,10 @@ def test_cutlass_eligibility_reads_the_dew_cutlass_build_installed_now(tmp_path,
 
     hopper = installed((9, 0), "sm90")
     assert hopper["sm90"] == "sm90" and hopper["sm80"] is None
+    assert grouped_cutlass.cutlass_built_for("sm90") == "sm90"
+    assert grouped_cutlass.cutlass_built_for("sm80") is None
     ampere = installed((8, 0), "sm80")
-    assert ampere["sm80"] == "sm80"
+    assert ampere["sm80"] == "sm80" and grouped_cutlass.cutlass_built_for("sm80") == "sm80"
     blackwell = installed((10, 0), "sm100")
     assert blackwell["sm100"] == "sm100" and blackwell["sm90"] is None
 
@@ -319,7 +321,7 @@ def cutlass_runs_the_projection_as_exactly_as_xla_where_chosen(sizes, stacked=Fa
     # The wheel is optional: a process without it, or whose wheel holds no kernel for its GPU, runs the
     # template's launches, which the suite checks apart.
     here = generation.gpu_target().generation
-    if generation.cutlass_built().get(here) is None:
+    if grouped_cutlass.cutlass_built_for(here) is None:
         pytest.skip(f"no installed dew-cutlass holds kernels for {here}")
     group_sizes = np.asarray(SIZES[sizes], np.int32)
 
@@ -338,7 +340,7 @@ def cutlass_runs_the_projection_as_exactly_as_xla_where_chosen(sizes, stacked=Fa
                                               implementation, None)
     # Its build's kernel pinned, as a tuned pick names it: the pin taken as legal for the wheel's one kernel
     # (`_Cutlass.legal`), where a template's shared-memory model, which CUTLASS has none of, raised.
-    built = generation.cutlass_built().get(here)
+    built = grouped_cutlass.cutlass_built_for(here)
     pinned = {grouped_cutlass.CutlassGmm: grouped_cutlass.cutlass_tile(built, jnp.bfloat16)}
 
     def layer_of_a_stack(x, stack):
@@ -431,7 +433,7 @@ def cutlass_runs_a_mapped_projection_as_exactly_as_xla_where_chosen(shared):
     gradients through CUTLASS's launches chosen by name, each map one launch in turn (their FFI calls'
     sequential batching, row 4389), are as exact as XLA's ragged dot mapped, from float64."""
     here = generation.gpu_target().generation
-    if generation.cutlass_built().get(here) is None:
+    if grouped_cutlass.cutlass_built_for(here) is None:
         pytest.skip(f"no installed dew-cutlass holds kernels for {here}")
     group_sizes = np.asarray(SIZES["ragged"], np.int32)
 
