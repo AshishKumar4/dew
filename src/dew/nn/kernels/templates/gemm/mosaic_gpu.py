@@ -1944,6 +1944,9 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
+    # A dense call's steps, stated once as a Python int outside the kernel's trace (an expression of them
+    # there closed over a jax scalar the launch took as an operand: memref<i32> against i32).
+    dense_steps = None if dense is None else -(-int(dense) // int(block_k))
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
@@ -1971,7 +1974,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
             operands=(lhs_gmem, rhs_gmem, side_gmems), tail=tail, programs=pairs, grid=grid,
             tiles=tiles, stepped=stepped, prologue_axes=prologue_axes, interpreted=bool(interpret),
             k_major=k_major, scale_gmems=scale_gmems, table_gmems=table_gmems, origin=origin,
-            dense_steps=None if dense is None else -(-dense // block_k))
+            dense_steps=dense_steps)
 
         def scope(fixed_smems, fixed_barriers, *meeting, streams):
             halves = meeting[0] if meeting else None
@@ -1986,7 +1989,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 fixed_refs = [smem.at[wg] for smem in fixed_smems]
                 # A dense call's one group: rows 0 to its rows, its steps, stated (`dense`).
                 group = ((head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k) if dense is None
-                         else (0, 0, dense, -(-dense // block_k), block_k))
+                         else (0, 0, dense, dense_steps, block_k))
                 if active:
                     # A side operand by group at the tile's (`axes.at_group`).
                     family.loaded([(side_gmems[i].at[axes.named(prologue_axes[i], {'depth': depth} | (
