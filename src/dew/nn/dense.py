@@ -602,8 +602,13 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
 
     if layer.has_variable(QUANTIZATION, "kernel"):
+        from .kernels.templates.gemm.window import takes_width
+
         matrix = layer.get_variable(QUANTIZATION, "kernel")
         if not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, layer.features):
+            return None
+        if isinstance(matrix, Bf16Window) and _windowed(layer, depth, bias) and not takes_width(width):
+            # A window's columns a launch tile takes no whole of run another route than its whole call's.
             return None
         if not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
             # The packed product of the columns' codes and scales (`columns`), each column's its own.
