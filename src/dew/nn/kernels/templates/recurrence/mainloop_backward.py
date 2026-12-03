@@ -586,19 +586,22 @@ def _reverse_issuer(call: Call, sliced, chunked, second, *, scale: float) -> alg
     return functools.partial(_coarse_read_issue, issuer, scale=scale)
 
 
-def _leading_apart(issuer: Issuer, name: str, lhs: Parts, rhs: Parts) -> jax.Array:
-    """`lhs @ rhs`, both in fp32's three bf16 parts, as two sums: the parts' smaller products in one
-    accumulator, the leading parts' product in one of its own, added after (row 15301: in one accumulator
-    the leading product accumulated onto the corrections lost their bits to a tensor core's truncation; each
-    of the six its own, the turned fp32 call's launches spilled at every config on an H100)."""
-    terms = product.terms(len(lhs.refs), len(rhs.refs))
-
+def _leading_apart(issuer: Issuer, name: str, blocks: list) -> jax.Array:
+    """The sum of `blocks`' products `lhs @ rhs`, each operand in fp32's three bf16 parts, as two sums over
+    every block: the parts' smaller products in one accumulator, the leading parts' products in one of its
+    own, added after (row 15301: in one accumulator the leading product accumulated onto the corrections
+    lost their bits to a tensor core's truncation; each of the six its own, the turned fp32 call's launches
+    spilled at every config on an H100). Both run across the blocks, so a later block's leading product
+    meets an earlier one's before any rounds past fp32's range."""
     def part(operand: Parts, index: int) -> Parts:
         return Parts((operand.refs[index],), jnp.bfloat16)
 
+    terms = product.terms(len(blocks[0][0].refs), len(blocks[0][1].refs))
     (lead_left, lead_right), smaller = terms[-1], terms[:-1]
-    corrections = issuer.summed([(name, part(lhs, i), part(rhs, j)) for i, j in smaller])
-    return corrections + issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))])
+    corrections = issuer.summed([(name, part(lhs, i), part(rhs, j))
+                                 for lhs, rhs in blocks for i, j in smaller])
+    return corrections + issuer.summed([(name, part(lhs, lead_left), part(rhs, lead_right))
+                                        for lhs, rhs in blocks])
 
 
 def _reverse_products(call: Call, bv: int) -> list:
@@ -1392,7 +1395,10 @@ def _scores_back_held(call: Call, grads: Operand) -> Held:
     registers to ptxas at Kimi's log-linear level, jsf-llc120d)."""
     chunk, given, held = call.chunk, call.given, dataclasses.replace(call.held, rows=call.rows)
     narrow = [] if grads.stored == jnp.float32 else held_tile(grads, chunk, chunk)
-    phases = ([f32(chunk, chunk)] * (3 + (grads.parts > 1))
+    # An fp32 call's value products two accumulators across the value blocks, the corrections' and the
+    # leading product's (`_leading_apart`).
+    leading_apart = max(given.parts, held.parts) > 2
+    phases = ([f32(chunk, chunk)] * (3 + (grads.parts > 1) + leading_apart)
               + narrow
               + masks(chunk, chunk)
               # In turn: the queries against the keys read transposed ('local_t'); the output's gradient
