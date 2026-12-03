@@ -1794,10 +1794,9 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                        gradient=True, plain=unstaged and not exact_sums)
     # Its tiles' CTAs: a pair's tile (`tile_rows`, `tile_columns`) each of its cluster's multiprocessors'.
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
-    stated = dense and tail is None and all(table is None for table in tables)
     return _tgmm_streamed(
         (lhs, rhs, *tables), walk_tables, (rows, m, n, g), tiles=tiles, out_dtype=out_dtype,
-        dense=rows if stated else None,
+        dense=dense and tail is None and all(table is None for table in tables),
         multiprocessors=programs, interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, unstaged=unstaged, registers=registers, shared=shared, walk=walk,
@@ -1915,12 +1914,12 @@ def _tgmm_declared(lhs, rhs, sizes, shape: tuple[int, int, int], dtype, k_major:
 
 @tuning.lowered_once(('shape', 'tiles', 'out_dtype', 'multiprocessors', 'interpret', 'prologue',
                       'prologue_axes', 'exact_sums', 'walk', 'origin', 'tail', 'k_major', 'unstaged',
-                      'registers', 'shared'))
+                      'registers', 'shared', 'dense'))
 def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles, out_dtype,
                    multiprocessors: int, interpret, prologue, prologue_operands: tuple, prologue_axes: tuple,
                    exact_sums: bool, walk, origin: int, tail=None, k_major: bool = False,
                    step_scales=None, unstaged: bool = False, registers: int | None = None,
-                   shared: int | None = None, dense: int | None = None) -> jax.Array:
+                   shared: int | None = None, dense: bool = False) -> jax.Array:
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its share of the depth
     by all the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its instruction family's
     bundle (`family_of`), its streams running across the persistent loop's tiles where the family streams so
@@ -1937,8 +1936,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     programs ordered so no semaphore is needed (`tail.ordered`). `operands` are padded, then each one's gather
     table (or None); `groups` `group_blocks`' (`tgmm`) at `origin`, each group's steps from its first row
     rounded down to it (`boundaries.step_origin`), `shape` its unpadded rows' and output's extents; `dense`,
-    a dense call's rows (one group from row 0, no tail, no table), stated to its schedule
-    (`_tgmm_scheduled`)."""
+    whether it is a dense call's (one group of its rows from row 0, no tail, no table), its steps stated to
+    its schedule (`_tgmm_scheduled`)."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = family_of(tiles, lhs.dtype)
     rewritten = rewrites(family, k_major, unstaged)
@@ -1947,7 +1946,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     # A dense call's steps, its walk's as priced (`pricing.tgmm_walk`: its one group's from row 0), a Python
     # int: an expression of them in the kernel's trace closed over a jax scalar the launch took as an operand
     # (memref<i32> against i32).
-    dense_steps = None if dense is None else walk.steps
+    dense_steps = walk.steps if dense else None
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
@@ -1989,8 +1988,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 mine_columns = (wg * atoms_each, atoms_each, atoms_each * consumers > block_n // atom)
                 fixed_refs = [smem.at[wg] for smem in fixed_smems]
                 # A dense call's one group: rows 0 to its rows, its steps, stated (`dense`).
-                group = ((head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k) if dense is None
-                         else (0, 0, dense, dense_steps, block_k))
+                group = ((0, 0, rows, dense_steps, block_k) if dense
+                         else (head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k))
                 if active:
                     # A side operand by group at the tile's (`axes.at_group`).
                     family.loaded([(side_gmems[i].at[axes.named(prologue_axes[i], {'depth': depth} | (
