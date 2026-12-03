@@ -1133,7 +1133,7 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
         # the maximum taken first is finite), so an extremum takes it out of none (spec alignment, 8992); nor
         # does a subnormal one, which a flushing multiply reads as zero (`[1, -inf]` times it `[0, NaN]`).
         if (np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact)
-                and np.isfinite(value) and value >= np.finfo(np.asarray(value).dtype).tiny):
+                and np.isfinite(value) and value >= jnp.finfo(np.asarray(value).dtype).tiny):
             facts.append(rules.positive_scale(literal))
         if np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value == 1:
             facts.append(rules.unit(literal))
