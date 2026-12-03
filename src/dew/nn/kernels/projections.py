@@ -955,20 +955,22 @@ def extents(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...], dimension_nu
 def _bias_added(acc: jax.Array, bias: jax.Array) -> jax.Array:
     """A dense product's bias added to its accumulator in the GEMM's epilogue (`bias_epilogue`), the bias
     held at least fp32 (float64 under the test lane's wide CPU arithmetic), so the sum rounds once to the
-    output's. Its gradient is the epilogue's reverse pass, which sums an `[N]` side's cotangent over the rows
-    as the bias's own rule does (`precision.broadcast_summed`)."""
+    output's. Its gradient is the epilogue's reverse pass, which sums a `[1, N]` side's cotangent over the
+    rows as the bias's own rule does (`precision.broadcast_summed`)."""
     return acc + bias
 
 
 def bias_epilogue(bias: jax.Array, width: int) -> Hook | None:
     """The template's epilogue adding `bias` to a dense product of `width` columns (`_bias_added`): a bias of
-    one value a column (`[width]`, or a DenseGeneral's `[1, ..., width]`) as an `[N]` side over the columns
-    (`('columns',)`, folded to `('groups', 'columns')` under vmap, as a mixture's per-expert bias), held at
-    least fp32; None for one of other axes, which the product's own rule adds (`precision.biased`)."""
+    one value a column (`[width]`, or a DenseGeneral's `[1, ..., width]`) as a rank-equal `[1, N]` side over
+    the columns (`(None, 'columns')`, folded to `('groups', 'columns')` `[B, N]` under vmap), held at least
+    fp32 (a mixture's per-expert bias's convention), so its gradient sums in fp32 there too; None for one of
+    other axes, which the product's own rule adds (`precision.biased`)."""
     if jnp.size(bias) != width or jnp.shape(bias)[-1] != width:
         return None
-    held = jnp.reshape(bias, (width,))
-    return Hook(_bias_added, (Side(held.astype(jnp.result_type(held.dtype, jnp.float32)), ("columns",)),))
+    held = jnp.reshape(bias, (1, width))
+    widened = held.astype(jnp.result_type(held.dtype, jnp.float32))
+    return Hook(_bias_added, (Side(widened, (None, "columns")),))
 
 
 def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype, precision: PrecisionLike,

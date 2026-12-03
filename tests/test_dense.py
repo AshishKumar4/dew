@@ -540,7 +540,7 @@ def _routed(grouped_matmul: str):
 def _bound(layer, params, x) -> list:
     """The bias sides the Mosaic GPU launches of `layer`'s forward over `x` read, lowered for a compile-only
     H100 with the template named (`kernel_compile.lowered_for`): each launch's operands of the bias's own
-    `[N]` shape, fp32 (`projections.bias_epilogue`), as its live program reads them."""
+    `[1, N]` shape, fp32 (`projections.bias_epilogue`), as its live program reads them."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import generation
@@ -552,7 +552,7 @@ def _bound(layer, params, x) -> list:
     with generation.chosen(grouped_matmul="mosaic"):
         calls = kernel_calls(lowered_for(layer.apply, shapes, "sm90"))
     return [typed for call in calls if call.kind == "mosaic_gpu" for typed in call.signature[0]
-            if typed == ((width,), "f32")]
+            if typed == ((1, width), "f32")]
 
 
 BOUNDARY = 257
@@ -640,8 +640,8 @@ def test_a_biased_layer_under_a_recipe_quantizes_its_product_on_every_route(reci
 
 def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
     """Three bfloat16 Dense calls of distinct parameter sets and inputs, vmapped on the template
-    (`_routed('mosaic')`: GEMM's batching folds the bias's `[N]` side to `[B, N]`), are each call's own, its
-    output and every gradient, bit for bit (small integer operands: every sum exact), under rank promotion
+    (`_routed('mosaic')`: GEMM's batching folds the bias's `[1, N]` side to `[B, N]`), are each call's own,
+    its output and every gradient, bit for bit (small integer operands: every sum exact), under rank promotion
     refused."""
     rng = np.random.default_rng(15133)
     layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
@@ -691,7 +691,7 @@ def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutla
     """A biased bfloat16 Dense whose run names CUTLASS on an H100 (a stand-in wheel's trace,
     `test_grouped_cutlass._stand_in_cutlass`), which takes no epilogue: its dispatch asks the hooked launch
     (`gemm.takes_epilogue`), which CUTLASS refuses, and its forward reaches CUTLASS's bare FFI call, which
-    reads no `[N]` bias, the bias added after it, no refusal raised."""
+    reads no bias, the bias added after it, no refusal raised."""
     from reference_error import equations
     from test_grouped_cutlass import _stand_in_cutlass
 
@@ -706,7 +706,7 @@ def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutla
         graph = jax.make_jaxpr(layer.apply)(params, x)
     calls = [eqn for eqn in equations(graph, platform="cuda") if eqn.primitive.name == "ffi_call"]
     assert {eqn.params["target_name"] for eqn in calls} == {"dew_cutlass_gmm"}, calls
-    assert not any(tuple(var.aval.shape) == (256,) for eqn in calls for var in eqn.invars)
+    assert not any(tuple(var.aval.shape) in {(256,), (1, 256)} for eqn in calls for var in eqn.invars)
 
 
 BIAS_EPILOGUE_SEEDS = 8
