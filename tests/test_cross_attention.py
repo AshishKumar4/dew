@@ -23,7 +23,15 @@ import pytest
 import torch
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import Digits, assert_forwards_alike, attending, decoder, flat_tree, stepped_outputs
+from model_support import (
+    TINY_DECODER,
+    Digits,
+    assert_forwards_alike,
+    attending,
+    decoder,
+    flat_tree,
+    stepped_outputs,
+)
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 from serving_support import Served, assert_served_as_exact
 
@@ -53,6 +61,11 @@ BLOCK = GatedCrossAttention(
     emb_features=D, context_features=FEATURES, context_length=C, heads=H, kv_heads=H, head_dim=D // H)
 
 VOCAB, SEQ, PROMPT = 37, 10, 4
+CROSS = CrossAttention(layer_ids=(0, 2), context_length=6, context_features=24)
+MODEL = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "num_layers": 3, "num_kv_heads": 2,
+                             "cross_attention": CROSS})
+"""A tiny decoder whose layers 0 and 2 read a context (`CROSS`), which test_shared_cross_attention.py builds
+its shared contexts on."""
 
 
 SEEDS = {"block float32": 512, "block bfloat16": 512, "base": 16, "decode": 16, "scan": 16, "fresh altup": 16,
@@ -426,8 +439,8 @@ def request(index: int, length: int | None = None) -> ModelInputs:
     pytest.param({"cache": PagedKV(page_size=4, pages=40, prefix_cache=True), "chunk": 3}, id="prefix",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=128))])
 def test_served_requests_score_their_draws_from_their_own_contexts(options, request):
-    """Requests of their own contexts, one with none, served together as
-    `test_a_served_request_reads_its_own_context` serves them, over a dense cache, a pool of pages, pieces
+    """Requests of their own contexts, one with none, served together over a dense cache, a pool of pages,
+    pieces
     of three tokens and a prefix cache, greedily to their budgets, then a repeat of one and the same prompt
     under another context in rounds of their own: each draws what it draws alone, and scores each drawn
     token on par with a full forward over its prompt, its context and the tokens drawn before it (check 1,
