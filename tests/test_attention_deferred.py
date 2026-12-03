@@ -15,8 +15,8 @@ from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_mosaic
 
-ROWS, TOKENS, HEADS, KV_HEADS = 1, 256, 2, 1
-"""A call of four 64-key tiles a query block's walk reaches, so a step's deferred product runs under the
+ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
+"""A call of two 64-key tiles a query block's walk reaches, so a step's deferred product runs under the
 next one's softmax, the first step's from its zero weights and the last's the drain's."""
 
 

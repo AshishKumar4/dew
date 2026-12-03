@@ -192,17 +192,16 @@ def forward_products(family: mosaic.Family, tiles: Tiles, value_width: int, dtyp
     each consumer's logits, a key tile wide, and, but a peak walk's, its weighted values, the values' width,
     whose left operand, the weights a key tile deep in the values' dtype (an fp32 call's bf16 parts), is a
     register value (`Issuer.register_products`); the logits issued a step ahead of their read where `ahead`
-    (`logits_ahead`), in the two accumulators of those alone. A `training` walk's split sums take no
-    maximum's factor (`algebra.anchored_step`), so they stay where the issuer keeps them across the walk
+    (`logits_ahead`), in the two accumulators of those alone. A `training` walk's split sums take no maximum's
+    factor (`algebra.anchored_step`), so they stay where the issuer keeps them across the walk
     (`Issuer.accumulated`'s `sums`: tcgen05's chunks, in tensor memory, no step reading them back), its
     product of the weights added onto them in place; beside them, an accumulator of the values' width a
     product that takes its own and is added into them after it: a `scaled` walk's small weights'
-    (`algebra.at_scale`) and an fp16 call's (`product.Scaled`, `operands.Issuer.summed`). An inference
-    walk's sums, which each step takes by its maximum's factor, a fresh accumulator a step's product, read
-    back onto the sums its registers carry (kept in tensor memory and taken by its factor there, the 4B
-    call's inference forward over all 256 value columns priced 156 of 240 registers and spilled 48 bytes
-    at 4,096 tokens, et-kept-regs; a column block of the kept sums a half-lane tile is no Mosaic GPU
-    layout, et-tmem-b)."""
+    (`algebra.at_scale`) and an fp16 call's (`product.Scaled`, `operands.Issuer.summed`). An inference walk's
+    sums, which each step takes by its maximum's factor, a fresh accumulator a step's product, read back onto
+    the sums its registers carry (kept in tensor memory and taken by its factor there, the 4B call's inference
+    forward over all 256 value columns priced 156 of 240 registers and spilled 48 bytes at 4,096 tokens,
+    et-kept-regs; a column block of the kept sums a half-lane tile is no Mosaic GPU layout, et-tmem-b)."""
     logits, ahead_logits = ((), (tiles.block_k,)) if ahead else ((tiles.block_k,), ())
     if peaks:
         return (tiles.consumers, logits, (), ahead_logits)
@@ -1349,14 +1348,12 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                            first_at=(first_at if family.in_flight and family.retires_register_products
                                      else None), masked=masked)
 
-        # FlashAttention 3's walk: each step's weighted values issued under the next step's logits and softmax
-        # (`deferred.step`), the plain inference walk's alone.
-        deferring = program.deferred and certified is None and unit is None
+        deferring = program.deferred and certified is None and unit is None  # a plain inference walk's
 
         def step(index, slots, carry, accumulators, *, masked: bool | None = None):
-            if deferring:
+            if deferring:  # FlashAttention 3's PV under the next softmax (`deferred.step`)
                 return deferred.step(program, spec, functools.partial(scored, masked=masked), q, index,
-                                      slots, carry, accumulators, dot=dot, interpret=interpret)
+                                     slots, carry, accumulators, dot=dot, interpret=interpret)
             k_first, coords, logits, products = scored(index, slots, masked=masked)
             converted = None if codes is None else codes.values(slots["values"], k_first)
             tile = values(slots, converted)
@@ -1377,16 +1374,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                     else (*rows, _bounded(carry[-1], logits, largest(), unit))), (state.acc,)
 
         def inference(walk):
-            # An inference walk through `walk(step, start, shapes, initial=)` (`_walk_of`): its sums the
-            # accumulator's, and a bounding walk's bound (`_bound_unit`) beside its rows, its second result;
-            # a deferring walk's step before's weights beside them, its last step's products its drain's.
-            rows = (*algebra.exported(start)[1:], *(() if unit is None else (jnp.zeros_like(start.total),)),
-                    *((family.full((tiles.block_q, tiles.block_k), 0.0, value_dtype),) if deferring else ()))
-            rows, (acc,) = walk(step, rows, ((tiles.block_q, value_width),), initial=(start.acc,),
-                                drain=functools.partial(deferred.drained, family) if deferring else None)
-            rows = rows[:-1] if deferring else rows
-            held = rows if unit is None else rows[:-1]
-            return algebra.imported((acc, *held)), None if unit is None else rows[-1]
+            return _inference(walk, step, start, unit, family, (tiles.block_q, tiles.block_k), value_width,
+                              value_dtype if deferring else None)
 
         def walked(streams, lo, hi, counted):
             if not training:
@@ -1420,6 +1409,21 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                               kept=kept, interpret=interpret)
     _walks_stored(walk, store, spec, consumer, turn, decided=decided, past=past_walks, streamed=streamed,
                   family=family, first=first)
+
+
+def _inference(walk, step, start: algebra.Partial, unit, family: mosaic.Family, tile: tuple[int, int],
+               value_width: int, deferred_dtype) -> tuple:
+    """A consumer's inference walk through `walk(step, start, shapes, initial=, drain=)` (`_walk_of`): its
+    sums the accumulator's, and a bounding walk's bound (`_bound_unit`) beside its rows, its second result; a
+    deferring walk's (`deferred_dtype` its weights') step before's weights beside them, zero at its start,
+    its last step's products its drain's (`deferred.drained`)."""
+    rows = (*algebra.exported(start)[1:], *(() if unit is None else (jnp.zeros_like(start.total),)),
+            *(() if deferred_dtype is None else (family.full(tile, 0.0, deferred_dtype),)))
+    rows, (acc,) = walk(step, rows, ((tile[0], value_width),), initial=(start.acc,),
+                        drain=None if deferred_dtype is None else functools.partial(deferred.drained, family))
+    rows = rows if deferred_dtype is None else rows[:-1]
+    held = rows if unit is None else rows[:-1]
+    return algebra.imported((acc, *held)), None if unit is None else rows[-1]
 
 
 def _store_consumer(program: _Program, hooked: _Hooked, place: tuple, spec: algebra.Forward,
@@ -1995,35 +1999,32 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
             registered: ForwardRegisters | None = None, in_key: bool = False, decides: bool = False,
             tmem_columns: int | None = None, products: tuple | None = None):
     """The forward's launch in `spec`'s form: its rows' status `[1, B, H, Qp]` fp32, their maxima in the
-    walk's units (`algebra.walked_launches`' fold guard), and its output `[B, Qp, H, Dv]` in `out_dtype`
-    (the query's by default). In `training`, at the `anchors` a peak walk found, its status and residuals
+    walk's units (`algebra.walked_launches`' fold guard), and its output `[B, Qp, H, Dv]` in `out_dtype` (the
+    query's by default). In `training`, at the `anchors` a peak walk found, its status and residuals
     (`_Residuals`) and no output: the rows `[5, B, H, Qp]` fp32 (maxima, denominators, the anchor's own
-    weight, the other keys' weights' sum and their shift, `algebra.split_residuals`), the anchor keys
-    `[B, H, Qp]` int32 and the split sums `[B, H, Qp, Dv]` fp32, in `Split`'s layout, each block's rows one
-    contiguous slab. A peak walk (`peaks`) reads the keys alone and gives each row's keys' largest logit
-    `[B, H, Qp]` fp32 in the walk's units and its anchor key `[B, H, Qp]` int32 (`_peak_consumer`). With
-    `finishes`, the output's launch also gives its rows' finished maxima
-    and denominators `[2, B, H, Qp]` fp32 (`Output`, `algebra.finish`).
-    Its kernel is built once for every call of its static facts (`_launched`, `tuning.lowered_once`): a
-    model's layers alike lower one. With `splits` (an inference launch's, no initial state), each query
-    tile's keys are cut into that many slices (`_Program.splits`), each a program of its own, and every
-    per-row output above is the slices' own, slice by slice along its query axis (`S·Qp` rows). With
-    `table` (a paged call's page table and its pools' keys a page, `forward`'s), `key` and `value` are its
-    pools flattened, `[KV, P·size, D]`, and a step's key tile is read where the table maps it; with
-    `sources` (`forward`'s) batch row `b`'s keys and values are their row `sources[b]`. With
-    `column_width`, it walks `value`'s columns `columns` to `columns + column_width` where they lie, its
-    output that block's, the model's `Q K^T` its share among the `shared_by` blocks of an inference call's
-    columns (each block's launch recomputes it whole). With `walks` (a masked launch's,
-    `algebra.walked_launches`': `[B, Qp // block_q]` int32, nonzero at a query block holding a row it
-    walks), a program none of whose query blocks it names loads and writes nothing, its outputs there
-    unread. With `certified`, the certify
-    form's (`certified_walk`): its plain walk's state after each key tile beside its outputs. With `into`
-    (refs holding its outputs but its status, `_Read.into`), it writes its rows `keeping` (every row where
-    None) into them in place and gives nothing: a masked rewalk's rows, every other row the plain launch's
-    bits, no copy of the outputs and no select over them (`algebra.walked_launches`' `in_place`). Its kernel
-    states its consumer's registers at its own tiles as its derivation counts them (`registered`'s,
-    `ForwardRegisters.at`; none where None), its name and its register model one launch's facts.
-    """
+    weight, the other keys' weights' sum and their shift, `algebra.split_residuals`), the anchor keys `[B, H,
+    Qp]` int32 and the split sums `[B, H, Qp, Dv]` fp32, in `Split`'s layout, each block's rows one contiguous
+    slab. A peak walk (`peaks`) reads the keys alone and gives each row's keys' largest logit `[B, H, Qp]`
+    fp32 in the walk's units and its anchor key `[B, H, Qp]` int32 (`_peak_consumer`). With `finishes`, the
+    output's launch also gives its rows' finished maxima and denominators `[2, B, H, Qp]` fp32 (`Output`,
+    `algebra.finish`). Its kernel is built once for every call of its static facts (`_launched`,
+    `tuning.lowered_once`): a model's layers alike lower one. With `splits` (an inference launch's, no initial
+    state), each query tile's keys are cut into that many slices (`_Program.splits`), each a program of its
+    own, and every per-row output above is the slices' own, slice by slice along its query axis (`S·Qp` rows).
+    With `table` (a paged call's page table and its pools' keys a page, `forward`'s), `key` and `value` are
+    its pools flattened, `[KV, P·size, D]`, and a step's key tile is read where the table maps it; with
+    `sources` (`forward`'s) batch row `b`'s keys and values are their row `sources[b]`. With `column_width`,
+    it walks `value`'s columns `columns` to `columns + column_width` where they lie, its output that block's,
+    the model's `Q K^T` its share among the `shared_by` blocks of an inference call's columns (each block's
+    launch recomputes it whole). With `walks` (a masked launch's, `algebra.walked_launches`': `[B, Qp //
+    block_q]` int32, nonzero at a query block holding a row it walks), a program none of whose query blocks it
+    names loads and writes nothing, its outputs there unread. With `certified`, the certify form's
+    (`certified_walk`): its plain walk's state after each key tile beside its outputs. With `into` (refs
+    holding its outputs but its status, `_Read.into`), it writes its rows `keeping` (every row where None)
+    into them in place and gives nothing: a masked rewalk's rows, every other row the plain launch's bits, no
+    copy of the outputs and no select over them (`algebra.walked_launches`' `in_place`). Its kernel states its
+    consumer's registers at its own tiles as its derivation counts them (`registered`'s,
+    `ForwardRegisters.at`; none where None), its name and its register model one launch's facts. """
     if splits > 1 and (training or peaks or hooked.initial is not None):
         raise ValueError("a split launch walks an inference call, its initial state merged in XLA")
     # Each launch named apart, so its compile reports and profile rows say which it is; a launch over a block
