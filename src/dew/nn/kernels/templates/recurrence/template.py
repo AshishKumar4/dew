@@ -891,11 +891,24 @@ class Mosaic(base.Template[mainloop.Tiles]):
         their derivation refuses (`_chunked`). The 4B training forward's output walk took ten
         certifications of an H100's start to its share from the top down, two from the least through its
         statement's share (row 6743). Past its ladder's foot, a launch takes a program fewer a
-        multiprocessor, its producer at the least and its ladder run again there (`_stepped`)."""
+        multiprocessor, its producer at the least and its ladder run again there (`_stepped`). The walk
+        `rungs` takes a compile at a time (`_ladder`), here whole."""
+        return [tiles, *self._ladder(ba, tiles, target)][-1]
+
+    def _ladder(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget
+                ) -> Iterator[mainloop.Tiles]:
+        """Each rung from `tiles` while a compile refused the one before it (`_refused_kernels`), the kernels
+        it refused stepped (`_stepped`), read as each rung is asked for: the one refusal walk `_settled`
+        takes whole and `rungs` a compile at a time, a rung's refusals recorded before the next is asked
+        (`tuning.KernelOp._climbed`). Stepped by its base's spilled kernels at every rung, the 4B's training
+        step on an sm100 under JAX 0.12.1.post4, its output launch alone refused at its producers' 104
+        registers, stepped its reverse launch's producer too, up a ladder of six configs no earlier process
+        had certified, where `_settled` took the output launch a program fewer (the post4 pin's warm
+        start)."""
         while (spilled := _refused_kernels(self, ba, tiles, target)) and (
                 stepped := self._stepped(ba, tiles, spilled, target)) is not None:
             tiles = stepped
-        return tiles
+            yield tiles
 
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """What `kernel` reads of `config` as it is emitted: all of it but the other launches' producers and
@@ -914,16 +927,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """The tiles a refused `config`'s spilling launches step through (`_stepped`): each one's consumers'
         statement's share first, then its producer's top, then a setmaxnreg step lower a rung past the stated
         share, and past its foot a program fewer a multiprocessor
-        with its producer's ladder run again, each planned as it is asked for: the ladder `_settled` takes a
-        compile at a time, which certification asks in turn, the first that holds taken
-        (`tuning.KernelOp._climbed`)."""
-        if not self._typed(config):
-            return
-        target = generation.gpu_target()
-        spilled, rung = _refused_kernels(self, ba, config, target), config
-        while spilled and (stepped := self._stepped(ba, rung, spilled, target)) is not None:
-            rung = stepped
-            yield rung
+        with its producer's ladder run again, each planned as it is asked for: `_settled`'s walk
+        (`_ladder`) a compile at a time, which certification asks in turn, the first that holds taken
+        (`tuning.KernelOp._climbed`). Each rung steps the kernels its own compile refused, so the walk a
+        later process takes from stored refusals is the one the first process took."""
+        if self._typed(config):
+            yield from self._ladder(ba, config, generation.gpu_target())
 
     def _stepped(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
                  target: generation.GpuTarget) -> mainloop.Tiles | None:

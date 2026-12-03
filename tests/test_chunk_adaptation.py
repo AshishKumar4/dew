@@ -84,10 +84,13 @@ each element's error is weighed by the loop's own rounding there (`assert_as_exa
 `CORNER_SEEDS`; row 4813)."""
 
 
-CORNER_SEEDS = {("forward", "documents"): 256, ("gradient", "documents"): 32}
-"""Check 1's declared seeds for the corner's weighed check (`conditioning`), one document a row alone, which
-its unweighted check leaves undecided at MOST_SEEDS (row 4813: packed and padded rows pass it unweighted
-over its 2560 seeds, armada 2026-11-22, their typical draws' ratios 1.01 to 1.05 over the first 512): the
+CORNER_SEEDS = {("forward", "documents"): 256, ("gradient", "documents"): 32,
+                ("forward", "packed"): 256, ("forward", "padded"): 256, ("gradient", "padded"): 32}
+"""Check 1's declared seeds for the corner's weighed check (`conditioning`), where its unweighted check leaves
+it undecided at MOST_SEEDS: one document a row (row 4813), and from JAX 0.12.1 packed rows' forward and
+padded rows' forward and gradient too, whose unweighted check had passed over its 2560 seeds (armada
+2026-11-22, their typical draws' ratios 1.01 to 1.05 over the first 512) and left them Inconclusive there
+(train 1533: XLA:CPU's arithmetic and JAX's normal draws moved), a layout's counts its documents': the
 one-token window's forward, one draw a seed, sized paired by `seeds_for` with `conditioning`, its heavy
 elements judged apart, on armada (job 20261103023911-6644f0e9), and the outer gradient through windows of
 three, `CORNER_WINDOWS` draws a seed (job 20261102191535-92e11e67). Each corner site's unweighted check,
@@ -328,10 +331,10 @@ def test_the_scan_steps_the_level_as_equation_71(kind, window, rate, scale):
 def forward_corner(kind: str) -> None:
     """At the corner over `kind`'s layout, 0.5 N(0, 1) weights stepped by a half every token, where gradient
     descent diverges and a row's rounding grows by 10^13 over eleven steps (`CORNER_WINDOWS`), each target's
-    loss is on par with the literal loop's (check 1), unweighted, and over one document a row, where that
-    check stays undecided, each element's error weighed by the loop's own rounding there (`conditioning`,
-    `CORNER_SEEDS`, ledger 1714). A test a layout, as `gradient_corner`'s: a map task sets up its own layout's
-    programs alone, and records only that layout's units."""
+    loss is on par with the literal loop's (check 1), unweighted, and where that check stays undecided (a
+    layout `CORNER_SEEDS` names), each element's error weighed by the loop's own rounding there
+    (`conditioning`, ledger 1714). A test a layout, as `gradient_corner`'s: a map task sets up its own
+    layout's programs alone, and records only that layout's units."""
     fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
     adaptation = ChunkAdaptation(window=1, rate=0.5)
 
@@ -356,14 +359,14 @@ def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_weighed_ov
 
 
 @attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048)
+@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
 def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_packed_rows():
     """`forward_corner` over rows packed with documents."""
     forward_corner("packed")
 
 
 @attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048)
+@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
 def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_padded_rows():
     """`forward_corner` over packed rows padded inside documents and after them."""
     forward_corner("padded")
@@ -372,9 +375,9 @@ def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_padde
 def gradient_corner(kind: str) -> None:
     """The outer loss's gradient through the windows' steps at the corner over `kind`'s layout, 0.5 N(0, 1)
     weights stepped by a half every three tokens (`CORNER_WINDOWS`), on par with the literal loop's (check
-    1), unweighted, and over one document a row, where that check stays undecided, each element's error
-    weighed by the loop's own rounding there (`conditioning`, `CORNER_SEEDS`, ledger 1714), `CORNER_WINDOWS`
-    draws a seed. A test a layout: its weighed check's tapped program compiles in about 70 s a layout, so
+    1), unweighted, and where that check stays undecided (a layout `CORNER_SEEDS` names), each element's
+    error weighed by the loop's own rounding there (`conditioning`, ledger 1714), `CORNER_WINDOWS` draws a
+    seed. A test a layout: its weighed check's tapped program compiles in about 70 s a layout, so
     CI's map tasks of one layout each hold about 120 s (`check1_shards`)."""
     fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
     adaptation = ChunkAdaptation(window=3, rate=0.5)
@@ -406,7 +409,7 @@ def test_the_outer_gradient_where_the_inner_step_diverges_is_on_par_over_packed_
 
 
 @attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=768)
+@pytest.mark.check1_shards(seeds=512, per_task=768, conditioning=32, conditioning_per_task=20)
 def test_the_outer_gradient_where_the_inner_step_diverges_is_on_par_over_padded_rows():
     """`gradient_corner` over packed rows padded inside documents and after them."""
     gradient_corner("padded")

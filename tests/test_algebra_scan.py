@@ -349,44 +349,6 @@ def gradient_of(tokenwise_fn, names):
     return run
 
 
-def cotangents_of(seed, outputs_shape, state_shape):
-    rng = np.random.default_rng(seed + 7)
-    return (jnp.asarray(rng.standard_normal(outputs_shape), jnp.float32),
-            jnp.asarray(rng.standard_normal(state_shape), jnp.float32))
-
-
-def assert_adjoint(forms, tokenwise_fn, names: tuple[str, ...], chunked, draw_fn, shapes: tuple,
-                   label: str, seeds: int = 16) -> None:
-    """`forms`' chunk adjoint, walked back from each chunk's entering state (`chunked(values, index)` a
-    chunk's operands): each of the token operands `names`' gradient on par with the token-by-token scan's
-    (`tokenwise_fn` of them in order) against the float64 truth (check 1), over `draw_fn`'s draws and a fixed
-    cotangent's of the outputs' and the final state's `shapes`."""
-    derived = adjoint(forms, chunked, TOKENS // CHUNK)
-
-    def draw_with_cotangents(seed):
-        return (*draw_fn(seed), *cotangents_of(seed, *shapes))
-
-    def as_derived(*drawn):
-        grads = derived(dict(zip(names, drawn[:len(names)], strict=True)), drawn[len(names):])
-        return tuple(grads[name] for name in names)
-
-    def as_tokens(*drawn):
-        values = dict(zip(names, drawn[:len(names)], strict=True))
-        grads = gradient_of(tokenwise_fn, names)(values, drawn[len(names):])
-        return tuple(grads[name] for name in names)
-
-    assert_as_exact(jax.jit(as_derived), jax.jit(as_tokens), draw_with_cotangents, label, seeds=seeds)
-
-
-def assert_delta_adjoint(forms, update_fn, draw_fn, label: str, seeds: int = 16,
-                         reads: str = "after") -> None:
-    """`forms`' chunk adjoint of the delta rule `update_fn`, on par with its token scan's, each token reading
-    as `reads` (`gated_tokenwise`, `assert_adjoint`)."""
-    assert_adjoint(forms, gated_tokenwise(update_fn, reads), ("q", "k", "v", "g", "beta"),
-                   functools.partial(chunk_of, axes=GATED), draw_fn, ((TOKENS, VALUE), (KEY, VALUE)), label,
-                   seeds)
-
-
 """The forms correcting the state a token enters: RWKV7's erase along its own vector (`rwkv_erase`, rank two,
 `linear_scan.Affine.erased_before`) and the delta rule's along its write's (`delta_before`, rank one,
 `Affine.corrected_before`), each its update, readout, operands (a head's decay, a key's) and draw."""
@@ -409,12 +371,6 @@ def pushed(run):
         return jax.jvp(run, drawn[:half], drawn[half:])
 
     return ran
-
-
-def values_readout(h, q, k, v, g, beta):
-    """A read of the state along its values, `h q`, its query a value's."""
-    del k, v, g, beta
-    return h @ q
 
 
 def valued(draw_fn):

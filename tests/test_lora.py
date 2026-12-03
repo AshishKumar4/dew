@@ -38,7 +38,7 @@ from interop_support import (
     tiny_pipeline,
     transformers_arms,
 )
-from model_support import attending, compiled_apply, flat_tree, unrolled
+from model_support import assert_forwards_alike, attending, compiled_apply, flat_tree, unrolled
 from reference_error import as_given, assert_as_exact, dew_programs, indexed_recording, recording, widened
 from run_kinds import stated
 from safetensors.numpy import load_file
@@ -589,6 +589,11 @@ def test_muon_steps_an_adapted_head_whose_factors_it_splits_between_its_optimize
         assert not np.array_equal(np.asarray(after), np.asarray(before)), jax.tree_util.keystr(path)
 
 
+FRESH_ADAPTER_SEEDS = 8
+"""A fresh adapter's forward against its base's: one function in two programs, whose errors from float64
+pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
 @attending("reference")
 def test_an_adapter_over_a_loaded_tasks_store_binds_each_layers_kernel(decoder, reference, tmp_path):
     """A LoRA applied to a loaded task's weights (`dew.pipeline`), whose store stacks each run its decode
@@ -777,9 +782,14 @@ def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, referenc
                                     ("params", "layers_1", "self_attn", "q_proj"),
                                     ("params", "layers_1", "mlp", "up_proj")}
     assert {target.alpha for target in adapter.targets.values()} == {6.0}
-    tokens = jnp.asarray(reference["input_ids"])
-    np.testing.assert_array_equal(np.asarray(compiled_apply(adapter.model, variables, tokens)),
-                                  np.asarray(compiled_apply(decoder.model, decoder.variables, tokens)))
+    shape = np.shape(reference["input_ids"])
+
+    def draw(seed):
+        return (jax.random.randint(jax.random.key(seed), shape, 0, decoder.model.vocab_size),)
+
+    assert_forwards_alike(lambda tokens: adapter.model.apply(variables, tokens),
+                          (decoder.model, decoder.variables), draw, "a fresh adapter's forward",
+                          seeds=FRESH_ADAPTER_SEEDS)
     a = variables["params"]["layers_1"]["mlp"]["up_proj"]["lora_A"]
     assert a.shape == (64, 3) and 0 < float(jnp.abs(a).max()) <= 1 / 8
     assert not bool(jnp.any(variables["params"]["layers_1"]["mlp"]["up_proj"]["lora_B"]))

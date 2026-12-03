@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from jax.sharding import SingleDeviceSharding
+from jax.sharding import make_single_device_sharding
 
 from dew.training.inspection import Inspection, stacked, summaries
 from dew.training.staging import chunks, flattened, staged
@@ -58,7 +58,7 @@ def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():
     there: without them XLA fetched the moments ahead, as the whole fetch behind the gradient did, 11.5 MB of
     the 16.8 on an H100 against 3.2 staged, and 4.2 MB on an A100 (row 3526's residency probe)."""
     device = jax.devices()[0]
-    host = SingleDeviceSharding(device, memory_kind="pinned_host")
+    host = make_single_device_sharding(device, memory_kind="pinned_host")
     params = {f"layer{index}": jnp.ones((512, 512), jnp.float32) for index in range(8)}
     optimizer = optax.adamw(1e-3)
     state = jax.device_put(optimizer.init(params), host)

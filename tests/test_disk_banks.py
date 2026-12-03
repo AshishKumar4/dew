@@ -40,15 +40,34 @@ def decoder(config, bank_layers, dtype="float32"):
 BANKED_SEEDS = 8
 
 
+def assert_streamed_as_resident(model, streamed, resident, config: dict, shape: tuple[int, ...], label: str):
+    """`model`'s logits over its `streamed` banks on par with its `resident` weights' (check 1) from the
+    float64 twin over the resident weights, over tokens drawn at `shape` from the vocabulary of `config`
+    (a source's): two programs of one function, which XLA promises no common bits."""
+    vocab = translate_config(config)["vocab_size"]
+    with jax.enable_x64(new_val=True):
+        wide = decoder(config, None, "float64")
+        wide_variables = widened(jax.device_get(resident))
+
+    def truth(drawn):
+        with jax.enable_x64(new_val=True):
+            return wide.apply(wide_variables, jnp.asarray(drawn))
+
+    def draw(seed):
+        return (np.random.default_rng([2540, seed]).integers(0, vocab, shape, np.int32),)
+
+    assert_as_exact(lambda drawn: model.apply(streamed, drawn), lambda drawn: model.apply(resident, drawn),
+                    draw, label, seeds=BANKED_SEEDS, truth_fn=truth)
+
+
 @attending("reference")
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("bank_layers", [None, 1])
 @pytest.mark.parametrize("read_ahead", [True, False])
 def test_disk_moe_logits_and_cached_decode_equal_resident(bank_layers, read_ahead):
-    """A decoder streamed from disk scores what the resident one does: bit for bit where a bank holds
-    each layer, so the two run one scan; as exact against float64 (check 1) where the banks hold the
-    stack whole, whose effectful one-trip scan XLA:CUDA cannot peel as it does the resident two-layer
-    one (ledger 2540). Loading and tracing read no weight, and a compiled program rereads each one."""
+    """A decoder streamed from disk scores what the resident one does, as exact against float64 (check 1:
+    two programs of one function, whether a bank holds each layer or the stack whole, ledger 2540).
+    Loading and tracing read no weight, and a compiled program rereads each one."""
     from dew.inference.banks import SafetensorsBanks
 
     with SafetensorsBanks(FIXTURE, cache_bytes=0, param_dtype="float32", read_ahead=read_ahead) as source:
@@ -64,25 +83,8 @@ def test_disk_moe_logits_and_cached_decode_equal_resident(bank_layers, read_ahea
         actual = score(streamed, tokens)
         np.testing.assert_allclose(actual, np.load(FIXTURE / "logits.npy"), atol=1e-4, rtol=1e-4)
         before = source.stats().misses
-        if bank_layers == 1:
-            np.testing.assert_array_equal(actual, score(resident, tokens))
-            np.testing.assert_array_equal(score(streamed, tokens[:, ::-1]), score(resident, tokens[:, ::-1]))
-        else:
-            vocab = translate_config(source.config)["vocab_size"]
-            with jax.enable_x64(new_val=True):
-                wide = decoder(source.config, None, "float64")
-                wide_variables = widened(jax.device_get(resident))
-
-            def truth(drawn):
-                with jax.enable_x64(new_val=True):
-                    return wide.apply(wide_variables, jnp.asarray(drawn))
-
-            def draw(seed):
-                return (np.random.default_rng([2540, seed]).integers(0, vocab, tokens.shape, np.int32),)
-
-            assert_as_exact(lambda drawn: model.apply(streamed, drawn),
-                            lambda drawn: model.apply(resident, drawn), draw,
-                            "a disk-banked MoE decoder's logits", seeds=BANKED_SEEDS, truth_fn=truth)
+        assert_streamed_as_resident(model, streamed, resident, source.config, tokens.shape,
+                                    "a disk-banked MoE decoder's logits")
         assert source.stats().misses > before  # A compiled executable rereads uncached rows.
 
         def drawn(variables):
@@ -124,8 +126,8 @@ def test_a_float64_bank_streams_on_a_thread_that_never_enabled_x64(bank_layers):
 def test_a_config_naming_expert_dtype_alone_streams_as_the_unquantized_load(tmp_path):
     """`expert_dtype` names a quantized source's expert storage only beside its quantization config
     (`codecs.source_quantization`): a config that states it alone is the unquantized checkpoint the
-    loader reads, and the banks stream it as the resident load computes it, bit for bit: a bank a
-    layer, so the two run one scan (ledger 2540)."""
+    loader reads, and the banks stream it as the resident load computes it, on par (check 1: two programs
+    of one function, ledger 2540)."""
     from dew.inference.banks import SafetensorsBanks
 
     config = {**json.loads((FIXTURE / "config.json").read_text()), "expert_dtype": "fp4"}
@@ -137,6 +139,6 @@ def test_a_config_naming_expert_dtype_alone_streams_as_the_unquantized_load(tmp_
             read_weights(FIXTURE), translate_config(config), "mixtral"
         )).place(model, mesh=single_mesh(), layout=DEVICE)
         streamed = source.stream(model, mesh=single_mesh(), layout=DEVICE)
-        tokens = jnp.asarray(np.load(FIXTURE / "input_ids.npy"))
-        score = jax.jit(model.apply)
-        np.testing.assert_array_equal(score(streamed, tokens), score(resident, tokens))
+        assert_streamed_as_resident(model, streamed, resident, source.config,
+                                    np.load(FIXTURE / "input_ids.npy").shape,
+                                    "an unquantized expert_dtype's logits")

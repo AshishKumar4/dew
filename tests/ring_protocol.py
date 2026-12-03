@@ -63,7 +63,7 @@ from typing import Any, ClassVar
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src.state import discharge
+from jax._src.state import discharge, types as state_types
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
@@ -86,6 +86,10 @@ class Ref:
     num_arrivals: int
     shape: tuple = ()
     value: np.ndarray | None = dataclasses.field(default=None, compare=False)
+    layout: tuple = dataclasses.field(default=(), compare=False)
+    """The transforms its allocation lays its memory out by (`run_scoped`'s `ref_transforms`: a tiling and a
+    swizzle), where its scope states them: its ref is of its logical shape, its memref of the shape they make
+    (`_physical`)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -245,23 +249,29 @@ class _Interpreter:
             # The memory ref operand `index`'s view takes exactly (a body writing through it writes no more).
             return _extent(values[index], transforms[index])
 
-        # Each operand's abstract value (a ref's shape and dtype as the body takes it), where it is, and the
-        # exact extent of the one a reader asks for.
-        read(self, body, [variable.aval for variable in equation.invars[:count]], located, extent_of)
+        # Each operand's abstract value (a ref's shape and dtype as the body takes it: its memref's, laid out
+        # as its allocation states, `_physical`), where it is, and the exact extent of the one a reader asks
+        # for.
+        avals = [_physical(variable.aval, value)
+                 for variable, value in zip(equation.invars[:count], values[:count], strict=True)]
+        read(self, body, avals, located, extent_of)
         return [None] * len(equation.outvars)
 
     def scoped(self, params, values) -> list:
         # Its body's leading inputs its operands (`pallas.run_scoped`), the rest the refs it allocates.
         jaxpr = params["jaxpr"]
         allocated = []
-        for var in jaxpr.invars[len(values):]:
+        for var, layout in zip(jaxpr.invars[len(values):], params["ref_transforms"], strict=True):
             aval = var.aval
             inner = aval.inner_aval
             barrier = hasattr(inner.dtype, "num_arrivals")
             self.refs += 1
+            # A `RefUnion`'s are each member's, a tuple a member (`RefUnion.get_ref_transforms`), which its
+            # members' views select by their aliasing transform: its own memory is laid out by none.
+            union = any(isinstance(each, tuple) for each in layout)
             allocated.append(Ref(f"{'barrier' if barrier else 'smem'}{self.refs}", barrier=barrier,
                                  num_arrivals=inner.dtype.num_arrivals if barrier else 0,
-                                 shape=tuple(inner.shape)))
+                                 shape=tuple(inner.shape), layout=() if union else tuple(layout)))
         self.allocated += allocated
         before = len(self.events)
         found = self.run(jaxpr, [], [*values, *allocated])
@@ -273,6 +283,15 @@ class _Interpreter:
     def emit(self, kind: str, at: tuple = (), argument=None, covers=None) -> list:
         self.events.append(Event(kind, at, argument, covers))
         return []
+
+
+def _physical(aval, value):
+    """An inlined body's operand `aval` as its memref is (`plgpu.inline_mgpu`'s lowering,
+    `_handle_transforms`): a ref its scope lays out (`Ref.layout`: a tiling's tiles and a swizzle) of the
+    shape that layout makes, its other operands as the jaxpr states them."""
+    if isinstance(value, Ref) and value.layout:
+        return state_types.transform_type(value.layout, aval)
+    return aval
 
 
 def _slot(ref, treedef, leaves) -> "tuple | frozenset[tuple]":

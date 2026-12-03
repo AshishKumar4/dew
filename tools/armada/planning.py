@@ -275,7 +275,8 @@ def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[
 def site_costs(python: str, name: str, test: str) -> dict[str, float]:
     """A judge's timings of its site's map tasks (`costs.timed`), from the records each wrote among its
     artifacts beside its draws (map_judge's `record_units`: `<site>.<start>-<stop>.seconds.json`), which its
-    inputs hold (ARMADA_INPUTS); nothing where they hold none of the site's."""
+    inputs hold (ARMADA_INPUTS), an earlier run's told rate kept (`costs.kept_told`); nothing where they hold
+    none of the site's."""
     held = ci.run_keys.sites(name)
     if test not in held:
         return {}
@@ -288,15 +289,17 @@ def site_costs(python: str, name: str, test: str) -> dict[str, float]:
             # The record's own words, those of what its draws paid once among them where it keeps them.
             records.append(ci.costs.Drawn(**{word: record[word] for word in ci.costs.Drawn.__annotations__
                                           if word in record}))
-    return ci.costs.timed(ci.run_keys.site_task(python, name, test), records, held[test].units)
+    task = ci.run_keys.site_task(python, name, test)
+    files = ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES)
+    return ci.costs.kept_told(task, ci.costs.timed(task, records, held[test].units), ci.costs.planned(files))
 
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                  kept: Mapping[tuple[str, str], str], timings: dict, target: float,
                  eager: Container[tuple[str, str]] = ()) -> list[dict]:
     """The plan's entries for each site of `marked` (`sites`, by its file) under `python`: a map task each
-    `per_task` of its units, or fewer where their measured rate puts a task past four of `target`
-    (`cut_draws`), which runs its test over them alone, records their draws among its artifacts and judges
+    `per_task` of its units, or as many as two of `target` hold once their rate is told (`cut_draws`,
+    `costs.slowest`), which runs its test over them alone, records their draws among its artifacts and judges
     nothing; and its judge, which runs once they all passed (armada's `after`), pools
     their draws from its inputs and reports the site's row as a run that drew every unit itself would. A site
     whose judge's row ran green on exactly these inputs (`kept`, `reusable`) has none: a kept task reads its
@@ -313,6 +316,8 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     beside its first stage's: its judge reads each stage's seeds alone (`_staged` slices them), so its verdict
     is the one it reaches asking, and it asks for nothing its pool holds."""
     measured = timings.get("rows", {})
+    pace = ci.costs.slowest(timings.get("files", {}))
+    print(f"plan: {python}: the slowest serving CPU class at {pace:.2f}x (`costs.slowest`)", file=sys.stderr)
     entries = []
     for name, held in sorted(marked.items()):
         for test in sorted(held):
@@ -321,7 +326,7 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
             mark = held[test]
             rates = {weighed: ci.site_rate(python, name, test, mark, timings, weighed=weighed)
                      for weighed in (False, True)}
-            spans = ci.costs.cut_draws(mark, rates, target)
+            spans = ci.costs.cut_draws(mark, rates, target, pace)
             maps = []
             for start, stop in spans:
                 group = f"{test}.draws-{start}-{stop}"

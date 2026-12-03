@@ -1663,6 +1663,11 @@ def test_a_ternary_weight_product_holds_every_order(edge):
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.75))
     (x,) = normal_draw(1465, (64, 256), scale=1.0)
     (dx,) = normal_draw(1466, (64, 256), scale=1.0)
+    # Once rounded to bf16, each tangent entry is a small multiple of 1/32. Ternary products and
+    # all their partial sums (and the final 3/4 scale) are then exact in float32 in any order.
+    # Keep a non-bf16 residual to exercise the tangent's required operand rounding.
+    lattice = jnp.clip(jnp.round(dx * 32), -255, 255) / 32
+    dx = lattice + jnp.where(lattice != 0, jnp.float32(2**-17), jnp.float32(0))
     # Independent integer-dot forward oracle and unquantized STE activation + scale tangent oracles.
     w_bf16 = weights.unscaled(jnp.bfloat16)
     x_f32 = x.astype(jnp.float32)
@@ -1673,8 +1678,7 @@ def test_a_ternary_weight_product_holds_every_order(edge):
     dot_int = jax.lax.dot(x_int, w_bf16, preferred_element_type=jnp.float32)
     prod_int = prec.divided(dot_int, jnp.float32(127.0))
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
-    x_tan_oracle = jax.lax.dot(dx.astype(jnp.bfloat16), w_bf16,
-                               preferred_element_type=jnp.float32) * weights.scale
+    x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
     for kernel in ("mosaic", "xla"):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),

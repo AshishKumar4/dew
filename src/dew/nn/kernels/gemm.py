@@ -1490,8 +1490,10 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
         return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
 
     from .templates.gemm.quantized import QuantizedRows
-    emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles))
-            if isinstance(finish, QuantizedRows) else scaled)
+    # A codec's own rows read out as it states them; any other finish scaled entrywise, column-local where
+    # it is (a tcgen05 hook's chunks, `ColumnLocal`).
+    emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles)) if isinstance(finish, QuantizedRows)
+            else ColumnLocal(scaled) if column_local(finish) else scaled)
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
     return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
                          sides=(*tiles, *vectors), side_axes=side_axes,
