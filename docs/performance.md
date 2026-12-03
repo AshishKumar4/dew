@@ -701,7 +701,7 @@ source lines:
   by up to 1.7e-3, from rounding, which bf16 training then carries forward;
   each run repeated its own losses bitwise. Against float64 the two forms
   are within tests/reference_error.py's rule of each other, forward and
-  backward (`test_the_rotary_rotates_the_halves_as_rotate_half_does`). On an
+  backward. On an
   RTX 4080 the two forms take the same time.
 - The splash attention wrapper scales the query and transposes the
   operands to head-major and back, about 5.6 ms. Compiled for a v6e without
