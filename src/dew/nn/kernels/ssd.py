@@ -290,6 +290,15 @@ def _entered_dot(reader, memory, live, first, second, third, scale):
     return _gate_rows(live, ((decayed * second[:, None]) * third[:, None]) * scale)
 
 
+def _decayed_dot(rows, matrix, decay):
+    """`(rows * decay[:, None]) @ matrix`, contracted first and decayed after, each row's decay a factor of
+    its row alone: decayed first, a small row times a decay past fp32's least rounds to zero before the
+    contraction that keeps it (2^-64 times exp(-65), row 15307). Where the contraction exceeds fp32, the
+    decay moves into the rows before it, as `_entered_dot` moves the entered state's."""
+    raw = _mm(rows, matrix)
+    return jnp.where(jnp.isfinite(raw), raw * decay[:, None], _mm(rows * decay[:, None], matrix))
+
+
 def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax.Array = 1.0):
     """One chunk in fp32: `x` `[C, P]` already scaled by `dt`, `b` and `c`
     `[C, N]`, `a` `[C]` the per-step `A dt`, `state` `[P, N]` entering it.
@@ -318,9 +327,9 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     outer = jnp.where(active, _mm(dy, x.T), 0.0)
     dgram = outer * decay
     b_live = _gate_rows(leaving_live, b)
-    x_lf1 = _gate_rows(leaving_live, x) * lf1[:, None]
-    db_write = (_gate_rows(leaving_live, _mm(x_lf1, dnext)) * lf2[:, None]) * lf3[:, None]
-    dx_write = (_gate_rows(leaving_live, _mm(b_live * lf1[:, None], dnext.T)) * lf2[:, None]) * lf3[:, None]
+    x_live = _gate_rows(leaving_live, x)
+    db_write = (_gate_rows(leaving_live, _decayed_dot(x_live, dnext, lf1)) * lf2[:, None]) * lf3[:, None]
+    dx_write = (_gate_rows(leaving_live, _decayed_dot(b_live, dnext.T, lf1)) * lf2[:, None]) * lf3[:, None]
     c_live = _gate_rows(entered_live, c)
     dy_f1 = _gate_rows(entered_live, dy) * ef1[:, None]
     dc_carry = _entered_dot(dy, state, entered_live, ef1, ef2, ef3, load_scale)
@@ -332,10 +341,15 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     # `load_scale * dnext` before unscaling forked slots.
     wc = (c_live * ef2[:, None]) * ef3[:, None]
     step = 8 if dy_f1.shape[0] % 8 == 0 else dy_f1.shape[0]
-    dnext_live = _gate_matrix(alpha_live, dnext)
-    dstate = ((dnext_live * af1) * af2) * af3
+    # The chunk's reads summed among themselves first, the decayed carry added after, as the GPU's reverse
+    # walk takes them (`recurrence_algebra.reverse_carried`): seeded with the carry, reads cancelling at
+    # +-2^127 overflowed against it (row 15306).
+    reads = None
     for k in range(dy_f1.shape[0] - step, -1, -step):
-        dstate = dstate + _mm(dy_f1[k:k + step].T, wc[k:k + step])
+        term = _mm(dy_f1[k:k + step].T, wc[k:k + step])
+        reads = term if reads is None else reads + term
+    dnext_live = _gate_matrix(alpha_live, dnext)
+    dstate = reads + ((dnext_live * af1) * af2) * af3
 
     dleaving = jnp.sum(db_write * b_live, axis=1)
     dsegments = (jnp.where(active, outer * gram * decay, 0.0)

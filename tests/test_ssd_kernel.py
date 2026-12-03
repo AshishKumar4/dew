@@ -1155,6 +1155,50 @@ def test_turned_tpu_forked_load_large_cotangent_stays_finite():
     assert np.all(np.isfinite(np.asarray(dgiven)))
 
 
+def test_turned_tpu_reads_cancel_before_their_carry_joins():
+    """The TPU route's memory gradient over one chunk: reads `+2^127` and `-2^127` at tokens 8 and 0 (one
+    8-row tile each) cancel among themselves before the final state's cotangent `2^127` joins them, its
+    gradient `2^127` exactly, where seeded with the carry the first read overflowed (row 15306)."""
+    from test_recurrence_chunk import chunk_on
+
+    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
+    big = np.float32(2.0 ** 127)
+    query = zeros4.at[0, (0, 8), 0, 8].set(1.)
+    d_out = zeros4.at[0, 8, 0, 0].set(big).at[0, 0, 0, 0].set(-big)
+    d_final = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8, 0].set(big)
+
+    def loss(state):
+        op = recurrence_chunk.Chunk(query, zeros4, zeros4, log_decay=zeros3, beta=zeros3, state=state,
+                                    turn=turn0)
+        out, final = chunk_on("tpu", hooks, op, chunk_size=64)
+        return jnp.sum(out * d_out) + jnp.sum(final * d_final)
+
+    d_state = jax.jit(jax.grad(loss))(jnp.zeros((1, 1, 16, 16), jnp.float32))
+    assert float(d_state[0, 0, 8, 0]) == big, d_state[0, 0, 8, 0]
+
+
+def test_turned_tpu_write_gradient_contracts_before_its_decay():
+    """The TPU route's key gradient of a write a decay of `exp(-65)` leaves before the chunk's end: a value
+    of `2^-64` against the final state's cotangent `2^60` contracts to `2^-4` before the decay takes it to a
+    normal `2^-4 exp(-65)`, where decayed first the value rounded to zero (row 15307)."""
+    from test_recurrence_chunk import chunk_on
+
+    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
+    key = zeros4.at[0, 0, 0, 8].set(1.)
+    value = zeros4.at[0, 0, 0, 0].set(2. ** -64)
+    log_decay = zeros3.at[0, 1, 0].set(-65.)
+    d_final = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8, 0].set(2. ** 60)
+
+    def loss(key):
+        op = recurrence_chunk.Chunk(zeros4, key, value, log_decay=log_decay, beta=zeros3.at[0, 0, 0].set(1.),
+                                    state=jnp.zeros((1, 1, 16, 16), jnp.float32), turn=turn0)
+        _, final = chunk_on("tpu", hooks, op, chunk_size=64)
+        return jnp.sum(final * d_final)
+
+    d_key = jax.jit(jax.grad(loss))(key)
+    np.testing.assert_allclose(float(d_key[0, 0, 0, 8]), 2. ** -4 * np.exp(-65.), rtol=1e-6)
+
+
 def test_turned_tpu_apart_excludes_overflowing_diagonal_score():
     """With `apart=1` and `q[0] = k[0] = 2^70`, excluded diagonal scores are selected out before decay so the
     first read is exact 0.0 and all gradients stay finite."""
