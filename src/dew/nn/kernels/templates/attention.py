@@ -1624,6 +1624,14 @@ def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tu
     return jax.vmap(jax.vmap(one, in_axes=(None, 0)), in_axes=(0, None))(jnp.arange(batch), jnp.arange(heads))
 
 
+def output_hooked_rows(out: jax.Array, output_mod: Callable | None, output_params: tuple[Side, ...]
+                       ) -> jax.Array:
+    """`output_hooked` of an output laid `[B, Q, H, Dv]`, as a call returns it."""
+    if output_mod is None:
+        return out
+    return jnp.swapaxes(output_hooked(jnp.swapaxes(out, 1, 2), output_mod, output_params), 1, 2)
+
+
 LOG2E = 1.4426950408889634
 LN2 = math.log(2)
 """ln 2, log2(e)'s reciprocal: a base-2 quantity taken to natural units is multiplied by it, one rounding (a

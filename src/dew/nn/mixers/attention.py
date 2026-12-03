@@ -986,11 +986,10 @@ class CausalSelfAttention(nn.Module):
             rows = weight = None
             if self.ctx.qk_norm:
                 module = getattr(self, norm)
-                rows = module.rows(heads.dtype)
+                weight = module.weight(width)
+                rows = module.rows(heads.dtype, weight)
                 if rows is None:
-                    heads = constrain(module(heads, axes=axes), axes)
-                else:
-                    weight = module.weight(width)
+                    heads, weight = constrain(module(heads, axes=axes), axes), None
             hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
                                                    weight=weight, scale=scale)))
         (query, query_hook), (key, key_hook) = hooks

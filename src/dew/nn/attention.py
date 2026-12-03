@@ -1368,7 +1368,7 @@ def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
     """A call's output `[B, S, H, Dv]` under its output hook (`template.output_hooked`), itself where none."""
     if hook is None:
         return out
-    return template.output_hooked(out.transpose(0, 2, 1, 3), hook.fn, hook.sides).transpose(0, 2, 1, 3)
+    return template.output_hooked_rows(out, hook.fn, hook.sides)
 
 
 def dispatched_route(query, key, value, **call) -> Route:

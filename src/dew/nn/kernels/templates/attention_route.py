@@ -37,7 +37,7 @@ from dew.nn.kernels.templates.attention import (
     Split,
     floating_params,
     on_gpu,
-    output_hooked,
+    output_hooked_rows,
     prescaled,
     prologued,
     prologues_taken,
@@ -99,8 +99,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     if hooks.output.fn is not None:
         out = attend(query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK), scale=scale,
                      natural=natural, accurate=accurate, operand_dtypes=operand_dtypes, in_key=in_key)
-        laid = out.transpose(0, 2, 1, 3)  # `output_hooked`'s `[B, H, Q, Dv]`
-        return output_hooked(laid, hooks.output.fn, hooks.output.sides).transpose(0, 2, 1, 3)
+        return output_hooked_rows(out, hooks.output.fn, hooks.output.sides)
     narrowed = None
     if operand_dtypes is not None:
         key_dtype, value_dtype = operand_dtypes
