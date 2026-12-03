@@ -124,19 +124,17 @@ def _e8m0_exponents_0(x1):
 
 def _fp8_epilogue_0(x1):
     v2, v26, v218 = shared_component_13(
-        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (32, 1, 128), jnp.dtype('uint32'), 2147483648, (2,),
-        (x1.shape[0], 1, x1.shape[1]), (0, 1), (32, 128), lax.shift_right_logical_p, 23, 255, 8388607,
-        jnp.dtype('int32'), 127, 0, (x1.shape[0], x1.shape[1]), (), lax.shift_left_p, 254, jnp.dtype('uint8'),
-        jnp.dtype('float8_e4m3fn'))
+        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 1, x1.shape[1]), jnp.dtype('uint32'),
+        2147483648, (2,), (0, 1), (x1.shape[0], x1.shape[1]), lax.shift_right_logical_p, 23, 255, 8388607,
+        jnp.dtype('int32'), 127, 0, (), lax.shift_left_p, 254, jnp.dtype('uint8'), jnp.dtype('float8_e4m3fn'))
     return (v2, v218, v26)
 
 
 def _fp8_epilogue_1(x1):
     v2, v26, v218 = shared_component_13(
-        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (64, 2, 128), jnp.dtype('uint32'), 2147483648, (2,),
-        (x1.shape[0], 2, 128), (0, 1), (64, 256), lax.shift_right_logical_p, 23, 255, 8388607,
-        jnp.dtype('int32'), 127, 0, (x1.shape[0], x1.shape[1]), (), lax.shift_left_p, 254, jnp.dtype('uint8'),
-        jnp.dtype('float8_e4m3fn'))
+        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 2, 128), jnp.dtype('uint32'),
+        2147483648, (2,), (0, 1), (x1.shape[0], x1.shape[1]), lax.shift_right_logical_p, 23, 255, 8388607,
+        jnp.dtype('int32'), 127, 0, (), lax.shift_left_p, 254, jnp.dtype('uint8'), jnp.dtype('float8_e4m3fn'))
     return (v2, v218, v26)
 
 
@@ -183,34 +181,34 @@ def _gemm_partial_scale_0(x1, x2, x3):
 def _mxfp8_block_decode_0(x1, x2):
     v130, = shared_component_47(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
-        (x1.shape[0], x2.shape[1], x1.shape[0]), (0, 1), (32, 256), jnp.dtype('float8_e4m3fn'),
-        jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p,
-        (x1.shape[0], x1.shape[1]), ())
+        (x1.shape[0], x2.shape[1], x1.shape[0]), (0, 1), (x1.shape[0], x1.shape[1]),
+        jnp.dtype('float8_e4m3fn'), jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p,
+        lax.shift_left_p, ())
     return (v130,)
 
 
 def _mxfp8_block_decode_1(x1, x2):
     v130, = shared_component_47(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
-        (x1.shape[0], x2.shape[1], 32), (0, 1), (64, 128), jnp.dtype('float8_e4m3fn'), jnp.dtype('float32'),
-        jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p, (x1.shape[0], x1.shape[1]), ())
+        (x1.shape[0], x2.shape[1], 32), (0, 1), (x1.shape[0], x1.shape[1]), jnp.dtype('float8_e4m3fn'),
+        jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p, ())
     return (v130,)
 
 
 def _mxfp8_block_decode_bf16_0(x1, x2):
     v132, = shared_component_45(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
-        (x1.shape[0], x2.shape[1], x1.shape[0]), (0, 1), (32, 256), jnp.dtype('float8_e4m3fn'),
-        jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p,
-        (x1.shape[0], x1.shape[1]), (), 16, jnp.dtype('uint16'), jnp.dtype('bfloat16'))
+        (x1.shape[0], x2.shape[1], x1.shape[0]), (0, 1), (x1.shape[0], x1.shape[1]),
+        jnp.dtype('float8_e4m3fn'), jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p,
+        lax.shift_left_p, (), 16, jnp.dtype('uint16'), jnp.dtype('bfloat16'))
     return (v132,)
 
 
 def _mxfp8_block_decode_bf16_1(x1, x2):
     v132, = shared_component_45(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
-        (x1.shape[0], x2.shape[1], 32), (0, 1), (64, 128), jnp.dtype('float8_e4m3fn'), jnp.dtype('float32'),
-        jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p, (x1.shape[0], x1.shape[1]), (), 16,
+        (x1.shape[0], x2.shape[1], 32), (0, 1), (x1.shape[0], x1.shape[1]), jnp.dtype('float8_e4m3fn'),
+        jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p, (), 16,
         jnp.dtype('uint16'), jnp.dtype('bfloat16'))
     return (v132,)
 
@@ -413,15 +411,13 @@ _mxfp8_epilogue_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((32, 128), 'float32'),)):
         functools.partial(
         shared_component_24, p1=(32, 4, 32), p2=jnp.dtype('uint32'), p3=2147483648, p5=(2,),
-        p6=jnp.dtype('float32'), p7=(32, 4, 32), p8=(0, 1), p9=(32, 128), p11=lax.shift_right_logical_p,
-        p14=jnp.dtype('int32'), p19=(32, 128), p20=(), p21=127, p24=lax.shift_left_p, p25=23,
-        p47=jnp.dtype('uint8')),
+        p6=jnp.dtype('float32'), p8=(0, 1), p9=(32, 128), p11=lax.shift_right_logical_p,
+        p14=jnp.dtype('int32'), p20=(), p21=127, p24=lax.shift_left_p, p25=23, p47=jnp.dtype('uint8')),
     ('default', 'sm90', (((64, 128), 'float32'),)):
         functools.partial(
         shared_component_24, p1=(64, 4, 32), p2=jnp.dtype('uint32'), p3=2147483648, p5=(2,),
-        p6=jnp.dtype('float32'), p7=(64, 4, 32), p8=(0, 1), p9=(64, 128), p11=lax.shift_right_logical_p,
-        p14=jnp.dtype('int32'), p19=(64, 128), p20=(), p21=127, p24=lax.shift_left_p, p25=23,
-        p47=jnp.dtype('uint8')),
+        p6=jnp.dtype('float32'), p8=(0, 1), p9=(64, 128), p11=lax.shift_right_logical_p,
+        p14=jnp.dtype('int32'), p20=(), p21=127, p24=lax.shift_left_p, p25=23, p47=jnp.dtype('uint8')),
 })
 
 
@@ -449,19 +445,19 @@ _nvfp4_block_decode_forms = _generated.Forms(single=True, cases={
         shared_component_29, p1=(1, 0), p2=(64, 8, 8), p3=(0, 0, 0), p4=(64, 8, 1), p5=(2,),
         p6=lax.shift_left_p, p8=jnp.dtype('uint32'), p9=(0, 0, 1), p10=(64, 8, 2), p12=(0, 0, 2),
         p13=(64, 8, 3), p15=(0, 0, 3), p16=(64, 8, 4), p18=(0, 0, 4), p19=(64, 8, 5), p21=(0, 0, 5),
-        p22=(64, 8, 6), p24=(0, 0, 6), p25=(64, 8, 7), p27=(0, 0, 7), p29=(64, 8), p30=(),
-        p31=jnp.dtype('uint8'), p46=jnp.dtype('float8_e4m3fn'), p48=lax.shift_right_logical_p,
-        p55=jnp.dtype('uint16'), p56=(64, 64), p58=jnp.dtype('float32'), p59=jnp.dtype('int32'),
-        p75=(4, 16, 64), p76=(0, 2), p77=(64, 64), p78=jnp.dtype('bfloat16')),
+        p22=(64, 8, 6), p24=(0, 0, 6), p25=(64, 8, 7), p27=(0, 0, 7), p28=(64, 8, 8), p30=(64, 8), p31=(),
+        p32=jnp.dtype('uint8'), p47=jnp.dtype('float8_e4m3fn'), p49=lax.shift_right_logical_p,
+        p56=jnp.dtype('uint16'), p57=(64, 64), p59=jnp.dtype('float32'), p60=jnp.dtype('int32'),
+        p76=(4, 16, 64), p77=(0, 2), p78=(64, 64), p79=jnp.dtype('bfloat16')),
     ('default', 'sm90', (((128, 32), 'uint32'), ((8, 32), 'uint8'))):
         functools.partial(
         shared_component_29, p1=(1, 0), p2=(32, 16, 8), p3=(0, 0, 0), p4=(32, 16, 1), p5=(2,),
         p6=lax.shift_left_p, p8=jnp.dtype('uint32'), p9=(0, 0, 1), p10=(32, 16, 2), p12=(0, 0, 2),
         p13=(32, 16, 3), p15=(0, 0, 3), p16=(32, 16, 4), p18=(0, 0, 4), p19=(32, 16, 5), p21=(0, 0, 5),
-        p22=(32, 16, 6), p24=(0, 0, 6), p25=(32, 16, 7), p27=(0, 0, 7), p29=(32, 16), p30=(),
-        p31=jnp.dtype('uint8'), p46=jnp.dtype('float8_e4m3fn'), p48=lax.shift_right_logical_p,
-        p55=jnp.dtype('uint16'), p56=(32, 128), p58=jnp.dtype('float32'), p59=jnp.dtype('int32'),
-        p75=(8, 16, 32), p76=(0, 2), p77=(128, 32), p78=jnp.dtype('bfloat16')),
+        p22=(32, 16, 6), p24=(0, 0, 6), p25=(32, 16, 7), p27=(0, 0, 7), p28=(32, 16, 8), p30=(32, 16), p31=(),
+        p32=jnp.dtype('uint8'), p47=jnp.dtype('float8_e4m3fn'), p49=lax.shift_right_logical_p,
+        p56=jnp.dtype('uint16'), p57=(32, 128), p59=jnp.dtype('float32'), p60=jnp.dtype('int32'),
+        p76=(8, 16, 32), p77=(0, 2), p78=(128, 32), p79=jnp.dtype('bfloat16')),
 })
 
 
@@ -476,17 +472,17 @@ _nvfp4_payload_forms = _generated.Forms(single=True, cases={
         shared_component_40, p1=(1, 0), p2=(32, 2, 8), p3=(0, 0, 0), p4=(32, 2, 1), p5=(2,),
         p6=lax.shift_left_p, p8=jnp.dtype('uint32'), p9=(0, 0, 1), p10=(32, 2, 2), p12=(0, 0, 2),
         p13=(32, 2, 3), p15=(0, 0, 3), p16=(32, 2, 4), p18=(0, 0, 4), p19=(32, 2, 5), p21=(0, 0, 5),
-        p22=(32, 2, 6), p24=(0, 0, 6), p25=(32, 2, 7), p27=(0, 0, 7), p29=(32, 2), p30=(),
-        p31=jnp.dtype('uint8'), p46=lax.shift_right_logical_p, p53=jnp.dtype('uint16'), p54=(32, 16),
-        p56=jnp.dtype('float32'), p57=jnp.dtype('int32')),
+        p22=(32, 2, 6), p24=(0, 0, 6), p25=(32, 2, 7), p27=(0, 0, 7), p28=(32, 2, 8), p30=(32, 2), p31=(),
+        p32=jnp.dtype('uint8'), p47=lax.shift_right_logical_p, p54=jnp.dtype('uint16'), p55=(32, 16),
+        p57=jnp.dtype('float32'), p58=jnp.dtype('int32')),
     ('default', 'sm90', (((32, 64), 'uint32'),)):
         functools.partial(
         shared_component_40, p1=(1, 0), p2=(64, 4, 8), p3=(0, 0, 0), p4=(64, 4, 1), p5=(2,),
         p6=lax.shift_left_p, p8=jnp.dtype('uint32'), p9=(0, 0, 1), p10=(64, 4, 2), p12=(0, 0, 2),
         p13=(64, 4, 3), p15=(0, 0, 3), p16=(64, 4, 4), p18=(0, 0, 4), p19=(64, 4, 5), p21=(0, 0, 5),
-        p22=(64, 4, 6), p24=(0, 0, 6), p25=(64, 4, 7), p27=(0, 0, 7), p29=(64, 4), p30=(),
-        p31=jnp.dtype('uint8'), p46=lax.shift_right_logical_p, p53=jnp.dtype('uint16'), p54=(64, 32),
-        p56=jnp.dtype('float32'), p57=jnp.dtype('int32')),
+        p22=(64, 4, 6), p24=(0, 0, 6), p25=(64, 4, 7), p27=(0, 0, 7), p28=(64, 4, 8), p30=(64, 4), p31=(),
+        p32=jnp.dtype('uint8'), p47=lax.shift_right_logical_p, p54=jnp.dtype('uint16'), p55=(64, 32),
+        p57=jnp.dtype('float32'), p58=jnp.dtype('int32')),
 })
 
 
