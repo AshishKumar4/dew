@@ -110,11 +110,12 @@ def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bo
     blocks."""
     from dew.nn.precision import recipe_role
 
+    held = recipe_role()
     whole = recipe_takes(depth, width)
     part = recipe_takes(depth, sum(end - start for start, end in spans))
-    if not whole:
+    if held is None or not whole:
         return not part
-    block = RECIPES[recipe_role()[0].recipe].block
+    block = RECIPES[held[0].recipe].block
     return part and all(start % block == 0 and end % block == 0 for start, end in spans)
 
 

@@ -41,7 +41,7 @@ from dew._cache import INTERCEPTED
 from .derivatives import KernelGlue, contracted, declared_tangent, with_tangents_formed
 from .kernels import projections
 from .kernels.formats import PACKED_FORMATS, Bf16Window, NvFp4, TernaryWeights
-from .precision import accumulated, biased, exact_products, float32_dot_general, refuse_recipe
+from .precision import LowPrecision, accumulated, biased, exact_products, float32_dot_general, refuse_recipe
 from .sharding import contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
@@ -116,6 +116,12 @@ def intercepting(module: nn.Module | None = None) -> bool:
         return bool(installed)
     return any(inspection.watched_by(interceptor, module) for interceptor in installed)
 
+
+STORED_COLUMNS: list[Callable] = []
+"""How a stored quantized kernel (a served tree's, no array) gives its columns in spans, registered by the
+module that stores one (`dew.quantization.kernel_columns`, a list of each span's or None where a span cuts a
+scale's tile): what `Dense.owned_columns` reads of a kernel that is no array, this layer's module importing
+none above it."""
 
 PRE_CALL_CAPTURES: set[Callable] = set()
 """The `capture_intermediates` filters that decide from a module's name and method alone, before its call
@@ -393,26 +399,27 @@ def amax_history(layer: nn.Module, name: str, shape: tuple[int, ...]) -> nn.Vari
     delayed-scaling NVFP4 recipe that takes the projection in the role traced (`projections.recipe_takes`);
     None elsewhere (row 12721). Declared where `layer` declares its variables (its `setup` or a compact
     method); a delayed run whose variables hold none, initialized under another recipe, is refused."""
-    from dew.nn.precision import recipe_role
-
-    if not delays(shape):
+    recipe = delayed(shape)
+    if recipe is None:
         return None
     if not (layer.has_variable(NVFP4_HISTORY, name) or layer.is_mutable_collection(NVFP4_HISTORY)):
         raise ValueError(f"{layer.name}'s run trains in delayed-scaling NVFP4, whose projections read their "
                          f"amax histories (the {NVFP4_HISTORY!r} collection), and its variables hold none: "
                          "initialize the model under the run's recipe")
-    length = recipe_role()[0].amax_history
+    length = recipe.amax_history
     return layer.variable(NVFP4_HISTORY, name, lambda: jnp.zeros((length,), jnp.float32))
 
 
-def delays(shape: tuple[int, ...]) -> bool:
-    """Whether the run trains in a delayed-scaling NVFP4 recipe that takes a projection by a `shape` (`[...,
-    depth, width]`) matrix in the role traced (`projections.recipe_takes`): its rows quantized at its amax
-    history's scale (`amax_history`)."""
+def delayed(shape: tuple[int, ...]) -> LowPrecision | None:
+    """The run's delayed-scaling NVFP4 recipe (`dew.nn.precision.LowPrecision`) where it takes a projection by
+    a `shape` (`[..., depth, width]`) matrix in the role traced (`projections.recipe_takes`), its rows
+    quantized at its amax history's scale (`amax_history`); None elsewhere."""
     from dew.nn.precision import recipe_role
 
     held = recipe_role()
-    return held is not None and held[0].tensor_scaling == "delayed" and projections.recipe_takes(*shape[-2:])
+    if held is None or held[0].tensor_scaling != "delayed" or not projections.recipe_takes(*shape[-2:]):
+        return None
+    return held[0]
 
 
 def history_scale(layer: nn.Module, name: str, shape: tuple[int, ...]) -> jax.Array | None:
@@ -507,13 +514,16 @@ class Dense(_LinearEnvelope, nn.Dense):
     def owned_columns(self, inputs: Array, spans: Sequence[tuple[int, int]]) -> jax.Array | None:
         """`column_product` of a layer under a quantization's scope (`INTERCEPTED`, a direct Qwix
         provider's), run within its own scope, so a rule over its path reads its path as its whole call's
-        does: each span's columns of its kernel (`quantization.kernel_columns`: a stored quantized kernel's
-        with its scales, each column's own) multiplied as its whole call multiplies its kernel (`_biased`:
+        does: each span's columns of its kernel (a stored quantized kernel's with its scales, each column's
+        own, `STORED_COLUMNS`) multiplied as its whole call multiplies its kernel (`_biased`:
         the rule's product, or lax's accumulated one where none matches), its bias's columns added, side by
         side. None where a span cuts a scale's tile."""
-        from dew.quantization import kernel_columns
-
-        parts = kernel_columns(nn.meta.unbox(self.get_variable("params", "kernel")), spans)
+        kernel = nn.meta.unbox(self.get_variable("params", "kernel"))
+        if isinstance(kernel, (jax.Array, np.ndarray)):
+            parts = [kernel[..., start:end] for start, end in spans]
+        else:
+            # A served kernel stored quantized, its scales with its columns (`STORED_COLUMNS`).
+            parts = STORED_COLUMNS[0](kernel, spans) if STORED_COLUMNS else None
         if parts is None:
             return None
         bias = nn.meta.unbox(self.get_variable("params", "bias")) if self.use_bias else None
@@ -650,10 +660,9 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         # A window the layer multiplies as its kernel (`_windowed`), decoded, as its whole call decodes it.
         kernel = matrix.admitted().decoded()
     elif INTERCEPTED.value or providing():
-        from dew.quantization import Annotated
-
+        # A training rule's kernel is its parameter, an array; a served one's is stored quantized.
         stored = nn.meta.unbox(layer.get_variable("params", "kernel"))
-        if layer.ruled() and not isinstance(stored, Annotated):
+        if layer.ruled() and isinstance(stored, (jax.Array, np.ndarray)):
             return None
         return layer.owned_columns(inputs, spans)
     else:
@@ -669,7 +678,7 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
     # Under a delayed-scaling NVFP4 recipe, its rows at the layer's history's scale, this call's amax recorded
     # (read where the layer holds it, as no method of its own declares it here; else its whole call refuses).
     scale = None
-    if delays(kernel.shape):
+    if delayed(kernel.shape) is not None:
         if not layer.has_variable(NVFP4_HISTORY, 'amax_history'):
             return None
         scale = projections.delayed_tensor_scale(layer.get_variable(NVFP4_HISTORY, 'amax_history'))
@@ -678,7 +687,7 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
                    columns=columns)
 
 
-def _held(leaf: object, shape: tuple[int, ...]) -> bool:
+def _held(leaf: jax.Array | np.ndarray | None, shape: tuple[int, ...]) -> bool:
     """Whether `leaf` is an array of `shape`, as a layer's call holds its parameters (`column_product`)."""
     return isinstance(leaf, (jax.Array, np.ndarray)) and tuple(leaf.shape) == shape
 

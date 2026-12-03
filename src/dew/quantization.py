@@ -77,7 +77,14 @@ from jax.custom_derivatives import SymbolicZero
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
 from dew.batch import Coordinates, merge, unboxed
-from dew.nn.dense import QUANTIZATION, _contractions, _linear_site, packed_matrix, packed_ternary
+from dew.nn.dense import (
+    QUANTIZATION,
+    STORED_COLUMNS,
+    _contractions,
+    _linear_site,
+    packed_matrix,
+    packed_ternary,
+)
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
 from dew.nn.kernels.generation import linear_map
@@ -2039,18 +2046,23 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
 
 def kernel_columns(leaf, spans: Sequence[tuple[int, int]], *, axis: int = -1) -> list | None:
     """`leaf`'s columns along `axis` in each of `spans` (`[start, end)` each, disjoint), a leaf a span: a
-    packed projection's kernel read at its members' columns (`dew.nn.dense.column_product`, row 15047), as
-    `split_columns` splits one (a plain array; a Qwix QArray, its scales and zero points with it, a shared one
+    served projection's stored quantized kernel read at its members' columns (`Dense.owned_columns`, row
+    15047), as `split_columns` splits one (a Qwix QArray, its scales and zero points with it, a shared one
     whole; the serving tree's annotated one, its recipe kept), each column's values and scales its own. None
-    where a span cuts a scale's tile: no product of its columns is then the whole kernel's."""
-    held = leaf.array if isinstance(leaf, Annotated) else leaf
-    size = np.shape(held.qvalue if isinstance(held, _qwix().QArray) else held)[axis]
+    where a span's edge cuts a scale's tile: no product of its columns is then the whole kernel's."""
+    qarray = leaf.array if isinstance(leaf, Annotated) else leaf
+    size = (qarray.qvalue if isinstance(qarray, _qwix().QArray) else jnp.asarray(qarray)).shape[axis]
     edges = sorted({0, size, *(edge for span in spans for edge in span)})
-    try:
-        parts = split_columns(leaf, [end - start for start, end in itertools.pairwise(edges)], axis=axis)
-    except ValueError:
-        return None
+    if isinstance(qarray, _qwix().QArray):
+        tiles = [size // held.shape[axis] for held in (qarray.scale, qarray.zero_point)
+                 if held is not None and held.shape[axis] != 1]
+        if any(edge % tile for tile in tiles for edge in edges):
+            return None
+    parts = split_columns(leaf, [end - start for start, end in itertools.pairwise(edges)], axis=axis)
     return [parts[edges.index(start)] for start, _ in spans]
+
+
+STORED_COLUMNS.append(kernel_columns)
 
 
 def _rules(spec: Quantization, training: bool) -> list:
