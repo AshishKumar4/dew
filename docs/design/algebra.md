@@ -157,9 +157,10 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     can be lifted along the axis a product keeps (`(diag(s) X) Yᵀ ≡ diag(s) (X Yᵀ)`). An extremum
     stays over its written rounded products: scaling can collapse distinct values into a tie and
     change how its cotangent is shared. A derivation whose forms nothing differentiates (a template's
-    own walk, `derive.Reduction.undifferentiated`) takes a positive literal scale out of it
-    (`rules.UNDIFFERENTIATED`, the same bits): attention's forward takes its raw products' maximum and
-    scales it once a row, as FA3 does (M-NA-95b).
+    own walk, `derive.Reduction.undifferentiated`) of the fast class takes a positive literal scale out of
+    it (`rules.UNDIFFERENTIATED`, the same bits): attention's forward takes its raw products' maximum and
+    scales it once a row, as FA3 does (M-NA-95b); an accurate form's scaled tile is formed anyway for the
+    comparison that holds its largest weight to one.
     The direct transposed byte product distinguishes the RHS kept axis. It lifts a positive dyadic
     scale only over exact byte casts and full float32 accumulation with at most 256 contracted entries
     (row 13172): every integer partial sum fits, and the shift stays normal for each nonzero term.
@@ -907,9 +908,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   algebra's and the templates' test derivations it priced no template's form below greedy's and took twice its
   time, so greedy stays the default. The test suite holds each derivation's greedy choice to the exact optimum
   (`dew._cache.Passes.checked`); a declaration greedy prices dearer is refused there until it is extracted
-  exactly (`derive.Reduction.exact`). Attention's forward over raw products times a positive factor is one:
-  greedy kept the maximum over the scaled logits, whose multiply the exponent shares, above the optimum that
-  takes the raw maximum scaled once a row (`rules.UNDIFFERENTIATED`, M-NA-95b).
+  exactly (`derive.Reduction.exact`).
 - A price states itself as levels compared in order (`extract.Linear`). Each level is the larger of its
   pieces, each a sum over the chosen nodes, and its nodes' largest peak (a span), plus what the nodes add
   beside it. A schedule's seconds are exactly such a level (`Schedule.pieces`, `spanned`), and its tiebreak
