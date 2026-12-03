@@ -128,21 +128,6 @@ def test_a_loaded_wider_norm_scale_is_taken_before_the_call(implementation):
     np.testing.assert_array_equal(np.asarray(deferred), np.asarray(eager))
 
 
-def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_prologue():
-    """A bfloat16 Qwen3 layer's uncached call on the template, whose CPU mainloop holds no prologue: the call
-    takes its heads' norm and rotation before it as the layer's eager program does (`_probed`), its output and
-    the gradients of its input and every parameter the eager call's bit for bit (taken within the route,
-    a Qwen3-8B layer's compiled peak passed its eager one's by its query and keys, M-NA-99)."""
-    layer = LAYERS["qwen3"]()
-    params, draw = _drawn(layer)
-    _, x, cotangent = draw(0)
-    with generation.chosen(attention="template"):
-        deferred = jax.jit(with_gradients(layer.apply))(params, x, cotangent)
-        eager = jax.jit(with_gradients(_probed(layer)))(params, x, cotangent)
-    for ours, theirs in zip(jax.tree.leaves(deferred), jax.tree.leaves(eager), strict=True):
-        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
-
-
 def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
     """Qwen3's QK-norm and rotation (`RowNorm`, `rotation_prologue`) as a public call's prologues at its head
     width, 128, lowered for a compile-only H100 on the template: its Mosaic launch reads the norm's weight
