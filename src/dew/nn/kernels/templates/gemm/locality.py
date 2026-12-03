@@ -380,6 +380,47 @@ def _program(hook):
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
+def tile_callable(hook) -> bool:
+    """Whether `hook`, as a launch holds it (`hooks._unsqueezed`'s, `tuning.Prepared`'s), may be called at a
+    tile's shape: Dew's own restriction of a whole program (`_program`) or a hook its maker declares local
+    (`_declared_local`); a user's hook otherwise, called only at its own call's signature."""
+    from .hooks import _unsqueezed
+
+    while True:
+        if isinstance(hook, tuning.Prepared):
+            hook = hook.source
+        elif isinstance(hook, functools.partial) and hook.func is _unsqueezed:
+            hook = hook.args[0]
+        else:
+            break
+    return _program(hook) is not None or _declared_local(hook)
+
+
+def code_key(hook) -> str:
+    """A key of what `hook` computes read from its code alone, never by calling it: its function's module,
+    qualified name, bytecode and constants (a callable object's type's), each closure cell's value by its
+    `repr` (a captured array's by its abstract value)."""
+    function = getattr(hook, 'source', hook)
+    if isinstance(function, functools.partial):
+        return repr(('partial', code_key(function.func), tuple(map(_held_repr, function.args)),
+                     tuple(sorted((k, _held_repr(v)) for k, v in function.keywords.items()))))
+    code = getattr(function, '__code__', None)
+    if code is None:
+        return repr(('object', type(function).__module__, type(function).__qualname__))
+    cells = tuple(_held_repr(cell.cell_contents) for cell in (function.__closure__ or ()))
+    return repr(('code', function.__module__, function.__qualname__, code.co_code.hex(),
+                 tuple(map(_held_repr, code.co_consts)), cells))
+
+
+def _held_repr(value) -> str:
+    """A captured value as a key holds it: an array by its abstract value, a function by its code."""
+    if isinstance(value, jax.Array | np.ndarray) or hasattr(value, 'aval'):
+        return repr(jax.typeof(value))
+    if callable(value) and hasattr(value, '__code__'):
+        return code_key(value)
+    return repr(value)
+
+
 def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
     `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s), whose any fragment
