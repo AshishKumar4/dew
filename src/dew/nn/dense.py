@@ -195,7 +195,8 @@ def _ruled() -> bool:
 
 def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dimensions,
              bias: Array | None = None, tensor_scale: Array | None = None,
-             columns: Callable[[Array], Array] | None = None, rounded_once: bool = False) -> jax.Array:
+             columns: Callable[[Array], Array] | None = None,
+             widened: Callable[[Array, Array], jax.Array] | None = None) -> jax.Array:
     """The layer's product of `inputs` and `kernel` over `dimensions`, plus `bias` where given, shaped to
     broadcast over it (`biased`). The product is its `dot_general_cls` (an interceptor's: a quantized
     product), as flax picks it, else its `dot_general`, or lax's at its stated precision (`accumulated`: the
@@ -224,7 +225,7 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
     elif layer.dot_general in (None, float32_dot_general):
         return projections.dot_general(product, projections.kernel_path(layer), columns)(
             inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale,
-            rounded_once=rounded_once)
+            widened=widened)
     out = product(inputs, kernel, dimensions, precision=layer.precision)
     return out if bias is None else biased(out, bias)
 
@@ -257,28 +258,27 @@ def _biased(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dim
             shaped, stored: Array | None = None, *, taken: Callable | None = None,
             tensor_scale: Array | None = None, columns: Callable[[Array], Array] | None = None):
     """The layer's product of `inputs` and `kernel` over `dimensions` as flax takes it, plus `bias`
-    reshaped by `shaped` to broadcast over it (`biased`: added as flax adds it, its gradient summed
-    at fp32, in float64 on a CPU under Dew's tests); where the layer computes in a 16-bit dtype and its
-    bias is `stored` at fp32, the product and that bias rounded once (`_rounds_once`). `taken`, where
-    given, takes the product, `taken(product)` of `product(inputs, kernel)`, as its caller forms it (a
-    joined projection's kernels joined on each device's rows, `dew.nn.joined.joined_dense`; `kernel` then
-    one of them, its dtype the product's), the bias added past it as here. `tensor_scale`, `_product`'s.
-    `columns`, where given, takes the columns the product keeps of the whole `kernel` (`column_product`:
-    `bias` and `stored` given as those columns already), the kernel's placement read whole (`_product`).
-    Where the template's dense GEMM takes the product (`projections.template_takes`), a bias rounded once
-    with it is added in its epilogue (`rounded_once`), else to XLA's fp32 sums (`_summed`)."""
+    reshaped by `shaped` to broadcast over it (`biased`: added as flax adds it, its gradient summed at fp32,
+    in float64 on a CPU under Dew's tests); where the layer computes in a 16-bit dtype and its bias is
+    `stored` at fp32, the product and that bias rounded once (`_rounds_once`). `taken`, where given, takes the
+    product, `taken(product)` of `product(inputs, kernel)`, as its caller forms it (a joined projection's
+    kernels joined on each device's rows, `dew.nn.joined.joined_dense`; `kernel` then one of them, its dtype
+    the product's), the bias added past it as here. `tensor_scale`, `_product`'s. `columns`, where given,
+    takes the columns the product keeps of the whole `kernel` (`column_product`: `bias` and `stored` given as
+    those columns already), the kernel's placement read whole (`_product`). A bias rounded once with the
+    product is the projection's dispatch's (`widened`, `projections.dot_general`): its template epilogue's
+    where a launch takes it, else added to XLA's fp32 sums (`_summed`)."""
     take = taken or (lambda product: product(inputs, kernel))
     if bias is not None and _rounds_once(layer, inputs, kernel, bias, stored):
-        path = projections.kernel_path(layer)
-        if taken is None and projections.template_takes(inputs, kernel, dimensions, inputs.dtype,
-                                                        layer.precision, path, columns):
-            # The template's GEMM adds the fp32 bias to its fp32 accumulator in its epilogue and rounds the
-            # sum once (`projections.bias_epilogue`), no fp32 product written apart.
+        def summed(inputs, kernel):
+            return _summed(inputs, kernel, dimensions, layer.precision, tensor_scale, columns)
+
+        if taken is None:
+            # The projection's dispatch adds the fp32 bias in the template's epilogue where a launch takes
+            # it, to its fp32 accumulator, else to these fp32 sums, the sum rounded once either way.
             return _product(layer, inputs, kernel, dimensions, shaped(stored), tensor_scale, columns=columns,
-                            rounded_once=True)
-        widened = take(lambda inputs, kernel: _summed(inputs, kernel, dimensions, layer.precision,
-                                                      tensor_scale, columns))
-        return biased(widened, shaped(stored)).astype(inputs.dtype)
+                            widened=summed)
+        return biased(take(summed), shaped(stored)).astype(inputs.dtype)
     if taken is None:
         return _product(layer, inputs, kernel, dimensions, None if bias is None else shaped(bias),
                         tensor_scale, columns=columns)
@@ -682,8 +682,13 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
             return None
     if not projections.recipe_keeps(depth, layer.features, spans):
         return None
-    stored = None if bias is None else columns(bias)
+    whole = bias
     inputs, kernel, bias = _promoted(layer, inputs, kernel, bias)
+    if bias is not None and _epilogued(layer, inputs, kernel, bias, whole):
+        # The whole call's launch takes its bias in its epilogue, rounding once where the columns' product
+        # would round twice: the columns read as its whole call reads them.
+        return None
+    stored = None if whole is None else columns(whole)
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
     kept = None if bias is None else columns(bias)
     # Under a delayed-scaling NVFP4 recipe, its rows at the layer's history's scale, this call's amax recorded
@@ -696,6 +701,18 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         recorded(layer, 'amax_history', inputs)
     return _biased(layer, inputs, kernel, dimensions, kept, lambda bias: bias, stored, tensor_scale=scale,
                    columns=columns)
+
+
+def _epilogued(layer: nn.Dense, inputs: Array, kernel: Array, bias: Array, stored: Array) -> bool:
+    """Whether `layer`'s whole product of its promoted `inputs` and `kernel` takes its bias (`bias` promoted,
+    `stored` as it holds it) in the template launch's epilogue, as its dispatch takes it
+    (`projections.dot_general`, `projections.takes_bias`): a bias rounded once with the product
+    (`_rounds_once`, its stored fp32 one) or one no wider than the output."""
+    once = _rounds_once(layer, inputs, kernel, bias, stored)
+    if not once and jnp.result_type(inputs.dtype, bias.dtype) != inputs.dtype:
+        return False
+    rows = jax.ShapeDtypeStruct((math.prod(inputs.shape[:-1]), inputs.shape[-1]), inputs.dtype)
+    return projections.takes_bias(rows, kernel, stored if once else bias, inputs.dtype, layer.precision)
 
 
 def _held(leaf: jax.Array | np.ndarray | None, shape: tuple[int, ...]) -> bool:
