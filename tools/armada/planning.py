@@ -272,23 +272,44 @@ def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[
                    measured, timings.get("files", {}), weighed=weighed)
 
 
-def site_costs(python: str, name: str, test: str) -> dict[str, float]:
-    """A judge's timings of its site's map tasks (`costs.timed`), from the records each wrote among its
-    artifacts beside its draws (map_judge's `record_units`: `<site>.<start>-<stop>.seconds.json`), which its
-    inputs hold (ARMADA_INPUTS); nothing where they hold none of the site's."""
+def site_records(python: str, name: str, test: str) -> list[dict]:
+    """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
+    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS); none where
+    they hold none of the site's."""
     held = ci.run_keys.sites(name)
     if test not in held:
-        return {}
-    records = []
+        return []
+    found = []
     for path in ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS).rglob("*.seconds.json"):
         record = json.loads(path.read_text())
         python_, _, rest = record["site"].partition("::")
         node = rest.rpartition("::")[0]
         if (python_, ci.grading.owning(node)) == (python, name) and ci.session.site_name(node, held) == test:
-            # The record's own words, those of what its draws paid once among them where it keeps them.
-            records.append(ci.costs.Drawn(**{word: record[word] for word in ci.costs.Drawn.__annotations__
-                                          if word in record}))
+            found.append(record)
+    return found
+
+
+def site_costs(python: str, name: str, test: str) -> dict[str, float]:
+    """A judge's timings of its site's map tasks (`costs.timed`), from their records (`site_records`); nothing
+    where its inputs hold none of the site's."""
+    held = ci.run_keys.sites(name)
+    if test not in held:
+        return {}
+    # Each record's own words, those of what its draws paid once among them where it keeps them.
+    records = [ci.costs.Drawn(**{word: record[word] for word in ci.costs.Drawn.__annotations__
+                                 if word in record}) for record in site_records(python, name, test)]
     return ci.costs.timed(ci.run_keys.site_task(python, name, test), records, held[test].units)
+
+
+def site_classes(python: str, name: str, test: str) -> list[str]:
+    """The CPU classes the draws a judge pooled were drawn on, each as `host.cpu_class` names it, from its map
+    tasks' records (`site_records`): what its verdict's numerics belong to, never its own host's, which the
+    queue's isolation grades the site on where they are one (Main, 2026-12-03). None where any record names
+    none (one of a client from before), as a part of the pool's classes is no account of them."""
+    records = site_records(python, name, test)
+    if not records or any("cpu_class" not in record for record in records):
+        return []
+    return sorted({record["cpu_class"] for record in records})
 
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",

@@ -598,7 +598,11 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     "timings": {ci.row(python, name, group if site or variant.startswith(ci.prepares.PREPARE)
                                        else ""): seconds,
                                   **(ci.site_costs(python, name, site["test"])
-                                     if site and site["start"] is None else {})}, **cause, **ci.asked(site),
+                                     if site and site["start"] is None else {})},
+                    # A judge's, the CPU classes of the draws it pooled (`site_classes`), where known.
+                    **({"draw_classes": classes} if site and site["start"] is None
+                       and (classes := ci.site_classes(python, name, site["test"])) else {}),
+                    **cause, **ci.asked(site),
                     **ci.later_judged(site)})
     ran = judged(ran) if judged else ran
     out.write_text(json.dumps({"rows": rows + ran}))
