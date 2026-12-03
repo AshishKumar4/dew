@@ -198,11 +198,22 @@ def join_case(projections: Sequence[nn.Module]) -> JoinCase:
 
 
 def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
-    """Whether `projections` agree in bias, dtype, precision, promotion and product, and in width where
-    `widths`: what one GEMM's columns share."""
+    """Whether `projections` agree in bias, dtype, precision, promotion and product, in their stored
+    parameters' dtypes (`_stored_dtypes`), and in width where `widths`: what one GEMM's columns share, each
+    column's rounding its own projection's (a 16-bit layer's fp32-stored bias rounds once with its product,
+    a bfloat16-stored one after it, `dense._rounds_once`)."""
     return len({(projection.features if widths else None, projection.use_bias, projection.dtype,
-                 projection.precision, projection.promote_dtype, projection.dot_general)
+                 projection.precision, projection.promote_dtype, projection.dot_general,
+                 _stored_dtypes(projection))
                 for projection in projections}) == 1
+
+
+def _stored_dtypes(projection: nn.Module) -> tuple:
+    """The dtypes `projection` stores its kernel and bias in, None for a leaf it holds none of."""
+    names = ('kernel', 'bias') if getattr(projection, 'use_bias', False) else ('kernel',)
+    leaves = (projection.get_variable('params', name) if projection.has_variable('params', name) else None
+              for name in names)
+    return tuple(None if leaf is None else getattr(meta.unbox(leaf), 'dtype', None) for leaf in leaves)
 
 
 DELTA_GATES_FASTER = ("e5198da4e: a gated delta net's b and a, 24,576 tokens, forward and backward 5.44 -> "
@@ -308,8 +319,14 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
     # their own product (`_mapped`), joined there; the bias is added past it, its gradient summed as a
     # Dense's. A product its layer rounds once with an fp32 bias (`_rounds_once`) is XLA's widened one, as
     # a Dense's is, and stays with the partitioner.
-    widened = first.use_bias and _rounds_once(first, inputs, kernels[0], flat(operands.biases),
-                                              flat(operands.stored))
+    each = zip(projections, kernels, operands.biases, operands.stored, strict=True)
+    rules = {first.use_bias and _rounds_once(projection, inputs, kernel, bias, stored)
+             for projection, kernel, bias, stored in each}
+    if len(rules) != 1:
+        # One GEMM rounds its columns alike: projections whose biases round differently (an fp32-stored one
+        # once with its product, a bfloat16-stored one after it) are each their own call.
+        return jnp.stack([projection(x) for projection in projections], axis=axis)
+    (widened,) = rules
     paths = tuple(map(kernel_path, projections))
     shards = None if widened else mapped_shards(inputs, kernels, paths, inputs.dtype, first.precision)
     if shards is None:

@@ -20,10 +20,12 @@ from dew._facts import Held
 from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivatives import (
+    KernelGlue,
     Protected,
     Surrogate,
     contracted,
     declared_derivative,
+    declared_tangent,
     marked,
     portable_formed,
     with_gradients_formed,
@@ -753,12 +755,10 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     6740). A `tensor_scale`, the rows' tensor scale under the run's delayed NVFP4 scaling, goes to the
     recipe's product (`recipe_general`); a product the recipe leaves reads none.
 
-    A bias of one value a column, no wider than the output, joins a whole product the template's dense GEMM
-    takes with it in the launch's epilogue (`bias_hook`), added to its fp32 accumulator and rounded once
-    with it. `widened`, where given, is the caller's fp32 sums of its operands as it gave them (a 16-bit
-    layer whose fp32 bias rounds once with its product, as torch's addmm rounds it,
-    `dew.nn.dense._rounds_once`): that bias joins the epilogue where a launch takes it, else is added to
-    those sums and rounded once to the output's dtype, a recipe's product and kept columns' among them.
+    A bias of one value a column joins a whole product a launch takes with it in its epilogue, in the
+    layer's own rounding (`_biased_whole`); `widened`, where given, is the caller's fp32 sums of its
+    operands for a bias it rounds once with the product (`dew.nn.dense._rounds_once`), which an unlaunched
+    product, a recipe's and kept columns' adds to them.
 
     `columns`, where given, takes the columns of the matrix `rhs` the product keeps (a packed projection's
     members' own, `dew.nn.dense.column_product`): the matrix placed and gathered whole as its own product's
@@ -795,18 +795,12 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         plain = (nonempty and not kwargs and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
                  and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
                  and tuple(map(tuple, batch)) == ((), ()))
-        # The bias's epilogue, decided once on the whole product as given (`bias_hook`), before a recipe, a
-        # map or a slice of columns, and taken at once: the product launched with it, its kernel placed as
-        # its layout holds it (`held_whole`), the recipe it is not reported (`declined_recipe`). A bias the
-        # caller rounds once with the product (`widened`), where no epilogue takes it, the caller's fp32
-        # sums', a recipe's and kept columns' among them.
-        hook = (bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None)
-                if plain and columns is None else None)
-        if hook is not None:
-            declined_recipe(*rhs.shape)
-            if path is not None:
-                (rhs,) = held_whole(lhs, (rhs,), (path,))
-            return _epilogued(lhs, rhs, bias, out_dtype, precision, widened)
+        # The bias's epilogue, decided once on the whole product as given, before a recipe, a map or a
+        # slice of columns (`_biased_whole`); a bias the caller rounds once with the product, where no
+        # epilogue takes it, the caller's fp32 sums', a recipe's and kept columns' among them.
+        if plain and columns is None and (out := _biased_whole(lhs, rhs, bias, out_dtype, precision, path,
+                                                               widened)) is not None:
+            return out
         if widened is not None:
             if bias is None:
                 raise ValueError("a product rounded once with its bias is given one")
@@ -837,52 +831,76 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             if launched(rows, rhs, out_dtype, precision):
                 out = gemm(rows, rhs, out_dtype=out_dtype, precision=precision)
                 return added(out.reshape(*lhs.shape[:-1], rhs.shape[1]))
-        elif nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes():
-            # A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): one
-            # grouped GEMM where a launch takes any of its products, as a dense one's (DeepSeek V4's
-            # `o_a_proj`, a `DenseGeneral` over its groups; spec alignment SA20261119pm F36).
-            rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
-            # One member is the dense product it is, probed and run as one: the dense product's cells, not
-            # one group's (head review of 0099a4701 F3), its bank of one handed on as held (row 14192).
-            one = matrices.shape[0] == 1
-            probed = jax.ShapeDtypeStruct(matrices.shape[1:], matrices.dtype) if one else matrices
-            sizes = None if one else jnp.full((matrices.shape[0],), count, jnp.int32)
-            if launched(rows, probed, out_dtype, precision):
-                return added(gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(
-                    shape))
+        elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
+              and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
+            return added(out)
         taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, **kwargs)
         return taken(lhs, (rhs,) if bias is None else (rhs, bias))
 
     return product
 
 
-def _epilogued(lhs, rhs, bias, out_dtype, precision, widened) -> jax.Array:
-    """`lhs @ rhs` and `bias` as one template launch, the bias in its epilogue (`bias_hook`), in the
-    arithmetic the layer's contract states: a bias of the output's dtype after the product's rounding, its
-    derivatives the launch's; a bias the caller rounds once with the product (`widened`, its fp32 sums), its
-    value the launch's and its tangent the widened product's (`dew.nn.dense._widened`: each direction's
-    product in the operands' dtype), so the layer is linearized as one, whichever route computes its value
-    (row 13701)."""
-    def launched_with(lhs, rhs, bias):
-        hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=widened is not None)
-        rows = lhs.reshape(-1, lhs.shape[-1])
-        return gemm(rows, rhs, epilogue=hook, out_dtype=out_dtype, precision=precision).reshape(
-            *lhs.shape[:-1], rhs.shape[1])
-
+def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Array | None:
+    """`lhs @ rhs` and `bias` as one template launch where the launch takes the bias in its epilogue
+    (`bias_hook`): its kernel placed as its layout holds it (`held_whole` at `path`), the recipe it is not
+    reported (`declined_recipe`), in the arithmetic the layer's contract states: a bias of the output's dtype
+    after the product's rounding, its derivatives the launch's; a bias the caller rounds once with the
+    product (`widened`, its fp32 sums), its value the launch's and its tangent the widened product's
+    (`_once_rounded`). None where no launch takes it."""
+    if bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None) is None:
+        return None
+    declined_recipe(*rhs.shape)
+    if path is not None:
+        (rhs,) = held_whole(lhs, (rhs,), (path,))
     if widened is None:
-        return launched_with(lhs, rhs, bias)
+        return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=False)
+    return _once_rounded(out_dtype, precision, widened, lhs, rhs, bias)
 
-    @jax.custom_jvp
-    def rounded_once(lhs, rhs, bias):
-        return launched_with(lhs, rhs, bias)
 
-    @rounded_once.defjvp
-    def _(primals, tangents):
-        def summed(lhs, rhs, bias):
-            return biased(widened(lhs, rhs), bias).astype(out_dtype)
-        return rounded_once(*primals), jax.jvp(summed, primals, tangents)[1]
+def _launched_biased(lhs, rhs, bias, out_dtype, precision, *, rounded_once: bool) -> jax.Array:
+    """`lhs @ rhs` launched with `bias` in its epilogue (`bias_epilogue`), its rows `lhs`'s leading axes."""
+    hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
+    if hook is None:
+        raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
+    out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
+    return out.reshape(*lhs.shape[:-1], rhs.shape[1])
 
-    return rounded_once(lhs, rhs, bias)
+
+def _once_rounded_value(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
+    """`_once_rounded`'s value: the launch's, the fp32 bias added to its accumulator and rounded once."""
+    del widened
+    return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=True)
+
+
+def _once_rounded_tangent(out_dtype, precision, widened, primals, tangents):
+    """`_once_rounded`'s tangent: the caller's widened product's (`widened`, `dew.nn.dense._widened`: each
+    direction's product in the operands' dtype, widened) with the bias's direction added and rounded to the
+    output's dtype, as the layer's XLA route linearizes it (row 13701)."""
+    def summed(lhs, rhs, bias):
+        return biased(widened(lhs, rhs), bias).astype(out_dtype)
+
+    return _once_rounded_value(out_dtype, precision, widened, *primals), jax.jvp(summed, primals, tangents)[1]
+
+
+# A 16-bit layer's fp32 bias rounded once with its product in the template launch's epilogue: its value the
+# launch's, its tangent the widened product's, so the layer is linearized as one whichever route computes it.
+_once_rounded = contracted("test_a_once_rounded_biased_layer_holds_every_order")(
+    declared_tangent(KernelGlue(), _once_rounded_value, _once_rounded_tangent, nondiff_argnums=(0, 1, 2)))
+
+
+def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.Array | None:
+    """A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): one grouped GEMM
+    where a launch takes any of its products, as a dense one's (DeepSeek V4's `o_a_proj`, a `DenseGeneral`
+    over its groups; spec alignment SA20261119pm F36); None where none does. One member is the dense product
+    it is, probed and run as one: the dense product's cells, not one group's (head review of 0099a4701 F3),
+    its bank of one handed on as held (row 14192)."""
+    rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
+    one = matrices.shape[0] == 1
+    probed = jax.ShapeDtypeStruct(matrices.shape[1:], matrices.dtype) if one else matrices
+    sizes = None if one else jnp.full((matrices.shape[0],), count, jnp.int32)
+    if not launched(rows, probed, out_dtype, precision):
+        return None
+    return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
 
 
 def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, **kwargs):
