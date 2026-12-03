@@ -128,6 +128,27 @@ def runs(root: Path) -> list[int]:
 
 
 @KINDS
+def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_every_row_once(ci, tmp_path, site):
+    """`plan --from PLAN --without KEYS` gives a plan made already again without the entries the train CI's
+    fleet takes, by key, looking nothing up: those entries and the narrowed plan hold every entry of the whole
+    once, every check-1 site whole on one side; taking a site's map or judge is refused, as is an unknown key."""
+    site_checkout(tmp_path, site)
+    whole = ci.plan(30.0, {})
+    plain = [entry for entry in whole if not entry.get("after")
+             and entry["name"] not in {name for each in whole for name in each.get("after") or []}]
+    taken = frozenset(entry["key"] for entry in plain[::2])
+    narrowed = ci.narrowed(whole, taken)
+    fleet = [entry for entry in whole if entry["key"] in taken]
+    assert sorted(entry["key"] for entry in fleet + narrowed) == sorted(entry["key"] for entry in whole)
+    assert all(entry in narrowed for entry in whole if entry.get("after"))
+    judge = next(entry for entry in whole if entry.get("after"))
+    with pytest.raises(SystemExit, match="map or judge"):
+        ci.narrowed(whole, frozenset({judge["key"]}))
+    with pytest.raises(SystemExit, match="no entry"):
+        ci.narrowed(whole, frozenset({"nokey"}))
+
+
+@KINDS
 def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them(
         ci, tmp_path, monkeypatch, site):
     """A test marked check1_shards(seeds=4, per_task=8) plans map tasks of at most 8 of the 20 seeds check
