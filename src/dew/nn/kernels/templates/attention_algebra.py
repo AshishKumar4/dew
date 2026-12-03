@@ -2266,8 +2266,12 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
     template's formed tiles, walked along the keys, its exponent the base the template folds (`folds`: 2
     where it folds `log2(e)` into its logits), its tile keys first where the mainloop holds it so; over the
     tile's raw products times `factor` where the mainloop gives them (`Keys.products`, `logits_of`). The
-    declaration reduces the rounded logits, including any ties they form. The exponent's argument can
-    use one fused multiply-add a logit (`rules._contracted`). Its derived forms (`derived_forms`) compute
+    declaration reduces the rounded logits, including any ties they form; nothing differentiates its forms
+    (the template's backward is its own), so its derivation takes their maximum over the raw products and
+    scales it once a row (`rules.UNDIFFERENTIATED`, the same bits: a finite positive factor keeps their
+    order), FA3's arithmetic, where a multiply a logit fed only the maximum (M-NA-95b: 142.9M FMULs
+    against FA3's 72.5M on a GH200's causal d128 forward). The exponent's argument can use one fused
+    multiply-add a logit (`rules._contracted`). Its derived forms (`derived_forms`) compute
     the walk (`plain_step`, `merge`, `finish`), on par with XLA's against float64 (docs/design/algebra.md).
     For the accurate form (`natural`, `Forward.natural`), the derivation evaluates its exponential
     (`natural_exp`) and compensated rescale (`natural_carried`) as written. Over scaled logits it holds
@@ -2292,7 +2296,7 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
         stated = {} if raw is None else {"exponential": fold_exp,
                                          "rescale": lambda m, safe: fold_exp(m - safe, raw)}
     return derive.Reduction(walked, {"logits": tile, "values": ("keys", "width")}, walked="keys",
-                            exponent=2 if base2 else "e", **stated)
+                            exponent=2 if base2 else "e", undifferentiated=True, **stated)
 
 
 @functools.cache
