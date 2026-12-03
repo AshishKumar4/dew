@@ -1172,7 +1172,9 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
             pl.when(buffer == index)(functools.partial(issue, tmem))
         plgpu.tcgen05_commit_arrive(done)
 
-    def taken(self, shape: tuple[int, int], buffer) -> jax.Array:
+    def taken(self, shape: tuple[int, int], buffer, *, pending: int, first) -> jax.Array:
+        # Awaited by its own barrier, whatever is in flight after it (`pending`, `first`).
+        del pending, first
         tmems, done = self._ahead(shape[1], buffer)
         plgpu.barrier_wait(done)
         # Every warp past the wait before the next product ahead commits to it (`_waited`).

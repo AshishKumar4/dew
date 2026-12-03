@@ -212,10 +212,11 @@ class Tcgen05Placed(Tcgen05Rings):
         refs = tuple(turn[name == WEIGHTS] for turn in self._scoped()[LOGITS][role])
         return tuple(Accumulator(ref, tuple(ref.shape), dtype=ref.dtype) for ref in refs)
 
-    def scored(self, declared: mosaic.Product, lhs, index, slots, shape: tuple[int, int]) -> jax.Array:
+    def scored(self, declared: mosaic.Product, lhs, index, slots, shape: tuple[int, int], *, pending: int
+               ) -> jax.Array:
         # The issuer's logits of the step (`issuing`), awaited at its turn and read in tensor memory's own
-        # layout from its turn's accumulator.
-        del lhs, index, shape
+        # layout from its turn's accumulator, its signal exact whatever is in flight (`pending`).
+        del lhs, index, shape, pending
         scored, _, _ = self._signals()
         scored.wait(scored.turn(slots.n))
         return self.read(self._turns(declared.into)[slots.turn], layout=TMEM)
