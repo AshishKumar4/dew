@@ -490,3 +490,20 @@ def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_e
     assert hooked["capped"] != before["capped"]
     model = codes(package / "nn" / "backbones" / "causal_transformer.py")
     assert model["lm"] != hooked["lm"]
+
+
+def test_a_quantized_models_code_is_the_class_it_wraps_and_its_spec():
+    """A model `Quantization.apply` made, an instance of Qwix's subclass of its class (a wrapper's class,
+    `dew.registry.WrapperClass`), runs the class it wraps under its spec: the code a step running it reads
+    is that class's module and the spec's (`dew._code.reached`), none of it unread, so its run keeps its
+    rung record (an int8 training step's recorded plan read none: the Qwix class's code read as nothing it
+    holds states)."""
+    from dew._code import reached
+    from dew.quantization import Quantization
+    from dew.registry import models
+
+    plain = models.build("causal_transformer", vocab_size=32, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=8)
+    modules, unread = reached([Quantization(patterns=(".*_proj",)).apply(plain)])
+    assert not unread, unread
+    assert {type(plain).__module__, "dew.quantization"} <= modules, sorted(modules)

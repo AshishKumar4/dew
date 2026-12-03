@@ -214,10 +214,13 @@ def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable, .
     what it runs. A function its own module (its code, and every module of Dew's that module imports, which
     the names it reads are) with the values its closure's cells and its defaults hold; a bound method its
     receiver and its function; a wrapper what it wraps (a `functools.partial`'s function and arguments, a
-    wrapped function's `__wrapped__`); a builtin its receiver. A callable that holds none of these (an
+    wrapped function's `__wrapped__`, a wrapper's class the class it wraps and its wrapper's spec, as
+    `Quantization.apply` makes one); a builtin its receiver. A callable that holds none of these (an
     instance of a library's class with no function to read) is among the second, its code none of Dew's
     states: what reads a step's code keys none on it (`dew.training.rungs`). A library's module and a user's
     own are no module of Dew's: its release, or its code as an identity states it, states it."""
+    from dew.registry import wrapper_layers
+
     modules: set[str] = set()
     unread: list[Callable] = []
     seen: set[int] = set()
@@ -228,6 +231,12 @@ def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable, .
                 continue
             seen.add(id(part))
             kind = part if isinstance(part, type) else type(part)
+            modules.add(kind.__module__)
+            # A wrapper's class (`dew.registry.WrapperClass`: Qwix's subclass a `Quantization` makes) runs the
+            # class it wraps under its wrapper's spec: each layer's spec a value it holds, the class within
+            # its code.
+            kind, layers = wrapper_layers(kind)
+            pending.extend(layer._dew_wrapper() for layer in layers)
             modules.add(kind.__module__)
             if isinstance(part, type) or not callable(part) or stated_class(kind):
                 continue
