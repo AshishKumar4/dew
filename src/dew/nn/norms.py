@@ -572,6 +572,12 @@ class OutputNorm:
     read_in: str | None = None
     gate_first: bool = False
     rounded: bool = False
+    heads: int = 1
+    """The value heads a norm group spans: one, each head's values normalized alone (Qwen3-Next's, Kimi's,
+    Mamba-2's where its groups are its heads), or several, the group's heads' values together
+    (`MambaRMSNormGated` over `n_groups` groups of `heads` heads each: Nemotron-H 4B's eight groups of twelve
+    80-value heads). An output launch running a program a head takes several's statistics apart from their
+    norm: it emits each head's (`norm_row_hook`) and the norm takes them up after it (`grouped_finished`)."""
 
     @property
     def form(self) -> str:
@@ -640,12 +646,17 @@ class _NormApplied(_NormStatistic):
 def norm_row_hook(norm: OutputNorm, width: int, dtype, gate, weight):
     """`norm` as a launch's row epilogue (`templates.hooks.RowHook`): its statistic and its application to the
     head's `width` values in `dtype`, its gate `[rows, heads, columns]` and weight `[columns]` (every head's)
-    its sides, the statistic reading the gate where it comes first alone."""
+    its sides, the statistic reading the gate where it comes first alone. A norm whose group spans several
+    heads (`OutputNorm.heads`) its statistic alone, emitted, its gate its one side where it comes first: the
+    launch writes each head's totals, which `grouped_finished` takes up."""
     from .kernels.templates.hooks import RowHook, Side
 
-    sides = (Side(gate, ('rows', 'heads', 'columns')), Side(weight, ('columns',)))
-    return RowHook(_NormStatistic(norm), _NormApplied(norm, width, jnp.dtype(dtype).name), sides,
-                   reads=(0,) if norm.gate_first else ())
+    gated = (Side(gate, ('rows', 'heads', 'columns')),)
+    reads = (0,) if norm.gate_first else ()
+    if norm.heads > 1:
+        return RowHook(_NormStatistic(norm), None, gated if norm.gate_first else (), reads=reads)
+    sides = (*gated, Side(weight, ('columns',)))
+    return RowHook(_NormStatistic(norm), _NormApplied(norm, width, jnp.dtype(dtype).name), sides, reads=reads)
 
 
 def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
@@ -663,6 +674,8 @@ def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
     if norm.read_in is not None:
         out = out.astype(norm.read_in)
         out = out if at_least_fp32(out.dtype) == jnp.dtype(work) else out.astype(work)
+    if norm.heads > 1:
+        return _grouped(norm, out, None, z, weight, dtype)
     if not (norm.gate_first or norm.rounded):
         return gated_rms_normalized(out, z, weight, norm.epsilon, dtype, norm.activation, axes=axes)
     # The other forms XLA's alone: the norm's selector refuses its kernel their form (`norm_swiglu.NORM`'s
@@ -675,3 +688,38 @@ def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
     rows = gated_rows(norm, out.astype(wide), z.astype(wide), activate=activate)
     return gated_norm_rows(norm, rows, rms_statistics(rows, norm.epsilon)[1], z.astype(wide), weight, dtype,
                            activate=activate)
+
+
+def grouped_finished(norm: OutputNorm, out, totals, z, weight, dtype, work):
+    """An output `[..., Hv, Dv]` through `norm`, a norm whose group spans several heads (`OutputNorm.heads`),
+    in `dtype`, from each head's squares' `totals` `[..., Hv]` its output launch emitted (`norm_row_hook`):
+    the group's totals summed and their inverse RMS over the group's values, then `gated_norm_rows` in XLA,
+    one pass over the output and its gate (`output_normed`'s arithmetic, the statistics the launch's). Its
+    weight `[Dv]` (every head's) or `[Hv, Dv]`."""
+    if norm.read_in is not None:
+        out = out.astype(norm.read_in)
+        out = out if at_least_fp32(out.dtype) == jnp.dtype(work) else out.astype(work)
+    return _grouped(norm, out, totals, z, weight, dtype)
+
+
+def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
+    """`norm` over each group of `norm.heads` heads of `out` `[..., Hv, Dv]` in XLA (`MambaRMSNormGated`'s
+    groups), its statistics the group's values' (`rms_statistics`) or, given each head's squares' `totals`
+    `[..., Hv]`, theirs summed (`precision.rms_of_total`), then `gated_norm_rows` in `dtype`."""
+    *lead, heads, width = out.shape
+    if heads % norm.heads:
+        raise ValueError(f"a norm over groups of {norm.heads} heads takes a multiple of them, not {heads}")
+    wide = at_least_fp32(out.dtype)
+    activate = GATE_ACTIVATIONS[norm.activation]
+    gate = z.astype(wide)
+    rows = gated_rows(norm, out.astype(wide), gate, activate=activate)
+    groups = heads // norm.heads
+    if totals is None:
+        inverse = rms_statistics(rows.reshape(*lead, groups, norm.heads * width), norm.epsilon)[1]
+    else:
+        total = jnp.sum(totals.astype(wide).reshape(*lead, groups, norm.heads), axis=-1)
+        inverse = rms_of_total(total, norm.heads * width, norm.epsilon)[1]
+    inverse = jnp.repeat(inverse.reshape(*lead, groups), norm.heads, axis=-1)[..., None]
+    weight = jnp.broadcast_to(weight, (heads, width))
+    return gated_norm_rows(norm, rows, inverse, gate, weight, dtype, activate=activate)
+

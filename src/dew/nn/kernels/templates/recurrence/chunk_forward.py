@@ -197,7 +197,9 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
     memory's writes and the scores the keys' (`_solved`; under a decay a key dimension `_paired` and
     `_key_weighted`). Where `normed` (`norms.OutputNorm`) is given, the output leaves through the gated
     RMS norm in the output launch's epilogue (`output.Normed`), its gate `gate` `[B, T, HV, Dv]` and `weight`
-    `[Dv]`, in the operands' dtype."""
+    `[Dv]`, in the operands' dtype; a norm over several heads (`norms.OutputNorm.heads`) leaves the output
+    as computed beside each head's totals `[B, T, HV]` (`o` the pair), which `norms.grouped_finished` takes
+    up."""
     out, final, _ = kept_forward(q, k, v, g, beta, h0, starts=starts, firsts=firsts,
                                  max_segments=max_segments, scale=scale, delta=delta, tiles=tiles, wide=wide,
                                  family=family, interpret=interpret, keeps=False,
@@ -262,8 +264,15 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
 
     if epilogue is not None:
         assert fused is not None or skip is None, "the epilogue follows the skip"
-        return unlaid(o), final, (run.a, (run.w, run.h, run.corrected, run.stored,
-                                          run.prefix if call.per_key else None))
+        if epilogue.emits:
+            # Each head's totals `[HV, R]` laid as its rows are, the output's beside them
+            # (`norms.grouped_finished` takes them up).
+            o, totals = o
+            o = (unlaid(o), run.unlaid(totals.T))
+        else:
+            o = unlaid(o)
+        return o, final, (run.a, (run.w, run.h, run.corrected, run.stored,
+                                  run.prefix if call.per_key else None))
     o = unlaid(o)
     if fused is None and skip is not None:
         o = recurrence.skip_added(o, skip, v, jnp.float32).astype(jnp.float32 if wide else run.dtype)
