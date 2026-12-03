@@ -6,7 +6,6 @@ template's (`template.planned`, `template.backward_holds`)."""
 import dataclasses
 import functools
 import math
-import typing
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
@@ -103,7 +102,7 @@ class Kept(NamedTuple):
     for them: what check 2's witness holds each launch to (tests/recurrence_witness.py). Without the delta
     rule the system's, values' and keys' launches take none (their fields None)."""
 
-    run: object
+    run: _Run
     """The prepared call (`chunk_forward.prepared`): its laid operands, decay prefix, inverse, corrected
     values and stored memories, which the launches read."""
     local: jax.Array | None
@@ -155,7 +154,7 @@ def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
     # A decay a key dimension's backward (`key_backward.KeyKept`) takes no compensated value products.
     if not isinstance(kept_, Kept):
         return out
-    run = typing.cast(_Run, kept_.run)
+    run = kept_.run
     if not _compensates(run.call):
         return out
     batch, returned = q.shape[0], jnp.dtype(narrowest or jnp.float32)
