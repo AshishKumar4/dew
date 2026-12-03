@@ -89,9 +89,15 @@ class GatedCase:
         return jnp.dtype(self.rows.dtype)
 
     @property
-    def cell(self) -> tuple[str, jnp.dtype | tuple[jnp.dtype, str]]:
-        """The registry is empty until the measured route, geometry, and rung are known."""
-        return device_generation(), (self.dtype, 'grouped') if self.grouped else self.dtype
+    def cell(self) -> tuple[str, tuple | None]:
+        """The whole-MLP comparison: per-device geometry, exact SKU, compute mode and installed rung."""
+        target = device_generation()
+        if (self.grouped or not self.unclamped_swiglu or self.kernels is None
+                or self.precision is not None or jax.config.jax_default_matmul_precision is not None):
+            return target, None
+        gate, down = self.kernels
+        return target, (gpu_target().device_kind, self.dtype, self.rows.shape, gate.shape, down.shape,
+                        RECOMPUTED.get(), RETAINED.get())
 
     def launched(self) -> bool:
         """Check the paired gate/up and down launches themselves, not the two plain products.
@@ -333,9 +339,12 @@ WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 """One wide interleaved gate+up product with a narrowed split-epilogue and plain down (`wide_products`)."""
 
-FUSED_CELLS: dict[tuple[str | None, jnp.dtype | tuple[jnp.dtype, str]], tuple[Kernel[GatedCase], str]] = {}
-"""No qualified full MLP cell yet. Admission needs its own exact route, geometry, retention and native
-receipt; the old paired form loses in training (M-NG-23), and the Ampere wide candidate is unmeasured."""
+FUSED_CELLS: dict[tuple[str, tuple | None], tuple[Kernel[GatedCase], str]] = {
+    ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
+              (), (Residual.GATED_PRODUCT,))): (FUSED, "M-AL-15"),
+}
+"""Whole-MLP receipts only. The retained GH200 producer met parity or better in forward and full training;
+M-AL-12's original wide form lost in training on the A100. Grouped calls have neither measurement."""
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)),
                               lambda case: 'apart', declared=FUSED_CELLS)

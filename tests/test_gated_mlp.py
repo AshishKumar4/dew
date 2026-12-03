@@ -623,6 +623,32 @@ def test_grouped_gated_experts_hands_off_default_a100_cutlass_down():
             assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, scatter=table)
 
 
+def test_retained_4b_gh200_selects_paired_only_for_the_measured_geometry_and_rung():
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import Residual, recomputing
+    from tools.timing_cases import DENSE, TOKENS
+
+    hidden, depth = DENSE["qwen3.5-4b down"]
+    shape = jax.ShapeDtypeStruct
+    weights = {"params": {f"{n}_proj": {"kernel": shape(s, jnp.bfloat16)} for n, s in
+                          (("gate", (depth, hidden)), ("up", (depth, hidden)), ("down", (hidden, depth)))}}
+
+    def route(*, device="NVIDIA GH200 480GB", tokens=TOKENS, keep=True, limit=None, precision=None):
+        layer = GatedMLP(hidden_features=hidden, out_features=depth, dtype=jnp.bfloat16, swiglu_limit=limit)
+        with (jax.default_matmul_precision(precision), generation.assumed(generation.gpu_target(device)),
+              generation.routes() as routes,
+              recomputing((), retained=(Residual.GATED_PRODUCT,) if keep else ())):
+            jax.eval_shape(layer.apply, weights, shape((tokens, depth), jnp.bfloat16))
+        return [entry.kernel for entry in routes if entry.choice == "gated_mlp"]
+
+    assert route() == ["fused"]
+    assert route(tokens=TOKENS // 2) == ["apart"]
+    assert route(keep=False) == ["apart"]
+    assert route(device="NVIDIA H100 80GB HBM3") == ["apart"]
+    assert route(limit=7.0) == ["apart"]
+    assert route(precision="highest") == ["apart"]
+
+
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "sm100"))
 def test_wide_gated_mlp_selector_handoffs_and_remat_recompute(generation_name):
     """`GATED_MLP` selects `'wide'` when named via `dew.kernels.use(Kernels(gated_mlp='wide'))`, hands off
