@@ -90,5 +90,6 @@ def test_a_pinned_schedule_leaves_its_natural_rewalk_its_own(width, block_k):
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
         walks = [op.completed(ba, attention_mosaic.Tiles(64, block_k, 3, 2, family=WGMMA, ahead=ahead))
                  for ahead in (None, True, False)]
-    rewalks = {(walk.relaunch_k, walk.relaunch_consumers, walk.relaunch_columns) for walk in walks}
-    assert len(rewalks) == 1 and walks[0].relaunch_k is not None, walks
+    tiles = [walk for walk in walks if isinstance(walk, attention_mosaic.Tiles)]
+    rewalks = {(walk.relaunch_k, walk.relaunch_consumers, walk.relaunch_columns) for walk in tiles}
+    assert len(tiles) == 3 and len(rewalks) == 1 and tiles[0].relaunch_k is not None, walks
