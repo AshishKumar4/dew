@@ -821,6 +821,48 @@ def test_a_map_tasks_bundle_restores_its_certification_store_merged_and_writes_n
     assert (third / f"jit_a-1{remote_cache.SUFFIX}").is_file() and not (third / relative).exists()
 
 
+def test_a_map_task_that_certifies_into_a_restored_store_compiling_nothing_sends_its_bundle_again(
+        cache_worker, tmp_path, monkeypatch):
+    """A check-1 map task that restores its file's bundle, loads its programs and certifies a verdict into the
+    store it restored, compiling no program, sends the bundle again: a store's entry keeps its name as it
+    gains verdicts, so the bundle's chunks compare it by what it holds (`RemoteCache._identity`), and the next
+    cold task reads both verdicts (row 15209: compared by name, the bundle stayed as fetched, and every cold
+    task certified the second verdict again)."""
+    import json
+
+    from check1_wire import DRAWS
+
+    monkeypatch.setenv(DRAWS, "0:1")
+    url, _, _ = cache_worker
+    relative = Path("autotune/jaxlib-x/kernels/jax-y/certified_sm90.json")
+
+    def certified(directory: Path, key: str) -> None:
+        path = directory / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        held = json.loads(path.read_text())["data"] if path.is_file() else []
+        path.write_text(json.dumps({"target": "sm90", "data": [*held, {"certified": key, "verdict": {}}]}))
+
+    def task(name: str) -> tuple[Path, remote_cache.RemoteCache]:
+        directory = tmp_path / name
+        directory.mkdir()
+        cache = remote_cache.RemoteCache(directory, url, "token", "jax/cpu")
+        cache.opened("tests/test_a.py")
+        return directory, cache
+
+    first, cache = task("first")
+    compiled(first, "jit_a-1")
+    certified(first, "verdict-a")
+    cache.drain()
+    second, cache = task("second")
+    loaded(second, "jit_a-1")
+    certified(second, "verdict-b")
+    cache.drain()
+    third, _ = task("third")
+    assert (third / f"jit_a-1{remote_cache.SUFFIX}").is_file()
+    assert {entry["certified"] for entry in json.loads((third / relative).read_text())["data"]} == {
+        "verdict-a", "verdict-b"}
+
+
 def past_the_bound(cache_worker, tmp_path: Path, monkeypatch, file: str) -> remote_cache.RemoteCache:
     """A cache in `tmp_path`/first, under a bound of 1000 bytes, whose `file`'s tests compiled two programs of
     600 bytes, together past it: its bundle holds them in two chunks once the cache closes the file."""
