@@ -30,7 +30,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Sequence
-from typing import Literal, NamedTuple, overload
+from typing import Literal, NamedTuple, Protocol, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -1193,16 +1193,29 @@ def prologue_kinds(side: str) -> tuple[Kind, ...]:
     return (Kind.HEAD, Kind.QUERY if side == "query" else Kind.KEY, Kind.WIDTH, Kind.OUTPUT)
 
 
+@runtime_checkable
+class WholePrologue(Protocol):
+    """A query or key prologue (`Hooks.query`, `key`) stating its arithmetic twice: on a row tile `[rows, D]`
+    with its rows' positions and its parameters' tiles, as a kernel's consumers take it where they load the
+    operand (`__call__`), and over the whole operand `[B, T, H, D]` with its parameters as given, as its
+    model's eager program computes it (`whole`), which a call taking its prologues before it runs
+    (`prologued`)."""
+
+    def __call__(self, tile: jax.Array, positions: jax.Array, *params: jax.Array) -> jax.Array: ...
+
+    def whole(self, operand: jax.Array, *params: jax.Array) -> jax.Array: ...
+
+
 def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]) -> jax.Array:
     """`operand` `[B, T, H, D]` under its prologue `mod` (`Hooks.query`'s or `key`'s): each batch row's
     and head's tile `[T, D]` at its rows' indices, each reading its own parameters (`_prologue_param`);
     `operand` itself where `mod` is None. A prologue that states its arithmetic over the whole operand
-    (`mod.whole`, a model's eager program: its norm module's call, `rope.rotation_prologue`) runs that, so
+    (`WholePrologue`, a model's eager program: its norm module's call, `rope.rotation_prologue`) runs that, so
     a call taking its prologues before it runs its model's own program."""
     if mod is None:
         return operand
-    if (whole := getattr(mod, "whole", None)) is not None:
-        return whole(operand, *(param.value for param in params))
+    if isinstance(mod, WholePrologue):
+        return mod.whole(operand, *(param.value for param in params))
     batch, tokens, heads, _ = operand.shape
     positions = jnp.arange(tokens)[:, None]
 

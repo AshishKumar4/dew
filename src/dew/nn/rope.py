@@ -17,8 +17,8 @@ transformers' float32 `pow`.
 
 import dataclasses
 import math
-from collections.abc import Callable, Mapping, Sequence
-from typing import Literal
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
@@ -28,6 +28,9 @@ from jax.typing import DTypeLike
 from dew.registry import from_record
 
 from .precision import at_least_fp32
+
+if TYPE_CHECKING:
+    from .norms import RowNorm
 
 
 def sinusoid_frequencies(count: int, divisor: float, *, dtype: DTypeLike, exponential: bool = False,
@@ -391,7 +394,7 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
 
 
 def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *,
-                      norm: Callable | None = None, weight: jax.Array | None = None,
+                      norm: "RowNorm | None" = None, weight: jax.Array | None = None,
                       span: Literal['leading', 'trailing'] = 'leading', scale: float | None = None,
                       after: float | None = None):
     """An attention call's query or key prologue (`dew.nn.attention.scaled_dot_product_attention`'s
@@ -428,7 +431,7 @@ class _RotatedRows:
     `[B, T, H, D]` as the model's eager program computes it (its norm module's own call, `RowNorm.whole`, and
     `rotate` over the heads), which a call taking its prologues before it runs."""
 
-    norm: Callable | None
+    norm: "RowNorm | None"
     weighted: bool
     count: int
     span: Literal['leading', 'trailing']
