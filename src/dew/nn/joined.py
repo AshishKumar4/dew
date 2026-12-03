@@ -198,14 +198,16 @@ def join_case(projections: Sequence[nn.Module]) -> JoinCase:
 
 
 def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
-    """Whether `projections` agree in bias, dtype, precision, promotion and product, in their stored
-    parameters' dtypes (`_stored_dtypes`), and in width where `widths`: what one GEMM's columns share, each
-    column's rounding its own projection's (a 16-bit layer's fp32-stored bias rounds once with its product,
-    a bfloat16-stored one after it, `dense._rounds_once`)."""
-    return len({(projection.features if widths else None, projection.use_bias, projection.dtype,
-                 projection.precision, projection.promote_dtype, projection.dot_general,
-                 _stored_dtypes(projection))
-                for projection in projections}) == 1
+    """Whether `projections` agree in bias, dtype, precision, promotion and product, in width where
+    `widths`, and, of those that hold their parameters, in their stored dtypes (`_stored_dtypes`): what one
+    GEMM's columns share, each column's rounding its own projection's (a 16-bit layer's fp32-stored bias
+    rounds once with its product, a bfloat16-stored one after it, `dense._rounds_once`)."""
+    stored = {_stored_dtypes(projection) for projection in projections
+              if projection.has_variable('params', 'kernel')}
+    return len(stored) <= 1 and len({(projection.features if widths else None, projection.use_bias,
+                                      projection.dtype, projection.precision, projection.promote_dtype,
+                                      projection.dot_general)
+                                     for projection in projections}) == 1
 
 
 def _stored_dtypes(projection: nn.Module) -> tuple:
