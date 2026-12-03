@@ -1307,8 +1307,11 @@ def test_the_route_takes_score_hooks_the_initial_state_and_an_output_hook():
         query, key, value, _, cotangent = drawing(QUERIES, KEYS, jnp.float32, sinks=False)(seed)
         return query, key, value, cotangent
 
+    def truth(query, key, value):
+        return template.reference(query, key, value, spans, template.Hooks(output=Hook(jnp.tanh)))
+
     assert_as_exact(jax.jit(with_gradients(hooked)), jax.jit(with_gradients(after)), draw,
-                    "the route's output hook", seeds=FEWEST_SEEDS)
+                    "the route's output hook", seeds=FEWEST_SEEDS, truth_fn=with_gradients(truth))
 
 
 @pytest.mark.parametrize("generation_name", ["sm86", "sm120"])
