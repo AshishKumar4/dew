@@ -50,15 +50,6 @@ def _table(*entries: str) -> str:
     return "{" + ",".join(entries) + "}"
 
 
-"""Each one change to a valid two-tensor file: a hole between tensors, two
-tensors on the same bytes, a missing byte, bytes after the tensors, a shape
-its bytes do not hold, an unknown dtype tag, a tensor named twice with another
-dtype first, null metadata, a field TensorInfo does not know, a TensorInfo
-field named twice, metadata named twice, a metadata key named twice, the
-header in UTF-16, a tensor that is no object, a shape that is an object, a
-tensor stated as a sequence, and metadata holding an unpaired surrogate."""
-
-
 def assert_parameter_storage(reference, actual, is_parameter):
     """The public storage contract on full variable paths, not implementation calls."""
     assert jax.tree.structure(reference) == jax.tree.structure(actual)
@@ -106,24 +97,3 @@ def test_public_parameter_storage_is_independent_of_compute_and_roundtrips(tmp_p
                                  jax.tree.leaves(widened.variables), strict=True):
             assert np.asarray(after).dtype == np.float32
             np.testing.assert_array_equal(np.asarray(after), np.asarray(before, np.float32))
-
-
-# ---------------------------------------------------------------------------------
-# Hub pull
-# ---------------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------------
-# A trained run out to the published layout
-# ---------------------------------------------------------------------------------
-
-
-"""A run's export's declared draws of ids against transformers' fp32 read of it (check 1), sized by
-`seeds_for` paired with the run's logits on the CPU."""
-
-
-"""The trained run's export's declared draws of ids against transformers' read of it (check 1), sized by
-`seeds_for` paired with the run's packed logits on the CPU: one draw's ratio could flake, which the
-pooled seeds resolve."""
-
-

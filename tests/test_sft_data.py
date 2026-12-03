@@ -119,5 +119,3 @@ def test_a_packed_sft_batch_keeps_ids_roles_and_documents_aligned(tmp_path, toke
     np.testing.assert_array_equal(batch[ROLES_KEY][1], np.concatenate([c_roles, np.zeros(24)]))
     np.testing.assert_array_equal(batch["text_coordinates"].segments[1], [1] * 72 + [0] * 24)
     np.testing.assert_array_equal(batch["text_coordinates"].positions[1], list(range(72)) + [0] * 24)
-
-

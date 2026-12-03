@@ -979,5 +979,3 @@ def test_the_recurrence_step_witness_refuses_rounded_cumulative_sums_and_an_off_
     (`rw.assert_step_faults_refused`): decays from a difference of fp32 cumulative sums (row 2066's defect)
     and each chunk's boundary a token early."""
     rw.assert_step_faults_refused(rw.interpreted_lane())
-
-

@@ -36,5 +36,3 @@ def held_rows():
 
 def held_tokens():
     return iter([{"text": np.array([1, 2, 3, 4, index % 4 + 1], np.int32)} for index in range(17)])
-
-

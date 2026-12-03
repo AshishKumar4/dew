@@ -13,9 +13,6 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
-"""A stall at collection, by where its thread waits, and the function it waits in."""
-
-
 def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
     """A stalled pytest's record tells a process still computing from a stalled one (`stalls.activity`): its
     main thread waiting on another's result, as pytest waits on an XLA computation's buffer, sleeps in the
@@ -44,13 +41,3 @@ def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
     waiting, spinning = threads[process.pid], threads[computing]
     assert (waiting.state, waiting.waits != "0") == ("S", True), waiting
     assert spinning.cpu >= 10 * max(waiting.cpu, 0.01), (spinning, waiting)
-
-
-"""A test that aborts, having written a native library's fatal line and where the dynamic loader holds abort
-(the file, its load base, abort's address: dladdr's) to its stderr."""
-
-
-"""A process two of whose threads fault: the second once the first's handler has marked it seen
-(`natives.SHIM`)."""
-
-

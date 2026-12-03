@@ -232,5 +232,3 @@ def test_a_mapping_of_class_records_reads_from_one_flag_and_round_trips_its_reco
                                 "delay": Exponential(init_value=10.0, end_value=1.0, every=4)}
     assert _Schedules.from_dict(json.loads(json.dumps(config.to_dict()))) == config
     assert parse(_Schedules, []).schedules == {}
-
-

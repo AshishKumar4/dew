@@ -103,5 +103,3 @@ def test_a_float32_pairs_walk_over_float64_tokens_carries_it_wide():
         cotangents = jnp.ones_like(leaving), jnp.ones_like(outputs)
         d_entering, _ = forms.backward(chunk, (None, entering), *cotangents)
     assert (outputs.dtype, leaving.dtype, d_entering.dtype) == (jnp.float64, jnp.float64, jnp.float32)
-
-

@@ -177,5 +177,3 @@ def test_a_guided_prediction_holds_every_order(edge):
 
     assert_drawn_contract(guidance.guide, inputs, EDGES[edge], f"a guided prediction {edge}", truth_fn=affine,
                           plain_fn=affine)
-
-

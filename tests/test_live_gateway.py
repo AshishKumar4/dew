@@ -179,5 +179,3 @@ def test_a_kernel_deleted_while_it_restarts_or_after_its_relaunch_failed_leaves_
             time.sleep(1)
         assert deleted(port, identifier) == 204
         assert kernel(port, identifier) is None and not connection.exists()
-
-

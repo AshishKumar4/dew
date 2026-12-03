@@ -66,8 +66,6 @@ BLOCKED = {"attention": {"full_attention": "block_bidirectional"}}
 CALLS = ((0, 4), (4, 8), (8, 9), (9, 10), (10, 11), (11, 12))
 """A cached rollout's calls over twelve tokens: a prefill of four, a cached call of four, then single
 steps."""
-"""Blocks and images inside each call, as a cached rollout reads them: a block a call splits sees, in its
-earlier call, none of its later tokens, which that call does not hold."""
 CACHED_SEEDS = 16
 """Check 1's declared seeds for the cached rollout, sized by `seeds_for`."""
 
@@ -88,18 +86,10 @@ def rollout(decoder, calls, **groups):
     return jax.jit(run)
 
 
-"""Calls over a row, its blocks, which run past the window of two from earlier calls into the last, and
-where the last call begins."""
-
-
 WHOLE = np.asarray([[0, 0, 0, 1, 1, 1, 1, -1], [2, 2, 2, 2, 3, 3, 3, 3]], np.int32)
 """`SEGMENTS`' documents each one whole block, its padding in none."""
 PADDED = np.asarray([[1, 1, 1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1, 0]], bool)
 """Right-padded rows, each one document."""
-"""Calls whose blocks are each a document's whole real tokens, each its kinds, fields and whether the decoder
-is causal: packed documents, read under a window of two the blocks pass, rows of one document each,
-right-padded, named by no segment ids, and a non-causal decoder's layer keeping its window both ways, which
-reads no blocks, whole or not."""
 
 
 def test_whole_blocks_route_as_the_non_causal_call_by_documents():

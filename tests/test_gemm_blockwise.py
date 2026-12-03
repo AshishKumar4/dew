@@ -431,5 +431,3 @@ def _same_codes(converted, rounded):
 def _swiglu(gate, up):
     """A gated MLP's SwiGLU of its rounded gate and up, in fp32."""
     return jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)
-
-

@@ -246,5 +246,3 @@ def test_a_json_record_rebuilds_a_policy_run_that_balances_its_routers(kind):
     rebuilt = from_record(ObjectiveConfig, json.loads(json.dumps(to_record(config, ObjectiveConfig))))
     assert rebuilt == config
     _balances(kind, rebuilt, balance)
-
-

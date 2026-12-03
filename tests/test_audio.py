@@ -57,12 +57,6 @@ def audio_on_host(kind):
 def audio(request):
     return _audio(request.param)
 
-"""Gemma 4's bf16 audio tower's declared check-1 seeds, sized by `seeds_for` paired."""
-
-
-"""The quick_gelu tower's blocks' declared draws against transformers' blocks (check 1), sized by
-`seeds_for` paired with Dew's blocks on the CPU."""
-
 
 AUDIO_JIT_SEEDS = 8
 """Check 1's declared seeds for the in-jit length-derived audio mask encoder on CPU and GPU."""
@@ -134,5 +128,3 @@ def encoder_compiles_on_gpu_with_the_mask_built_in_the_same_jit(audio):
     assert_as_exact(ours, narrow_fn, draw, f"{kind} in-jit audio mask encoder", seeds=AUDIO_JIT_SEEDS,
                     truth_fn=wide_fn)
     np.testing.assert_array_equal(mask, data["valid"])
-
-

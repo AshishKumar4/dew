@@ -41,5 +41,3 @@ def test_parent_death_kills_the_worker(tmp_path):
         "    print(json.loads(session.reset().detail)[0], flush=True)\n"
         "    time.sleep(3600)\n")
     assert killing_its_parent_ends(script) == []
-
-

@@ -88,10 +88,6 @@ MERGED_DRAWS = {"drawn": _batch, "a zero mass": lambda seed: _zero_massed(_batch
 state of no total (the attention merge's zero-mass draw: an operand held is never moved by a zero, whose term
 would be a zero mass's factor past the format, row 7124)."""
 
-"""The merged state's lighter sites, each its form and its parts' (`_state`, `_apart`): a cell a site, its
-draws in it, so each compiles its own programs once; heavier derivative sites live in
-`tests/test_algebra_merged_state_derivatives.py`."""
-
 
 def _assert_site_on_par(sites, way: str, site: str) -> None:
     """Hold `sites[site]`'s merged-state form on par with its separate parts over `MERGED_DRAWS`."""
@@ -99,5 +95,3 @@ def _assert_site_on_par(sites, way: str, site: str) -> None:
     for name, draw in MERGED_DRAWS.items():
         _on_par(state, apart, way, _with_directions(draw),
                 f"a merged state against its output and its total, {site}, {name}")
-
-

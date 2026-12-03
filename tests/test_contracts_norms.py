@@ -429,4 +429,3 @@ def test_a_module_reading_its_parameters_formed_together_holds_every_order(edge)
         return read(x, *parameters)
 
     assert_contract(tied, primals, direction, cotangent, f"parameters formed together {edge}", plain_fn=plain)
-

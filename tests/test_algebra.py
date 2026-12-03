@@ -91,16 +91,3 @@ def filled(*given):
     """Float32 operands, each a shape and its fill or its rows."""
     return tuple(jnp.full(shape, value, jnp.float32) if np.ndim(value) == 0
                  else jnp.broadcast_to(jnp.asarray(value, jnp.float32), shape) for shape, value in given)
-
-
-"""Programs a reordering rule rewrites whose rewritten intermediate would pass float32's largest where the
-program's never does, each with its operands (a, x, y)."""
-
-
-"""A fresh process lowering a rewritten program whose windows the engine saturates, extracts and splices:
-two sums of a shared bounded factor, and two scaled contractions of one right operand."""
-
-
-"""Complex values whose parts a rewrite that is no identity changes: negative zeros and infinities."""
-
-

@@ -181,5 +181,3 @@ def ragged_batch():
     data = decision_rows(examples, len(examples), examples, objective=objective.data())
     (slotted,) = list(data.val(DataPartition()))
     return objective, {name: value for name, value in slotted.items() if name != VALID_ROWS}
-
-

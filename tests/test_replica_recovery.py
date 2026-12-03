@@ -22,4 +22,3 @@ def test_a_save_whose_shards_have_no_copy_off_the_lost_process_is_not_covered():
     unreplicated = dataclasses.replace(GRID, split={**GRID.split, "['params']['x']": ("data", "fsdp")})
     assert not _covered((unreplicated,), frozenset({0}), PROCESS)
     assert not _covered(None, frozenset({0}), PROCESS)
-

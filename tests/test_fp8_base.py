@@ -163,8 +163,6 @@ def calls(model, variables, inputs):
 
 SCANNED_SEEDS = 8
 """The scanned stack's declared draws, sized by `seeds_for` (on armada)."""
-"""The frozen product's declared draws (check 1, `assert_as_exact`), sized by `seeds_for`: the fewest for
-which the float32 reference compared with itself resolves the factor."""
 
 
 def exactly(codes, scales) -> np.ndarray:

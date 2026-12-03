@@ -255,5 +255,3 @@ def test_a_tpus_truth_is_float64s_past_float32s_range():
     seeds)."""
     assert_as_exact(jax.jit(hypotenuse), jax.jit(hypotenuse), far, "a hypotenuse past float32's squares",
                     seeds=FEWEST_SEEDS, truth_fn=squared_out)
-
-

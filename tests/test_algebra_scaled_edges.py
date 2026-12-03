@@ -26,11 +26,6 @@ LEAST = float(np.finfo(np.float32).tiny)
 
 """Each operand's degenerate values."""
 
-"""Each tangent an operand moves by."""
-
-
-"""Each binary operation of the construct, floats in and out, and its truth in float64."""
-
 
 def _orders(fn, direction):
     """`fn`'s value, its derivative along `direction`, and its second along it twice, one function."""
@@ -42,15 +37,6 @@ def _orders(fn, direction):
         return value, first, second
 
     return orders
-
-
-"""Each binary operation of the law, a ratio of one state."""
-
-
-"""Each merge's degenerate states and units: the inexact scale's every term a product by inexact factors
-and an inexact constant (its units' scale) feeding a compensated sum under a jit."""
-
-"""The operand a merge moves along."""
 
 
 def test_a_finished_rows_gradient_past_the_format_sums_its_quotients_before_they_land():
@@ -99,5 +85,3 @@ CANCELLING = {
     "a pair at 2^126": 2.0 ** 126 * (1 + 2.0 ** -23),
 }
 """Each pair of outputs that cancel exactly beside three least normals (the cancelling states' cells)."""
-
-

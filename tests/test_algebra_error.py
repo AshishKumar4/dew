@@ -125,5 +125,3 @@ def ranged(seed):
     small = (rng.uniform(1.0, 2.0, SHAPE) * 1e-20).astype(np.float32)
     large = (rng.uniform(1.0, 2.0, SHAPE) * 1e20).astype(np.float32)
     return jnp.asarray(small), jnp.asarray(large), jnp.asarray(small)
-
-

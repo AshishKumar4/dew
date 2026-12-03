@@ -244,12 +244,6 @@ VARIABLES = {"given": (TOKENS, VALUES), "other": (TOKENS, KEYS), "left": (TOKENS
 """Each chunk identity's variable's shape: a solve's given values and the left operand of a product with
 the entering state, a pair's parts; a solve's `lower` strictly lower."""
 
-"""Each form the identities take: tokens correcting the state or not, a decay a scalar's or each key's, a
-readout along the keys or the values, a decay along the values too (two-sided GLA's), which no form takes
-beside corrections or a readout along the values, corrections reading the state a token enters (`before`),
-and those along a vector of their own (`erased`, RWKV7's), which no form takes beside a readout along the
-values."""
-
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_the_templates_doubling_is_the_systems_inverse(size):
@@ -523,5 +517,3 @@ def _agree(chunked, alone) -> bool:
         return all(_agree(a, b) for a, b in zip(chunked, alone, strict=True))
     difference = _diagonal(sympy.expand(chunked - alone))
     return sympy.simplify(sympy.expand(difference)) == sympy.ZeroMatrix(*difference.shape)
-
-

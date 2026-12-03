@@ -148,5 +148,3 @@ class Tabled(Objective):
         error = jnp.square(batch["x"] @ variables["params"]["w"] - batch["y"][:, 0])
         return (Ratio(jnp.sum(error), jnp.asarray(error.size, jnp.float32)),
                 Aux(metrics={}, variables={"count": {"n": variables["count"]["n"] + 1}}))
-
-
