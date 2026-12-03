@@ -286,3 +286,44 @@ def test_a_mosaic_pin_cannot_bypass_the_side_order_of_its_call(hook):
         # The two calls each have one side. Walk it once, on first use, not at each candidate or
         # again at the pin. Count real comparisons without replacing a planner or admission method.
         assert sum(s.callcount for s in search.getstats() if s.code == in_launch_order.__code__) == 2
+
+
+def _bias_added(acc, bias):
+    return acc + bias.astype(acc.dtype)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_a_bias_epilogues_gradient_sums_as_the_layers_bias_rule(dtype):
+    """A `[1, width]` side broadcast along the rows (a Dense layer's bias riding the product's epilogue) has
+    its gradient summed over the rows as `precision.biased` sums a layer's (fp32 or wider, rounded once to
+    the bias's dtype): equal to the bias rule's, on the route the call selects."""
+    from dew.nn import precision
+
+    rng = np.random.default_rng(29)
+    x = jnp.asarray(rng.normal(size=(ROWS, DEPTH)), dtype)
+    w = jnp.asarray(rng.normal(size=(DEPTH, WIDTH)) / np.sqrt(DEPTH), dtype)
+    bias = jnp.asarray(rng.normal(size=(1, WIDTH)), dtype)
+    dy = jnp.asarray(rng.normal(size=(ROWS, WIDTH)), dtype)
+
+    def hooked(bias):
+        return gemm.gemm(x, w, epilogue=Hook(_bias_added, (Side(bias, (None, 'columns')),)), out_dtype=dtype)
+
+    def ruled(bias):
+        return precision.biased(gemm.gemm(x, w, out_dtype=dtype), bias[0])
+
+    (got,) = jax.vjp(hooked, bias)[1](dy)
+    (want,) = jax.vjp(ruled, bias)[1](dy)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(want, np.float64))
+
+
+@pytest.mark.parametrize(("kernel", "taken"), [("cutlass", False), ("xla", False), ("mosaic", True)])
+def test_a_hooked_forward_is_taken_only_where_a_launch_takes_its_epilogue(kernel, taken):
+    """`gemm.takes_epilogue` answers, without raising or reporting, whether a launch takes a bias epilogue's
+    forward: CUTLASS named on an A100 refuses the epilogue and XLA's program takes no launch (False), the
+    template's launch named takes it (True)."""
+    rows = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    epilogue = Hook(_bias_added, (Side(jnp.zeros((1, 512), jnp.bfloat16), (None, 'columns')),))
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
+        assert gemm.takes_epilogue(rows, matrix, epilogue, out_dtype=jnp.bfloat16) is taken
+    assert not found
