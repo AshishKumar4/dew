@@ -98,7 +98,34 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             epilogue_dtypes=hooks.epilogue_dtypes or (() if hooks.epilogue is None else (
                 'float32', *named(*ba.arguments.get('epilogue_operands', ())))),
             accumulators=1 if ba.arguments.get('paired') is None else 2)
+        if self.name in ('mosaic', 'triton') and (stated.prologue is not None or stated.epilogue is not None):
+            from .templates.gemm.locality import bound
+            stated = bound(stated, ba.arguments, epilogue=self.binds_epilogue(ba))
+            return type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
         return ba if stated == hooks else type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
+
+    HANDED_EPILOGUE: ClassVar[bool] = False
+    """Whether a grouped call's epilogue is bound only once its route is chosen, handed the whole output
+    where no fragment computes it (`grouped_matmul._output_launch`), not at binding."""
+
+    def binds_epilogue(self, ba) -> bool:
+        """Whether binding `ba` binds its epilogue to its fragment (`locality.bound`): a dense call's, and a
+        grouped call's whose launch hands none off (`HANDED_EPILOGUE`)."""
+        return bool(ba.arguments.get('dense')) or not self.HANDED_EPILOGUE
+
+    def dense_hook_geometry(self, ba, config, target) -> bool:
+        """Whether `config`'s fragment spans every axis the call's hooks need whole: every one, for a
+        launch whose fragments run no hook program (CUTLASS's contract refuses one apart)."""
+        del ba, config, target
+        return True
+
+    def tiled_hooks(self, ba) -> bool:
+        """Whether every hook the launch binds runs as a fragment of its whole program (`locality`)."""
+        hooks = ba.arguments['hooks']
+        if hooks.prologue is None and hooks.epilogue is None:
+            return True
+        from .templates.gemm.locality import admitted
+        return admitted(hooks, epilogue=self.binds_epilogue(ba))
 
     ROWS: ClassVar[tuple[str, ...]]
     """The operands whose rows the launch's groups split: a product's `tokens`, a kernel gradient's
@@ -144,6 +171,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
         from .templates.gemm import quantized
         from .templates.gemm.hooks import column_local
+        from .templates.gemm.locality import dense_hook_shape
 
         traced = math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
             value.out_forms, value.out_dtypes or ()) if form is not None and form.narrowed))
@@ -153,8 +181,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             if hook is None:
                 return None
             tile, *sides = dtypes
-            return tuning.program(hook, *(jax.ShapeDtypeStruct((extent, extent), tile),) * tiles,
-                                  *(jax.ShapeDtypeStruct((extent,) * len(axes), dtype)
+            rows, columns = dense_hook_shape(hook, (extent, extent))
+            sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}
+            return tuning.program(hook, *(jax.ShapeDtypeStruct((rows, columns), tile),) * tiles,
+                                  *(jax.ShapeDtypeStruct(tuple(sizes[a] for a in axes), dtype)
                                     for axes, dtype in zip(axes_of, sides, strict=True)))
 
         # A column-local epilogue (`hooks.ColumnLocal`) is read out a chunk at a time, another kernel than
