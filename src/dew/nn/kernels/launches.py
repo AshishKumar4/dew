@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
-from jax._src import core as jax_core
+from jax._src import config as jax_config, core as jax_core
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
@@ -175,10 +175,15 @@ def tracing_body(interpret):
     `interpret` is given: a launch's own (`_traced`), or a probe of what one traces on its tiles (a hook's
     primitives, `templates.gemm.hooks`). A body a GPU or TPU kernel lowers from traces its integers in 32
     bits whatever `jax_enable_x64` holds, as Mosaic's lowering reads them (a barrier's phase, a loop's
-    index; row 10121: x64's 64-bit integers failed a GH200's launch); the interpreter runs either."""
+    index; row 10121: x64's 64-bit integers failed a GH200's launch); the interpreter runs either. A body is
+    staged whatever compile-time evaluation encloses its launch (`jax.ensure_compile_time_eval`, a host's
+    evaluation, `programs.on_host`, which a model's load reaches): its primitives of no inputs (a grid's
+    `program_id`) have no eager rule, and folded eagerly they raised (row 15220: GLiDE-9B's load on a
+    GH200, certifying its RMSNorm)."""
     token = _INTERPRETING.set(bool(interpret))
     try:
-        with contextlib.nullcontext() if interpret else jax.enable_x64(new_val=False):
+        with (contextlib.nullcontext() if interpret else jax.enable_x64(new_val=False),
+              jax_config.eager_constant_folding(new_val=False)):
             yield
     finally:
         _INTERPRETING.reset(token)
