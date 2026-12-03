@@ -678,8 +678,7 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     denominator (`algebra.split_output`, `output_of`), its value row gathered in XLA. A `scaled` walk's
     sums are at each row's scale (`algebra.SCALED_WALK`, the op a call some row of which can be scaled
     launches, `MosaicForward.scaled`), the split sums and rows' weights of its column blocks joined at the
-    largest of their rows' shifts, the output in `out_dtype`. Returns `(spec, launch, finished)` as
-    `_inference_walk` does."""
+    largest of their rows' shifts. Returns `(spec, launch, finished)` as `_inference_walk` does."""
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,

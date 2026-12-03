@@ -439,7 +439,8 @@ def _hook_lift(dout: jax.Array, dtype) -> jax.Array:
     (`launch_cotangent`): 0 unless it reaches that dtype's largest binade (an fp16 call's past 2^15, where a
     hook's derivative of 2^20 read inf and the reference's gradients are finite)."""
     largest = jnp.max(jnp.where(jnp.isfinite(dout), jnp.abs(dout), 0), initial=0)
-    return jax.lax.stop_gradient(jnp.maximum(binade_of(largest) - binade_of(jnp.finfo(dtype).max) + 1, 0))
+    # `maxexp - 1` the dtype's largest binade: the lift leaves the largest entry a binade beneath it.
+    return jax.lax.stop_gradient(jnp.maximum(binade_of(largest) + 2 - jnp.finfo(dtype).maxexp, 0))
 
 
 def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Array
