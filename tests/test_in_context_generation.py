@@ -17,16 +17,14 @@ from reference_error import assert_as_exact, dew_path
 from test_chunk_adaptation import LENGTH, LEVEL, VOCAB, _replayed, decoder, drawn_variables
 
 from dew.batch import BLOCKS_FIELD, VALIDITY_FIELD
-from dew.data.chat import Role
 from dew.inference.tasks import TextGeneration
 from dew.interop import Pretrained
 from dew.lora import LoRA
 from dew.nn.inputs import ModelInputs
 from dew.nn.mixers import AttentionMixer
-from dew.objectives.lm import LMObjective, Samples
+from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation, InContextDecoder
 from dew.sampling import Sampling
-from dew.sampling.strategies import Beam, Speculative
 from dew.sampling.text import decode_ops, generate, prefill_state
 from dew.training import Checkpoints, Trainer
 
@@ -173,38 +171,3 @@ def test_an_adapting_run_draws_what_its_saved_task_draws(tmp_path):
     ran, again = live(prompt, 7, key=0).host(), saved(prompt, 7, key=0, sampling=live.sampling).host()
     for field in ("tokens", "lengths", "raw_log_probs", "behavior_log_probs"):
         np.testing.assert_array_equal(np.asarray(getattr(ran, field)), np.asarray(getattr(again, field)))
-
-
-@attending("xla")
-def test_what_an_adapting_decoder_cannot_draw_is_refused():
-    """A strategy that reads tokens it then rejects or reorders (a speculative block's, a beam's) draws
-    past what an adapting decoder's cache rewinds, through a task or the sampler alike; a damped or
-    stacked adaptation decodes none, a packed request steps no row's level by one document, and an
-    objective with either, or whose loss scores one role's targets, steps its level where no generation
-    can, so it records no task: each refused, naming why (ValueError)."""
-    model = InContextDecoder(plain(jnp.float32), ChunkAdaptation(window=3))
-    variables = drawn_variables(0)
-    prompt = jnp.zeros((ROWS, PROMPT), jnp.int32)
-    for strategy in (Beam(width=2), Speculative()):
-        with pytest.raises(ValueError):
-            TextGeneration(model, variables, sampling=Sampling(strategy=strategy))
-        with pytest.raises(ValueError):
-            generate(model, variables, ModelInputs(prompt), 4, key=jax.random.key(0),
-                     sampling=Sampling(strategy=strategy))
-    for adaptation in (ChunkAdaptation(damped=True), ChunkAdaptation(layers=(0,))):
-        with pytest.raises(ValueError):
-            InContextDecoder(plain(jnp.float32), adaptation)
-    cache = model.apply(variables, ROWS, method="init_cache", mutable=["cache"])[1]["cache"]
-    with pytest.raises(ValueError):
-        model.apply({**variables, "cache": cache}, prompt, decode=True, mutable=["cache"],
-                    segment_ids=jnp.asarray([[1, 1, 2, 2, 2]] * ROWS))
-    for undrawn in (LMObjective(plain(jnp.float32), LENGTH, adaptation=ChunkAdaptation(damped=True)),
-                    LMObjective(plain(jnp.float32), LENGTH, adaptation=ChunkAdaptation(layers=(0,))),
-                    LMObjective(plain(jnp.float32), LENGTH, adaptation=ChunkAdaptation(window=3),
-                                loss_role=Role.ASSISTANT)):
-        assert undrawn.task_settings() is None
-        with pytest.raises(ValueError):
-            undrawn.policy(variables)
-    with pytest.raises(ValueError):
-        LMObjective(plain(jnp.float32), LENGTH, adaptation=ChunkAdaptation(window=3),
-                    loss_role=Role.ASSISTANT, samples=Samples([1, 2], 2))

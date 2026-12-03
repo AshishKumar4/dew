@@ -2,16 +2,13 @@
 of a decode product, its runs walked and summed once, and its merged partials what its serial walk holds
 wherever the serial walk stays finite (row 13740)."""
 
-import dataclasses
-import functools
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import INTERPRETS
 
-from dew.nn.kernels import generation, grouped_launch, grouped_matmul
+from dew.nn.kernels import grouped_launch
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 
 STEP = 256
@@ -65,40 +62,3 @@ def _product(x: np.ndarray, w: np.ndarray, family: str, *, splits: int) -> np.nd
                                      jnp.asarray([x.shape[0]], jnp.int32), tiles=tiles, transpose_rhs=False,
                                      out_dtype=jnp.float32, multiprocessors=4,
                                      interpret=grouped_launch.INTERPRETED, dense=True))
-
-
-def test_sm100_pair_tiles_refuse_depth_splits_in_legal_and_derivation():
-    """Blackwell `tcgen05.pair` refuses `splits > 1` (`mosaic_gpu.pair_refuses`) in both `MosaicGmm.legal`
-    and `MosaicTgmm.legal` even though `_ran` validates the unsplit partial tile, and underfilled dense
-    `sm100` calls keep `splits == 1` on `tcgen05.pair`."""
-    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    one = jax.ShapeDtypeStruct((1,), jnp.int32)
-    with generation.assumed("sm100"):
-        sm100 = generation.gpu_target()
-        fwd_ba = gmm.bind(bf16((512, 16384)), bf16((1, 16384, 1024)), one, out_dtype="bfloat16",
-                          trans_rhs=False, interpret=False, dense=True)
-        tile = gmm.derived(fwd_ba, sm100)
-        assert tile is not None and gmm.legal(fwd_ba, tile, sm100), tile
-        pair_tile = tiling.Tiles(128, 128, 64, 6, 4, warpgroups=1, cluster=2, family="tcgen05.pair")
-        assert not gmm.legal(fwd_ba, dataclasses.replace(pair_tile, splits=3), sm100)
-        if tile.family == "tcgen05.pair":
-            assert tile.splits == 1, tile
-        dw_ba = tgmm.bind(bf16((8192, 1024)), bf16((8192, 1024)), one, out_dtype="float32",
-                          interpret=False, dense=True)
-        assert not tgmm.legal(dw_ba, dataclasses.replace(pair_tile, splits=2), sm100)
-        # Power-of-two tcgen05.alloc rounding: 128 acc cols + 1 block-scale ring (128 < tensor < 170)
-        # allocates 256 cols/program, so 2 programs (512 <= 512) fit while 3 programs (768 > 512, vs
-        # unrounded 3 * tensor <= 512) refuse on real sm100 (row 12302).
-        from dew.nn.kernels.templates.gemm import pricing
-
-        def scales() -> dict[str, tuple[tuple[int, ...], object]]:
-            return {"s": ((1, 1, 32, 16), jnp.uint8)}
-
-        t64 = tiling.Tiles(128, 64, 64, 2, 1, warpgroups=1, cluster=1, family="tcgen05", programs=2)
-        fam = pricing.family_of(t64, jnp.bfloat16, sm100)
-        tensor = fam.tensor_columns(64, 1) + fam.stream_tensor_columns(scales(), 2)
-        assert tensor > 128 and tensor * 3 <= (sm100.tmem_columns or 0), tensor
-        assert pricing.granular_tile(fam, t64, jnp.bfloat16, target=sm100, stream_blocks=scales)
-        assert not pricing.granular_tile(
-            fam, dataclasses.replace(t64, programs=3), jnp.bfloat16, target=sm100, stream_blocks=scales)

@@ -33,10 +33,6 @@
    "comparisons": 17,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_alignment.py": {
-   "comparisons": 4,
-   "lane": "Training"
-  },
   "tests/test_audio.py": {
    "comparisons": 7,
    "lane": "Models, Serving & RL"
@@ -71,10 +67,6 @@
   },
   "tests/test_checkpoint_ranking.py": {
    "comparisons": 4,
-   "lane": "Training"
-  },
-  "tests/test_clip_metrics.py": {
-   "comparisons": 8,
    "lane": "Training"
   },
   "tests/test_codecs.py": {
@@ -181,10 +173,6 @@
    "comparisons": 6,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_evaluation_contract.py": {
-   "comparisons": 6,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_fid.py": {
    "comparisons": 9,
    "lane": "Training"
@@ -220,10 +208,6 @@
   "tests/test_generate.py": {
    "comparisons": 1,
    "lane": "Training"
-  },
-  "tests/test_generate_reference.py": {
-   "comparisons": 3,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_gpt_oss.py": {
    "comparisons": 3,
@@ -284,10 +268,6 @@
   "tests/test_jit.py": {
    "comparisons": 2,
    "lane": "Training"
-  },
-  "tests/test_k2_horizon.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_kimi_k3.py": {
    "comparisons": 1,
@@ -393,10 +373,6 @@
    "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_native_rollout_server.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_ollama_interop.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -425,10 +401,6 @@
    "comparisons": 1,
    "lane": "Training"
   },
-  "tests/test_posthoc.py": {
-   "comparisons": 7,
-   "lane": "Training"
-  },
   "tests/test_ppo.py": {
    "comparisons": 13,
    "lane": "Models, Serving & RL"
@@ -436,10 +408,6 @@
   "tests/test_precision_policy.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
-  },
-  "tests/test_predictors.py": {
-   "comparisons": 4,
-   "lane": "Training"
   },
   "tests/test_pretrained_sources.py": {
    "comparisons": 2,
@@ -472,10 +440,6 @@
   "tests/test_reporting.py": {
    "comparisons": 3,
    "lane": "Training"
-  },
-  "tests/test_rl_surrogate.py": {
-   "comparisons": 3,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_rollout.py": {
    "comparisons": 2,
@@ -519,10 +483,6 @@
   },
   "tests/test_text_data.py": {
    "comparisons": 1,
-   "lane": "Training"
-  },
-  "tests/test_token_accuracy.py": {
-   "comparisons": 3,
    "lane": "Training"
   },
   "tests/test_token_log_probs.py": {

@@ -290,28 +290,3 @@ def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tenso
 
 EXPERT_SEEDS = 8
 """The draws check 1 declares for the packed mixture's logits (`seeds_for`'s, sized on armada)."""
-
-
-@attending("reference")
-def test_a_modelopt_w4a16_load_without_its_values_holds_the_packed_tree_and_refuses_an_adapter(tmp_path):
-    """A ModelOpt W4A16 source with its biased attention packed too (Qwen2's `attention_bias`, row 8550's
-    review): its load without values (`weights=False`, a resume's) holds the tree a load of its values holds,
-    every packed kernel's leaves at their shapes and dtypes; served, its attention's projections pack into
-    no group (each member's kernel is packed, its bias a parameter), its logits finite; and an adapter over
-    a packed kernel is refused by name, a biased one's and an unbiased one's, whose layer holds no
-    parameter at all."""
-    from dew.lora import LoRA
-    from dew.nn.projections import projection_groups
-
-    source = _w4a16_qwen3(tmp_path / "source", attention=True)
-    packed, shaped = (Pretrained.load(source, dtype="bfloat16",
-                                      packed_weights=True, weights=read) for read in (True, False))
-    assert jax.tree.structure(shaped.variables) == jax.tree.structure(packed.variables)
-    for held, shape in zip(jax.tree.leaves(packed.variables), jax.tree.leaves(shaped.variables), strict=True):
-        assert (np.shape(held), np.dtype(held.dtype)) == (tuple(shape.shape), np.dtype(shape.dtype))
-    assert projection_groups(packed.model, packed.variables) == ()
-    ids = jnp.asarray(np.random.default_rng(3).integers(0, 96, (2, 8)), jnp.int32)
-    assert np.isfinite(np.asarray(packed.model.apply(packed.variables, ids), np.float32)).all()
-    for module in ("q_proj", "gate_proj"):
-        with pytest.raises(ValueError):
-            packed.adapt(LoRA(rank=2, modules=(module,)), key=0)

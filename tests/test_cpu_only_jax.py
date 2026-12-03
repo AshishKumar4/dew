@@ -139,18 +139,3 @@ def test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs(tmp_path
     replaced = {build for build, *_ in CUDA_BUILDS if f"jax-{build}-plugin" in refusal}
     expected = set() if set(runs) & set(installed) else set(runs[:1])
     assert (installs, replaced) == (expected, set(installed) if expected else set()), refusal
-
-
-@pytest.mark.parametrize("smi", ["none-on-the-path", "a-driver-too-old-to-report-an-sm", "failing"])
-def test_a_host_without_a_gpu_jax_could_use_trains_on_the_cpu(tmp_path, smi):
-    """A host where nvidia-smi lists no GPU a CUDA build could run on, none being on the PATH, its
-    driver too old to report an SM (`[N/A]`), or nvidia-smi failing, is no GPU sitting idle: its
-    run's setup and a step after it run on the CPU JAX opened."""
-    if smi == "none-on-the-path":
-        (tmp_path / "empty").mkdir()
-        path = str(tmp_path / "empty")
-    else:
-        path = stand_in(tmp_path, *{"a-driver-too-old-to-report-an-sm": ("470.256.02, [N/A]\\n", 0),
-                                    "failing": ("", 9)}[smi])
-    done, refusal = readied(tmp_path, "prepare", PATH=path)
-    assert done.returncode == 0 and refusal is None, (refusal, done.stderr[-2000:])

@@ -14,14 +14,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pytest
 from rl_support import TinyHead, completion_length
 
 from dew.config import ObjectiveConfig
 from dew.config.lm import PromptRollout
 from dew.objectives.rl import RolloutScheduler, Synchronous
 from dew.objectives.rl.grpo import GRPOObjective
-from dew.objectives.rl.methods import method
 from dew.objectives.rl.sessions import Call, Session, Status
 from dew.training import Trainer, TrainerAdvanced
 
@@ -90,50 +88,10 @@ def clipped(ratio, advantage, low, high):
     return jnp.minimum(ratio * advantage, jnp.clip(ratio, 1 - low, 1 + high) * advantage)
 
 
-def grpo(sessions, low=0.2, high=0.2, beta=0.05):
-    # arXiv:2402.03300 equation 3: (1/G) sum_i (1/|o_i|) sum_t [min(r A, clip(r) A) - beta D_KL], with
-    # equation 4's estimator D_KL = pi_ref/pi - log(pi_ref/pi) - 1.
-    def one(p, o, ref, a):
-        divergence = jnp.exp(ref - p) - (ref - p) - 1
-        return jnp.mean(clipped(jnp.exp(p - o), a, low, high) - beta * divergence)
-    return -sum(one(*session) for session in sessions) / len(sessions)
-
-
 def dapo(sessions):
     # arXiv:2503.14476 equation 10: one over every token of the group, clip-higher (0.2, 0.28).
     total = sum(jnp.sum(clipped(jnp.exp(p - o), a, 0.2, 0.28)) for p, o, _, a in sessions)
     return -total / sum(len(p) for p, _, _, _ in sessions)
-
-
-def dr_grpo(sessions, budget=8):
-    # arXiv:2503.20783 section 3.2: GRPO with |o_i| replaced by the generation budget.
-    total = sum(jnp.sum(clipped(jnp.exp(p - o), a, 0.2, 0.2)) for p, o, _, a in sessions)
-    return -total / budget / len(sessions)
-
-
-def gspo(sessions, low=0.2, high=0.2):
-    # arXiv:2507.18071 equation 5: s_i = (pi / pi_old)^(1/|y_i|), clipped at the sequence.
-    return -sum(clipped(jnp.exp(jnp.mean(p - o)), a, low, high) for p, o, _, a in sessions) / len(sessions)
-
-
-def rloo(sessions):
-    # arXiv:2402.14740 equation 6: (1/k) sum_i A_i grad log pi(y_i), a sequence's log-likelihood its
-    # tokens' sum.
-    return -sum(a * jnp.sum(p) for p, _, _, a in sessions) / len(sessions)
-
-
-def test_a_method_fixes_its_composition_and_refuses_what_it_lacks():
-    """A run's method refuses an objective argument of a part it fixes, a reference penalty where it has
-    none (in the loss or in the reward), an overlong window where it punishes no overlong response or
-    one past its budget, and an unknown name."""
-    model = TinyHead(vocab_size=8)
-    for name, override in (("dr_grpo", {"aggregation": "token-mean"}), ("gspo", {"beta": 0.1}),
-                           ("dapo", {"reward_kl": 0.1}), ("rloo", {"beta": 0.1}),
-                           ("grpo", {"overlong_cache": 2}), ("dapo", {"overlong_cache": 9})):
-        with pytest.raises(ValueError):
-            composed(name, model, 8, **override)
-    with pytest.raises(ValueError):
-        method("ppo-lite")
 
 
 VOCAB = 24

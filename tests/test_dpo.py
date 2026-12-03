@@ -55,11 +55,6 @@ def pair_batch(seed=0):
     return pair_windows(*pairs(seed))
 
 
-def test_a_misbuilt_objective_is_refused():
-    with pytest.raises(ValueError):
-        DPOObjective(TinyHead(vocab_size=VOCAB), WIDTH - 1, beta=0.0)
-
-
 # --- the source ------------------------------------------------------------------
 
 

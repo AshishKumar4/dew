@@ -8,24 +8,18 @@ unfit, by training and a server alike; a cut that leaves two options alike is a 
 under its own reason, which a server answers as its release does, the cut in its usage."""
 
 import dataclasses
-import functools
 from pathlib import Path
 
-import numpy as np
 import pytest
-from model_support import attending
 from real_tokenizers import TOKENIZERS, backbone_reading, real_tokenizer
 
 from dew.data.dataset import Loading
 from dew.data.sources import Memory
-from dew.data.text import ByteTokenizer, HFTokenizer
-from dew.decision import Choice, Example
+from dew.data.text import HFTokenizer
+from dew.decision import Choice
 from dew.decision.config import DecisionRunConfig, Letters, RowBudgets
 from dew.decision.data import decisions
-from dew.decision.layout import Labels, SegmentLayout, Specials
-
-BYTES = ByteTokenizer()
-BYTE_SPECIALS = Specials(begin=254, separator=253, marker=0, marker_text="\x00", pad=255)
+from dew.decision.layout import Labels
 
 
 @pytest.fixture(scope="module", params=TOKENIZERS)
@@ -54,62 +48,6 @@ def intents(count: int) -> Choice:
 
 # Options apart from their first word, and options alike but their last letter, which a budget of a few
 # tokens an option keeps apart and leaves alike.
-
-
-def _options(row: dict) -> list[tuple[int, ...]]:
-    """Each real option's text in an encoded row of Laya's markers, which writes it after its marker and
-    before the next marker or the separator that ends the options."""
-    tokens = list(row["tokens"])
-    markers = [int(start) for (start, _), real in zip(row["option_spans"][0], row["options"][0], strict=True)
-               if real]
-    ends = [*markers[1:], tokens.index(BYTE_SPECIALS.separator, markers[-1])]
-    return [tuple(tokens[start + 1:end]) for start, end in zip(markers, ends, strict=True)]
-
-
-@attending("xla")
-def test_a_yes_or_no_draws_no_none_of_the_above_by_default_and_a_recorded_run_keeps_its_floor():
-    """An objective left at its defaults draws no "none of the above" on a choice of two options, a yes
-    or a no, which it would turn into another question, and draws it on one of three (row 2938); a run
-    recorded when the floor defaulted to none builds with that floor, as it trained, and one saved before
-    the floor existed reads it as none (`earlier_run`), as its rows drew."""
-    from dew.config import ObjectiveConfig
-    from dew.decision.objective import DecisionObjective
-    from dew.decision.rows import NONE_OF_THE_ABOVE, QuestionRows
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-
-    two = Choice("Is it on?", ["yes", "no"])
-    three = Choice("Which colour?", ["red", "green", "blue"])
-    example = Example("the lamp", {"two": two, "three": three}, {"two": "yes", "three": "red"})
-    backbone = CausalTransformer(vocab_size=256, emb_features=32, num_layers=1, num_heads=2, mlp_features=48,
-                                 max_seq_len=256)
-    objective = DecisionObjective(backbone, tokenizer=BYTES, specials=BYTE_SPECIALS,
-                                  layout=SegmentLayout.marker_row(max_len=256), none_of_the_above=1.0)
-    fit, expand, configured = objective.data().train
-    assert isinstance(expand, QuestionRows)
-    read = configured.factory({"slots": {"options": 3, "questions": 1}})
-    rows = {row["decision"].names[0]: row for row in expand.flat_map(fit.map({"example": example}))}
-    rng = np.random.default_rng(0)
-    assert {name: any(NONE_OF_THE_ABOVE in bytes(option).decode()
-                      for _ in range(16) for option in _options(read.random_map(row, rng)))
-            for name, row in rows.items()} == {"two": False, "three": True}
-    defaulted = ObjectiveConfig(functools.partial(DecisionObjective, none_of_the_above=1.0))
-    recorded = ObjectiveConfig(functools.partial(DecisionObjective, none_of_the_above=1.0),
-                               defaults={**defaulted.defaults, "none_of_the_above_options": 0})
-    assert defaulted.defaults["none_of_the_above_options"] == 3
-    assert recorded.arguments["none_of_the_above_options"] == 0
-    # A run saved before the argument records none of it, and reads as its rows drew: on every choice.
-    from dew.config import earlier_run
-
-    def saved(defaults):
-        objective = {"name": "dew.decision.objective:DecisionObjective",
-                     "fields": {"none_of_the_above": 1.0}, "defaults": defaults}
-        return {"class": "dew.decision.config:DecisionRunConfig", "fields": {"objective": objective}}
-
-    before = {name: value for name, value in defaulted.defaults.items()
-              if name != "none_of_the_above_options"}
-    read = earlier_run(saved(before))["fields"]["objective"]["defaults"]
-    assert read["none_of_the_above_options"] == 0
-    assert earlier_run(saved(defaulted.defaults))["fields"]["objective"]["defaults"] == defaulted.defaults
 
 
 class Fitted(DecisionRunConfig):

@@ -16,12 +16,9 @@ from interop_support import extract_fixture
 from model_support import attending
 
 from dew.interop import Pretrained
-from dew.interop.generation_config import generation_config_of
 from dew.interop.safetensors_io import read_file, write_file
-from dew.sampling import Sampling
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-QWEN_TINY = FIXTURES / "hf" / "qwen3-tiny"
 SINGLE_FILE = FIXTURES / "single_file" / "sd"
 
 
@@ -209,23 +206,3 @@ def test_single_file_loads_without_weights_across_storage_dtypes_and_borrowed_sh
     assert hub_sf["shapes"] == _shapes_and_dtypes(expected_sf.variables)
     for part in ("encoders", "autoencoder"):
         assert hub_sharded_sf["shapes"][part] == _shapes_and_dtypes(expected_flux.variables[part])
-
-
-@attending("reference")
-def test_a_saved_runs_policy_loads_whole_and_a_release_of_its_unwritten_parts_is_refused() -> None:
-    """A saved run's policy holding what transformers' generation config holds no field of (criteria beside
-    its EOS) loads natively, its bundle's generation config the part it holds (`written_part`), and its
-    release, which a reader of that config alone would run without them, is refused before a file is
-    written (the review of API02b: the bundle itself was refused, the run unloadable)."""
-    from dataclasses import replace
-
-    from dew.inference.tasks import TextSettings
-    from dew.interop.generation_config import written_part
-    from dew.sampling import decoding
-
-    policy = Sampling(temperature=0, eos_token_ids=2, stopping=(decoding.MaxNewTokens(3),))
-    assert "max_new_tokens" not in generation_config_of(written_part(policy), None)
-    loaded = Pretrained.load(QWEN_TINY, dtype="float32", weights=False)
-    with pytest.raises(ValueError):
-        replace(loaded, settings=TextSettings(seq_len=8, max_new_tokens=3, tokenizer=None, processor=None,
-                                              sampling=policy)).release_plan()

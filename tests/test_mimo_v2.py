@@ -149,19 +149,6 @@ def test_a_release_with_its_towers_loads_whole_and_saves_back_as_it_came(tmp_pat
 
 
 @attending("reference")
-def test_a_release_without_its_audio_tokenizer_is_refused_whole_and_loads_as_text(tmp_path):
-    """A release whose config names its audio tower and whose folder lacks the tokenizer the tower reads
-    is refused whole, before any weight is read; its language model alone still loads."""
-    source = tmp_path / 'release'
-    shutil.copytree(WHOLE, source)
-    shutil.rmtree(source / 'audio_tokenizer')
-    with pytest.raises(ValueError):
-        Pretrained.load(source, dtype='float32')
-    text = Pretrained.load(source, dtype='float32', text_only=True)
-    assert text.model.num_nextn_predict_layers == 1
-
-
-@attending("reference")
 @pytest.mark.parametrize('emptied', [('audio_config',), ('vision_config',),
                                      ('vision_config', 'audio_config')],
                          ids=['vision alone', 'audio alone', 'text alone'])

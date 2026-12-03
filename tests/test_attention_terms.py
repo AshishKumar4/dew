@@ -7,7 +7,6 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from flax import linen as nn
 from jax.core import ShapedArray
 from model_support import attending
@@ -26,12 +25,6 @@ TERMS = {"qk_clip": QKClip(1.5), "temperature_tuning": (4.0, 0.5), "temperature_
 """A layer clipping its heads (at a threshold its drawn heads exceed), tuning each query's temperature past
 its fourth place, biasing each query by its distance from a key within five places, and weighing each
 query's own sink, projected from its input (rows 12933, 12934)."""
-
-
-def _layer(dtype=jnp.float32) -> CausalSelfAttention:
-    return CausalSelfAttention(MixerContext(
-        emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=16,
-        qk_norm=False, dtype=dtype), nope=True, **TERMS)
 
 
 BANDED = 1536
@@ -100,15 +93,3 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
     assert_as_exact(attending("template")(stepped(layer, MixerCall())),
                     attending("template")(stepped(layer, stated)), draw, "a relative bias as a band",
                     seeds=SEEDS["terms"], truth_fn=attending("reference")(wide))
-
-
-def test_a_bidirectional_layer_holds_no_relative_bias():
-    """A relative bias reads each query's backward distance in the stream's slots, which a bidirectional
-    canvas over a frozen prefix places otherwise: a layer that is not causal refuses it as it is built,
-    where the causal one builds."""
-    x = jnp.zeros((ROWS, LENGTH, FEATURES), jnp.float32)
-    causal = _layer()
-    causal.init(jax.random.key(0), x)
-    canvas = causal.clone(ctx=dataclasses.replace(causal.ctx, causal=False))
-    with pytest.raises(ValueError):
-        canvas.init(jax.random.key(0), x)

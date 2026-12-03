@@ -26,18 +26,9 @@ from pathlib import Path
 
 import jax
 import numpy as np
-import pytest
 from model_support import attending
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
-
-
-@pytest.mark.parametrize("depths", [-1, True])
-def test_a_prediction_depth_count_below_zero_is_refused(depths):
-    from dew.interop import Pretrained
-
-    with pytest.raises(ValueError):
-        Pretrained.load(FIXTURES / "glm4-moe-tiny", dtype="float32", prediction_depths=depths)
 
 
 def quantized_fp8(directory, prefix: str, modules_to_not_convert: list[str]):

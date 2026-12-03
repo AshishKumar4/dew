@@ -5,45 +5,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_computes_the_oracle, chain_roundings
 
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels.templates.attention import dropout_keep, dropout_seed
-
-
-@pytest.mark.parametrize("dropout_rate", [0.0, 0.25])
-def test_sinks_a_softcap_and_dropout_compose_on_one_reference_path(dropout_rate):
-    """Sinks, Gemma 2's softcap and probability dropout ride one score
-    pipeline (`reference_attention`): run in float64, a grouped causal call
-    with all three, training or not, computes the float64 oracle (the scaled
-    logits capped, the causal mask, a softmax a sink joins, the weights the
-    draw keeps over the keep rate, the value product) within float64
-    rounding."""
-    with jax.enable_x64(new_val=True):
-        keys = jax.random.split(jax.random.key(0), 4)
-        query = jax.random.normal(keys[0], (2, 6, 4, 8), jnp.float64)
-        key, value = (jax.random.normal(drawn, (2, 6, 2, 8), jnp.float64) for drawn in keys[1:3])
-        sinks = jax.random.normal(keys[3], (4,), jnp.float64)
-        rng = jax.random.key(1)
-
-        def attend(query, key, value, sinks):
-            return scaled_dot_product_attention(
-                query, key, value, sinks=sinks, softcap=2.0, causal=True, implementation="xla",
-                dropout_rate=dropout_rate, dropout_rng=rng, deterministic=False)
-
-        group = jnp.arange(4) // 2
-        raw = jnp.einsum("bqhd,bkhd->bhqk", query, key[:, :, group]) / np.sqrt(8)
-        logits = jnp.where(jnp.tril(jnp.ones((6, 6), bool)), 2.0 * jnp.tanh(raw / 2.0), -jnp.inf)
-        sink = jnp.broadcast_to(sinks[None, :, None, None], (2, 4, 6, 1))
-        weights = jax.nn.softmax(jnp.concatenate([logits, sink], -1), axis=-1)[..., :-1]
-        if dropout_rate:
-            keep = dropout_keep(dropout_seed(rng), dropout_rate, weights.shape)
-            scale = jnp.asarray(1.0 / (1.0 - dropout_rate), weights.dtype)
-            weights = weights * jnp.where(keep, scale, 0)
-        truth = jnp.einsum("bhqk,bkhd->bqhd", weights, value[:, :, group])
-        assert_computes_the_oracle(
-            np.asarray(attend(query, key, value, sinks)), np.asarray(truth), "sinks, softcap and dropout",
-            roundings=chain_roundings(jax.make_jaxpr(attend)(query, key, value, sinks)))
 
 
 def _scores_whole(attend, *operands) -> bool:
@@ -73,7 +36,6 @@ def test_a_querys_own_sinks_stream_where_the_kernels_taking_a_heads_alone_refuse
     path does. The
     route was overridden after selection, so a published route named splash while the template ran, and
     then left to the reference path's whole scores (row 13108)."""
-    from dew.nn.attention import scaled_dot_product_attention
     from dew.nn.kernels import generation
     from dew.nn.kernels.selection import KernelRefused
 

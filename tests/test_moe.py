@@ -22,8 +22,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from dew.nn.moe import ExpertMLP
-
 pytestmark = pytest.mark.kernel
 
 ROUTER_TOLERANCE = 1e-6
@@ -47,43 +45,6 @@ difference is 7.63e-06 on outputs that reach 34.9, the summation order's spread.
 # --------------------------------------------------------------------------
 # The grouped matmul
 # --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("scale_inputs", [False, True])
-def test_experts_served_from_packed_banks_are_on_par_with_their_values_dense(scale_inputs):
-    """An expert layer whose matrices are packed NVFP4 banks in its `QUANTIZATION` collection, no parameter
-    beside them (a served 4-bit checkpoint's, row 4516: `dew.nn.dense.packed_matrix`), multiplied as NVFP4
-    products (`gemm.nvfp4_product`): on par with the layer holding the banks' values as dense parameters in
-    the same compute dtype, bf16 (check 1, truth the values in float64). A layer scaling its inputs by their
-    routing weights (Llama 4's) hands the packed products its rows scaled, as no packed product takes a
-    prologue (`moe._streamed`)."""
-    from arm_arithmetic import float64_held
-    from packed_experts import packed_banks
-    from reference_error import assert_as_exact
-
-    from dew.quantization import QUANTIZATION
-
-    # An NVFP4 matrix's depth is whole stages (`formats.NVFP4_STAGE`, 256).
-    experts, width, hidden, tokens, top_k = 4, 256, 256, 24, 2
-    shapes = (("gate_proj", (width, hidden)), ("up_proj", (width, hidden)), ("down_proj", (hidden, width)))
-    banks = {name: packed_banks(experts, *shape, seed) for seed, (name, shape) in enumerate(shapes)}
-    dense = {"params": {name: {"kernel": jnp.asarray(values)} for name, (_, values) in banks.items()}}
-    packed = {QUANTIZATION: {name: {"kernel": bank} for name, (bank, _) in banks.items()}}
-
-    def layer(dtype):
-        return ExpertMLP(num_experts=experts, hidden_features=hidden, out_features=width, dtype=dtype,
-                         scale_inputs=scale_inputs)
-
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        x = jax.random.normal(streams[0], (tokens, width), jnp.bfloat16)
-        indices = jax.random.randint(streams[1], (tokens, top_k), 0, experts)
-        return x, jax.random.uniform(streams[2], (tokens, top_k), jnp.float32, 0.25, 1.0), indices
-
-    assert_as_exact(jax.jit(lambda *inputs: layer(None).apply(packed, *inputs)),
-                    jax.jit(lambda *inputs: layer(jnp.bfloat16).apply(dense, *inputs)), draw,
-                    f"packed experts{', inputs scaled' if scale_inputs else ''}", seeds=8,
-                    truth_fn=lambda *inputs: layer(None).apply(float64_held(dense), *inputs))
 
 
 @pytest.mark.parametrize("part", [

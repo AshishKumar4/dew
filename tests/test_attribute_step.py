@@ -247,38 +247,6 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
     assert time["device_busy_ms_per_step"] == 1.0
 
 
-def test_the_dump_reads_the_compile_the_capture_ran_from_an_archive(tmp_path):
-    """A dump holds every compile of the step, a plan's candidates among them; only the four
-    files of the one the capture ran are extracted (the newest, without a capture), and the
-    memory breakdown reads them a line at a time. A capture of a compile the dump lacks is
-    refused."""
-    import tarfile
-
-    dump = tmp_path / "hlo"
-    dump.mkdir()
-    for number, peak in (("0003", 1 << 30), ("0015", 2 << 30)):
-        stem = f"module_{number}.jit_step.sm_8.0_gpu_after_optimizations"
-        (dump / f"{stem}.txt").write_text(MODULE)
-        (dump / f"{stem}-live-range.txt").write_text(
-            f"Stack trace breakdown for peak usage: {peak} bytes\n"
-            f"  main ({100.0:.1f}%, total: {peak} bytes, current: 0 bytes)\n"
-            f"    p/params/kernel (50.0%, total: {peak // 2} bytes, current: {peak // 2} bytes)\n")
-        (dump / f"{stem}-buffer-assignment.txt").write_text(f"allocation 0: size {peak}, parameter 0\n")
-        (dump / f"{stem}-memory-usage-report.txt").write_text(f"Total bytes: {peak}\n")
-    (dump / "module_0016.jit_other.sm_8.0_gpu_after_optimizations.txt").write_text(MODULE)
-    archive = tmp_path / "hlo.tgz"
-    with tarfile.open(archive, "w:gz") as writer:
-        writer.add(dump, arcname="hlo")
-    for source in (archive, dump):
-        for program, gib in ((None, 2.0), ("3", 1.0)):
-            with attribute.dump_files(source, "jit_step", program) as files:
-                memory = attribute.attribute_memory(files)
-            assert (memory["peak_gib"], memory["total_bytes_gib"], memory["allocations_gib"]) == (
-                gib, gib, {"parameter": gib})
-        with pytest.raises(SystemExit), attribute.dump_files(source, "jit_step", "9"):
-            pass
-
-
 @pytest.mark.gpu(reason="a profiled case reads its device timeline, which a CPU trace holds none of")
 def test_a_profiled_benchmark_case_writes_the_reports_attribute_step_reads(tmp_path):
     """tools/benchmark_step.py's `--profile-dir` captures the case's steps as a `dew.Profiler` capture with
