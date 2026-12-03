@@ -46,6 +46,14 @@ def _exp2_0(x1, x2, x3):
     return (v6,)
 
 
+def _exp2_1(x1, x2, x3):
+    v4 = lax.log_p.bind(
+        np.array(float.fromhex('0x1.0000000000000p+1'), dtype=jnp.dtype('float64')), accuracy=None)
+    v5 = lax.mul_p.bind(x2, x3, out_dtype=None)
+    v6 = lax.mul_p.bind(v4, v5, out_dtype=None)
+    return (v6,)
+
+
 def _softplus_0(x1, x2, x3):
     v4 = lax.eq_p.bind(x1, np.array(float('inf'), dtype=jnp.dtype('float32')))
     v5 = lax.broadcast_in_dim_p.bind(
@@ -145,6 +153,30 @@ def _softplus_2(x1, x2, x3):
     return (v30,)
 
 
+def _softplus_3(x1, x2, x3):
+    v4 = lax.eq_p.bind(x1, np.array(float('inf'), dtype=jnp.dtype('float64')))
+    v5 = lax.broadcast_in_dim_p.bind(
+        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')), shape=(x1.shape[0],),
+        broadcast_dimensions=(), sharding=None)
+    v6 = lax.select_n_p.bind(v4, x1, v5)
+    v7 = lax.eq_p.bind(x3, np.array(float('inf'), dtype=jnp.dtype('float64')))
+    v8 = lax.select_n_p.bind(v7, x3, v5)
+    v9 = lax.sub_p.bind(v6, v8)
+    v10 = lax.exp_p.bind(v9, accuracy=None)
+    v11 = lax.mul_p.bind(x2, v10, out_dtype=None)
+    v12 = lax.eq_p.bind(
+        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')),
+        np.array(float('inf'), dtype=jnp.dtype('float64')))
+    v13 = lax.select_n_p.bind(
+        v12, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')),
+        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')))
+    v14 = lax.sub_p.bind(v13, v8)
+    v15 = lax.exp_p.bind(v14, accuracy=None)
+    v16 = lax.mul_p.bind(np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float64')), v15, out_dtype=None)
+    v17 = lax.add_p.bind(v11, v16)
+    return (v17,)
+
+
 def _logistic_0(x1, x2, x3):
     v4 = lax.sub_p.bind(np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), x3)
     v5 = lax.mul_p.bind(x3, v4, out_dtype=None)
@@ -172,6 +204,13 @@ def _logistic_2(x1, x2, x3):
     v9 = lax.mul_p.bind(v4, v8, out_dtype=None)
     v10 = lax.convert_element_type_p.bind(v9, new_dtype=jnp.dtype('float16'), weak_type=False, sharding=None)
     return (v10,)
+
+
+def _logistic_3(x1, x2, x3):
+    v4 = lax.sub_p.bind(np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float64')), x3)
+    v5 = lax.mul_p.bind(x3, v4, out_dtype=None)
+    v6 = lax.mul_p.bind(x2, v5, out_dtype=None)
+    return (v6,)
 
 
 def _gelu_exact_0(x1, x2, x3):
@@ -357,10 +396,56 @@ def _gelu_exact_3(x1, x2, x3):
     return (v35,)
 
 
+def _gelu_exact_4(x1, x2, x3):
+    v4 = lax.mul_p.bind(
+        x2, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float64')), out_dtype=None)
+    v5 = lax.neg_p.bind(x1)
+    v6 = lax.mul_p.bind(
+        v5, np.array(float.fromhex('0x1.6a09e667f3bcdp-1'), dtype=jnp.dtype('float64')), out_dtype=None)
+    v7 = lax.erfc_p.bind(v6, accuracy=None)
+    v8 = lax.mul_p.bind(v4, v7, out_dtype=None)
+    v9 = lax.mul_p.bind(
+        x1, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float64')), out_dtype=None)
+    v10 = lax.neg_p.bind(x2)
+    v11 = lax.mul_p.bind(
+        np.array(float.fromhex('0x1.6a09e667f3bcdp-1'), dtype=jnp.dtype('float64')), v10, out_dtype=None)
+    v12 = lax.abs_p.bind(v6)
+    v13 = lax.min_p.bind(v12, np.array(float.fromhex('0x1.c000000000000p+4'), dtype=jnp.dtype('float64')))
+    v14 = lax.bitcast_convert_type_p.bind(v13, new_dtype=jnp.dtype('uint64'))
+    v15 = lax.and_p.bind(v14, np.array(18446744073575333888, dtype=jnp.dtype('uint64')))
+    v16 = lax.bitcast_convert_type_p.bind(v15, new_dtype=jnp.dtype('float64'))
+    v17 = lax.mul_p.bind(v16, v16, out_dtype=None)
+    v18 = lax.neg_p.bind(v17)
+    v19 = lax.exp_p.bind(v18, accuracy=lax.AccuracyMode.HIGHEST)
+    v20 = lax.sub_p.bind(v13, v16)
+    v21 = lax.add_p.bind(v13, v16)
+    v22 = lax.mul_p.bind(v20, v21, out_dtype=None)
+    v23 = lax.neg_p.bind(v22)
+    v24 = lax.polynomial_p.bind(
+        v23, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float64')),
+        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float64')),
+        np.array(float.fromhex('0x1.5555555555555p-3'), dtype=jnp.dtype('float64')),
+        np.array(float.fromhex('0x1.5555555555555p-5'), dtype=jnp.dtype('float64')))
+    v25 = lax.mul_p.bind(v23, v24, out_dtype=None)
+    v26 = lax.mul_p.bind(v19, v25, out_dtype=None)
+    v27 = lax.add_p.bind(v26, v19)
+    v28 = lax.mul_p.bind(v11, v27, out_dtype=None)
+    v29 = lax.mul_p.bind(
+        np.array(float.fromhex('-0x1.20dd750429b6dp+0'), dtype=jnp.dtype('float64')), v28, out_dtype=None)
+    v30 = lax.mul_p.bind(v9, v29, out_dtype=None)
+    v31 = lax.add_p.bind(v8, v30)
+    v32 = lax.copy_p.bind(v31)
+    return (v32,)
+
+
 _exp_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32',) * 3,)):
         _exp_0,
     ('accurate', 'sm90', (*('float32',) * 3,)):
+        _exp_0,
+    ('default', 'sm90', (*('float64',) * 3,)):
+        _exp_0,
+    ('accurate', 'sm90', (*('float64',) * 3,)):
         _exp_0,
 }, shaped=False)
 
@@ -375,6 +460,10 @@ _exp2_forms = _generated.Forms(single=True, cases={
         _exp2_0,
     ('accurate', 'sm90', (*('float32',) * 3,)):
         _exp2_0,
+    ('default', 'sm90', (*('float64',) * 3,)):
+        _exp2_1,
+    ('accurate', 'sm90', (*('float64',) * 3,)):
+        _exp2_1,
 }, shaped=False)
 
 
@@ -396,6 +485,10 @@ _gelu_exact_forms = _generated.Forms(single=True, cases={
         _gelu_exact_3,
     ('accurate', 'sm90', (*('float16',) * 3,)):
         _gelu_exact_3,
+    ('default', 'sm90', (*('float64',) * 3,)):
+        _gelu_exact_4,
+    ('accurate', 'sm90', (*('float64',) * 3,)):
+        _gelu_exact_4,
 }, shaped=False)
 
 
@@ -417,6 +510,10 @@ _logistic_forms = _generated.Forms(single=True, cases={
         _logistic_2,
     ('accurate', 'sm90', (*('float16',) * 3,)):
         _logistic_2,
+    ('default', 'sm90', (*('float64',) * 3,)):
+        _logistic_3,
+    ('accurate', 'sm90', (*('float64',) * 3,)):
+        _logistic_3,
 }, shaped=False)
 
 
@@ -438,6 +535,10 @@ _softplus_forms = _generated.Forms(single=True, cases={
         _softplus_2,
     ('accurate', 'sm90', (*('float16',) * 3,)):
         _softplus_2,
+    ('default', 'sm90', (*('float64',) * 3,)):
+        _softplus_3,
+    ('accurate', 'sm90', (*('float64',) * 3,)):
+        _softplus_3,
 }, shaped=False)
 
 
