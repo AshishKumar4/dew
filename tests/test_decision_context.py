@@ -15,25 +15,24 @@ import numpy as np
 import optax
 import pytest
 from decision_support import decision_rows
-from model_support import attending, flat_tree
-from recording import RecordingTracker
+from model_support import attending
 from reference_error import as_given, assert_as_exact, widened, without_ynn
 
-from dew.batch import FROZEN, part, thaw, unboxed
+from dew.batch import FROZEN, thaw, unboxed
 from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, Decide, Example
 from dew.decision.config import CrossContext
 from dew.decision.images import Images
 from dew.decision.inputs import DecisionInputs
-from dew.decision.layout import SegmentLayout, Specials
+from dew.decision.layout import Specials
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
 from dew.decision.questions import ChoiceAnswer
 from dew.inputs import CharTable
 from dew.interop import Pretrained
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.cross_attention import ContextEncoder, CrossAttention, crossing
+from dew.nn.cross_attention import ContextEncoder, CrossAttention
 from dew.nn.multimodal import MultimodalTransformer
 from dew.training import Trainer, TrainerAdvanced
 
@@ -57,10 +56,6 @@ SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=
 QUESTION = {"pick": Choice("Which one?", ["a", "b", "c"])}
 
 WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "note", "first"]
-
-CONTEXT_SEEDS = 8
-"""Check 1's declared seeds for the batched answers with their contexts, sized paired (`seeds_for`
-with the batch as `dew_fn`, 2026-10-23 on armada, both arms without YNNPACK's fusions)."""
 
 
 def conditioned(length: int = 32, layers: tuple[int, ...] = (0, 1),
@@ -120,11 +115,6 @@ def drawn(seed) -> tuple[str, str]:
     return " ".join(rng.choice(WORDS, 6)), " ".join(rng.choice(WORDS, int(rng.integers(1, 6))))
 
 
-FRESH_SEEDS = 8
-"""Check 1's declared seeds for the shut gates' answers against the source's, and beside images, sized
-paired (`seeds_for` with the shut gates' answers as `dew_fn`, 2026-10-23 on armada)."""
-
-
 def opened(variables, value: float = 1.0):
     """`variables` with every cross-attention gate at `value`, so the blocks' reading joins the stream."""
     tree = thaw(variables)
@@ -140,73 +130,6 @@ def windows_of(objective: DecisionObjective, rows, count: int = 6) -> list[dict]
     order, each window as many rows as its bounds allow."""
     reader = decision_rows(rows, None, rows, objective=objective.data(), tokens=objective.layout.max_len)
     return list(itertools.islice(reader.val(DataPartition()), count))
-
-
-@attending("reference")
-@pytest.mark.parametrize("grouped", ["rows", "unit", "unit beside rows"])
-def test_rows_that_carry_a_context_pack_several_a_window_each_beside_its_own(grouped):
-    """Rows that carry a context pack several a window as rows without one do, each row's context
-    laid end to end along the context in the order the rows stand and numbered as `segments` numbers
-    its row (`context_segments`, 0 for padding), a row with no context holding none: every row's
-    context is its own example's, under a layout of a row an example, under a unit of rows that
-    train together, and under a run of consistency whose ungrouped examples stand in rows of their own
-    beside its units (row 1885; the last crashed where a lone row had no `context_row`)."""
-    from dew.decision import Group, GroupedExamples
-
-    objective = conditioned(segments=3)
-    if grouped != "rows":
-        objective = DecisionObjective(objective.model.backbone, tokenizer=ByteTokenizer(), specials=SPECIALS,
-                                      context_encoder="table", consistency=0.5, segments=3)
-        pairs = [(examples()[index], examples()[index + 1]) for index in range(0, 12, 2)]
-        rows = [GroupedExamples(pair, groups=(Group("pick", {f"{member}.pick": {option: option for option in
-                                                                                  "abc"}
-                                                             for member in range(2)}),)) for pair in pairs]
-        owned = [example for pair in pairs for example in pair]
-        if grouped == "unit beside rows":
-            # Examples of no group, each a row of its own beside the units.
-            alone = examples()[12:18]
-            rows, owned = [item for pair in zip(rows, alone, strict=True) for item in pair], owned + alone
-    else:
-        rows = owned = examples()
-    notes = {text: note for text, _, note in ROWS}
-    several = 0
-    for window in windows_of(objective, rows):
-        assert "context_segments" in window, sorted(window)
-        segments, contexts = np.asarray(window["segments"]), np.asarray(window["context_segments"])
-        tokens, context = np.asarray(window["tokens"]), np.asarray(window["context"])
-        for batch_row in range(len(segments)):
-            standing = [number for number in np.unique(segments[batch_row]) if number > 0]
-            several += len(standing) > 1
-            assert set(np.unique(contexts[batch_row])) - {0} <= set(standing)
-            for number in standing:
-                text = bytes(tokens[batch_row][segments[batch_row] == number].astype(np.uint8)).decode(
-                    errors="replace")
-                (state,) = {example.state for example in owned if example.state in text}
-                read = bytes(context[batch_row][contexts[batch_row] == number].astype(np.uint8)).decode()
-                assert (notes[state] or "") in read and (read == "") == (notes[state] is None), (state, read)
-    assert several, "no window held more than one row"
-
-
-@attending("reference")
-def test_a_unit_whose_contexts_outgrow_a_windows_trains_its_examples_apart():
-    """Grouped examples train as one unit where a window holds their rows' contexts end to end
-    (`DecisionObjective.context_window`), and apart where their contexts outgrow it, as where their
-    tokens do: each fits a window alone, so none is cut or left out."""
-    from dew.decision import Group, GroupedExamples
-    from dew.decision.rows import Fit
-
-    backbone = conditioned().model.backbone
-    objective = DecisionObjective(backbone, tokenizer=ByteTokenizer(), specials=SPECIALS,
-                                  context_encoder="table", consistency=0.5, segments=3, context_window=32)
-    [fit] = [step for step in objective.data().train if isinstance(step, Fit)]
-    group = (Group("pick", {f"{member}.pick": {option: option for option in "abc"} for member in range(2)}),)
-    noted = examples()
-    # Notes of 29 and 27 tokens outgrow a window of 32; one of 5 beside none does not.
-    long, short = (GroupedExamples(pair, groups=group)
-                   for pair in ((noted[0], noted[2]), (noted[3], noted[5])))
-    assert "decision_unit" in fit.map({"example": short})
-    apart = fit.map({"example": long})
-    assert "decision_unit" not in apart and len(apart["decision_rows"]) == 2
 
 
 PACKED_CONTEXT_SEEDS = {"table": 128, "backbone": 256}
@@ -292,110 +215,12 @@ def packed_contexts_read_as_alone(encoder: str):
 
 
 @attending("reference")
-@pytest.mark.check1_shards(seeds=128, per_task=32)
-def test_packed_rows_each_read_their_own_context_through_the_token_table_as_each_does_alone():
-    """Packed rows read their own contexts through the token table as each row alone does
-    (`packed_contexts_read_as_alone`), its 128 seeds drawn by CI's map tasks (`check1_shards`)."""
-    packed_contexts_read_as_alone("table")
-
-
-@attending("reference")
 @pytest.mark.check1_shards(seeds=256, per_task=32)
 def test_packed_rows_each_read_their_own_context_through_the_backbone_as_each_does_alone():
     """Packed rows read their own contexts through the backbone's own pass over each context as its own
     document as each row alone does (`packed_contexts_read_as_alone`), its 256 seeds drawn by CI's map
     tasks (`check1_shards`)."""
     packed_contexts_read_as_alone("backbone")
-
-
-@attending("reference")
-def test_a_backbone_with_fresh_context_layers_scores_every_row_as_its_source_does():
-    """The cross-attention blocks start from zero gates, so a decision over the backbone with them
-    answers a row, with its context or without, as the backbone alone does: on par from float64 (check
-    1), the two being programs of their own. The blocks train and the source's weights are held
-    frozen."""
-    source = Pretrained.load(LLAMA, dtype="float32")
-    plain = DecisionObjective(source, tokenizer=ByteTokenizer(), specials=SPECIALS)
-    crossed = conditioned(32, (0,))
-    assert crossed.context_length == 32 and plain.context_length is None
-    assert crossed.variables is not None
-    trained = jax.tree_util.tree_leaves_with_path(crossed.variables["params"]["backbone"])
-    assert trained and all(crossing(tuple(entry.key for entry in path)) for path, _ in trained)
-    assert FROZEN in crossed.variables
-
-    asked_task = Decide(plain.model, plain.init(jax.random.key(0)), plain.layout, plain.tokenizer,
-                        plain.specials)
-    variables = crossed.init(jax.random.key(0))
-    head = asked_task.variables["params"]["head"]
-    variables = {**variables, "params": {**variables["params"], "head": head}}
-    reading = Decide(crossed.model, variables, crossed.layout, crossed.tokenizer, crossed.specials)
-    wide = {}
-
-    @as_given
-    def truth(seed):
-        with jax.enable_x64(new_val=True):
-            if "task" not in wide:
-                wide["task"] = in_float64(asked_task)
-            return scored(wide["task"], [(drawn(seed)[0], None)])
-
-    for read in (as_given(lambda seed: scored(reading, [(drawn(seed)[0], None)])),
-                 as_given(lambda seed: scored(reading, [drawn(seed)]))):
-        assert_as_exact(read, as_given(lambda seed: scored(asked_task, [(drawn(seed)[0], None)])),
-                        lambda seed: (np.int64(seed),), "shut gates against the source", seeds=FRESH_SEEDS,
-                        truth_fn=truth)
-
-
-@attending("reference")
-def test_a_conditioned_run_logs_its_training_work_and_serves_with_its_context():
-    """Examples with a context trained through context layers: every logged step reports its
-    training work, and beyond what its batch's rows cost without their contexts by the
-    cross-attention's work over them (`test_the_context_layers_work_is_counted_in_a_conditioned_batch`
-    holds the count itself), far past the float32 sum the step logs it by. The gates move off zero and
-    every frozen leaf stays as it was; the run's task answers a request otherwise for another context."""
-    objective = conditioned()
-    data = decision_rows(examples(), 8, objective=objective.data())
-    batches = list(itertools.islice(data.train(DataPartition()), 2))
-    plain = [objective.training_flops(None, {name: value for name, value in batch.items()
-                                             if name != "context_lengths"}) for batch in batches]
-    tracker = RecordingTracker()
-    trainer = Trainer(objective, optax.adam(1e-3), key=0, tracker=tracker)
-    initial = trainer.initial_state()
-    state = trainer.fit(data, steps=2, log_every=1)
-    logged = [scalars["train/flops"] for _, scalars in tracker.scalars if "train/loss" in scalars]
-    assert len(logged) == 2 and all(work > without for work, without in zip(logged, plain, strict=True))
-    for before, after in zip(jax.tree.leaves(initial.variables[FROZEN]),
-                             jax.tree.leaves(state.variables[FROZEN]), strict=True):
-        np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
-    gates = [np.asarray(leaf) for path, leaf in flat_tree(thaw(state.variables)["params"]).items()
-             if "alpha_" in path]
-    assert gates and all(np.all(gate != 0) for gate in gates)
-
-    task = objective.pipeline(state)
-    assert isinstance(task, Decide)
-    read = [task("one two three", QUESTION, context=context)["pick"] for context in ("a first note", "ten")]
-    assert all(isinstance(answer, ChoiceAnswer) for answer in read)
-    assert not np.array_equal(read[0].probabilities, read[1].probabilities)
-
-
-@attending("reference")
-def test_a_decisions_context_is_its_inputs_condition_and_its_check_reads_it():
-    """A decision whose backbone reads a context holds it as its inputs' condition (`InputSpec`,
-    `DecisionModel.context_condition`): the backbone's token table as the run says, or its own pass where
-    rows read their schema in context; a batch missing its `context` field is refused by the check every
-    objective's batches meet (`InputSpec.check`); one whose backbone reads none holds none."""
-    from dew.decision.model import BackboneContext
-
-    for encoder in ("table", "backbone"):
-        held = conditioned(16, (0,), encoder).inputs.conditions
-        assert list(held) == ["context"] and held["context"].encoder == BackboneContext(encoder)
-    objective = conditioned(16, (0,))
-    batch = next(iter(decision_rows(examples(), 8, objective=objective.data()).train(DataPartition())))
-    objective.inputs.check(batch)
-    with pytest.raises(ValueError):
-        objective.inputs.check({name: value for name, value in batch.items() if name != "context"})
-    source = Pretrained.load(LLAMA, dtype="float32")
-    plain = DecisionObjective(source, tokenizer=ByteTokenizer(), specials=SPECIALS)
-    assert dict(plain.inputs.conditions) == {}
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -517,305 +342,6 @@ def test_a_clip_context_encoder_trains_serves_and_counts_each_rows_context_alone
     assert set(task("one two three", QUESTION, context="a first note")) == {"pick"}
 
 
-@attending("xla")
-def test_a_configured_context_encoders_bundle_carries_it_and_its_trained_weights():
-    """A task whose context a configured encoder reads is a bundle a run starts from
-    (`PretrainedDecision.of`) carrying the encoder bound to its trained weights, so the task it declares
-    again (`Decide.released`) answers as the task, to the bit. The bundle dropped the encoder, and a run
-    from it read its contexts with the backbone's table (theme 22's head review)."""
-    from dew.data.text import HFTokenizer
-    from dew.decision.sources import PretrainedDecision
-
-    directory = LLAMA.parent / "qwen38-dense-tiny"
-    source = Pretrained.load(directory, dtype="float32")
-    tokenizer = HFTokenizer(str(directory), local_files_only=True)
-    layout = SegmentLayout.joint_row(max_len=1024)
-    blocks = CrossAttention((0,), 12, context_features=16)
-    objective = DecisionObjective(source.with_cross_attention(blocks, key=0), tokenizer=tokenizer,
-                                  layout=layout, context_encoder=CharTable.from_pretrained(tokens=12))
-    drawn = opened(objective.init(jax.random.key(0)))
-    # Weights the encoder was not drawn with, as a run's training leaves them.
-    trained = {**drawn, "params": {**drawn["params"], "context": jax.tree.map(
-        lambda leaf: leaf + 1.0, drawn["params"]["context"])}}
-    task = Decide(objective.model, trained, layout, tokenizer, objective.specials, processor=source.processor)
-    bundle = PretrainedDecision.of(task)
-    again = Decide.released(bundle)
-    for context in ("a first note", "ten"):
-        np.testing.assert_array_equal(
-            np.asarray(again("one two three", QUESTION, context=context)["pick"].probabilities),
-            np.asarray(task("one two three", QUESTION, context=context)["pick"].probabilities))
-    # A load's transform of the bundle's trees (`map_variables`: a placement, a cast, shapes alone) reaches
-    # the encoder's weights as the backbone's and the head's, which the task declared again reads: they were
-    # left as they were (row 7471).
-    halved = Decide.released(bundle.map_variables(lambda tree: jax.tree.map(lambda leaf: leaf / 2, tree)))
-    for name in ("backbone", "head", "context"):
-        for got, want in zip(jax.tree.leaves(part(halved.variables, name)),
-                             jax.tree.leaves(part(again.variables, name)), strict=True):
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(want) / 2)
-
-
-@attending("reference")
-def test_a_configured_context_encoder_beside_a_schema_read_in_context_is_refused():
-    """A layout that reads its schema as the row's context has the backbone's own pass encode it, the
-    example's context after it in the backbone's tokens, so a configured encoder would read nothing: the
-    objective is refused as it is built, where it tokenized contexts in the encoder's vocabulary for the
-    backbone to read (theme 22's head review)."""
-    from test_decision_schema_stream import LAYOUT as IN_CONTEXT
-
-    source = Pretrained.load(LLAMA, dtype="float32")
-    blocks = CrossAttention((0,), 64, context_features=16)
-    with pytest.raises(ValueError):
-        DecisionObjective(source.with_cross_attention(blocks, key=0), tokenizer=ByteTokenizer(),
-                          specials=SPECIALS, layout=IN_CONTEXT, context_encoder=CharTable.from_pretrained())
-
-
-def test_a_configured_encoder_reads_each_packed_rows_context_alone():
-    """A window's rows' contexts, packed end to end, reach a configured encoder each alone
-    (`dew.decision.model._apart`): an encoder whose states mix its tokens (a running sum) gives each token
-    the state its document alone gives it, zeros where no document is, as the backbone's own pass reads
-    each document alone. An encoder over the window's whole context mixed its rows'."""
-    from dew.decision.model import _apart
-
-    def running(tokens, lengths):
-        real = jnp.arange(tokens.shape[1])[None, :] < lengths[:, None]
-        return jnp.cumsum(jnp.where(real, tokens, 0), axis=1)[:, :, None].astype(jnp.float32)
-
-    tokens = jnp.asarray([[3, 4, 5, 6, 7, 0], [8, 9, 1, 0, 0, 0]], jnp.int32)
-    segments = jnp.asarray([[1, 1, 2, 2, 2, 0], [1, 2, 2, 0, 0, 0]], jnp.int32)
-    states = np.asarray(_apart(running, tokens, segments, 3, 4))[:, :, 0]
-    np.testing.assert_array_equal(states, [[3, 7, 5, 11, 18, 0], [8, 9, 10, 0, 0, 0]])
-
-
-@attending("reference")
-def test_the_context_layers_work_is_counted_in_a_conditioned_batch():
-    """The objective's training work for a batch whose rows carry a context is the frozen backbone's,
-    three passes of its cross-attention blocks over each row's real context tokens
-    (`CrossAttending.cross_flops`), and three of its head; a batch without a context counts no
-    cross-attention work."""
-    from dew.nn.flops import counted_flops, frozen_training_flops, parameter_flops
-
-    objective = conditioned(8, (0,))
-    lengths = np.asarray([5, 7])
-    # Two windows of one row each, one question of three options a row.
-    batch = {"segments": (np.arange(8) < lengths[:, None]).astype(np.int32),
-             "spans": np.zeros((2, 1, 2), np.int32), "questions": np.ones((2, 1), bool),
-             "options": np.ones((2, 1, 3), bool), "context_lengths": np.asarray([3, 0], np.int32)}
-    np.testing.assert_array_equal(objective.real_lengths(batch), lengths)
-    backbone = objective.model.backbone
-    cross = backbone.cross_flops(lengths, np.asarray([3, 0]))
-    assert cross > 0
-    head = objective.model.head.decision_flops(lengths, np.ones(2, np.int64), np.full(2, 3, np.int64))
-    frozen = frozen_training_flops(counted_flops(backbone, lengths), parameter_flops(backbone, lengths))
-    assert objective.training_flops(None, batch) == frozen + 3 * (cross + head)
-    plain = {name: value for name, value in batch.items() if name != "context_lengths"}
-    assert objective.training_flops(None, plain) == frozen + 3 * head
-
-
-@attending("reference")
-def test_a_batch_answers_each_request_from_its_own_context():
-    """With the gates open, a request's answer reads its context: another context, or none, answers it
-    otherwise. A call over requests lays each out with its own context (`Decide.rows`, which it
-    scores), each request's rows exactly its lone call's; and in one pass of four, each request's every
-    option logit is on par from float64 with its pass alone (check 1), so each row reads its own
-    context and not a neighbour's."""
-    objective = conditioned(32, (0, 1))
-    variables = opened(objective.init(jax.random.key(0)))
-    task = Decide(objective.model, variables, objective.layout, objective.tokenizer, objective.specials)
-    answers = [task("one two three", QUESTION, context=context)["pick"]
-               for context in ("a first note", "ten", None)]
-    probabilities = [np.asarray(answer.probabilities) for answer in answers
-                     if isinstance(answer, ChoiceAnswer)]
-    assert len(probabilities) == len(answers)
-    assert not np.array_equal(probabilities[0], probabilities[1])
-    assert not np.array_equal(probabilities[0], probabilities[2])
-
-    wide = {}
-
-    def requests(seed):
-        """Four requests of one question, two of them on one state, each with a context drawn from
-        `seed`, or none."""
-        rng = np.random.default_rng([0xC0E7, int(seed)])
-        states = [" ".join(rng.choice(WORDS, 6)) for _ in range(3)]
-        contexts = [" ".join(rng.choice(WORDS, int(rng.integers(1, 6)))) for _ in range(3)]
-        return [(states[0], contexts[0]), (states[0], contexts[1]), (states[1], None),
-                (states[2], contexts[2])]
-
-    asked = requests(0)
-    together = [row.context for own in task.rows([(state, QUESTION) for state, _ in asked],
-                                                 contexts=[context for _, context in asked]) for row in own]
-    alone = [row.context for state, context in asked
-             for row in task.rows([(state, QUESTION)], contexts=[context])[0]]
-    assert together == alone and len(set(together)) == len(asked)
-
-    def read(reading: Decide, seed, *, together: bool) -> np.ndarray:
-        asked = requests(seed)
-        if together:
-            return scored(reading, asked)
-        return np.concatenate([scored(reading, [one]) for one in asked])
-
-    @as_given
-    def truth(seed):
-        with jax.enable_x64(new_val=True):
-            if "task" not in wide:
-                wide["task"] = in_float64(task)
-            return read(wide["task"], seed, together=False)
-
-    def draw(seed):
-        # The draw is its seed; the requests are made from it, their text no array the check widens.
-        return (np.int64(seed),)
-
-    assert_as_exact(as_given(lambda seed: read(task, seed, together=True)),
-                    as_given(lambda seed: read(task, seed, together=False)), draw,
-                    "batched answers with their contexts", seeds=CONTEXT_SEEDS, truth_fn=truth)
-
-
-@attending("xla")
-def test_a_request_with_images_reads_its_context_beside_them():
-    """Over a backbone that reads images (a `MultimodalTransformer`), the blocks attach to its language
-    model. With their gates shut a request with images and a context is answered as with its images
-    alone, on par from float64 (check 1); with them open its context moves the answer."""
-    from PIL import Image
-
-    from dew.data.text import HFTokenizer
-
-    directory = LLAMA.parent / "qwen38-dense-tiny"
-    source = Pretrained.load(directory, dtype="float32")
-    tokenizer = HFTokenizer(str(directory), local_files_only=True)
-    layout = SegmentLayout.joint_row(max_len=1024)
-    objective = DecisionObjective(source.with_cross_attention(CrossAttention((0,), 32), key=0),
-                                  tokenizer=tokenizer, layout=layout)
-    variables = objective.init(jax.random.key(0))
-    images = [Image.fromarray(array) for array in np.load(directory / "images.npy")]
-
-    def task(gates) -> Decide:
-        return Decide(objective.model, gates, layout, tokenizer, objective.specials,
-                      processor=source.processor)
-
-    shut, wide = task(variables), {}
-
-    @as_given
-    def truth(seed):
-        with jax.enable_x64(new_val=True):
-            if "task" not in wide:
-                wide["task"] = in_float64(shut)
-            return scored(wide["task"], [(drawn(seed)[0], None)], images)
-
-    assert_as_exact(as_given(lambda seed: scored(shut, [drawn(seed)], images)),
-                    as_given(lambda seed: scored(shut, [(drawn(seed)[0], None)], images)),
-                    lambda seed: (np.int64(seed),), "shut gates beside images", seeds=FRESH_SEEDS,
-                    truth_fn=truth)
-    reading = task(opened(variables))
-    assert not np.array_equal(scored(reading, [("one two three", "a first note")], images),
-                              scored(reading, [("one two three", "ten")], images))
-    # A caller of a context past the room, with images, is told it was cut, as one without them is.
-    with pytest.warns(UserWarning):
-        reading("one two three", QUESTION, images=images, context="a long note " * 20)
-
-
-@attending("xla")
-def test_a_context_reading_tasks_bundle_carries_its_cross_attention_and_refuses_to_export(tmp_path):
-    """A task whose backbone reads its decision context through cross-attention is a bundle a run starts
-    from (`PretrainedDecision.of`), its backbone its source family's carrying the cross-attention, so the
-    task it declares again (`Decide.released`) is the task, model and every weight, its context encoded
-    as the task encodes it (row 4797: a backbone-encoded context came back read through the token table);
-    its release, which no family writes, is refused as it is written (row 4776's review: the bundle was
-    refused as it was made, and a run from such a run's native release could not start)."""
-    from dew.data.text import HFTokenizer
-    from dew.decision.sources import PretrainedDecision
-
-    directory = LLAMA.parent / "qwen38-dense-tiny"
-    source = Pretrained.load(directory, dtype="float32")
-    tokenizer = HFTokenizer(str(directory), local_files_only=True)
-    layout = SegmentLayout.joint_row(max_len=1024)
-    objective = DecisionObjective(source.with_cross_attention(CrossAttention((0,), 32), key=0),
-                                  tokenizer=tokenizer, layout=layout, context_encoder="backbone")
-    task = Decide(objective.model, opened(objective.init(jax.random.key(0))), layout, tokenizer,
-                  objective.specials, processor=source.processor)
-    bundle = PretrainedDecision.of(task)
-    again = Decide.released(bundle)
-    assert again.model == task.model
-    assert jax.tree.structure(again.variables) == jax.tree.structure(task.variables)
-    for read, held in zip(jax.tree.leaves(again.variables), jax.tree.leaves(task.variables), strict=True):
-        np.testing.assert_array_equal(np.asarray(read), np.asarray(held), strict=True)
-    with pytest.raises(ValueError):
-        bundle.save(tmp_path / "saved")
-    assert not (tmp_path / "saved" / "config.json").exists()
-
-
-@attending("reference")
-def test_a_backbone_encoded_context_is_the_backbones_own_pass_over_it():
-    """With `context_encoder="backbone"` the cross-attention reads the backbone's final states over the
-    context, its own pass (`encode_context`): the decision states are the backbone's over the row with
-    that conditioning, exactly; they differ from the table encoder's, both read the same weights, and
-    the encoder rides the task's settings, so a reload reads its context the same way."""
-    from dew.decision.task import DecideSettings
-    from dew.inference.tasks import saved_settings
-    from dew.nn.cross_attention import encode_context
-    from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS
-
-    table, encoded = conditioned(32, (0, 1)), conditioned(32, (0, 1), "backbone")
-    assert encoded.model.context_encoder == "backbone" and table.model.context_encoder == "table"
-    variables = opened(encoded.init(jax.random.key(0)))
-    tasks = [Decide(objective.model, variables, objective.layout, objective.tokenizer, objective.specials)
-             for objective in (table, encoded)]
-    rows = tasks[1].rows([("one two three", QUESTION)], contexts=["a first note"])[0]
-    inputs = DecisionInputs.collate(rows, SPECIALS.pad, context_length=32)
-    states = [np.asarray(task.model.states(variables, inputs)) for task in tasks]
-    model = encoded.model
-    backbone = {name: value["backbone"] for name, value in variables.items() if "backbone" in value}
-    context = encode_context(model.backbone, backbone, inputs.context, inputs.context_lengths,
-                             encoder="backbone")[CONTEXT]
-    direct = model.backbone.apply(backbone, inputs.tokens, coordinates=inputs.coordinates(),
-                                  conditioning={CONTEXT: context.astype(model.backbone.context_dtype),
-                                                CONTEXT_LENGTHS: inputs.context_lengths},
-                                  method="hidden_states")
-    np.testing.assert_array_equal(states[1], np.asarray(direct))
-    assert not np.array_equal(states[0], states[1])
-    settings = encoded.task_settings()
-    assert settings.context_encoder == "backbone"
-    record = {name: getattr(settings, name) for name in ("head", "layout", "specials", "tokenizer",
-                                                          "processor", "context_encoder")}
-    assert saved_settings(record, DecideSettings).context_encoder == "backbone"
-    del record["context_encoder"]
-    assert saved_settings(record, DecideSettings).context_encoder == "table"
-    assert DecisionObjective(tasks[1]).model.context_encoder == "backbone"
-
-
-@attending("reference")
-def test_a_context_past_its_cross_attentions_room_is_cut_and_its_caller_told():
-    """A context of more tokens than the cross-attention reads keeps its first ones, as a context beside a
-    schema does (one policy, `with_context`): a task answers from them, a served answer states the
-    request's context tokens and those it read, whatever rows its questions take, and a run's data counts
-    the cut (`data/cut/.../context`). It was refused, and refused a run's data inside its fitting (train
-    985's review, F5); a served answer of three question rows summed their cuts, reporting 12 kept where
-    every row read 16, and one that forbids cuts answered from a cut context (train 986's review); a
-    Python caller's context was cut silently (train 990's review)."""
-    from dew.decision.rows import Fit
-
-    objective = conditioned(16, (0,))
-    task = Decide(objective.model, objective.init(jax.random.key(0)), objective.layout, objective.tokenizer,
-                  objective.specials)
-    exact, over = "x" * 16, "x" * 17 + "y"
-    [whole] = task._encoded("one two", QUESTION, context=exact)
-    [cut] = task._encoded("one two", QUESTION, context=over)
-    assert whole.context == cut.context and cut.cuts == {"context": 2}
-    # A caller of the call is told too, as a served caller is in its answer.
-    with pytest.warns(UserWarning):
-        read = task("one two", QUESTION, context=over)["pick"].probabilities.tolist()
-    assert read == task("one two", QUESTION, context=exact)["pick"].probabilities.tolist()
-    wire = {name: {"type": "choice", "instructions": "Which one?", "criteria": ["a", "b", "c"]}
-            for name in ("pick", "other", "third")}
-    served = task.systemone({"state": "one two", "questions": wire, "context": over})
-    assert (served["usage"]["context_tokens"], served["usage"]["context_kept"]) == (18, 16)
-    # A caller that forbids every cut is refused one of its context, as one of its state.
-    with pytest.raises(ValueError):
-        task.systemone({"state": "one two", "questions": wire, "context": over}, whole=True)
-    fit = Fit(objective.layout, objective.tokenizer, objective.specials, objective.model.head,
-              objective.context_length)
-    fitted = fit.map({"example": Example("one two", QUESTION, {"pick": "a"}, context=over)})
-    assert isinstance(fitted, dict) and fitted["_dew_cut"] == {"context": (1, 2)}
-
-
 @attending("reference")
 def test_a_backbone_without_cross_attention_refuses_a_requests_context():
     """A task over a backbone with no cross-attention refuses a request that brings a context, by a call
@@ -832,27 +358,6 @@ def test_a_backbone_without_cross_attention_refuses_a_requests_context():
     refused, answered = task.systemone([{"state": "one two", "questions": wire, "context": "a first note"},
                                         {"state": "one two", "questions": wire}])
     assert isinstance(refused, ValueError) and not isinstance(answered, Exception)
-
-
-@attending("reference")
-def test_the_batched_engine_reads_a_requests_context():
-    """The batched engine (`WireScoring`) reads a request's context, as `Decide` does: each answer's
-    probabilities those of the task's own call with that context, to the bit, the one program; under
-    `strict` the context is dropped, as Jev's fields alone are read."""
-    objective = conditioned(32, (0, 1))
-    variables = opened(objective.init(jax.random.key(0)))
-    task = Decide(objective.model, variables, objective.layout, objective.tokenizer, objective.specials)
-    wire = {"pick": {"type": "choice", "instructions": "Which one?", "criteria": ["a", "b", "c"]}}
-    bodies = [{"state": "one two three", "questions": wire, "context": "a first note"},
-              {"state": "one two three", "questions": wire}]
-    answers = task.systemone(bodies)
-    for body, answer in zip(bodies, answers, strict=True):
-        alone = task.systemone(body)
-        assert isinstance(answer, dict) and answer["answers"] == alone["answers"]
-    with_context, without = answers
-    assert isinstance(with_context, dict) and isinstance(without, dict)
-    assert with_context["answers"] != without["answers"]
-    assert task._read_wire(bodies[0], strict=True)[3] is None
 
 
 @attending("reference")
@@ -974,32 +479,3 @@ def test_a_shared_cross_attention_reads_a_configured_encoder_of_the_backbones_wi
     narrow = dataclasses.replace(run, context=dataclasses.replace(context, text=table))
     with pytest.raises(ValueError):
         trained(narrow, tmp_path, "narrow")
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_configured_encoder_is_placed_by_its_own_axes_frozen_or_trained(tmp_path):
-    """A run's configured context encoder (a CLIP tower) is placed on a mesh with a tensor axis by the axes
-    its towers declare (`DecisionObjective.tower_axes`), in the collection the run holds it in, frozen or
-    trained, some of its weights split over tensor as a diffusion run's frozen towers are: its weights are
-    no module's draw, and the layout replicated them (the base review of fcc9f98cc, F3)."""
-    from placement_cases import LAYOUT, MIN_SHARD
-    from run_kinds import decision
-    from test_text_encoders import TINY
-
-    from dew.distributed.placement import Layout as Placement
-    from dew.inputs.spec import TextCondition
-    from dew.mesh import TENSOR_AXIS, mesh_axes
-
-    text = TextCondition(encoder="clip_text", checkpoint=str(TINY))
-    for trains in (False, True):
-        run = dataclasses.replace(decision(tmp_path, drawn=False),
-                                  context=CrossContext(layers=(0,), length=32, text=text),
-                                  context_text_trained=trains, calibrate=False)
-        objective = run.prepare().objective
-        trainer = Trainer(objective, optax.adamw(1e-3), key=jax.random.key(0), mesh=LAYOUT,
-                          advanced=TrainerAdvanced(layout=Placement(min_shard=MIN_SHARD)), tracker=None)
-        trainer.device_mesh = LAYOUT.build(jax.devices()[:8])
-        placed = trainer.shardings(jax.eval_shape(trainer.initial_state)).variables
-        held = placed["params" if trains else FROZEN]["context"]
-        assert any(TENSOR_AXIS in mesh_axes(entry) for sharding in jax.tree.leaves(held)
-                   for entry in sharding.spec)

@@ -1908,8 +1908,15 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),
                    queries, keys, table, page, spans.per_span,
-                   tuple(padded_side(param, padded_q, padded_k, padded_d, widened=False)
-                         for param in hooks.query.sides))
+                   tuple(padded_side(param, padded_q, padded_k, _prologue_columns(param, padded_d, widths),
+                                     widened=False) for param in hooks.query.sides))
+
+
+def _prologue_columns(param: Side, width: int, widths: Callable[[int], int]) -> int:
+    """The columns a launch loads a query prologue's parameter at (`padded_side`): a row's entries
+    (`Kind.OUTPUT`, a rotation's angles) at their own, padded as a head is (`widths`), so a consumer holds
+    no zeros past them; every other at the query's padded `width`."""
+    return widths(param.value.shape[-1]) if kind_of(param) is Kind.OUTPUT else width
 
 
 def kept_dtype(dtype) -> str:
