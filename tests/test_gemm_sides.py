@@ -431,3 +431,52 @@ def test_epilogue_capable_answers_whether_the_selected_launch_takes_an_epilogue(
     with generation.assumed("sm80"), generation.chosen(grouped_matmul=kernel), generation.routes() as found:
         assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16) is capable
     assert not found
+
+
+def _row_and_depth_scaled(x, r, g):
+    return x * r[:, None] * g[None, :]
+
+
+def test_an_amperes_prologue_reads_its_16_bit_side_vectors_whole():
+    """A prologue of bf16 side vectors, one over its rows and one over its depth, on an A100's template: its
+    launch lowers (row 15309: a bf16 depth vector's slice read from global memory took no whole 32-byte
+    sector), and interpreted its value is XLA's exactly over small integers, the side read at fp32 and
+    rounded back to its own dtype before the prologue sees it."""
+    from kernel_compile import lowered_for
+
+    draw = np.random.default_rng(71)
+    x = jnp.asarray(draw.integers(-3, 4, (128, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-3, 4, (128, 128)), jnp.bfloat16)
+    r = jnp.asarray(draw.integers(-2, 3, (128,)), jnp.bfloat16)
+    g = jnp.asarray(draw.integers(-2, 3, (128,)), jnp.bfloat16)
+
+    def product(x, w, r, g):
+        prologue = Hook(_row_and_depth_scaled, (Side(r, ('rows',)), Side(g, ('depth',))))
+        return gemm.gemm(x, w, prologue=prologue, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.chosen(grouped_matmul="mosaic"):
+        lowered_for(product, (x, w, r, g), "sm80")
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="xla"):
+        expected = jax.jit(product)(x, w, r, g)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
+        actual = jax.jit(product)(x, w, r, g)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+@pytest.mark.parametrize(("kernel", "x64", "capable"), [("cutlass", False, False), ("mosaic", False, True),
+                                                        ("mosaic", True, False)],
+                         ids=["cutlass", "template", "template under x64"])
+def test_epilogue_capable_answers_for_the_epilogue_a_call_hands_it(kernel, x64, capable):
+    """`gemm.epilogue_capable` of a real epilogue, a bfloat16 bias's `[1, N]` fp32 side
+    (`projections.bias_epilogue`), on abstract operands: CUTLASS named takes no epilogue, the template named
+    takes it, and the template named where x64 is enabled refuses the product itself, which answers False
+    rather than raising; each reporting nothing."""
+    from dew.nn.kernels.projections import bias_epilogue
+
+    rows = jax.ShapeDtypeStruct((ROWS, DEPTH), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((DEPTH, WIDTH), jnp.bfloat16)
+    hook = bias_epilogue(jnp.zeros((WIDTH,), jnp.bfloat16), WIDTH, jnp.bfloat16)
+    with (jax.enable_x64(new_val=x64), generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
+          generation.routes() as found):
+        assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16, epilogue=hook) is capable
+    assert not found

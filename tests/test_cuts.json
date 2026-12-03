@@ -2258,8 +2258,8 @@
 "tests/test_hf_decoder_hybrids.py::test_a_hybrid_qwen_model_written_without_its_source_states_its_fields_and_reloads[trunk-qwen35-moe-native-tiny]",
 "tests/test_hf_decoder_hybrids.py::test_a_hybrid_qwen_model_written_without_its_source_states_its_fields_and_reloads[trunk-qwen35-tiny]",
 "tests/test_hf_decoder_hybrids.py::test_a_qwen35_checkpoint_decodes_as_it_scores_in_parallel",
-"tests/test_hf_decoder_hybrids.py::test_a_qwen3_next_checkpoint_decodes_as_it_scores_in_parallel",
-"tests/test_hf_decoder_hybrids.py::test_gemma3n_decodes_through_the_cache_as_it_scores_in_parallel",
+"tests/test_hf_decoder_hybrids.py::test_a_checkpoint_decodes_through_its_cache_as_it_scores_in_parallel[qwen3_next]",
+"tests/test_hf_decoder_hybrids.py::test_a_checkpoint_decodes_through_its_cache_as_it_scores_in_parallel[gemma3n]",
 "tests/test_hf_decoder_hybrids.py::test_gemma4_logits_match_the_reference_implementation[gemma4-ple]",
 "tests/test_hf_decoder_hybrids.py::test_qwen3_next_logits_match_the_reference_implementation",
 "tests/test_hf_decoder_hybrids.py::test_the_fused_delta_net_projection_is_read_by_key_head_group"
