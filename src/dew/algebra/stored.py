@@ -134,9 +134,11 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     others, `dew.algebra.derive._classed`), traced afresh, its appended parameters, literals and
     shapes replayed once the whole entry reads (`assembled(record, decoded=..., ...)` its forms, each decoded
     term checked against the region, `_Decoded`, a rescale reading an exponential of `rescaled`, those its
-    declaration's own rescale reads, `_operated`); None where none is stored, or where the entry fails to
-    open, is not its own (`_summed`) or fails to decode (counted `invalid`, derived afresh past). Read from
-    Dew's cache where it holds the entry, else from the read-only ones (`shipped`)."""
+    declaration's own rescale reads, `_operated`); None where none is stored. Read from Dew's cache where it
+    holds the entry, else from the read-only ones (`shipped`). An entry that fails to open, is not its own
+    (`_summed`) or fails to decode raises, its path named: entries are written whole (`written`) under a key
+    of the code, egglog and JAX that read them (`key`), so such an entry is no state a run leaves, and none is
+    ever read in its region's place."""
     for held in (directory(), shipped()):
         path = os.path.join(held, f"{name}.json")
         try:
@@ -145,9 +147,6 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
             break
         except FileNotFoundError:
             continue
-        except OSError as unreadable:
-            _invalid(path, unreadable)
-            return None
     else:
         _log.debug("no stored derivation %s: derived afresh", name)
         return None
@@ -156,10 +155,7 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
         made = bound(record, region, assembled, rescaled=rescaled)
     except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
             ConvertError) as failed:
-        # ConvertError: an argument of a sort its constructor does not take; OverflowError: a float past
-        # range; RecursionError: a value nested past Python's depth.
-        _invalid(path, failed)
-        return None
+        raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
     kernel_report.record_stored("hit")
     return made, record
 
@@ -257,11 +253,6 @@ def _summed(name: str, body: str) -> str:
     """The digest an entry `name` of text `body` is written under: an entry is read only where it is its
     own."""
     return hashlib.blake2b(f"{name}\n{body}".encode(), digest_size=20).hexdigest()
-
-
-def _invalid(path: str, failed: Exception) -> None:
-    _log.warning("the stored derivation %s fails to read (%s): derived afresh", path, failed)
-    kernel_report.record_stored("invalid")
 
 
 def stored(name: str, region: terms.Region, params_from: int, literals_from: int, shapes_from: int,

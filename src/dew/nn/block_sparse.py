@@ -39,7 +39,7 @@ from dew.nn.inspection import INDEXER_COLLECTION, QK
 from dew.nn.kernels.templates import attention_route
 from dew.nn.kv_cache import cached_validity
 from dew.nn.mixer_base import MixerContext
-from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention
+from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention, gated
 from dew.nn.mla import indexer_log_target, sow_selection
 from dew.nn.precision import at_least_fp32, compensated_sum, float32_einsum
 from dew.nn.residuals import Residual
@@ -584,16 +584,30 @@ class BlockSparseSelfAttention(CausalSelfAttention):
     """InfLLM-V2's dense cut (`infllm_attention`): fewer keys attend densely."""
 
     reads: ClassVar[frozenset[str]] = frozenset()
+    prologued: ClassVar[bool] = False
+    """Its selection gates on its heads normed and rotated (`moba_gate`, InfLLM's and MSA's), so its call
+    takes them so (`CausalSelfAttention.prologued`)."""
 
-    def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None):
+    def _attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
+                  prologues=None, gate=None):
+        """`_selection_attended`'s attention, its output gate (`CausalSelfAttention._gated_here`) applied
+        after it (`mixers.attention.gated`), as no attention call of its own takes it."""
+        attention = self._selection_attended(masking, positions, append, sinks, train, bias=bias,
+                                             hidden=hidden, prologues=prologues)
+        return attention if gate is None else gated(attention, gate, self.ctx.output_gate_activation)
+
+    def _selection_attended(self, masking, positions, append, sinks, train: bool, *, bias=None, hidden=None,
+                            prologues=None):
         """The attention over each query's selected chunks (`selected_attention`), its selection MoBA's over
         the call's keys in each document's chunks (`moba_chunks`): an uncached call's its own tokens, by
         their documents and validity; a cached call's its cache's filled slots (`cached_validity`), its
         queries at the slots they were written to. The kernel reads the call's real keys alone, so a chunk
         whose run spans a key the call hides reads none of it. The gate's selection is sown (`SELECTIONS`)
         for a caller that opens the collection: its scores, the windows each query may take, its budget.
-        `sinks` (a head's, or a query's own projected) join each query's softmax over its selection."""
+        `sinks` (a head's, or a query's own projected) join each query's softmax over its selection. Its heads
+        come normed and rotated (`prologued`), so it is given no `prologues`."""
         del positions, train
+        assert prologues is None, "a block-selected call's heads are taken normed and rotated"
         query, key, value = masking.query, masking.key, masking.value
         rows, keys = key.shape[:2]
         groups = masking.groups

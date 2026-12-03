@@ -1,6 +1,6 @@
 """Dew: a grouped product's CUTLASS launches (`CutlassGmm`, `CutlassTgmm`: the dew-cutlass wheel's grouped
 GEMM and weight gradient as XLA FFI calls), `grouped_matmul`'s, and the record of the kernel its build holds
-(`cutlass_tile`, `cutlass_built_for`)."""
+(`cutlass_tile`)."""
 
 from __future__ import annotations
 
@@ -67,13 +67,6 @@ build names (`cutlass_tile`): a B200 build's 2-SM kernel, its tile one warpgroup
 Dew's `tcgen05` takes no product of (dew-cutlass-cu13 0.2.4's sm100 record refused by `Tiles`, 2026-12-01)."""
 
 
-def cutlass_built_for(generation_name: str) -> str | None:
-    """The generation of the installed dew_cutlass's kernels a GPU of `generation_name` runs, as the wheel
-    dispatches on its compute capability (`dew_cutlass.architecture`, the one statement of it); None where
-    the wheel is not installed or runs none there."""
-    return generation.cutlass_built().get(generation_name)
-
-
 class _Cutlass(_GroupedLaunch[tiling.Tiles]):
     """CUTLASS's grouped GEMMs (`kernels/cutlass`, the dew-cutlass wheel) as XLA FFI calls: on Ampere and
     every 8.x part, CUTLASS 2's grouped kernel; on Hopper, CUTLASS 3's pointer-array cooperative kernel on a
@@ -85,12 +78,12 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
     config_cls: ClassVar[type[tiling.Tiles]] = tiling.Tiles
 
     def eligible(self, ba, target) -> bool:
-        return cutlass_built_for(target.generation) is not None and self.in_contract(ba)
+        return generation.cutlass_build(target) is not None and self.in_contract(ba)
 
     def tile(self, ba) -> tiling.Tiles | None:
         """The record of the kernel the build holds for the GPU being selected for (`generation.gpu_target`,
-        `cutlass_built_for`) writing the call's output (`cutlass_tile`); None where it holds none."""
-        built = cutlass_built_for(generation.gpu_target().generation)
+        `generation.cutlass_build`) writing the call's output (`cutlass_tile`); None where it holds none."""
+        built = generation.cutlass_build(generation.gpu_target())
         return None if built is None else cutlass_tile(built, ba.arguments['out_dtype'])
 
     @staticmethod
