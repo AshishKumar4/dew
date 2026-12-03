@@ -144,7 +144,8 @@ class Chunk(recurrence.Gated):
     it is off, as a decode token's are (`recurrence.Step`).
 
     `query` and `key` `[B, S, Hk, Dk]`, `value` `[B, S, Hv, Dv]`, each key head serving `Hv // Hk`
-    value heads. `log_decay` is `[B, S, Hv]` (scalar) or `[B, S, Hv, Dk]` (vector), or with the gates
+    value heads. `log_decay` is `[B, S, Hv]` (scalar), `[Hv]` for a token-independent simple GLA slope,
+    or `[B, S, Hv, Dk]` (vector), or with the gates
     `gate` `[B, S, Hv]`, `log_a` and `bias` `[Hv]`. `beta` `[B, S, Hv]` is the write gate (a raw beta
     with the gates), `skip` `[Hv]` the skip's `D`, `z` `[B, S, Hv, Dv]` and `weight` `[Dv]` the
     epilogue's, `rate` `[Hv]` a rated decay's, at most zero (`recurrence.Hooks.rated`). `state`
@@ -244,12 +245,15 @@ def _read_checked(hooks: recurrence.Hooks, operands: Chunk) -> dict:
         if name in given and given[name].shape != like.shape:
             raise ValueError(f"{name} is {like.shape}, as its side's operand, not {given[name].shape}")
     ranks = {'scalar': 3, 'vector': 4}
-    if 'log_decay' in given and given['log_decay'].ndim != ranks[hooks.decay]:
+    slope = ('log_decay' in given and given['log_decay'].shape == (value.shape[2],)
+             and simple_gla(hooks))
+    if 'log_decay' in given and not slope and given['log_decay'].ndim != ranks[hooks.decay]:
         raise ValueError(f"a {hooks.decay} decay is {ranks[hooks.decay]}-dimensional, [B, S, Hv"
                          f"{', Dk' * (hooks.decay == 'vector')}], not {given['log_decay'].shape}")
     tokens = given['query'].shape[1]
     stepped = {name: given[name].shape[1] for name in ('key', 'value', 'beta') if name in given}
-    held = {name: given[name].shape[1] for name in ('log_decay', 'z') if name in given}
+    held = {name: given[name].shape[1] for name in ('log_decay', 'z')
+            if name in given and given[name].ndim > 1}
     for name in ('starts', 'valid'):
         if getattr(operands, name) is not None:
             held[name] = getattr(operands, name).shape[1]
@@ -284,6 +288,8 @@ def _prologue_of(hooks: recurrence.Hooks, operands: Chunk, dtype) -> tuple:
         if hooks.erase != 'tied' or hooks.turns or hooks.coupled is not None or hooks.substeps > 1:
             raise ValueError(f"a padded token keeps the memory through its decay, write gate and value decay "
                              f"alone (`Chunk.valid`): {hooks}'s transition has more")
+        if (slope := given.get('log_decay')) is not None and slope.ndim == 1:
+            given = {**given, 'log_decay': jnp.broadcast_to(slope, given['value'].shape[:3])}
         given = _padded_zero(given, jnp.asarray(operands.valid, bool))
     query, key, value = given['query'], given['key'], given['value']
     dtype = jnp.result_type(query, key, value) if dtype is None else jnp.dtype(dtype)
@@ -303,6 +309,8 @@ def _prologue_of(hooks: recurrence.Hooks, operands: Chunk, dtype) -> tuple:
     beta = jnp.ones(value.shape[:3], work) if beta is None else beta
     if operands.valid is not None:
         # A padded token's decays and its write gate none: exp(0) = 1 and beta = 0 keep the memory.
+        if g.ndim == 1:
+            g = jnp.broadcast_to(g, value.shape[:3])
         valid = jnp.asarray(operands.valid, bool)
         g = jnp.where(valid.reshape(*valid.shape, *(1,) * (g.ndim - 2)), g, 0.0)
         beta = jnp.where(valid[..., None], beta, 0.0)
@@ -430,7 +438,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         return port_kernel(query, key, value, g, beta, state, starts, max_segments=max_segments, scale=scale,
                            wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
                            forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
-                           decay_grad=decayed, skip=None if hooks.delta else skip, rounded=rounded,
+                           decay_grad=decayed, unit_write=values_gated, skip=None if hooks.delta else skip,
+                           rounded=rounded,
                            firsts=firsts, readout=readout, apart=apart, values_gated=values_gated,
                            unit_pairs=unit_pairs, decay_bound=decay_bound, turns=hooks.turns,
                            turn=given.get('turn'), transition=transition, reads=reads,
@@ -447,12 +456,15 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         # (interpreted). A template run given an epilogue (`fused`) returns its output normed.
         carried = None if forked is None else forked.carrying(*walked)
         wide, own = _read_once(value, work)
+        if g.ndim == 1 and kernel != 'mosaic_gpu':
+            g = jnp.broadcast_to(g, value.shape[:3])
         on_template = kernel == 'mosaic_gpu' and not hooks.delta
         if kernel == 'mosaic_gpu':
             out, final = _on_template(hooks, query, key, own, g, beta, state, skip if on_template else None,
                                       turn, starts=starts, firsts=firsts, forked=carried,
                                       wide=False if fused else fused_wide,
-                                      reads=_transition(hooks, correction)[1], decayed=decayed, **forms,
+                                      reads=_transition(hooks, correction)[1], decayed=decayed,
+                                      unit_write=values_gated, **forms,
                                       **fused)
             if fused:
                 return out, final
@@ -1388,7 +1400,7 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
 def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
                 scale: float | None = None, wide: bool = False, bound: float | None = None,
                 product: str = 'forward', report: bool = True, delta: bool = True, decayed: bool = True,
-                decay_grad: bool = True, forked: Forked | None = None, skip=None,
+                decay_grad: bool = True, unit_write: bool = False, forked: Forked | None = None, skip=None,
                 rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
                 values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
                 turns: int = 0, turn=None, transition: bool = False, reads=None,
@@ -1411,7 +1423,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
             launched[0], launched[1], value, g, beta, state, starts, firsts, skip, launched[2],
             max_segments=max_segments, scale=scale, delta=delta, wide=wide, bound=bound, rounded=rounded,
             apart=apart, values_gated=values_gated, unit_pairs=unit_pairs, decay_bound=decay_bound,
-            decayed=decay_grad, reads=reads, gate=gate, weight=weight,
+            decayed=decay_grad, unit_write=unit_write, reads=reads, gate=gate, weight=weight,
             **({} if normed is None else {"normed": normed}))
     _, shard_key, shard_value, *_ = shards
     if turns and call is not None:
@@ -1726,7 +1738,8 @@ def _shard_specs(shape: tuple[int, ...], key_heads: int, decay_ndim: int) -> tup
     rows, heads = grouped_heads(shape, key_heads)
     P = jax.sharding.PartitionSpec
     four = P(rows, None, heads, None)
-    return four, P(rows, None, heads), P(rows, heads, None, None), P(*four[:decay_ndim]), P(rows, None)
+    decay = P(heads) if decay_ndim == 1 else P(*four[:decay_ndim])
+    return four, P(rows, None, heads), P(rows, heads, None, None), decay, P(rows, None)
 
 
 def template_rule(query, key, value, g, beta, state=None, starts=None, firsts=None, skip=None,
