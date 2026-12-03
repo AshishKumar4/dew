@@ -2253,6 +2253,7 @@ def _staged_halves(family: mosaic.Family, stages: list, group: tuple, mine: tupl
     boundary = zero_neighbours_of(family, shares, step, (first, start, end), steps, block_k,
                                   aligned_skip=halves is None, slab=slab)
     family.published()
+    # False: stated bounds filling the steps whole (a dense call's), nothing zeroed and no meeting.
     if halves is not None and boundary is not False:
         pl.when(boundary)(lambda: family.meet(halves))
     return rows_stage.at[:, mine_depth].transpose((1, 0)), cotangent_stage

@@ -115,3 +115,33 @@ def test_a_split_kernel_gradient_reads_each_groups_side_operand_at_its_own_group
     with generation.assumed("sm90"):
         for splits in (1, 2):
             np.testing.assert_array_equal(np.asarray(dew(splits)), expected, err_msg=f"at {splits} runs")
+
+
+@INTERPRETS
+@pytest.mark.parametrize("rows", [229, 256])
+def test_a_dense_kernel_gradient_of_two_consumers_rotates_its_ring_and_sums_every_row(rows, monkeypatch):
+    """A dense kernel gradient on an A100 at two consumers over three slots, interpreted: its steps stated
+    to its walk (`_tgmm_scheduled`'s `dense_steps`), the walk rotates its ring (`_Walk.rotations` taken),
+    and its product over small integers is exact at 229 rows (eight 32-row steps, not a rotation's
+    multiple, the last step's 5 rows its group's alone: the stated bounds' zeroing past them) and at 256
+    (eight whole steps, nothing zeroed). Red where the dense call's steps were read from its group tables:
+    traced, its walk did not rotate."""
+    from dew.nn.kernels.templates import mosaic_sm80
+
+    rotated = []
+    rotations = mosaic_sm80._Walk.rotations
+
+    def counted(self, *args, **kwargs):
+        rotated.append(True)
+        return rotations(self, *args, **kwargs)
+
+    monkeypatch.setattr(mosaic_sm80._Walk, "rotations", counted)
+    draw = np.random.default_rng(2253)
+    x = jnp.asarray(draw.integers(-3, 4, (rows, 128)), jnp.bfloat16)
+    dy = jnp.asarray(draw.integers(-3, 4, (rows, 64)), jnp.bfloat16)
+    tiles = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync")
+    with generation.assumed("sm80"):
+        dw = mosaic_gpu.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+                             multiprocessors=1, interpret=grouped_launch.INTERPRETED, dense=True)
+    np.testing.assert_array_equal(np.asarray(dw)[0], np.asarray(x, np.float32).T @ np.asarray(dy, np.float32))
+    assert rotated
