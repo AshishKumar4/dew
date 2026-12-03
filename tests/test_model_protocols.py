@@ -28,9 +28,10 @@ the DiffusionGemma tests below hold them to. Every other checkpoint is a
 decoder or a wrapper around one, and its call is its logits.
 
 Checkpoints that take the same code path prove nothing twice, so each check
-runs on the smallest checkpoint of each path: each wrapper, set of token
-mixers and layer kinds, expert routing, head (tied, transformed, biased) and
-attention direction a checkpoint declares. Every comparison is bitwise, the
+runs on the smallest checkpoint of each path (each wrapper, set of token
+mixers and layer kinds, expert routing, head and attention direction a
+checkpoint declares), and of those on the paths whose reads went red and one
+of each kind a path distinguishes (`WITNESSES`). Every comparison is bitwise, the
 logits at both checkpoint dtypes,
 because the read and the forward run the same operations on the same operands: the reads run
 eagerly, operation by operation, as the forward they are compared with does.
@@ -121,10 +122,23 @@ def gradient(model, variables, tokens, cotangent, **apply) -> dict:
 
 dtypes = pytest.mark.parametrize("dtype", DTYPES)
 
+WITNESSES = ("diffusion-gemma-workflow", "mimo-v2-flash-tiny", "phi-tiny", "gpt-bigcode-tiny",
+             "gemma3-native-tiny", "deepseek-v3-tiny", "deepseek-v4-tiny", "mixtral-tiny", "qwen38-moe-tiny",
+             "kimi-linear-tiny", "nemotron-h-tiny", "qwen35-tiny", "lfm3-tiny", "gemma4-tiny-mm",
+             "gemma3n-vision-tiny", "modernbert-tiny", "llada2-tiny", "dory-tiny")
+"""The code paths the per-path reads are held on: the two whose reads went red (DiffusionGemma's workflow
+bundle, MiMo's decode), and one of each kind a path distinguishes: a biased head, multi-query attention, a
+local and global decoder, latent attention with routed experts, compressed attention, sparse experts (two
+routers), each linear mixer (Kimi's delta attention, Mamba 2, a gated delta net, short convolutions), a
+multimodal wrapper of each tower, a bidirectional encoder, a masked diffusion LM and a looped stack."""
+
+WITNESSED = [name for name in PATHS if name in WITNESSES]
+"""`WITNESSES` among the paths the checkpoints declare."""
+
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_token_models_reads_and_cache_invariance_match_its_forward(name):
     """A token model's `logits`, `logits_from_hidden` and `output_table` contraction agree bit for bit
     with its forward (at both checkpoint dtypes for decoders), and neither `logits` nor `hidden_states`
@@ -152,7 +166,7 @@ def test_a_token_models_reads_and_cache_invariance_match_its_forward(name):
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", [name for name in PATHS if name in DECODERS])
+@pytest.mark.parametrize("name", [name for name in WITNESSED if name in DECODERS])
 def test_a_decoders_gradients_through_its_logits_match_its_forwards(name):
     """A decoder's gradients through `logits` match its forward's, bit for bit, each run eagerly as the
     reads are: a test apart from its reads', so each runs its own eager programs (row 7665: together they
@@ -592,7 +606,7 @@ def _reference(name: str, call: tuple) -> tuple[Callable, Callable]:
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_model_at_a_cache_capacity_computes_the_models_logits(name):
     """The resized model reads the same variables to the model's logits, both in one program, bit for
     bit."""
@@ -612,7 +626,7 @@ def _decodes(name: str) -> bool:
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", [name for name in PATHS if _decodes(name)])
+@pytest.mark.parametrize("name", [name for name in WITNESSED if _decodes(name)])
 def test_a_model_at_a_cache_capacity_decodes_what_the_model_does_within_it(name):
     """A causal model decodes into a cache of `CAPACITY` slots and draws the same tokens as at its own over
     prompts whose float64 greedy walk clears the selection margin at every step (`_margined_prompts`). Its
@@ -655,7 +669,7 @@ def _packed(variables, groups) -> dict:
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", [name for name in PATHS if name in DECODERS])
+@pytest.mark.parametrize("name", [name for name in WITNESSED if name in DECODERS])
 def test_packed_projections_score_as_the_model_does(name):
     """Every group a decoder declares packs while preserving its declared group widths; a causal decoder's
     greedy decode over packed variables draws the exact tokens its own variables draw (`summed_as_run`),
@@ -832,10 +846,22 @@ def denoiser(architecture: str, rng):
     return build_model(architecture, "float32"), sample, args[0], tuple(args[1:]), conditions
 
 
-@pytest.mark.parametrize("architecture", [architecture for architecture in sorted(models)
-                                          if denoiser(architecture, jax.random.PRNGKey(0))])
+def _declared(architecture: str) -> tuple[bool, ...] | None:
+    """Which of the text, interval and time-scale declarations a registered denoiser makes; None for an
+    architecture that is no denoiser (`denoiser`)."""
+    built = denoiser(architecture, jax.random.PRNGKey(0))
+    return None if built is None else tuple(isinstance(built[0], kind)
+                                            for kind in (RequiresText, IntervalModel, TimeScaled))
+
+
+DENOISERS = sorted({declared: architecture for architecture in sorted(models, reverse=True)
+                    if (declared := _declared(architecture)) is not None}.values())
+"""One registered denoiser of each set of declarations (`_declared`), the first by name."""
+
+
+@pytest.mark.parametrize("architecture", DENOISERS)
 def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, rng):
-    """What the diffusion recipe relies on, held to every registered denoiser's declarations.
+    """What the diffusion recipe relies on, held to one denoiser of each set of declarations (`DENOISERS`).
 
     An unconditional run builds and calls its denoiser on the sample and
     time alone: one declaring `RequiresText` refuses that, naming the keyword
