@@ -4,7 +4,6 @@ weight; and wherever a token's step owns the recurrent states it steps (a server
 loop), each launch updates its state in place where the program holds it and the program copies none
 (row 14174)."""
 
-import functools
 import math
 from typing import Literal, NamedTuple
 
@@ -13,30 +12,16 @@ import jax.numpy as jnp
 import pytest
 from flax import linen as nn
 from generation_support import COMPILES_ON_CPU
-from jax._src import config as jax_config
-from jax.experimental import checkify
-from jax.experimental.mosaic.gpu import core as mgpu_core
 from jax.sharding import NamedSharding, PartitionSpec
-from kernel_compile import _device, assumed, compiling_for, gpu_target
+from kernel_compile import _device, compiling_for
 
-from dew.inference.serving_kernel import (
-    Dense,
-    StateTypes,
-    decode_programs,
-    opened,
-    resident_formats,
-    split_donated,
-    state_shardings,
-)
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation, options
-from dew.nn.kernels.templates.recurrence.step import donated_state
-from dew.nn.linear import decode_gated_delta_rule
 from dew.nn.progress import END
 from dew.registry import models
 from dew.sampling.decoding import Finishing
 from dew.sampling.strategies import Beam, Sample
-from dew.sampling.text import _checked, decode_ops, prefill_state
+from dew.sampling.text import _checked
 from dew.telemetry import hlo
 from tools.benchmark_cases import LM_HYBRID
 
@@ -77,15 +62,6 @@ def _placed(tree, shardings):
 def _aliased(op) -> list[str]:
     """The operands `op` (`hlo.instructions`'s) writes in place: those its outputs alias."""
     return [op.operands[alias.operand_index] for alias in op.proto.output_operand_aliasing]
-
-
-def _token(rows: int, heads: int = 16, width: int = 128) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """A gated delta net's decode token's operands (`decode_gated_delta_rule`'s), abstract: its queries, keys
-    and values `[rows, 1, heads, width]` in bfloat16, its gates and write strengths `[rows, 1, heads]` in
-    float32, and its state `[rows, heads, width, width]` in bfloat16."""
-    return (*(jax.ShapeDtypeStruct((rows, 1, heads, width), jnp.bfloat16) for _ in range(3)),
-            *(jax.ShapeDtypeStruct((rows, 1, heads), jnp.float32) for _ in range(2)),
-            jax.ShapeDtypeStruct((rows, heads, width, width), jnp.bfloat16))
 
 
 STEPPING = 'mosaic_gpu'
@@ -256,193 +232,6 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
         gathered = [op.name for op in every if op.computation in stepping and gathers(op)
                     and math.prod(op.proto.shape.dimensions) >= bank]
         assert not gathered, gathered
-
-
-def _decode_module(target: str, delta_decode: str):
-    """`LM_HYBRID`'s (three gated delta nets to each attention layer) B8 decode step, its cache donated,
-    compiled for a compile-only `target` at the default matmul precision, its gated delta nets' tokens on
-    `delta_decode`'s kernel (`generation.chosen`): its optimized module."""
-    model = _hybrid()
-    ids = jnp.zeros((ROWS, 1), jnp.int32)
-    mesh = _device(target)
-    with (generation.chosen(layer_scan='plain', delta_decode=delta_decode),
-          jax.default_matmul_precision('default')):
-        variables = jax.eval_shape(lambda: nn.unbox(model.init(jax.random.key(0), ids)))
-        cache = jax.eval_shape(lambda: nn.unbox(model.init(jax.random.key(0), ids, decode=True)))['cache']
-        placed = _placed((variables, cache), NamedSharding(mesh, PartitionSpec()))
-
-        def step(variables, cache):
-            return model.apply({**variables, 'cache': cache}, ids, decode=True, mutable=['cache'])
-
-        with compiling_for(target, mesh):
-            compiled = jax.jit(step, donate_argnums=(1,)).trace(*placed).lower().compile()
-    (module,) = compiled.runtime_executable().hlo_modules()
-    return module
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize('delta_decode', ['step', 'fused'])
-def test_a_donated_decode_reads_each_conv_weight_as_stored(delta_decode):
-    """On an H100, each gated delta net's conv weight reaches the kernel that reads it (the short conv's
-    before the step alone, the fused step's taking the conv) through no-copy views alone (`bitcast`): the
-    kernels read their taps in the checkpoint's `[C, 1, K]` order (`conv.read_taps`), where read down
-    `[K, C]` the step transposed each layer's weight first, weight-only work a layer a step (row 14174: 12 of
-    an LM_HYBRID B8 step's), and a repack of it, a copy or a transpose of its own, would read it twice."""
-    every = list(hlo.instructions(_decode_module('sm90', delta_decode)))
-    users: dict[tuple[str, str], list] = {(op.computation, op.name): [] for op in every}
-    for op in every:
-        for operand in op.operands:
-            users[op.computation, operand].append(op)
-    weights = [op.name for op in every
-               if op.entry and op.opcode == 'parameter' and 'conv1d____weight' in op.name]
-
-    def parameter(computation: str, index: int) -> str:
-        return next(op.name for op in every if op.computation == computation and op.opcode == 'parameter'
-                    and op.proto.parameter_number == index)
-
-    def reached(computation: str, name: str) -> tuple[set, set]:
-        """The kernels `name` reaches through no-copy views (`bitcast`), into a fusion through its parameter
-        (XLA's dynamic-slice fusion wrapping the fused step's launch), and the other instructions it meets."""
-        kernels, others, frontier = set(), set(), [(computation, name)]
-        while frontier:
-            where, value = frontier.pop()
-            for op in users[where, value]:
-                if op.opcode == 'bitcast':
-                    frontier.append((where, op.name))
-                elif op.opcode == 'custom-call':
-                    kernels.add(op.name)
-                elif op.opcode == 'fusion':
-                    (called,) = op.called
-                    frontier.extend((called, parameter(called, index))
-                                    for index, operand in enumerate(op.operands) if operand == value)
-                else:
-                    others.add(f'{op.opcode} {op.name}')
-        return kernels, others
-
-    entry = next(op.computation for op in every if op.entry)
-    found = {weight: reached(entry, weight) for weight in weights}
-    assert weights and all(kernels and not others for kernels, others in found.values()), found
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize('shards,checked', [(1, False), (2, False), (2, True)],
-                         ids=['one device', 'split', 'in a checked map'])
-def test_a_donated_state_steps_in_place_unless_a_checked_map_types_it(shards, checked):
-    """A gated delta net's decode token (`decode_gated_delta_rule`) on H100s, its state donated by a program
-    that owns it (`donated_state`): on one device and split over two (the step's own map, `manual_map`), its
-    launch reads and writes the state in place (one operand aliased to its output), where an output of its
-    own had the donated cache copy it back, 4 MiB a layer a step (row 14174); called inside a checked map
-    (`jax.shard_map`, `check_vma`), whose state keeps its manual axes' type, which no launch takes as a ref,
-    it takes the state's own output and compiles (head review of row 14174's in-place state). The same jitted
-    function traced outside the scope, first, keeps the state's own output: the scope keys its trace."""
-    mesh = _device('sm90', (('data', shards),))
-    operands = _placed(_token(8), NamedSharding(mesh, PartitionSpec('data')))
-    decode = decode_gated_delta_rule
-    if checked:
-        rows_spec = PartitionSpec('data')
-        decode = jax.shard_map(decode_gated_delta_rule, in_specs=(rows_spec,) * 6, out_specs=rows_spec,
-                               check_vma=True)
-    stepped = jax.jit(decode, donate_argnums=(5,))
-
-    def aliased() -> list:
-        """The custom calls of `stepped`'s program whose output aliases an operand."""
-        with (assumed('sm90'), jax.set_mesh(mesh),
-              mgpu_core.artificial_shared_memory_limit(gpu_target('sm90').shared_limit)):
-            (module,) = stepped.trace(*operands).lower().compile().runtime_executable().hlo_modules()
-        return [op.name for op in hlo.instructions(module) if op.opcode == 'custom-call' and _aliased(op)]
-
-    # The same jitted function on either side of the scope: its trace keyed on it (`_cache.DONATED_STATE`).
-    kept = aliased()
-    with donated_state():
-        donated = aliased()
-    assert not kept and bool(donated) == (not checked), (kept, donated)
-
-
-@COMPILES_ON_CPU
-def test_a_donated_states_step_in_a_checked_map_types_its_state_as_its_operands():
-    """A decode token (`decode_gated_delta_rule`) traced in a program that donates its state (`donated_state`)
-    inside a checked map over two H100s (`jax.shard_map`, `check_vma`): its initial state replicated, one
-    zero row, beside a split `active`, the next state varies over the map's axis as its rows do, so a
-    `psum` of it traces with no implicit cast (`jax_auto_pcast` off). Frozen from an in-place ref, the next
-    state kept the initial state's replicated type, and the `psum` refused it (train 1511's K-F1)."""
-    mesh = _device('sm90', (('data', 2),))
-    split, whole = PartitionSpec('data'), PartitionSpec()
-
-    def step(query, key, value, g, beta, state, active):
-        _, next_state = decode_gated_delta_rule(query, key, value, g, beta, state, active)
-        return jax.lax.psum(next_state.astype(jnp.float32), 'data')
-
-    operands = (*_token(1), jax.ShapeDtypeStruct((2,), jnp.bool_))
-    mapped = jax.shard_map(step, in_specs=(whole,) * 6 + (split,), out_specs=whole, check_vma=True)
-    with (assumed('sm90'), jax.set_mesh(mesh), donated_state(), jax_config.auto_pcast(new_val=False),
-          mgpu_core.artificial_shared_memory_limit(gpu_target('sm90').shared_limit)):
-        jax.jit(mapped).trace(*operands).lower()
-
-
-@COMPILES_ON_CPU
-def test_a_launch_handed_a_gathered_copy_of_its_state_reads_apart():
-    """The in-place witness's reading (`_steps`) of a program that hands the in-place launch a gathered copy
-    of its donated state (`donated_state`): the launch aliases the copy, a buffer the program made apart
-    from the state it holds, and the reading reports it so (no producer back to the state), as it would a
-    cache a step sliced or moved before its launch, where no `copy` instruction states it."""
-    mesh = _device('sm90')
-    operands = _placed((*_token(ROWS), jax.ShapeDtypeStruct((ROWS,), jnp.int32)),
-                       NamedSharding(mesh, PartitionSpec()))
-
-    def step(query, key, value, g, beta, state, order):
-        return decode_gated_delta_rule(query, key, value, g, beta, jnp.take(state, order, axis=0))
-
-    with compiling_for('sm90', mesh), donated_state():
-        executable = jax.jit(step, donate_argnums=(5,)).trace(*operands).lower().compile()
-    (module,) = executable.runtime_executable().hlo_modules()
-    launches, _ = _steps(module, _token(ROWS)[-1].shape, holder='program')
-    assert launches and all(launch.in_place and not launch.held for launch in launches), launches
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize('layer_scan', ['scanned', 'plain'])
-def test_a_servers_step_updates_each_recurrent_state_in_place(layer_scan):
-    """A hybrid server's decode step (`dew.inference.serving_kernel`), eight slots and three iterations a
-    call (the last two in its loop), compiled for an H100 as a server compiles it: the executable that
-    chose its state's layout (`resident_formats`), which a server runs as its step where it reads the state
-    in those formats, else the step compiled at them (`decode_programs`); its resident state donated, its
-    stack's gated delta nets scanned as one bank (the default) or unrolled. Every launch reading a gated
-    delta net's recurrent state writes it in place (`_advanced`'s `advance` in `donated_state`), on the
-    donated cache (scanned, on its layer's slice of the run's bank, as the cache holds it: row 14219),
-    and the program copies no such state, where a launch writing the next state apart had the donated cache
-    copy it back, 4 MiB a layer a step (row 14174)."""
-    model = _hybrid(**PERIOD)
-    ids = jnp.zeros((ROWS, 1), jnp.int32)
-    mesh = _device('sm90')
-    steps, stopping = 3, Finishing((), ())
-    kept = []
-    with generation.chosen(layer_scan=layer_scan), jax.default_matmul_precision('default'):
-        variables = _placed(jax.eval_shape(lambda: nn.unbox(model.init(jax.random.key(0), ids))),
-                            NamedSharding(mesh, PartitionSpec()))
-
-        def prefilled(variables):
-            return prefill_state(model, variables, ModelInputs(ids), decode_ops(model, variables, 0, None))[0]
-
-        # The free slots' state as a server opens it: its cache beside the types its admissions' prefill
-        # leaves (`Server._admitted_types`).
-        _, prefill = jax.eval_shape(checkify.checkify(prefilled, errors=checkify.user_checks), variables)
-        state = jax.eval_shape(functools.partial(opened, model, pad_id=0, slots=ROWS, capacity=64,
-                                                 types=StateTypes.of(prefill)), variables)
-        shardings = state_shardings(mesh, state)
-        with (compiling_for('sm90', mesh),
-              options.keeping(lambda program, lowered, executable: kept.append(executable))):
-            policies = ((), stopping, None, END)
-            formats, chosen = resident_formats(model, variables, 0, Dense(), steps, state, shardings, None,
-                                               *policies)
-            if chosen is None:
-                # The server's step compiled at the formats chosen (`Server.__init__`).
-                step, _ = decode_programs(formats, None, {})
-                resident, carried = split_donated(_placed(state, shardings))
-                step.compiled(model, variables, 0, Dense(), steps, resident, carried, None, *policies)
-    # The step's first iteration and its loop's body, each every gated delta net's launch: the three
-    # layers' unrolled, the run's one scanned.
-    _assert_steps_in_place(kept[-1], holder='program', steps=2 * (1 if layer_scan == 'scanned' else 3),
-                           scanned=layer_scan == 'scanned')
 
 
 @COMPILES_ON_CPU

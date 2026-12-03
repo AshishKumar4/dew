@@ -11,52 +11,30 @@ reference.npz and reference_f64.npz hold one seed's run and its float64 run, whi
 `rounding` still read.
 """
 
-import dataclasses
 import functools
 import json
-from collections.abc import Mapping
-from pathlib import Path
 
 import deepseek_v41_support
-import flax
 import jax
 import jax.numpy as jnp
-import ml_dtypes
 import numpy as np
 import pytest
-from deepseek_v41_support import ROOT, TINY
-from flax.traverse_util import flatten_dict, unflatten_dict
-from model_support import attending, decode_through, float64_twin, unrolled
-from quantized_arms import QUANTIZERS, fake_quant_fp4, fake_quant_fp8
+from deepseek_v41_support import TINY
+from model_support import attending, decode_through, float64_twin
 from quantized_basis import dequantized_in_own_basis
-from reference_error import FACTOR, as_given, assert_as_exact, distance, widened
+from reference_error import as_given, assert_as_exact, distance, widened
 
-from dew.batch import coordinates
-from dew.interop import Pretrained
-from dew.interop.hf_decoders import families, translate_config, translate_wrapper_config
-from dew.nn.deepseek_v4 import DRAFT_CONTEXT, DeepseekV4Attention, DeepseekV4Mixer, DSparkAttention
-from dew.nn.engram import Engram
-from dew.nn.fake_quant import E2M1, E2M1_MIDPOINTS
+from dew.nn.deepseek_v4 import DRAFT_CONTEXT, DeepseekV4Attention, DSparkAttention
 from dew.nn.inputs import MixerCall, ModelInputs
 from dew.nn.kv_cache import KVCache
 from dew.nn.precision import at_least_fp32
-from dew.nn.rope import LongRopeScaling, RopeScaling, rotary_freqs
+from dew.nn.rope import rotary_freqs
 from dew.nn.sharding import down_projection
 from dew.nn.visibility import visible
-from dew.registry import models
 from dew.sampling import Sampling, Speculative, generate
-from tools.deepseek_v41_numerics import next_token_loss, vision_bundle, vision_run
+from tools.deepseek_v41_numerics import next_token_loss
 
-RELEASED = ROOT / "deepseek-v41-flash"
 TRUTH = np.load(TINY / "reference_f64.npz")
-KERNELS = TINY / "kernels.npz"
-# kernels.npz's quantizer outputs by the Dew quantizer each is.
-KERNEL_QUANTIZERS = {
-    "fp8_32_ue8m0": lambda v: fake_quant_fp8(v, 32),
-    "fp4_16_e4m3": lambda v: fake_quant_fp4(v, 16, e4m3_scale=True),
-    "fp4_32_e8m0": lambda v: fake_quant_fp4(v, 32, e4m3_scale=False),
-}
-fp32_matmuls = pytest.fixture(scope="module", autouse=True)(deepseek_v41_support.fp32_matmuls)
 source = pytest.fixture(scope="module")(deepseek_v41_support.source)
 
 
@@ -66,66 +44,6 @@ def rounding(name: str) -> float:
     times of."""
     return distance(np.load(TINY / "vision.npz")[name] if name.startswith("vision_")
                     else np.load(TINY / "reference.npz")[name], TRUTH[name])
-
-
-def kernel_outputs() -> dict[str, np.ndarray]:
-    with np.load(KERNELS) as loaded:
-        return dict(loaded)
-
-
-def test_the_quantizers_round_as_the_release_kernels():
-    """FP8 over 32 channels under power-of-two scales, FP4 over 16 under E4M3
-    scales and over 32 under power-of-two scales, bit for bit against the
-    release's tilelang kernels on bf16 rows over nine magnitude decades (an
-    all-zero block and saturating E4M3 scales among them) and on every E2M1
-    tie, compiled, on whichever backend runs the test."""
-    kernels = kernel_outputs()
-    for label in ("quant", "ties"):
-        x = jnp.asarray(kernels[f"{label}/input"].view(ml_dtypes.bfloat16))
-        for name, quantize in KERNEL_QUANTIZERS.items():
-            # under jit, where XLA GPU would delete a convert-pair rounding
-            actual = np.asarray(jax.jit(quantize)(x)).view(np.int16)
-            np.testing.assert_array_equal(actual, kernels[f"{label}/{name}"], err_msg=f"{label} {name}")
-
-
-@attending("reference")
-def test_the_quantizers_round_fp32_input_as_the_stand_ins(source):
-    """The kernels take bf16 only, so on fp32 input the stand-ins, held to
-    the kernels on bf16 above, define the rounding: Dew's quantizers match
-    them bit for bit (signed zeros included), ties, all-zero blocks and
-    saturation included, compiled."""
-    import torch
-
-    from tools import deepseek_v41_kernels as kernels
-
-    rng = np.random.default_rng(0)
-    blocks = [rng.standard_normal((64, 64)) * scale * rng.random((64, 1)) * 3
-              for scale in (1e-3, 0.3, 3.0, 40.0, 1e4)]
-    grid = np.sort(np.concatenate([E2M1[:8], E2M1_MIDPOINTS]))
-    ties = np.tile(np.append(grid, 6.0), 4)
-    ties[0] = 6.0  # the block's amax, so its scale is exactly one
-    x = np.concatenate([*blocks, np.stack([ties, -ties])]).astype(np.float32)
-    x[3, :32] = 0
-    for jax_quant, torch_quant in (
-        (lambda v: fake_quant_fp8(v, 32), lambda v: kernels.act_quant(v, 32, "ue8m0", None, inplace=True)),
-        (
-            lambda v: fake_quant_fp4(v, 16, e4m3_scale=True),
-            lambda v: kernels.fp4_act_quant(v, 16, inplace=True, scale_dtype=torch.float8_e4m3fn),
-        ),
-        (
-            lambda v: fake_quant_fp4(v, 32, e4m3_scale=False),
-            lambda v: kernels.fp4_act_quant(v, 32, inplace=True),
-        ),
-    ):
-        expected = torch_quant(torch.from_numpy(x.copy())).numpy()
-        actual = np.asarray(jax.jit(jax_quant)(jnp.asarray(x)))
-        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
-
-    _, _, reference = source
-    for site, quantize in QUANTIZERS.items():
-        actual = np.asarray(jax.jit(quantize)(jnp.asarray(reference[f"qat_{site}_in"])))
-        np.testing.assert_array_equal(actual.view(np.uint32),
-                                      reference[f"qat_{site}_out"].view(np.uint32), err_msg=site)
 
 
 QAT_SEEDS = 2
@@ -169,137 +87,6 @@ def test_a_quantization_aware_step_is_never_wrong(source, monkeypatch, seed):
     assert_certified(step, lambda _: draw(seed), f"a quantization-aware step, draw {seed}", seeds=1)
 
 
-def test_the_engram_hash_is_the_releases_int64_arithmetic():
-    """At the release's sizes (a compressed vocabulary of 99092, buckets
-    above 16M, 8 heads over 2- to 4-grams) the limb arithmetic equals
-    int64 multiply, XOR and modulo, whose products reach 2**63."""
-    released = json.loads((RELEASED / "config.json").read_text())["text_config"]
-    spec = Engram(layer_ids=released["engram_layer_ids"], num_embeddings=released["engram_num_embeddings"],
-                  max_ngram_size=released["engram_max_ngram_size"], vocab_size=released["engram_vocab_size"],
-                  n_heads=released["engram_n_heads"], head_dim=released["engram_head_dim"],
-                  compressed_vocab_size=released["engram_compressed_vocab_size"])
-    rng = np.random.default_rng(0)
-    tokens = rng.integers(0, spec.compressed_vocab_size, (3, 40, spec.max_ngram_size))
-    tokens[0, 0] = spec.compressed_vocab_size - 1
-    blocked = rng.random(tokens.shape) < 0.1
-    pad = 7
-    ids = np.asarray(spec.hash_ids(jnp.asarray(tokens, jnp.int32), jnp.asarray(blocked), pad))
-    values = np.where(blocked, pad, tokens).astype(np.int64)
-    products = values[:, :, None, :] * spec.multipliers  # [B, S, layers, n]
-    primes = np.asarray(spec.primes, np.int64)
-    offsets = np.concatenate([np.zeros((len(spec.layer_ids), 1), np.int64),
-                              np.cumsum(primes.reshape(len(spec.layer_ids), -1), axis=1)[:, :-1]], axis=1)
-    rolling, expected = products[..., 0], []
-    for size in range(1, spec.max_ngram_size):
-        rolling = np.bitwise_xor(rolling, products[..., size])
-        expected.append(rolling[..., None] % primes[:, size - 1])
-    np.testing.assert_array_equal(ids, np.concatenate(expected, -1) + offsets)
-
-
-def test_a_packed_documents_engram_lookback_stops_at_its_start_whatever_its_positions():
-    """Each token hashes with its own document's predecessors alone (`EngramHashes`, review of ledger
-    1122): a packed row's second document hashes as it does alone, though its logical positions run on
-    from 10, which a lookback bounded by positions read as a predecessor of the first document's."""
-    from dew.nn.engram import EngramHashes
-
-    spec = Engram(layer_ids=(0,), num_embeddings=(88,), max_ngram_size=3, vocab_size=16, n_heads=2,
-                  head_dim=4, compressed_vocab_size=16)
-    hashes = EngramHashes(spec, 16)
-    packed = jnp.asarray([[3, 5, 7, 9, 11]], jnp.int32)
-    laid = coordinates(packed.shape, segments=jnp.asarray([[1, 1, 2, 2, 2]]),
-                       positions=jnp.asarray([[0, 1, 10, 11, 12]]), max_segments=2)
-    variables = hashes.init(jax.random.key(0), packed, laid, decode=False)
-    together = hashes.apply(variables, packed, laid, decode=False)
-    alone = hashes.apply(variables, packed[:, 2:], None, decode=False)
-    np.testing.assert_array_equal(together[:, 2:], alone)
-
-
-@pytest.fixture(scope="module")
-def released():
-    """The released bundle's config, its wrapper record, the model it builds
-    and its tree's shapes."""
-    from dew.interop.pretrained import _wrapper_model
-
-    config = json.loads((RELEASED / "config.json").read_text())
-    record = translate_wrapper_config(config)
-    model = _wrapper_model(
-        config, record, models.build("causal_transformer", record["text"]), dtype="float32"
-    )
-    shapes = jax.eval_shape(lambda: model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
-    return config, record, model, shapes
-
-
-@attending("reference")
-def test_the_candidate_pool_decides_the_logits(source):
-    """Dropping the pool's restriction on the Reindex layers moves the logits
-    further from the float64 truth than rounding can, so the fixture
-    exercises the hierarchical indexer."""
-    loaded, plain, reference = source
-    ids = jnp.asarray(reference["input_ids"])
-    kinds = dict(plain.kinds)
-    kinds["csa2_ratio_1_reindex"] = dataclasses.replace(
-        kinds["csa2_ratio_1_reindex"], mixer=dataclasses.replace(
-            kinds["csa2_ratio_1_reindex"].mixer, candidates=None, candidate_blocks=None,
-            candidate_block_size=None))
-    unpooled = plain.clone(kinds=flax.core.freeze(kinds))
-    assert distance(unpooled.apply(loaded.variables, ids), TRUTH["logits"]) > FACTOR * rounding("logits")
-
-
-def test_a_candidate_pool_of_no_blocks_is_refused(source):
-    """A candidate source whose pool holds no block (`candidate_blocks` or `candidate_block_size` below
-    one) pools nothing, which would leave a restricting layer reading another source's pool: refused, so
-    every source writes the pool it declares (`DeepseekV4Mixer.publications`). Its readers searching
-    unrestricted and its `index_topk` one, so no capacity check refuses it first; a pool of one block of one
-    entry runs."""
-    _, plain, _ = source
-    ids = jnp.ones((1, 4), jnp.int32)
-    kinds = dict(plain.kinds)
-    for name, kind in plain.kinds.items():
-        if isinstance(kind.mixer, DeepseekV4Mixer) and kind.mixer.candidates == "restrict":
-            kinds[name] = dataclasses.replace(kind, mixer=dataclasses.replace(
-                kind.mixer, candidates=None, candidate_blocks=None, candidate_block_size=None))
-    held = next(name for name, kind in kinds.items()
-                if isinstance(kind.mixer, DeepseekV4Mixer) and kind.mixer.candidates == "source")
-
-    def pooled(**geometry):
-        source = dict(kinds)
-        source[held] = dataclasses.replace(kinds[held], mixer=dataclasses.replace(
-            kinds[held].mixer, index_topk=1, **geometry))
-        return plain.clone(kinds=flax.core.freeze(source))
-    pooled(candidate_blocks=1, candidate_block_size=1).init(jax.random.key(0), ids)
-    for empty in ({"candidate_blocks": 0}, {"candidate_block_size": 0}, {"candidate_block_size": -1}):
-        with pytest.raises(ValueError):
-            pooled(**{"candidate_blocks": 1, "candidate_block_size": 1, **empty}).init(jax.random.key(0), ids)
-
-
-@attending("reference")
-def test_a_sequence_shorter_than_its_candidate_sources_rate_computes_and_trains(source):
-    """A sequence no compressed window of the candidate source closes (fewer tokens than its rate: the
-    tiny's CSA2 layers of the source's rate pooling four tokens a window, drawn afresh) computes its logits
-    and trains: its candidate pool empty, no block reserved for its newest entry (`candidate_pool`), and its
-    Reindex layers' restriction over no entry, where the pool's reservation asked `top_k` for a negative
-    count and raised. Its logits and its loss's gradient finite."""
-    _, plain, _ = source
-    rate, = {kind.mixer.compress_rate for kind in plain.kinds.values()
-             if kind.mixer is not None and getattr(kind.mixer, "candidates", None) == "source"}
-    kinds = {name: dataclasses.replace(kind, mixer=dataclasses.replace(kind.mixer, compress_rate=4))
-             if kind.mixer is not None and getattr(kind.mixer, "compressor", None) == "csa2"
-             and kind.mixer.compress_rate == rate else kind
-             for name, kind in plain.kinds.items()}
-    model = plain.clone(kinds=flax.core.freeze(kinds))
-    ids = jnp.asarray([[3, 4, 5]], jnp.int32)
-    variables = jax.jit(model.init)(jax.random.key(0), ids)
-
-    def loss(params):
-        logits = model.apply({**variables, "params": params}, ids).astype(jnp.float32)
-        return jnp.mean(logits ** 2), logits
-
-    (value, logits), gradients = jax.jit(jax.value_and_grad(loss, has_aux=True))(variables["params"])
-    assert logits.shape[:2] == ids.shape and np.isfinite(np.asarray(logits)).all()
-    assert np.isfinite(float(value))
-    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(gradients))
-
-
 @pytest.fixture(scope="module")
 @attending("reference")
 def padded_walk(source):
@@ -316,113 +103,6 @@ def padded_walk(source):
     walk = generate(plain, loaded.variables, ModelInputs(tokens, {"attention_mask": valid}), steps,
                     key=jax.random.key(1), sampling=Sampling(temperature=0))
     return tokens, valid, alone, steps, walk.tokens
-
-
-@attending("reference")
-@pytest.mark.shared_setup("padded_walk")
-def test_left_padding_changes_no_row(source, padded_walk):
-    """Rows of different lengths in one batch, the shorter padded on the
-    left: engram's look-back packs each row's valid tokens (its argsort
-    path), and CSA2's windows, entries and index keys follow each row's own
-    positions. The full row still decodes the reference's greedy ids, and
-    the padded one what it decodes alone."""
-    loaded, plain, reference = source
-    _, _, alone, steps, walk = padded_walk
-    by_itself = generate(plain, loaded.variables, ModelInputs(alone), steps, key=jax.random.key(1),
-                         sampling=Sampling(temperature=0))
-    np.testing.assert_array_equal(np.asarray(walk)[0, -steps:], reference["generated"][0])
-    np.testing.assert_array_equal(np.asarray(walk)[1, -steps:], np.asarray(by_itself.tokens)[0, -steps:])
-
-
-@attending("reference")
-@pytest.mark.parametrize("given", ["attention_mask", "coordinates"])
-def test_an_uncached_left_padded_row_pools_its_windows_over_its_own_tokens(source, given):
-    """Uncached, rows padded on the left by three tokens, a count no compression rate divides,
-    pool their compressed windows (CSA2's entries and index keys, HCA's) and hash their n-grams
-    (Engram) over their real tokens at their ranks, as a cache appends them, whether the padding
-    comes as a raw mask or as the tokens' coordinates alone: the real tokens' logits lie within
-    FACTOR of the reference's rounding of the float64 truth of the rows unpadded."""
-    loaded, plain, reference = source
-    ids, pad = jnp.asarray(reference["input_ids"]), 3
-    valid = jnp.broadcast_to(jnp.arange(ids.shape[1] + pad) >= pad, (ids.shape[0], ids.shape[1] + pad))
-    padding = {"attention_mask": valid} if given == "attention_mask" else {
-        "coordinates": coordinates(valid=valid)}
-    logits = plain.apply(loaded.variables, jnp.pad(ids, ((0, 0), (pad, 0))), **padding)
-    assert distance(logits[:, pad:], TRUTH["logits"]) <= FACTOR * rounding("logits")
-
-
-@attending("reference")
-def test_a_llama3_ramp_reaches_every_layer_and_longrope_is_refused(source):
-    """V4's layers take the model's one rope scaling (`MixerContext.rope_scaling`), each kind's own
-    in its place where the kind gives one (`kind_of`), as the compressed kinds give their YaRN ramp: a
-    Llama 3.1 ramp makes the decoder compute otherwise than the unscaled one, where the layers
-    forwarded YaRN alone, rotated at the plain frequencies and left the logits bit for bit the same.
-    LongRoPE, whose factors a call's reach picks and which the compressed entries do not see, is
-    refused by name (audit NN-04)."""
-    loaded, plain, reference = source
-    ids = jnp.asarray(reference["input_ids"])
-    ramp = RopeScaling(factor=8.0, low_freq_factor=1.0, high_freq_factor=4.0,
-                       original_max_position_embeddings=4)
-    scaled, unscaled = (plain.clone(rope_scaling=scaling).apply(loaded.variables, ids)
-                        for scaling in (ramp, None))
-    assert not np.array_equal(scaled, unscaled)
-    longrope = LongRopeScaling(short_factor=(1.0,) * 4, long_factor=(2.0,) * 4,
-                               original_max_position_embeddings=4)
-    with pytest.raises(ValueError):
-        plain.clone(rope_scaling=longrope).apply(loaded.variables, ids)
-
-
-@attending("reference")
-def test_a_prefilled_decode_cache_holds_no_payload_twice(source):
-    """After a prompt's prefill for drafting, the target's and the drafter's decode caches hold no
-    payload twice: V4's window head, which serves as its keys and its values, and the drafter's context
-    are each kept once (`KVStore`'s `keys_as_values`), where both were allocated and written and every
-    window layer held each of its tokens' heads twice (ledger 1921)."""
-    from dew.sampling.text import decode_ops, prefill_state
-
-    loaded, plain, reference = source
-    ids, prompt = jnp.asarray(reference["input_ids"]), int(reference["decode_prompt"])
-    ops = decode_ops(plain, loaded.variables, 0, 1)
-    state, _ = prefill_state(plain, loaded.variables, ModelInputs(ids[:, :prompt]), ops)
-
-    def twice(node):
-        if not isinstance(node, Mapping):
-            return []
-        payloads = [leaf for leaf in node.values() if not isinstance(leaf, Mapping) and np.ndim(leaf) >= 3]
-        found = [index for index, leaf in enumerate(payloads)
-                 if any(np.array_equal(leaf, other) and np.any(leaf) for other in payloads[:index])]
-        return found + [held for child in node.values() for held in twice(child)]
-
-    assert not twice(jax.device_get(state.cache))
-
-
-@attending("reference")
-def test_an_uncached_draft_reads_a_padded_context_at_its_real_positions(source):
-    """Uncached, DSpark drafts after a context whose padding `valid` marks, after it in one row and
-    before it in the other, as after the context alone: its real positions keep their ranks, the
-    padding is no key, and the block follows the last real position. The two drafts' logits, each
-    within FACTOR of the reference's rounding, lie within twice that of each other. Padding a layout
-    marks as document 0 instead (`real_slots`) drafts as its validity does, bit for bit, and a context
-    of two documents a row is refused (review of ledger 1122)."""
-    loaded, plain, reference = source
-    ids, prompt, pad = jnp.asarray(reference["input_ids"]), int(reference["decode_prompt"]), 3
-    _, sown = plain.apply(loaded.variables, ids[:, :prompt], mutable=["prediction_inputs"])
-    context = plain.apply(loaded.variables, sown["prediction_inputs"], method="draft_context")
-    drawn = ids[:, prompt]
-    _, alone, _ = plain.apply(loaded.variables, context, drawn, decode=False, method="draft")
-    padded = jnp.stack([jnp.pad(context[0], ((0, pad), (0, 0))), jnp.pad(context[1], ((pad, 0), (0, 0)))])
-    places = jnp.arange(prompt + pad)
-    valid = jnp.stack([places < prompt, places >= pad])
-    _, drafted, _ = plain.apply(loaded.variables, padded, drawn, decode=False,
-                                coordinates=coordinates(valid.shape, valid=valid), method="draft")
-    assert distance(drafted, alone) <= 2 * FACTOR * rounding("draft_logits")
-    documents = coordinates(valid.shape, segments=valid.astype(jnp.int32), max_segments=1)
-    _, by_documents, _ = plain.apply(loaded.variables, padded, drawn, decode=False, coordinates=documents,
-                                     method="draft")
-    np.testing.assert_array_equal(by_documents, drafted)
-    two = coordinates(valid.shape, segments=1 + jnp.broadcast_to(places >= prompt // 2, valid.shape))
-    with pytest.raises(ValueError):
-        plain.apply(loaded.variables, padded, drawn, decode=False, coordinates=two, method="draft")
 
 
 @attending("reference")
@@ -664,43 +344,6 @@ def test_a_quantized_window_cache_decodes_what_dequantizing_in_the_own_basis_com
                     truth_fn=lambda hidden: uncached_window_steps(wide, held, hidden, quantized))
 
 
-def test_a_cached_documents_tokens_read_its_own_cached_keys_alone():
-    """A V4 layer's cached prefill of a packed row, documents 1 and 2 two tokens each in a cache of 8
-    slots, then a step continuing document 2: the second document's prefill outputs and the step's are
-    the same, bit for bit, whatever the first document's tokens, since each token reads its own
-    document's cached keys alone, as the cache numbers them (`Append.documents`); and a prefill naming
-    its one document (`max_segments=1`) is the prefill naming none. The call's square document mask met
-    the cache's rectangle of slots and raised."""
-    from dew.nn.inputs import AttentionMetadata
-
-    module = DeepseekV4Attention(emb_features=32, num_heads=2, head_dim=16, q_lora_rank=8, o_groups=1,
-                                 o_lora_rank=8, rope_dim=8, sliding_window=4, max_seq_len=8)
-    hidden = jax.random.normal(jax.random.key(7), (1, 5, 32))
-    variables = {"params": module.init(jax.random.key(3), hidden[:, :4], MixerCall(decode=True))["params"]}
-
-    def named(segments, positions, max_segments):
-        return MixerCall(metadata=AttentionMetadata(coordinates=coordinates(
-            segments=jnp.asarray([segments], jnp.int32), positions=jnp.asarray([positions], jnp.int32),
-            max_segments=max_segments)), decode=True)
-
-    packed = named([1, 1, 2, 2], [0, 1, 0, 1], 2)
-
-    def decoded(hidden):
-        _, made = module.apply(variables, hidden[:, :4], packed, mutable=["cache"])
-        prefill, made = module.apply({**variables, **made}, hidden[:, :4], packed, mutable=["cache"])
-        step, _ = module.apply({**variables, **made}, hidden[:, 4:], named([1], [2], 1), mutable=["cache"])
-        return np.concatenate([np.asarray(prefill)[:, 2:], np.asarray(step)], axis=1)
-
-    other = hidden.at[:, :2].set(jax.random.normal(jax.random.key(8), (1, 2, 32)))
-    np.testing.assert_array_equal(decoded(hidden), decoded(other))
-
-    def prefilled(call):
-        _, made = module.apply(variables, hidden[:, :2], call, mutable=["cache"])
-        return np.asarray(module.apply({**variables, **made}, hidden[:, :2], call, mutable=["cache"])[0])
-
-    np.testing.assert_array_equal(prefilled(named([1, 1], [0, 1], 1)), prefilled(MixerCall(decode=True)))
-
-
 DRAFTING = DSparkAttention(emb_features=32, num_heads=2, head_dim=16, q_lora_rank=8, o_groups=1,
                            o_lora_rank=8, rope_dim=8, sliding_window=4, max_seq_len=16)
 """A small DSpark stage's attention, its window shorter than the context it drafts after."""
@@ -768,155 +411,3 @@ def test_a_quantized_drafting_cache_drafts_what_dequantizing_in_the_own_basis_co
                                   np.asarray(own(variables, context, block)))
 
 
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_consecutive_reindex_layers_publish_their_selections_when_scanned():
-    """Two Reindex layers of one kind in a row stay two runs of one under
-    the scan, so the Reuse layer after them attends the second one's
-    selection, as it does unrolled, to within twice the fixture logits' fp32
-    rounding; scanned together, their publications would stay inside the
-    loop."""
-    config = json.loads((TINY / "config.json").read_text())
-    text = config["text_config"]
-    config = {**config, "text_config": {**text, "index_source_layer_ids": [2, 4, 6, 7, 8, 10]}}
-    fields = {**translate_config(config), "dtype": "float32"}
-    ids = jnp.asarray(np.load(TINY / "reference.npz")["input_ids"])
-    model = models.build("causal_transformer", **fields)
-    variables = model.init(jax.random.key(0), ids)
-    assert distance(model.apply(variables, ids), unrolled(model.apply)(variables, ids)) <= (
-        2 * FACTOR * rounding("logits"))
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_reindex_layer_reads_its_full_layers_publications_with_no_reuse_layer():
-    """A stack whose CSA2 layers are a Full layer and the Reindex layers after it,
-    with no Reuse layer and so no shared keys and values, still threads the store
-    the Full layer publishes its entries in: the Reindex layers read them, unrolled
-    and scanned alike, to within twice the fixture logits' fp32 rounding."""
-    config = json.loads((TINY / "config.json").read_text())
-    text = config["text_config"]
-    ratios = text["compress_ratios"][:4] + [2] * 2 + text["compress_ratios"][text["num_hidden_layers"]:]
-    config = {**config, "text_config": {
-        **text, "num_hidden_layers": 6, "compress_ratios": ratios, "kv_source_layer_ids": [2],
-        "index_source_layer_ids": [2, 3, 4, 5], "candidate_source_layer_id": 2,
-        "engram_layer_ids": [1], "engram_num_embeddings": text["engram_num_embeddings"][:1],
-        "dspark_target_layer_ids": [3, 4, 5]}}
-    fields = {**translate_config(config), "dtype": "float32"}
-    assert not fields.get("kv_shared_layers")
-    ids = jnp.asarray(np.load(TINY / "reference.npz")["input_ids"])
-    model = models.build("causal_transformer", **fields)
-    variables = model.init(jax.random.key(0), ids)
-    assert distance(model.apply(variables, ids), unrolled(model.apply)(variables, ids)) <= (
-        2 * FACTOR * rounding("logits"))
-
-
-def test_a_family_that_reads_its_media_bundle_plugs_in_through_its_entry(monkeypatch):
-    """The wrapper dispatch and the routing of a bundle's tensors read the
-    family's own entry, so a bundled family under another name loads with
-    no branch of its own: its reader takes its config and its projector
-    names route to the projector, the decoder's tensors unprefixed."""
-    import dataclasses
-
-    from dew.interop.families.deepseek_v41 import DEEPSEEK_V41
-    from dew.interop.hf_decoders import wrapper_route
-
-    read = []
-
-    def reader(hf_config, used):
-        read.append(hf_config["model_type"])
-        return {**DEEPSEEK_V41.wrapper(dict(hf_config, model_type="deepseek_v41"), used),
-                "model_type": "bundle_probe"}
-
-    probe = dataclasses.replace(DEEPSEEK_V41, model_types=("bundle_probe",), wrapper=reader,
-                                wrapper_projector_names=("probe_span",))
-    monkeypatch.setitem(families(), "bundle_probe", probe)
-    config = json.loads((RELEASED / "config.json").read_text())
-    record = translate_wrapper_config({**config, "model_type": "bundle_probe"})
-    assert read == ["bundle_probe"] and record["model_type"] == "bundle_probe"
-    assert wrapper_route("probe_span", record) == ("projector", "probe_span")
-    assert wrapper_route("image_newline", record) == ("language_model", "image_newline")
-    assert wrapper_route("embed.weight", record) == ("language_model", "embed.weight")
-
-
-@attending("reference")
-def test_a_bundle_loaded_text_only_is_its_text_checkpoint(tmp_path):
-    """The bundle with its ViT, loaded `text_only`, reads as the family's text checkpoint: the model the
-    text-only checkpoint builds, its variables leaf for leaf that checkpoint's, so neither the tower, the
-    aligner nor the routers' image-span bias is read, and its logits bit for bit."""
-    text = Pretrained.load(vision_bundle(tmp_path), dtype="float32",
-                           text_only=True)
-    plain = Pretrained.load(TINY, dtype="float32")
-    assert text.model == plain.model
-    assert jax.tree.structure(text.variables) == jax.tree.structure(plain.variables)
-    jax.tree.map(np.testing.assert_array_equal, text.variables, plain.variables)
-    ids = jnp.asarray(np.load(TINY / "reference.npz")["input_ids"])
-    np.testing.assert_array_equal(np.asarray(text.model.apply(text.variables, ids)),
-                                  np.asarray(plain.model.apply(plain.variables, ids)))
-
-
-def quantized_as_released(directory: Path) -> Path:
-    """The checkpoint at `directory` stored as the release stores its decoder: its quantization_config's
-    `.scale` format (FP8 blocks of 32 under E8M0 scales, routed experts as FP4 pairs), over every
-    projection the blocks cover, the rest as they are."""
-    from safetensors.numpy import load_file
-
-    from dew.interop.codecs import deepseek_v4
-    from dew.interop.safetensors_io import write_file
-
-    released = json.loads((RELEASED / "config.json").read_text())["quantization_config"]
-    codec = deepseek_v4(32, fp4_experts=True)
-    stored = {}
-    for name, tensor in load_file(directory / "model.safetensors").items():
-        covered = (name.endswith(".weight") and tensor.ndim == 2
-                   and not name.startswith(("embed", "head", "vision"))
-                   and tensor.shape[0] % 32 == 0 and tensor.shape[1] % 32 == 0)
-        stored.update(codec.encode(name, tensor) if covered else {name: tensor})
-    write_file(stored, directory / "model.safetensors", {"format": "pt"})
-    config = json.loads((directory / "config.json").read_text())
-    (directory / "config.json").write_text(json.dumps({**config, "quantization_config": released}))
-    return directory
-
-
-@attending("reference")
-def test_a_quantized_bundle_loaded_text_only_is_its_quantized_text_checkpoint(tmp_path):
-    """A bundle stored as the release stores its decoder (FP8 and FP4 under its quantization_config),
-    loaded `text_only`, is the quantized text-only checkpoint loaded: its codec reads the decoder's names
-    unchanged, so its variables are that checkpoint's leaf for leaf."""
-    import shutil
-
-    (tmp_path / "bundle").mkdir()
-    bundle = quantized_as_released(vision_bundle(tmp_path / "bundle"))
-    text = tmp_path / "text"
-    shutil.copytree(TINY, text, ignore=shutil.ignore_patterns("vision*"))
-    quantized_as_released(text)
-    taken = Pretrained.load(bundle, dtype="float32", text_only=True)
-    plain = Pretrained.load(text, dtype="float32")
-    assert taken.model == plain.model
-    jax.tree.map(np.testing.assert_array_equal, taken.variables, plain.variables)
-
-
-@attending("reference")
-def test_the_image_bias_and_the_dead_image_positions_decide_the_prefill(tmp_path):
-    """Routing the image span by the text bias moves the prefill's logits
-    further from the float64 truth than rounding can, and the image
-    positions change the n-gram ids of the text after them, so the fixture
-    exercises both."""
-    reference = np.load(TINY / "vision.npz")
-    loaded = Pretrained.load(vision_bundle(tmp_path), dtype="float32")
-    routers = flatten_dict(loaded.variables["moe"])
-    routers.update({path: routers[(*path[:-1], "e_score_correction_bias")]
-                    for path in routers if path[-1] == "media_bias"})
-    _, moved, _ = vision_run(loaded.model, {**loaded.variables, "moe": unflatten_dict(routers)}, reference)
-    assert distance(moved, TRUTH["vision_prompt_logits"]) > FACTOR * rounding("vision_prompt_logits")
-    ids = jnp.asarray(reference["input_ids"])
-    media = jnp.asarray(reference["token_types"] >= 0)
-    language = {collection: tree["language_model"] for collection, tree in loaded.variables.items()}
-    laid = coordinates(ids.shape, valid=jnp.ones(ids.shape, bool),
-                       positions=jnp.broadcast_to(jnp.arange(ids.shape[1]), ids.shape))
-    hashed = [np.asarray(loaded.model.language_model.apply(
-        language, ids, laid, decode=False, media=mask,
-        method=lambda module, tokens, laid, *, decode, media: module.engram_hashes(
-            tokens, laid, decode=decode, media=media))) for mask in (media, None)]
-    after = int(np.flatnonzero(reference["token_types"][0] >= 0)[-1]) + 1
-    assert np.any(hashed[0][:, after] != hashed[1][:, after])

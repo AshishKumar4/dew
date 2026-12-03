@@ -142,7 +142,11 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     walked_unit,
     whole_tiles,
 )
-from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters, ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_registers import (
+    BackwardRegisters,
+    ForwardRegisters,
+    reduces_through_memory,
+)
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
@@ -382,6 +386,7 @@ class MosaicForward(_Mainloop[Tiles]):
     (`_forward_call`)."""
     query_kinds: tuple[Kind, ...] = ()
     query_dtypes: tuple[str, ...] = ()
+    query_widths: tuple[int, ...] = ()
     query_width: int = TRACED_TILE
     query_dtype: str = "float32"
     out_dtype: str | None = None
@@ -845,7 +850,7 @@ class MosaicForward(_Mainloop[Tiles]):
         identity = report._identity(self, ba, target)
         hookless = dataclasses.replace(
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
-            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=())
+            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=())
 
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
 
@@ -1342,8 +1347,8 @@ class MosaicForward(_Mainloop[Tiles]):
                                 dropped=drop is not None,
                                 weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
                                 scaled_products=scaled_drop(computed, drop, initial),
-                                prologue=(None if self.query_mod is None
-                                          else (self.query_mod, self.query_kinds, self.query_dtypes)),
+                                prologue=(None if self.query_mod is None else (
+                                    self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths)),
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
                                 out_dtype=self.out_dtype,
                                 has_output_mod=self.output_mod is not None,
@@ -1608,6 +1613,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                        query_mod=hooks.query.fn,
                        query_kinds=kinds_of(hooks.query.sides),
                        query_dtypes=tuple(jnp.dtype(param.value.dtype).name for param in hooks.query.sides),
+                       query_widths=tuple(head_width(param.value.shape[-1]) for param in hooks.query.sides),
                        query_width=query.shape[3], query_dtype=jnp.dtype(query.dtype).name)
     args = (query, key, value, spans.start, spans.end, spans.query_ids, spans.key_ids,
             tuple(param.value for param in hooks.score.sides),
@@ -1627,14 +1633,36 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
     query (`MosaicForward.query_mod`) at the config it derives without it: a neighbour joins a kernel that
     still holds its residency (kernel-templates.md's hooks), never one whose prologue's registers
     (`ForwardRegisters.prologue`) cost it a consumer or a tile its walk would run (Qwen3's QK-norm and RoPE
-    at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits)."""
+    at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits), each config as the
+    launch takes it (`taken`: where a device certifies launches, the assembler's; a prologue computing its
+    angles' sines in the kernel priced within the budget and spilled every config)."""
+    if residuals is Kept.SPLIT or (residuals is Kept.OUTPUT and op.query_width < 128):
+        # A split-sum training forward walks its peaks, its anchored step and their natural rewalks, each
+        # at tiles of its own, which no derivation here prices under the prologue: XLA takes it before. A
+        # training forward of heads under 128 wide too: holding it, an A100's Qwen3-shaped d64 training step
+        # compiled 26 MiB (9.8%) more temp than its eager one, past parity, where d128's held 6.2% less
+        # (M-NA-111).
+        return False
+    if reduces_through_memory(op.query_width, op.query_dtype, op.query_mod, op.query_kinds, op.query_dtypes,
+                              op.query_widths):
+        return False
     target = generation.gpu_target()
 
     def holds(op: MosaicForward) -> bool:
-        plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=())
-        held = op.fits(op.bind(*args, residuals=residuals, interpret=False), target)
-        alone = plain.fits(plain.bind(*args[:-1], (), residuals=residuals, interpret=False), target)
-        return bool(held) and held == alone
+        plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=(), query_widths=())
+        bound, alone = (op.bind(*args, residuals=residuals, interpret=False),
+                        plain.bind(*args[:-1], (), residuals=residuals, interpret=False))
+        held = op.fits(bound, target)
+        if not held or held != plain.fits(alone, target):
+            return False
+        try:
+            # The configs the launches take as certified, a pin's or a tuned pick's among them: one, or the
+            # prologue cost the launch the config it runs without it.
+            return op.taken(bound) == plain.taken(alone)
+        except tuning.Unpinnable:
+            # A pin the common walk takes that this walk's registers refuse (a rare walk's, which its launch
+            # leaves for its own derivation, `_fwd`): its prologue taken before the launch.
+            return False
 
     # Its scaled op's too where the call may launch it (`MosaicForward._fwd`): the prologue is the call's,
     # either branch's.
