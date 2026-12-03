@@ -297,16 +297,23 @@ class RowNorm:
     (`_rms_body` with fp32 statistics, one group, no activation, the weight after the rows), with
     no module, kernel or custom derivative of its own: what runs inside a kernel that takes the norm where
     it loads its operand (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s
-    `query_prologue`), which JAX differentiates as written (`RMSNorm.rows`)."""
+    `query_prologue`), which JAX differentiates as written (`RMSNorm.rows`); `whole` is its module's own call
+    (`rms_normalized` at its `implementation`), what a call taking the norm before it runs, as its model's
+    eager program does."""
 
     epsilon: float
     dtype: str
     scale_offset: bool
     scale_after_cast: bool
+    implementation: str = 'auto'
 
     def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
         return _rms_body(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
                          fp32_statistics=True, rounding=_cast_through)
+
+    def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
+        return rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
+                              fp32_statistics=True, implementation=self.implementation)
 
 
 def _cast_through(x: jax.Array, dtype) -> jax.Array:
@@ -401,7 +408,8 @@ class RMSNorm(nn.Module):
                 or self.weight_dtype_reads or retyped or wide):
             return None
         epsilon = float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
-        return RowNorm(epsilon, jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast)
+        return RowNorm(epsilon, jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast,
+                       self.implementation)
 
     def seam(self, x, branch=None, *, axes=None):
         """A pre-norm block's residual seam: `(stream, normed)` for the stream
