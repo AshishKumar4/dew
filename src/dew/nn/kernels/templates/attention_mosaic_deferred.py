@@ -3,6 +3,8 @@
 
 from collections.abc import Callable
 
+import jax
+
 from dew.nn.kernels.templates import attention_algebra as algebra, mosaic
 from dew.nn.kernels.templates.attention_mosaic_program import _Program
 
@@ -21,9 +23,14 @@ def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, s
 
     def issued():
         keys = slots["keys"].transpose((1, 0))
-        sums, logits = family.product_with(q, keys, (tiles.block_q, tiles.block_k), lambda: (
-            family.deferred_products(acc, weights, slots.previous("values"))))
-        issued_into.append(sums)
+        def deferred():
+            # The sums a value only where interpreted: a scoped walk's accumulator is a ref issued into in
+            # place, which the logits' scope returns none of.
+            sums = family.deferred_products(acc, weights, slots.previous("values"))
+            return sums if isinstance(sums, jax.Array) else None
+
+        sums, logits = family.product_with(q, keys, (tiles.block_q, tiles.block_k), deferred)
+        issued_into.append(acc if sums is None else sums)
         return logits
 
     _, coords, logits, products = scored(index, slots, product=issued)
