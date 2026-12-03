@@ -990,9 +990,8 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         h_op, h_ba = h_case.call.bound[grouped_matmul.MOSAIC.name]
         assert gemm_route._tile_waves(p_case, p_ba, wide_tile)[0] == 1
         assert gemm_route._tile_waves(h_case, h_ba, narrow_tile)[0] == 2
-        h_bound = gemm_route._restricted(h_ba)  # its pins as the launch it emits reads them
         with tuning.pinned({(p_op, p_op.keyed(p_ba).autotuning_cache_key): wide_tile,
-                            (h_op, h_op.keyed(h_bound).autotuning_cache_key): narrow_tile}):
+                            (h_op, h_op.keyed(h_ba).autotuning_cache_key): narrow_tile}):
             assert not gemm_route._keeps_launch(
                 lhs_g, rhs_g, sizes_g, add_epilogue, (side_g,), (bf16,), (), options)
 
