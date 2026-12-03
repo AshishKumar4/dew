@@ -1090,8 +1090,7 @@ class Issuer[Accumulator](abc.ABC):
 
     def issued_ahead(self, lhs, rhs, shape: tuple[int, int], buffer) -> None:
         """`lhs @ rhs` of `shape` issued into the building role's accumulator `buffer` (0 or 1, traced) of
-        the products it reads a step later (`product_scratch`'s `ahead`, `ahead_scoped`), not awaited
-        (`taken`)."""
+        the products it reads a step later (`product_scratch`'s `ahead`), unawaited (`taken`)."""
         raise NotImplementedError(f"{self.name} issues no product ahead of its read")
 
     def taken(self, shape: tuple[int, int], buffer, *, pending: int, first) -> jax.Array:
@@ -2038,8 +2037,8 @@ class Transport[Allocated, Opened](abc.ABC):
     @abc.abstractmethod
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[Product] = ()
-                ) -> tuple[C, tuple[jax.Array, ...]]:
+                unrolled: bool = False, products: Sequence[Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
         """A consumer's walk of `segments`, each `(step, lo, hi)`, `step(index, slots, carry, accumulators)
         -> (carry, accumulators)` given each stream's slots (`Slots`, the streams' steps counted from
         `first`), from `start`, with fp32 accumulators of `shapes` its products issue into in place, zero
@@ -2051,7 +2050,8 @@ class Transport[Allocated, Opened](abc.ABC):
         the right stream of each it issues `ahead` a step read early (`Slots.following`, `ahead_streams`), a
         product issued for the next step while this one's runs (tcgen05's logits in flight, row 5368), the
         mirror of `in_flight`'s late release, which it excludes; a family whose streams are no producer's
-        rings issues none ahead. Returns the carry and the accumulators' values."""
+        rings issues none ahead. Its `deferred` streams' products a step late, the last step's its `drain`'s
+        (`RingFamily._walked`). Returns the carry and the accumulators' values."""
 
     @abc.abstractmethod
     def passed(self, streams, lo, hi, *, first: jax.Array | int = 0, between=None) -> None:
