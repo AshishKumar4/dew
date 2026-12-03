@@ -21,19 +21,21 @@ no term to a sum over the classes.
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import optax
 from jax.custom_derivatives import SymbolicZero
 
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivatives import Protected, contracted, declared_tangent, surrogate
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import at_least_fp32
 
 __all__ = ["brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence", "label_derivative",
            "label_entry", "label_logit", "label_terms", "log_probs", "partition", "probabilities",
            "ranked_probability", "rescaled", "segment_log_partition", "smoothed", "soft_cross_entropy",
-           "softmax_tangent", "spherical", "target_loss", "token_log_probs"]
+           "softmax_tangent", "spherical", "tangent_at_logits", "target_loss", "token_log_probs"]
 
 
 def widened(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
@@ -68,7 +70,7 @@ def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
     taken from each entry's difference to the most probable class's (the pivot), so a constant direction,
     whatever the probabilities' rounded sum, maps to zero exactly, and the pivot's entry the others' summed
     and negated, so a row's derivative sums to zero (`probabilities`): the one statement of it, every softmax
-    of Dew's differentiated by it (`dew.nn.moe.expert_softmax` among them). The map is `diag(p) - p p^T`,
+    of Dew's differentiated by it at its first order (`tangent_at_logits`). The map is `diag(p) - p p^T`,
     symmetric, so reverse mode runs this same expression on the cotangent (`generation.linear_map`),
     PyTorch's softmax backward, no division among it; a constant cotangent pulls back to zero as a constant
     direction maps there (train 1455's review: centering on `sum p dz` gave `[0, -17]`'s constant cotangent
@@ -81,6 +83,112 @@ def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
 
     moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
     return linear_map(_softmax_moved, _softmax_moved, probability, moving)
+
+
+def tangent_at_logits(logits: jax.Array, probability: jax.Array, d_logits: jax.Array) -> jax.Array:
+    """A softmax's tangent at its `logits`, whose probabilities are `probability`, along `d_logits`:
+    `softmax_tangent`'s, its value and its pullback that map's bit for bit, differentiated in the logits by
+    the softmax's second derivative (`_second`), never through the probabilities, whose tangent is the
+    logits' (`p (dz - sum p dz)`) and whose cotangent at a second order lies past the range where the logits'
+    does not (row 14098: logits `[0, -1]` under a cotangent `[-3 2^126, 3 2^126]`, reverse over reverse, is
+    `-0.209 A` at the first logit, `A = 3 2^126`, where the probabilities' cotangent `1.46 A` overflowed and
+    the softmax's pullback of it was NaN). The tangent every softmax rule of Dew's states (`probabilities`,
+    `dew.nn.moe.expert_softmax`, `kernels.router.routed`'s); its second order one jvp of the map in its
+    direction and its logits together (`generation.linear_map`'s `traced_tangent`)."""
+    from dew.nn import sharding
+    from dew.nn.kernels.generation import linear_map
+
+    moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
+    return linear_map(_at_logits_apply, _at_logits_apply, (probability, logits), moving, traced_tangent=True)
+
+
+def _at_logits_apply(residuals, moving):
+    probability, logits = residuals
+    return _at_logits(probability, logits, moving)
+
+
+def _at_logits_value(probability: jax.Array, logits: jax.Array, moving: jax.Array) -> jax.Array:
+    """`tangent_at_logits`' value: `softmax_tangent`'s map."""
+    del logits
+    return _softmax_moved(probability, moving)
+
+
+def _at_logits_derivative(primals, tangents, value):
+    """`tangent_at_logits`' derivative: along its direction the map again, at the logits still
+    (`tangent_at_logits`), along its logits the second derivative (`_second`); the probabilities' own tangent
+    is the logits' through the softmax, which the second derivative takes whole."""
+    probability, logits, moving = primals
+    _, d_logits, d_moving = tangents
+    parts = []
+    if not isinstance(d_moving, SymbolicZero):
+        parts.append(tangent_at_logits(logits, probability, d_moving))
+    if not isinstance(d_logits, SymbolicZero):
+        parts.append(_second(probability, moving, d_logits))
+    if not parts:
+        return jnp.zeros_like(value)
+    return parts[0] if len(parts) == 1 else parts[0] + parts[1]
+
+
+_at_logits = contracted("test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order")(
+    surrogate(_at_logits_value, _at_logits_derivative, symbolic_zeros=True))
+"""`tangent_at_logits`' map, valued as `softmax_tangent`'s and differentiated in its logits as a softmax's
+second derivative (`_second`)."""
+
+
+def _second(probability: jax.Array, moving: jax.Array, along: jax.Array) -> jax.Array:
+    """A softmax's second derivative at `probability` along the logits' directions `moving` and `along`,
+    `p (c_m c_a - sum p c_m c_a / sum p)` of each direction centered on its mean under `p` (`_centered`): the
+    derivative in the logits of the tangent `p c_m` (`softmax_tangent`), linear in `along` and its own
+    transpose (`generation.linear_map`), so reverse mode runs this same expression on a cotangent. Each
+    direction is taken in two parts over their own binades and the binades are set back last
+    (`binades.binade_parts`, `precision.power2`, exact), so neither the centered directions nor their
+    product leaves the range where the result does not (row 14098); a row of a zero, an infinite or a NaN
+    direction at its own scale, its arithmetic IEEE's. Its own derivatives, a third order's, are JAX's of this
+    map in its residuals."""
+    from dew.nn import sharding
+    from dew.nn.kernels.generation import linear_map
+
+    along = sharding.placed_like(sharding.varying_like(along, probability), probability)
+    return linear_map(_second_moved, _second_moved, (probability, moving), along)
+
+
+def _second_moved(residuals, along: jax.Array) -> jax.Array:
+    """`_second`'s map of `along` at its residuals, in at least float32 and returned in `along`'s dtype: each
+    direction's entries at the classes no probability reaches held at zero, which no term reads, and each
+    direction in two parts over their own binades (`binades.binade_parts`), the map bilinear, so a small entry
+    beside a large one keeps its share where the large ones' products cancel or vanish (`[2^-40, 0, 2^127,
+    -2^127]` beside `[1, -1, 0, 0]` at four equal logits is `2^-43` at the first); the four terms each land
+    once before they join (row 15129)."""
+    from dew.nn.binades import binade_parts
+    from dew.nn.precision import power2
+
+    wide = at_least_fp32(jnp.result_type(*residuals, along))
+    probability, moving, widened_along = (value.astype(wide) for value in (*residuals, along))
+    reached = probability != 0
+    moving, widened_along = (jnp.where(reached, value, 0) for value in (moving, widened_along))
+    alongs = [(_centered(probability, part), exponent) for part, exponent in binade_parts(widened_along)]
+    terms = [power2(_softmax_moved(probability, centered * _centered(probability, part)), first + second)
+             for part, first in binade_parts(moving) for centered, second in alongs]
+    return functools.reduce(jnp.add, terms).astype(along.dtype)
+
+
+def _centered(probability: jax.Array, moving: jax.Array) -> jax.Array:
+    """`moving` less its mean under `probability` over the last axis, `m - sum p m / sum p`, for a row in
+    range (`_second`'s, every entry below 2): each entry's difference to the most probable class's (the
+    pivot) exact (`precision.two_sum`), the differences weighed exactly and summed as a double float over the
+    mass (`_weighed`, `_over`), and each entry's limbs less the mean's summed exactly and rounded once
+    (`aligned_sum`), as `_softmax_moved` centers a row in range: a constant row's zero."""
+    from dew.nn import precision
+    from dew.nn.aligned import aligned_sum
+
+    axis = (probability.ndim - 1,)
+    top = jax.nn.one_hot(jnp.argmax(probability, axis=-1), probability.shape[-1], dtype=bool)
+    pivot = jnp.sum(jnp.where(top, moving, 0), axis=-1, keepdims=True)
+    high, low = precision.two_sum(moving, -pivot)
+    mass = _pair_sum(probability, jnp.zeros_like(probability), axis)
+    means = (*_over(_weighed(probability, high, axis), mass), *_over(_weighed(probability, low, axis), mass))
+    limbs = [[high], [low], *([jnp.broadcast_to(-part, high.shape)] for part in means)]
+    return aligned_sum(limbs).astype(moving.dtype)
 
 
 def _softmax_moved(probability: jax.Array, moving: jax.Array) -> jax.Array:
@@ -233,7 +341,7 @@ def _joined(large: jax.Array, small: jax.Array) -> jax.Array:
 def _probabilities_tangent(primals, tangents):
     (logits,), (d_logits,) = primals, tangents
     probability = _probabilities(logits)
-    return probability, softmax_tangent(probability, d_logits)
+    return probability, tangent_at_logits(logits, probability, d_logits)
 
 
 _probabilities = contracted("test_the_categorical_losses_hold_every_order")(

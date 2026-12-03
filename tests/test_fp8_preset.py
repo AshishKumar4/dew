@@ -702,7 +702,10 @@ def fake_quantized(dtype):
         out = project(rows, jnp.asarray(kernel, compute)[None], jnp.asarray([rows.shape[0]], jnp.int32))
         return out.reshape(*x.shape[:-1], kernel.shape[-1]).astype(compute)
 
-    def experts(module, x, weights, indices):
+    def experts(module, x, weights, indices, sizes=None):
+        # The router's counts where it counted them (`ExpertMLP.__call__`'s `sizes`): the slots' own, counted
+        # again below over every slot of `indices`.
+        del sizes
         params = nn.unbox(module.variables["params"])
         compute = module.dtype or x.dtype
         gate, up, down = (jnp.asarray(params[name]["kernel"], compute)
