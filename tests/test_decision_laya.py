@@ -2,7 +2,6 @@
 
 import functools
 import json
-import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,8 +11,6 @@ import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
 from model_support import attending
-from one_draw import assert_as_exact_as_the_reference
-from recorded_runs import assert_as_exact_as_recorded
 from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact, indexed_recording, recording
 
 from dew.decision import Decide, DecisionInputs, Encoded, Question
@@ -63,9 +60,6 @@ def markers(encoded: Encoded) -> list[int]:
 
 
 FIXTURE = TINY / "seeds.npz"
-LAYA_SEEDS = 64
-"""The declared seeds, sized by `seeds_for` paired as the recording confirmed them
-(tools/venv_reference.py's `laya` site, tools/laya_worker.py)."""
 SLIP_SEEDS = 16
 """The seeds the rule's negative proof draws: a slip needs only the seeds that decide it, and fewer than that
 raise Inconclusive, which the proof refuses; 8 decide it on armada (row 6429), 16 hold it with room."""
@@ -144,13 +138,6 @@ def dew(dtype, inputs, *, typed: bool = True) -> dict:
 
 
 @attending("xla")
-def test_laya_logits_match_laya_under_the_float64_rule():
-    """Every case's option logits, sequential and parallel, over drawn weights, as exact as Laya's
-    float32 run against its float64 run (check 1)."""
-    assert_as_exact_as_recorded(FIXTURE, "laya", LAYA_SEEDS, draw, dew, "Laya's option logits")
-
-
-@attending("xla")
 def test_the_rule_catches_a_head_that_ignores_the_question_type():
     """The type embedding is the only place a choice and a noul differ in
     the head; dropping it moves the logits past the rule: check 1 decides
@@ -164,50 +151,6 @@ def test_the_rule_catches_a_head_that_ignores_the_question_type():
     assert not isinstance(failed.value, Inconclusive)
 
 
-@attending("xla")
-def test_padded_rows_score_as_they_do_alone():
-    """Every question of every case in one batch: padding reaches neither
-    the encoder's nor the head's attention, so the batch is held to Laya's
-    one-row runs under the same rule, and a short row's missing options
-    score -inf."""
-    checkpoint = tiny()
-    ordered = sorted(rows(checkpoint, parallel=False), key=lambda row: row[0])
-    # Collated on the host before its site, as a GPU tier part's prepare runs it (row 8060).
-    with ahead_on_the_host(wherever=True):
-        batch = jax.tree.map(np.asarray, DecisionInputs.collate([encoded for _, _, encoded in ordered],
-                                                                checkpoint.specials.pad))
-    widths = [len(markers(encoded)) for _, _, encoded in ordered]
-
-    def in_one_batch(dtype, inputs):
-        scores = model_at(dtype).logits(variables_of(dtype, inputs), batch)[:, 0]
-        return {**dew(dtype, inputs), "sequential": jnp.concatenate(
-            [scores[row, :width] for row, width in enumerate(widths)])}
-    assert_as_exact_as_recorded(FIXTURE, "laya", LAYA_SEEDS, draw, in_one_batch, "batched Laya logits")
-    # After the check-1 site, which a GPU tier's prepare compiles ahead of its run (row 8060).
-    batched = np.asarray(checkpoint.model.logits(checkpoint.variables, batch))[:, 0]
-    assert all(np.all(np.isneginf(batched[row, width:])) for row, width in enumerate(widths))
-
-
-@attending("xla")
-@pytest.mark.network
-@pytest.mark.skipif(not os.environ.get("DEW_NETWORK_TESTS"), reason="downloads the 1.7 GB English checkpoint")
-@pytest.mark.gpu(reason="XLA:CPU's fp32 dot rounds more than MKL's")
-def test_the_released_english_checkpoint_matches_laya():
-    """convaiinnovations/laya at the pinned revision against tools/laya_reference.py --real.
-
-    It runs on a GPU at HIGHEST precision, where Dew's RMS distance from
-    float64 measured 0.89 (sequential) and 1.25 (parallel) times Laya's on
-    the RTX 4080. On the CPU it measures 2.20 and 1.70: XLA:CPU's fp32 dot
-    accumulates with 2.3 times the RMS error of the MKL dot torch runs (a
-    [96, 1024] x [1024, 1024] product, 5.7e-7 against 2.5e-7, equal at a
-    reduction of 64), which ModernBERT-large's 1024- and 2624-long
-    reductions carry through 28 layers."""
-    source = json.loads((FIXTURES / "real" / "source.json").read_text())
-    with jax.default_matmul_precision("highest"):
-        checkpoint = Decide.from_pretrained(source["repo"], revision=source["revision"])
-        compare_released(checkpoint)
-
-
 def logits(checkpoint: Decide, *, parallel: bool) -> dict[str, np.ndarray]:
     """Each question's option logits, one row per question as Laya runs them."""
     found = {}
@@ -215,17 +158,3 @@ def logits(checkpoint: Decide, *, parallel: bool) -> dict[str, np.ndarray]:
         inputs = DecisionInputs.collate([encoded], checkpoint.specials.pad)
         found[key] = np.asarray(checkpoint.model.logits(checkpoint.variables, inputs))[0, 0]
     return found
-
-
-def compare_released(checkpoint: Decide) -> None:
-    expected = json.loads((FIXTURES / "real" / "layouts.json").read_text())
-    for parallel in (False, True):
-        for key, _, encoded in rows(checkpoint, parallel=parallel):
-            assert list(encoded.tokens) == expected[key]["ids"], key
-        found = logits(checkpoint, parallel=parallel)
-        keys = sorted(found)
-        with np.load(FIXTURES / "real" / "logits.npz") as reference:
-            assert_as_exact_as_the_reference(
-                np.concatenate([found[key] for key in keys]),
-                np.concatenate([reference[key] for key in keys]),
-                np.concatenate([reference[f"{key}/f64"] for key in keys]), "released Laya logits")

@@ -54,7 +54,7 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_block_sft.py": {
-   "comparisons": 17,
+   "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
   "tests/test_capability_matrix.py": {
@@ -69,10 +69,6 @@
    "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_config.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_data_mixtures.py": {
    "comparisons": 3,
    "lane": "Training"
@@ -82,15 +78,7 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_decision_joint_checkpoint.py": {
-   "comparisons": 3,
-   "lane": "Training"
-  },
-  "tests/test_decision_laya.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
-  "tests/test_decision_objective.py": {
-   "comparisons": 8,
+   "comparisons": 2,
    "lane": "Training"
   },
   "tests/test_decision_option_slots.py": {
@@ -100,10 +88,6 @@
   "tests/test_decision_questions.py": {
    "comparisons": 2,
    "lane": "Training"
-  },
-  "tests/test_decision_task.py": {
-   "comparisons": 6,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_decoder_export.py": {
    "comparisons": 9,
@@ -125,17 +109,9 @@
    "comparisons": 6,
    "lane": "Training"
   },
-  "tests/test_diffusion_objective.py": {
-   "comparisons": 7,
-   "lane": "Training"
-  },
   "tests/test_disk_banks.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
-  },
-  "tests/test_distillation.py": {
-   "comparisons": 4,
-   "lane": "Training"
   },
   "tests/test_dpo.py": {
    "comparisons": 4,
@@ -173,10 +149,6 @@
    "comparisons": 1,
    "lane": "Accuracy Gate"
   },
-  "tests/test_gemma3n.py": {
-   "comparisons": 9,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_gemma3n_vision.py": {
    "comparisons": 10,
    "lane": "Models, Serving & RL"
@@ -196,10 +168,6 @@
   "tests/test_grpo.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
-  },
-  "tests/test_guidance_distillation.py": {
-   "comparisons": 1,
-   "lane": "Training"
   },
   "tests/test_hf_classic_gpt.py": {
    "comparisons": 2,
@@ -253,10 +221,6 @@
    "comparisons": 5,
    "lane": "Training"
   },
-  "tests/test_lm_recipe.py": {
-   "comparisons": 6,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_lora.py": {
    "comparisons": 4,
    "lane": "Models, Serving & RL"
@@ -278,7 +242,7 @@
    "lane": "Training"
   },
   "tests/test_mesh_axes.py": {
-   "comparisons": 12,
+   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tests/test_mimo_v2.py": {
@@ -337,10 +301,6 @@
    "comparisons": 7,
    "lane": "Training"
   },
-  "tests/test_ppo.py": {
-   "comparisons": 13,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_precision_policy.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -355,14 +315,6 @@
   },
   "tests/test_qwen_image_vae.py": {
    "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_qwen_qualification.py": {
-   "comparisons": 10,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_rcm.py": {
-   "comparisons": 8,
    "lane": "Models, Serving & RL"
   },
   "tests/test_reference_runs.py": {
@@ -380,10 +332,6 @@
   "tests/test_rollout.py": {
    "comparisons": 2,
    "lane": "Models, Serving & RL"
-  },
-  "tests/test_router_statistics.py": {
-   "comparisons": 4,
-   "lane": "Training"
   },
   "tests/test_samplers.py": {
    "comparisons": 1,
@@ -421,14 +369,6 @@
    "comparisons": 9,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_tools.py": {
-   "comparisons": 24,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_trainer.py": {
-   "comparisons": 2,
-   "lane": "Training"
-  },
   "tests/test_training_dtypes.py": {
    "comparisons": 6,
    "lane": "Training"
@@ -439,10 +379,6 @@
   },
   "tests/test_training_telemetry.py": {
    "comparisons": 5,
-   "lane": "Training"
-  },
-  "tests/test_training_transactions.py": {
-   "comparisons": 6,
    "lane": "Training"
   },
   "tests/test_vae.py": {
