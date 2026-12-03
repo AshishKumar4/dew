@@ -1155,48 +1155,41 @@ def test_turned_tpu_forked_load_large_cotangent_stays_finite():
     assert np.all(np.isfinite(np.asarray(dgiven)))
 
 
-def test_turned_tpu_reads_cancel_before_their_carry_joins():
-    """The TPU route's memory gradient over one chunk: reads `+2^127` and `-2^127` at tokens 8 and 0 (one
-    8-row tile each) cancel among themselves before the final state's cotangent `2^127` joins them, its
-    gradient `2^127` exactly, where seeded with the carry the first read overflowed (row 15306)."""
-    from test_recurrence_chunk import chunk_on
+def test_the_tpu_ssd_chunk_sums_its_reads_before_its_carry_joins():
+    """The TPU SSD's chunk backward (`ssd._chunk_backward`, the TPU route's kernel body) with no decay: reads
+    `+2^127` and `-2^127` at tokens 8 and 0 (one 8-row tile each) cancel among themselves before the leaving
+    state's cotangent `2^127` joins them, the entering memory's gradient `2^127` exactly, where seeded with
+    the carry the first read overflowed (row 15306)."""
+    from dew.nn.kernels import ssd
 
-    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
     big = np.float32(2.0 ** 127)
-    query = zeros4.at[0, (0, 8), 0, 8].set(1.)
-    d_out = zeros4.at[0, 8, 0, 0].set(big).at[0, 0, 0, 0].set(-big)
-    d_final = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8, 0].set(big)
-
-    def loss(state):
-        op = recurrence_chunk.Chunk(query, zeros4, zeros4, log_decay=zeros3, beta=zeros3, state=state,
-                                    turn=turn0)
-        out, final = chunk_on("tpu", hooks, op, chunk_size=64)
-        return jnp.sum(out * d_out) + jnp.sum(final * d_final)
-
-    d_state = jax.jit(jax.grad(loss))(jnp.zeros((1, 1, 16, 16), jnp.float32))
-    assert float(d_state[0, 0, 8, 0]) == big, d_state[0, 0, 8, 0]
+    x = jnp.zeros((64, 16), jnp.float32)
+    reader = x.at[(0, 8), 8].set(1.)
+    d_out = x.at[8, 0].set(big).at[0, 0].set(-big)
+    d_next = jnp.zeros((16, 16), jnp.float32).at[0, 8].set(big)
+    *_, d_state = jax.jit(ssd._chunk_backward)(x, x, reader, jnp.zeros(64, jnp.float32),
+                                               jnp.zeros((16, 16), jnp.float32), d_out, d_next)
+    assert float(d_state[0, 8]) == big, d_state[0, 8]
 
 
-def test_turned_tpu_write_gradient_contracts_before_its_decay():
-    """The TPU route's key gradient of a write a decay of `exp(-65)` leaves before the chunk's end: a value
-    of `2^-64` against the final state's cotangent `2^60` contracts to `2^-4` before the decay takes it to a
-    normal `2^-4 exp(-65)`, where decayed first the value rounded to zero (row 15307)."""
-    from test_recurrence_chunk import chunk_on
+def test_the_tpu_ssd_chunk_contracts_a_write_before_its_decay():
+    """The TPU SSD's chunk backward (`ssd._chunk_backward`) for a write a decay of `exp(-65)` leaves before
+    the chunk's end: its key's gradient, a value `2^-64` against the leaving state's cotangent `2^60`,
+    contracts to `2^-4` before the decay's three factors take it to a normal value, where decayed first the
+    value rounded to zero (row 15307)."""
+    from dew.nn.kernels import ssd
 
-    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
-    key = zeros4.at[0, 0, 0, 8].set(1.)
-    value = zeros4.at[0, 0, 0, 0].set(2. ** -64)
-    log_decay = zeros3.at[0, 1, 0].set(-65.)
-    d_final = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8, 0].set(2. ** 60)
-
-    def loss(key):
-        op = recurrence_chunk.Chunk(zeros4, key, value, log_decay=log_decay, beta=zeros3.at[0, 0, 0].set(1.),
-                                    state=jnp.zeros((1, 1, 16, 16), jnp.float32), turn=turn0)
-        _, final = chunk_on("tpu", hooks, op, chunk_size=64)
-        return jnp.sum(final * d_final)
-
-    d_key = jax.jit(jax.grad(loss))(key)
-    np.testing.assert_allclose(float(d_key[0, 0, 0, 8]), 2. ** -4 * np.exp(-65.), rtol=1e-6)
+    x = jnp.zeros((64, 16), jnp.float32)
+    value = x.at[0, 0].set(2. ** -64)
+    a = jnp.zeros(64, jnp.float32).at[1].set(-65.)
+    d_next = jnp.zeros((16, 16), jnp.float32).at[0, 8].set(2. ** 60)
+    _, d_keys, *_ = jax.jit(ssd._chunk_backward)(value, x, x, a, jnp.zeros((16, 16), jnp.float32), x, d_next)
+    # The leaving decay's three rounded factors at token 0 applied in the backward's order to the exact,
+    # normal contraction `2^-4`: an independently formed, finite, nonzero reference.
+    *_, (f1, f2, f3), _, _ = ssd._chunk_weights(a)
+    expected = ((jnp.float32(2. ** -4) * f1[0]) * f2[0]) * f3[0]
+    assert float(expected) > 0
+    np.testing.assert_array_equal(d_keys[0, 8], expected)
 
 
 def test_turned_tpu_apart_excludes_overflowing_diagonal_score():

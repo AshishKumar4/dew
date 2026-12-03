@@ -344,10 +344,10 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     # The chunk's reads summed among themselves first, the decayed carry added after, as the GPU's reverse
     # walk takes them (`recurrence_algebra.reverse_carried`): seeded with the carry, reads cancelling at
     # +-2^127 overflowed against it (row 15306).
-    reads = None
-    for k in range(dy_f1.shape[0] - step, -1, -step):
-        term = _mm(dy_f1[k:k + step].T, wc[k:k + step])
-        reads = term if reads is None else reads + term
+    last = dy_f1.shape[0] - step
+    reads = _mm(dy_f1[last:].T, wc[last:])
+    for k in range(last - step, -1, -step):
+        reads = reads + _mm(dy_f1[k:k + step].T, wc[k:k + step])
     dnext_live = _gate_matrix(alpha_live, dnext)
     dstate = reads + ((dnext_live * af1) * af2) * af3
 
