@@ -19,6 +19,7 @@ from dew.algebra.printed import (
     Primitive,
     Ref,
     StaticTuple,
+    Switch,
 )
 
 _MIN_SHARED = 6
@@ -273,6 +274,17 @@ def _reads(value: Operand) -> Iterator[str]:
             yield from _reads(operand)
         for _, operand in value.keywords:
             yield from _reads(operand)
+    elif isinstance(value, Switch):
+        yield from _reads(value.index)
+        for operand in value.operands:
+            yield from _reads(operand)
+        # A branch reads its own inputs and values, and the extents of the inputs of the body around it.
+        for _, body in value.branches:
+            own = {*body.inputs, *(name for statement in body.statements if isinstance(statement, Binding)
+                                   for name in statement.targets)}
+            yield from (name for statement in body.statements if isinstance(statement, Binding)
+                        for name in _reads(statement.value) if name not in own)
+            yield from (name for output in body.outputs for name in _reads(output) if name not in own)
 
 
 def _live(body: Body, start: int) -> set[str]:
