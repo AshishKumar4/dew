@@ -28,10 +28,15 @@ from dew.algebra import (
     generate,
     printed,
     recurrence_cases,
+    tangent_cases,
+    tangents,
     terms,
 )
 from dew.nn.kernels import generation
 from dew.sampling import guidance_cases
+
+DECLARING = (acceptance, attention_cases, format_cases, recurrence_cases, tangent_cases, guidance_cases)
+"""The declaring modules (`generate.DECLARING`), imported: `generate.DECLARATIONS` holds each declaration."""
 
 FORMS = [(name, policy) for name, form in generate.DECLARATIONS.items() for policy in form.cases.policies]
 
@@ -141,12 +146,52 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
     against its float64 truth (check 1), on the declaration's own draws and each adversarial family it states
     (`Cases.judged`), each judged apart, as its admission judged it."""
     form = generate.DECLARATIONS[name]
+    if isinstance(form, generate.TangentForm):
+        _assert_tangent_on_par(name.rsplit(".", 1)[1], form, policy)
+        return
     truth = form.truth if isinstance(form, generate.ComponentForm) else form.function
     for operands in form.cases.operands:
         for family, drawn in form.cases.judged():
             assert_as_exact(jax.jit(functools.partial(_derived(name), policy=policy)), jax.jit(form.function),
                             lambda seed, operands=operands, drawn=drawn: drawn(seed, operands),
                             f"{name} ({policy}), {family}", seeds=form.cases.seeds, truth_fn=truth)
+
+
+def _assert_tangent_on_par(name: str, form: generate.TangentForm, policy: str) -> None:
+    """A derived tangent's generated form, run through its binder (`tangents.tangent`) at its declaration's
+    extents with its rows doubled, beside its transpose, on par with JAX's derivative of its meaning against
+    the float64 truth (check 1), on the declaration's draws and each of its families, as its admission
+    judged it."""
+    for case in form.cases.operands:
+        _assert_tangent_case_on_par(name, form, policy, tuple(
+            jax.ShapeDtypeStruct((2 * primal.shape[0], *primal.shape[1:]), primal.dtype) for primal in case))
+
+
+def _assert_tangent_case_on_par(name: str, form: generate.TangentForm, policy: str, primals: tuple) -> None:
+    count = len(primals)
+    values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                   for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
+    operands = (*primals, *primals, *values)
+    written = tangents.derived_function(form.meaning, primals)
+    axes = None if form.layout == "elementwise" else tuple(range(1, len(primals[0].shape)))
+
+    def emitted(*found):
+        held = found[2 * count:]
+        return tangents.tangent(name, form.layout, found[:count], found[count:2 * count],
+                                held[0] if len(held) == 1 else held, axes=axes)
+
+    results = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+                    for leaf in jax.tree.leaves(jax.eval_shape(written, *operands)))
+    pulled = (*operands, *results)
+    truth = tangents.with_transpose(tangents.true_tangent(form.meaning, count, form.truth), count,
+                                    len(values))
+    with generate._generating(policy, tangents.TARGET):
+        for family, drawn in (("drawn", form.cases.draw), *form.cases.families.items()):
+            draw = tangents.cotangents_drawn(tangents.drawn(form.meaning, drawn, count), len(results))
+            assert_as_exact(jax.jit(tangents.with_transpose(emitted, count, len(values))),
+                            jax.jit(tangents.with_transpose(written, count, len(values))),
+                            lambda seed, draw=draw: draw(seed, pulled), f"{name} ({policy}), {family}",
+                            seeds=form.cases.seeds, truth_fn=truth)
 
 
 @pytest.mark.parametrize("name", ["query_weights", "key_weights", "query_dropped_cotangents",

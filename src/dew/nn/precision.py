@@ -1959,7 +1959,8 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
         return value if residual is None else value + jnp.sum(residual, axes)
     if residual is None:
         return _compensated_alone(tuple(axes), values)
-    return _compensated_pair(tuple(axes), values, residual)
+    # The residual in the high word's working dtype, as the sum reads it.
+    return _compensated_pair(tuple(axes), values, residual.astype(at_least_fp32(values.dtype)))
 
 
 def _compensated(axes: tuple[int, ...], values: jax.Array, residual: jax.Array) -> jax.Array:

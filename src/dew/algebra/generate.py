@@ -102,9 +102,9 @@ class ComponentForm:
     cases: Cases
 
 LAYOUTS = ("elementwise", "rows")
-"""The layouts a derived tangent's form is generated in (`TangentForm.layout`), each one rank a call reshapes
-its operands to (`dew.algebra.tangents.derived`): elementwise, every operand flattened to one axis; rows,
-every operand to `[rows, last]`, its last axis the one a row's reduction reads."""
+"""The layouts a derived tangent's form is generated in (`TangentForm.layout`), as a call maps it over its
+operands' other axes (`dew.algebra.tangents.tangent`): elementwise, over one axis; rows, over a row axis and
+the axes a row's reduction reads after it, a form a count of them (its case's rank)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,18 +120,23 @@ class TangentForm:
     cases: Cases
     layout: str = "elementwise"
     excused: bool = True
-    """Whether a position where the meaning's own JAX derivative is not finite holds no candidate to be
-    (the every-order contract's plain formula, tests/contract_support.py's `plain_fn`); False holds every
-    candidate finite wherever the float64 truth is, a site whose written rule exists because that
-    derivative overflows or flushes where its value does not."""
+    """Whether a position where the meaning's own JAX derivative is not finite excuses a candidate that is
+    not, where no candidate is finite wherever the float64 truth is (the every-order contract's plain
+    formula, tests/contract_support.py's `plain_fn`): a candidate finite there too is always chosen first."""
+    truth: Callable | None = None
+    """The tangent's float64 truth over `(*primals, *directions)`, where the meaning's own JAX derivative
+    rounds it away even in float64 (a logistic's `s (1 - s)` past `s` rounding to one); None reads that
+    derivative (`tangents.true_tangent`)."""
 
     def __post_init__(self):
         if self.layout not in LAYOUTS:
             raise ValueError(f"a derived tangent's layout is one of {LAYOUTS}, not {self.layout!r}")
-        rank = 1 if self.layout == "elementwise" else 2
         for operands in self.cases.operands:
-            if any(len(operand.shape) != rank for operand in operands):
-                raise ValueError(f"a {self.layout} tangent's case holds rank-{rank} operands: {operands}")
+            ranks = {len(operand.shape) for operand in operands}
+            if len(ranks) != 1 or (self.layout == "elementwise") != (ranks == {1}) or ranks == {0}:
+                raise ValueError("an elementwise tangent's case holds rank-one operands, a rows one's "
+                                 f"operands of one rank past one, its rows first: {operands}")
+            (rank,) = ranks
             if len({extent for operand in operands for extent in operand.shape if extent != 1}) != rank:
                 raise ValueError(f"a {self.layout} tangent's case names each axis by one extent of its own, "
                                  f"so its form reads each from its operands: {operands}")
@@ -539,7 +544,7 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
     whole = tangents.derived_function(form.meaning, primals, values=True)
     count = len(jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
     function = tangents.sliced(whole, count)
-    truth = tangents.true_tangent(form.meaning, len(primals))
+    truth = tangents.true_tangent(form.meaning, len(primals), form.truth)
     # Each recomputed meaning output equal to its forward value operand (`error.choose`'s `equal`).
     equal = [(count + index, 2 * len(primals) + index) for index in range(len(values))]
     # Each family's directions unit-scaled; held in range, the domain's again at a sixteenth of the dtype's
@@ -552,8 +557,10 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
     edged = dataclasses.replace(cases, families={**cases.families, "directions near the largest":
                                                  tangents.drawn(form.meaning, form.cases.draw, len(primals),
                                                                 largest=True)})
-    held = in_range(function, operands, edged, truth=truth, primals=len(primals),
-                    plain=function if form.excused else None)
+    # Held finite wherever the truth is; where no candidate is, excused where the meaning's own derivative
+    # is not finite either (`TangentForm.excused`).
+    strict = in_range(function, operands, edged, truth=truth, primals=len(primals))
+    excused = in_range(function, operands, edged, truth=truth, primals=len(primals), plain=function)
     # The gate's operands: a cotangent of each tangent beside them (`tangents.with_transpose`).
     tangent_types = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
                           for leaf in jax.tree.leaves(jax.eval_shape(function, *operands)))
@@ -579,7 +586,7 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             key = (policy, tangents.TARGET, signature)
             single = not isinstance(jax.eval_shape(function, *operands), tuple)
 
-            def own(candidate: Callable, key=key, single=single, held=held, count=count) -> bool:
+            def own(candidate: Callable, held: Callable, key=key, single=single, count=count) -> bool:
                 # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
                 # differentiates as itself: its own form stands in for the site's while it is held.
                 candidate = tangents.sliced(candidate, count)
@@ -589,9 +596,16 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             # Anywhere else the site is differentiated while its form is chosen, the meaning's own
             # derivative, the form as written, stands in for it.
             with _generating(policy, target), _provisional(name, single, {**made, key: function}):
-                choice = error.choose(whole, operands, accurate=policy == "accurate",
-                                      saturation=algebra.SATURATION, admits=gate, in_range=own,
-                                      equal=equal)
+                tiers = (strict, excused) if form.excused else (strict,)
+                for tier, held in enumerate(tiers):
+                    try:
+                        choice = error.choose(whole, operands, accurate=policy == "accurate",
+                                              saturation=algebra.SATURATION, admits=gate,
+                                              in_range=functools.partial(own, held=held), equal=equal)
+                        break
+                    except error.OutOfRange:
+                        if tier == len(tiers) - 1:
+                            raise
                 candidate = choice.chosen
                 chosen = tangents.sliced(candidate.form or candidate.function, count)
                 closed = jax.make_jaxpr(chosen)(*operands)
@@ -713,33 +727,18 @@ def _admit_components(module: str, chosen: Sequence[_Chosen], text: str) -> None
 
 @contextlib.contextmanager
 def _bootstrapping() -> Iterator[None]:
-    """Generation's own derived tangents (`_bootstrap`), the written module's restored after it."""
+    """A scope for generation's own derived tangents (`_bootstrap`), each standing in for the generated
+    module's (`tangents.overridden`) until it ends."""
     from dew.algebra import tangents
 
-    held = sys.modules.get(tangents.GENERATED)
-    try:
+    with tangents.overridden({}):
         yield
-    finally:
-        if held is None:
-            sys.modules.pop(tangents.GENERATED, None)
-        else:
-            sys.modules[tangents.GENERATED] = held
 
 
-@contextlib.contextmanager
-def _provisional(name: str, single: bool, entries: Mapping[tuple, Callable]) -> Iterator[None]:
+def _provisional(name: str, single: bool, entries: Mapping[tuple, Callable]):
     """`entries` (each a form by its policy, target and dtype signature) as the derived tangent `name`'s forms
-    in the generated module generation runs (`_bootstrap`) while a form of it is chosen (`_tangent_chosen`),
-    the module's own table restored after it."""
-    import types
-
+    while a form of it is chosen (`_tangent_chosen`): a context (`tangents.overridden`)."""
     from dew.algebra import tangents
-
-    module = sys.modules.get(tangents.GENERATED)
-    if module is None:
-        module = sys.modules[tangents.GENERATED] = types.ModuleType(tangents.GENERATED)
-    table = _generated.table_name(name)
-    held = getattr(module, table, None)
 
     def flat(function: Callable) -> Callable:
         def flattened(*values):
@@ -748,32 +747,24 @@ def _provisional(name: str, single: bool, entries: Mapping[tuple, Callable]) -> 
         return flattened
 
     cases = {key: flat(function) for key, function in entries.items()}
-    setattr(module, table, _generated.Forms(single=single, cases=cases, shaped=False))
-    try:
-        yield
-    finally:
-        if held is None:
-            delattr(module, table)
-        else:
-            setattr(module, table, held)
+    return tangents.overridden({name: _generated.Forms(single=single, cases=cases, shaped=False)})
 
 
 def _bootstrap(module: str, chosen: Sequence[_Chosen], declared: Sequence[str]) -> None:
-    """The derived tangents chosen so far loaded as their generated module (`tangents.GENERATED`), so a
-    later declaration whose candidates differentiate an earlier one's site (a logistic's through Dew's
-    accurate exponential) runs its generated form, as a run of the written module does: each tangent is
-    generated over those before it, in its declaring module's order."""
-    import types
-
+    """The derived tangents chosen so far, loaded from their generated module's text, standing in for the
+    written module's within generation's scope (`_bootstrapping`), so a later declaration whose candidates
+    differentiate an earlier one's site (a logistic's through Dew's accurate exponential) runs its generated
+    form, as a run of the written module does: each tangent is generated over those before it, in its
+    declaring module's order."""
     from dew.algebra import tangents
 
     emitted, factored = _emitted({module: chosen})
     made = {one.name for one in chosen}
     names = [qualified for qualified in declared if qualified.rsplit(".", 1)[1] in made]
     _, text = _written(module, chosen, names, emitted[module], factored)
-    loaded = types.ModuleType(tangents.GENERATED)
-    loaded.__dict__.update(printed.loaded_module(text, tangents.GENERATED))
-    sys.modules[tangents.GENERATED] = loaded
+    loaded = printed.loaded_module(text, f"{module}_derived")
+    tables = {name: loaded[_generated.table_name(name)] for name in made}
+    tangents.stand_in(tables)
 
 
 def _bodies(chosen: Sequence[_Chosen], numbered: collections.Counter[str], reserved: Collection[str]):
