@@ -6,6 +6,8 @@ the same treatment as the training maths.
 
 import itertools
 import json
+import os
+import pathlib
 import threading
 import time
 
@@ -18,8 +20,9 @@ from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches 
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recording import RecordingTracker
 
+from dew._cache import autotune_dir
 from dew.data.dataset import Loader
-from dew.telemetry.instrumentation import StepFlops, hlo_flops
+from dew.telemetry.instrumentation import StepFlops, hlo_flops, step_flops
 from dew.training import Trainer
 from dew.training.interval import Interval
 
@@ -270,3 +273,54 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     assert unknown is not None and unknown["forward"] == unknown["backward"] == 0 < unknown["unknown"]
 
 
+def a_fused_attention_counts_the_pairs_its_mask_computes(window):
+    """A causal kernel computes about half the scores, a sliding window fewer: the forward's two
+    products and the backward's four count one multiply-add per pair it reaches, head and width, the
+    model's work, and the hardware's adds the backward's recomputed `Q K^T`, which the kernel kept off
+    memory (row 3948). On an H100 FlashAttention-3 counted the whole square of a causal call, twice its
+    work."""
+    batch, length, heads, width = 1, 256, 2, 128
+    shape = jax.ShapeDtypeStruct((batch, length, heads, width), jnp.bfloat16)
+    spans = {} if window is None else {"local_window_size": (window, 0)}
+
+    def attend(q, k, v):
+        return jax.nn.dot_product_attention(q, k, v, implementation="cudnn", is_causal=True, **spans)
+
+    def loss(q, k, v):
+        return attend(q, k, v).astype(jnp.float32).sum()
+
+    pairs = sum(min(row, length if window is None else window) + 1 for row in range(length))
+    product = 2 * batch * heads * pairs * width
+    forward = step_flops(jax.jit(attend).lower(shape, shape, shape).compile())
+    both = step_flops(jax.jit(jax.grad(loss, argnums=(0, 1, 2))).lower(shape, shape, shape).compile())
+    assert forward is not None and (forward.model, forward.hardware) == (2 * product, 2 * product)
+    assert both is not None and (both.model, both.hardware) == ((2 + 4) * product, (2 + 4 + 1) * product)
+
+
+def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path):
+    """A run `prepare_process` readies with no directory of its own caches under the user's cache
+    directory, and its GPU compile writes the autotuner's picks to this jaxlib's own directory there
+    (`autotune_dir`), which its XLA_FLAGS name before the backend opens; JAX puts none of its own in
+    the cache directory, whose picks would serve every jaxlib alike."""
+    import subprocess
+    import sys
+
+    program = (
+        "from dew.training import prepare_process\n"
+        "prepare_process(multi_host=False)\n"
+        "import jax, jax.numpy as jnp\n"
+        "a = jnp.ones((512, 512), jnp.bfloat16)\n"
+        "jax.jit(lambda x: jax.nn.relu(x @ x.T) @ x)(a).block_until_ready()\n"
+        "print(jax.config.jax_compilation_cache_dir)\n"
+    )
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("XLA_FLAGS", "JAX_COMPILATION_CACHE_DIR", "JAX_ENABLE_COMPILATION_CACHE")}
+    env.update(XLA_FLAGS="--xla_gpu_autotune_level=4", XDG_CACHE_HOME=str(tmp_path))
+    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, env=env,
+                          timeout=600)
+    assert done.returncode == 0, done.stderr[-2000:]
+    cache = pathlib.Path(done.stdout.strip().splitlines()[-1])
+    assert cache.is_relative_to(tmp_path)
+    picks = pathlib.Path(autotune_dir(str(cache)))
+    assert any(path.is_file() for path in picks.rglob("*"))
+    assert not (cache / "xla_gpu_per_fusion_autotune_cache_dir").exists()

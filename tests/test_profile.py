@@ -177,3 +177,22 @@ def test_a_capture_that_holds_less_than_its_run_says_why():
     assert held_back(Path("absent"), {"backend": "cpu", "device_kinds": ["cpu"]}) == []
 
 
+def a_gpu_window_past_cuptis_cap_reports_no_device_figure_its_kernels_cannot_establish(tmp_path):
+    """A window whose kernels pass CUPTI's activity cap keeps only the events before it: its capture is
+    partial, the cap its reason, and the report gives no device figure the surviving kernels cannot
+    establish, its host figures kept; with no cap (-1) the capture is whole and its device figures measured
+    (row 1893: a capped H100 capture reported 0% duty cycle as measured)."""
+    pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
+    import autoencoder_experiment
+
+    from dew._cli.main import main
+
+    # A cap of one event: a step's few launches (XLA runs its kernels as command buffers) pass it.
+    for cap, partial in ((1, True), (-1, False)):
+        out = tmp_path / f"cap{cap}"
+        assert main(["profile", autoencoder_experiment.__file__, "--warmup", "2", "--steps", "2", "--out",
+                     str(out), "--activity-cap", str(cap)]) == 0
+        report = json.loads((out / "report.json").read_text())
+        manifest = json.loads((Path(report["capture"]) / "manifest.json").read_text())
+        assert (manifest["capture_status"] == "partial") == partial, manifest
+        assert (report["device_window_ms"] is None) == partial and report["step_ms"] > 0

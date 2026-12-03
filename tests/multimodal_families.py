@@ -28,6 +28,11 @@ DRAWN = frozenset({"gemma3", "llama4"})
 """The families on check 1 over drawn images and audio, every leaf of theirs (`OUTPUTS`) resolved and
 recorded as their site (`multimodal-<family>`, tools/multimodal_worker.py); the others hold their leaves
 on their source draw until each resolves."""
+WEIGHED = frozenset({"gemma4", "gemma3n", "qwen35"})
+"""The families whose drawn site declares check 1's weighed check (`assert_as_exact`'s `conditioning`): a
+few draws of ill-conditioned updates both arms share rule their unweighted pool at any count (rows
+5233-5237), so their recording keeps each draw's reference rounding scale (tools/multimodal_worker.py's
+`<draw>.scale.<leaf>`, tools/venv_reference.py's `weighed`)."""
 LEARNING_RATE = 1e-4
 """The rate of the SGD step every family's references and Dew's runs take."""
 TEXT_DRAWN = frozenset({"qwen35"})
@@ -38,6 +43,9 @@ tests hold those), held by its function, Dew's float64 run the reference's float
 step amplifying a GatedDeltaNet norm's rounding at a token unevenly, every arm's alike (ledger 5238: its
 forward displacement there reproduces the gradient's error whole, the norm's inverse root mean square 299
 to 982)."""
+TEXT_TRUTHS = 3
+"""The draws a text site's float64 truth is recorded at (tools/venv_reference.py's `truths`): a function
+another function computes differs on every draw, so a few hold it."""
 TEXT_OUTPUTS = ("logits", "loss", "updated_logits")
 """A text site's leaves: a family's numerics but the pixel gradient, which text alone has none of."""
 TEXT_LENGTHS = (32, 28, 24, 20)

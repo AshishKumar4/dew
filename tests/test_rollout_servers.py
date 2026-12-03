@@ -15,6 +15,7 @@ import base64
 import ctypes
 import itertools
 import json
+import math
 import threading
 import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from dew.inference.nccl import NCCLPush
+from dew.inference.nccl import _DTYPES, NCCLPush
 from dew.interop import Pretrained
 
 FIXTURE = Path(__file__).parent / "fixtures/hf/qwen2-tiny"
@@ -447,3 +448,85 @@ def a_push_whose_replica_refusal_aborts_its_group(library, worker):
         "/get_world_size", "/init_weight_transfer_engine"] * 2
 
 
+class Worker:
+    """A vLLM worker's side of the weight-transfer group on CUDA device `ordinal`, as vLLM's NCCL
+    engine runs it (checked against v0.30.0): a blocking communicator at the rank its join names,
+    which matches the sender's one-float32 all-reduce as it opens and receives each listed tensor
+    by broadcast from rank 0 into device memory of its own, kept by name."""
+
+    def __init__(self, library, ordinal):
+        from dew._devices import primary_context
+
+        self.nccl = ctypes.CDLL(str(library))
+        self.cuda, self.context, _ = primary_context(ordinal)
+        collective = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                      ctypes.c_void_p, ctypes.c_void_p]
+        self.nccl.ncclCommInitRank.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, UniqueId,
+                                               ctypes.c_int]
+        self.nccl.ncclAllReduce.argtypes = collective
+        self.nccl.ncclBroadcast.argtypes = collective
+        self.nccl.ncclCommAbort.argtypes = [ctypes.c_void_p]
+        self.cuda.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+        self.cuda.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
+        self.cuda.cuMemFree_v2.argtypes = [ctypes.c_uint64]
+        self.comm = ctypes.c_void_p()
+        self.received = {}
+
+    @staticmethod
+    def checked(status):
+        if status != 0:
+            raise RuntimeError(f"NCCL or CUDA error {status}")
+
+    def receive(self, shape, dtype, collective):
+        """A tensor of `shape` and `dtype` that `collective` writes into device memory, on the host."""
+        dtype = np.dtype(jnp.dtype(dtype))
+        size, pointer = math.prod(shape) * dtype.itemsize, ctypes.c_uint64()
+        self.checked(self.cuda.cuCtxSetCurrent(self.context))
+        self.checked(self.cuda.cuMemAlloc_v2(ctypes.byref(pointer), max(size, 1)))
+        try:
+            self.checked(collective(pointer.value, math.prod(shape), _DTYPES[dtype.name]))
+            self.checked(self.cuda.cuStreamSynchronize(None))
+            host = np.empty(shape, dtype)
+            self.checked(self.cuda.cuMemcpyDtoH_v2(host.ctypes.data, pointer.value, size))
+        finally:
+            self.checked(self.cuda.cuMemFree_v2(pointer.value))
+        return host
+
+    def join(self, init):
+        uid = UniqueId.from_buffer_copy(base64.b64decode(init["nccl_unique_id_b64"]))
+        self.checked(self.cuda.cuCtxSetCurrent(self.context))
+        self.checked(self.nccl.ncclCommInitRank(ctypes.byref(self.comm), init["world_size"], uid,
+                                                init["rank_offset"]))
+        self.receive((1,), "float32", lambda pointer, count, dtype: self.nccl.ncclAllReduce(
+            pointer, pointer, count, dtype, 0, self.comm, None))
+
+    def update(self, info):
+        for name, dtype, shape in zip(info["names"], info["dtype_names"], info["shapes"], strict=True):
+            self.received[name] = self.receive(tuple(shape), dtype, lambda pointer, count, code:
+                                               self.nccl.ncclBroadcast(pointer, pointer, count, code, 0,
+                                                                       self.comm, None))
+
+    def close(self):
+        if self.comm.value is not None:
+            self.checked(self.nccl.ncclCommAbort(self.comm))
+
+
+def nccl_library():
+    """The NCCL library JAX's CUDA wheels ship, which the push and a worker both load."""
+    import importlib.util
+
+    locations = importlib.util.find_spec("nvidia.nccl").submodule_search_locations
+    return Path(next(iter(locations))) / "lib" / "libnccl.so.2"
+
+
+def an_nccl_push_delivers_every_tensor_to_each_replica_on_another_gpu(fixture):
+    """`a_push_delivers_every_tensor_to_each_replica_on_another_device` over real NCCL groups from the
+    trainer's GPU to replicas on a second GPU."""
+    a_push_delivers_every_tensor_to_each_replica_on_another_device(
+        fixture, str(nccl_library()), lambda ordinal: Worker(nccl_library(), ordinal))
+
+
+def a_push_whose_replica_refuses_its_join_aborts_its_group_rather_than_waiting():
+    """`a_push_whose_replica_refusal_aborts_its_group` over a real NCCL group on the trainer's GPU."""
+    a_push_whose_replica_refusal_aborts_its_group(str(nccl_library()),
+                                                   lambda ordinal: Worker(nccl_library(), ordinal))

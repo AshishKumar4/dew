@@ -88,9 +88,23 @@ def prompt_inputs(records):
     return ModelInputs(tokens, {"attention_mask": jnp.arange(tokens.shape[1])[None, :] >= padding})
 
 
+
+
+
 def completion_length(text: str, record) -> float:
     """A reward of a completion's length, which varies within a group, so every group has an advantage."""
     return float(len(text))
+
+
+class LengthReward:
+    """A reward of a completion's length, as `completion_length`, by a class whose instance at its defaults
+    is called: a plain class, no dataclass, named by its import path."""
+
+    def __init__(self, scale: float = 1.0):
+        self.factor = scale
+
+    def __call__(self, text: str, record) -> float:
+        return self.factor * float(len(text))
 
 
 def recorded_grpo_config(tmp_path, *cli: str, prompt: str = "hi there " * 8, **objective_fields):

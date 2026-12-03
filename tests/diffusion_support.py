@@ -55,6 +55,7 @@ class ConditionalSourceOracle(nn.Module):
         return SourceOracle()(x, temb) + expand(label, x)
 
 
+
 FLAXDIFF_TIMES = 8192
 """The times of one seed's draw at FlaxDiff's tangent grids (`flaxdiff_times`)."""
 
