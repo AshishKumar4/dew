@@ -87,6 +87,7 @@ def test_racing_writers_in_separate_processes_lose_no_swap_and_take_no_version_t
     versions = [version for version, _ in won]
     assert versions == list(range(1, len(versions) + 1)) and len(versions) >= 200
     assert json.loads(FileStore(tmp_path / "store").get("epochs/row"))["epoch"] == won[-1][1]
-    kept = os.listdir(tmp_path / "store" / "epochs" / "row.v")
-    assert len([name for name in kept if name.isdigit()]) <= 2
+    directory = tmp_path / "store" / "epochs" / "row.v"
+    kept = os.listdir(directory)
+    assert len([name for name in kept if name.isdigit() and (directory / name).stat().st_size]) <= 2
     assert not [name for name in kept if name.startswith(".")]

@@ -10,8 +10,8 @@ fails, `Conflict`, wherever another write took that version first, however late 
 no object (If-None-Match: *) links the first; an unconditional one links the version after the newest it read,
 again where another beat it. So the compare-and-swap the epochs of records.py need (a late or replayed green
 never puts back an epoch a red revoked, records.py `begun`) holds with no lock, which a shared filesystem may
-not honour across nodes. Versions before the newest two are removed by their writer; a reader that finds one
-gone reads again."""
+not honour across nodes. Versions before the newest two are emptied by their writer, their names kept, so none
+is ever free to be won again; a reader that finds one emptied or gone reads again."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ WIDTH = 12
 KEPT = 2
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
-"""The reads an unconditional write or a read retries past versions another writer took or removed."""
+"""The reads an unconditional write or a read retries past versions another writer took or emptied."""
 
 
 class FileBody:
@@ -73,21 +73,24 @@ class FileStore:
         return max((int(name) for name in names if name.isdigit()), default=0)
 
     def read(self, key: str) -> tuple[int, bytes | None]:
-        """`key`'s newest version and its bytes; (0, None) where it has none. A version its writer removed
+        """`key`'s newest version and its bytes; (0, None) where it has none. A version a later writer emptied
         between the listing and the open is read past."""
         for _ in range(TRIES):
             version = self.newest(key)
             if not version:
                 return 0, None
             try:
-                return version, (self.versions(key) / f"{version:0{WIDTH}d}").read_bytes()
+                data = (self.versions(key) / f"{version:0{WIDTH}d}").read_bytes()
             except FileNotFoundError:
                 continue
+            # Emptied by a writer past it (`linked`): no write is empty, so it is read again.
+            if data:
+                return version, data
         raise r2.Unavailable(f"{key}: its versions changed under every read")
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
         """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
-        another took it); its older versions past `KEPT` removed. Whether it was."""
+        another took it); its older versions past `KEPT` emptied. Whether it was."""
         directory = self.versions(key)
         directory.mkdir(parents=True, exist_ok=True)
         temporary = directory / f".{uuid.uuid4().hex}"
@@ -104,7 +107,7 @@ class FileStore:
         for name in os.listdir(directory):
             if name.isdigit() and int(name) <= version - KEPT:
                 with contextlib.suppress(FileNotFoundError):
-                    (directory / name).unlink()
+                    os.truncate(directory / name, 0)
         return True
 
     def written(self, key: str, body: bytes, headers: Mapping[str, str]) -> None:
