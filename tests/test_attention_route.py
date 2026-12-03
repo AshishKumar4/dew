@@ -1342,13 +1342,40 @@ def test_an_output_hook_reads_the_normalized_output_before_it_narrows(form):
     def draw(seed):
         values, signs, powers, cotangent = jax.random.split(jax.random.key(seed), 4)
         zeros = jnp.zeros(shape, jnp.bfloat16)
-        value = jax.random.normal(values, shape, jnp.bfloat16).at[0, :, 0, 0].set(1).at[0, 3, 0, 0].add(2 ** -7)
-        gate = jnp.where(jax.random.bernoulli(signs, 0.5, shape), 1.0, -1.0) * 2.0 ** jax.random.randint(
-            powers, shape, -2, 3)
-        return zeros, zeros, value, gate.astype(jnp.bfloat16), jax.random.normal(cotangent, shape, jnp.bfloat16)
+        value = jax.random.normal(values, shape, jnp.bfloat16).at[0, :, 0, 0].set(1)
+        signed = jnp.where(jax.random.bernoulli(signs, 0.5, shape), 1.0, -1.0)
+        gate = (signed * 2.0 ** jax.random.randint(powers, shape, -2, 3)).astype(jnp.bfloat16)
+        return (zeros, zeros, value.at[0, 3, 0, 0].add(2 ** -7), gate,
+                jax.random.normal(cotangent, shape, jnp.bfloat16))
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
                     f"an output hook past a {form} bfloat16 call", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("form", attention_route.FORMS)
+def test_an_output_hooks_cotangent_past_float16_holds(form):
+    """A float16 call's output hook whose cotangent passes float16's largest, which the backward's launches
+    take it at: 32 keys of zero logits over values of 1 + 2^-10 in one column under a hook of 1 / (o - 1)
+    there, a unit cotangent `-2^20` past it, each key's value gradient `-2^15`, finite as the reference's
+    (it read inf, row 15224's second review). Its output and gradients on par with the reference (check 1)."""
+    shape, keys = (1, 1, 1, 16), 32
+    spans = template.spans(shape[1], keys, shape[0], causal=False)
+    hooks = template.Hooks(output=Hook(lambda out: out.at[:, 0].set(1 / (out[:, 0] - 1))))
+
+    def ours(query, key, value):
+        return attention_route.attend(query, key, value, spans, hooks, accurate=form == "accurate")
+
+    def contract(query, key, value):
+        return template.reference(query, key, value, spans, hooks)
+
+    def draw(seed):
+        width = (shape[0], keys, 1, shape[3])
+        value = jax.random.normal(jax.random.key(seed), width, jnp.float16).at[0, :, 0, 0].set(1 + 2 ** -10)
+        return (jnp.zeros(shape, jnp.float16), jnp.zeros(width, jnp.float16), value,
+                jnp.ones(shape, jnp.float16))
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(contract)), draw,
+                    f"an output hook's cotangent past a {form} float16 call", seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.parametrize("generation_name", ["sm86", "sm120"])

@@ -173,7 +173,7 @@ def refused(spans: KeySpans, hooks: Hooks | None = None) -> Refusal | None:
 
 def unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
              *, scale: float | None = None, natural: bool = NATURAL, residuals: bool | Kept = False,
-             certified: bool = False) -> Refusal | None:
+             certified: bool = False, out_dtype=None) -> Refusal | None:
     """Why no config of `forward`'s launch, bound as it binds this call (`_forward_call`), fits the GPU: its
     own fitting (`Template.fits`: its padding, the configs dividing it, the registers they hold and the
     shared memory they stage), and where `certified` (the route's selected mainloop alone,
@@ -181,7 +181,8 @@ def unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     launch (`_fwd`), spilling as the GPU's assembler builds it (`_holding`), or None. The route then takes
     another mainloop rather than a launch that cannot run; the backward's own launches hold the same tiles'
     operands."""
-    op, args, _ = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural)
+    op, args, _ = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
+                                out_dtype=out_dtype)
     # A scaled op before the common op whose walk launches it (`_fwd`'s `rare`), whatever order
     # `launched_ops` lists them in: certifying the common op traces the scaled op's call, which raised
     # Exhausted where every config of it spilled, before its own refusal was read (train 934's F2).
@@ -713,7 +714,8 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
 @overload
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: Literal[True] | Kept, natural: bool = NATURAL,
-            interpret: bool = False, out_dtype=None) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
+            interpret: bool = False, out_dtype=None
+            ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
     ...
 
 

@@ -128,29 +128,21 @@ def test_a_loaded_wider_norm_scale_is_taken_before_the_call(implementation):
     np.testing.assert_array_equal(np.asarray(deferred), np.asarray(eager))
 
 
-def test_a_deferred_qk_norm_lowers_in_an_h100s_kernel(monkeypatch):
+def test_a_deferred_qk_norm_lowers_in_an_h100s_kernel():
     """A bfloat16 Qwen3 layer's uncached call at Qwen3's head width, 128, its QK-norm (rounded to bf16 before
     its weight) and rotation deferred to the template's prologues, lowered for a compile-only H100 with the
     template named: its norm's body (`RowNorm`, the portable norm's own) traces into the Mosaic forward's
-    prologue, no checkpoint nor barrier there, and the kernel takes it: the launch the layer runs reads the
-    norm's weight beside its query (a `Kind.WIDTH` side of its prologue), where a norm taken before the call,
-    or a prologue taken by XLA before the launch (a head the kernel pads, as `LAYERS`' 32 wide), leaves it
-    none (row 15225)."""
+    prologue, no checkpoint nor barrier there, and the kernel takes it: the Mosaic launch the layer lowers
+    reads the norm's weight `[1, 128]` beside its query, where a norm taken before the call, or a prologue
+    taken by XLA before the launch (a head the kernel pads, as `LAYERS`' 32 wide), leaves it none (row
+    15225)."""
     from dew.nn.kernels.lowered import custom_calls
-    from dew.nn.kernels.templates import attention as template, attention_mosaic
 
-    launched = []
-    run_bound = attention_mosaic.MosaicForward.run_bound
-
-    def recorded(op, bound):
-        launched.append(op.query_kinds)
-        return run_bound(op, bound)
-
-    monkeypatch.setattr(attention_mosaic.MosaicForward, "run_bound", recorded)
-    layer = CausalSelfAttention(dataclasses.replace(_context(norm_eps=1e-6, scale_after_cast=True), head_dim=128))
+    context = _context(norm_eps=1e-6, scale_after_cast=True)
+    layer = CausalSelfAttention(dataclasses.replace(context, head_dim=128))
     params, draw = _drawn(layer)
     x = draw(0)[1]
     with generation.assumed("sm90"), generation.chosen(attention="template", attention_mainloop="mosaic"):
         lowered = jax.jit(layer.apply).trace(params, x).lower(lowering_platforms=("cuda",))
-    assert [call for call in custom_calls(lowered) if call.target == "mosaic_gpu_v2"], "no Mosaic launch"
-    assert [kinds for kinds in launched if template.Kind.WIDTH in kinds], launched
+    launches = [call for call in custom_calls(lowered) if call.target == "mosaic_gpu_v2"]
+    assert any((1, 128) in call.operands for call in launches), launches
