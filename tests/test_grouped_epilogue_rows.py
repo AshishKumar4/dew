@@ -161,8 +161,8 @@ def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
     w = jnp.ones((2, 128, 64), x.dtype)
     sizes = jnp.array([64, 64])
 
-    def run(x, w, epilogue=None):
-        return gemm.gemm(x, w, sizes, epilogue=epilogue, out_dtype=jnp.float32, interpret_on_cpu=True)
+    def run(x, w, **hooked):
+        return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True, **hooked)
 
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='triton'):
         with tuning.seen() as emitted:
@@ -170,7 +170,7 @@ def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
         pins = {tuning._launch_key(obs.keyed): dataclasses.replace(obs.config, block_m=16) for obs in emitted}
         assert pins
         with tuning.pinned(pins):
-            got = jax.jit(lambda x, w: run(x, w, Hook(lambda a: a + a[:1])))(x, w)
+            got = jax.jit(lambda x, w: run(x, w, epilogue=Hook(lambda a: a + a[:1])))(x, w)
     np.testing.assert_array_equal(np.asarray(got), np.full((128, 64), 256.0, np.float32))
 
 
