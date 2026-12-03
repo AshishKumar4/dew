@@ -356,11 +356,11 @@ class Tiles:
 
     @property
     def relaunch(self) -> "Tiles":
-        """The natural form's rewalk's tiles (`algebra.walked_launches`)."""
+        """The natural form's rewalk's tiles (`algebra.walked_launches`), its schedule its own."""
         return dataclasses.replace(
             self.main_walk(), block_q=self.relaunch_q or self.block_q, natural_form=True, mode=None,
             consumers=self.relaunch_consumers or self.consumers, family=self.relaunch_family or self.family,
-            block_k=self.relaunch_k or self.block_k, columns=self.relaunch_columns,
+            block_k=self.relaunch_k or self.block_k, columns=self.relaunch_columns, ahead=None, turns=None,
             shared=(self.query_multiple, self.key_multiple))
 
 
