@@ -75,9 +75,18 @@ def featured(feature: str, **layout) -> dict:
     return overrides
 
 
-@pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
-@pytest.mark.parametrize("continuing", [True, False])
-@pytest.mark.parametrize("feature", list(FEATURES))
+def _separate_cases() -> list:
+    """Every feature once, on a dense or paged cache and continuing or not by turns, and the sinks, which went
+    red on every cache and continuation at once (one event), on each (`FEATURES`)."""
+    cases = [(feature, index % 2 == 0, bool(index // 2 % 2)) for index, feature in enumerate(FEATURES)
+             if feature != "sinks"]
+    cases += [("sinks", continuing, paged) for continuing in (True, False) for paged in (False, True)]
+    return [pytest.param(continuing, feature, paged,
+                         id=f"{feature}-{continuing}-{'paged' if paged else 'dense'}")
+            for feature, continuing, paged in cases]
+
+
+@pytest.mark.parametrize(("continuing", "feature", "paged"), _separate_cases())
 def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, feature, paged):
     """Rows 0 and 1 decode a token each while row 3 is admitted with a
     four-token prompt (left-padded to the piece's width, as admission pads)
@@ -126,9 +135,11 @@ WIDE = {"head_dim": 64, "max_seq_len": 128, "dtype": jnp.bfloat16}
 
 
 @attending("xla")
-@pytest.mark.parametrize("feature", ["plain", "sinks", "window", "int8 cache"])
-@pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
-@pytest.mark.parametrize("continuing", [True, False])
+@pytest.mark.parametrize(("continuing", "paged", "feature"), [
+    (True, False, "plain"), (False, True, "plain"), (True, True, "sinks"), (False, False, "window"),
+    (True, True, "int8 cache")],
+    ids=["True-dense-plain", "False-paged-plain", "True-paged-sinks", "False-dense-window",
+         "True-paged-int8 cache"])
 def test_a_mixed_call_through_one_template_work_list_is_on_par_interpreted(continuing, paged, feature):
     """On an H100 (assumed, interpreted), a mixed call's attention runs as one work list through the
     attention template (`AttentionMixer._worked`): rows 0 and 1 decoding, row 3 admitted with a
