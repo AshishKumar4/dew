@@ -3,8 +3,6 @@
 on par with the reference interpreted, and its launch compiled unserialized and unspilled on a compile-only
 H100."""
 
-import dataclasses
-
 import jax
 import jax.numpy as jnp
 import pytest
@@ -54,10 +52,10 @@ def test_a_deferring_forward_is_on_par_interpreted(width, causal):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [64, 128])
 def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(width):
-    """Qwen3-8B's 32 heads over 8, 8,192 causal tokens, at the H100's derived config pinned to defer its
-    weighted values: every launch compiled by ptxas spilling nothing and certified, its warpgroup MMAs not
-    serialized (`mosaic_failures`), where issuing the next logits ahead serialized them at width 128 (C7514)
-    and spilled at 64 (C7511)."""
+    """Qwen3-8B's 32 heads over 8, 8,192 causal tokens, an H100's forward deferring its weighted values at 64
+    x 128 on two consumers: every launch compiled by ptxas spilling nothing and certified, its warpgroup MMAs
+    not serialized (`mosaic_failures`), where issuing the next logits ahead serialized them at width 128
+    (C7514) and spilled at 64 (C7511)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -65,19 +63,13 @@ def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(widt
     spans = template.spans(tokens, tokens, 1, causal=True)
     query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
-    with generation.assumed("sm90"):
-        keys = jnp.zeros(key.shape, key.dtype)
-        queries = jnp.zeros(query.shape, query.dtype)
-        op, args = attention_mosaic._forward_call(queries, keys, keys, spans, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        tiles = dataclasses.replace(op.derived(ba, generation.gpu_target()), ahead=True, turns=None)
 
-        def forward(query, key, value):
-            return attention_mosaic.forward(query, key, value, spans)
+    def forward(query, key, value):
+        return attention_mosaic.forward(query, key, value, spans)
 
-        case = KernelCase("deferring forward", lambda: (forward, (query, key, key)))
-        with _pinned(tiles):
-            found = compile_mosaic_kernels([case], "sm90")
+    tiles = attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=True)
+    case = KernelCase("deferring forward", lambda: (forward, (query, key, key)))
+    with generation.assumed("sm90"), _pinned(tiles):
+        found = compile_mosaic_kernels([case], "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
