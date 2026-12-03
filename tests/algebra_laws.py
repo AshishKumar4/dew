@@ -236,10 +236,10 @@ def _inner_literal(expr):
     return inner.value if isinstance(inner, declarations.LitDecl) else None
 
 
-COMMUTATIVE = frozenset({"add", "mul", "max", "min", "fmul"})
+COMMUTATIVE = frozenset({"add", "mul", "max", "min", "fmul", "fadd"})
 """The binary operations whose operands' order a skeleton does not read (`skeleton`)."""
 
-_PARAMETER = {"dot": 2, "reduce": 3, "shaped": 2, "binary": 3, "compare": 3, "unary": 2, "convert": 2}
+_PARAMETER = {"dot": 2, "reduce": 3, "shaped": 2, "binary": 3, "compare": 3, "unary": 2, "convert": 1}
 """Each term constructor's place of its parameters' index (`terms.Term`)."""
 
 
