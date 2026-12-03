@@ -21,7 +21,7 @@ from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations, l
 from jax.sharding import PartitionSpec
 from kernel_compile import TPU_TOPOLOGIES, Uncounted, compile_kernels, failures, gate_generations
 
-from dew import _cache, _facts
+from dew import _facts
 from dew.nn.kernels import (
     chunked_launch,
     fla_gdn,
