@@ -15,6 +15,9 @@ from dew.algebra.generate import Cases, TangentForm, declare
 ELEMENTS = 4096
 """An elementwise case's length: its form reads the extent from its operands, so one length serves all."""
 
+ROWS, WIDTH = 64, 48
+"""A rows case's rows and reduced width, each its own extent, which its form reads from its operands."""
+
 FLOATS = (jnp.float32, jnp.bfloat16, jnp.float16, jnp.float64)
 """The working dtypes an elementwise activation's tangent is generated for."""
 
@@ -39,6 +42,41 @@ def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *
     cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
     return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families={
         label: _uniform(*bounds) for label, bounds in families.items()}))
+
+
+def _rows(meaning, dtypes, draw, families: dict, *, seeds: int = 16) -> TangentForm:
+    """A row reduction's declaration: one `[ROWS, WIDTH]` case a dtype of `dtypes`, reduced along its last
+    axis (the binder moves a site's reduced axes there, `tangents.tangent`)."""
+    cases = tuple((jax.ShapeDtypeStruct((ROWS, WIDTH), dtype),) for dtype in dtypes)
+    return TangentForm(meaning, Cases(cases, draw, seeds=seeds, families=families), layout="rows")
+
+
+def _normal(scale: float):
+    """Primals drawn standard normal times `scale`."""
+    def drawn(seed: int, operands) -> tuple:
+        rng = np.random.default_rng(seed)
+        return tuple(np.asarray(rng.standard_normal(operand.shape) * scale, operand.dtype)
+                     for operand in operands)
+    return drawn
+
+
+def _tied(seed: int, operands) -> tuple:
+    """Rows whose largest magnitude is held by several entries, of either sign: a maximum's tie, whose
+    derivative shares the direction among them."""
+    rng = np.random.default_rng(seed)
+    found = []
+    for operand in operands:
+        x = rng.standard_normal(operand.shape)
+        peak = np.abs(x).max(-1, keepdims=True) + 1.0
+        tied = rng.random(operand.shape) < 0.1
+        x = np.where(tied, np.sign(rng.standard_normal(operand.shape)) * peak, x)
+        found.append(np.asarray(x, operand.dtype))
+    return tuple(found)
+
+
+def largest_peak(x):
+    """A row's largest magnitude: `fake_quant.largest_peak`'s meaning, its words' maximum the value."""
+    return jnp.max(jnp.abs(x), axis=-1)
 
 
 def exp(x):
@@ -79,3 +117,5 @@ declare(__name__, "logistic", _elementwise(logistic, FLOATS, (-8.0, 8.0), {
     "the upper tail": (17.0, 85.0)}))
 declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
     "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))
+declare(__name__, "largest_peak", _rows(largest_peak, FLOATS, _normal(1.0), {
+    "tied maxima": _tied, "wide ranges": _normal(2.0 ** 60)}))

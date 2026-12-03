@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.extend import core as jcore
 
 
@@ -93,8 +94,6 @@ def drawn(meaning: Callable, draw: Callable, count: int, *, largest: bool = Fals
     direction standard normal at its primal's shape and dtype (`largest`: scaled to a sixteenth of its
     dtype's largest, as the every-order contract's edge draws them), each value the meaning's in float64
     rounded once to its dtype, as an accurate forward computes it."""
-    import numpy as np
-
     def drawing(seed: int, operands):
         primals = tuple(draw(seed, operands[:count]))
         rng = np.random.default_rng([seed, 1])
@@ -122,6 +121,7 @@ truth on its draws, which no target changes; the price orders only forms of equa
 
 
 def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "elementwise",
+            axes: Callable[..., int | Sequence[int] | None] | None = None,
             nondiff_argnums: Sequence[int] = (), kind=None) -> Callable:
     """`primal` with the tangent the engine derived for it (`derived_rule`), declared
     (`dew.nn.derivatives.declared_tangent`) with its rule an `Algebra` span, which the program pass rewrites
@@ -133,49 +133,75 @@ def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "
         return declared(*arguments)
 
     declared = declared_tangent(Protected() if kind is None else kind, primal,
-                                derived_rule(value, name, layout=layout), nondiff_argnums=nondiff_argnums,
-                                rule_kind=Algebra())
+                                derived_rule(value, name, layout=layout, axes=axes),
+                                nondiff_argnums=nondiff_argnums, rule_kind=Algebra())
     return declared
 
 
-def derived_rule(primal: Callable, name: str | Callable[..., str], *,
-                 layout: str = "elementwise") -> Callable:
+def derived_rule(primal: Callable, name: str | Callable[..., str], *, layout: str = "elementwise",
+                 axes: Callable[..., int | Sequence[int] | None] | None = None) -> Callable:
     """The tangent rule (`jax.custom_jvp.defjvp`'s, `(*fixed, primals, directions)`) the engine derived
     for `primal`, the declared function itself (its value read through its own declaration, so a second
     order differentiates the rule again, never the value's implementation, whose own derivative overflows
     where it does not: `1 / (1 + e^-x)` past `e^-x`'s range): `dew.algebra.tangent_cases`' declaration
     `name` (or `name(*fixed)`, of the values of the primal's static arguments), its value `primal`'s and its
-    tangent the generated form (`GENERATED`) for the
-    run's numerics (`policy`) over its operands broadcast together and laid out in `layout`
-    (`generate.LAYOUTS`: elementwise, flattened; rows, `[rows, last]`), the value its derivative reads the
-    primal's own."""
+    tangent the generated form (`GENERATED`) for the run's numerics (`policy`) over its operands laid out
+    in `layout` (`tangent`), a rows layout reducing `axes(*fixed)` (the last axis where None)."""
     def rule(*arguments):
         *fixed, primals, directions = arguments
         value = primal(*fixed, *primals)
         named = name(*fixed) if callable(name) else name
-        return value, tangent(named, layout, primals, directions, value)
+        reduced = None if axes is None else axes(*fixed)
+        return value, tangent(named, layout, primals, directions, value, axes=reduced)
 
     return rule
 
 
-def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, value):
-    """The derived tangent `name`'s generated form at these primals, directions and forward value, each
-    operand broadcast to their common shape and laid out in `layout`, its result in `value`'s structure and
-    shape."""
+def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, value, *,
+            axes: int | Sequence[int] | None = -1):
+    """The derived tangent `name`'s generated form at these primals, directions and forward value, its
+    result in `value`'s structure and shape. Elementwise, every operand broadcast to their common shape and
+    flattened; rows, the primals and directions with `axes` (every axis where None) moved last and
+    flattened to `[rows, reduced]`, each value of the primals' rank laid alike and each other one (the
+    reduction's, keeping its dims or not) flattened to `[rows]`."""
     import importlib
 
     from dew.algebra import _generated
 
     values, structure = jax.tree.flatten(value)
-    shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in (*primals, *values)))
-    flat = (-1,) if layout == "elementwise" else (-1, shape[-1] if shape else 1)
-    operands = tuple(jnp.reshape(jnp.broadcast_to(operand, shape), flat)
-                     for operand in (*primals, *directions, *values))
+    if layout == "elementwise":
+        shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in (*primals, *values)))
+        operands = tuple(jnp.reshape(jnp.broadcast_to(operand, shape), (-1,))
+                         for operand in (*primals, *directions, *values))
+        laid_back = [lambda leaf, of=of: jnp.reshape(leaf, jnp.shape(of)) for of in values]
+    else:
+        shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in primals))
+        rank = len(shape)
+        reduced = tuple(range(rank)) if axes is None else tuple(
+            axis % rank for axis in ((axes,) if isinstance(axes, int) else axes))
+        order = (*(axis for axis in range(rank) if axis not in reduced), *reduced)
+        inverse = tuple(order.index(axis) for axis in range(rank))
+        width = int(np.prod([shape[axis] for axis in reduced], dtype=int))
+
+        def laid(operand):
+            if jnp.ndim(operand) == rank and jnp.shape(operand) == shape:
+                return jnp.reshape(jnp.transpose(operand, order), (-1, width))
+            return jnp.reshape(operand, (-1,))
+
+        def back(leaf, of):
+            if jnp.ndim(of) == rank and jnp.shape(of) == shape:
+                moved = jnp.reshape(leaf, tuple(shape[axis] for axis in order))
+                return jnp.transpose(moved, inverse)
+            return jnp.reshape(leaf, jnp.shape(of))
+
+        operands = (*(laid(jnp.broadcast_to(operand, shape)) for operand in (*primals, *directions)),
+                    *map(laid, values))
+        laid_back = [lambda leaf, of=of: back(leaf, of) for of in values]
     forms = _generated.table(importlib.import_module(GENERATED), name)
     found = _generated.call(forms, operands, policy(), TARGET)
     leaves = (found,) if forms.single else found
-    return jax.tree.unflatten(structure, [jnp.reshape(leaf, jnp.shape(of))
-                                          for leaf, of in zip(leaves, values, strict=True)])
+    return jax.tree.unflatten(structure, [restore(leaf)
+                                          for leaf, restore in zip(leaves, laid_back, strict=True)])
 
 
 def policy() -> str:
