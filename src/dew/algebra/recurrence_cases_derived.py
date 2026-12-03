@@ -38,14 +38,14 @@ from jax import lax
 
 from dew.algebra import _generated
 from dew.algebra.shared_derived import (
-    shared_component_15,
     shared_component_16,
     shared_component_17,
-    shared_component_21,
-    shared_component_36,
-    shared_component_45,
-    shared_component_50,
-    shared_component_56,
+    shared_component_18,
+    shared_component_22,
+    shared_component_39,
+    shared_component_48,
+    shared_component_53,
+    shared_component_60,
 )
 
 
@@ -240,8 +240,8 @@ def _scores_0(x1, x2, x3):
 
 
 def _selective_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
-    v11, v13, v16 = shared_component_36(x1, x2, x3, x7, x5, x6, x9)
-    v18, v21, v22 = shared_component_56(x1, x5, x6, x3, x2, x4, x8, v11)
+    v11, v13, v16 = shared_component_39(x1, x2, x3, x7, x5, x6, x9)
+    v18, v21, v22 = shared_component_60(x1, x5, x6, x3, x2, x4, x8, v11)
     return (v13, v16, v18, v21, v22)
 
 
@@ -270,10 +270,10 @@ def _selective_dx_scale_0(x1, x2, x3):
     v12 = lax.broadcast_in_dim_p.bind(v10, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
     v13 = lax.broadcast_in_dim_p.bind(v11, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
     v14 = lax.select_n_p.bind(v9, v13, v12)
-    v67, = shared_component_17(
+    v67, = shared_component_18(
         v4, v14, jnp.dtype('uint32'), 2147483648, lax.shift_right_logical_p, 23, 255, 8388607,
         jnp.dtype('int32'), 31, 0, lax.shift_left_p, 127, -126, 1, 254, jnp.dtype('float32'))
-    v120, = shared_component_17(
+    v120, = shared_component_18(
         x3, v14, jnp.dtype('uint32'), 2147483648, lax.shift_right_logical_p, 23, 255, 8388607,
         jnp.dtype('int32'), 31, 0, lax.shift_left_p, 127, -126, 1, 254, jnp.dtype('float32'))
     v121 = np.array(float.fromhex('0x1.0000000000000p-64'), dtype=jnp.dtype('float32'))
@@ -285,17 +285,17 @@ def _selective_dx_scale_0(x1, x2, x3):
 
 
 def _selective_lifted_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10):
-    v12, v14, v17 = shared_component_36(x1, x2, x3, x7, x10, x6, x9)
-    v19, v22, v23 = shared_component_56(x1, x5, x6, x3, x2, x4, x8, v12)
+    v12, v14, v17 = shared_component_39(x1, x2, x3, x7, x10, x6, x9)
+    v19, v22, v23 = shared_component_60(x1, x5, x6, x3, x2, x4, x8, v12)
     return (v14, v17, v19, v22, v23)
 
 
 def _selective_read_0(
         x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22,
         x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34):
-    v35, v36, v37, v38, v39, v40, v41, v42 = shared_component_45(
+    v35, v36, v37, v38, v39, v40, v41, v42 = shared_component_48(
         x17, x1, x18, x2, x19, x3, x20, x4, x21, x5, x22, x6, x23, x7, x24, x8)
-    v43, v44, v45, v46, v47, v48, v49, v50 = shared_component_45(
+    v43, v44, v45, v46, v47, v48, v49, v50 = shared_component_48(
         x25, x9, x26, x10, x27, x11, x28, x12, x29, x13, x30, x14, x31, x15, x32, x16)
     v51 = lax.add_p.bind(v35, v36)
     v52 = lax.add_p.bind(v37, v38)
@@ -318,7 +318,7 @@ def _selective_read_0(
 
 
 def _selective_state_tangent_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12):
-    _, v16, v19 = shared_component_36(x3, x4, x5, x9, x12, x8, x11)
+    _, v16, v19 = shared_component_39(x3, x4, x5, x9, x12, x8, x11)
     v20 = lax.add_p.bind(x1, v16)
     v21 = lax.add_p.bind(x2, v19)
     return (v20, v21)
@@ -334,8 +334,8 @@ def _selective_token_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x
     v21 = lax.mul_p.bind(x13, x8, out_dtype=None)
     v22 = lax.exp_p.bind(v21, accuracy=None)
     v23 = lax.mul_p.bind(x13, x14, out_dtype=None)
-    v26, v29 = shared_component_16(v16, x1, v23, x9, v18, x2, x10)
-    v32, v35 = shared_component_16(v20, x3, v23, x11, v22, x4, x12)
+    v26, v29 = shared_component_17(v16, x1, v23, x9, v18, x2, x10)
+    v32, v35 = shared_component_17(v20, x3, v23, x11, v22, x4, x12)
     return (v26, v29, v32, v35)
 
 
@@ -343,23 +343,23 @@ def _selective_token_1(
         x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22,
         x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42,
         x43, x44, x45, x46, x47, x48, x49, x50, x51):
-    v54, v57 = shared_component_21(x49, x17, x51, x18)
-    v60, v63 = shared_component_21(x49, x19, x51, x20)
-    v66, v69 = shared_component_21(x49, x21, x51, x22)
-    v72, v75 = shared_component_21(x49, x23, x51, x24)
-    v78, v81 = shared_component_21(x49, x25, x51, x26)
-    v84, v87 = shared_component_21(x49, x27, x51, x28)
-    v90, v93 = shared_component_21(x49, x29, x51, x30)
-    v96, v99 = shared_component_21(x49, x31, x51, x32)
+    v54, v57 = shared_component_22(x49, x17, x51, x18)
+    v60, v63 = shared_component_22(x49, x19, x51, x20)
+    v66, v69 = shared_component_22(x49, x21, x51, x22)
+    v72, v75 = shared_component_22(x49, x23, x51, x24)
+    v78, v81 = shared_component_22(x49, x25, x51, x26)
+    v84, v87 = shared_component_22(x49, x27, x51, x28)
+    v90, v93 = shared_component_22(x49, x29, x51, x30)
+    v96, v99 = shared_component_22(x49, x31, x51, x32)
     v100 = lax.mul_p.bind(x49, x50, out_dtype=None)
-    v103, v106 = shared_component_16(v54, x1, v100, x33, v57, x2, x34)
-    v109, v112 = shared_component_16(v60, x3, v100, x35, v63, x4, x36)
-    v115, v118 = shared_component_16(v66, x5, v100, x37, v69, x6, x38)
-    v121, v124 = shared_component_16(v72, x7, v100, x39, v75, x8, x40)
-    v127, v130 = shared_component_16(v78, x9, v100, x41, v81, x10, x42)
-    v133, v136 = shared_component_16(v84, x11, v100, x43, v87, x12, x44)
-    v139, v142 = shared_component_16(v90, x13, v100, x45, v93, x14, x46)
-    v145, v148 = shared_component_16(v96, x15, v100, x47, v99, x16, x48)
+    v103, v106 = shared_component_17(v54, x1, v100, x33, v57, x2, x34)
+    v109, v112 = shared_component_17(v60, x3, v100, x35, v63, x4, x36)
+    v115, v118 = shared_component_17(v66, x5, v100, x37, v69, x6, x38)
+    v121, v124 = shared_component_17(v72, x7, v100, x39, v75, x8, x40)
+    v127, v130 = shared_component_17(v78, x9, v100, x41, v81, x10, x42)
+    v133, v136 = shared_component_17(v84, x11, v100, x43, v87, x12, x44)
+    v139, v142 = shared_component_17(v90, x13, v100, x45, v93, x14, x46)
+    v145, v148 = shared_component_17(v96, x15, v100, x47, v99, x16, x48)
     return (v103, v106, v109, v112, v115, v118, v121, v124, v127, v130, v133, v136, v139, v142, v145, v148)
 
 
@@ -380,7 +380,7 @@ def _skipped_back_1(x1, x2, x3):
 
 
 def _ssd_chunk_forward_0(x1, x2, x3, x4, x5):
-    v182, v215 = shared_component_15(
+    v182, v215 = shared_component_16(
         x4, x2, x3, x5, x1, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x1.shape[1]), (x1.shape[0], x1.shape[1]), (x1.shape[1], x1.shape[1]))
@@ -388,7 +388,7 @@ def _ssd_chunk_forward_0(x1, x2, x3, x4, x5):
 
 
 def _ssd_chunk_forward_1(x1, x2, x3, x4, x5):
-    v182, v215 = shared_component_15(
+    v182, v215 = shared_component_16(
         x4, x2, x3, x5, x1, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x2.shape[1]), (x1.shape[0], x1.shape[0]), (x1.shape[0], x2.shape[1]))
@@ -396,25 +396,25 @@ def _ssd_chunk_forward_1(x1, x2, x3, x4, x5):
 
 
 def _ssd_chunk_pullback_0(x1, x2, x3, x4, x5, x6, x7):
-    v250, v253, v255, v308, v362 = shared_component_50(
+    v260, v263, v265, v370, v424 = shared_component_53(
         x4, x2, x3, x1, x6, x7, x5, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
-        (x1.shape[0], x1.shape[1]), (x1.shape[0], x1.shape[1]), (x1.shape[1], x1.shape[1]), (56, 0), (64, 32),
-        (64, 32), (48, 0), (56, 32), (56, 32), (40, 0), (48, 32), (48, 32), (32, 0), (40, 32), (40, 32),
-        (24, 0), (32, 32), (32, 32), (16, 0), (24, 32), (24, 32), (8, 0), (16, 32), (16, 32), (0, 0), (8, 32),
-        (8, 32))
-    return (v250, v253, v255, v362, v308)
+        (x1.shape[0], x1.shape[1]), (x1.shape[0], x1.shape[1]), (56, 0), (64, 32), (64, 32), (48, 0),
+        (56, 32), (56, 32), (40, 0), (48, 32), (48, 32), (32, 0), (40, 32), (40, 32), (24, 0), (32, 32),
+        (32, 32), (16, 0), (24, 32), (24, 32), (8, 0), (16, 32), (16, 32), (0, 0), (8, 32), (8, 32),
+        (x1.shape[1], x1.shape[1]))
+    return (v260, v263, v265, v424, v370)
 
 
 def _ssd_chunk_pullback_1(x1, x2, x3, x4, x5, x6, x7):
-    v250, v253, v255, v308, v362 = shared_component_50(
+    v260, v263, v265, v370, v424 = shared_component_53(
         x4, x2, x3, x1, x6, x7, x5, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
-        (x1.shape[0], x2.shape[1]), (x1.shape[0], x1.shape[0]), (x1.shape[0], x2.shape[1]), (56, 0), (64, 64),
-        (64, 32), (48, 0), (56, 64), (56, 32), (40, 0), (48, 64), (48, 32), (32, 0), (40, 64), (40, 32),
-        (24, 0), (32, 64), (32, 32), (16, 0), (24, 64), (24, 32), (8, 0), (16, 64), (16, 32), (0, 0), (8, 64),
-        (8, 32))
-    return (v250, v253, v255, v362, v308)
+        (x1.shape[0], x2.shape[1]), (x1.shape[0], x1.shape[0]), (56, 0), (64, 64), (64, 32), (48, 0),
+        (56, 64), (56, 32), (40, 0), (48, 64), (48, 32), (32, 0), (40, 64), (40, 32), (24, 0), (32, 64),
+        (32, 32), (16, 0), (24, 64), (24, 32), (8, 0), (16, 64), (16, 32), (0, 0), (8, 64), (8, 32),
+        (x1.shape[0], x2.shape[1]))
+    return (v260, v263, v265, v424, v370)
 
 
 _chunk_carry_forms = _generated.Forms(single=False, cases={
