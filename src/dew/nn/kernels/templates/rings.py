@@ -797,7 +797,8 @@ class Slots:
         released. A deferred stream's slot of the step before is given back instead of its own, which the
         step's product issued at the next step reads (`previous`): the walk's first step gives none back,
         and its last's is given back after the walk (`RingFamily._walked`)."""
-        stages = min(ring.stages for ring in self._rings.values())
+        # A walk of no rings (every operand a once stream) defers none.
+        stages = min((ring.stages for ring in self._rings.values()), default=1)
         for name in self._rings:
             if name in self._deferred:
                 self[name]
