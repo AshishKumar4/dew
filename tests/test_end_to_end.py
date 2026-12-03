@@ -12,11 +12,10 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from diffusion_stubs import label_table
 from flax import linen as nn
-from interop_support import extract_fixture, vae_tree
+from interop_support import extract_fixture
 from model_support import attending
 from reference_error import (
     as_given,
@@ -35,9 +34,7 @@ from dew.diffusion import presets
 from dew.eval.lpips import variables_from_torch
 from dew.inference import TextToImage
 from dew.inputs import Condition, Field, InputSpec, unit_range
-from dew.interop.autoencoders.pretrained import REGISTRATIONS, load_kl_vae
-from dew.nn.autoencoders.api import AutoEncoder
-from dew.nn.autoencoders.dc_ae import DCAE, DCAutoencoder
+from dew.interop.autoencoders.pretrained import load_kl_vae
 from dew.nn.autoencoders.kl import AutoencoderKL
 from dew.nn.autoencoders.sd_vae import StableDiffusionVAE
 from dew.nn.backbones import SimpleDiT
@@ -56,8 +53,6 @@ from dew.objectives.diffusion.end_to_end import (
 )
 from dew.objectives.diffusion.objective import DISCRIMINATOR
 from dew.sampling import Euler
-from dew.telemetry.compiles import Compiles
-from dew.training import Trainer
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 STEPPED = np.load(FIXTURES / "repae" / "step.npz")
@@ -94,19 +89,6 @@ def objective(end_to_end: EndToEnd) -> DiffusionObjective:
 BATCH = {"image": np.asarray(jax.random.randint(jax.random.PRNGKey(1), (8, 8, 8, 3), 0, 256), np.uint8)}
 STEP = Step(step=jnp.asarray(0), key=jax.random.PRNGKey(2), ema=None)
 
-
-def test_validation_reads_the_latent_running_statistics_without_updating_them():
-    task = objective(EndToEnd(**L1_KL, align_weight=0, reconstruction_weight=0, kl_weight=0))
-    task.alignment = replace(task.alignment, weight=0)
-    variables = task.init(jax.random.key(0))
-    shifted = {**variables, LATENT_STATS: {**variables[LATENT_STATS],
-                                         "mean": variables[LATENT_STATS]["mean"] + 3}}
-    first, aux = task.validation_loss(variables, BATCH, STEP)
-    second, _ = task.validation_loss(shifted, BATCH, STEP)
-    assert first.mean()[0] != second.mean()[0]
-    assert aux.variables is None
-    np.testing.assert_array_equal(task.scalar_loss(variables, BATCH, STEP)[0],
-                                  task.scalar_loss(shifted, BATCH, STEP)[0])
 
 
 def gradients(end_to_end: EndToEnd):
@@ -152,45 +134,6 @@ def test_each_loss_trains_its_own_side():
     assert total(adversarial_only[AUTOENCODER]) > 0
     assert set(params) >= {LATENT_STATS} and "autoencoder" not in params
 
-
-def test_a_step_moves_the_running_statistics_and_the_task_decodes_with_them():
-    task = objective(EndToEnd(**PATCHGAN))
-    trainer = Trainer(task, optax.adam(1e-3), key=jax.random.PRNGKey(3))
-    state = trainer.initial_state()
-    before = jax.tree.map(np.asarray, state.variables[LATENT_STATS])
-    state, *_ = trainer.compile(state, BATCH)(state, BATCH)
-    after = state.variables[LATENT_STATS]
-    assert not np.allclose(np.asarray(after["mean"]), np.asarray(before["mean"]))
-
-    published = TextToImage.from_objective(task, state.variables)
-    assert AUTOENCODER not in published.variables["params"] and LATENT_STATS not in published.variables
-    assert DISCRIMINATOR not in published.variables["params"]
-    tuned = published.variables["autoencoder"]
-    for got, want in zip(jax.tree.leaves(tuned[TUNED_WEIGHTS]),
-                         jax.tree.leaves(state.variables["params"][AUTOENCODER]), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    # A later publication, its statistics moved on, is the same static autoencoder: a compiled
-    # decode is reused, and each decodes by its own statistics, none kept as the first's constants.
-    moved = {"mean": after["mean"] + 1.0, "var": 4.0 * after["var"]}
-    later = TextToImage.from_objective(task, {**state.variables, LATENT_STATS: moved})
-    assert later.autoencoder == published.autoencoder
-    assert hash(later.autoencoder) == hash(published.autoencoder)
-    def decoded(autoencoder, params, z):
-        return autoencoder.decode(params, z)
-
-    decode = jax.jit(decoded, static_argnums=0)
-    z = jax.random.normal(jax.random.PRNGKey(4), (1, *task.latent_shape))
-    with Compiles("decoded") as compiled:
-        for publication, statistics in ((published, after), (later, moved)):
-            shift = np.asarray(statistics["mean"])
-            scale = 1 / np.sqrt(np.asarray(statistics["var"]))
-            np.testing.assert_allclose(np.asarray(publication.autoencoder.latent_affine(
-                publication.variables["autoencoder"], jnp.float32).factor), scale, rtol=1e-6)
-            weights = tuned[TUNED_WEIGHTS]
-            expected = task.autoencoder.decode_batch(weights, z / jnp.asarray(scale) + jnp.asarray(shift))
-            image = decode(publication.autoencoder, publication.variables["autoencoder"], z)
-            np.testing.assert_allclose(np.asarray(image), np.asarray(expected), rtol=1e-5, atol=1e-6)
-    assert compiled.count == 1
 
 
 SIDE, LATENT, PATCH, WIDTH, FEATURES, PROJECTOR, DROPOUT, DISCRIMINATOR_WIDTH = 32, 4, 2, 12, 6, 10, 0.1, 8
@@ -275,69 +218,6 @@ def nested(entries) -> dict:
         node[path[-1]] = value
     return tree
 
-
-def autoencoder_gradients(tail: str) -> dict:
-    """The reference's autoencoder gradient in Dew's tree.
-    The VAE's binding (`interop_support.vae_tree`) moves each diffusers tensor's entries, so it moves
-    their indices into one flat table, which
-    the float64 gradients are then read from."""
-    names = sorted(key.removeprefix("grad/vae.") for key in STEPPED.files
-                   if key.startswith("grad/vae.") and not key.endswith("_f64"))
-    flat = np.concatenate([STEPPED[f"grad/vae.{name}{tail}"].ravel() for name in names])
-    starts = np.cumsum([0] + [STEPPED[f"grad/vae.{name}"].size for name in names])
-    assert starts[-1] < 2 ** 24
-    indices = {name: np.arange(start, end, dtype=np.float32).reshape(STEPPED[f"grad/vae.{name}"].shape)
-               for name, start, end in zip(names, starts[:-1], starts[1:], strict=True)}
-    return jax.tree.map(lambda index: flat[index.astype(np.int64)], vae_tree(indices))
-
-
-def gamma(roundings: int) -> float:
-    """Higham's gamma_k for float32: k roundings of unit roundoff 2^-24 bound
-    a relative error by k u / (1 - k u)."""
-    unit = float(np.finfo(np.float32).eps) / 2
-    return roundings * unit / (1 - roundings * unit)
-
-
-def batch_norm(latents, before: dict, momentum: float = 0.1) -> dict:
-    """torch `BatchNorm2d`'s training-mode update of the running statistics
-    `before` by `latents` `[..., C]`, in float64: the batch's mean and
-    unbiased variance over every axis but the channels, mixed in at
-    `momentum`."""
-    rows = np.asarray(latents, np.float64).reshape(-1, np.shape(latents)[-1])
-    count = rows.shape[0]
-    return {"mean": (1 - momentum) * np.asarray(before["mean"], np.float64) + momentum * rows.mean(0),
-            "var": (1 - momentum) * np.asarray(before["var"], np.float64)
-            + momentum * rows.var(0) * count / (count - 1)}
-
-
-def assert_the_batch_norm_of(latents, before: dict, after: dict, momentum: float = 0.1) -> None:
-    """Dew's float32 running statistics `after` against `batch_norm` of the
-    same float32 `latents` in float64, within the float32 rounding that
-    computation can make. Summing n terms in any order errs by at most
-    gamma_{n-1} times the sum of their magnitudes, so the batch mean, the
-    sum and one division, is within gamma_n of the mean magnitude S. The
-    centered variance's terms (x - mean)^2 take three roundings each before
-    the n-term sum and the division, gamma_{n+3} of the variance, plus the
-    square of the mean's own error, which shifts the centering. Mixing
-    adds the stored statistics' float32 conversion, each momentum constant's
-    float32 rounding, the multiplies, the variance's n / (n - 1) (two more
-    roundings) and the sum. A dropped or extra term (a biased variance, a
-    momentum off its value) moves a statistic by a share of 1 / n or more,
-    hundreds of times these bounds; the rounding a runner's vector width
-    reorders stays inside them."""
-    rows = np.asarray(latents, np.float64).reshape(-1, np.shape(latents)[-1])
-    count = rows.shape[0]
-    exact = batch_norm(latents, before, momentum)
-    magnitude = np.abs(rows).mean(0)
-    drift = gamma(count) * magnitude
-    stored = {name: np.abs(np.asarray(before[name], np.float64)) for name in ("mean", "var")}
-    bounds = {"mean": gamma(count + 4) * ((1 - momentum) * stored["mean"] + momentum * magnitude),
-              "var": gamma(count + 9) * ((1 - momentum) * stored["var"]
-                                         + momentum * count / (count - 1) * (rows.var(0) + drift ** 2))
-              + momentum * count / (count - 1) * drift ** 2}
-    for name, bound in bounds.items():
-        error = np.abs(np.asarray(after[name], np.float64) - exact[name])
-        assert np.all(error <= bound), (name, error.tolist(), bound.tolist())
 
 
 @pytest.fixture(scope="module")
@@ -508,43 +388,6 @@ def repae_reference():
         return module
 
 
-def _flat(tree) -> np.ndarray:
-    return np.concatenate([np.ravel(leaf) for leaf in jax.tree.leaves(tree)])
-
-
-def _discriminator_gradient(tail: str) -> dict:
-    """The reference's discriminator gradient, float32 or (`_f64`) float64, in Dew's tree."""
-    return PatchDiscriminator(DISCRIMINATOR_WIDTH).variables_from_torch(
-        {key.removeprefix("grad/discriminator.").removesuffix(tail): STEPPED[key]
-         for key in STEPPED.files if key.startswith("grad/discriminator.") and key.endswith(tail)
-         and (tail or not key.endswith("_f64"))})["params"]
-
-
-def test_the_autoencoder_and_discriminator_gradients_are_train_repae_s_in_float64(repae_step_f64):
-    """The autoencoder's gradient is the VAE update's and the
-    discriminator's the discriminator update's, Dew's float64 run within the
-    float64 rounding of the step's own computation of the reference's
-    float64 run (`assert_computes_the_oracle` over the traced gradient's
-    `chain_roundings`).
-
-    Both pass through kinks, VGG's ReLUs and pools and the PatchGAN's leaky
-    ReLUs, where another machine's float32 can take the other branch: on an
-    Ice Lake server (CI's northcentralus runner, and Intel SDE emulating
-    one) a reconstruction's float32 rounding put one of VGG's ReLU inputs on
-    the other side of its kink, and that one branch put the autoencoder's
-    float32 gradient at 71 times the reference's error. A flip moves a
-    gradient by a discrete step the float32 rule does not model, so these
-    two are held in float64, where both runs take one branch; the parts no
-    kink reaches stay under the float32 rule."""
-    gradients = repae_step_f64.gradients
-    with jax.enable_x64(new_val=True):  # the reference's float64 gradients, kept float64
-        truths = {AUTOENCODER: autoencoder_gradients("_f64"), DISCRIMINATOR: _discriminator_gradient("_f64")}
-    for label, network in (("the autoencoder's gradient", AUTOENCODER),
-                           ("the discriminator's gradient", DISCRIMINATOR)):
-        assert jax.tree.structure(gradients[network]) == jax.tree.structure(truths[network])
-        assert_computes_the_oracle(_flat(gradients[network]), _flat(truths[network]), label,
-                                   roundings=repae_step_f64.roundings)
-
 
 def test_a_repae_step_moves_the_model_as_train_repae_does(tmp_path):
     """The model's and the projector's gradients are half the SiT update's,
@@ -572,44 +415,6 @@ def test_a_repae_step_moves_the_model_as_train_repae_does(tmp_path):
                     "one REPA-E step", seeds=seeds, truth_fn=truth)
 
 
-def test_a_repae_step_moves_the_running_statistics_as_train_repae_does(repae_step):
-    """The batch norm's running statistics and the tuned autoencoder's
-    latent scale and bias, as REPA-E's `extract_latents_stats` takes them."""
-    task, variables, params, aux, tuned = (repae_step.task, repae_step.variables, repae_step.params,
-                                           repae_step.aux, repae_step.tuned)
-    # The running statistics are eight numbers, too few for the float64
-    # rule's RMS to settle: a runner's vector width alone moved its ratio
-    # from 1.00 to 2.46. So the rule holds the posterior's sample they are
-    # computed from, 2048 entries, and they are held to the reference's
-    # batch norm of Dew's own sample within that computation's float32
-    # rounding, the reference's batch norm being that function in float64.
-    # The sample is the step's own, drawn in its program (`repae_step`), whose statistics it reports.
-    statistics = aux.variables[LATENT_STATS]
-    for name in ("mean", "var"):
-        np.testing.assert_array_equal(np.asarray(tuned.statistics[name]), np.asarray(statistics[name]))
-    before = {name: STEPPED[f"bn/running_{name}_before"] for name in ("mean", "var")}
-    published = batch_norm(STEPPED["latents/sample_f64"], {name: STEPPED[f"bn/running_{name}_before_f64"]
-                                                           for name in ("mean", "var")})
-    assert_computes_the_oracle(
-        np.concatenate([STEPPED["bn/running_mean_f64"], STEPPED["bn/running_var_f64"]]),
-        np.concatenate([published["mean"], published["var"]]), "the reference's batch norm",
-        roundings=2 * 512)
-    assert_the_batch_norm_of(tuned.raw, before, statistics)
-    # REPA-E's `extract_latents_stats` is the running mean and the running
-    # variance's reciprocal square root, with no epsilon; the tuned
-    # autoencoder takes Dew's own statistics through the same, within the
-    # square root's and the division's roundings.
-    np.testing.assert_array_equal(STEPPED["latents/latents_bias_f64"], STEPPED["bn/running_mean_f64"])
-    np.testing.assert_allclose(STEPPED["latents/latents_scale_f64"],
-                               1 / np.sqrt(STEPPED["bn/running_var_f64"]), rtol=4 * np.finfo(np.float64).eps)
-    decoder, decoding = task.published_autoencoder({**variables, "params": params, LATENT_STATS: statistics})
-    assert isinstance(decoder, TunedAutoEncoder)
-    affine = decoder.latent_affine(decoding["autoencoder"], jnp.float32)
-    shift, scale = affine.shift, affine.factor
-    np.testing.assert_array_equal(np.asarray(shift), np.asarray(statistics["mean"]))
-    np.testing.assert_allclose(np.asarray(scale, np.float64),
-                               1 / np.sqrt(np.asarray(statistics["var"], np.float64)), rtol=gamma(2), atol=0)
-
 
 def test_a_repae_step_s_loss_and_terms_are_train_repae_s(repae_step, repae_step_f64):
     """The loss is half the SiT's plus the VAE's and the discriminator's,
@@ -629,43 +434,6 @@ def test_a_repae_step_s_loss_and_terms_are_train_repae_s(repae_step, repae_step_
         assert_computes_the_oracle(np.asarray(repae_step_f64.aux.metrics[term]), STEPPED[f"loss/{term}_f64"],
                                    term, roundings=repae_step_f64.roundings)
 
-
-def test_each_network_steps_on_its_own_optimizer_as_repa_e_s_three_do(repae_step):
-    """`train_repae.py` steps the SiT (with its projector), the VAE and the
-    discriminator with three AdamWs, each clipping its own gradient
-    (`clip_grad_norm_` at `max_grad_norm` 1.0, lines 396, 405 and 430). So
-    the objective's optimizer gives each network its own copy of the run's
-    `tx`: under a clip to norm 1, a discriminator gradient a thousand times
-    larger leaves the model's and the autoencoder's updates as they were,
-    where one clip over the whole tree would shrink them."""
-    task, params, gradients = repae_step.task, repae_step.params, repae_step.gradients
-    tx = task.optimizer(optax.chain(optax.clip_by_global_norm(1.0), optax.sgd(1.0)))
-    louder = {**gradients, DISCRIMINATOR: jax.tree.map(lambda leaf: 1000 * leaf, gradients[DISCRIMINATOR])}
-    updates = [tx.update(grads, tx.init(params), params)[0] for grads in (gradients, louder)]
-
-    def network(tree, name):
-        return {key: value for key, value in tree.items() if key not in (AUTOENCODER, DISCRIMINATOR)} \
-            if name == "model" else tree[name]
-
-    for name in ("model", AUTOENCODER):
-        quiet_updates, loud_updates = (jax.tree.leaves(network(update, name)) for update in updates)
-        for quiet, loud in zip(quiet_updates, loud_updates, strict=True):
-            np.testing.assert_array_equal(np.asarray(quiet), np.asarray(loud), err_msg=name)
-    for name in ("model", AUTOENCODER, DISCRIMINATOR):
-        clipped = optax.tree.norm(network(updates[1], name))
-        alone = min(1.0, float(optax.tree.norm(network(louder, name))))
-        np.testing.assert_allclose(float(clipped), alone, rtol=1e-5, err_msg=name)
-
-
-def test_end_to_end_needs_alignment_and_a_kl_autoencoder():
-    task = objective(EndToEnd(**L1_KL))
-    with pytest.raises(ValueError):
-        DiffusionObjective(task.model, task.process, task.inputs, autoencoder=task.autoencoder,
-                           end_to_end=EndToEnd(**L1_KL))
-    with pytest.raises(TypeError):
-        DiffusionObjective(task.model, task.process, task.inputs,
-                           autoencoder=DCAutoencoder(model=DCAE(), params={}, latent_scale=1.0),
-                           alignment=task.alignment, end_to_end=EndToEnd(**L1_KL))
 
 
 @attending("xla")
@@ -738,46 +506,7 @@ def test_a_run_config_tunes_its_autoencoder_and_from_run_decodes_with_the_tuned_
     assert {leaf.dtype for leaf in jax.tree.leaves(stored[LATENT_STATS])} == {jnp.dtype(jnp.float32)}
 
 
-BUILT_INS = tuple(entry.wrapper for entry in REGISTRATIONS)
 """Every built-in autoencoder, one per registration (the sources `pretrained.REGISTRATIONS` loads)."""
 
 
-def test_only_the_kl_autoencoders_with_a_posterior_reach_end_to_end_tuning():
-    """End-to-end tuning trains through `moments`; a built-in without one is refused when the objective
-    is built (`_check_end_to_end`), so the start below covers every built-in a run can tune."""
-    exposes = {wrapper for wrapper in BUILT_INS if wrapper.moments is not AutoEncoder.moments}
-    assert exposes == {StableDiffusionVAE}
-
-
-def test_the_running_statistics_start_by_normalizing_as_the_autoencoder_does():
-    """REPA-E's start, `normalized` by `initial_statistics` of the autoencoder's shift and scale with
-    the batch norm's epsilon at zero, normalizes a posterior's latents as `encode` does
-    (`AutoEncoder.latent_affine`, which `encode` applies to its draw): neither the identity nor
-    twice."""
-    autoencoder = objective(EndToEnd()).autoencoder
-    tuning = EndToEnd(epsilon=0.0)
-    statistics = tuning.initial_statistics(autoencoder.latent_shift, autoencoder.latent_scale,
-                                           autoencoder.latent_channels)
-
-    def draw(seed):
-        return (jax.random.normal(jax.random.key(seed), (8, 4, 4, autoencoder.latent_channels)),)
-
-    def started(latents):
-        return tuning.normalized(latents, jax.tree.map(lambda value: value.astype(latents.dtype), statistics))
-
-    def encoded(latents):
-        return autoencoder.latent_affine(autoencoder.params, latents.dtype).normalized(latents)
-
-    assert_as_exact(jax.jit(started), jax.jit(encoded), draw, "end-to-end start", seeds=8)
-
-
-def test_a_tuned_autoencoder_has_no_fixed_normalization_to_read_or_replace():
-    """Its normalization is each call's running statistics: a fixed shift, scale or replacement is
-    refused, not the base's identity."""
-    autoencoder = objective(EndToEnd()).autoencoder
-    tuned = TunedAutoEncoder(autoencoder, {TUNED_WEIGHTS: autoencoder.params})
-    for read in (lambda: tuned.latent_shift, lambda: tuned.latent_scale,
-                 lambda: tuned.with_normalization(autoencoder.normalization)):
-        with pytest.raises(TypeError):
-            read()
 

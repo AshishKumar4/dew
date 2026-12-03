@@ -36,7 +36,7 @@ from dew.distributed.placement import parameter_axes
 from dew.mesh import batch_axes, mesh_axes
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
-from dew.nn.kernels.options import Option, compiler_options
+from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import report
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, TritonGemm
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -55,6 +55,7 @@ COLLECTIVES = {
     'xla_gpu_enable_all_gather_combine_by_dim': False,
     'xla_gpu_enable_reduce_scatter_combine_by_dim': False,
     'xla_disable_hlo_passes': 'rematerialization',
+    'xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes': -1,
 }
 """NVIDIA JAX-Toolbox's collective options for a GPU step over several devices: the scheduler overlaps
 each collective with compute, and the collectives combine into few large ones. Measured in
@@ -66,7 +67,11 @@ room by its own ladder (`dew.training.planning.FitSearch`), and XLA's pass, agai
 the plan's, recomputes what it picks at a rung that already fits, a sharded weight's all-gather among them.
 Qwen3-8B's step over four compile-only H100s (fsdp 2 x tensor 2, two 4096-token rows a data shard, 48 GiB
 stated) settled at `minimal` either way, 19.2 GB of temporaries; with the pass on it gathered 14
-rematerialized all-gathers more, 16.8 GB a step against 11.7, 78 of them synchronous against 66."""
+rematerialized all-gathers more, 16.8 GB a step against 11.7, 78 of them synchronous against 66.
+
+The scheduler's memory fencing is off for the same reason: XLA turns it on from JAX 0.12.1 (a limit of 1% of
+its own), and against it a four-H100 step stating 1.2 times its need gathered a layer's down projection
+twice, 4 MiB more a step than the same step at 80 GiB (tests/test_tensor_parallel_remat.py)."""
 
 GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 """The bytes XLA combines a step's all-gathers up to (`COLLECTIVES`, `step_compiler_options`)."""
@@ -181,8 +186,7 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
             and modules and not any(isinstance(module, TritonGemm) and module.keeps_triton_gemm
                                     for module in modules)):
         options['xla_gpu_enable_triton_gemm'] = False
-    options.update(compiler_options())
-    return options or None
+    return merged(options, compiler_options()) or None
 
 
 def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
@@ -1020,7 +1024,7 @@ class LiveProfile:
             # backward's start is taken as the backward's, whatever op name its fusion took. An estimate, the
             # compile its judge: a forward branch XLA schedules after another's backward is read so too, and
             # charging every such read prices the miss-driven decoder's save_dot_except_mlp at 41 MB freed
-            # where XLA frees 210 MB, this rule at 209 MB (tests/test_miss_driven_rungs.py).
+            # where XLA frees 210 MB, this rule at 209 MB.
             uses = within(interval)
             # A read placed nowhere, or of no op name to tell its phase by (a fusion naming none), holds it
             # to its end: which phase read it is not known, and freeing it earlier would credit a release

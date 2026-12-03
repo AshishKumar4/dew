@@ -31,6 +31,8 @@ from .precision import (
     rms_statistics,
     rms_weighted,
     rounded_to,
+    spread,
+    widened_reduction,
 )
 from .sharding import LogicalAxes, constrain, declared
 
@@ -198,17 +200,43 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
 
 @functools.partial(normalized_in_fp32, static_argnums=(3, 4, 5, 6, 7))
 def group_normalized(x, scale, bias, groups: int, epsilon: float, activation, requested, dtype):
-    """`x` `[batch, ..., channels]` normalized over each of `groups` channel groups and every axis but the
-    batch: flax's `nn.GroupNorm` itself, its statistics in `requested`, else `x`'s dtype, at least fp32,
-    with its centered variance (`use_fast_variance=False`), E[(x - E[x])^2] as torch's GroupNorm takes
-    it, where the fast E[x^2] - E[x]^2 cancels where a group's mean dwarfs its spread (FLUX.2's published
-    VAE's input gradient sat twice torch's distance from float64, its worst seeds 6 to 10 times). Its
-    affine result is kept at the statistics' width, `activation` (None for none) runs on it, and the
+    """`x` `[batch, ..., channels]` (or `[channels]`, one row of no batch) normalized over each of `groups`
+    channel groups and every axis but the batch, as flax's `nn.GroupNorm` normalizes it: its statistics in
+    `requested`, else `x`'s dtype, at least fp32, with its centered variance (`use_fast_variance=False`),
+    E[(x - E[x])^2] as torch's GroupNorm takes it, where the fast E[x^2] - E[x]^2 cancels where a group's
+    mean dwarfs its spread (FLUX.2's published VAE's input gradient sat twice torch's distance from float64,
+    its worst seeds 6 to 10 times); then `(x - mean) * (rsqrt(var + epsilon) * scale) + bias`, flax's order.
+    Its affine result is kept at the statistics' width, `activation` (None for none) runs on it, and the
     result rounds once to `dtype`; an input wider than `requested` (float64 under a float32 module) is
-    normalized at `requested`'s width, as flax's module of that dtype normalizes it."""
+    normalized at `requested`'s width, as flax's module of that dtype normalizes it.
+
+    Its sums are Dew's: the statistics' reductions (`widened_reduction`) and every per-channel value's
+    spread over the positions (`spread`), whose transposes are the sums its scale's, bias's and input's
+    gradients take. A CPU under Dew's wide arithmetic takes them in float64, rounded once, as a convolution's
+    bias gradient takes its, where flax's module left them XLA:CPU's float32 reductions: JAX 0.12.1's
+    summed a VAE encoder's group-norm bias gradients 1.5 to 1.67 times torch's distance from float64
+    (train 1533). Elsewhere the statistics are flax's reductions, and a float32 value's spread sums its
+    positions in blocks on any CPU (`precision.spread`), JAX's own sum on an accelerator."""
     wide = at_least_fp32(x.dtype if requested is None else requested)
-    y = nn.GroupNorm(groups, epsilon=epsilon, use_fast_variance=False, dtype=wide).bind(
-        {"params": {"scale": scale, "bias": bias}})(x)
+    values = x.astype(wide)
+    *leading, channels = values.shape
+    width = channels // groups
+    grouped = values.reshape(*leading, groups, width)
+    axes = (*range(1, grouped.ndim - 2), grouped.ndim - 1)
+
+    def statistic(of: jax.Array) -> jax.Array:
+        """`of`'s mean over each group, spread back over its channels: `[batch, 1, ..., 1, channels]`."""
+        (mean,) = widened_reduction(lambda of: (jnp.mean(of, axis=axes),), of)
+        return jnp.repeat(mean, width, axis=-1).reshape(*leading[:1], *(1,) * (len(leading) - 1), channels)
+
+    mean = statistic(grouped)
+    centered = values - spread(mean, values.shape)
+    variance = statistic(jnp.square(centered).reshape(grouped.shape))
+    per_channel = (1,) * (values.ndim - 1) + (channels,)
+    deviation = jax.lax.rsqrt(variance + jnp.asarray(epsilon, wide))
+    multiplier = deviation * scale.astype(wide).reshape(per_channel)
+    offset = bias.astype(wide).reshape(per_channel)
+    y = centered * spread(multiplier, values.shape) + spread(offset, values.shape)
     return (y if activation is None else activation(y)).astype(dtype)
 
 
