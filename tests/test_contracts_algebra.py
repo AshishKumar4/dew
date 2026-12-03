@@ -180,6 +180,41 @@ def test_every_derived_tangent_holds_every_order(name):
                         f"the derived {name} {edge}", plain_fn=meaning)
 
 
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_a_base_two_exponentials_tangent_is_finite_where_its_value_times_ln2_is(forms):
+    """Row 15212: `2^x`'s tangent at x = 127.75 and a direction of 1.4 (about 2.78e38, finite in float32),
+    where the direction times the value (about 4.1e38) is not: the derived form scales the value by ln 2
+    before the direction, as JAX's own rule does, and the tangent is past 2^127."""
+    from dew.nn import precision
+    from dew.nn.kernels import generation
+
+    x, d = jnp.float32(127.75), jnp.float32(1.4)
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
+        _, tangent = jax.jvp(lambda x: precision.accurate_exp(x, base2=True), (x,), (d,))
+    assert np.isfinite(float(tangent)) and float(tangent) > 2.0 ** 127
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_an_exact_gelus_tangent_keeps_a_least_normal_direction_on_an_ftz_target(forms):
+    """Row 15213: exact GELU's tangent at x = 1 along float32's least normal, about 1.0833 times it, as an FTZ
+    target computes it (each subnormal intermediate flushed, `generate._flushing`): the same bits as without
+    flushing, a normal number: the derived form takes the direction after its coefficient, so no halved
+    direction flushes to zero."""
+    from dew.algebra import generate
+    from dew.nn import activations
+    from dew.nn.kernels import generation
+
+    tiny = float(jnp.finfo(jnp.float32).tiny)
+    x, d = jnp.ones((8,), jnp.float32), jnp.full((8,), tiny, jnp.float32)
+    def tangent(x, d):
+        return jax.jvp(activations.exact_gelu, (x,), (d,))[1]
+
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
+        flushed, kept = generate._flushing(tangent)(x, d), tangent(x, d)
+    assert (np.asarray(kept) > tiny).all()
+    np.testing.assert_array_equal(np.asarray(flushed), np.asarray(kept))
+
+
 def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
     """A derived tangent's form on an operand an explicit mesh splits (softplus's, whose form selects
     between its operand and a broadcast zero, `printed.formed`'s `borrow_placement`): its forward and
