@@ -16,7 +16,7 @@ import optax
 import pytest
 from diffusion_stubs import label_table
 from flax import linen as nn
-from interop_support import extract_fixture
+from interop_support import extract_fixture, vae_tree
 from model_support import attending
 from reference_error import (
     as_given,
@@ -36,7 +36,6 @@ from dew.eval.lpips import variables_from_torch
 from dew.inference import TextToImage
 from dew.inputs import Condition, Field, InputSpec, unit_range
 from dew.interop.autoencoders.pretrained import REGISTRATIONS, load_kl_vae
-from dew.interop.autoencoders.vae import translate_vae_weights
 from dew.nn.autoencoders.api import AutoEncoder
 from dew.nn.autoencoders.dc_ae import DCAE, DCAutoencoder
 from dew.nn.autoencoders.kl import AutoencoderKL
@@ -279,8 +278,8 @@ def nested(entries) -> dict:
 
 def autoencoder_gradients(tail: str) -> dict:
     """The reference's autoencoder gradient in Dew's tree.
-    `translate_vae_weights` moves each diffusers tensor's entries (and reads
-    them as float32), so it moves their indices into one flat table, which
+    The VAE's binding (`interop_support.vae_tree`) moves each diffusers tensor's entries, so it moves
+    their indices into one flat table, which
     the float64 gradients are then read from."""
     names = sorted(key.removeprefix("grad/vae.") for key in STEPPED.files
                    if key.startswith("grad/vae.") and not key.endswith("_f64"))
@@ -289,7 +288,7 @@ def autoencoder_gradients(tail: str) -> dict:
     assert starts[-1] < 2 ** 24
     indices = {name: np.arange(start, end, dtype=np.float32).reshape(STEPPED[f"grad/vae.{name}"].shape)
                for name, start, end in zip(names, starts[:-1], starts[1:], strict=True)}
-    return jax.tree.map(lambda index: flat[index.astype(np.int64)], translate_vae_weights(indices))
+    return jax.tree.map(lambda index: flat[index.astype(np.int64)], vae_tree(indices))
 
 
 def gamma(roundings: int) -> float:

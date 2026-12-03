@@ -249,10 +249,15 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels
     began = time.perf_counter()
     made = closed
     if closed.eqns:
-        scope = _scope_for(accurate, saturation, kernels)
-        from dew.nn.kernels.tuning import storing_choices
+        # Import tuning (and its tokamax trace-context states) before `_scope_for` captures
+        # `trace_context()` so a fresh process's first rewrite holds a complete snapshot.
+        storing = None
+        if kernels:
+            from dew.nn.kernels.tuning import storing_choices
 
-        with storing_choices() if kernels else contextlib.nullcontext():
+            storing = storing_choices
+        scope = _scope_for(accurate, saturation, kernels)
+        with storing() if storing is not None else contextlib.nullcontext():
             made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
     kernel_report.record_pass(time.perf_counter() - began)
     return made
@@ -504,7 +509,7 @@ def _splices(window: jcore.Jaxpr, yielded: list[jcore.Var], done: Rewrite,
         chosen.append((out, form, made_at))
     while chosen:
         traced = jax.make_jaxpr(lambda *values, forms=tuple(form for _, form, _ in chosen):
-                                terms.forms_value(done.region, list(forms), list(values)))(*leaves)
+                                terms.forms_value(done.region, forms, values))(*leaves)
         kept = [(out, form, made_at, made) for (out, form, made_at), made, aval
                 in zip(chosen, traced.jaxpr.outvars, traced.out_avals, strict=True)
                 if isinstance(made, jcore.Var) and made not in traced.jaxpr.invars
@@ -1125,10 +1130,14 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
             continue
         literal = bound(terms.Term.literal(int_(index)))
         # A finite positive real alone: an infinite scale keeps no order (a zero times it is NaN, where the
-        # maximum taken first is finite), so an extremum takes it out of none (spec alignment, 8992).
+        # maximum taken first is finite), so an extremum takes it out of none (spec alignment, 8992); and a
+        # normal one alone for an extremum (`rules.normal_scale`): a subnormal one a flushing multiply reads
+        # as zero (`[1, -inf]` times it `[0, NaN]`), which a scaled exponential's walk still takes.
         if (np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value > 0
                 and np.isfinite(value)):
             facts.append(rules.positive_scale(literal))
+            if value >= jnp.finfo(np.asarray(value).dtype).tiny:
+                facts.append(rules.normal_scale(literal))
         if np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value == 1:
             facts.append(rules.unit(literal))
     return facts

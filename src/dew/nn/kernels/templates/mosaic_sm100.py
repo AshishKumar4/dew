@@ -113,12 +113,6 @@ def operand(shape: tuple[int, int], dtype, contraction: int):
     return plgpu.SMEM(shape, dtype, transforms=swizzled(dtype, contraction))
 
 
-def operand_columns(rows: int, columns_: int, dtype):
-    """A tensor-memory operand of `rows` x `columns_` in `dtype` a product reads (`S`'s narrowed weights,
-    FA4's `P`), packed two to a column where its elements are 16-bit."""
-    return plgpu.TMEM((rows, columns_), dtype, packed=jnp.dtype(dtype).itemsize < 4)
-
-
 def vector(length: int, dtype=jnp.float32):
     """A shared-memory vector of `length` (a tile's rows' statistics on their way out or between layouts)."""
     return plgpu.SMEM((length,), dtype)

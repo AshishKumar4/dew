@@ -307,6 +307,14 @@ def _token_rule_list() -> list:
     return found
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _TokenSource:
+    traced: Program
+    atom: jcore.Var | jcore.Literal
+    index: tuple[int | slice, ...] | None
+    narrow_power: bool
+
+
 @dataclasses.dataclass(frozen=True)
 class Parts:
     """A token's update and readout as the affine map the rules reach (`parts`): the decay `exp(exponent)`
@@ -315,12 +323,12 @@ class Parts:
     the state the token enters), None where none corrects; the decay along the values
     `exp(across)` (`exp2` where `base2`), `D h E`, None where none decays them; the readout
     `reader_scale reader^T h + free`, or where `values_read` `reader_scale h reader + free` (the state read
-    along its values, Oja's rule on its transposed state). Each a term free of the state over the traced
-    programs' values `atoms` (each its program and its atom, at `Token.value`'s place)."""
+    along its values, Oja's rule on its transposed state). Each source in `atoms` names the traced value
+    of a token factor and its projection where a row or column was broadcast before it rounded."""
 
     update: Program
     readout: Program
-    atoms: tuple
+    atoms: tuple[_TokenSource, ...]
     base2: bool
     per_key: bool
     exponent: Token
@@ -424,7 +432,7 @@ class Coupled:
 
     update: Program
     readout: Program
-    atoms: tuple
+    atoms: tuple[_TokenSource, ...]
     base2: bool
     first: Token
     second: Token
@@ -479,7 +487,7 @@ def _reader_scale(reader: Token, atoms: list, dtype: np.dtype) -> tuple[Token, f
                     return None, literal_value
             leaf = terms.args_of(scalar[0], Token.value)
             if leaf is not None:
-                _, atom = atoms[terms.integer(leaf[0])]
+                atom = atoms[terms.integer(leaf[0])].atom
                 if isinstance(atom, jcore.Literal):
                     literal_value = np.asarray(atom.val).dtype.type(atom.val)
                     if isinstance(literal_value, np.floating) and abs(literal_value) <= 1.0:
@@ -513,24 +521,31 @@ def _translated(traced: Program, atoms: list, *, pair: bool = False, outputs: in
     held: dict = dict(zip(states, (Token.state(), Token.second()), strict=False))
     reads = set(states)
 
-    def leaf(atom, shape: tuple) -> Token:
-        atoms.append((traced, atom))
-        value = Token.value(len(atoms) - 1)
-        return Token.scalar(value) if shape == () else value
+    def leaf(atom, index=None, *, narrow_power: bool = False) -> Token:
+        atoms.append(_TokenSource(traced, atom, index, narrow_power))
+        return Token.value(len(atoms) - 1)
 
     def term(atom) -> Token:
         # A literal is a leaf of its own at each use, read at its dtype (`Parts.atoms`): a float64 1e100 is no
         # float32's.
-        if isinstance(atom, jcore.Literal):
-            return leaf(atom, np.shape(atom.val))
-        if atom not in held:
-            held[atom] = leaf(atom, aval(atom).shape)
-        return held[atom]
+        if isinstance(atom, jcore.Var) and atom in held:
+            return held[atom]
+        value = leaf(atom)
+        if aval(atom).ndim == 0:
+            value = Token.scalar(value)
+        if isinstance(atom, jcore.Var):
+            held[atom] = value
+        return value
 
     for equation in jaxpr.eqns:
         reading = any(isinstance(atom, jcore.Var) and atom in reads for atom in equation.invars)
-        made = (_algebra(equation, [term(atom) for atom in equation.invars])
-                if len(equation.outvars) == 1 else None)
+        made = None
+        if len(equation.outvars) == 1:
+            operands = [term(atom) for atom in equation.invars]
+            if not reading:
+                made = _rounded_factor(equation, operands, leaf)
+            if made is None:
+                made = _algebra(equation, operands)
         if made is None and reading:
             raise Refused(f"the state read through {equation.primitive.name}, which no chunk form here holds")
         if made is not None:
@@ -540,6 +555,42 @@ def _translated(traced: Program, atoms: list, *, pair: bool = False, outputs: in
     if outputs == 2:
         return Token.pair(term(jaxpr.outvars[0]), term(jaxpr.outvars[1]))
     return term(jaxpr.outvars[0])
+
+
+def _rounded_factor(equation, operands: list[Token], leaf) -> Token | None:
+    """Keep a narrow factor's written arithmetic without opening its rounding in the affine rules.
+
+    A laid row or column stays that factor even if broadcast over the matrix. A column times a row is
+    the rank-one write itself, not one factor; keep its structure, including for a singleton state.
+    """
+    if equation.primitive not in (jax.lax.mul_p, jax.lax.add_p, jax.lax.sub_p, jax.lax.neg_p,
+                                  jax.lax.dot_general_p, jax.lax.exp_p, jax.lax.exp2_p):
+        return None
+    (atom,) = equation.outvars
+    typed = aval(atom)
+    if typed.dtype.itemsize >= 4:
+        return None
+    def source(index=None):
+        # A decay needs its exponent visible to the affine rules. When this power is a numeric factor
+        # instead, apply it at the input precision, then widen the completed factor (scan.token_terms).
+        if equation.primitive in (jax.lax.exp_p, jax.lax.exp2_p):
+            power = Token.exp if equation.primitive is jax.lax.exp_p else Token.exp2
+            return power(leaf(equation.invars[0], index, narrow_power=True))
+        return leaf(atom, index)
+
+    if typed.ndim == 0:
+        return Token.scalar(source())
+    if typed.ndim == 1:
+        return source()
+    if typed.ndim != 2 or 0 in typed.shape or equation.primitive is jax.lax.dot_general_p:
+        return None
+    varying = [term for term in operands if terms.args_of(term, Token.scalar) is None]
+    if not varying:
+        return Token.scalar(source((0, 0)))
+    for wrap, index in ((Token.column, (slice(None), 0)), (Token.row, (0, slice(None)))):
+        if all(terms.args_of(term, wrap) is not None for term in varying):
+            return wrap(source(index))
+    return None
 
 
 def _algebra(equation: jcore.JaxprEqn, operands: list[Token]) -> Token | None:
@@ -601,14 +652,21 @@ def _laid(operand: Token, before: tuple, after: tuple, dimensions) -> Token | No
     return (Token.column, Token.row)[dimensions[0]](operand)
 
 
+def _token_power(power: Callable, exponent):
+    from dew.nn.precision import at_least_fp32
+
+    factor = power(exponent)
+    return factor.astype(at_least_fp32(factor.dtype))
+
+
 _APPLIED: tuple[tuple[Callable, Callable], ...] = (
     (Token.scalar, lambda value: value),
     (Token.column, lambda value: jnp.reshape(value, (-1, 1)) if jnp.ndim(value) == 1 else value),
     (Token.row, lambda value: jnp.reshape(value, (1, -1)) if jnp.ndim(value) == 1 else value),
     (Token.times, operator.mul),
     (Token.plus, operator.add),
-    (Token.exp, jnp.exp),
-    (Token.exp2, jnp.exp2),
+    (Token.exp, functools.partial(_token_power, jnp.exp)),
+    (Token.exp2, functools.partial(_token_power, jnp.exp2)),
 )
 """Each elementwise or broadcasting constructor of a free value as numpy computes it."""
 
@@ -777,13 +835,19 @@ def shifted_back(part: str) -> Chunk:
     return Chunk.decay(f"{part}_before", decayed_by(part))
 
 
+def readout_decayed_by(part: str) -> Chunk:
+    """The chunk's decay `part` ("entering" or "between") at its readout rows (`stride - 1::stride`, row
+    9715): a static slice of that decay, priced once beside it."""
+    return Chunk.decay(f"{part}_readout", decayed_by(part))
+
+
 def across_by(part: str) -> Chunk:
     """The chunk's decay `part` along the state's values (`Chunk.across`) of the shared prefix."""
     return Chunk.across(part, Chunk.across_prefix())
 
 
 def _identities(corrects: bool, scalar: bool, values_read: bool = False, apart: int = 0,
-                across: bool = False, before: bool = False, erased: bool = False):
+                across: bool = False, before: bool = False, erased: bool = False, readout_stride: int = 1):
     """The identities of the module's account, `wy` where tokens correct the state. A `scalar` decay's
     memory is read and then decayed, `(Q h) exp(G)`, as the template's output (`recurrence_algebra.
     chunk_output`): a memory past fp32's range reads finite, within 2.5 times the fp32 recurrence's distance
@@ -799,15 +863,23 @@ def _identities(corrects: bool, scalar: bool, values_read: bool = False, apart: 
     along a vector of its own beside the write's (`erased`, `Parts.erase`: `D h - s A (C^T h)^T + B U^T`)
     solves its erased values `W` in one system, `(I + s gram(C, A)) W = s (C entering) h + s gram(C, B) U`,
     its writes known, and its outputs and state are both rank-one sums, the writes' less the erases'."""
+    if readout_stride < 1:
+        raise Refused(f"a readout stride of {readout_stride} must be at least 1")
+    if readout_stride > 1 and (values_read or across or apart):
+        raise Refused(
+            f"readout_stride={readout_stride} beside values_read, across or apart has no chunk form")
     values = Chunk.token("U")
     given, other, lower, left, right = vars_("given other lower left right", Chunk)
     h = Chunk.entering()
     entering, between = decayed_by("entering"), decayed_by("between")
+    readout_entering = entering if readout_stride == 1 else readout_decayed_by("entering")
+    readout_between = between if readout_stride == 1 else readout_decayed_by("between")
     queries = Chunk.token("Q")
     if values_read:
-        memory = Chunk.applied(h, queries).times(entering)
+        memory = Chunk.applied(h, queries).times(readout_entering)
     else:
-        memory = queries.matmul(h).times(entering) if scalar else queries.times(entering).matmul(h)
+        memory = (queries.matmul(h).times(readout_entering) if scalar
+                  else queries.times(readout_entering).matmul(h))
     found = []
     if corrects and not erased:
         read, through = ((shifted_back("entering"), shifted_back("between")) if before
@@ -822,14 +894,14 @@ def _identities(corrects: bool, scalar: bool, values_read: bool = False, apart: 
     if across and (corrects or values_read):
         raise Refused("a decay along the state's values beside corrections or a readout along them has no "
                       "chunk form here")
-    scores = Chunk.gram(queries, Chunk.token("B"), apart, between)
+    scores = Chunk.gram(queries, Chunk.token("B"), apart, readout_between)
     if across:
         local = Chunk.weighed(scores, given, across_by("between"))
         memory = memory.times(across_by("entering"))
         carried = Chunk.columns(Chunk.decayed(h, decayed_by("whole")), across_by("whole"))
         written = given.times(across_by("to_last"))
     else:
-        local = (Chunk.spread(queries, given, Chunk.token("B"), between) if values_read
+        local = (Chunk.spread(queries, given, Chunk.token("B"), readout_between) if values_read
                  else scores.matmul(given))
         carried, written = Chunk.decayed(h, decayed_by("whole")), given
     if erased:
@@ -840,8 +912,9 @@ def _identities(corrects: bool, scalar: bool, values_read: bool = False, apart: 
                 strength).matmul(values)))
         found += [
             rewrite(Chunk.loop(values)).to(Chunk.pair(
-                memory.plus(scores.matmul(values)).minus(Chunk.gram(queries, erase, apart, between).matmul(
-                    erased_values)).plus(Chunk.token("R")),
+                memory.plus(scores.matmul(values)).minus(
+                    Chunk.gram(queries, erase, apart, readout_between).matmul(erased_values)
+                ).plus(Chunk.token("R")),
                 carried.plus(Chunk.written(Chunk.token("B"), values, decayed_by("to_last"))).minus(
                     Chunk.written(erase, erased_values, decayed_by("to_last"))))),
             rewrite(Chunk.solve(lower, other.matmul(h).plus(given))).to(
@@ -878,6 +951,8 @@ class Extents:
     """Whether its corrections read the state a token enters, before its decay (`Parts.before`)."""
     erased: bool = False
     """Whether its corrections erase along a vector of their own beside the write's (`Parts.erase`)."""
+    readout_stride: int = 1
+    """Every `readout_stride`-th update row emits an output (`scan.Scan.readout_stride`, row 9715)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -895,6 +970,8 @@ class Form:
     """Its extents' `before`, by which its token loop's corrections read the state a token enters."""
     erased: bool = False
     """Its extents' `erased`, by which its token loop's corrections erase along their own vector."""
+    readout_stride: int = 1
+    """Its extents' `readout_stride`, by which its readout and token loop select output rows."""
 
 
 @function(merge=lambda old, new: old)
@@ -930,12 +1007,15 @@ def _stateful():
     return ruleset(*seeds, *terms.propagated(Chunk, CONSTRUCTORS, stateful, "s"), name="chunk_stateful")
 
 
-def _shapes(token_count: int, key_count: int, value_count: int, apart: int, values_read: bool):
+def _shapes(token_count: int, key_count: int, value_count: int, apart: int, values_read: bool,
+            readout_stride: int = 1):
     """Each value's shape (`rows_of`, `columns_of`) from its operands', as the e-graph grows, at a chunk's
-    extents (`Extents`: its tokens, keys and values, its readout's `apart` and `values_read`)."""
+    extents (`Extents`: its tokens, keys and values, its readout's `apart`, `values_read` and
+    `readout_stride`)."""
     a, b, t, d, e = vars_("a b t d e", Chunk)
     r, c = vars_("r c", i64)
     tokens, keys, values = i64(token_count), i64(key_count), i64(value_count)
+    readouts = i64(token_count // readout_stride)
 
     def fixed(made, rows, columns):
         return rule(eq(t).to(made)).then(set_(rows_of(t)).to(rows), set_(columns_of(t)).to(columns))
@@ -947,34 +1027,38 @@ def _shapes(token_count: int, key_count: int, value_count: int, apart: int, valu
         set_(rows_of(t)).to(r), set_(columns_of(t)).to(c))
         for made in (a.rows(b), a.times(b), a.plus(b), a.minus(b), Chunk.solve(b, a),
                      Chunk.substituted(b, a))]
-    found += [fixed(made, tokens, tokens)
-              for made in (*(Chunk.gram(a, b, part, d) for part in {0, 1, apart}), Chunk.doubled(a))]
+    found += [rule(eq(t).to(Chunk.gram(a, b, part, d)), eq(r).to(rows_of(a)), eq(c).to(rows_of(b))).then(
+        set_(rows_of(t)).to(r), set_(columns_of(t)).to(c)) for part in {0, 1, apart}]
+    found.append(fixed(Chunk.doubled(a), tokens, tokens))
     found += [fixed(made, keys, values)
               for made in (Chunk.decayed(a, d), Chunk.written(a, b, d), a.state(), Chunk.columns(a, d))]
-    found += [fixed(made, tokens, keys) for made in (Chunk.spread(a, b, e, d), Chunk.applied(a, b))]
-    found.append(fixed(Chunk.weighed(a, b, d), tokens, values))
-    found.append(fixed(a.outputs(), tokens, keys if values_read else values))
+    found += [fixed(made, readouts, keys) for made in (Chunk.spread(a, b, e, d), Chunk.applied(a, b))]
+    found.append(fixed(Chunk.weighed(a, b, d), readouts, values))
+    found.append(fixed(a.outputs(), readouts, keys if values_read else values))
     return ruleset(*found, name="chunk_shapes")
 
 
 @functools.lru_cache(maxsize=32)
 def _chunk_rules(corrects: bool, scalar: bool, values_read: bool, apart: int, across: bool, before: bool,
-                 erased: bool, tokens: int, keys: int, values: int):
+                 erased: bool, tokens: int, keys: int, values: int, readout_stride: int = 1):
     """A chunk's identities and its values' shapes (`_identities`, `_shapes`), built once for the facts that
     define them, so a saturation's e-graph declares them once a thread (`program.fresh_graph`): the latest
     32 kept, a prepared graph's sets as many as a thread keeps idle and more."""
-    return (_identities(corrects, scalar, values_read, apart, across, before, erased)
-            | _shapes(tokens, keys, values, apart, values_read))
+    return (_identities(corrects, scalar, values_read, apart, across, before, erased, readout_stride)
+            | _shapes(tokens, keys, values, apart, values_read, readout_stride))
 
 
 def _leaves(extents: Extents) -> list:
     """The leaves' shapes, stated before saturation."""
     c, k, v, d = extents.tokens, extents.keys, extents.values, extents.decay_keys
+    r = c // extents.readout_stride
     read, out = (v, k) if extents.values_read else (k, v)
-    shapes = {Chunk.token("B"): (c, k), Chunk.token("C"): (c, k), Chunk.token("Q"): (c, read),
-              Chunk.token("U"): (c, v), Chunk.token("R"): (c, out), Chunk.token("s"): (c, 1),
+    shapes = {Chunk.token("B"): (c, k), Chunk.token("C"): (c, k), Chunk.token("Q"): (r, read),
+              Chunk.token("U"): (c, v), Chunk.token("R"): (r, out), Chunk.token("s"): (c, 1),
               Chunk.entering(): (k, v), Chunk.prefix(): (c, d), decayed_by("entering"): (c, d),
               decayed_by("to_last"): (c, d), decayed_by("whole"): (d, 1), decayed_by("between"): (c, c),
+              **({readout_decayed_by("entering"): (r, d), readout_decayed_by("between"): (r, c)}
+                 if extents.readout_stride > 1 else {}),
               **({shifted_back("entering"): (c, d), shifted_back("between"): (c, c)}
                  if extents.before else {}),
               **({Chunk.token("A"): (c, k)} if extents.erased else {}),
@@ -994,13 +1078,16 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     extracted by each node's work (`_work`; a solve, which
     no node computes until an identity rewrites it, costs past every form), and the extracted form priced
     exactly, its shared nodes once and its critical path along its chains (`_priced`)."""
+    if extents.readout_stride < 1 or extents.tokens % extents.readout_stride:
+        raise Refused(f"a chunk of {extents.tokens} tokens is not divisible by "
+                      f"readout_stride={extents.readout_stride}")
     began = time.perf_counter()
     values = Chunk.token("U")
     loop = Chunk.loop(values) if corrects else Chunk.plain(values)
     root = Chunk.pair(loop.outputs(), loop.state())
     rules = _chunk_rules(corrects, extents.decay_keys == 1, extents.values_read, extents.apart,
                          extents.across, extents.before, extents.erased, extents.tokens, extents.keys,
-                         extents.values)
+                         extents.values, extents.readout_stride)
     with program.fresh_graph(rules, _stateful()) as graph:
         graph.register(root, *_leaves(extents))
         sized = program.node_count(graph)
@@ -1034,7 +1121,8 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         price = cost.Seconds(_priced((outputs, state), extents, shape_of, precision), schedule)
         kernel_report.record_rewrite(program.reported(graph, sized, saturated, began, price.value,
                                                       nodes=nodes))
-    return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased)
+    return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased,
+                extents.readout_stride)
 
 
 def _shape_of(graph: EGraph, value: Chunk, held: dict | None = None) -> tuple[int, int]:
@@ -1106,20 +1194,22 @@ def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionL
     rows a step each, whose launches the step's latency holds (`GpuTarget.step_seconds`, a loop iteration's,
     measured with its kernels)."""
     c, k, v, d = extents.tokens, extents.keys, extents.values, extents.decay_keys
+    r = c // extents.readout_stride
     product = functools.partial(cost.product_work, precision=precision)
     kept = cost.kept
 
     if terms.args_of(node, Chunk.loop) is not None or terms.args_of(node, Chunk.plain) is not None:
         corrected = terms.args_of(node, Chunk.loop) is not None
         # A token's step: the state decayed, read by its correction (a contraction over keys) and corrected,
-        # written, and read out, each over the state's keys and values; its dependent steps a reduction and
-        # the update that reads it (two launches a token on XLA's path).
+        # written, and read out (every `readout_stride` updates), each over the state's keys and values; its
+        # dependent steps a reduction and the update that reads it (two launches a token on XLA's path).
         # A decay along the values too scales the state's columns, each token's gates its own (`across`).
-        per_token = k * v * (6.0 if corrected else 3.0) + 2.0 * k * v + (k * v if extents.across else 0.0)
+        update_ops = k * v * (6.0 if corrected else 3.0) + (k * v if extents.across else 0.0)
         # Its states a token: the state, and where a token reads apart from its group's writes the state its
         # group entered too (`scan._looped`'s `held`), a group of one token's the current state's.
         states = 2 if extents.apart > 1 else 1
-        return Work(operations=c * per_token, exponentials=c * (d + (v if extents.across else 0)),
+        return Work(operations=c * update_ops + r * 2.0 * k * v,
+                    exponentials=c * (d + (v if extents.across else 0)),
                     span=2.0 * c, kept_bytes=kept(c * states * k * v))
     # A decay's prefix and spans, along the keys (`decay_keys` wide) or the values (`across`, theirs).
     for prefix, decay, width in ((Chunk.prefix, Chunk.decay, d), (Chunk.across_prefix, Chunk.across, v)):
@@ -1130,6 +1220,9 @@ def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionL
             # Its pairs' exponentials of the prefix's differences, fused with the prefix's pass; a decay a
             # value takes alone three a span (`scan._Split`: its factors each normal).
             part = terms.text(args[0])
+            if part.endswith("_readout"):
+                # A static slice of the chunk's own decays (`scan._evaluated`), priced beside them.
+                return Work()
             elements = {"entering": c * width, "to_last": c * width, "whole": width, "between": c * c * width,
                         "entering_before": c * width, "between_before": c * c * width}
             # A span's factors (`scan._Split`'s, read where a price is asked: scan reads this module), a
@@ -1143,9 +1236,10 @@ def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionL
                 return Work(operations=factors, kept_bytes=kept(factors))
             return Work(operations=factors, exponentials=factors)
     if (args := terms.args_of(node, Chunk.gram)) is not None:
+        rows, cols = shape_of(args[0])[0], shape_of(args[1])[0]
         if d == 1:
-            return product(c, k, c) + Work(operations=2.0 * c * c)
-        return Work(operations=3.0 * c * c * k, kernels=1.0, kept_bytes=kept(c * c))
+            return product(rows, k, cols) + Work(operations=2.0 * rows * cols)
+        return Work(operations=3.0 * rows * cols * k, kernels=1.0, kept_bytes=kept(rows * cols))
     if terms.args_of(node, Chunk.spread) is not None:
         # The reads `Q U^T`, then each pair's keys decayed and applied: a scalar decay's a product, a decay a
         # key's elementwise over the pairs' keys.
