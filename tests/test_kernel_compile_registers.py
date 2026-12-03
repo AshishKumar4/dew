@@ -1,5 +1,7 @@
 """The compile gate's reading of ptxas's notes: a kernel whose assembly ptxas notes a performance loss of
 fails it."""
+
+
 import dataclasses
 import functools
 
@@ -26,6 +28,14 @@ def judging():
     kc.judged_builds.cache_clear()
     yield
     kc.judged_builds.cache_clear()
+
+
+def test_a_cpu_compile_environment_on_an_a10_still_checks_the_b200_toolchain(monkeypatch, judging, tmp_path):
+    monkeypatch.setattr(kc, "nvidia_gpus", lambda: ("580.65", (8, 6)))
+    monkeypatch.setattr(kc, "cuda_builds", lambda: ["cuda12"])
+    monkeypatch.setattr(kc, "installed_ptxas", lambda build: tmp_path / build / "bin/ptxas")
+    assert kc.judged_builds("sm100") == ("cuda13",)
+    assert kc.judged_builds("sm90") == ("cuda13", "cuda12")
 
 
 def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_registers_and_spills():
@@ -186,5 +196,3 @@ def _run(name: str, spilled: int = 0, **fields) -> dict:
     record = _assembled_record("k", kc.Assembled(160, spilled, ()))
     kernel = {**record["kernels"][0], "dumped": True, "cap": 168}
     return {**record, "name": name, "kernels": [kernel], **fields}
-
-

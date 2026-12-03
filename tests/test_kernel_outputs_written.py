@@ -37,5 +37,3 @@ def seam(*, epilogue=None):
     return lambda x, branch, scale: norm_swiglu.stream_rms_norm(x, branch, scale, 1e-5, jnp.bfloat16,
                                                                offset=False, after_cast=False,
                                                                portable=portable, epilogue=epilogue)
-
-

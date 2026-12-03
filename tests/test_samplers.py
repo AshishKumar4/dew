@@ -701,8 +701,7 @@ def diffusers_walked(name: str, grid):
 OPEN_CASES = {"kdpm2.plain": 13657, "kdpm2.ancestral": 13657}
 """The cases whose seeds no recording of Diffusers' public setup sizes, by their open ledger row: KDPM2's
 Karras levels read the table's ends alone, which no public input moves level by level, and over a range's
-draws its reference's error is heavy-tailed past check 1's 512 seeds. Each is held on the one draw main
-held it on (`test_open_solver_matches_diffusers_on_one_draw`) until its row closes."""
+draws its reference's error is heavy-tailed past check 1's 512 seeds."""
 
 
 @pytest.mark.parametrize("name", sorted(set(DIFFUSERS_CASES) - set(OPEN_CASES)))
