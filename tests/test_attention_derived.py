@@ -122,28 +122,60 @@ def _scaled_walk(*, undifferentiated: bool):
     return run
 
 
+def _bits(value) -> np.ndarray:
+    """A float array's bits, so signed zeros and NaN payloads compare apart."""
+    held = np.asarray(value)
+    return held.view(np.dtype(f"uint{8 * held.dtype.itemsize}"))
+
+
+def _raw_peaks(program) -> list[bool]:
+    """For each tile maximum (a `reduce_max` over a `[ROWS, TILE]` tile) of `program`, whether it reads a
+    walk's input tile as it is, its products, and only a multiply by a literal reads its result."""
+    made = {out: equation for equation in program.eqns for out in equation.outvars}
+    readers: dict = {}
+    for equation in program.eqns:
+        for atom in equation.invars:
+            readers.setdefault(atom, []).append(equation)
+
+    def sliced(atom) -> bool:
+        # The input itself, or a slice of it (a tile of the walk's products).
+        while (equation := made.get(atom)) is not None:
+            if equation.primitive.name not in ("slice", "dynamic_slice", "squeeze", "reshape"):
+                return False
+            atom = equation.invars[0]
+        return atom in program.invars
+
+    found = []
+    for equation in program.eqns:
+        if (equation.primitive is jax.lax.reduce_max_p
+                and getattr(equation.invars[0].aval, "shape", None) == (ROWS, TILE)):
+            raw = sliced(equation.invars[0])
+            scaled = list(readers.get(equation.outvars[0], []))
+            found.append(raw and bool(scaled) and all(
+                reader.primitive is jax.lax.mul_p and any(isinstance(atom, jax.extend.core.Literal)
+                                                           for atom in reader.invars) for reader in scaled))
+    return found
+
+
 def test_an_undifferentiated_fold_takes_its_tiles_maxima_once_a_row_to_the_same_bits():
     """Attention's forward forms, which nothing differentiates, take a tile's maximum over its raw products
-    and scale it once a row (`rules.UNDIFFERENTIATED`, FA3's arithmetic): no product's scaled copy feeds the
-    maximum, so its multiply is the exponent's alone (M-NA-95b), and every state of the walk is the same bits
-    as the forms without it, masked keys at -inf and a row of no key included."""
+    and scale it once a row (`rules.UNDIFFERENTIATED`, FA3's arithmetic), where without the rule the maximum
+    reads the scaled logits (M-NA-95b: a multiply a logit fed it alone); every state of the walk the same
+    bits as without it, masked keys at -inf, a row of no key, rows of zeros of either sign and a row whose
+    products pass float32's largest at the scale included."""
     logits, value = draw(7)
     seen = MASKS["padded"]() & MASKS["causal"]()
-    products = jnp.where(seen, logits, -jnp.inf).at[3].set(-jnp.inf)
+    products = (jnp.where(seen, logits, -jnp.inf).at[3].set(-jnp.inf).at[4].set(-0.0).at[5].set(0.0)
+                .at[6].set(jnp.float32(3e38)))
     once = jax.jit(_scaled_walk(undifferentiated=True))(products, value)
     each = jax.jit(_scaled_walk(undifferentiated=False))(products, value)
     for step, (ours, theirs) in enumerate(zip(once, each, strict=True)):
         for mine, other in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
-            np.testing.assert_array_equal(np.asarray(mine), np.asarray(other), err_msg=f"step {step}")
-    program = jax.make_jaxpr(_scaled_walk(undifferentiated=True))(products, value).jaxpr
-    tile = (ROWS, TILE)
-    made = {out: equation for equation in program.eqns for out in equation.outvars}
-    maxima = [equation for equation in program.eqns if equation.primitive is jax.lax.reduce_max_p
-              and getattr(equation.invars[0].aval, "shape", None) == tile]
-    assert maxima
-    for equation in maxima:
-        producer = made.get(equation.invars[0])
-        assert producer is None or producer.primitive is not jax.lax.mul_p, producer
+            np.testing.assert_array_equal(_bits(mine), _bits(other), err_msg=f"step {step}")
+    rewritten = _raw_peaks(jax.make_jaxpr(_scaled_walk(undifferentiated=True))(products, value).jaxpr)
+    written = _raw_peaks(jax.make_jaxpr(_scaled_walk(undifferentiated=False))(products, value).jaxpr)
+    assert rewritten and all(rewritten), rewritten
+    assert written and not any(written), written
 
 
 def sliced_walk(mask: str, merged: bool):
