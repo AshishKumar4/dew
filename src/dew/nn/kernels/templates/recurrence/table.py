@@ -186,24 +186,26 @@ class Taking:
 
             return lax.cond(at > self.count, from_stored, from_given) if self.held else from_given()
 
+        inv = 1.0 if self.turning is None else 1.0 / TURN_LOAD_SCALE
+
         def combined(i, by: int = 0):
-            memory = slot(load, i, by)
+            memory = slot(load, i, by) * inv
             if adds is not None:
                 # The second slot a document adds to the one it enters (`Table.adds`), zero for none.
-                memory = memory + slot(adds[n], i, by)
+                extra = slot(adds[n], i, by) * inv
+                if self.turning is not None:
+                    memory, extra = lax.optimization_barrier((memory, extra))
+                memory = memory + extra
             return memory
 
         def taken(i):
             if self.turning is None:
                 memory = combined(i)
                 return memory if entries is None else memory + self.slots.read(entries, n, i)
-            # Sum both table slots and scale by 1 / TURN_LOAD_SCALE before rotating so neither cancelling
-            # slots nor a finite opening sum overflows in the document's last-token frame before its decay.
-            inv = 1.0 / TURN_LOAD_SCALE
+            # Both slot terms were scaled before adding, not after a potentially overflowing sum.
             rows, after, before = self.slots.turn_coefficients(i, self.turning, n)
-            memory = (rows * (combined(i, 0) * inv)
-                      + jnp.where(after != 0, after * (combined(i, 1) * inv), 0.0)
-                      + jnp.where(before != 0, before * (combined(i, -1) * inv), 0.0))
+            memory = (rows * combined(i, 0) + jnp.where(after != 0, after * combined(i, 1), 0.0)
+                      + jnp.where(before != 0, before * combined(i, -1), 0.0))
             return memory if entries is None else memory + self.slots.read(entries, n, i) * inv
         return [lax.cond(load >= 0, functools.partial(taken, i), lambda part=part: part)
                 for i, part in enumerate(state)]

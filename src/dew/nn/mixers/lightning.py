@@ -35,7 +35,7 @@ from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
-from dew.nn.kernels import recurrence
+from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, kept, stated
@@ -200,7 +200,14 @@ class LightningAttention(nn.Module):
                         state=state, query=query[:, 0], key=key[:, 0], value=value[:, 0],
                         log_decay=log_decay[:, 0], active=None if valid is None else valid[:, 0]))
                     return out[:, None], final
-                return chunk(LIGHTNING, Chunk(query, key, value, log_decay=log_decay, state=state,
+                # A full live row takes one slope per head, as FLA's g_gamma. Rows carrying a
+                # valid-token mask retain their token-specific zero decays.
+                from dew.nn.kernels.templates.recurrence.template import measured_lightning_slope
+
+                constant = (valid is None and admitted is None and generation.backend() == 'gpu'
+                            and measured_lightning_slope(generation.gpu_target(), value.shape, value.dtype))
+                decay = -rates if constant else log_decay
+                return chunk(LIGHTNING, Chunk(query, key, value, log_decay=decay, state=state,
                                               starts=None if admitted else tokens.starts,
                                               firsts=None if admitted else tokens.firsts),
                              chunk_size=self.chunk_size, max_segments=tokens.max_segments)

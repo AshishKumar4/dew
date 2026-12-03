@@ -263,11 +263,8 @@ class QwenImageTransformer(nn.Module):
         """Return the prediction for the latents `x` at `time` under `conditioning`.
 
         `train` is part of the objective's standard call; the published
-        transformer has no dropout, so it changes nothing here. Raises
-        `ValueError` for latents that are not NHWC.
+        transformer has no dropout, so it changes nothing here.
         """
-        if x.ndim != 4:
-            raise ValueError(f"Qwen-Image takes NHWC latents, got shape {x.shape}")
         batch, rows, columns, _ = x.shape
         image_tokens = rows * columns
         text = conditioning.context.shape[1]

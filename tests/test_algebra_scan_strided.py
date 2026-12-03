@@ -364,11 +364,11 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
     assert_as_exact(jax.jit(strided_window), jax.jit(window_ref), window_draw,
                     f"strided window stride={stride} origin={origin}", seeds=8)
 
-    def before(t, h, carried):
-        return jnp.where(t == origin, carried[0], h), carried
+    def before(t, h, step, carried):
+        return jnp.where(t == origin, carried[0], h), step, carried
 
-    def after(t, h, carried):
-        return (carried[0], jnp.where(t == through, h, carried[1]))
+    def after(t, h, out, carried):
+        return out, (carried[0], jnp.where(t == through, h, carried[1]))
 
     def forked_draw(seed):
         rng = np.random.default_rng([97152, stride, origin, seed])
@@ -563,7 +563,8 @@ def test_strided_readout_unwalked_query_and_reset_only_clock():
     h0 = jnp.zeros((KEY, VALUE), jnp.float32)
     prep_w = clock_forms.prepare(clock_piece, window=(0, chunk - 1))
     assert clock_forms.mapped(prep_w, clock_forms.init(())).shape == (chunk // stride, VALUE)
-    out_c, _, _ = clock_forms.replay(clock_piece, h0, (lambda t, h, c: (h, c), lambda t, h, c: c, ()))
+    hooks = (lambda t, h, step, c: (h, step, c), lambda t, h, y, c: (y, c), ())
+    out_c, _, _ = clock_forms.replay(clock_piece, h0, hooks)
     assert out_c.shape == (chunk // stride, VALUE)
 
 

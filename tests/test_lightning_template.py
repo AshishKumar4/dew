@@ -30,9 +30,9 @@ LIGHTNING_SEEDS = 32
 (`lightning_fast_forms_are_as_exact_as`)."""
 
 
-def drawn(seed: int) -> Chunk:
+def drawn(seed: int, **shape) -> Chunk:
     """A seed's lightning operands: the queries, keys and values bf16, as MiniMax's layer calls the rule."""
-    (operands,) = hooked_draw(HOOKS, packed=False, seed=seed)
+    (operands,) = hooked_draw(HOOKS, packed=False, seed=seed, **shape)
     narrow = {name: getattr(operands, name).astype(jnp.bfloat16) for name in ('query', 'key', 'value')}
     return dataclasses.replace(operands, **narrow)
 
@@ -163,6 +163,28 @@ def _held_gradients(rule):
     return ran
 
 
+def test_a_head_constant_lightning_decay_matches_the_broadcast_gradient():
+    """For a dyadic decay the two prefixes agree through the ragged tail; dSlope is the sum of
+    the live token-rate gradients."""
+    def draw(seed):
+        given = drawn(seed, length=67, value_width=64)
+        slopes = -jnp.exp2(-jnp.arange(1, 1 + given.value.shape[2], dtype=jnp.float32))
+        return given, slopes
+
+    def read(operands, heads, *, dense, truth=False):
+        rate = jnp.broadcast_to(heads, operands.value.shape[:3]) if dense else heads
+        given = dataclasses.replace(operands, log_decay=rate)
+        out, final = (token_by_token(HOOKS, given) if truth else
+                      chunk_on('mosaic_gpu', HOOKS, given, chunk_size=64))
+        return out.sum(dtype=rate.dtype) + final.sum()
+
+    def grad(*, dense, truth=False):
+        return jax.jit(jax.value_and_grad(functools.partial(read, dense=dense, truth=truth), argnums=1))
+
+    assert_as_exact(grad(dense=False), grad(dense=True), draw, 'compact Lightning slope and its derivative',
+                    seeds=8, truth_fn=grad(dense=True, truth=True))
+
+
 def _live_gradients(rule):
     """`(out, final, dq, dk, dv, [dbeta], dh0)` of `rule` differentiated in `log_decay` too."""
     def ran(given, cotangent):
@@ -205,7 +227,10 @@ def test_lightning_attentions_gradients_with_its_decay_held_are_those_it_differe
     operands = (given.query, given.key, given.value)
     held_outs = _launch_outputs(functools.partial(pulled, held), *operands)
     live_outs = _launch_outputs(functools.partial(pulled, with_decay), *operands, given.log_decay)
-    assert held_outs["recurrence_scores_back"] == [1] and live_outs["recurrence_scores_back"] == [2]
+    # No write gate exists: the local product returns dv alone, not another slab's gate partial.
+    assert held_outs['recurrence_local_back'] == live_outs['recurrence_local_back'] == [1]
+    # This reference draw groups two value heads; their score contributions must be summed.
+    assert held_outs['recurrence_scores_back'] == [1] and live_outs['recurrence_scores_back'] == [2]
     assert held_outs["recurrence_query_key"] == [2] and live_outs["recurrence_query_key"] == [5]
 
     def draw_seed(seed):
@@ -214,6 +239,32 @@ def test_lightning_attentions_gradients_with_its_decay_held_are_those_it_differe
 
     assert_as_exact(jax.jit(_held_gradients(run)), jax.jit(_live_gradients(run)), draw_seed,
                     "lightning attention with decay held", seeds=8,
+                    truth_fn=jax.jit(_held_gradients(functools.partial(token_by_token, HOOKS))))
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_the_lightning_head_consumes_its_own_score_gradient_on_chip():
+    """One query/key head per value head, as in MiniMax: dScore feeds only that head's dQ/dK."""
+    from test_recurrence_chunk import cotangents
+
+    def draw(seed):
+        given = drawn(seed)
+        groups = given.value.shape[2] // given.key.shape[2]
+        given = dataclasses.replace(given, query=jnp.repeat(given.query, groups, axis=2),
+                                    key=jnp.repeat(given.key, groups, axis=2))
+        return given, cotangents(given, seed)
+
+    def fused(*args):
+        from dew.nn.kernels import tuning
+        from dew.nn.kernels.templates.recurrence import mainloop, template
+
+        with tuning.pinned({template.Mosaic: mainloop.Tiles(16, 1, chunk=64, local_scores=True)}):
+            return chunk_on('mosaic_gpu', HOOKS, *args, chunk_size=64)
+
+    ours = _held_gradients(fast(fused))
+    reference = _live_gradients(fast(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64)))
+    assert 'recurrence_scores_back' not in _launch_outputs(ours, *draw(0))
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, 'Lightning fused score adjoint', seeds=8,
                     truth_fn=jax.jit(_held_gradients(functools.partial(token_by_token, HOOKS))))
 
 

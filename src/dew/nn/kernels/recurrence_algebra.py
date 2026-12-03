@@ -111,6 +111,20 @@ LOG2_E = math.log2(math.e)
 
 
 @program
+def constant_prefix(slope, count):
+    """A token-independent scalar log slope in base 2, at each chunk's exact live token count.
+    Split both constant products at FP32 precision as in `prefix`; no sequence reduce-window or
+    token-sized log-decay operand.
+    """
+    scale = np.float32(LOG2_E)
+    hi, lo = two_product(slope, jnp.full_like(slope, scale), bit_split=True)
+    lo = lo + slope * np.float32(LOG2_E - float(scale))
+    ticks = count[..., None]
+    prefix, error = two_product(hi, ticks, bit_split=True)
+    return prefix, error + lo * ticks
+
+
+@program
 def prefix(g):
     """The decay's prefix within each chunk, compensated, in base 2: `g` `[..., C, H]` (natural log) to `(hi,
     lo)`, each token's `g log2(e)` an exact pair (its product with log2(e)'s fp32 rounding error-free,
@@ -1669,13 +1683,13 @@ def values_gradient(lower, values: TileLoad, blocks: int, u_grads: TileLoad, bet
 def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, beta, gate, low, dtype,
                   issue: Issue, *, emit: Callable[[str, int, jax.Array], None],
                   reads: TileLoad | None = None,
-                  decayed: bool = True) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+                  decayed: bool = True) -> tuple[jax.Array, jax.Array | None]:
     """The WY representation's backward under a decay a head, its keys' part, given the system's gradient
     `d_l` (`system_gradient`'s, a tile its products read as they are, in `dtype`): each key block's gradient,
     through `w` (`X^T dw` scaled, 'inverse_t') and through the system (`dL k` and `dL^T (k beta)`,
     'keys_dl', 'keys_dlt'), to `emit('keys', c, dk)` as it is final. Returns beta's gradient through `w` and
-    the system, the decay's range terms through `w` (`summed_ranges`' `after`) and its pair terms
-    `dL (k k^T) beta` (`summed_pairs`'), fp32. Under an erase along reads of their own (`reads(c)`, a key
+    the system and the decay's range terms through `w` (`summed_ranges`' `after`), fp32. The independent
+    pair terms are `key_decay_pairs`'. Under an erase along reads of their own (`reads(c)`, a key
     block of them: `recurrence.Hooks.erase` 'read', the system `beta b k^T` and `w = X (b beta exp2 g)`),
     the system's rows and `w` are the reads': their gradient through `w` and `dL k` to `emit('reads', c,
     db)`, the keys' through the system's columns `dL^T (b beta)` to `emit('keys', c, dk)`, beta's and the
@@ -1702,15 +1716,12 @@ def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, b
         else:
             emit("reads", c, combined * beta[:, None])
             emit("keys", c, columned)
-    if not decayed:
-        return _summed(d_betas), None, None
-    # The system's own pairs once every block's gradient is out: a tile not live beside theirs.
-    products = None
-    for c in range(columns):
-        products = _added(products, issue("keys_dl", rows(c), keys(c).T))
-    assert products is not None and d_gate is not None, "a chunk's keys take at least a block"
-    pairs = narrow.astype(jnp.float32) * (products * beta[:, None])
-    return _summed(d_betas), d_gate, pairs
+    return _summed(d_betas), d_gate
+
+
+def key_decay_pairs(d_l, keys, rows, beta, issue: Issue):
+    """This key block's part of the system decay gradient, independent of its key and gate adjoints."""
+    return d_l.value().astype(jnp.float32) * (issue('keys_dl', rows, keys.T) * beta[:, None])
 
 
 def _added(total, term):

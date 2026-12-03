@@ -249,10 +249,6 @@ def epilogue_run(block: int, fused: bool, form: dict | None = None,
         if fused:
             out, _ = template.mosaic_rule(q, k, v, g, beta, tiles=tiles, scale=0.125, normed=norm, gate=z,
                                           weight=weight)
-            if norm.heads > 1:
-                # Each head's totals the launch emitted, the group's norm finished after it.
-                out, totals = out
-                return norms.grouped_finished(norm, out, totals, z, weight, jnp.bfloat16, jnp.float32)
             return out
         out, _ = template.mosaic_rule(q, k, v, g, beta, tiles=tiles, scale=0.125)
         return norms.output_normed(norm, out, z, weight, jnp.bfloat16, jnp.float32)
@@ -274,7 +270,7 @@ def test_the_output_launchs_norm_is_on_par_with_the_norm_after_it(block, form):
     and at two: on par from float64 with the same launches' norm after them (check 1, the float64
     composition the truth), the launch taking the epilogue itself, no route deciding it (train 1461's
     review), each norm form (`LAUNCH_FORMS`) the launch's row hook (train 1473's); a group over both heads
-    the launch's emitted totals, the norm finished after it (`norms.grouped_finished`)."""
+    the launch's emitted totals, the group's norm finished from them (`norms.grouped_finished`)."""
     fused, apart = (jax.jit(epilogue_run(block, kept, form)) for kept in (True, False))
     assert_as_exact(fused, apart, epilogue_draw, f'the output launch norm at {block} {form}', seeds=8,
                     truth_fn=epilogue_truth(form))

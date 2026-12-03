@@ -264,6 +264,42 @@ def _split(x, trailing: int, *, blocks: int, half: int):
     return jnp.reshape(x, (*lead, blocks, 2, half, *x.shape[x.ndim - trailing:]))
 
 
+
+def _crossing_tiles(d_out, value, ids, teams, log, beta, *, group, scale):
+    """The strict lower triangle of group pairs: one batched score product of G(G-1)/2
+    rectangles, never the full C*C. Prefix/decay and group/document masks follow the same
+    packed ordering. Every later/earlier group pairing is computed exactly once.
+    """
+    count = value.shape[-2] // group
+    dst, src = np.tril_indices(count, -1)
+
+    def grouped(x, trailing):
+        return x.reshape(*x.shape[:x.ndim - 1 - trailing], count, group, *x.shape[x.ndim - trailing:])
+
+    def side(x, ix, trailing):
+        return jnp.take(grouped(x, trailing), ix, axis=-2 - trailing)
+
+    left, right = side(d_out, dst, 1), side(value, src, 1)
+    scores = jnp.einsum('...piv,...pjv->...pij', left, right)
+    kept = ((side(teams, dst, 0)[..., :, None] > side(teams, src, 0)[..., None, :])
+            & (side(ids, dst, 0)[..., :, None] == side(ids, src, 0)[..., None, :]))
+    lag = compensated_difference(tuple(side(g, dst, 0)[..., :, None] for g in log),
+                                 tuple(side(g, src, 0)[..., None, :] for g in log))
+    weight = jnp.where(kept, scale * side(beta, src, 0)[..., None, :], 0.)
+    return jnp.where(kept, scores, 0.) * jnp.exp(jnp.where(kept, lag, -jnp.inf)) * weight
+
+
+def _midpoint_pairs(tiles, blocks, half, group):
+    """View the packed lower triangle in each block's later-half × earlier-half order."""
+    groups = half // group
+    start = 2 * groups * np.arange(blocks)[:, None]
+    left = start + np.arange(groups)
+    right = left + groups
+    indices = (right * (right - 1) // 2)[:, :, None] + left[:, None, :]
+    rows = jnp.take(tiles, indices, axis=-3).swapaxes(-3, -2)
+    return rows.reshape(*tiles.shape[:-3], blocks, half, half)
+
+
 def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: float, group: int) -> jax.Array:
     """The crossing sums of a chunk's own pairs `[..., C, A]`: each token `t`'s `sum_{u < t <= s} dA_su (J
     q_s) . k_u`, `dA_su = scale beta_u exp(G_s - G_u) (do_s . v_u)` over pairs of one document (`ids`) and of
@@ -284,35 +320,26 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
     if length <= group:
         return total
     doc, team = (jnp.broadcast_to(t, beta.shape) for t in (ids, teams))
-    # One pair-score pass per chunk (row 7672): mask cross-document and same/earlier-group pairs before any
-    # product so inf * 0 never appears across documents or groups (row 8566).
-    kept = (team[..., :, None] > team[..., None, :]) & (doc[..., :, None] == doc[..., None, :])
-    lag = compensated_difference(tuple(part[..., :, None] for part in log),
-                                 tuple(part[..., None, :] for part in log))
-    scores = jnp.where(kept, jnp.einsum('...iv,...jv->...ij', d_out, value), 0.0)
-    weights = jnp.where(kept, scale * beta[..., None, :], 0.0)
-    da = scores * jnp.exp(jnp.where(kept, lag, -jnp.inf)) * weights
-    sq, inv_q_all = _rotated_scale(query)
-    sk, inv_k_all = _rotated_scale(key)
-    q_scaled, k_scaled = query * sq, key * sk
+    da = _crossing_tiles(d_out, value, doc, team, log, beta, group=group, scale=scale)
     limit = np.float32(2.0 ** 125)
     size = length
     while size > group:
         half = size // 2
         blocks = length // size
         split = functools.partial(_split, blocks=blocks, half=half)
-        q_s, k_s, iq, ik = (split(x, 1) for x in (q_scaled, k_scaled, inv_q_all, inv_k_all))
+        q, k = (split(x, 1) for x in (query, key))
         p = tuple(split(part, 1) for part in phi)
         # Slice only each block's own (right-half, left-half) submatrix so the block axis stays outside
         # every contraction and an overflowing tangent in one block never leaks into another.
-        rl = jnp.reshape(da, (*da.shape[:-2], blocks, 2, half, blocks, 2, half))[..., :, 1, :, :, 0, :]
-        pairs = jnp.moveaxis(jnp.diagonal(rl, axis1=-4, axis2=-2), -1, -3)
+        pairs = _midpoint_pairs(da, blocks, half, group)
         neg_mid = tuple(-part[..., 0, -1:, :] for part in p)
         p_later = compensated_add(tuple(part[..., 1, :, :] for part in p), neg_mid)
         p_earlier = compensated_add(tuple(part[..., 0, :, :] for part in p), neg_mid)
-        q_later = scan.rotated(q_s[..., 1, :, :], *scan.rotation(*p_later)).astype(query.dtype)
-        k_earlier = scan.rotated(k_s[..., 0, :, :], *scan.rotation(*p_earlier)).astype(key.dtype)
-        inv_q, inv_k = iq[..., 1, :, :], ik[..., 0, :, :]
+        q_raw, k_raw = q[..., 1, :, :], k[..., 0, :, :]
+        sq, inv_q = _rotated_scale(q_raw)
+        sk, inv_k = _rotated_scale(k_raw)
+        q_later = scan.rotated(q_raw * sq, *scan.rotation(*p_later)).astype(query.dtype)
+        k_earlier = scan.rotated(k_raw * sk, *scan.rotation(*p_earlier)).astype(key.dtype)
         small_p = jax.lax.stop_gradient(jnp.abs(pairs) <= limit)
         p_big = jnp.where(small_p, 0.0, pairs)
         p_small_k = jnp.where(small_p, pairs * jnp.swapaxes(inv_k, -1, -2), 0.0)
@@ -330,6 +357,7 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
         total = total + jnp.reshape(level, (*level.shape[:-4], length, level.shape[-1]))
         size = half
     return total
+
 
 def turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, starts, *, scale: float,
                   group: int, pairs: int, documents=None, held: int = 0, entry=None) -> jax.Array:
@@ -623,12 +651,15 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     return (q, k, phi, v, do, log, b, ids, teams, sides, memories, leaving, passes, chunk_rot), unlaid
 
 
-def _slot_pair(table, t_scale, at):
-    """The scaled memory `(matrix, scale)` at table slot `at` (`_entering`), slot zero zero with unit
-    scale."""
-    rows = jnp.arange(table.shape[0])
-    slot = at[:, 0]
-    return table[rows, slot], t_scale[rows, slot]
+def _slot_pair(table, scales, slots):
+    """Each row's memory and power of two from its own slot, with the row a batch dimension."""
+    return gather_positions(table, slots)[:, 0], gather_positions(scales, slots)[:, 0]
+
+
+def _store_slot(table, slots, value):
+    """Write one slot per batch row; the row index is never a scattered coordinate."""
+    return jax.vmap(lambda row, slot, x: jax.lax.dynamic_update_index_in_dim(row, x, slot, axis=0))(
+        table, slots[:, 0], value)
 
 
 def _entering(carry, chunk, *, has_adds: bool):
@@ -643,33 +674,27 @@ def _entering(carry, chunk, *, has_adds: bool):
         added = None
     loaded, load_scale = _slot_pair(table, t_scale, into)
     one = jnp.asarray(1.0, table.dtype)
-    if added is None:
-        taken = loaded + entry * (one / load_scale)
-        taken_scale = load_scale
-    else:
-        extra, add_scale = _slot_pair(table, t_scale, added)
-        taken_scale = jnp.maximum(load_scale, add_scale)
-        first_term = loaded * (load_scale / taken_scale)
-        second_term = extra * (add_scale / taken_scale)
-        entry_term = entry * (one / taken_scale)
-        limit = np.float32(2.0 ** 125)
-        peak = jax.lax.stop_gradient(jnp.maximum(
-            jnp.maximum(jnp.max(jnp.abs(first_term), axis=(-2, -1), keepdims=True),
-                        jnp.max(jnp.abs(second_term), axis=(-2, -1), keepdims=True)),
-            jnp.max(jnp.abs(entry_term), axis=(-2, -1), keepdims=True)))
-        grow = (added > 0)[..., None, None] & (peak > limit)
-        factor = jnp.where(grow, jnp.asarray(4.0, table.dtype), one)
-        inv_factor = one / factor
-        taken = first_term * inv_factor + second_term * inv_factor + entry_term * inv_factor
-        taken_scale = taken_scale * factor
+    extra, add_scale = (None, load_scale) if added is None else _slot_pair(table, t_scale, added)
+    taken_scale = jnp.maximum(load_scale, add_scale)
+    first = loaded * (load_scale / taken_scale)
+    second = None if extra is None else extra * (add_scale / taken_scale)
+    written = entry * (one / taken_scale)
+    peak = jnp.maximum(jnp.max(jnp.abs(first), axis=(-2, -1), keepdims=True),
+                       jnp.max(jnp.abs(written), axis=(-2, -1), keepdims=True))
+    if second is not None:
+        peak = jnp.maximum(peak, jnp.max(jnp.abs(second), axis=(-2, -1), keepdims=True))
+    grow = jax.lax.stop_gradient(peak) > np.float32(2. ** 125)
+    factor = jnp.where(grow, jnp.asarray(4., table.dtype), one)
+    first, written = first / factor, written / factor
+    taken = first + written if second is None else first + second / factor + written
+    taken_scale = taken_scale * factor
     memory = jnp.where(begins[..., None, None], taken, memory)
     m_scale = jnp.where(begins[..., None, None], taken_scale, m_scale)
     leaving, next_scale = _transfer((memory, m_scale), kept, wrote, cos_c, -sin_c)
-    rows = jnp.arange(table.shape[0])
-    out_slot = out[:, 0]
+    old, old_scale = _slot_pair(table, t_scale, out)
     stores = (ends & (out > 0))[..., None, None]
-    table = table.at[rows, out_slot].set(jnp.where(stores, leaving, table[rows, out_slot]))
-    t_scale = t_scale.at[rows, out_slot].set(jnp.where(stores, next_scale, t_scale[rows, out_slot]))
+    table = _store_slot(table, out, jnp.where(stores, leaving, old))
+    t_scale = _store_slot(t_scale, out, jnp.where(stores, next_scale, old_scale))
     return (leaving, next_scale, table, t_scale), (memory, m_scale)
 
 
@@ -677,9 +702,8 @@ def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale):
     """Accumulate `entering` (scaled by `next_scale`) into stored slot `at` (1-based) where
     `begins & (at > 0)`, doubling that slot's power-of-two scale whenever either term exceeds 2^125."""
     active = (begins & (at > 0))[..., None, None]
-    rows = jnp.arange(d_table.shape[0])
-    slot = jnp.maximum(at[:, 0] - 1, 0)
-    cur, cur_scale = d_table[rows, slot], dt_scale[rows, slot]
+    slot = jnp.maximum(at - 1, 0)
+    cur, cur_scale = _slot_pair(d_table, dt_scale, slot)
     merged = jnp.where(active, jnp.maximum(cur_scale, next_scale), cur_scale)
     lhs = cur * (cur_scale / merged)
     rhs = jnp.where(active, entering * (next_scale / merged), 0.0)
@@ -690,8 +714,8 @@ def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale):
         jnp.max(jnp.abs(rhs), axis=(-2, -1), keepdims=True)))
     factor = jnp.where(active & (peak > limit), jnp.asarray(2.0, d_table.dtype), one)
     inv_factor = one / factor
-    return (d_table.at[rows, slot].set(lhs * inv_factor + rhs * inv_factor),
-            dt_scale.at[rows, slot].set(merged * factor))
+    return (_store_slot(d_table, slot, lhs * inv_factor + rhs * inv_factor),
+            _store_slot(dt_scale, slot, merged * factor))
 
 
 def _leaving(carry, chunk, *, held: int, has_adds: bool, d_final):
@@ -706,11 +730,10 @@ def _leaving(carry, chunk, *, held: int, has_adds: bool, d_final):
         added = None
     one = jnp.asarray(1.0, d_table.dtype)
     if held:
-        rows = jnp.arange(d_table.shape[0])
-        out_slot = jnp.maximum(out[:, 0] - 1, 0)
+        from_slot, from_scale = _slot_pair(d_table, dt_scale, jnp.maximum(out - 1, 0))
         stores = (out > 0)[..., None, None]
-        from_scale = jnp.where(stores, dt_scale[rows, out_slot], one)
-        from_slot = jnp.where(stores, d_table[rows, out_slot], 0.0)
+        from_scale = jnp.where(stores, from_scale, one)
+        from_slot = jnp.where(stores, from_slot, 0.0)
     else:
         from_scale = jnp.ones_like(c_scale)
         from_slot = jnp.zeros_like(cotangent)

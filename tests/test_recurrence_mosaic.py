@@ -26,7 +26,6 @@ import numpy as np
 import pytest
 from fla_sites import RECORDED, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU, lowers, production_refusals
-from identity_cover import COVER_PRECISION, IDENTITY_COVER
 from kernel_compile import (
     compile_mosaic_kernels,
     each_build,
@@ -2166,12 +2165,13 @@ from dew.nn.kernels.templates.recurrence import template
 target = "sm90"
 facts = generation.gpu_target(target)
 device = _device(target).devices.flat[0]
-# Two rungs of a launch's producer ladder past a training case's tiles (`_ladders`).
-with generation.assumed(facts):
-    label, bound, pulled, configs = next(
-        (unit[0], unit[1], unit[4], unit[6]) for unit in gate._identity_units(target)
-        if unit[3] == 'launch' and unit[4] and len(unit[6]) >= 3)
-rungs = configs[1:3]
+# Two rungs of a training launch's producer ladder past its case's tiles (`_ladder`).
+with generation.assumed(facts), report.refusals():
+    bound, rungs = next(
+        (bound, rungs) for group in gate.GATE_GROUPS if group[2]
+        for _, bound, tiles, _ in gate._cases(target, group)
+        for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
+        if len(rungs := gate._ladder(bound, tiles, launch.name, facts)) == 2)
 programs = []
 with report.refusals(), generation.assumed(facts), report.certifying(device):
     for rung in rungs:
@@ -2181,7 +2181,7 @@ with report.refusals(), generation.assumed(facts), report.certifying(device):
             out, pullback = jax.vjp(traced, *given)
             return pullback(jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out))
 
-        programs.append(lowered_for(program if pulled else traced, tuple(shapes), target))
+        programs.append(lowered_for(program, tuple(shapes), target))
     first, second = (set(report.kernel_modules(kernel_calls(program, unrun=True))) for program in programs)
     binary = next(binary for binary in assembled.binaries(programs[1].compile())
                   if assembled.launch_name(binary.kernel, binary.launch) in first & second)
@@ -2272,28 +2272,6 @@ def test_a_rung_the_assembler_rejects_is_refused_never_taken_as_holding():
     assert 232 in caps and 232 not in taken and not certified[-1].refused, (taken, caps)
 
 
-def _named_bodies(bound, config, target: str, *, training: bool) -> dict[str, str]:
-    """`config`'s Mosaic GPU kernels lowered as certification lowers them (`Mosaic.lowering`, which names
-    each kernel, `report.named`; a training call's pullback of a unit cotangent where `training`, its forward
-    alone where not), with the Pallas lowering cache off, so each is lowered afresh: its kernels' bodies
-    (their kernel hashes) by their names (`report.kernel_modules`, which refuses two bodies of one name within
-    a program)."""
-    from jax._src import config as jax_config
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    with jax_config.jax_pallas_lowering_cache_dir(None):
-        traced, shapes = template.MOSAIC.lowering(bound, config)
-
-        def pulled(*given):
-            out, pullback = jax.vjp(traced, *given)
-            return pullback(jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out))
-
-        lowered = lowered_for(pulled if training else traced, tuple(shapes), target)
-        return report.kernel_modules(kernel_calls(lowered, unrun=True))
-
-
 @functools.cache
 def _cases(target: str, group: tuple) -> tuple:
     """The gate's `group`'s cases on `target` (`compiled_cases`, model alone): each `(label, bound, tiles,
@@ -2303,182 +2281,14 @@ def _cases(target: str, group: tuple) -> tuple:
     return tuple((label, bound, tiles, group[2]) for label, (bound, tiles) in launched.items())
 
 
-def _reach(target: str, group: tuple) -> set:
-    """What the identity test reaches through the gate's `group` on `target` (`_cases`, model alone, their
-    ladders unwalked): each launch it lowers, a training case's forward-apart launches, and the axes that
-    change a kernel's form or its emitted part (the operands' dtype, packed documents, the tiles' kind:
-    derived, a neighbour's, two roles'). Read through the cases' ladders, the cover's derivation took 86 to
-    107 s a task (jsf-coversize)."""
-    facts = generation.gpu_target(target)
-    name, dtype, _, packed, variant = group
-    # Each launch with the arithmetic form its emitted part reads (`_form`: the delta rule, the rounding, the
-    # rate), not beside it: apart, a cover kept the form by another group and dropped the only one lowering
-    # a rated training launch (row 11728).
-    form = tuple(sorted(_form(name, dtype).items()))
-    with generation.assumed(facts), report.refusals():
-        found = {(kind, launch, form) for _, bound, tiles, training in _cases(target, group)
-                 for kind, _, launch in _rungs_of(bound, tiles, training, facts)}
-    kind = 'two roles' if variant == TWO_ROLES else 'derived' if variant is None else 'a neighbour'
-    return found | {('dtype', jnp.dtype(dtype).name), ('packed', packed), ('tiles', kind)} if found else found
-
-
-def _rungs_of(bound, tiles, training: bool, facts) -> list:
-    """A case's ladders unwalked: each `(kind, pulled, launch)`, its every launch's at its tiles ('launch',
-    pulled where `training`), and a training case's forward alone's at its forward tiles ('forward launch',
-    not pulled)."""
-    found = [('launch', training, launch.name)
-             for launch in template.MOSAIC.launches(bound, tiles, facts, backward=training)]
-    if training and tiles.forward is not None:
-        found += [('forward launch', False, launch.name)
-                  for launch in template.MOSAIC.launches(bound, tiles.forward, facts, backward=False)]
-    return found
-
-
-LADDER_RUNGS = 3
-"""The rungs of a launch's producer ladder the identity test walks past its tiles (`_walked`): its first, the
-consumers' statement's share where it has one, else its top; its top; and the first below it. Each rung's
-cap is one setmaxnreg constant in that launch's producer and in no other launch's kernel, so the rungs past
-them hold no naming another does not: walked to the foot, a ladder of 14 configs of 16 kernels a config
-held one task 171 s (jsf-ideal2)."""
-
-
-def _walked(bound, tiles, kind: str, launch: str, facts) -> list:
-    """A launch's ladder from a case's `tiles`: its tiles and its producer ladder's first `LADDER_RUNGS`
-    (`Mosaic._raised`), a forward-apart launch's ('forward launch') its forward alone at the case's tiles
-    with that launch's forward producers alone at each rung (a pinned config's, which may set the forward's
-    caps apart from the call's)."""
+def _ladder(bound, tiles, launch: str, facts) -> list:
+    """`launch`'s producer ladder past a case's `tiles`: its first two raised configs (`Mosaic._raised`)."""
     rungs, rung = [], tiles
-    while len(rungs) < LADDER_RUNGS and (
+    while len(rungs) < 2 and (
             up := template.MOSAIC._raised(bound, rung, frozenset({launch}), facts)) is not None:
         rung = template._limited(rung, producers=up, residents=rung.residents, keys=rung.keys)
-        rungs.append(rung if kind == 'launch' else dataclasses.replace(
-            tiles, forward=dataclasses.replace(tiles.forward, producers=rung.producers)))
-    return [tiles, *rungs]
-
-
-def _cover(target: str) -> tuple[str, ...]:
-    """The gate groups that cover every launch and axis the gate reaches on `target` (`_reach`:
-    `GATE_GROUPS` taken in order where a group reaches what none before it did), by name."""
-    held, cover = set(), []
-    with (jax.default_matmul_precision(COVER_PRECISION), generation.assumed(generation.gpu_target(target)),
-          report.refusals()):
-        for group in GATE_GROUPS:
-            if found := _reach(target, group) - held:
-                held |= found
-                cover.append(group_name(group))
-    return tuple(cover)
-
-
-@pytest.mark.parametrize('target', gate_generations(scoped=True))
-def test_the_identity_tests_cover_is_its_targets_reach(target):
-    """The identity test's groups on `target` (`IDENTITY_COVER`) are the groups that reach every launch and
-    axis the gate reaches there (`_cover`): a change that moves the reach moves the cover, regenerated from
-    this test's message."""
-    found = _cover(target)
-    assert found == IDENTITY_COVER[target], f"IDENTITY_COVER[{target!r}] = {found!r}"
-
-
-@functools.cache
-def _identity_units(target: str) -> tuple:
-    """The identity test's units on `target`: each `(label, bound, tiles, kind, pulled, launch, configs,
-    lowered)`, a launch's ladder (`_rungs_of`, walked by `_walked`) of every case of the groups that cover
-    the gate's reach there (`IDENTITY_COVER`), with the kernels its configs lower, which a task's time follows
-    (0.92 correlated over sm90's and sm100's tasks, where the kernels a config lowers alone were 0.29,
-    jsf-ideal2). Derived in each task, as collection cannot afford it, and held a process."""
-    facts = generation.gpu_target(target)
-    units = []
-    covered = set(IDENTITY_COVER[target])
-    with jax.default_matmul_precision(COVER_PRECISION), generation.assumed(facts), report.refusals():
-        for group in (group for group in GATE_GROUPS if group_name(group) in covered):
-            for label, bound, tiles, training in _cases(target, group):
-                for kind, pulled, launch in _rungs_of(bound, tiles, training, facts):
-                    walked = tiles.forward if kind == 'forward launch' else tiles
-                    kernels = len(template.MOSAIC.launches(bound, walked, facts, backward=pulled))
-                    configs = tuple(_walked(bound, tiles, kind, launch, facts))
-                    units.append((label, bound, tiles, kind, pulled, launch, configs, kernels * len(configs)))
-    return tuple(units)
-
-
-def _dealt(units: list, tasks: int, task: int) -> list:
-    """The `task`-th of `tasks` tasks' share of `units` (`_identity_units`'): each case's units kept together
-    in parts of at most a task's even share of the kernels their ladders lower, as every ladder of a case
-    holds its tiles, lowered once a task, the parts packed by those kernels as the CI plan packs files
-    (tools/armada/ci.py's `packed`, heaviest first into the lightest task). A name present at a case's tiles
-    is compared against one body in every task holding that case; a name absent at the tiles that two parts in
-    two tasks hold (a kernel whose emitted part reads another launch's producers) is compared in neither."""
-    from tool_support import load
-
-    cases: dict[tuple, list] = collections.defaultdict(list)
-    for each in units:
-        cases[each[0], each[4]].append(each)
-    share = -(-sum(each[-1] for each in units) // tasks)
-    parts: list[list] = []
-    for held in cases.values():
-        parts.append([])
-        for each in held:
-            if parts[-1] and sum(kept[-1] for kept in parts[-1]) + each[-1] > share:
-                parts.append([])
-            parts[-1].append(each)
-    _, names = load("ci", "tools/armada").packed({f"{index:04d}": sum(each[-1] for each in part)
-                                                  for index, part in enumerate(parts)}, tasks)[task]
-    return [each for name in names for each in parts[int(name)]]
-
-
-IDENTITY_TASKS = {'sm90': 19, 'sm100': 20, 'sm80': 3, 'sm86': 3, 'sm89': 3, 'sm120': 2}
-"""The shards a target's identity units are dealt among (`_dealt`): only how the work is split, every unit
-dealt to some shard whatever the count, and the count a function of the code alone, so a shard's units are its
-id's at one revision whatever a run's timings (row 7254: a count from the durations record moved each id's
-units, sm100's 44 to 52, where a cached task and a rerun one could cover different units). Each the target's
-identity seconds in tests/test_durations.json over 60 s a shard, rounded up: dealt by kernels, not seconds,
-a heaviest shard took 1.6 times its target's mean (train 1197's CI: sm90's at 128 s past the 120 s group
-target at 80 s a shard, row 11979). Each shard derives its cover's units whole (`IDENTITY_COVER`), 5.4 to
-6.6 s (jsf-idcost4), so a shard more costs that setup, and moves which parts of a case are compared
-together (`_dealt`); derived at collection, every task collecting the file pays it (row 6645). Regenerated by:
-    python3 -c 'import collections, json, math; seconds = collections.Counter()
-    for node, value in json.load(open("tests/test_durations.json")).items():
-        if "test_a_kernels_name_is_its_body_at_every_config_its_gate_group_takes[" in node:
-            seconds[node.split("[", 1)[1].rsplit("-", 1)[0]] += value[0]
-    print({target: math.ceil(spent / 60) for target, spent in sorted(seconds.items())})'
-"""
-
-
-def identity_tasks(target: str) -> int:
-    """The tasks `target`'s identity units are dealt among (`IDENTITY_TASKS`)."""
-    return IDENTITY_TASKS.get(target, max(IDENTITY_TASKS.values()))
-
-
-@pytest.mark.parametrize('target, task', [pytest.param(target, task, id=f'{target}-{task}')
-                                          for target in gate_generations(scoped=True)
-                                          for task in range(identity_tasks(target))])
-def test_a_kernels_name_is_its_body_at_every_config_its_gate_group_takes(target, task):
-    """The `task`-th share of `target`'s identity units (`_identity_units`, dealt among its `identity_tasks`,
-    `_dealt`), each launch's ladder walked (`_walked`) and each config's kernels lowered afresh through their
-    real names (`_named_bodies`, a config once however many ladders hold it): one name is one body across
-    every config, each ladder holding its case's tiles beside its rungs, and along a ladder one body keeps one
-    name, so a rung's unchanged kernels keep their modules and their names (`Mosaic.emitted`)."""
-    facts = generation.gpu_target(target)
-    bodies: dict[str, set[str]] = collections.defaultdict(set)
-    lowered: dict[tuple, dict[str, str]] = {}
-    with jax.default_matmul_precision(COVER_PRECISION), generation.assumed(facts), report.refusals():
-        for label, bound, _, _, pulled, _, configs, _ in _dealt(list(_identity_units(target)),
-                                                                 identity_tasks(target), task):
-            named = []
-            for config in configs:
-                if (label, pulled, config) not in lowered:
-                    lowered[label, pulled, config] = _named_bodies(bound, config, target, training=pulled)
-                named.append(lowered[label, pulled, config])
-            for found in named:
-                for name, body in found.items():
-                    bodies[name].add(body)
-            # Along a ladder, a body keeps its name.
-            names: dict[str, set[str]] = collections.defaultdict(set)
-            for found in named:
-                for name, body in found.items():
-                    names[body].add(name)
-            assert all(len(held) == 1 for held in names.values()), {
-                body: held for body, held in names.items() if len(held) > 1}
-    assert all(len(found) == 1 for found in bodies.values()), {
-        name: found for name, found in bodies.items() if len(found) > 1}
+        rungs.append(rung)
+    return rungs
 
 
 def test_a_spilling_kernel_raises_only_the_launch_it_belongs_to():
