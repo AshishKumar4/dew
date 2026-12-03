@@ -21,8 +21,7 @@ def read_gradients(run, dy, leaving):
         return x.reshape(1, length, count, columns)
 
     def planes(x, shape):
-        return tuple(p.swapaxes(-1, -2)[None] for p in
-                     x.reshape(shape.parts, call.chunks, heads, width, values))
+        return tuple(p[None] for p in x.reshape(shape.parts, call.chunks, heads, width, values))
 
     entered = planes(run.h, call.memories)
     future = planes(leaving, call.gradient_memories)
@@ -40,7 +39,7 @@ def read_gradients(run, dy, leaving):
     ds = dcb.transpose(0, 1, 3, 2, 4).reshape(length, groups * call.chunk)
     # The gate prefix derivative across an entire chunk reads just the two leading state planes,
     # like the original memory reduction. Leave each key-block's partial for its existing sum.
-    trace = (entered[0].astype(jnp.float32) * future[0].astype(jnp.float32)).sum(-2)
+    trace = (entered[0].astype(jnp.float32) * future[0].astype(jnp.float32)).sum(-1)
     memory = trace.reshape(call.chunks, heads, width // call.block, call.block).transpose(2, 1, 0, 3)
     return (dc.reshape(length, -1), db.reshape(length, -1), None, prev, after,
             memory.reshape(-1, heads, call.chunks * call.block), ds, intra.reshape(heads, length))
