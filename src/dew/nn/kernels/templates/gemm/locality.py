@@ -380,6 +380,20 @@ def _program(hook):
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
+def tile_callable(hook) -> bool:
+    """Whether `hook`, as a launch holds it (`tuning.Prepared`'s), may be called at a tile's shape: Dew's own
+    restriction of a whole program (`_program`), or a hook its maker declares local (`_declared_local`) and
+    the launch hands its sides at their own shapes (no `hooks._unsqueezed` giving a side's dimensions of
+    one back across the tile); a user's hook otherwise, called only at its own call's signature."""
+    from .hooks import _unsqueezed
+
+    if isinstance(hook, tuning.Prepared):
+        hook = hook.source
+    if isinstance(hook, functools.partial) and hook.func is _unsqueezed:
+        return _program(hook.args[0]) is not None
+    return _program(hook) is not None or _declared_local(hook)
+
+
 def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
     `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s), whose any fragment
@@ -617,9 +631,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     rows = next((a.shape[0] for a in tables if a is not None), ba['tokens'].shape[0])
     def bind(name, columns, dtype, accumulators, unit):
         hook = getattr(hooks, name)
-        if hook is None or _program(hook) is not None or _declared_local(hook):
-            return hook
         restored, named = getattr(hooks, name + '_broadcast'), getattr(hooks, name + '_axes')
+        # A declared hook is bound as it is only where its sides reach it at their own shapes: a side the
+        # launch gives back its dimensions of one across the tile's extent (`hooks._unsqueezed`) reaches it
+        # at another, so its whole program is restricted (row 15229: `a + b.sum(0)` of a `[1, width]` side
+        # summed each tile row's copy).
+        if (hook is None or _program(hook) is not None
+                or (_declared_local(hook) and not any(restored or ()))):
+            return hook
         axes: list[tuple] = [(0, 1)] * accumulators
         inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
         for i, (side, names) in enumerate(zip(ba.get(name+'_operands', ()), named, strict=True)):
