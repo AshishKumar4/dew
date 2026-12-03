@@ -245,3 +245,29 @@ def test_table_transport_is_retried_only_for_a_transport_handoff(nonlocal_read):
         assert all(tabled for tabled,_ in paths),paths
     else:
         assert (False,'mosaic') in paths,paths
+
+
+def test_two_hooks_of_one_call_shape_derive_apart():
+    """Two grouped calls of the same operands, their epilogues `a + 1` and `2 a`: each launch's derivation
+    reads its own restricted epilogue (`report.derivation_inputs`' identity), never one shared by their
+    shapes (row 15311: an unbound hook's key shared a derivation, its scratch or tile the first hook's)."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates import report
+
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    w = jnp.ones((2, 128, 64), x.dtype)
+    sizes = jnp.array([64, 64])
+
+    def identity_of(hook):
+        def run(x, w):
+            return gemm.gemm(x, w, sizes, epilogue=Hook(hook), out_dtype=jnp.float32, interpret_on_cpu=True)
+
+        with grouped_matmul.weighed() as calls:
+            jax.jit(run)(x, w)
+        call, name = calls[0]
+        op, bound = call.bound[name]
+        return report.derivation_inputs(op, bound, call.target)[0]
+
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        added, doubled = identity_of(lambda a: a + 1), identity_of(lambda a: 2 * a)
+    assert added != doubled
