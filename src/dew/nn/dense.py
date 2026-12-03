@@ -195,7 +195,7 @@ def _ruled() -> bool:
 
 def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dimensions,
              bias: Array | None = None, tensor_scale: Array | None = None,
-             columns: Callable[[Array], Array] | None = None) -> jax.Array:
+             columns: Callable[[Array], Array] | None = None, rounded_once: bool = False) -> jax.Array:
     """The layer's product of `inputs` and `kernel` over `dimensions`, plus `bias` where given, shaped to
     broadcast over it (`biased`). The product is its `dot_general_cls` (an interceptor's: a quantized
     product), as flax picks it, else its `dot_general`, or lax's at its stated precision (`accumulated`: the
@@ -223,7 +223,8 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
         refuse_recipe("a wrapper's product (an adapter's, a quantizer's)", *extents)
     elif layer.dot_general in (None, float32_dot_general):
         return projections.dot_general(product, projections.kernel_path(layer), columns)(
-            inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale)
+            inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale,
+            rounded_once=rounded_once)
     out = product(inputs, kernel, dimensions, precision=layer.precision)
     return out if bias is None else biased(out, bias)
 
@@ -263,9 +264,18 @@ def _biased(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dim
     joined projection's kernels joined on each device's rows, `dew.nn.joined.joined_dense`; `kernel` then
     one of them, its dtype the product's), the bias added past it as here. `tensor_scale`, `_product`'s.
     `columns`, where given, takes the columns the product keeps of the whole `kernel` (`column_product`:
-    `bias` and `stored` given as those columns already), the kernel's placement read whole (`_product`)."""
+    `bias` and `stored` given as those columns already), the kernel's placement read whole (`_product`).
+    Where the template's dense GEMM takes the product (`projections.template_takes`), a bias rounded once
+    with it is added in its epilogue (`rounded_once`), else to XLA's fp32 sums (`_summed`)."""
     take = taken or (lambda product: product(inputs, kernel))
     if bias is not None and _rounds_once(layer, inputs, kernel, bias, stored):
+        path = projections.kernel_path(layer)
+        if taken is None and projections.template_takes(inputs, kernel, dimensions, inputs.dtype,
+                                                        layer.precision, path, columns):
+            # The template's GEMM adds the fp32 bias to its fp32 accumulator in its epilogue and rounds the
+            # sum once (`projections.bias_epilogue`), no fp32 product written apart.
+            return _product(layer, inputs, kernel, dimensions, shaped(stored), tensor_scale, columns=columns,
+                            rounded_once=True)
         widened = take(lambda inputs, kernel: _summed(inputs, kernel, dimensions, layer.precision,
                                                       tensor_scale, columns))
         return biased(widened, shaped(stored)).astype(inputs.dtype)

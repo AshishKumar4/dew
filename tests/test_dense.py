@@ -525,6 +525,85 @@ def test_a_bf16_projection_with_an_fp32_bias_rounds_its_product_and_bias_once(ge
                     seeds=BIASED_SEEDS[general], truth_fn=_torch_linear(torch.float64))
 
 
+def _templated(layer, params, x, cotangent):
+    """`layer`'s output over `x` and its every gradient under `cotangent`, the GEMM template named and
+    interpreted on an assumed H100, so a launch takes its product (`projections.template_takes`), and the
+    epilogues its launches ran."""
+    from dew.nn.kernels import generation, tuning
+
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launches):
+        out, pull = jax.vjp(layer.apply, params, x)
+        gradients = pull(cotangent)
+    hooks = {getattr(observed.arguments.arguments.get("epilogue"), "fn", None) for observed in launches}
+    return out, gradients, hooks
+
+
+def test_a_biased_layer_on_the_template_adds_its_bias_in_the_epilogue_and_rounds_once():
+    """A bfloat16 Dense on the GEMM template (named and interpreted on an assumed H100) takes its bias in the
+    launch's epilogue (`projections.bias_epilogue`), added to its fp32 accumulator and rounded once with it:
+    a bias stored at fp32 (`_rounds_once`) gives the XLA route's once-rounded output and gradients, bit for
+    bit (small integer operands: every sum exact); a bfloat16 one rounds once where the XLA route rounds the
+    product first (its parity `test_a_bfloat16_bias_added_in_the_epilogue_is_on_par_with_one_added_past_the_
+    product`'s). On both routes each gradient takes its parameter's dtype, a bias's its own."""
+    rng = np.random.default_rng(15130)
+    x = jnp.asarray(rng.integers(-3, 4, size=(64, 128)), jnp.bfloat16)
+    kernel = rng.integers(-3, 4, size=(128, 192)).astype(np.float32)
+    bias = (rng.integers(-8, 9, size=(192,)) / 4).astype(np.float32)
+    cotangent = jnp.asarray(rng.integers(-2, 3, size=(64, 192)), jnp.bfloat16)
+    for stored in (jnp.float32, jnp.bfloat16):
+        layer = Dense(192, dtype=jnp.bfloat16, param_dtype=stored)
+        params = {"params": {"kernel": jnp.asarray(kernel, stored), "bias": jnp.asarray(bias, stored)}}
+        out, gradients, hooks = _templated(layer, params, x, cotangent)
+        assert projections._bias_added in hooks, hooks
+        held, pull = jax.vjp(layer.apply, params, x)
+        apart = pull(cotangent)
+        templated, xla = jax.tree.leaves((out, gradients)), jax.tree.leaves((held, apart))
+        for found, want in zip(templated, xla, strict=True):
+            assert found.dtype == want.dtype, (found.dtype, want.dtype)
+            if stored == jnp.float32:
+                np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(want, np.float32))
+        assert gradients[0]["params"]["bias"].dtype == apart[0]["params"]["bias"].dtype == stored
+
+
+BIAS_EPILOGUE_SEEDS = 8
+"""Check 1's declared seeds of a bfloat16 layer's bias added in the template's epilogue."""
+
+
+def test_a_bfloat16_bias_added_in_the_epilogue_is_on_par_with_one_added_past_the_product():
+    """A bfloat16 Dense with a bfloat16 bias on the GEMM template adds its bias to its fp32 accumulator in the
+    epilogue and rounds once, where the XLA route rounds its product and adds the bias after: its output and
+    gradients on par with the XLA route's from the float64 layer's over drawn values (check 1)."""
+    layer = Dense(192, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    wide = Dense(192, dtype=jnp.float64, param_dtype=jnp.float64)
+
+    def draw(seed):
+        rng = np.random.default_rng([15131, seed])
+        x, kernel, bias = (np.asarray(jnp.asarray(value, jnp.bfloat16), np.float32) for value in (
+            rng.standard_normal((64, 128)), rng.standard_normal((128, 192)) / 11, rng.standard_normal(192)))
+        return x, kernel, bias, np.asarray(jnp.asarray(rng.standard_normal((64, 192)), jnp.bfloat16),
+                                           np.float32)
+
+    def run(layer, dtype, *, templated):
+        def ran(x, kernel, bias, cotangent):
+            params = {"params": {"kernel": jnp.asarray(kernel, dtype), "bias": jnp.asarray(bias, dtype)}}
+            x, cotangent = jnp.asarray(x, dtype), jnp.asarray(cotangent, dtype)
+            if templated:
+                out, gradients, _ = _templated(layer, params, x, cotangent)
+                return out, gradients
+            out, pull = jax.vjp(layer.apply, params, x)
+            return out, pull(cotangent)
+        return as_given(ran)
+
+    @as_given
+    def truth(*drawn):
+        with jax.enable_x64(new_val=True):
+            return run(wide, jnp.float64, templated=False)(*drawn)
+
+    assert_as_exact(run(layer, jnp.bfloat16, templated=True), run(layer, jnp.bfloat16, templated=False), draw,
+                    "bfloat16 bias in the epilogue", seeds=BIAS_EPILOGUE_SEEDS, truth_fn=truth)
+
+
 def test_an_adapter_adds_its_branch_to_the_layers_rounded_output():
     """A LoRA branch on a biased bfloat16 projection adds its delta to the layer's rounded output,
     as PEFT adds it to torch's: the adapted layer is the plain layer's output plus the branch alone
