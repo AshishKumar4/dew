@@ -33,7 +33,8 @@ own (a custom derivative's call is refused, its rule not a value's)."""
 
 IMPORTS = ({"functools": "import functools", "Callable": "from collections.abc import Callable"},
            {"jnp": "import jax.numpy as jnp", "np": "import numpy as np", "lax": "from jax import lax"},
-           {"_generated": "from dew.algebra import _generated", "precision": "from dew.nn import precision"})
+           {"_generated": "from dew.algebra import _generated",
+            "activations": "from dew.nn import activations", "precision": "from dew.nn import precision"})
 """The imports a printed function or a generated module may read, by the name it reads, in the tree's
 sections (the standard library's, the third parties', Dew's) and order (`imports`)."""
 
@@ -306,6 +307,12 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
         if uses is not None and (transform := _eft(equation, uses.summed)) is not None:
             _compensated(printer, equation, transform)
             continue
+        if _dews_logistic(equation):
+            # Dew's one logistic, its derivative declared (`activations.logistic`), called as itself.
+            (out,), (operand,) = equation.outvars, equation.invars
+            printer.names[out] = printer.fresh()
+            printer.emit(printer.names[out], "activations.logistic", [printer.atom(operand)])
+            continue
         if getattr(lax, f"{primitive.name}_p", None) is not primitive:
             raise Unprintable(f"no plain call writes a {primitive.name} equation")
         outputs = [printer.fresh() for _ in equation.outvars]
@@ -316,6 +323,15 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
                          for key, value in equation.params.items())
         printer.lines.append(Binding(tuple(outputs), Call(Primitive(primitive), operands, keywords),
                                      unpack=primitive.multiple_results))
+
+
+def _dews_logistic(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` is Dew's one logistic as its declaration binds it (`recognize._read_as`): a form
+    the evaluator writes through it (`terms.value_of`) prints a call of it, its declared derivative kept."""
+    from dew.algebra import recognize
+
+    return (equation.primitive is jcore.primitives.custom_jvp_call_p
+            and recognize._read_as(equation) is lax.logistic_p)
 
 
 def _layout(printer: _Printer, value) -> Operand:
@@ -487,10 +503,11 @@ def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None
 def loaded_module(text: str, name: str) -> Mapping[str, object]:
     """Compile the rendered module once, so every case runs its actual dispatch entrypoint."""
     from dew.algebra import _generated
-    from dew.nn import precision
+    from dew.nn import activations, precision
 
     namespace: dict[str, object] = {"Callable": Callable, "jax": jax, "jnp": jnp, "np": np, "lax": lax,
-                                    "precision": precision, "functools": functools, "_generated": _generated}
+                                    "precision": precision, "activations": activations,
+                                    "functools": functools, "_generated": _generated}
     exec(compile(text, f"<printed {name}>", "exec"), namespace)
     return namespace
 
