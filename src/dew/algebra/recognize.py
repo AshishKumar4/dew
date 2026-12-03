@@ -283,13 +283,15 @@ def _chosen(index: fusion.Index, places: tuple[int, ...], members: Sequence[Cand
 
 def _holds(equation: jcore.JaxprEqn, primitive: jcore.Primitive) -> bool:
     """Whether `equation` binds `primitive`, is it (`_read_as`: Dew's one logistic), or is a transparent call
-    (`purely_called`, as a jit `jax.nn.silu` traces holds its sigmoid) whose body does: never control flow or
-    barriers (`scan`, `while`, `cond`, `remat`, `custom_vjp`), whose bodies are searched apart (row 12465)."""
+    (`purely_called`, as a jit `jax.nn.silu` traces holds its sigmoid) or JAX's softmax
+    (`forms.softmax_primal`: its rule the softmax's derivative, which the call of Dew's written in its
+    place computes itself, on par) whose body does: never control flow or barriers (`scan`, `while`, `cond`,
+    `remat`, `custom_vjp`), whose bodies are searched apart (row 12465)."""
     if (read := _read_as(equation)) is not None:
         return read is primitive
     if equation.primitive is primitive:
         return True
-    body = purely_called(equation)
+    body = purely_called(equation) or forms.softmax_primal(equation)
     return body is not None and primitive in _bound(body)
 
 
@@ -298,6 +300,8 @@ def _binds(equation: jcore.JaxprEqn, primitives: Sequence[jcore.Primitive]) -> b
     operation of Dew's read as that operation alone (`_read_as`)."""
     if (read := _read_as(equation)) is not None:
         return read in primitives
+    if (softmax := forms.softmax_primal(equation)) is not None:
+        return not _bound(softmax).isdisjoint(primitives)
     return equation.primitive in primitives or any(
         not _bound(body).isdisjoint(primitives) for body in bodies(equation))
 
@@ -738,7 +742,7 @@ def _scalar_anchor(index: fusion.Index, place: int) -> bool:
     equation = index.jaxpr.eqns[place]
     if len(equation.outvars) != 1:
         return False
-    body = purely_called(equation)
+    body = purely_called(equation) or forms.softmax_primal(equation)
     if body is None:
         return True
     return not any(p is jax.lax.dot_general_p or control_flow(p) for p in _bound(body))

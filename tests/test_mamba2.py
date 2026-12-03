@@ -559,6 +559,11 @@ def test_a_gated_norm_broadcasts_its_gate_in_either_order(scale_wide):
                                       np.asarray(expected))
 
 
+FORKED_GRADIENT_SEEDS = {"permuted": 64, "one token each": 256, "tree": 128}
+"""Check 1's declared seeds for the Mamba-2 layer's gradients over forks by layout (`forks_support`), sized by
+`seeds_for` on armada."""
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout):
     """The Mamba-2 layer over forks (`dew.batch.Forks`) gives each document's tokens, and the gradients
@@ -566,7 +571,7 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
     of one token through the chunked scan."""
     hidden = mamba2_layer_draw(0)["hidden"]
     assert_forks_as_own_rows(mamba2_layer(), mamba2_layer_params(mamba2_layer_draw(0)), hidden.shape[-1],
-                               layout, "Mamba-2")
+                             layout, "Mamba-2", gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=2)

@@ -260,11 +260,17 @@ def column_local(hook) -> bool:
     tiles' dimensions of one given back (`_unsqueezed`, across whatever columns its tile has)."""
     from dew.nn.kernels import tuning
 
+    from .quantized import QuantizedRows
+
     while not isinstance(hook, ColumnLocal):
         if isinstance(hook, tuning.Prepared):
             hook = hook.source
         elif isinstance(hook, functools.partial) and hook.func is _unsqueezed:
             hook = hook.args[0]
+        elif isinstance(hook, QuantizedRows):
+            # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
+            # activation is none or declared so (`quantized.nvfp4_epilogue`).
+            return hook.activation is None or column_local(hook.activation)
         else:
             return False
     return True
