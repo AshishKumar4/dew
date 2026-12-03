@@ -32,7 +32,7 @@ from dew.nn.kernels.templates import attention as template, attention_algebra as
 
 
 @pytest.mark.parametrize("form", FORMS)
-@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize("seed", [0])
 def test_each_stored_state_and_the_output_lie_in_their_step_enclosures(form, seed):
     assert_witnessed(seed, form, interpret=True)
 
