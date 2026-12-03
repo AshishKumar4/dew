@@ -26,6 +26,7 @@ def test_a_file_url_opens_the_filesystem_store_and_it_answers_as_the_worker_does
     store.put("records/a", b"again")
     assert store.get("records/a") == b"again"
     store.delete("records/a")
+    # A read of a key with none leaves an empty directory (`newest`), which is no key.
     assert store.get("records/a") is None and list(store.keys("records/")) == ["b/c"]
     with pytest.raises(ValueError, match="no key"):
         store.get("records/../x")

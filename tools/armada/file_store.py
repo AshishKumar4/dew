@@ -65,11 +65,15 @@ class FileStore:
         return self.root / f"{key}{VERSIONS}"
 
     def newest(self, key: str) -> int:
-        """The newest version of `key`, 0 where it has none."""
+        """The newest version of `key`, 0 where it has none. A key with no directory yet is given one, empty
+        (no key, `listed`): a mount that cached its absence would read it absent long after another node wrote
+        it (dew-ci, 2026-12-03: 15 s and more), where it reads a directory it holds again as soon as it
+        changes (in 20 to 60 ms)."""
         try:
             names = os.listdir(self.versions(key))
         except FileNotFoundError:
-            return 0
+            self.versions(key).mkdir(parents=True, exist_ok=True)
+            names = os.listdir(self.versions(key))
         return max((int(name) for name in names if name.isdigit()), default=0)
 
     def read(self, key: str) -> tuple[int, bytes | None]:
@@ -137,7 +141,9 @@ class FileStore:
             for name in list(names):
                 if name.endswith(VERSIONS):
                     key = os.path.relpath(Path(directory) / name, self.root)[:-len(VERSIONS)]
-                    if key.startswith(prefix):
+                    # A directory a reader made (`newest`) holds no version: no key.
+                    held = os.listdir(Path(directory) / name)
+                    if key.startswith(prefix) and any(each.isdigit() for each in held):
                         found.append(key[len(prefix):])
                     names.remove(name)
         return sorted(found)
