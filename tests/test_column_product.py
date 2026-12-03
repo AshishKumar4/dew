@@ -21,6 +21,8 @@ from dew.telemetry.instrumentation import hlo_flops
 
 SPANS = ((5, 70), (130, 161))
 """Columns read apart: spans cutting the packed formats' 64-column tiles, 96 columns in all."""
+WHOLE_TILES = ((0, 64), (128, 192))
+"""Columns of whole 64-column tiles, which a window's launch takes (`window.takes_width`)."""
 
 
 def _columns(whole: np.ndarray, spans) -> np.ndarray:
@@ -45,24 +47,30 @@ def _packed(form: str):
     return Bf16Window.of(weights), 256, jnp.bfloat16 if form == "window" else jnp.float32
 
 
-@pytest.mark.parametrize("form", ["nvfp4", "nvfp4 a scale a column", "ternary", "window", "window decoded"])
-def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form):
-    """A Dense over a packed kernel (`packed_matrix`) reads its output columns in spans cutting its tiles
-    (`SPANS`) by its own packed product of those columns' codes and scales (`columns`), its bias's columns
-    added as its call adds them, or a window its layer decodes by the decode's: those columns of its whole
-    call, bit for bit (small integer rows: every sum exact), its compiled program narrower."""
+@pytest.mark.parametrize(("form", "spans"), [
+    ("nvfp4", SPANS), ("nvfp4 a scale a column", SPANS), ("ternary", SPANS), ("window", WHOLE_TILES),
+    ("window decoded", SPANS)])
+def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form, spans):
+    """A Dense over a packed kernel (`packed_matrix`) reads its output columns (`SPANS`, cutting the tiles;
+    a window its layer multiplies, `WHOLE_TILES`, its launch's) by its own packed product of those columns'
+    codes and scales (`columns`), its bias's columns added as its call adds them, or a window its layer
+    decodes by the decode's: those columns of its whole call, bit for bit (small integer rows: every sum
+    exact), its compiled program narrower. A window's columns of no whole launch tile keep its whole call
+    (`window.takes_width`), so its route is one."""
     matrix, depth, dtype = _packed(form)
     layer = Dense(192, dtype=dtype)
     bias = jnp.asarray(np.exp2(np.arange(192) % 4 - 1.0), dtype)
     variables = {"params": {"bias": bias}, QUANTIZATION: {"kernel": matrix}}
     rows = jnp.asarray(np.random.default_rng(15048).integers(-3, 4, size=(24, depth)), dtype)
 
-    def kept(variables, rows):
-        return layer.apply(variables, rows, method=lambda module, rows: column_product(module, rows, SPANS))
+    def kept(variables, rows, spans=spans):
+        return layer.apply(variables, rows, method=lambda module, rows: column_product(module, rows, spans))
 
+    if form == "window":
+        assert kept(variables, rows, SPANS) is None
     whole, apart = (jax.jit(fn) for fn in (layer.apply, kept))
     got = np.asarray(apart(variables, rows), np.float32)
-    want = _columns(np.asarray(whole(variables, rows), np.float32), SPANS)
+    want = _columns(np.asarray(whole(variables, rows), np.float32), spans)
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
     counted = [hlo_flops(fn.lower(variables, rows).compile()).hardware for fn in (apart, whole)]
     assert counted[0] < counted[1], counted

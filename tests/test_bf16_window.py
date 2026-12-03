@@ -201,11 +201,14 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
 
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_windows_columns_multiply_as_its_products_columns(kernel):
-    """A window's output columns in spans that cut its tiles (5 to 70 and 130 to 161, 96 columns,
-    `Bf16Window.columns`), each column's groups, bases and escapes its own, times the rows of the identity on
-    the template's route (interpreted, its narrower window padded to whole tiles and trimmed) and XLA's are
-    those columns of its whole product, bit for bit, each product's route the one asked (row 15047)."""
-    spans = ((5, 70), (130, 161))
+    """A window's output columns in spans of whole launch tiles (0 to 64 and 128 to 192, `Bf16Window.columns`,
+    `window.takes_width`), each column's groups, bases and escapes its own, times the rows of the identity on
+    the template's route (interpreted) and XLA's are those columns of its whole product, bit for bit, each
+    product's route the one asked; a width of no whole tile (96 columns) is no launch's (row 15047: its
+    columns read apart keep the whole call, `dew.nn.dense.column_product`)."""
+    from dew.nn.kernels.templates.gemm.window import takes_width
+
+    spans = ((0, 64), (128, 192))
     weights = np.asarray(np.random.default_rng(15047).normal(0.0, 4.0, (256, 192)), jnp.bfloat16)
     window = Bf16Window.of(weights)
     rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
@@ -219,7 +222,7 @@ def test_a_windows_columns_multiply_as_its_products_columns(kernel):
         return np.asarray(got)
 
     kept = window.columns(spans)
-    assert kept.shape == (256, 96)
+    assert kept.shape == (256, 128) and takes_width(128) and not takes_width(96)
     whole = product(window)
     sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
     np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
