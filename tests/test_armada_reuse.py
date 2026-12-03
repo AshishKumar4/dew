@@ -36,6 +36,8 @@ def planned_checkout(ci, root: Path, monkeypatch, cache_worker,
                for vendor, family, model in (each.split("-") for each in pinned)]
     config = json.loads((ROOT / ".armada.json").read_text())
     config["task"]["cpu"] = classes[0] if len(classes) == 1 else classes
+    if not classes:
+        del config["task"]["cpu"]
     (root / ".armada.json").write_text(json.dumps(config))
     names = ("a", "b", "c")
     written(root, {f"test_{name}.py": "from pathlib import Path\n"
@@ -329,6 +331,17 @@ def test_a_plan_pinned_to_several_classes_reuses_a_row_green_on_any_of_them(
     26/17, the fleet's own classes, as one class starved lanes' verdicts)."""
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "AuthenticAMD-25-17",
                                         "GenuineIntel-6-143")
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
+    assert planned() == ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
+
+
+def test_a_plan_whose_checkout_pins_no_cpu_reuses_a_row_green_on_any_class_ci_lands_on(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """Tasks pinned to no CPU (owner, 2026-12-02) land on any class CI has (`CLASSES`), so the plan reuses a
+    file whose row ran green on these inputs on any of them, as a plan pinned to several does."""
+    monkeypatch.setattr(ci, "CLASSES", ("AuthenticAMD-25-17", "GenuineIntel-6-143"))
+    verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker)
     armada_task(ci, monkeypatch, verdict)
     (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
     assert planned() == ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
@@ -981,7 +994,7 @@ def test_a_runs_pytest_is_given_what_is_left_of_its_task_after_its_epochs(ci, tm
         raise Started
 
     faked = types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep)
-    monkeypatch.setattr(ci, "time", faked)
+    monkeypatch.setattr(ci.running, "time", faked)  # the clock a task's run reads (tools/armada/running.py)
     monkeypatch.setattr(ci, "epochs_of", slow)
     monkeypatch.setattr(ci, "watched_pytest", started)
     with pytest.raises(Started):

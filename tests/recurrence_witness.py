@@ -1002,7 +1002,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
         # keys-gated call's boundaries then in limbs, `mainloop.limbed`), else as a forward alone; the delta
         # rule's whatever ran, its inverse the witness's to read, its numbers the same either way.
         keeps = delta or (trained and not inference)
-        limbs = (mainloop.LIMBS if mainloop.limbed(write == "keys", dtype, alone=not keeps) else held)
+        limbs = mainloop.LIMBS if mainloop.limbed(write == "keys", dtype, alone=not keeps) else held
 
         # One program for the call and each of its chunks' leaving memories (`through`), traced once, run as a
         # GPU tier runs it (`launched`); its family read in it from its operands, a family no identity states.
@@ -1422,13 +1422,19 @@ limb in its place: at most half a bf16 step of the leading one, outside the fp32
 that memory is near zero."""
 
 
+KEYS_GATED_LENGTH = 768
+"""The tokens of a keys-gated call the witness draws: six chunks at the longest chunk its price derives
+(`template.chunk_of`: 128 where the most shared memory is), more at a shorter one. At three, a decay's sum
+read in both limbs was refused at 88.5% of 192 sums (`BOTH_LIMBS_SHARE`'s 90%), too few to state it."""
+
+
 def assert_keys_gated_witnessed(lane: Lane, heads: int = 1) -> None:
     """The step witness where the write gate takes the keys' side (`keys_gated_enclosures`, Mamba2's SSD under
-    the fast forms): a bf16 training call of three chunks without the delta rule, its boundaries in limbs
-    (`Run.limbed`), every record it keeps inside its step's enclosure; a kernel reading every token's write
-    gate as one refused (`UNGATED_SHARES`), and one storing its memories' limbs swapped, its output reading
-    the trailing limb, refused (`SWAPPED_SHARE`)."""
-    operands = draw(0, "mild", heads=heads)
+    the fast forms): a bf16 training call of three chunks or more without the delta rule
+    (`KEYS_GATED_LENGTH`), its boundaries in limbs (`Run.limbed`), every record it keeps inside its step's
+    enclosure; a kernel reading every token's write gate as one refused (`UNGATED_SHARES`), and one storing
+    its memories' limbs swapped, its output reading the trailing limb, refused (`SWAPPED_SHARE`)."""
+    operands = draw(0, "mild", heads=heads, length=KEYS_GATED_LENGTH)
     q, k, v, g, beta, h0 = operands
     run, faulty = (recorded(q, k, v, g, gate, h0, delta=False) for gate in (beta, np.ones_like(beta)))
     assert run.limbed, "a bf16 training call whose keys take the gate passes its boundaries in limbs"
@@ -1508,7 +1514,7 @@ class BackStep(NamedTuple):
     grad: Iv
     dh: np.ndarray
     """The gradient of the memory the chunk leaves as stored (`Kept.dh`), which the query/key launch reads."""
-    local: np.ndarray
+    local: np.ndarray | None
     dv: np.ndarray
     ds: np.ndarray
     dw: np.ndarray
@@ -1539,7 +1545,7 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
     - `dv`: `du = (k grad) exp2(E_last - E) + local` (`algebra.reverse_carried`), `grad` staged; without the
       delta rule (the write gate on the keys' side, `write` "keys", the SSD's, or the values', "values"), the
       walk's gate on it, `du beta` fp32 (`algebra.gated_values_back`), stored once in the operands' form
-      (`mainloop_backward._reverse_values`, `back_witnessed`);
+      (`mainloop_backward._local_values`, `back_witnessed`);
     - `entering`: `grad exp2(E_last) + scale q^T (do exp2(E)) - w^T du`, the memory's gradient into the
       chunk (no `w^T du` without the delta rule);
     - `ds`: `do c^T` (by each value column's write gate where the keys take it) decayed, causal and scaled
@@ -1568,8 +1574,10 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
     transposed = fp32(mul(blocked(k, tr(q), lane, parts=(given, given)), tr(pairs)), lane)
     scores = staged(where(lag.T >= 0, fp32(mul(transposed, factor), lane), zeros), lane)
     local = dot(scores, do, lane, parts=(held, given))
+    # The local part as stored where the walk adds it, else as the launch forming the whole holds it
+    # (`mainloop.Call.walks_values`).
     du = fp32(add(fp32(mul(blocked(k, staged(step.grad, lane), lane, parts=(given, held)), ranged), lane),
-                  point(step.local)), lane)
+                  local if step.local is None else point(step.local)), lane)
     dv = du if write == "delta" else fp32(mul(du, point(beta)), lane)
     kept = Iv(np.full(step.grad.lo.shape, raised.lo[-1]), np.full(step.grad.lo.shape, raised.hi[-1]))
     # The decayed output gradient fp32 in two bf16 parts against the queries (fla's split product,
@@ -1599,7 +1607,8 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
     if keyed_gate:
         dk = fp32(mul(dk, point(beta)), lane)
     dk = fp32(add(dk, dot(tr(narrow), q, lane, parts=(scored, given))), lane)
-    found = {"local": local, "dv": dv, "entering": entering, "ds": ds, "dq": dq, "dk": dk}
+    found = {**({} if step.local is None else {"local": local}), "dv": dv, "entering": entering, "ds": ds,
+             "dq": dq, "dk": dk}
     if write != "delta":
         return found
     dw = neg(dot(point(step.dv), entered, lane, parts=(held, limbs)))
@@ -1673,7 +1682,8 @@ class BackRun(NamedTuple):
             scores = np.zeros_like(scores)
         return BackStep(forward.q, forward.k, forward.v, forward.g, forward.beta, forward.a, forward.w,
                         corrected, forward.h, self.do[n, head], grad, self.dh[n, head],
-                        records["local"][n, head], records["dv"][n, head], scores, dw, run.limbs)
+                        records["local"][n, head] if "local" in records else None, records["dv"][n, head],
+                        scores, dw, run.limbs)
 
 
 def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda prepared: (),
@@ -1757,8 +1767,10 @@ def recorded_backward(operands: tuple, seed: int = 0, *, delta: bool = True,
     key_width, chunk = operands[1].shape[-1], run.chunk
     # The chunks the launches lay, of the memories' rows a part (`Run.limbs` of them stacked).
     laid = np.shape(saved.dh)[0] // (run.limbs * heads * key_width)
-    named = {"local": (saved.local, value_width), "dv": (saved.dv, value_width), "ds": (saved.ds, chunk),
-             "dq": (saved.dq, key_width), "dk": (saved.dk, key_width)}
+    # The local part a record of its own where the walk adds it (`mainloop.Call.walks_values`).
+    named = {**({} if saved.local is None else {"local": (saved.local, value_width)}),
+             "dv": (saved.dv, value_width), "ds": (saved.ds, chunk), "dq": (saved.dq, key_width),
+             "dk": (saved.dk, key_width)}
     if delta:
         named |= {"dw": (saved.dw, key_width), "d_l": (saved.d_l, chunk),
                   "values": (saved.values, value_width), "keys": (saved.keys, key_width)}
@@ -1797,7 +1809,7 @@ def back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
         sums rounded once whatever the parts (`mainloop_backward._query_key_summed`; staged, a correctly
         rounded bf16 sum lay outside its unrounded three parts' enclosure, row 11849), and so without the
         delta rule the values' gradient, the walk's gated one finished in the operands' form
-        (`mainloop_backward._reverse_values`), and the scores', a key head's in the operands' form
+        (`mainloop_backward._local_values`), and the scores', a key head's in the operands' form
         (`mainloop_backward._score_grads`): as three parts, none of a values-gated call's values' gradient
         and 56% of its scores' lay inside (row 11873)."""
         if dtype == np.float32:
@@ -1857,15 +1869,16 @@ the given gradients enter them."""
 
 class BackwardForm(NamedTuple):
     """A form of the fast backward the step witness takes: its draw's dtype (None its default, bf16), whether
-    the delta rule holds and its rounding (None its route's)."""
+    the delta rule holds, its rounding (None its route's) and its draw's tokens (None its default)."""
 
     dtype: type | None
     delta: bool
     rounded: bool | None = None
+    length: int | None = None
 
 
 BACKWARD_FORMS = {"bf16 under the delta rule": BackwardForm(None, delta=True),
-                  "bf16, its keys gated": BackwardForm(None, delta=False),
+                  "bf16, its keys gated": BackwardForm(None, delta=False, length=KEYS_GATED_LENGTH),
                   "bf16 under the accurate forms": BackwardForm(None, delta=False, rounded=False),
                   "fp32 under the delta rule": BackwardForm(np.float32, delta=True)}
 """The fast backward's forms the step witness takes (`assert_backward_form_witnessed`): a bf16 call of three
@@ -1890,7 +1903,8 @@ def backward_form_held(lane: Lane, form: str, heads: int = 1) -> tuple[BackRun, 
     launches run for (`UNTRAINED`, `template.Mosaic.launched`), whose call the template must then refuse to
     train (`Run.trained`), as it must train every other."""
     held = BACKWARD_FORMS[form]
-    operands = draw(0, "mild", heads=heads, dtype=held.dtype)
+    operands = draw(0, "mild", heads=heads, dtype=held.dtype, **({} if held.length is None
+                                                                 else {"length": held.length}))
     run = recorded(*operands, delta=held.delta, rounded=held.rounded)
     target = template.Mosaic.launched().generation
     untrained = (target, form) in UNTRAINED

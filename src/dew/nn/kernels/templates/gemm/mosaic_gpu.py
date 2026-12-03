@@ -89,7 +89,14 @@ from dew.nn.kernels.templates.gemm.boundaries import (
     zeroed_atoms,
     zeroing_columns,
 )
-from dew.nn.kernels.templates.gemm.chained import Chained, Partition, flag_row, flags_declared, guarded_walk
+from dew.nn.kernels.templates.gemm.chained import (
+    Chained,
+    Partition,
+    flag_row,
+    flags_declared,
+    guarded_walk,
+    walked_again,
+)
 from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
     dense_tail,
@@ -203,8 +210,7 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
     epilogue, epilogue_axes, epilogue_operands = _joined(
         joined, lhs, paired, (epilogue, epilogue_axes, epilogue_operands), transpose_lhs=transpose_lhs,
         parts=(prologue, packed_flag, step_scales, mx_scales, gather), packed_rows=packed_rows)
-    k = k if linked is None else linked.depth
-    rows = rows if gather is None else gather.shape[0]
+    k, rows = k if linked is None else linked.depth, rows if gather is None else gather.shape[0]
     dtypes, forms = quantized.typed_outputs(out_dtypes or (out_dtype,), out_forms, tiles, dense=dense)
     if 0 in (k, rows):
         return no_depth.outputs(side_by_side, (rows, n), group_sizes, paired, scatter, dtypes, out_dtypes,
@@ -217,7 +223,8 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
     row_tile = tiles.block_m * tiles.cluster
     table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
-    prologue_operands = sides_extended(prologue_operands, prologue_axes, held)
+    prologue, prologue_operands = _sector_read(fam, prologue, sides_extended(prologue_operands, prologue_axes,
+                                                                             held), prologue_axes, 'depth')
     epilogue_operands = sides_extended(epilogue_operands, epilogue_axes, held)
     can_balance = dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
     tail = _dense_tail(tiles, dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
@@ -232,22 +239,44 @@ Dew: `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of 
         beside=side_by_side, beside_matrices=beside, chained=linked, packed_format=packed_format, forms=forms,
         chained_operands=_chained_walked(chained, tiles, dtype, transpose_lhs, dense, interpret), rows=rows)
     outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail),
-                hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
-                sides=(prologue_operands, epilogue_operands), tail=tail, flagged=linked is not None)
+                hooks=(prologue, prologue_axes, epilogue, epilogue_axes), tail=tail,
+                sides=(prologue_operands, epilogue_operands), flagged=linked is not None or tiles.splits > 1)
     if linked is not None:
         outs = guarded_walk(walk, outs, tiles, len(linked.depths),
                             launched(fam, multiprocessors, walked * linked.narrowed))
-    outs = _gmm_outputs(outs, dtypes, rows, tiles.splits, forms)
-    return outs if out_dtypes or beside else outs[0]
+    return _gmm_outputs(walk, outs, (tiles, launched(fam, multiprocessors, walked // tiles.splits)), dtypes,
+                        rows, forms, several=bool(out_dtypes or beside))
 
 
-def _gmm_outputs(outs: tuple, dtypes: tuple, rows: int, splits: int, forms: tuple = ()) -> tuple:
-    """`gmm`'s outputs from its walk's, each its first `rows` along its own rows (`quantized.trimmed`): a
-    split's runs' fp32 partials summed in their order and rounded once to each of `dtypes`."""
-    if splits > 1:
-        total = functools.reduce(jnp.add, tuple(outs[0]))
-        outs = tuple(total.astype(dtype) for dtype in dtypes)
-    return quantized.trimmed(tuple(outs), forms, rows)
+def _gmm_outputs(walk: Callable, outs: tuple, split: tuple, dtypes: tuple, rows: int, forms: tuple, *,
+                 several: bool) -> jax.Array | tuple:
+    """`gmm`'s outputs from its `walk`'s `outs`, each its first `rows` along its own rows
+    (`quantized.trimmed`): a depth split's (`split`, its tiles and the programs one run's share of its walk
+    takes) its runs' merged (`_split_merged`); a tuple where the call asks `several` (`out_dtypes`, matrices
+    side by side), else its one output."""
+    tiles, programs = split
+    if tiles.splits > 1:
+        outs = _split_merged(walk, outs, tiles, programs, dtypes)
+    trimmed = quantized.trimmed(tuple(outs), forms, rows)
+    return trimmed if several else trimmed[0]
+
+
+def _split_merged(walk: Callable, outs: tuple, tiles: Tiles, programs: int, dtypes: tuple) -> tuple:
+    """Dew: a depth split's outputs from its flagged walk's `outs` (its runs' fp32 partials, then each run's
+    flags of its tiles' shares, `flags_declared`): the partials summed in their order, each entry not finite
+    there its tile's serial walk's, rounded once to each of `dtypes`. A run's partial can overflow where the
+    serial walk's running sum does not (exact products +2^127, 0, -2^127, -2^127 in four steps, two runs:
+    the split's -inf, the serial walk's -2^127, row 13740), and so can the merge of finite partials, so each
+    tile some run flagged (`_finished`: a superset of those whose merge can overflow) is walked again unsplit
+    (`walk` at `tiles` of one run and `programs`, its flagged tiles alone, `when`), and a finite merged entry
+    kept (the serial walk can overflow where the split does not: 2^127, then 2^127, then -2^127). The replay
+    is a launch whatever the flags (`chained.walked_again`)."""
+    partials, flags = outs
+    merged = functools.reduce(jnp.add, tuple(partials))
+    unsplit = dataclasses.replace(tiles, splits=1)
+    serial = walked_again(walk, merged, jnp.max(flags, axis=0), unsplit, programs)
+    merged = jnp.where(jnp.isfinite(merged), merged, serial)
+    return tuple(merged.astype(dtype) for dtype in dtypes)
 
 
 def _joined(joined, lhs, paired, epilogue: tuple, *, parts: tuple, transpose_lhs: bool,
@@ -442,7 +471,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                     _gmm_finished, accs, wg=wg, store=store, family=family, part=part,
                     share_row=tiles.share_row(wg), m=m, g=g, dense=dense, row_tile=block_m * pair,
                     whole=allocations.whole or any(form is not None and form.transposed for form in forms),
-                    reading=reading, epilogue=epilogue, flags=(flags_gmem, pair, tiles.sharing),
+                    reading=reading, epilogue=epilogue, flags=(flags_gmem, pair, tiles.sharing, tiles.splits),
                     sides=sides, awaited=awaits.awaited(active),
                     partials=None if tail is None else (workspace, ready, pairs))
                 _stored(finished, tile, out, beside)
@@ -477,7 +506,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            cost=walk.stated(*called, *out_type), shared=shared, moves=MOVES,
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
                                          parts=(tail, scales if scales is not None else packed_format,
-                                                mx_scales, gather, chained), beside=beside))
+                                                mx_scales, gather, chained, when), beside=beside))
     return kernel(*called)
 
 
@@ -573,10 +602,11 @@ def _prefetched(tiles: Tiles, grid: tuple, depth: int, transpose_rhs: bool, inte
     first stages, so its first loads hit L2 rather than wait on memory under the previous launch's tail
     (M-FS-12: a decode GEMM's prologue exposed 3-5%; row 3601), of the steps over its `depth` whose block lies
     whole in the matrix (a partial last step's, `partial_runs`, would read past it). A plain dense product's
-    alone (no tail, scales or gathered rows: `parts` all None), whose first tile a program's index states (its
-    persistent walk's first, `persistent.tiled`); a grouped one's needs its routing, written before the
-    wait. A prefetch reads nothing into the program, so a matrix the launch before it still writes is
-    prefetched early, never read stale. Matrices side by side (`beside`, the operands after the first's)
+    alone (no tail, scales, gathered rows or flags it is walked by: `parts` all None; a guarded walk loads
+    nothing for a tile its flags skip), whose first tile a program's index states (its persistent walk's
+    first, `persistent.tiled`); a grouped one's needs its routing, written before the wait. A prefetch
+    reads nothing into the program, so a matrix the launch before it still writes is prefetched early,
+    never read stale. Matrices side by side (`beside`, the operands after the first's)
     prefetch the first tile's own matrix's blocks (`BesideRefs.columns`)."""
     plain = dense and all(part is None for part in parts)
     if not (plain and tiles.splits == 1 and tiles.cluster == 1
@@ -632,7 +662,7 @@ def _declared(lhs, rhs, gather, shape: tuple[int, int, int | None], splits: int,
 
 def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family, part: tuple, share_row,
                   m: int, g: int, dense: bool, row_tile: int, epilogue, o_gmems: tuple, sides: tuple,
-                  partials, flags: tuple = (None, 1, 1), whole: bool = False, reading=NO_READ_OUT,
+                  partials, flags: tuple = (None, 1, 1, 1), whole: bool = False, reading=NO_READ_OUT,
                   awaited: Callable | None = None) -> None:
     """Dew: a consumer's share of a `gmm` tile stored (`_finished`) from its accumulators: at once, or,
     a balanced tail's tile (`partials`: its workspace and readiness flags), once its program's partial and
@@ -646,7 +676,9 @@ def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family,
     first column its own: the column tile's index times its own width, a multiple of the stores' tiling the
     lowering sees, where a tile's column over the divisor is no multiple it can prove."""
     group, row_start, ni, _, gathered, program, split, entry = tile
-    flags_gmem, pair, sharing = flags
+    flags_gmem, pair, sharing, runs = flags
+    # A depth split's runs each flag their own tiles (`flags_declared`'s first axis).
+    flags_gmem = flags_gmem if flags_gmem is None or split is None else flags_gmem.at[split]
     nonfinite = None if flags_gmem is None else flags_gmem.at[
         flag_row(entry, pair, mosaic.cluster_index(pair)), ni, pl.ds(wg if sharing > 1 else 0, 1)]
     # A depth split's run stores its partial in its own slice of each output.
@@ -660,7 +692,7 @@ def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family,
     origins, side_group = _side_origins(tile, part=part, share_row=share_row, g=g)
     finished = functools.partial(
         _finished, family=family, wg=wg, epilogue=epilogue, o_gmems=o_gmems, store=store, sides=sides,
-        origins=origins, group=side_group, nonfinite=nonfinite,
+        origins=origins, group=side_group, nonfinite=nonfinite, runs=runs,
         place=(part_row, first, stored, column, min(part[0], m), TMA_ROWS if dense else 1),
         reading=reading, column_tile=ni, awaited=awaited)
     if partials is None or partials[0] is None:
@@ -754,7 +786,7 @@ def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict,
 
 def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store, sides: tuple, origins: dict,
               group, place: tuple, nonfinite=None, reading=NO_READ_OUT, column_tile=0,
-              awaited: Callable | None = None) -> None:
+              awaited: Callable | None = None, runs: int = 1) -> None:
     """Dew: a consumer's share of a `gmm` tile from its accumulators (`accs`), read out a chunk of columns
     at a time (`mosaic.Issuer.chunks`: all of them at once where its registers hold them): its epilogue on
     its side tiles' same columns (`sides`, each its global ref, axes, staging and barrier, loaded at
@@ -764,7 +796,10 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     `nonfinite` (a one-entry int32 ref, `flags_declared`), whether any value the share stores is non-finite
     written there: the stored value's, converted once, as a finite fp32 sum can overflow its output's dtype
     (base review b1ab251ac F1: 65536, the joined sum where the products' was 65504, an fp16 infinity), of its
-    stored rows alone: another group's, by this entry's matrix, may overflow (base review d0bc7dee6 F3). An
+    stored rows alone: another group's, by this entry's matrix, may overflow (base review d0bc7dee6 F3); a
+    depth split's run's where its value times its `runs` and their merge's rounding (an fp32 add's relative
+    error, 2^-24 each) is: a superset of the tiles whose ordered merge of `runs` partials can overflow (row
+    13740). An
     output `reading` narrows stored at its own column (`column_tile` times its stored width); a hook takes
     `reading.columns` at a time (`read_out`), its issuer's own read-out where None. `awaited`, the await of
     its side tiles' copies issued before its walk (`Family.loading`, `_gmm_mainloop`'s `issue`), their
@@ -793,10 +828,12 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
                 value = value.astype(_stored_dtype(o_gmem))
                 if nonfinite is not None:
                     # An entry times zero is NaN where it is infinite or NaN, zero elsewhere, of the rows the
-                    # share stores: a predicate reduced over the warpgroup by a barrier, no scratch.
+                    # share stores: a predicate reduced over the warpgroup by a barrier, no scratch. A depth
+                    # split's run flags an entry `runs` times which, past their merge's rounding, overflows.
                     kept = family.iota(value.shape, 0) - first
                     stored_rows = (kept >= 0) & (kept < stored)
-                    seen = seen | jnp.any(stored_rows & jnp.isnan(value * 0))
+                    bound = value if runs == 1 else value * (runs * (1 + runs * 2.0 ** -24))
+                    seen = seen | jnp.any(stored_rows & jnp.isnan(bound * 0))
                 own = reading.narrowed[output] if reading.narrowed else 1
                 at = column + start if own == 1 else column_tile * (width // own) + start // own
                 store(output, value, o_gmem, (row_start, first, stored, at, *ladder), within=(start, width))
@@ -959,7 +996,7 @@ def _gmm_refs(gmems: tuple, tables: tuple, counts: tuple[int, int, int], *, dens
     prologue_gmems, side_gmems, o_gmems = _split(refs, *sides)
     workspace, o_gmems = (None, o_gmems) if tail is None else (o_gmems[0], o_gmems[1:])
     flags_gmem, o_gmems = (o_gmems[-1], o_gmems[:-1]) if flagged else (None, o_gmems)
-    out = (into_gmem,) if stored_into else _outputs(tuple(o_gmems), scatter_gmem, interpret)
+    out = _outputs((into_gmem,) if stored_into else tuple(o_gmems), scatter_gmem, interpret)
     return ((table_gmem, lhs_gmem, matrix_gmems), (scale_gmems, mx_gmems, gather_gmem),
             (prologue_gmems, side_gmems, workspace, out, (chained_gmems, when_gmem, flags_gmem)))
 
@@ -1345,6 +1382,28 @@ def _products_dtype(lhs, matrices: dict, packed_rows: bool):
     if isinstance(matrix, BesideRefs):
         return lhs.dtype
     return matrix.dtype if packed_rows or packing.converted(matrix.dtype, lhs.dtype) else lhs.dtype
+
+
+def _sector_read(family: mosaic.Family, prologue, operands: tuple, axes_of: tuple, stepping: str
+                 ) -> tuple[Callable | None, tuple]:
+    """Dew: `prologue` and its side `operands` as a step reads a side vector from global memory (`_reads`, a
+    family that does not copy vectors): one narrower than 32 bits read at fp32, its loads whole 32-byte
+    sectors (a bf16 depth vector's slice on mma.sync failed to lower, row 15309), and rounded back exactly to
+    its own dtype before the prologue reads it, which sees it as called (`_narrowed`)."""
+    _, read, _ = stepped_sides(family, axes_of, stepping)
+    widened = {i for i in read if jnp.dtype(operands[i].dtype).itemsize < 4}
+    if prologue is None or not widened:
+        return prologue, operands
+    dtypes = tuple(jnp.dtype(operand.dtype) if i in widened else None for i, operand in enumerate(operands))
+    return (functools.partial(_narrowed, prologue, dtypes),
+            tuple(operand.astype(jnp.float32) if i in widened else operand
+                  for i, operand in enumerate(operands)))
+
+
+def _narrowed(prologue, dtypes: tuple, tile, *sides):
+    """Dew: `prologue` on its side tiles, each widened for its read (`_sector_read`) back at its own dtype."""
+    return prologue(tile, *(side if dtype is None else side.astype(dtype)
+                            for side, dtype in zip(sides, dtypes, strict=True)))
 
 
 def _reads(prologue_gmems, prologue_axes: tuple, read: tuple, group, groups: int) -> dict:
@@ -1781,6 +1840,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     walk = tgmm_walk(tiles, family, rows=m, width=n, depth=k, called=rows, groups=g,
                      per=None if k_major or whole_steps else g // runs, bounded=not (dense or whole_steps))
     prologue_operands = sides_padded(prologue_operands, prologue_axes, multiple)
+    prologue, prologue_operands = _sector_read(family, prologue, prologue_operands, prologue_axes, 'rows')
     bounded = family_of(tiles, lhs.dtype).bounded_loads and not interpret and tables[0] is None
     if ragged and not bounded:
         # A partial row tile's depth past the rows read as zeros: TMA's loads past an operand read them; an

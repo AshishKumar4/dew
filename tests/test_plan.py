@@ -1909,6 +1909,50 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     assert first is not None and first == key(Displayed(4, held=jax.random.key(0))) != second
 
 
+HELD_KEY = """
+import json
+from test_plan import BATCH, lm
+from dew.data.text import ByteTokenizer
+from dew.objectives.lm import LMObjective
+from dew.objectives.lm.objective import Samples
+from dew.training.rungs import rung_key
+samples = Samples(prompt=[1, 2], max_new_tokens=2, decode=ByteTokenizer().decode)
+trainer = lm(objective=lambda model, seq_len: LMObjective(model, seq_len=seq_len, samples=samples))
+state, _, _ = trainer.place()
+print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
+                          settings=trainer._settings())))
+"""
+
+
+def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_path):
+    """An LM whose previews decode through a byte tokenizer's bound `decode`, as `dew train` builds one, keys
+    its rung record on the code its step's values run (`dew._code.reached`): an edit of a module none of it
+    imports keeps its key, one of the tokenizer's module changes it. Keyed on every file of Dew's (the bound
+    method no class of Dew's states), any edit changed it, and every test that trains read every file
+    (train 1598: 1,823 rows ran again for one kernel's edit)."""
+    import shutil
+    from pathlib import Path
+
+    from process_support import REPO_ROOT, fresh
+
+    tree = tmp_path / "src"
+    for name in ("dew", "_dew_torch"):
+        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
+    spare = tree / "dew" / "_spare.py"
+    spare.write_text("")
+
+    def keyed(edited: Path | None = None):
+        if edited is not None:
+            edited.write_text(edited.read_text() + "\n# edited\n")
+        return fresh(HELD_KEY, source=tree, platforms="cpu", cache_dir=tmp_path / "xla",
+                     variables={"XDG_CACHE_HOME": str(tmp_path)})
+
+    before = keyed()
+    assert before is not None
+    assert keyed(spare) == before
+    assert keyed(tree / "dew" / "data" / "text.py") != before
+
+
 def test_a_rung_key_states_the_settings_a_step_computes_by():
     """A rung record's key states what a run's settings and objective hold by value: a run skipping a step
     not finite, or scoring its head in other chunks, names another record than its twin of one shape and code,
@@ -1951,6 +1995,33 @@ def test_a_rung_key_states_a_raw_optimizers_functions_by_what_they_read():
     once, twice = key(scaled(1.0)), key(scaled(2.0))
     assert None not in (once, twice) and once == key(scaled(1.0)) != twice
     assert key(optax.sgd(1e-2)) == key(optax.sgd(1e-2)) != key(optax.sgd(2e-2))
+
+
+def shifted_once(batch):
+    """A device step of a user's (`dew.data.pipeline.DeviceStep`'s contract): each token one place on in the
+    vocabulary, inside the compiled step."""
+    return {**batch, "text": (batch["text"] + 1) % 64}
+
+
+def shifted_twice(batch):
+    """`shifted_once`, two places on."""
+    return {**batch, "text": (batch["text"] + 2) % 64}
+
+
+def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_records(monkeypatch, tmp_path):
+    """A rung record states the device steps its step runs over its batch first (the phase's,
+    `PhasePasses.device`): two fits reading one raw batch shape under two device steps keep a record each,
+    and a third under the first's steps reads its record (row 15197: the compiler's lookup named no device
+    step, so either started at the rung the other recorded)."""
+    from affine_run import Replaying
+
+    from dew.data.dataset import Loader
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
+    for step in (shifted_once, shifted_twice, shifted_once):
+        lm().fit(Loader(lambda partition: rows, None, None, ROWS, device=(step,)), steps=1)
+    assert len(list(tmp_path.glob("*.json"))) == 2
 
 
 def test_a_rung_key_holds_a_flag_given_twice_by_its_order(monkeypatch):

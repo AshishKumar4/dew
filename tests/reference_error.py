@@ -86,10 +86,10 @@ from arm_arithmetic import (
 )
 from arm_forms import (
     HELD,
+    ArmClock,
     _arms,
     _arms_with,
     _bounded,
-    _declared,
     _given,
     _holds_program,
     _layers,
@@ -163,8 +163,8 @@ from dew.parity import (
     _staged,
     _term_leaves,
     _verdict,
-    heavy_masks,
     log_errors,
+    modelled_heavy_masks,
     recorded_kinds,
 )
 from dew.parity_stages import REDRAW, staged_units
@@ -918,13 +918,15 @@ def _over_orders(first: list[Paired], later: list[Paired]) -> list[Paired]:
     return [over(one, other) for one, other in zip(first, later, strict=True)]
 
 
-def _conditioning(reference_fn, truth_fn, draw, seeds, ran=None, scale=None) -> Conditioning:
+def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioning:
     """Check 1's conditioning of `reference_fn` (dew.parity's `Conditioning`): its rounding scale at a draw as
     its arm runs (`summed_as_run`, a window loop's by window), or `scale(inputs, seed)` where its program is
-    not one here (`assert_as_exact`'s `conditioning_scale`), its heavy elements over `seeds` as `ran`, its
-    compiled arm where given, runs it; the reference and its truth unrewritten, as their arms run. A
-    recording that keeps no outputs gives its conditioning whole (`recorded_weighing`: the scale, the heavy
-    elements and the reference's weighed evidence, each read when it was made), and nothing here is run."""
+    not one here (`assert_as_exact`'s `conditioning_scale`), and its heavy elements over `seeds`, classed by
+    the reference's modelled rounding there as a recording classes them (`parity.modelled_heavy_masks`),
+    the same in every process on every host, as the judge of a site whose map tasks ran on several host
+    classes needs (`Conditioning.digest`). A recording that keeps no outputs gives its conditioning whole
+    (`recorded_weighing`: the scale, the heavy elements and the reference's weighed evidence, each read when
+    it was made), and nothing here is run."""
     from rounding_bound import rounding_scale
     if isinstance(scale, Conditioning):
         return scale
@@ -943,20 +945,14 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, ran=None, scale=None) -> 
             return jax.tree.map(lambda *scale: None if scale[0] is None else np.stack(scale), *each,
                                 is_leaf=lambda leaf: leaf is None)
 
-    # Its heavy elements over `seeds`' draws, each run as its arm runs (`summed_as_run`) beside its float64
-    # truth, `truth_fn`'s or its own, classed alike in every process that runs them.
-    # The reference as its arm runs (under the rewrite where `dew_path`), its truth unrewritten.
-    ran_fn = ran or reference_fn
-    ran_fn, true_fn = ran_fn if _declared(reference_fn) else unrewritten(ran_fn), unrewritten(truth_fn)
-
-    def ran_and_true(seed):
+    def modelled(seed):
+        # Its float64 truth beside the scale there, by the truth's leaves.
         inputs = draw(seed)
-        with summed_as_run():
-            ran_here = jax.device_get(ran_fn(*inputs))
         with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
-            return ran_here, jax.device_get((true_fn or unrewritten(ran_fn))(*widened(inputs)))
+            truth = jax.device_get((truth_fn or unrewritten(reference_fn))(*widened(inputs)))
+        return truth, jax.tree.structure(truth).flatten_up_to(scale_of(inputs, seed))
 
-    return Conditioning(scale_of, heavy_masks(map(ran_and_true, seeds)))
+    return Conditioning(scale_of, modelled_heavy_masks(map(modelled, seeds)))
 
 
 def _truth_and_terms(truth_fn, terms_fn, inputs):
@@ -1010,8 +1006,13 @@ def _first_timed(timed: dict, rows_at: Callable, seed):
     it written to `timed` (a jit compiles at its first call): what the process pays once, whatever it goes
     on to draw."""
     began = time.perf_counter()
+    clock = timed.get("clock")
+    if clock is not None:
+        clock.drawing_first = True
     with Compiles(None) as compiles:
         rows = rows_at(0, seed)
+    if clock is not None:
+        clock.drawing_first = False
     timed.update(first=time.perf_counter() - began, compiled=sum(compiles.seconds))
     return rows
 
@@ -1054,8 +1055,7 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
     again on them, where `repeats`, which each driver states: its site's first draw, once a site, not a map
     task's or a later stage's past it (rows 7603, 7604, 10880); each null run's first draw is its own run's,
     a block every such run checks (ledger 2641). When `captured` is given, records draws `< capture_seeds`."""
-    if orders is not None and any(getattr(fn, "recorded", False) for fn in (reference_fn, *also)):
-        raise ValueError("a recorded reference holds its recorded draws alone, never another order of them")
+    _refused_orders(orders, (reference_fn, *also))
     arms = [reference_fn] + ([] if library_fn is None else [library_fn]) + list(also)
     names, widths = None, None
     prepared_followed = None if followed is None else _truth_program(followed.truth)
@@ -1065,6 +1065,7 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
     # its executable is no library's (row 14096).
     truth_or_reference = truth_fn or _unchecked(reference_fn)
     truth_and_terms = functools.partial(_truth_and_terms, truth_or_reference, terms_fn)
+    clock = ArmClock() if timed is None else timed.setdefault("clock", ArmClock())
     def rows_at(at, seed):
         """Every arm's evidence on the draw at `seed`, the `at`th, its orders' worst rows the larger."""
         nonlocal names, widths
@@ -1076,7 +1077,8 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
         # on the programs the arms run (their scope, `summed_as_run`).
         with summed_as_run():
             _ynn_decided(label, [dew_fn, *arms], inputs)
-        truth, terms, ran = _draw_truth(truth_and_terms, prepared_followed, followed, dew_fn, inputs)
+        truth, terms, ran = clock.timed(
+            "truth", lambda: _draw_truth(truth_and_terms, prepared_followed, followed, dew_fn, inputs))
         # Else held (`arm_store.compile_site`).
         if site_first and (running() is None or _given(truth_or_reference)):
             _of_float64(label, _truth_read(truth_or_reference, followed, ran), inputs, truth)
@@ -1096,7 +1098,7 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
         for mine_at, theirs_at in ordered:
             # Each arm, and its replay on the same inputs, in the arithmetic arms run in (`summed_as_run`).
             with summed_as_run():
-                dew = dew_fn(*mine_at) if ran is None else ran
+                dew = clock.timed("dew", functools.partial(dew_fn, *mine_at)) if ran is None else ran
                 if site_first and mine_at is ordered[0][0]:
                     _of_its_inputs(label, "Dew's arm", dew_fn, mine_at, dew)
             dew = dew if ran is None else ran.judged
@@ -1116,7 +1118,8 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
                 with summed_as_run():
                     name = (_arm_name(arm, reference_fn, library_fn, at_arm)
                             if site_first and mine_at is ordered[0][0] else None)
-                    other = _arm_ran(label, arm, dew_fn, dew, here, mine_at, true_here, name)
+                    other = clock.timed(ArmClock.kind(arm, reference_fn, library_fn), functools.partial(
+                        _arm_ran, label, arm, dew_fn, dew, here, mine_at, true_here, name))
                 other, true_here = _own_truth(prepared_followed, followed, other, here, true_here, arm)
                 if at_arm == 0 and mine_at is ordered[0][0]:
                     _record_draw(captured, seed, capture_seeds, inputs, dew, other, true_here)
@@ -1144,9 +1147,24 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
             per_example_rows[at_arm].append(stacked_rows[at_arm])
     drawn = [_drawn_from(names, widths, evidence[at_arm], per_example[at_arm] if examples else None,
                         per_example_rows[at_arm] if examples else None) for at_arm in range(len(arms))]
+    return _assembled(drawn, library_fn, library_leaves, library_also, len(arms) - len(also))
+
+
+def _refused_orders(orders, references: Sequence) -> None:
+    """A site drawing `orders` of its draws whose references are recorded refused: a recorded reference holds
+    its recorded draws alone (`_drawn`)."""
+    if orders is not None and any(getattr(fn, "recorded", False) for fn in references):
+        raise ValueError("a recorded reference holds its recorded draws alone, never another order of them")
+
+
+def _assembled(drawn: list, library_fn, library_leaves: Sequence[str], library_also: int | None,
+               further: int) -> list:
+    """`_drawn`'s draws of each arm as its verdicts read them: the reference's first, against the larger of it
+    and the library arm on `library_leaves` where there is one, then each further reference's from `further`
+    on, the one at `library_also` against the library arm too."""
     first = drawn[0] if library_fn is None else drawn[0].against_larger(drawn[1], library_leaves)
     return [first, *(draws if at != library_also else draws.against_larger(drawn[1], library_leaves)
-                     for at, draws in enumerate(drawn[len(arms) - len(also):]))]
+                     for at, draws in enumerate(drawn[further:]))]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1257,7 +1275,16 @@ def _recorded(label: str, drawn_for, verdict: "Verdict", arms, upto: int | None 
         return {"draws": draws, "refused": _mode_of(arms), "heavy": None if held is None else held.digest(),
                 "host": host_class()}
     return record_units(label, payload, upto=upto, offset=offset, verdict=verdict,
-                        phases=lambda: {"weighing": (weighed or {}).get("seconds", 0.0), **(first or {})})
+                        phases=lambda: _phases(weighed, first))
+
+
+def _phases(weighed: dict | None, first: dict | None) -> dict:
+    """A map task's phases (`record_units`): its weighing's seconds, its first draw's and the compiles within
+    it, and each arm's seconds over its draws and its first (`ArmClock`)."""
+    held = dict(first or {})
+    clock = held.pop("clock", None)
+    arms = {} if clock is None else {"arms": dict(clock.every), "arms_first": dict(clock.first)}
+    return {"weighing": (weighed or {}).get("seconds", 0.0), **held, **arms}
 
 def _prepare_site(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, orders, library_fn,
                   also, terms, conditioning, followed, returns: bool) -> tuple[bool, bool]:
@@ -1642,16 +1669,13 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     # The site's weighing where it draws (`weighing`), built once, and the seconds that took.
     weighed: dict[str, object] = {}
     # The seconds of the first draw this process takes of the site and of its compiles (`_drawn`'s `timed`).
-    first: dict[str, float] = {}
+    first: dict[str, object] = {}
 
     def conditioning_now():
         if weighing is not None and "of" not in weighed:
-            # The site's arms' mode decided before the weighing runs its reference, on the draw and the
-            # programs the verdict decides it on (`_drawn`), so both measure the executables the arms run.
-            with summed_as_run():
-                _ynn_decided(label, arms, draw(0))
+            # The weighing runs no arm: its classes are the reference's modelled rounding (`_conditioning`).
             began = time.perf_counter()
-            weighed["of"] = weighing(given, truth_fn, ran=reference_fn)
+            weighed["of"] = weighing(given, truth_fn)
             weighed["seconds"] = time.perf_counter() - began
         return weighed.get("of")
 

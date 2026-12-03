@@ -23,6 +23,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 
 from dew.batch import document_firsts
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.aligned import aligned_sum
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
@@ -202,9 +203,8 @@ def entry_terms(key, value, weight, *, values_first: bool = False) -> list[tuple
     """A forked document's entry write's terms (`entry_write`'s) as the write lays them: from `key`
     `[..., R, Dk]` and `value` `[..., R, Dv]` each `(weight, key_r [..., Dk, 1], value_r [..., 1, Dv])`, or
     with `values_first` from `value` `[..., Dv, R]` each `(weight, value_r [..., Dv, 1], key_r [..., 1,
-    Dk])` (the TPU forked scan's layout): the one layout the write's sum (`entry_write`) and its transpose
-    (`dew.nn.aligned.aligned_cotangents`, the TPU forked scan's backward) take (row 8666). Of rank zero,
-    none."""
+    Dk])` (the TPU forked scan's layout): the one layout the write's sum (`entry_write`) and its declared
+    pullback (`dew.nn.aligned.aligned_sum`) take (row 8666). Of rank zero, none."""
     rank = key.shape[-2]
     if values_first:
         return [(weight, value[..., :, r:r + 1], key[..., r:r + 1, :]) for r in range(rank)]
@@ -223,6 +223,28 @@ def entry_write(key, value, weight, *, values_first: bool = False) -> jax.Array:
         shape = jnp.broadcast_shapes(jnp.shape(weight), key.shape[:-2] + width)
         return jnp.zeros(shape, jnp.result_type(jnp.float32, weight, key, value))
     return aligned_sum(entry_terms(key, value, weight, values_first=values_first))
+
+
+def scatter_rows(base: jax.Array, at: jax.Array, values: jax.Array) -> jax.Array:
+    """Scatter `values` `[B, D]` (or broadcastable array) into each row of `base` `[B, M]` at `at` `[B, D]`,
+    dropping out-of-range indices, inside a per-row `shard_map` over any Auto row axes so XLA GSPMD never
+    all-gathers 2D scatter indices across row shards."""
+    def body(row_base, row_at, row_values):
+        return jax.vmap(lambda row, where, written: row.at[where].set(written, mode="drop"))(
+            row_base, row_at, row_values)
+
+    entries = jnp.broadcast_to(jnp.asarray(values, base.dtype), at.shape)
+    mesh = jax.sharding.get_abstract_mesh()
+    spec_rows = logical_spec(("activation_batch",), (base.shape[0],))
+    rows = spec_rows[0] if spec_rows else None
+    auto_rows = tuple(axis for axis in mesh_axes(rows)
+                      if axis in mesh.auto_axes and mesh.shape.get(axis, 1) > 1)
+    if auto_rows and at.shape[0] == base.shape[0]:
+        spec = jax.sharding.PartitionSpec(auto_rows, None)
+        return jax.shard_map(
+            body, in_specs=(spec, spec, spec), out_specs=spec, axis_names=set(auto_rows), check_vma=False,
+        )(base, at, entries)
+    return body(base, at, entries)
 
 
 def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> Sequences:
@@ -470,7 +492,7 @@ class Forked:
         # JAX refused indices and updates split on an Explicit axis (row 9690).
         def laid(fill: int, at, values):
             base = rows_like(jnp.full((firsts.shape[0], length), fill, jnp.int32), firsts)
-            return jax.vmap(lambda row, where, value: row.at[where].set(value, mode="drop"))(base, at, values)
+            return scatter_rows(base, at, values)
 
         numbers = jnp.zeros_like(firsts) + jnp.arange(firsts.shape[1], dtype=jnp.int32)
         return (laid(-1, began, jnp.asarray(self.loads, jnp.int32)),
@@ -559,19 +581,19 @@ class AlignedDocuments:
         tok_doc = jnp.clip(found - 1, 0, documents - 1)
         tok_within = positions[None, :] - jnp.take_along_axis(firsts, tok_doc, axis=1)
         aligned = (jnp.take_along_axis(opened, tok_doc, axis=1) + tok_within).astype(jnp.int32)
-        lines = jnp.arange(rows)[:, None]
         first = jnp.where(held, chunk_starts, total)
         last_at = jnp.where(held, chunk_ends - 1, total)
-        loads = jnp.full((rows, total), -1, jnp.int32).at[lines, first].set(forked.loads, mode="drop")
-        stores = jnp.zeros((rows, total), jnp.int32).at[lines, last_at].set(forked.stores, mode="drop")
+        loads = scatter_rows(rows_like(jnp.full((rows, total), -1, jnp.int32), firsts), first, forked.loads)
+        stores = scatter_rows(rows_like(jnp.zeros((rows, total), jnp.int32), firsts), last_at, forked.stores)
         chunk_idx = jnp.arange(total, dtype=jnp.int32)
         chunk_doc = jax.vmap(lambda row: jnp.searchsorted(row, chunk_idx, side="right"))(chunk_ends)
         alive = chunk_doc < documents
         chunk_doc = jnp.minimum(chunk_doc, documents - 1)
-        last = jnp.zeros((rows, total), jnp.bool_).at[lines, last_at].set(True, mode="drop")
+        last = scatter_rows(rows_like(jnp.zeros((rows, total), jnp.bool_), firsts), last_at,
+                            jnp.ones_like(last_at, jnp.bool_))
         final = last & (chunk_doc == tok_doc[:, -1:])
-        within = jax.vmap(lambda row, at, vals: row.at[at].set(vals))(
-            jnp.zeros((rows, total * chunk), jnp.int32), aligned, tok_within)
+        within = scatter_rows(rows_like(jnp.zeros((rows, total * chunk), jnp.int32), firsts), aligned,
+                              tok_within)
         return cls(aligned, loads, stores, total * chunk, chunk_doc, alive, last, final, within)
 
     def laid(self, *operands):

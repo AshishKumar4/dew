@@ -2,6 +2,7 @@
 tests/check1_judge.py): a judge judges a site as the site judges itself whole, runs no truth, and judges a
 test from its map tasks' records alone."""
 
+import dataclasses
 import json
 
 import jax
@@ -118,32 +119,6 @@ def test_a_site_sharded_across_map_tasks_is_judged_by_their_pooled_draws_as_whol
     monkeypatch.setattr(map_judge, "python", lambda: "3.14")
     with pytest.raises(GateFailure):
         as_test("one_site", halved, pool=str(tmp_path / "pythons"))
-
-
-def test_a_pool_of_map_tasks_on_two_host_classes_is_refused(tmp_path, monkeypatch):
-    """A site's map tasks each record the host class they ran on (`map_judge.host_class`): one class's pool
-    is judged, and a pool of two (train 1089's image SFT site: 165 map tasks on one CPU class, 7 on another,
-    whose unweighed judge escalated on their difference) is refused (`PoolRefused`), naming them, never
-    judged."""
-    import os
-
-    import reference_error
-    from check1_wire import DRAWS
-    from map_judge import PoolRefused
-
-    def on(classes):
-        def site():
-            span = os.environ.get(DRAWS)
-            if span is not None:
-                monkeypatch.setattr(reference_error, "host_class", lambda: classes[span], raising=False)
-            assert_as_exact(jnp.matmul, jnp.matmul, a_product_draw, "a product", seeds=16)
-        return site
-
-    sharded_site(monkeypatch, tmp_path / "one class", [(0, 40), (40, 80)],
-                 on({"0:40": "AuthenticAMD-25-17", "40:80": "AuthenticAMD-25-17"}))
-    with pytest.raises(PoolRefused):
-        sharded_site(monkeypatch, tmp_path / "two classes", [(0, 40), (40, 80)],
-                     on({"0:40": "AuthenticAMD-25-17", "40:80": "AuthenticAMD-26-17"}))
 
 
 def test_a_record_holding_fewer_draws_than_its_seeds_is_refused(tmp_path, monkeypatch):
@@ -298,3 +273,78 @@ def test_a_later_stage_runs_no_arm_again():
         assert_moves(original, jnp.matmul, a_product_draw, "a change that moves nothing", seeds=16,
                      truth_fn=jnp.matmul)
     assert len(ran) == staged_units(16) + 1
+
+
+def _two_class_pool(first: tuple[float, float], second: tuple[float, float], piece: int, seed: int,
+                    *, late_fault: bool = False) -> list:
+    """A one-leaf site's map tasks' records over (1 + REDRAW) x 32 seeds in pieces of `piece`, alternating
+    between host classes "A" and "B": each draw's errors log-normal around a common size, Dew's `ratio`
+    times the reference's, each arm's log error spread by `noise` (`first`, `second`: a class's (ratio,
+    noise)). With `late_fault`, Dew's worst row on A's last piece's first draw ten units past its size,
+    and the reference's on B's first piece's first draw: pooled, the two worst rows match; A's alone, its
+    own reference's is one unit (row 15169's reviewer's case)."""
+    import numpy as np
+
+    from dew.parity import NO_ZERO_ROWS, _Draws
+    from dew.parity_stages import REDRAW
+
+    rng, pieces, at = np.random.default_rng(seed), [], 0
+    for index in range((1 + REDRAW) * 32 // piece):
+        host, (ratio, noise) = ("A", first) if index % 2 == 0 else ("B", second)
+        base = np.log(rng.uniform(0.5, 2.0, size=(piece, 1)) * 1e-12)
+        theirs = base + 2 * noise * rng.standard_normal((piece, 1))
+        mine = base + 2 * (np.log(ratio) + noise * rng.standard_normal((piece, 1)))
+        worst = np.stack([mine / 2 - 1.0, theirs / 2 - 1.0], axis=-1)
+        count = (1 + REDRAW) * 32 // piece
+        lasts = {"A": count - 1 - (count - 1) % 2, "B": 1}
+        if late_fault and index == lasts[host]:
+            worst[0, 0, 0 if host == "A" else 1] = np.log(10.0)
+        draws = _Draws(["leaf"], mine, theirs, worst, [[NO_ZERO_ROWS] for _ in range(piece)],
+                       np.ones((piece, 1), bool), (8,))
+        pieces.append((at, at + piece, {"draws": [draws], "refused": None, "heavy": None, "host": host}))
+        at += piece
+    return pieces
+
+
+def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passes_alone(monkeypatch):
+    """A site's pool of map tasks on two host classes (CI pins no CPU), its check undecided over the pool
+    (Inconclusive: one class's draws centred apart from the other's, its spread past the tail test's), is
+    judged class by class over each class's own draws, and passes where each does (train 1598's decision
+    step over a scanned context backbone, on par on an EPYC 7713 alone and on a 9684X alone), each class
+    judged on every draw it holds: one with a fault on a later draw of its own, passing on its first
+    stage's draws, fails (row 15169). A pool the check decides over (GateFailure) stays a failure, no class
+    judged for it."""
+    import check1_judge
+    from check1_judge import Verdict, _by_class, _judged_pooled, _passes_alone, _pooled_draws, _verdicts
+
+    from dew.parity import Inconclusive
+
+    verdict = Verdict(seeds=32, labels=("two classes",), powers=(1,), library=False)
+
+    def pooled(pieces):
+        monkeypatch.setattr(check1_judge, "pooled_units", lambda label, units=None: pieces)
+        drawn_for, refused = _pooled_draws("two classes", 1)
+        return lambda: _verdicts(drawn_for, verdict, [], lambda: refused)
+
+    undecided = _two_class_pool((0.912, 0.727), (1.369, 0.268), 16, 1348)
+    with pytest.raises(Inconclusive):
+        pooled(undecided)()
+    classes = _by_class("two classes", 1, undecided)
+    assert sorted(classes) == ["A", "B"]
+    assert all(_passes_alone(host, drawn, held, verdict, None) for host, (drawn, held) in classes.items())
+    _judged_pooled("two classes", verdict)
+
+    # A class judged alone reads every draw it holds (row 15169, its reviewer's case): Dew's worst row on a
+    # late draw of A's ten units past its size, the reference's there one, beside a reference row of ten on
+    # B. A's first stage's 32 draws pass by themselves; its 80 fail.
+    late = _two_class_pool((1.0, 0.1), (1.0, 0.1), 16, 7, late_fault=True)
+    drawn, held = _by_class("two classes", 1, late)["A"]
+    _verdicts(drawn, dataclasses.replace(verdict, labels=("A's first stage",)), [], lambda: None)
+    assert held == 80 and not _passes_alone("A", drawn, held, verdict, None)
+
+    over = _two_class_pool((1.444, 0.206), (1.221, 0.639), 8, 870)
+    with pytest.raises(GateFailure) as decided:
+        pooled(over)()
+    assert not isinstance(decided.value, Inconclusive)
+    with pytest.raises(GateFailure):
+        _judged_pooled("two classes", verdict)

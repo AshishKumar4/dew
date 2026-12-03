@@ -141,6 +141,15 @@ class Phase:
         """Where the phase's run stops before its end, as `Trainer.fit` takes it."""
         return None if self.pause is None else Pause(self.pause)
 
+    @property
+    def whole(self) -> bool:
+        """Whether the phase's run trains from its start to its end in its one process: a cell's own
+        (`CELL`), and the resume claim's uninterrupted run (`resumption`), which is a first cell's own where
+        its scenario trains alone (tests/test_scenario_runs.py's `Scenario.trains_alone`). What a cell's run
+        is held to past its steps (a JEPA encoder's average, `scenario_called.jepa_trained`) holds on either
+        (row 15211: held on `CELL` alone, a first cell's encoder went unchecked)."""
+        return self.pause is None and self.resume != "require"
+
     def entered(self) -> None:
         """Compile into the phase's cache from here on, where it names one (`enable_compilation_cache`), and
         count the process's persistent-cache events from here on (`count_compilation_cache`): a run made
