@@ -2270,8 +2270,10 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
     (the template's backward is its own), so its derivation takes their maximum over the raw products and
     scales it once a row (`rules.UNDIFFERENTIATED`, the same bits: a finite positive factor keeps their
     order), FA3's arithmetic, where a multiply a logit fed only the maximum (M-NA-95b: 142.9M FMULs
-    against FA3's 72.5M on a GH200's causal d128 forward). The exponent's argument can use one fused
-    multiply-add a logit (`rules._contracted`). Its derived forms (`derived_forms`) compute
+    against FA3's 72.5M on a GH200's causal d128 forward); extracted exactly (`derive.Reduction.exact`),
+    where the greedy extraction kept the maximum over the scaled logits that the multiply shares with the
+    exponent, above the optimum. The exponent's argument can use one fused multiply-add a logit
+    (`rules._contracted`). Its derived forms (`derived_forms`) compute
     the walk (`plain_step`, `merge`, `finish`), on par with XLA's against float64 (docs/design/algebra.md).
     For the accurate form (`natural`, `Forward.natural`), the derivation evaluates its exponential
     (`natural_exp`) and compensated rescale (`natural_carried`) as written. Over scaled logits it holds
@@ -2296,7 +2298,7 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
         stated = {} if raw is None else {"exponential": fold_exp,
                                          "rescale": lambda m, safe: fold_exp(m - safe, raw)}
     return derive.Reduction(walked, {"logits": tile, "values": ("keys", "width")}, walked="keys",
-                            exponent=2 if base2 else "e", undifferentiated=True, **stated)
+                            exponent=2 if base2 else "e", undifferentiated=True, exact=True, **stated)
 
 
 @functools.cache
