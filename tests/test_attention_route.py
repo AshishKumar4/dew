@@ -1765,6 +1765,35 @@ def test_a_value_given_as_its_keys_leading_columns_reaches_the_mosaic_forward_on
     assert sliced and not any(sliced), sliced
 
 
+def test_a_value_of_its_keys_columns_under_a_key_prologue_taken_first_streams_the_keys_as_given():
+    """`KeyColumns(512)` of 576-wide keys under a key prologue whose side is each key head's own
+    (`Kind.HEAD`, which the template's kernels cannot place over the shards' query heads, so the call applies
+    it first, `_prologues_in`), lowered for an H100 on its Mosaic mainloop: no launch reads the key's slot as
+    its values, which are the keys as given, not as the prologue turned them (row 15208: the launch read
+    the prologued keys as its values, all-one values attending to twos)."""
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    query = jax.ShapeDtypeStruct((1, 256, 4, 576), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, 256, 2, 576), jnp.bfloat16)
+    scale = jax.ShapeDtypeStruct((2,), jnp.float32)
+
+    def scaled(tile, positions, factor):
+        del positions
+        return (tile.astype(jnp.float32) * factor).astype(tile.dtype)
+
+    def attend(query, key, scale):
+        return attention.scaled_dot_product_attention(
+            query, key, attention.KeyColumns(512), causal=True, implementation="template",
+            key_prologue=Hook(scaled, (Side(scale, template.Kind.HEAD),)))
+
+    with generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"):
+        lowered = jax.jit(attend).trace(query, key, scale).lower(lowering_platforms=("cuda",))
+    keyed = [call.operands[2] == call.operands[1] for call in custom_calls(lowered)
+             if call.target == "mosaic_gpu_v2"]
+    assert keyed and not any(keyed), keyed
+
+
 def test_a_value_given_as_its_keys_leading_columns_is_a_static_argument_of_a_jitted_call():
     """`KeyColumns` passed through `jax.jit` stays its width, never a tracer (a static pytree node): the
     jitted call is the eager one, bitwise."""
