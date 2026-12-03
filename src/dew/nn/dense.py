@@ -705,14 +705,13 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
 
 def _epilogued(layer: nn.Dense, inputs: Array, kernel: Array, bias: Array, stored: Array) -> bool:
     """Whether `layer`'s whole product of its promoted `inputs` and `kernel` takes its bias (`bias` promoted,
-    `stored` as it holds it) in the template launch's epilogue, as its dispatch takes it
-    (`projections.dot_general`, `projections.takes_bias`): a bias rounded once with the product
+    `stored` as it holds it) in the template launch's epilogue: the decision its dispatch takes
+    (`projections.bias_hook`, after a recipe and a mesh's map), a bias rounded once with the product
     (`_rounds_once`, its stored fp32 one) or one no wider than the output."""
     once = _rounds_once(layer, inputs, kernel, bias, stored)
-    if not once and jnp.result_type(inputs.dtype, bias.dtype) != inputs.dtype:
-        return False
-    rows = jax.ShapeDtypeStruct((math.prod(inputs.shape[:-1]), inputs.shape[-1]), inputs.dtype)
-    return projections.takes_bias(rows, kernel, stored if once else bias, inputs.dtype, layer.precision)
+    hook = projections.bias_hook(inputs, kernel, stored if once else bias, inputs.dtype, layer.precision,
+                                 projections.kernel_path(layer), widened=once)
+    return hook is not None
 
 
 def _held(leaf: jax.Array | np.ndarray | None, shape: tuple[int, ...]) -> bool:
