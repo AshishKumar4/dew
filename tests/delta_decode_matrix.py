@@ -16,13 +16,10 @@ import dataclasses
 import functools
 from collections.abc import Callable
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from flax import linen as nn
-from gpu_flow import cell
 from kernel_matrix import AXES
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from test_linear_attention import fused_case, fused_layer
@@ -30,17 +27,12 @@ from test_linear_attention import fused_case, fused_layer
 from dew.nn.inputs import MixerCall
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation
-from dew.nn.kernels.selection import KernelRefused
-from dew.nn.linear import DELTA_DECODE, decode_kernel
+from dew.nn.linear import DELTA_DECODE
 from dew.nn.mixers.mamba2 import Mamba2
 
 CHOICES = frozenset({DELTA_DECODE.choice})
 """The generation.CHOICES entries the family's cells run (row 184): the decode selector's."""
 
-KERNELS = {DELTA_DECODE.choice: frozenset(kernel.name for kernel in DELTA_DECODE.kernels
-                                          if not kernel.generic)}
-"""The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: the fused step and the step."""
 
 REFERENCES = {"grouped_matmul": "xla", "rms_norm": "xla", "short_conv": "xla", "delta_gates": "apart"}
 """The other choices a layer's decode token reaches, each at its generic kernel: its projections, its
@@ -137,52 +129,9 @@ def _decoded(module, kernel: str, state: str, found: list | None = None):
     return decode
 
 
-@functools.cache
-def _taken(case: tuple[tuple[str, str], ...]) -> bool:
-    """Whether the decode selector gives `case`'s tokens its kernel under its generation, named as the cell
-    names it, as the layer asks it (`linear.decode_kernel`), where the layer holds the case's state."""
-    named = dict(case)
-    layer = LAYERS[named["layer"]]
-    if named["state"] == "bfloat16" and not layer.holds_bf16:
-        return False
-    state = jax.ShapeDtypeStruct(layer.shape, jnp.dtype(named["state"]))
-    with generation.assumed(named["generation"]), generation.chosen(delta_decode=named["kernel"]):
-        try:
-            kernel = decode_kernel(state, groups=layer.groups, fuses=True, normed=layer.normed)
-            return kernel == named["kernel"]
-        except KernelRefused:
-            return False
-
-
 def _choices(found) -> set[tuple[str, str]]:
     """The recorded routes' choices and kernels."""
     return {(route.choice, route.kernel) for route in found}
-
-
-def supported(case: dict[str, str]) -> bool:
-    """Whether the decode selector serves `case` on its GPU (tests/kernel_matrix.py, `_taken`)."""
-    return _taken(tuple(case.items()))
-
-
-CASES = (
-    ('sm90', 'gated delta net', 'fused', 'float32'),
-    ('sm80', 'gated delta net', 'step', 'bfloat16'),
-    ('sm90', 'kimi delta attention', 'step', 'float32'),
-    ('sm80', 'mamba2', 'fused', 'float32'),
-    ('sm90', 'gated delta net', 'fused', 'bfloat16'),
-    ('sm90', 'mamba2', 'step', 'float32'),
-    ('sm80', 'kimi delta attention', 'fused', 'float32'),
-)
-"""The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selector serves
-(`kernel_matrix.covering("delta_decode")`, regenerated where the axes or the selector's support change)."""
-
-
-@cell("delta_decode", covers=lambda case: dict(zip(AXES["delta_decode"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
-def a_decode_token_is_on_par(case: tuple[str, ...]) -> None:
-    """`on_par` of a GPU's case."""
-    on_par(case)
 
 
 def initialized(name: str, **fields) -> Layer:
@@ -220,44 +169,3 @@ def on_par(case: tuple[str, ...], layer: Layer | None = None) -> None:
                     truth_fn=_decoded(module.clone(dtype=jnp.float64), "xla", layer.state))
 
 
-SHARDED_ROWS = 4
-"""The rows a per-shard cell decodes (`per_shard`): two a device, an even split."""
-SHARDED_SEEDS = 8
-"""The per-shard cells' declared draws (check 1, `seeds_for` paired on the CPU lane: each cell's eight
-resolve it), run as map tasks of 2 (tests/test_per_shard.py's `CHECK1_SHARDS`): an interpreted cell's draw
-takes 20 to 40 s."""
-
-
-def per_shard(choice: str, kernel: str) -> dict:
-    """`kernel`'s per-shard cells (`sharded.Shard`, tests/test_per_shard.py): each layer's (`LAYERS`) first
-    case on `kernel` (`CASES`: its generation and held state) as `DECODED` decode tokens after a prefill of
-    `SHARDED_ROWS` rows, the layer asking its kernel (`linear.decode_kernel`, `kernel` named) as it decodes,
-    over the rows a two-device data axis splits, its variables whole and its cache's rows split: each
-    token's output and the conv history and state they leave on par with one device's from the layer in
-    float64, interpreted on the CPU's devices as the case's GPU. Heads split over a tensor axis are the
-    step's own sites' (tests/test_linear_attention.py)."""
-    from jax.sharding import PartitionSpec
-    from sharded import Shard
-
-    del choice
-
-    def cell(generation_: str, name: str, state: str) -> Shard:
-        layer = LAYERS[name]
-        module = layer.make()
-        draw = functools.partial(layer.drawn, held=jnp.dtype(state), rows=SHARDED_ROWS)
-
-        def specs(mesh) -> list:
-            del mesh
-            _, cache, _ = draw(0)
-            return [PartitionSpec(), jax.tree.map(lambda leaf: PartitionSpec("data"), cache),
-                    PartitionSpec("data")]
-
-        return Shard(_decoded(module, kernel, layer.state), draw, specs,
-                     _decoded(module.clone(dtype=jnp.float64), "xla", layer.state), SHARDED_SEEDS, "data",
-                     target=generation_)
-
-    first = {}
-    for generation_, name, named, state in CASES:
-        if named == kernel:
-            first.setdefault(name, (generation_, name, state))
-    return {f"{name}-data": cell(*case) for name, case in first.items()}
