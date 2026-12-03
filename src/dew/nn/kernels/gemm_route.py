@@ -133,6 +133,26 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     return True
 
 
+def _restricted(ba):
+    """A grouped call's binding (`ba`) with its epilogue as the launch it emits holds it, restricted to a
+    tile (`locality.epilogue_restriction`), so its pins are read as that launch reads them (row 15303); as
+    it is where none is bound or the whole program runs it."""
+    import dataclasses
+
+    import tokamax
+
+    from dew.nn.kernels.templates.gemm.locality import epilogue_restriction
+
+    hooks = ba.arguments.get('hooks')
+    if hooks is None or hooks.epilogue is None or ba.arguments.get('dense'):
+        return ba
+    checked = epilogue_restriction(ba)
+    if checked is None or checked is hooks.epilogue:
+        return ba
+    restricted = dataclasses.replace(hooks, epilogue=checked, epilogue_broadcast=())
+    return tokamax.BoundArguments(ba.op, {**ba.arguments, 'hooks': restricted})
+
+
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:
     """Whether `hooked`'s Mosaic launch keeps `plain`'s family, decode orientation/splits and scheduled wave
     count, and on multi-wave calls its residency and ring depth: pulling a multi-side epilogue into a
@@ -153,7 +173,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
     with generation.as_target(plain.call.target):
         try:
             p_tile = p_template.taken(p_ba)
-            h_tile = h_template.taken(h_ba)
+            h_tile = h_template.taken(_restricted(h_ba))
         except tuning.Unpinnable:
             return False
     if not (isinstance(p_tile, tiling.Tiles) and isinstance(h_tile, tiling.Tiles)):

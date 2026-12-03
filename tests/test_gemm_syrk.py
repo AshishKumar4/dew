@@ -1,5 +1,5 @@
-"""Muon SYRK upper-triangle Gram (`gemm.symmetric_gram`) and fused symmetric polynomial epilogue
-(`gemm.symmetric_polynomial`) on the shared Mosaic toolkit (row 11941)."""
+"""Muon SYRK upper-triangle Gram (`symmetric_gram`) and fused symmetric polynomial epilogue
+(`symmetric_polynomial`) on the shared Mosaic toolkit (row 11941)."""
 
 import functools
 
@@ -12,7 +12,8 @@ from generation_support import INTERPRETS, lowers
 from kernel_compile import compile_mosaic_kernels
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import gemm, generation, grouped_launch
+from dew.nn.kernels import gemm, generation, grouped_launch, symmetric
+from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 from dew.nn.kernels.templates.gemm import syrk, tiling
 
 pytestmark = pytest.mark.kernel
@@ -38,7 +39,7 @@ def test_upper_tile_is_exact_bijection(side):
                           ((2, 300, 128), False), ((2, 2, 128, 128), False)],
                          ids=["fat", "tall", "ragged-300", "4d-batch"])
 def test_symmetric_gram_holds_check_1_and_vjp(shape, transpose):
-    """`gemm.symmetric_gram` (`X @ X^T` and `X^T @ X`, including ragged `m` and multi-batch inputs) and its
+    """`symmetric_gram` (`X @ X^T` and `X^T @ X`, including ragged `m` and multi-batch inputs) and its
     reverse-mode gradient hold check 1 against XLA and float64 truth (row 11941)."""
     axis = len(shape) - 2 if transpose else len(shape) - 1
     batch = tuple(range(len(shape) - 2))
@@ -53,7 +54,7 @@ def test_symmetric_gram_holds_check_1_and_vjp(shape, transpose):
 
     def native(x, cot):
         with generation.chosen(syrk="mosaic"):
-            y, pull = jax.vjp(lambda a: gemm.symmetric_gram(a, transpose=transpose, interpret_on_cpu=True), x)
+            y, pull = jax.vjp(lambda a: symmetric_gram(a, transpose=transpose, interpret_on_cpu=True), x)
             (dx,) = pull(cot)
         return y, dx
 
@@ -73,7 +74,7 @@ def test_symmetric_gram_holds_check_1_and_vjp(shape, transpose):
 @INTERPRETS
 @pytest.mark.parametrize("side", [128, 300], ids=["aligned-128", "ragged-300"])
 def test_symmetric_polynomial_and_newton_schulz_hold_check_1(side):
-    """`gemm.symmetric_polynomial` (`c0*I + c1*A + c2*(A@A)` with traced coefficients, value + VJP) and a
+    """`symmetric_polynomial` (`c0*I + c1*A + c2*(A@A)` with traced coefficients, value + VJP) and a
     2-step Newton-Schulz orthogonalization loop hold check 1 via `assert_as_exact` (row 11941)."""
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -85,7 +86,7 @@ def test_symmetric_polynomial_and_newton_schulz_hold_check_1(side):
 
     def native(a, coeffs, cot):
         with generation.chosen(syrk="mosaic"):
-            y, pull = jax.vjp(lambda x, c: gemm.symmetric_polynomial(x, c, interpret_on_cpu=True), a, coeffs)
+            y, pull = jax.vjp(lambda x, c: symmetric_polynomial(x, c, interpret_on_cpu=True), a, coeffs)
             da, dc = pull(cot)
         return y, da, dc
 
@@ -136,7 +137,7 @@ def test_syrk_polynomial_pinned_ragged_tile_and_skew_cotangent():
     eye = jnp.eye(8, dtype=jnp.float32)[None]
     skew = jnp.asarray(np.triu(np.arange(64, dtype=np.float32).reshape(8, 8), 1))[None]
     skew = skew - jnp.swapaxes(skew, -1, -2)
-    _, pull = jax.vjp(lambda x: gemm.symmetric_polynomial(x, jnp.asarray([0.0, 0.0, 1.0])), eye)
+    _, pull = jax.vjp(lambda x: symmetric_polynomial(x, jnp.asarray([0.0, 0.0, 1.0])), eye)
     (da_skew,) = pull(skew)
     np.testing.assert_array_equal(np.asarray(da_skew), 2.0 * np.asarray(skew))
 
@@ -147,7 +148,7 @@ def test_syrk_polynomial_pinned_ragged_tile_and_skew_cotangent():
             syrk.syrk(bf16_x, tiles=tile_128, out_dtype=jnp.int8, multiprocessors=1,
                       interpret=grouped_launch.INTERPRETED)
         with generation.routes() as seen:
-            out = gemm.symmetric_gram(bf16_x, out_dtype=jnp.int8, interpret_on_cpu=True)
+            out = symmetric_gram(bf16_x, out_dtype=jnp.int8, interpret_on_cpu=True)
         assert out.dtype == jnp.int8
         assert any(route.kernel == "xla" for route in seen), seen
 
@@ -163,29 +164,29 @@ def test_unforced_syrk_skips_mosaic_certification_while_forced_certifies():
     x = jax.ShapeDtypeStruct((4, 150, 200), jnp.bfloat16)
     before_default = {id(c) for c in report.certifications()}
     with report.refusals(), report.certifying(generation.compile_only_gpus("sm90")[0]):
-        lowered_for(lambda operand: gemm.symmetric_gram(operand), (x,), "sm90")
+        lowered_for(lambda operand: symmetric_gram(operand), (x,), "sm90")
     assert not [c for c in report.certifications()
                 if id(c) not in before_default and c.op == type(syrk.MOSAIC_SYRK).__name__]
 
     before_forced = {id(c) for c in report.certifications()}
     with (report.refusals(), report.certifying(generation.compile_only_gpus("sm90")[0]),
           generation.chosen(syrk="mosaic")):
-        lowered_for(lambda operand: gemm.symmetric_gram(operand), (x,), "sm90")
+        lowered_for(lambda operand: symmetric_gram(operand), (x,), "sm90")
     assert any(id(c) not in before_forced and c.op == type(syrk.MOSAIC_SYRK).__name__
                for c in report.certifications())
 
 
 @pytest.mark.parametrize("other", ["mosaic", "cutlass", "triton"])
 def test_naming_the_grouped_products_kernel_leaves_muons_symmetric_products_their_own(other):
-    """Muon's symmetric Gram and Newton-Schulz polynomial (`gemm.SYRK`) select under their own choice
+    """Muon's symmetric Gram and Newton-Schulz polynomial (`symmetric.SYRK`) select under their own choice
     (`syrk`): naming the grouped products' kernel (`grouped_matmul`) routes no SYRK call to it nor refuses
     one, each symmetric product on an sm90's routes the default's, as `syrk` unnamed takes it (row 12485)."""
     x = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
 
     def routes_of(**named):
         with generation.assumed("sm90"), generation.chosen(**named), generation.routes() as found:
-            jax.eval_shape(gemm.symmetric_gram, x)
-            jax.eval_shape(lambda a: gemm.symmetric_polynomial(a, (3.4445, -4.7750, 2.0315)),
+            jax.eval_shape(symmetric_gram, x)
+            jax.eval_shape(lambda a: symmetric_polynomial(a, (3.4445, -4.7750, 2.0315)),
                            jax.ShapeDtypeStruct((4, 128, 128), jnp.bfloat16))
         return [(route.choice, route.kernel) for route in found if route.choice == "syrk"]
 
@@ -210,7 +211,7 @@ def test_a_named_syrk_polynomial_refuses_split_coefficients():
     a = jnp.asarray((draw + draw.T) / 16, jnp.bfloat16)
     coeffs = jnp.asarray([3.4445, -4.775, 2.0315], jnp.float32)
     whole, split = NamedSharding(mesh, PartitionSpec()), NamedSharding(mesh, PartitionSpec("x"))
-    polynomial = jax.jit(lambda a, c: gemm.symmetric_polynomial(a, c, symmetric=True, interpret_on_cpu=True))
+    polynomial = jax.jit(lambda a, c: symmetric_polynomial(a, c, symmetric=True, interpret_on_cpu=True))
     with generation.chosen(syrk="mosaic"):
         with pytest.raises(selection.KernelRefused):
             polynomial(jax.device_put(a, whole), jax.device_put(coeffs, split))
@@ -282,7 +283,7 @@ def test_syrk_derives_square_tile_on_tpu():
 
 
 def test_newton_schulz_and_syrk_xla_fallback_numerics():
-    """`gemm.symmetric_gram` (bf16/fp32/complex64), `gemm.symmetric_polynomial` (fp32/complex64), and
+    """`symmetric_gram` (bf16/fp32/complex64), `symmetric_polynomial` (fp32/complex64), and
     `newton_schulz` (fp32/complex64 across all four preconditionings: frobenius, spectral, aol, schatten)
     stay bit-equal (`assert_array_equal`) to direct `batched_product`; bf16 `symmetric_polynomial` and bf16
     `newton_schulz` accumulate in fp32 (holding check 1 against float64 truth and exact `-I/512` witness),
@@ -296,13 +297,13 @@ def test_newton_schulz_and_syrk_xla_fallback_numerics():
             x = jnp.asarray(rng.standard_normal(shape), dtype)
             axis = (x.ndim - 2) if transpose else (x.ndim - 1)
             ref_g = jax.jit(lambda a, ax=axis: gemm.batched_product(a, a, (ax, ax)))(x)
-            got_g = jax.jit(lambda a, t=transpose: gemm.symmetric_gram(a, transpose=t))(x)
+            got_g = jax.jit(lambda a, t=transpose: symmetric_gram(a, transpose=t))(x)
             np.testing.assert_array_equal(np.asarray(got_g), np.asarray(ref_g))
             if dtype == jnp.float32:
                 c = jnp.asarray(ns.NEWTON_SCHULZ, jnp.float32)
                 ref_p = jax.jit(lambda a, tr: tr[0] * jnp.eye(a.shape[-1], dtype=a.dtype) + tr[1] * a
                                 + tr[2] * gemm.batched_product(a, a, (a.ndim - 1, a.ndim - 2)))(ref_g, c)
-                got_p = jax.jit(lambda a, tr: gemm.symmetric_polynomial(a, tr))(ref_g, c)
+                got_p = jax.jit(lambda a, tr: symmetric_polynomial(a, tr))(ref_g, c)
                 np.testing.assert_array_equal(np.asarray(got_p), np.asarray(ref_p))
 
     for shape, transpose in [((2, 16, 24), False), ((2, 24, 16), True)]:
@@ -314,14 +315,14 @@ def test_newton_schulz_and_syrk_xla_fallback_numerics():
                 return (gemm.batched_product(held, a, (ax, ax)) if tr
                         else gemm.batched_product(a, held, (ax, ax)))
             ref_g = jax.jit(ref_zgram)(z)
-            got_g = jax.jit(lambda a, t=transpose, cj=conjugate: gemm.symmetric_gram(
+            got_g = jax.jit(lambda a, t=transpose, cj=conjugate: symmetric_gram(
                 a, transpose=t, conjugate=cj))(z)
             np.testing.assert_array_equal(np.asarray(got_g), np.asarray(ref_g))
 
         c = jnp.asarray(ns.NEWTON_SCHULZ, jnp.complex64)
         ref_p = jax.jit(lambda a, tr: tr[0] * jnp.eye(a.shape[-1], dtype=a.dtype) + tr[1] * a
                         + tr[2] * gemm.batched_product(a, a, (a.ndim - 1, a.ndim - 2)))(ref_g, c)
-        got_p = jax.jit(lambda a, tr: gemm.symmetric_polynomial(a, tr))(ref_g, c)
+        got_p = jax.jit(lambda a, tr: symmetric_polynomial(a, tr))(ref_g, c)
         np.testing.assert_array_equal(np.asarray(got_p), np.asarray(ref_p))
 
     # 2. Deterministic #12025 witness: bf16 A=I, c=(1, -1-1/512, 0) yields exact -I/512 in fp32 accumulation.
@@ -329,7 +330,7 @@ def test_newton_schulz_and_syrk_xla_fallback_numerics():
     c_witness = jnp.asarray((1.0, -1.0 - 1.0 / 512.0, 0.0), jnp.float32)
     for batch_shape in ((), (5,), (16,)):
         batched_eye = jnp.broadcast_to(eye_bf16, (*batch_shape, 8, 8))
-        got_w = jax.jit(lambda a, c: gemm.symmetric_polynomial(a, c))(batched_eye, c_witness)
+        got_w = jax.jit(lambda a, c: symmetric_polynomial(a, c))(batched_eye, c_witness)
         np.testing.assert_array_equal(np.asarray(got_w), np.asarray((-1.0 / 512.0) * batched_eye))
 
     # 3. End-to-end `newton_schulz` bit-equality on float32 and complex64 across ALL FOUR preconditionings.
@@ -409,13 +410,13 @@ def test_bf16_newton_schulz_aol_symmetry_and_fp32_poly_check_1():
     def draw_sym(seed):
         r = np.random.default_rng(12025 + seed)
         x = jnp.asarray(r.standard_normal((1, 64, 128)) / np.sqrt(128), jnp.bfloat16)
-        a = gemm.symmetric_gram(x)
+        a = symmetric_gram(x)
         s = jax.lax.rsqrt(jnp.clip(jnp.abs(a).sum(axis=-1), min=ns._FIRST_STEP_EPS))
         return a * (s[..., :, None] * s[..., None, :]), jnp.asarray(ns.NEWTON_SCHULZ, jnp.float32)
 
     for interp in (False, True):
         assert_as_exact(
-            jax.jit(lambda a, c, it=interp: gemm.symmetric_polynomial(a, c, interpret_on_cpu=it)),
+            jax.jit(lambda a, c, it=interp: symmetric_polynomial(a, c, interpret_on_cpu=it)),
             jax.jit(bf16_poly_ref), draw_sym, f"bf16 aol syrk poly interp={interp}", seeds=SEEDS,
             truth_fn=functools.partial(bf16_poly_ref, dtype=jnp.float64, out_dtype=jnp.float64),
         )
@@ -482,7 +483,7 @@ def test_syrk_interpreting_predicate():
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize("conjugate", [True, False])
 def test_complex_symmetric_gram_value_and_vjp_match_dot_general(transpose, conjugate):
-    """Complex `gemm.symmetric_gram` (`X @ X^H`, `X^H @ X`, `X @ X^T`, `X^T @ X`) and its VJP hold check 1
+    """Complex `symmetric_gram` (`X @ X^H`, `X^H @ X`, `X @ X^T`, `X^T @ X`) and its VJP hold check 1
     against `jax.lax.dot_general` from complex128 truth (row 11981)."""
     shape = (2, 12, 8) if transpose else (2, 8, 12)
     axis = 1 if transpose else 2
@@ -503,7 +504,7 @@ def test_complex_symmetric_gram_value_and_vjp_match_dot_general(transpose, conju
         return y, pull(cot.astype(dtype))[0]
 
     def dew_fn(x, cot):
-        y, pull = jax.vjp(lambda a: gemm.symmetric_gram(a, transpose=transpose, conjugate=conjugate), x)
+        y, pull = jax.vjp(lambda a: symmetric_gram(a, transpose=transpose, conjugate=conjugate), x)
         return y, pull(cot)[0]
 
     assert_as_exact(jax.jit(dew_fn), jax.jit(plain), draw,
@@ -535,10 +536,10 @@ def test_newton_schulz_reaches_mosaic_syrk_and_honors_dot_algorithm():
     with generation.chosen(syrk="mosaic"):
         with (configured_precision(jax.lax.DotAlgorithmPreset.TF32_TF32_F32),
               pytest.raises(selection.KernelRefused)):
-            lowered_for(lambda a: gemm.symmetric_gram(a), (x,), "sm90")
+            lowered_for(lambda a: symmetric_gram(a), (x,), "sm90")
         for preset in (jax.lax.DotAlgorithmPreset.BF16_BF16_F32, jax.lax.Precision.HIGHEST):
             with configured_precision(preset), generation.routes() as seen:
-                lowered_for(lambda a: gemm.symmetric_gram(a), (x,), "sm90")
+                lowered_for(lambda a: symmetric_gram(a), (x,), "sm90")
             assert any(r.kernel == "mosaic" for r in seen), (preset, seen)
 
 
@@ -573,21 +574,21 @@ def test_syrk_measured_gates_grams_and_polynomials_to_measured_bf16_cells():
     # on XLA.
     for shape in ((28, 2560, 4096), (29, 2560, 4096)):
         with generation.routes() as measured_seen:
-            lowered_for(lambda a: gemm.symmetric_gram(a),
+            lowered_for(lambda a: symmetric_gram(a),
                         (jax.ShapeDtypeStruct(shape, jnp.bfloat16),), "sm90")
         assert any(r.kernel == "mosaic" for r in measured_seen), (shape, measured_seen)
     # A polynomial its caller states symmetric (a Gram's, Newton-Schulz's) takes the launch; a square operand
     # of any values keeps XLA's program, whose `a @ a` the launch's mirrored upper triangle is not.
-    for symmetric, kernel in ((True, "mosaic"), (False, "xla")):
+    for stated, kernel in ((True, "mosaic"), (False, "xla")):
         with generation.routes() as polynomial_seen:
-            lowered_for(lambda a, symmetric=symmetric: gemm.symmetric_polynomial(
-                a, jnp.asarray([3.4445, -4.7750, 2.0315]), symmetric=symmetric),
+            lowered_for(lambda a, stated=stated: symmetric_polynomial(
+                a, jnp.asarray([3.4445, -4.7750, 2.0315]), symmetric=stated),
                 (jax.ShapeDtypeStruct((28, 2560, 2560), jnp.bfloat16),), "sm90")
-        assert {r.kernel for r in polynomial_seen if r.choice == "syrk"} == {kernel}, (symmetric,
+        assert {r.kernel for r in polynomial_seen if r.choice == "syrk"} == {kernel}, (stated,
                                                                                     polynomial_seen)
     for shape, out_dtype in (((1, 512, 512), jnp.bfloat16), ((28, 2560, 4096), jnp.float32)):
         with generation.routes() as unmeasured_seen:
-            lowered_for(lambda a, dt=out_dtype: gemm.symmetric_gram(a, out_dtype=dt),
+            lowered_for(lambda a, dt=out_dtype: symmetric_gram(a, out_dtype=dt),
                         (jax.ShapeDtypeStruct(shape, jnp.bfloat16),), "sm90")
         assert all(r.kernel != "mosaic" for r in unmeasured_seen), (shape, out_dtype, unmeasured_seen)
 
@@ -599,7 +600,7 @@ def test_syrk_portable_row_strip_chunking_matches_full_poly_across_ranks_and_odd
     coeffs = jnp.asarray([3.4445, -4.7750, 2.0315], jnp.float32)
     for shape in ((131, 131), (1, 128, 128), (3, 67, 67)):
         x = jnp.asarray(rng.integers(-3, 4, size=shape), jnp.bfloat16) / jnp.bfloat16(16.0)
-        got = gemm._syrk_portable(x, coeffs, transpose=False, conjugate=False, precision=None,
+        got = symmetric._syrk_portable(x, coeffs, transpose=False, conjugate=False, precision=None,
                                   out_dtype=jnp.bfloat16)
         sq = jax.lax.dot_general(
             x, x, (((x.ndim - 1,), (x.ndim - 2,)), (tuple(range(x.ndim - 2)), tuple(range(x.ndim - 2)))),
