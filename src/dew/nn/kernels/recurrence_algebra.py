@@ -111,6 +111,20 @@ LOG2_E = math.log2(math.e)
 
 
 @program
+def constant_prefix(slope, count):
+    """A token-independent scalar log slope in base 2, at each chunk's exact live token count.
+    Split both constant products at FP32 precision as in `prefix`; no sequence reduce-window or
+    token-sized log-decay operand.
+    """
+    scale = np.float32(LOG2_E)
+    hi, lo = two_product(slope, jnp.full_like(slope, scale), bit_split=True)
+    lo = lo + slope * np.float32(LOG2_E - float(scale))
+    ticks = count[..., None]
+    prefix, error = two_product(hi, ticks, bit_split=True)
+    return prefix, error + lo * ticks
+
+
+@program
 def prefix(g):
     """The decay's prefix within each chunk, compensated, in base 2: `g` `[..., C, H]` (natural log) to `(hi,
     lo)`, each token's `g log2(e)` an exact pair (its product with log2(e)'s fp32 rounding error-free,
