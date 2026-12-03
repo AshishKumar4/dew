@@ -9,13 +9,16 @@ from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
+@pytest.mark.parametrize("target", ["sm90", "sm80"])
 @pytest.mark.parametrize("route", ["mosaic", "triton"])
 @pytest.mark.parametrize(
     "operand", ["accumulator", "expanded group side", "shared side", "unrouted tail", "tail reads first"]
 )
-def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(route, operand):
+def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(target, route, operand):
     # Group 1 starts within the first row tile; the 73rd row is outside both groups, not padding in
-    # a compiler tile. Its product is zero but the epilogue and its side's derivative still exist.
+    # a compiler tile. Its product is zero but the epilogue and its side's derivative still exist. On an
+    # A100 too, whose launches plan an epilogue's reduction scratch on a tile: a whole-output epilogue is
+    # handed off before any such plan traces it (row 15319).
     m = 73 if operand in ("unrouted tail", "tail reads first") else 72
     x = (1 + jnp.arange(m)[:, None] % 3 + jnp.arange(64)[None, :] % 3).astype(jnp.bfloat16)
     weights = jnp.stack([jnp.eye(64, dtype=x.dtype), 2 * jnp.eye(64, dtype=x.dtype)])
@@ -61,7 +64,7 @@ def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(route, operan
 
     cot = jnp.zeros((m, 64), jnp.float32).at[-1].set((jnp.arange(64) % 3) - 1)
     want, grad = jax.vjp(reference, x, weights, factor)
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul=route):
+    with generation.assumed(target), generation.chosen(grouped_matmul=route):
         out, back = jax.vjp(routed, x, weights, factor)
         gradients = back(cot)
     np.testing.assert_array_equal(out, want)
