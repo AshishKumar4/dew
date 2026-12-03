@@ -1485,36 +1485,42 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
     load_rows = [row[0] for row in FORKED] if loads is None else loads
     store_rows = [row[1] for row in FORKED] if stores is None else stores
     add_rows = ADDS if (added and adds is None) else adds
-    tables = [list(operands.state[row]) + [None] * HELD for row in range(len(documents))]
-    pieces = [[] for _ in documents]
-    finals = []
+    # One ordinary recurrence body for all independent documents. Their loads/stores still
+    # occur sequentially, exactly as in the original per-document oracle. An unrolled training
+    # program emitted a copy of the native forward and reverse launches for every document.
+    positions = jnp.arange(len(documents[0]))
+    spans = [[(row, *bounds[row][d]) for row in range(len(documents))] for d in range(len(positions))]
+    operands_by_doc = {name: jnp.stack([stacked_documents(
+        getattr(operands, name), [(r, lo * every[name], hi * every[name]) for r, lo, hi in rows],
+        longest * every[name], _neutral(hooks, name)) for rows in spans]) for name in named}
+    rows = jnp.arange(len(documents))
+    load_slots = jnp.asarray(load_rows).T
+    store_slots = jnp.asarray(store_rows).T
+    add_slots = None if add_rows is None else jnp.asarray(add_rows).T
+    entries = (None if operands.entry_key is None else
+               jnp.stack([jnp.stack([entry_write(operands, r, d) for r in range(len(rows))])
+                          for d in range(len(positions))]))
+    # One-based slots, with an immutable zero at slot 0; writing the discard slot cannot alias
+    # an entering memory.
+    table = jnp.pad(operands.state, ((0, 0), (1, HELD + 1), *((0, 0),) * (operands.state.ndim - 2)))
 
-    for document in range(len(documents[0])):
-        states = []
-        for row, row_loads in enumerate(load_rows):
-            load = row_loads[document]
-            state = tables[row][load - 1] if load else jnp.zeros_like(operands.state[row, 0])
-            if add_rows is not None and add_rows[row][document]:
-                state = state + tables[row][add_rows[row][document] - 1]
-            if operands.entry_key is not None:
-                state = state + entry_write(operands, row, document)
-            states.append(state)
-        spans = [(row, *bounds[row][document]) for row in range(len(documents))]
-        piece = dataclasses.replace(
-            operands, **{name: stacked_documents(getattr(operands, name),
-                                                 [(row, begin * every[name], end * every[name])
-                                                  for row, begin, end in spans],
-                                                 longest * every[name], _neutral(hooks, name))
-                         for name in named},
-            state=jnp.stack(states), starts=None, loads=None, stores=None, adds=None, held=0, entry_key=None,
-            entry_value=None, entry_weight=None)
-        out, finals = run(hooks, piece)
-        for row, row_stores in enumerate(store_rows):
-            begin, end = bounds[row][document]
-            pieces[row].append(out[row, :end - begin])
-            if row_stores[document]:
-                tables[row][given + row_stores[document] - 1] = finals[row]
-    return jnp.stack([jnp.concatenate(row) for row in pieces]), finals
+    def step(table, token):
+        d, fields, load, store = token
+        initial = table[rows, load]
+        if add_slots is not None:
+            initial = initial + table[rows, add_slots[d]]
+        if entries is not None:
+            initial = initial + entries[d]
+        piece = dataclasses.replace(operands, **fields, state=initial, starts=None, loads=None, stores=None,
+                                    adds=None, held=0, entry_key=None, entry_value=None, entry_weight=None)
+        out, final = run(hooks, piece)
+        dest = jnp.where(store > 0, given + store, table.shape[1] - 1)
+        return table.at[rows, dest].set(final), (out, final)
+
+    _, (outputs, finals) = jax.lax.scan(step, table, (positions, operands_by_doc, load_slots, store_slots))
+    return jnp.stack([jnp.concatenate([outputs[d, r, :end - begin]
+                                       for d, (begin, end) in enumerate(row)])
+                      for r, row in enumerate(bounds)]), finals[-1]
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=8)
@@ -1615,6 +1621,7 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                               chunk_size=CHUNK)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
+    @functools.partial(jax.jit, static_argnums=0)
     def own(hooks, piece):
         return chunk_on(kernel, hooks, piece, chunk_size=CHUNK)
 

@@ -163,7 +163,8 @@ def test_turned_halves_shares_one_pair_score_pass_with_block_isolation(group):
 
     dots = score_dots(jax.make_jaxpr(ours)(*draw(0)).jaxpr)
     assert len(dots) == 1, (group, dots)
-    assert dots[0][2][-2:] == (length, length), dots
+    groups = length // group
+    assert dots[0][2][-3:] == (groups * (groups - 1) // 2, group, group), dots
     assert_as_exact(jax.jit(ours), jax.jit(direct_crossing), draw,
                     f"turned _halves shared score pass (group={group})", seeds=8,
                     truth_fn=jax.jit(direct_crossing))

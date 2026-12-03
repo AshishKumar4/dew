@@ -107,7 +107,6 @@ To train on a script's default draw instead, pass the preset that reproduces it:
 
 To fine-tune with a low-rank adapter (LoRA) instead, `pipe.adapt(LoRA(rank=, modules=), key=)` returns the same kind of bundle with a fresh adapter on the denoiser projections that `modules` names, the way Diffusers' `target_modules` does. `to_q`, `to_k`, `to_v` and `to_out.0` are the attention projections of each family's transformer and of the SD UNet. The names are matched against the denoiser only, so a text encoder is never adapted. B starts at zero, so the adapted pipeline samples exactly what the source does until it trains. An objective over the adapted bundle trains the adapter's factors and keeps every other weight frozen:
 
-<!-- not run: downloads FLUX.1-schnell and needs an image dataset -->
 ```python
 import jax
 
@@ -129,7 +128,6 @@ images = objective.pipeline(state)(["a red bird"], key=0).host().images
 
 A recipe run takes the same spec as `--lora.rank 16 --lora.modules to_q to_k to_v to_out.0` next to `--pretrained`. Without `--pretrained`, a run from scratch puts the adapter on a fresh draw of the denoiser from the run's key. `Adapter.from_run(run)` rebuilds a run's adapter from the run alone, so `adapter.save(adapter.variables, path)` writes the same file.
 
-<!-- not run: needs torch, diffusers and peft -->
 ```python
 from diffusers import FluxPipeline
 

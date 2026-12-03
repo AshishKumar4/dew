@@ -390,10 +390,10 @@ def documents_draw(seed: int):
 def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool = False, firsts=DOCUMENTS):
     """The kernel over a forked call, its documents walked in place, each taking its table slot's memory up
     at its first token, where `added` its `ADDS` slot's too (`Chunk.adds`), with its entry write added
-    (`recurrence_chunk._tpu_documents`), launched per shard of rows and heads as the rated scan launches it
+    (`ssd.tpu_documents`), launched per shard of rows and heads as the rated scan launches it
     (`recurrence_chunk.ssd_specs`), so it runs under any mesh: the output and the row's last memory."""
     from dew.nn.kernels.chunked_launch import Forked
-    from dew.nn.kernels.recurrence_chunk import _tpu_documents, ssd_specs
+    from dew.nn.kernels.ssd import ssd_specs, tpu_documents
     from dew.nn.sharding import manual_map
 
     loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
@@ -401,7 +401,7 @@ def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool =
                     jnp.asarray(ADDS, jnp.int32) if added else None)
     length = x.shape[1]
     # The table's memories as a chunk's call holds them, `[N, P]`, the SSD's transposed.
-    documents = _tpu_documents(jnp.swapaxes(given, -1, -2), forked, length, 64, jnp.float32, (16, 16))
+    documents = tpu_documents(jnp.swapaxes(given, -1, -2), forked, length, 64, jnp.float32, (16, 16))
     # Whole chunks, a padded step the identity (no input, read or write, a unit decay).
     padding = -length % 64
     x, b, c, a = (jnp.pad(t, ((0, 0), (0, padding)) + ((0, 0),) * (t.ndim - 2)) for t in (x, b, c, a))
@@ -1057,6 +1057,79 @@ def _turned_zero_chunk():
     zeros3 = jnp.zeros((1, 64, 1), jnp.float32)
     turn0 = jnp.zeros((1, 64, 1, 4), jnp.float32)
     return hooks, zeros4, zeros3, turn0
+
+
+def test_a_large_turned_fork_keeps_its_physical_final_in_both_derivatives():
+    """A scale chosen because of the entering memory is a representation, not a factor in its VJP."""
+    from test_recurrence_chunk import chunk_on
+
+    hooks, z, a, turns = _turned_zero_chunk()
+    state = jnp.zeros((1, 1, 1, 16, 16), jnp.float32).at[0, 0, 0, 8, 0].set(2. ** 126)
+    firsts = jnp.zeros((1, 1), jnp.int32)
+    def final(given):
+        c = recurrence_chunk.Chunk(z, z, z, log_decay=a, beta=a, state=given, turn=turns, firsts=firsts,
+                                   loads=jnp.ones_like(firsts), stores=jnp.zeros_like(firsts))
+        return chunk_on('xla', hooks, c, chunk_size=64)[1][0, 0, 8, 0]
+
+    direction = jnp.zeros_like(state).at[0, 0, 0, 8, 0].set(1.)
+    primal, tangent = jax.jit(lambda s: jax.jvp(final, (s,), (direction,)))(state)
+    np.testing.assert_array_equal((primal, tangent), (2. ** 126, 1.))
+    np.testing.assert_array_equal(jax.jit(jax.grad(final))(state), direction)
+    _, back = jax.vjp(final, state)
+    np.testing.assert_array_equal(back(jnp.float32(2. ** 127))[0], direction * np.float32(2. ** 127))
+
+
+def test_a_small_tpu_ssd_reader_contracts_before_live_decay():
+    from dew.nn.kernels import ssd
+
+    x = jnp.zeros((64, 16), jnp.float32)
+    c = x.at[0, 0].set(2. ** -58)
+    h = jnp.zeros((16, 16), jnp.float32).at[0, 0].set(2. ** 35)
+    g = jnp.zeros(64, jnp.float32).at[0].set(-65.)
+    y, _ = jax.jit(ssd._chunk_forward)(x, x, c, g, h)
+    # Compare with the same three rounded decay factors multiplied by the exact, normal dot.
+    # This arithmetic order has a finite nonzero independently computed reference.
+    f1, f2, f3 = ssd._split_exp(g[:1], jnp.ones(1, jnp.float32))
+    expected = ((jnp.float32(2. ** -23) * f1) * f2) * f3
+    np.testing.assert_array_equal(y[0, 0], expected[0])
+
+
+@pytest.mark.parametrize('route', ['xla', 'tpu', 'mosaic_gpu'])
+def test_a_turned_fork_decays_the_sum_of_two_large_slots_without_overflow(route):
+    from test_recurrence_chunk import chunk_on
+
+    hooks, z, a, turns = _turned_zero_chunk()
+    state = jnp.zeros((1, 2, 1, 16, 16), jnp.float32).at[0, :, 0, 8, 0].set(2. ** 127)
+    firsts = jnp.zeros((1, 1), jnp.int32)
+    query = z.at[0, 0, 0, 8].set(1.)
+    def apply(given):
+        op = recurrence_chunk.Chunk(query, z, z, log_decay=a.at[0, 0, 0].set(-np.log(4.)), beta=a,
+                                    state=given, turn=turns, firsts=firsts, loads=jnp.ones_like(firsts),
+                                    adds=jnp.full_like(firsts, 2), stores=jnp.zeros_like(firsts))
+        y, last = chunk_on(route, hooks, op, chunk_size=64)
+        return y[0, 0, 0, 0], last[0, 0, 8, 0]
+    y, end = jax.jit(apply)(state)
+    np.testing.assert_array_equal((y, end), (2. ** 126, 2. ** 126))
+
+
+def test_a_continuing_chunk_keeps_an_unlandable_fork_checkpoint_for_the_rate_adjoint():
+    from test_recurrence_chunk import chunk_on
+
+    hooks, z, a, turns = _turned_zero_chunk()
+    z, a, turns = (jnp.concatenate((x, x), axis=1) for x in (z, a, turns))
+    given = jnp.zeros((1, 2, 1, 16, 16), jnp.float32).at[0, :, 0, 8, 0].set(2. ** 127)
+    firsts = jnp.zeros((1, 1), jnp.int32)
+    def final(slots, g):
+        op = recurrence_chunk.Chunk(z, z, z, log_decay=g, beta=a, state=slots, turn=turns, firsts=firsts,
+                                    loads=jnp.ones_like(firsts), adds=jnp.full_like(firsts, 2),
+                                    stores=jnp.zeros_like(firsts))
+        return chunk_on('xla', hooks, op, chunk_size=64)[1][0, 0, 8, 0]
+
+    grads = jax.jit(jax.value_and_grad(final, argnums=(0, 1)))
+    y, (dslots, dg) = grads(given, a.at[0, 64, 0].set(-np.log(4.)))
+    np.testing.assert_array_equal(y, 2. ** 126)
+    np.testing.assert_array_equal(dslots[0, :, 0, 8, 0], [.25, .25])
+    np.testing.assert_array_equal(dg[0, 64, 0], 2. ** 126)
 
 
 def test_turned_tpu_forked_load_large_cotangent_stays_finite():

@@ -279,6 +279,17 @@ def _gate_matrix(weight, target):
     return jnp.where(jnp.broadcast_to(weight, target.shape) > 0.0, target, 0.0)
 
 
+def _entered_dot(reader, memory, live, first, second, third, scale):
+    """A live reader contracts the entering state before decay. Only where that dot itself
+    exceeds FP32 do we need to move its leading decay into the reader. The final scale belongs
+    to the state representation, not to the reader before contraction.
+    """
+    reader = _gate_rows(live, reader)
+    raw = _mm(reader, memory)
+    decayed = jnp.where(jnp.isfinite(raw), raw * first[:, None], _mm(reader * first[:, None], memory))
+    return _gate_rows(live, ((decayed * second[:, None]) * third[:, None]) * scale)
+
+
 def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax.Array = 1.0):
     """One chunk in fp32: `x` `[C, P]` already scaled by `dt`, `b` and `c`
     `[C, N]`, `a` `[C]` the per-step `A dt`, `state` `[P, N]` entering it.
@@ -286,11 +297,7 @@ def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax
     (_, _, _, active, decay, entered_live, (ef1, ef2, ef3),
      leaving_live, (lf1, lf2, lf3), alpha_live, (af1, af2, af3)) = _chunk_weights(a, apart=apart)
     gram = jnp.where(active, _mm(c, b.T), 0.0)
-    # Apply the leading normal carry factor (`ef1`) before contracting with `state` so live decays keep large
-    # carries in range while the remaining factors (`ef2`, `ef3`) prevent premature underflow.
-    c_entered = _gate_rows(entered_live, c) * ef1[:, None]
-    state_read = _gate_rows(entered_live, _mm(c_entered, state.T))
-    y_carry = ((state_read * load_scale) * ef2[:, None]) * ef3[:, None]
+    y_carry = _entered_dot(c, state.T, entered_live, ef1, ef2, ef3, load_scale)
     y = _mm(gram * decay, x) + y_carry
     carry_out = (((_gate_matrix(alpha_live, state) * af1) * load_scale) * af2) * af3
     b_leave = _gate_rows(leaving_live, b) * lf1[:, None]
@@ -316,7 +323,7 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     dx_write = (_gate_rows(leaving_live, _mm(b_live * lf1[:, None], dnext.T)) * lf2[:, None]) * lf3[:, None]
     c_live = _gate_rows(entered_live, c)
     dy_f1 = _gate_rows(entered_live, dy) * ef1[:, None]
-    dc_carry = ((_gate_rows(entered_live, _mm(dy_f1, state)) * load_scale) * ef2[:, None]) * ef3[:, None]
+    dc_carry = _entered_dot(dy, state, entered_live, ef1, ef2, ef3, load_scale)
     dx = _mm((gram * decay).T, dy) + dx_write
     db = _mm(dgram.T, c) + db_write
     dc = _mm(dgram, b) + dc_carry
@@ -431,11 +438,14 @@ def _opened(given_ref, table, entries_ref, turning, load, add, document, zero):
     it adds (`add`, `Chunk.adds`: zero, none), rotated by `turning` where given (scaled by
     `1 / TURN_LOAD_SCALE` so rotating large slots stays finite before the first decay), and its precomputed
     entry write added where the call gives one (`entries_ref`: `[D, P, N]`, `_entry_writes`)."""
-    taken = _slot(given_ref, table, load, zero) + _slot(given_ref, table, add, zero)
-    inv = jnp.float32(1.0 / TURN_LOAD_SCALE)
+    first, second = _slot(given_ref, table, load, zero), _slot(given_ref, table, add, zero)
+    inv = jnp.float32(1.0 / TURN_LOAD_SCALE) if turning is not None else 1.0
+    if turning is not None:
+        first, second = jax.lax.optimization_barrier((first * inv, second * inv))
+    taken = first + second
     if turning is not None:
         cos_ref, sin_ref = turning
-        taken = _rotate_memory(taken * inv, cos_ref[document], sin_ref[document])
+        taken = _rotate_memory(taken, cos_ref[document], sin_ref[document])
     if entries_ref is None:
         return taken
     written = entries_ref[document]
@@ -920,29 +930,34 @@ def _launch_tpu_scan(x, b, c, a, carried, documents, chunk_size: int, platform: 
     return manual_map(kernel, specs, out_specs)(x, b, c, a, carried, documents)
 
 
+def scan_layout(x, key, query, state, starts, forked, chunk_size, work):
+    """Pad SSD feature axes once; lay out its entering memory or document table for the
+    per-shard scan. The caller supplies the rated or unrated operands in their own dtype.
+    """
+    from dew.nn.kernels.chunked_launch import zero_padded
+    from dew.nn.sharding import rows_like
+
+    batch, length, heads, values = x.shape
+    columns, rows = scan_widths(values), scan_widths(key.shape[-1])
+    wide = zero_padded(x, 3, columns)
+    docs = (None if state is None or forked is None else
+            tpu_documents(state, forked, length, chunk_size, work, (columns, rows)))
+    if state is None or docs is not None:
+        carried = rows_like(jnp.zeros((batch, heads, columns, rows), work), x)
+    else:
+        carried = zero_padded(zero_padded(jnp.swapaxes(state, -1, -2).astype(work), 2, columns), 3, rows)
+    return wide, zero_padded(key, 3, rows), zero_padded(query, 3, rows), carried, docs, (
+        starts if docs is None else None)
+
+
 def unrated_tpu_scan(query, key, value, g, beta, state, starts, forked, *, scale: float, chunk_size: int,
                      work, apart: int = 0):
     """Unrated scalar-decay non-delta recurrence (Mamba-3 turned calls and unrated scans) on the TPU Pallas
     scan (`_chunk_scan`, row 7940), per shard of rows and heads (`_launch_tpu_scan`)."""
-    from dew.nn.kernels.chunked_launch import zero_padded
-    from dew.nn.sharding import rows_like
-
-    batch, length, heads, head_dim = value.shape
-    state_size = key.shape[-1]
-    columns, rows = scan_widths(head_dim), scan_widths(state_size)
-    x = zero_padded(value.astype(work) * beta.astype(work)[..., None], 3, columns)
-    b = zero_padded(key.astype(work), 3, rows)
-    c = zero_padded(query.astype(work) * scale, 3, rows)
-    documents = None
-    if forked is not None and state is not None:
-        documents = tpu_documents(state, forked, length, chunk_size, work, (columns, rows))
-        carried = rows_like(jnp.zeros((batch, heads, columns, rows), work), x)
-        active_starts = None
-    else:
-        active_starts = starts
-        carried = (rows_like(jnp.zeros((batch, heads, columns, rows), work), x)
-                   if state is None else
-                   zero_padded(zero_padded(jnp.swapaxes(state, -1, -2).astype(work), 2, columns), 3, rows))
+    length, head_dim, state_size = value.shape[1], value.shape[-1], key.shape[-1]
+    x, b, c, carried, documents, active_starts = scan_layout(
+        value.astype(work) * beta.astype(work)[..., None], key.astype(work), query.astype(work) * scale,
+        state, starts, forked, chunk_size, work)
     x, b, c, a = _tpu_operands(x, b, c, g.astype(work), chunk_size, active_starts)
     held = 0 if forked is None else forked.held
     out, final = _launch_tpu_scan(x, b, c, a, carried, documents, chunk_size, "tpu", held, apart=apart)
