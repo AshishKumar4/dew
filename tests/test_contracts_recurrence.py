@@ -15,6 +15,7 @@ from contract_support import (
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
     ORDER_SETS,
+    REVERSE_ONLY,
     assert_contract,
     assert_drawn_contract,
     normal_draw,
@@ -22,11 +23,23 @@ from contract_support import (
 )
 from generation_support import interprets
 from map_judge import marked_seeds
+from ssd_support import stepwise_scan
 
 from dew.algebra import SATURATION, scan
-from dew.nn.kernels import diagonal, generation, preconditioned, recurrence_chunk, rwkv4
+from dew.nn.kernels import (
+    diagonal,
+    generation,
+    preconditioned,
+    recurrence,
+    recurrence_chunk,
+    rwkv4,
+    short_conv,
+    ssd,
+)
 from dew.nn.kernels.templates.recurrence import turned
 from dew.nn.linear import causal_conv1d
+from dew.nn.mixers.mamba2 import chunk_ssd
+from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
                     "near the least normal": 2.0**-63}
@@ -728,3 +741,278 @@ def test_the_squash_holds_every_order(edge):
                     plain_fn=plain)
 
 
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
+    """A scanned run that updates its weights in its backward (`dew.nn.in_backward.scanned_run`, a rule whose
+    weights' cotangent is the step's new weights, row 4796), over three layers of a tanh projection and an
+    SGD step: its primal and its one reverse pass finite wherever its float64 run is a normal float32. It
+    runs inside a step alone, which takes it once in reverse: no other order (`REVERSE_ONLY`)."""
+    from dew.nn import in_backward
+
+    def update(path, index, gradient, weights, moments):
+        return jax.tree.map(lambda w, g: w - 0.5 * g, weights, gradient), {}
+
+    def layer(weights, x, key, metadata):
+        return jnp.tanh(x @ weights["kernel"])
+
+    def run(kernel, x):
+        norms = {"sumsq": jnp.zeros((3,), kernel.dtype), "nonfinite": jnp.zeros((3,), kernel.dtype)}
+        with in_backward.planned(in_backward.InBackward(update=update, moments=())):
+            return in_backward.scanned_run(("layers_0_2",), layer, {"kernel": kernel}, None, {}, norms, x,
+                                           None, (None,))
+
+    def draw(seed, scale):
+        primals = normal_draw(4796 + 4096 * seed, (3, 4, 4), (2, 4), scale=scale)
+        direction = normal_draw(4797 + 4096 * seed, (3, 4, 4), (2, 4), scale=scale)
+        return primals, direction, normal_draw(4798 + 4096 * seed, (2, 4))[0]
+
+    assert_drawn_contract(run, draw, EDGES[edge], f"a run updating in its backward {edge}",
+                          without=REVERSE_ONLY)
+
+
+@pytest.mark.parametrize("edge", sorted(EDGES))
+def test_scaled_exp_holds_every_order(edge):
+    """`scan.scaled_exp`, a value decayed by `exp` of an exponent at most 0 through split factors, its
+    derivatives declared (`_scaled_exp_tangent`): every order finite wherever float64 is a normal float32 and
+    the plain `value * exp(exponent)` is, at values scaled to the edge and decays from 0 to past fp32's
+    least normal."""
+    value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,), scale=EDGES[edge])
+    exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
+    (rate,) = normal_draw(1708, (6,))
+    assert_contract(scan.scaled_exp, (value, exponent), (direction, rate), cotangent, f"scaled exp {edge}",
+                    plain_fn=lambda value, exponent: value * jnp.exp(exponent))
+
+
+@pytest.mark.parametrize("edge", sorted(EDGES))
+def test_a_decayed_sum_of_products_holds_every_order(edge):
+    """`scan._decayed_terms`, a sum of products times `exp` of an exponent at most 0, each product with the
+    decay a scaled value's and the terms summed as such, landed once (`_times_decayed`'s derivatives,
+    `scaled_exp`'s second ones, every one another such sum): every order finite wherever float64 is a
+    normal float32 and the plain `(a * b + c) * exp(exponent)` is, at operands scaled to the edge and
+    decays from 0 to past fp32's least normal."""
+    left, right, third, cotangent, along_left, along_right, along_third = normal_draw(
+        1709, *[(6,)] * 7, scale=EDGES[edge])
+    exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
+    (rate,) = normal_draw(1710, (6,))
+    assert_contract(functools.partial(scan._decayed_terms, ((0, 1), (2,))), (exponent, left, right, third),
+                    (rate, along_left, along_right, along_third), cotangent,
+                    f"a decayed sum of products {edge}",
+                    plain_fn=lambda exponent, a, b, c: (a * b + c) * jnp.exp(exponent))
+
+
+@pytest.mark.parametrize("edge", sorted(EDGES))
+def test_a_decayed_value_times_factors_holds_every_order(edge):
+    """`scan._times_decayed`, a value decayed by `exp` of an exponent at most 0 and then times two factors in
+    turn (`scaled_exp`'s exponent derivative's form), its derivatives declared (each the form again, the
+    decay applied before two directions meet): every order finite wherever float64 is a normal float32 and
+    the plain `value * exp(exponent) * a * b` is, at values and factors scaled to the edge and decays from 0
+    to past fp32's least normal."""
+    value, left, right, cotangent, along, along_left, along_right = normal_draw(
+        1709, *[(6,)] * 7, scale=EDGES[edge])
+    exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
+    (rate,) = normal_draw(1710, (6,))
+    assert_contract(scan._times_decayed, (exponent, value, left, right),
+                    (rate, along, along_left, along_right), cotangent,
+                    f"a decayed value times factors {edge}",
+                    plain_fn=lambda exponent, value, a, b: value * jnp.exp(exponent) * a * b)
+
+
+@pytest.mark.parametrize("edge", sorted(EDGES))
+def test_a_guarded_product_holds_every_order(edge):
+    """`log_linear._product`, a product of two operands summed in fp32, its derivatives' terms each a zero
+    factor annihilates (`_product_value`'s guarded form), declared (each order a product again): every order
+    finite wherever float64 is a normal float32 and the plain product's is, at operands scaled to the edge,
+    the truth an unrestricted einsum's in float64."""
+    from dew.nn.kernels import log_linear
+
+    a, b, seeded, along_a, along_b = normal_draw(1466, (2, 3, 4), (2, 5, 4), (2, 3, 5), (2, 3, 4), (2, 5, 4),
+                                                 scale=EDGES[edge])
+
+    def product(a, b):
+        return log_linear._product('btk,bpk->btp', log_linear.PLAIN, None, a, b)
+
+    def einsum(a, b):
+        return jnp.einsum('btk,bpk->btp', a, b)
+
+    assert_contract(product, (a, b), (along_a, along_b), seeded, f"a guarded product {edge}", plain_fn=einsum,
+                    truth_fn=einsum)
+
+
+@pytest.mark.parametrize("edge", sorted(EDGES))
+def test_a_convs_bias_holds_every_order(edge):
+    """A conv's bias spread over its rows and tokens (`short_conv.conv_bias`: reverse mode one compensated
+    sum, row 1710): every order runs, finite wherever float64 is a normal float32 and the plain broadcast
+    is."""
+    conv_bias = short_conv.conv_bias
+    def draw(seed, scale):
+        return (normal_draw(1710 + 4096 * seed, (8,), scale=scale),
+                normal_draw(1711 + 4096 * seed, (8,), scale=scale),
+                normal_draw(1712 + 4096 * seed, (2, 5, 8))[0])
+
+    assert_drawn_contract(lambda bias: conv_bias(bias, (2, 5)), draw, EDGES[edge], f"a conv's bias {edge}",
+                          plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)))
+
+
+@pytest.mark.parametrize("taken", list(ORDER_SETS))
+@pytest.mark.parametrize("per_key", [False, True], ids=["fla_gdn", "fla_kda"])
+@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
+def test_the_delta_rule_ports_hold_their_orders(per_key, edge, taken):
+    """fla's chunked gated delta rule and Kimi delta attention on the ported kernels
+    (`fla_gdn.chunk_gated_delta_rule`, `fla_kda.chunk_kda`, custom VJPs over Triton kernels, interpreted off a
+    GPU) as every caller reaches them: the delta rule's op with the port named
+    (`recurrence_chunk.chunk_gated_delta_rule`), whose products' wrapper takes every order through the
+    portable math (`_per_product`, row 2655), from a zero memory: each order of `taken`'s set finite
+    wherever float64 is a normal float32 and the delta rule a token at a time is (`plain_delta_rule`, in
+    float64 the truth), at queries, keys and values whose products near float32's least normal."""
+    def draw(seed, scale):
+        (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
+            2661 + per_key, seed, scale, key_heads=2, value_heads=2, width=64, length=64, per_key=per_key)
+        cotangent = normal_draw(draw_stream(2661 + per_key, seed, 3, fixture=2663), value.shape)[0]
+        return (query, key, value, g, beta), direction[:5], cotangent
+
+    memory = jnp.zeros((1, 2, 64, 64), jnp.float32)
+
+    def ported(*operands):
+        with generation.chosen(gated_delta_rule="fla"):
+            return recurrence_chunk.chunk_gated_delta_rule(*operands, memory)[0]
+
+    def recurrent(*operands):
+        return plain_delta_rule(*operands, memory.astype(operands[0].dtype), 64 ** -0.5)[0]
+
+    assert_drawn_contract(jax.jit(ported), draw, EDGES[edge],
+                          f"the {'kda' if per_key else 'gdn'} port {edge}", truth_fn=jax.jit(recurrent),
+                          plain_fn=jax.jit(recurrent), taking=ORDER_SETS[taken])
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_the_chunked_op_holds_every_order(edge):
+    """The chunked op (`recurrence_chunk.chunk`: its kernel a product, `_per_product`, differentiated
+    through the portable math, and the skip `D v`, `recurrence.skipped`, each through
+    `generation.linear_tangent`), the gated delta rule with a decay a head, its queries scaled, and the skip,
+    from a zero memory: every order of its output finite wherever float64 is a normal float32 and the rule a
+    token at a time with its skip is (`plain_delta_rule`, in float64 the truth), at queries, keys and values
+    whose products near float32's ends; near float32's largest wherever fla's own chunked form with the skip
+    is (`precedent_chunked`, as the portable rule's edge: ledger 2470)."""
+    def draw(seed, scale):
+        # Its own streams past seed zero (2680), its fixture the template cell's (2664).
+        (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
+            2680, seed, scale, key_heads=2, value_heads=2, width=8, length=12, per_key=False, fixture=2664)
+        (skip,) = normal_draw(draw_stream(2680, seed, 3, fixture=2667), (2,))
+        (skip_direction,) = normal_draw(draw_stream(2680, seed, 4, fixture=2668), (2,))
+        return ((query, key, value, g, beta, skip), (*direction[:5], skip_direction),
+                normal_draw(draw_stream(2680, seed, 5, fixture=2669), value.shape)[0])
+    hooks = recurrence.Hooks(decay="scalar", skip=True, scale=8 ** -0.5)
+
+    def chunked(query, key, value, g, beta, skip):
+        operands = recurrence_chunk.Chunk(query, key, value, log_decay=g, beta=beta, skip=skip)
+        return recurrence_chunk.chunk(hooks, operands, chunk_size=4)[0]
+
+    def recurrent(query, key, value, g, beta, skip):
+        out, _ = plain_delta_rule(query, key, value, g, beta, jnp.zeros((1, 2, 8, 8), query.dtype),
+                                  8 ** -0.5)
+        return out + skip[:, None] * value
+
+    def precedent(query, key, value, g, beta, skip):
+        return precedent_chunked(query, key, value, g[..., None], beta, chunk_size=4) + skip[:, None] * value
+
+    assert_drawn_contract(chunked, draw, EDGES[edge], f"the chunked op {edge}", truth_fn=recurrent,
+                          plain_fn=precedent if edge == "near the largest" else recurrent)
+
+
+@pytest.mark.parametrize("edge", EDGES_BEYOND)
+def test_the_decode_step_holds_every_order(edge):
+    """`assert_decode_contract` at an edge of float32's range."""
+    assert_decode_contract(edge)
+
+
+@pytest.mark.parametrize("taken", list(ORDER_SETS))
+@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
+def test_the_ssd_port_holds_its_orders(edge, taken):
+    """Mamba2's chunked scan on the port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`, a custom VJP over
+    Triton kernels, interpreted off a GPU) as every caller reaches it: Mamba-2's scan with the port named
+    (`mamba2.chunk_ssd`), whose products' wrapper takes every order through the portable math
+    (`_per_product`, row 2655): each order of `taken`'s set finite wherever float64 is a normal float32 and
+    the recurrence a token at a time is (`plain_ssd`), at inputs, gates and states whose products near
+    float32's least normal."""
+    def draw(seed, scale):
+        return ssd_draw(2674 + 4096 * seed, scale)
+
+    def ported(*operands):
+        with generation.chosen(ssd="pallas"):
+            return chunk_ssd(*operands, chunk_size=64)
+
+    assert_drawn_contract(jax.jit(ported), draw, EDGES[edge], f"the ssd port {edge}",
+                          truth_fn=jax.jit(plain_ssd), plain_fn=jax.jit(plain_ssd),
+                          taking=ORDER_SETS[taken])
+
+
+@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
+def test_the_tpu_ssd_scan_holds_its_orders(edge):
+    """Mamba2's chunked scan on a TPU's Pallas kernel (`ssd._chunk_scan`, a custom VJP, interpreted off a
+    TPU), its operands the inputs scaled by their steps, each head's gates and each step's decay `A dt`: its
+    primal and reverse derivative finite wherever float64 is a normal float32 and the recurrence a token at a
+    time is (`ssd_support.stepwise_scan`), at inputs, gates and states whose products near float32's least
+    normal. Its other orders are its route's, the products' wrapper the other kernels' contracts hold
+    (`_per_product`, row 2655), which a CPU cannot reach: its selector takes the kernel on a TPU alone, and
+    under an assumed one it lowers the kernel itself (`ssd._interpreting`). Two rows, which a mesh's data axis
+    splits as the rated scan launches the kernel (`recurrence_chunk.ssd_specs`)."""
+    def draw(seed, scale):
+        # The kernel's operands: the inputs scaled by their steps, each group's gates a head's, `A dt`.
+        (x, steps, decay, b, c, _, state), direction, cotangent = ssd_draw(2677 + 4096 * seed, scale, rows=2)
+        heads = tuple(jnp.repeat(t, 2, axis=2) for t in (b, c))
+        primals = (x * steps[..., None], *heads, steps * decay, state)
+        along = (direction[0], *(jnp.repeat(t, 2, axis=2) for t in direction[3:5]), direction[1],
+                 direction[6])
+        return primals, along, cotangent
+
+    def tpu(x, b, c, a, state):
+        # Launched per shard as the rated scan launches it: a kernel takes no axis the partitioner holds.
+        def local(x, b, c, a, state, documents):
+            return ssd._chunk_scan(x, b, c, a, state, documents, 64, "tpu")
+
+        return manual_map(local, *recurrence_chunk.ssd_specs(x.shape))(x, b, c, a, state, None)
+
+    assert_drawn_contract(tpu, draw, EDGES[edge], f"the TPU ssd scan {edge}", truth_fn=stepwise_scan,
+                          plain_fn=stepwise_scan, without=REVERSE_ONLY)
+
+
+def plain_ssd(x, dt, a, b, c, skip, state):
+    """Mamba2's state space recurrence a token at a time: `h_t = exp(dt_t a) h_{t-1} + dt_t x_t b_t`,
+    `y_t = h_t c_t + skip x_t` (`ssd_support.stepwise_scan` of the inputs scaled by their steps), `x`
+    `[B, S, H, P]`, `dt` `[B, S, H]`, `a` and `skip` `[H]`, `b` and `c` `[B, S, G, N]` each serving
+    `H // G` heads, `state` `[B, H, P, N]`. Returns `y` and the final state."""
+    group = x.shape[2] // b.shape[2]
+    b, c = (jnp.repeat(t, group, axis=2) for t in (b, c))
+    y, final = stepwise_scan(dt[..., None] * x, b, c, dt * a, state)
+    return y + skip[:, None] * x, final
+
+
+def assert_decode_contract(edge: str, seeds: int | None = None) -> None:
+    """A decode token in one launch (`recurrence.step`, the launch differentiated through its reference by
+    `generation.linear_tangent`; interpreted off a GPU), the gated delta rule with a decay a head and the
+    skip: every order of its output and updated memory finite wherever float64 is a normal float32 and the
+    token's update as the rule states it is (`plain_delta_rule` over one token), at queries, keys, values
+    and memory whose products near float32's ends, at a model's 128 keys and values a head (the launch's
+    warpgroup takes a value column a thread)."""
+    def draw(seed, scale):
+        (query, key, value, g, beta, state), direction, cotangent = delta_rule_draw(
+            2669, seed, scale, key_heads=1, value_heads=2, width=128, length=1, per_key=False)
+        (skip,) = normal_draw(draw_stream(2669, seed, 3, fixture=2672), (2,))
+        (skip_direction,) = normal_draw(draw_stream(2669, seed, 4, fixture=2673), (2,))
+        flat = jnp.concatenate([cotangent[0][:, 0].ravel(), cotangent[1].ravel()])
+        return (query, key, value, g, beta, state, skip), (*direction, skip_direction), flat
+    hooks = recurrence.Hooks(decay="scalar", skip=True)
+
+    def stepped(query, key, value, g, beta, state, skip):
+        operands = recurrence.Step(state, query[:, 0], key[:, 0], value[:, 0], log_decay=g[:, 0],
+                                   beta=beta[:, 0], skip=skip)
+        out, _, updated = recurrence.step(hooks, operands)
+        return out, updated
+
+    def plain(query, key, value, g, beta, state, skip):
+        out, final = plain_delta_rule(query, key, value, g, beta, state, 1.0)
+        return out[:, 0] + skip[:, None] * value[:, 0], final
+
+    assert_drawn_contract(flattened(stepped), draw, EDGES[edge], f"the decode step {edge}",
+                          truth_fn=flattened(plain), plain_fn=flattened(plain), without=INTERPRETED_REMAT,
+                          seeds=seeds)
