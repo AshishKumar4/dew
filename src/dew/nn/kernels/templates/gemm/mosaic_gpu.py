@@ -1944,9 +1944,10 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
-    # A dense call's steps, stated once as a Python int outside the kernel's trace (an expression of them
-    # there closed over a jax scalar the launch took as an operand: memref<i32> against i32).
-    dense_steps = None if dense is None else -(-int(dense) // int(block_k))
+    # A dense call's steps, its walk's as priced (`pricing.tgmm_walk`: its one group's from row 0), a Python
+    # int: an expression of them in the kernel's trace closed over a jax scalar the launch took as an operand
+    # (memref<i32> against i32).
+    dense_steps = None if dense is None else walk.steps
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
