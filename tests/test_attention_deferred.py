@@ -61,15 +61,14 @@ def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(widt
 
     tokens, heads, kv_heads = 8192, 32, 8
     spans = template.spans(tokens, tokens, 1, causal=True)
-    query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
-
-    def forward(query, key, value):
-        return attention_mosaic.forward(query, key, value, spans)
-
-    tiles = attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=True)
-    case = KernelCase("deferring forward", lambda: (forward, (query, key, key)))
-    with generation.assumed("sm90"), _pinned(tiles):
+    with generation.assumed("sm90"):
+        query = jnp.zeros((1, tokens, heads, width), jnp.bfloat16)
+        key = jnp.zeros((1, tokens, kv_heads, width), jnp.bfloat16)
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        config = op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=True))
+        case = KernelCase("deferring forward", lambda: op.lowering(ba, config))
         found = compile_mosaic_kernels([case], "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
