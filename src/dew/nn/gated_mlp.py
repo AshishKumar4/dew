@@ -72,6 +72,7 @@ class GatedCase:
     scatter: jax.ShapeDtypeStruct | None = None
     layer: jax.ShapeDtypeStruct | None = None
     names: tuple[str, str, str] | None = None
+    unclamped_swiglu: bool = False
     placement: tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None = dataclasses.field(
         default=None, compare=False)
 
@@ -81,9 +82,15 @@ class GatedCase:
         return jnp.dtype(self.rows.dtype)
 
     @property
-    def cell(self) -> tuple[str, jnp.dtype | tuple[jnp.dtype, str]]:
-        """The registry is empty until the measured route, geometry, and rung are known."""
-        return device_generation(), (self.dtype, 'grouped') if self.grouped else self.dtype
+    def cell(self) -> tuple[str, tuple | None]:
+        """The whole-MLP comparison: per-device geometry, exact SKU, compute mode and installed rung."""
+        target = device_generation()
+        if (self.grouped or not self.unclamped_swiglu or self.kernels is None
+                or self.precision is not None or jax.config.jax_default_matmul_precision is not None):
+            return target, None
+        gate, down = self.kernels
+        return target, (gpu_target().device_kind, self.dtype, self.rows.shape, gate.shape, down.shape,
+                        RECOMPUTED.get(), RETAINED.get())
 
     def launched(self) -> bool:
         """Check the paired gate/up and down launches themselves, not the two plain products.
@@ -320,9 +327,12 @@ WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 """One wide interleaved gate+up product with a narrowed split-epilogue and plain down (`wide_products`)."""
 
-FUSED_CELLS: dict[tuple[str | None, jnp.dtype | tuple[jnp.dtype, str]], tuple[Kernel[GatedCase], str]] = {}
-"""No qualified full MLP cell yet. Admission needs its own exact route, geometry, retention and native
-receipt; the old paired form loses in training (M-NG-23), and the Ampere wide candidate is unmeasured."""
+FUSED_CELLS: dict[tuple[str | None, tuple | None], tuple[Kernel[GatedCase], str]] = {
+    ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
+              (), (Residual.GATED_PRODUCT,))): (FUSED, "M-AL-15"),
+}
+"""Whole-MLP receipts only. The retained GH200 producer met parity or better in forward and full training;
+M-AL-12's original wide form lost in training on the A100. Grouped calls have neither measurement."""
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)),
                               lambda case: 'apart', declared=FUSED_CELLS)
@@ -359,7 +369,7 @@ def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
                                               jax.ShapeDtypeStruct(kernels[2].shape, dtype)),
         whole=placement is not None or launched_whole(x, kernels),
         precision=gate.precision, hook=activations.gated_hook(activation, limit), names=names,
-        placement=placement)
+        placement=placement, unclamped_swiglu=activation == "swiglu" and limit is None)
 
 
 def _placement(x: jax.Array, projections_: Sequence[nn.Module], kernels: tuple[jax.Array, ...]):
