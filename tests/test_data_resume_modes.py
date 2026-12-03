@@ -78,6 +78,34 @@ def test_a_step_compiled_ahead_over_a_resume_whose_data_changed_starts_as_its_ru
     with pytest.raises(ValueError):
         first(tmp_path, "exact")
 
+def test_a_step_compiled_ahead_over_a_resume_opens_its_shares_stream_once(tmp_path):
+    """The batch a step compiled ahead of a resume starts on (`first_step_batch`) is read from its share's
+    training stream opened once, its data resume decided, its position restored and its first batch read
+    on that one stream (`dew.training._fit.resumed_first`), where a read to decide the resume and another
+    to read the batch each opened and restored it (product audit, 2026-12-03): the batch the run reads on
+    to, its third over unchanged data resumed at step 2, and over data shuffled otherwise the new order's
+    first, as the run starts its data again."""
+    from dew.data.compile import compile
+    from dew.training.ahead import first_step_batch
+
+    _fit(tmp_path, seed=1, steps=2)
+    (x,) = records(0)
+    for seed, at in ((1, 2), (2, 0)):
+        loader, opened = compile(Pipeline(Memory({"x": x})).shuffle(seed=seed).repeat().batch(BATCH)), []
+
+        def train(partition, loader=loader, opened=opened):
+            opened.append(partition)
+            return loader.train(partition)
+
+        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)))
+        batch = first_step_batch(trainer, dataclasses.replace(loader, train=train), steps=4)
+        assert len(opened) == 1, opened
+        stream = loader.train(opened[0])
+        for _ in range(at):
+            next(stream)
+        np.testing.assert_array_equal(batch["x"], next(stream)["x"])
+
+
 def test_a_resume_whose_data_is_unchanged_reads_on_and_records_no_restart(tmp_path):
     """A relaxed resume of unchanged data reads on from its saved position, as an exact one does: the same
     weight as a run trained to the end without stopping, and no restart reported."""

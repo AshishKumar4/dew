@@ -287,9 +287,6 @@ class SimpleUDiT(RematLadder, _TransformerOptions):
 
     def __call__(self, x, temb, textcontext=None, train: bool = False):
         _, H, W, _ = x.shape
-        assert H % self.patch_size == 0 and W % self.patch_size == 0, (
-            "Image dimensions must be divisible by patch size"
-        )
 
         x_seq, hilbert_inv_idx = self.patch_embed.scanned(x, self.scan_order)
 

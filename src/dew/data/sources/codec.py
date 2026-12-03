@@ -110,10 +110,7 @@ def _saved(encoded: bytes) -> np.ndarray:
 
 
 def _leaf(payload: JSON, leaves: Mapping[str, bytes], what: str) -> bytes:
-    key = text(payload, what)
-    if key not in leaves:
-        raise ValueError(f"missing {what} leaf {key!r}")
-    return leaves[key]
+    return leaves[text(payload, what)]
 
 
 def _array(tag: str, payload: JSON, node: Mapping[str, JSON], leaves: Mapping[str, bytes]) -> np.ndarray:
@@ -281,11 +278,11 @@ def _temporal_encoded(tag: str, value: datetime.datetime | datetime.time, leaves
                       canonical: bool) -> dict[str, JSON]:
     encoded: dict[str, JSON] = {tag: value.isoformat()}
     tz = value.tzinfo
-    if isinstance(tz, datetime.timezone) and type(tz) is datetime.timezone:
+    if type(tz) is datetime.timezone:
         reduced = tz.__reduce__()[1]
         if len(reduced) == 2:
             encoded[_TZNAME] = text(reduced[1], f"artifact {tag} tzname")
-    elif isinstance(tz, ZoneInfo) and type(tz) is ZoneInfo:
+    elif type(tz) is ZoneInfo:
         try:
             reduced_zone = tz.__reduce__()[1]
         except pickle.PicklingError as error:
