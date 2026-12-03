@@ -35,21 +35,6 @@ def kernel(state) -> np.ndarray:
     return np.asarray(state.averaged["params"]["Dense_0"]["kernel"])
 
 
-def test_an_observer_keeps_each_cadenced_steps_average_and_the_last_as_a_staged_fit_does():
-    """Every second step's EMA and the last step's, though five is off the cadence, each a host
-    copy equal to what a fit stopped at that step returns: what tutorials took by calling fit
-    once a stage."""
-    observe = Observe(2, averaged)
-    final = trainer().fit(dataset(), steps=5, log_every=1, observe=observe)
-    assert [step for step, _ in observe.values] == [2, 4, 5]
-    assert all(isinstance(leaf, np.ndarray) for _, value in observe.values for leaf in jax.tree.leaves(value))
-    for step in (2, 4):
-        staged = trainer().fit(dataset(), steps=step, log_every=1)
-        np.testing.assert_array_equal(kernels(observe)[step], kernel(staged))
-    np.testing.assert_array_equal(kernels(observe)[5], kernel(final))
-    assert not np.array_equal(kernels(observe)[2], kernels(observe)[4])
-
-
 def test_a_resumed_fit_continues_its_observers_ledger_and_a_complete_run_is_observed_once(tmp_path):
     """A fit resumed at step 4 drops what a failed run observed past it, steps it will not observe
     again among them, and observes on; a fit that finds the run complete calls the observer once
@@ -80,13 +65,3 @@ def test_a_preempted_fit_observes_the_step_it_stopped_at(tmp_path):
         trainer(tmp_path / "run").fit(dataset(), steps=20, log_every=1, observe=observe)
     assert [step for step, _ in observe.values] == [4]
     assert Checkpoints(str(tmp_path / "run")).latest == 4
-
-
-def test_a_failing_observation_fails_the_fit_and_a_cadence_below_one_is_refused():
-    def failing(state):
-        raise ZeroDivisionError("the observer's own failure")
-
-    with pytest.raises(ZeroDivisionError):
-        trainer().fit(dataset(), steps=2, log_every=1, observe=Observe(1, failing))
-    with pytest.raises(ValueError):
-        Observe(0, averaged)

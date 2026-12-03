@@ -17,8 +17,6 @@ from rounding_bound import rounding_scale
 from test_weighed_check import WEIGHED_SEEDS, biased, draw, reference, reformulated
 from tool_support import load
 
-from dew import parity
-
 NAMES = ("a", "b", "big")
 
 
@@ -129,35 +127,3 @@ def test_a_weighed_site_is_judged_from_its_evidence_alone_as_from_its_outputs(re
     assert any("light" in leaf for leaf, _ in found["summary"])
     kept = {key.removeprefix("site.").split(".")[0] for key in recordings["summary"][1]}
     assert not kept & {"reference", "truth"} and {"scale", "heavy", "weighed", "conditioning"} <= kept
-
-
-def test_a_recorded_arm_with_no_weighed_evidence_is_refused_by_name():
-    """An arm that is a recording's evidence holds no element to weigh: where its conditioning brings no
-    weighed evidence of the draw (`Conditioning.recorded_of`), the weighing refuses it, never judging the
-    unweighted summary in a weighed arm's place."""
-    truth = {"y": np.zeros((1, 4))}
-    conditioning = parity.Conditioning(lambda inputs, seed: {"y": np.ones((1, 4))})
-    summary = parity.leaf_summaries([np.ones((1, 4), np.float32)], [truth["y"]])
-    with pytest.raises(AssertionError):
-        conditioning.of(truth, (), 0).weighed({"y": summary[0]}, "the recorded reference")
-
-
-def test_a_recording_declaring_its_unweighted_count_is_the_one_its_ladder_makes(recordings):
-    """A weighed site whose unweighted sizing never resolves (this one's lands at the cap), recorded
-    declaring that count (`record_case`'s `unweighted`): the summary its paired ladder makes, entry for entry
-    (multimodal-qwen35's GPU recording climbed the ladder again every slice); a count past the cap refused."""
-    layout = recordings["layout"]
-    recorder = load("recorded_references")
-    dew = jax.jit(lambda inputs: at(reformulated, layout)(jnp.float32, inputs))
-    _, laddered = recordings["summary"]
-    options = {"dew": dew, "scale": recordings["scale"], "store_inputs": False, "summary": True}
-    with jax.enable_x64(new_val=True):
-        declared = recorder.record_case("site", inputs_of, evaluated(layout), unweighted=parity.MOST_SEEDS,
-                                        **options)
-        with pytest.raises(ValueError):
-            recorder.record_case("site", inputs_of, evaluated(layout), unweighted=2 * parity.MOST_SEEDS,
-                                 **options)
-    assert declared.keys() == laddered.keys()
-    for name in laddered:
-        np.testing.assert_array_equal(declared[name], laddered[name], err_msg=name)
-

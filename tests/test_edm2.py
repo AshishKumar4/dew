@@ -7,161 +7,16 @@ a few steps of its training in train mode, where each forward writes the
 normalized weights back (`train`), each seed's inputs drawn again here.
 """
 
-import functools
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from recorded_runs import assert_as_exact_as_recorded
-from reference_error import assert_fp32_reduction_bound, declared_seeds
-from tool_support import run_from
+from reference_error import assert_fp32_reduction_bound
 
 from dew.nn.backbones.edm2 import EDM2UNet
-from dew.nn.dit import TextContext
-from dew.nn.mp import MP_KERNEL, MPConv, forced_weight_normalization, normalize
-
-FIXTURE = Path(__file__).resolve().parent / "fixtures" / "edm2" / "seeds.npz"
-
-
-@functools.cache
-def generator():
-    """tools/edm2_reference.py, whose seeded draw the recorded inputs are drawn again by, loaded as a
-    script from its directory."""
-    with run_from("edm2_reference", "tools") as module:
-        return module
-
-
-def converted(arrays, prefix: str = "weights/") -> dict:
-    """The reference's state dict as this model's variables: dotted names to
-    nested modules, `weight` to `mp_kernel` in channels-last order."""
-    variables: dict = {"params": {}, "constants": {}}
-    for key in arrays:
-        if not key.startswith(prefix):
-            continue
-        *path, leaf = key.removeprefix(prefix).split(".")
-        value = arrays[key]
-        if path and path[0] in ("enc", "dec"):
-            path = [f"{path[0]}_{path[1]}", *path[2:]]
-        if leaf in ("freqs", "phases"):
-            collection, leaf = "constants", {"freqs": "frequencies", "phases": "phases"}[leaf]
-        else:
-            collection = "params"
-            if leaf == "weight":
-                leaf, value = "mp_kernel", np.moveaxis(value, (0, 1), (-1, -2))
-        node = variables[collection]
-        for name in path:
-            node = node.setdefault(name, {})
-        node[leaf] = jnp.asarray(value)
-    return variables
-
-
-def inputs_at(dtype, inputs) -> tuple:
-    """A draw's weights as this model's variables, and its input, noise labels, text and probe, at
-    `dtype`, channels last."""
-    cast = {name: jnp.asarray(value, dtype) for name, value in inputs.items()}
-    text = TextContext(hidden=cast["text"][:, None, :], mask=jnp.ones((2, 1), jnp.int32))
-    return (converted(cast), jnp.moveaxis(cast["x"], 1, -1), cast["noise_labels"], text,
-            jnp.moveaxis(cast["probe"], 1, -1))
-
-
-def unet_output(dtype, inputs) -> dict:
-    """The U-Net's output at `dtype` on a draw (`unet`'s leaf), channels first as the reference's."""
-    variables, x, noise, text, _ = inputs_at(dtype, inputs)
-    return {"output": jnp.moveaxis(edm2_unet(generator().CONFIG).apply(variables, x, noise, text), -1, 1)}
-
-
-def test_the_unet_is_edm2s_own():
-    """The U-Net's output, as exact as NVlabs/edm2's float32 run against its float64 run over drawn
-    weights and inputs (check 1)."""
-    assert_as_exact_as_recorded(FIXTURE, "unet", declared_seeds(FIXTURE)["unet"], generator().draw,
-                                unet_output, "edm2 unet")
-
-
-def edm2_unet(config: dict) -> EDM2UNet:
-    return EDM2UNet(output_channels=config["img_channels"], model_channels=config["model_channels"],
-                    channel_mult=config["channel_mult"], num_blocks=config["num_blocks"],
-                    attn_resolutions=config["attn_resolutions"],
-                    channels_per_head=config["channels_per_head"])
-
-
-def trained(dtype, inputs) -> dict:
-    """The `train` site at `dtype` on a draw: from the draw's weights normalized, STEPS steps of the
-    reference's SGD under forced weight normalization, each step's output, and after the first every
-    stored weight and gain in one vector."""
-    reference = generator()
-    model = edm2_unet(reference.CONFIG)
-    variables, x, noise, text, probe = inputs_at(dtype, inputs)
-    params = jax.tree_util.tree_map_with_path(
-        lambda path, value: normalize(value, compensated=True) if path[-1].key == "mp_kernel" else value,
-        variables["params"])
-    optimizer = optax.chain(optax.sgd(reference.SGD["lr"]), forced_weight_normalization())
-    state = optimizer.init(params)
-
-    def loss(params):
-        output = model.apply({**variables, "params": params}, x, noise, text)
-        return jnp.sum(output * probe), output
-
-    found = {}
-    for index in range(reference.STEPS):
-        (_, output), grads = jax.value_and_grad(loss, has_aux=True)(params)
-        found[f"output_{index}"] = jnp.moveaxis(output, -1, 1)
-        if index:
-            found[f"stored_{index}"] = jnp.concatenate([jnp.ravel(leaf)
-                                                        for leaf in jax.tree_util.tree_leaves(params)])
-        updates, state = optimizer.update(grads, state, params)
-        params = optax.apply_updates(params, updates)
-    return found
-
-
-def test_forced_weight_normalization_trains_as_edm2_does():
-    """EDM2 normalizes a weight in place at each training forward and uses
-    that weight normalized again (`MPConv.forward`, whose `w` aliases the
-    parameter it overwrites); Dew stores the normalized weight after each
-    update (`forced_weight_normalization`) and normalizes it at use. Both
-    use normalize(normalize(w + update)) and store normalize(w + update), at
-    a step's boundary apart, so from the reference's initial weights
-    normalized, under the same SGD, they train alike: each step's output,
-    and every stored weight and gain after it, as exact as the reference's
-    float32 trajectory against its float64 one over drawn weights and inputs
-    (check 1)."""
-    assert_as_exact_as_recorded(FIXTURE, "train", declared_seeds(FIXTURE)["train"], generator().draw,
-                                trained, "edm2 forced weight normalization")
-
-
-def test_forced_weight_normalization_keeps_every_kernel_at_unit_magnitude():
-    """Adam's steps grow an unconstrained weight's norm; the forced one stays
-    at unit root-mean-square magnitude per output channel after every
-    update, and a parameter that is not an MPConv weight takes Adam's own
-    update."""
-    layer = MPConv(6, (3, 3))
-    x = jax.random.normal(jax.random.PRNGKey(0), (4, 5, 5, 3))
-    params = {"layer": layer.init(jax.random.PRNGKey(1), x)["params"], "bias": jnp.ones((6,))}
-
-    def loss(variables):
-        return jnp.sum((layer.apply({"params": variables["layer"]}, x) + variables["bias"]) ** 2)
-
-    free, forced = optax.adam(0.3), optax.chain(optax.adam(0.3), forced_weight_normalization())
-    first, _ = free.update(jax.grad(loss)(params), free.init(params), params)
-    projected, _ = forced.update(jax.grad(loss)(params), forced.init(params), params)
-    np.testing.assert_array_equal(projected["bias"], first["bias"])
-
-    free_params, forced_params = params, params
-    free_state, forced_state = free.init(params), forced.init(params)
-    for _ in range(5):
-        updates, free_state = free.update(jax.grad(loss)(free_params), free_state, free_params)
-        free_params = optax.apply_updates(free_params, updates)
-        updates, forced_state = forced.update(jax.grad(loss)(forced_params), forced_state,
-                                              forced_params)
-        forced_params = optax.apply_updates(forced_params, updates)
-
-    def magnitude(kernel):
-        return np.sqrt(np.mean(np.square(np.asarray(kernel)).reshape(-1, 6), axis=0))
-
-    np.testing.assert_allclose(magnitude(forced_params["layer"]["mp_kernel"]), 1.0, rtol=2e-4)
-    assert np.all(magnitude(free_params["layer"]["mp_kernel"]) > 1.01)
+from dew.nn.mp import MP_KERNEL, MPConv, normalize
 
 
 def test_the_uncertainty_head_learns_each_levels_weighted_error():

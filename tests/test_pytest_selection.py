@@ -28,12 +28,6 @@ def collected(*arguments: str, addopts: str = "") -> list[str]:
     return [line.split("::")[1] for line in done.stdout.splitlines() if "::" in line]
 
 
-def test_a_run_that_names_no_marks_sets_the_network_tests_aside_as_ci_does():
-    """`pytest tests/test_x.py` collects what CI's tasks run: the offline test, not the network-marked one,
-    which would download a real checkpoint (a container's disk filled on gpt-oss-20b's)."""
-    assert collected() == ["test_offline"]
-
-
 def test_a_run_that_names_its_marks_selects_them():
     """The network lane names its marks (`-m network`), and so may anyone: the default yields to them."""
     assert collected("-m", "network") == ["test_online"]

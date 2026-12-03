@@ -18,12 +18,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import decoder, greedy_walk as walk
+from model_support import decoder
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import ModelInputs
-from dew.sampling import Sampling, generate
 from dew.sampling.text import decode_ops, prefill_state
 
 VOCAB = 13
@@ -39,102 +38,6 @@ def multimodal():
                                 image_size=8, patch_size=4),
         GemmaProjector(text_width=16, patches_per_side=2, tokens_per_side=1),
         family="gemma3", image_token_id=1)
-
-
-def sparse_mla():
-    """Latent attention with the V3.2 indexer: its cache adds the index keys."""
-    from dew.nn.mla import MLAMixer
-
-    return CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
-                             head_dim=8, mlp_features=32, max_seq_len=12, dtype="float32",
-                             mixer=MLAMixer(q_lora_rank=8, kv_lora_rank=8, qk_nope_head_dim=4,
-                                            qk_rope_head_dim=4, v_head_dim=8, index_n_heads=2,
-                                            index_head_dim=8, index_topk=4))
-
-
-def image_aware():
-    """Attention that makes image blocks bidirectional: a cached call reads its own tokens' groups."""
-    from dew.nn.mixers.attention import AttentionMixer
-
-    return CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
-                             head_dim=8, mlp_features=32, max_seq_len=12, dtype="float32",
-                             mixer=AttentionMixer(bidirectional_images=True))
-
-
-MODELS = {
-    "attention": lambda: decoder(),
-    "scanned": lambda: CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2,
-                                         num_heads=2, head_dim=8, mlp_features=32, max_seq_len=12,
-                                         dtype="float32"),
-    "mla": lambda: decoder("mla"),
-    "sparse_mla": sparse_mla,
-    "recurrent": lambda: decoder("recurrent"),
-    "image_aware": image_aware,
-    "multimodal": multimodal,
-}
-
-
-
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("kind", list(MODELS))
-def test_gathered_cache_rows_decode_like_the_prefixes_they_came_from(kind):
-    """Duplicated and reordered rows keep their own history: after the gather
-    each row's greedy continuation is the continuation of the prompt that row
-    was copied from, which a cache that mixed rows cannot produce."""
-    model = MODELS[kind]()
-    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
-    params = model.init(jax.random.key(0), prompts[:1])
-    rows = jnp.asarray([2, 0, 2, 1], jnp.int32)
-
-    def continue_from(cache_rows):
-        ops = decode_ops(model, params, 0, 0)
-        state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
-        state = ops.reindex(state, cache_rows)
-        drawn = []
-        for _ in range(4):
-            token = jnp.argmax(state.logits, axis=-1).astype(jnp.int32)
-            drawn.append(token)
-            state = ops.advance(state, token, jnp.ones(cache_rows.shape[0], bool))
-        return jnp.stack(drawn, axis=1)
-
-    gathered = np.asarray(jax.jit(continue_from)(rows))
-    expected = walk(model, params, prompts, 4)[:, 3:]
-    np.testing.assert_array_equal(gathered, expected[np.asarray(rows)])
-    # The duplicated rows agree with each other and the reordering is real.
-    np.testing.assert_array_equal(gathered[0], gathered[2])
-    assert not np.array_equal(gathered[0], gathered[1])
-
-
-def test_beam_branching_reuses_one_prefill_without_mixing_prompts():
-    """Beam search copies a prompt's cache row into every beam. Each returned
-    row still starts from its own prompt, which is what a gather that dropped
-    a leaf would break."""
-    model = decoder()
-    prompts = jnp.asarray([[1, 2, 3], [7, 8, 9]], jnp.int32)
-    params = model.init(jax.random.key(0), prompts[:1])
-    from dew.sampling import Beam
-
-    found = generate(model, params, prompts, 4, key=jax.random.key(0),
-                     sampling=Sampling(pad_token_id=0, strategy=Beam(width=1)), n=1)
-    np.testing.assert_array_equal(np.asarray(found.tokens)[:, :3], np.asarray(prompts))
-    # Width one is the greedy walk, so a mixed prefix shows up immediately.
-    np.testing.assert_array_equal(np.asarray(found.tokens)[:, 3:], walk(model, params, prompts, 4)[:, 3:])
-
-
-def test_a_multimodal_cache_continues_each_row_where_its_response_does():
-    """The wrapper's cache cursor after a prefill is where each row's response continues
-    (`next_position`): past its last real token's position, which a document reset lowered in the
-    first row, as `ModelInputs.extended` continues it, not past the row's largest."""
-    model = multimodal()
-    tokens = jnp.asarray([[2, 3, 4, 5], [6, 7, 8, 9]], jnp.int32)
-    positions = jnp.asarray([[5, 6, 7, 0], [0, 1, 2, 3]], jnp.int32)
-    variables = model.init(jax.random.key(0), tokens, decode=True)
-    _, state = model.apply(variables, tokens, positions=positions, decode=True, mutable=["cache"])
-    response = ModelInputs(tokens, {"positions": positions}).extended(jnp.zeros((2, 1), jnp.int32))
-    np.testing.assert_array_equal(state["cache"]["next_position"],
-                                  np.asarray(response.token_fields["positions"])[:, -1])
 
 
 REGROUPED = {

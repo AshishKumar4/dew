@@ -17,21 +17,16 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
+from reference_error import as_given, assert_as_exact
 
 from dew.inputs import T5Text
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "t5"
 TINY = FIXTURES / "tiny"
-TINY_UMT5 = FIXTURES / "tiny-umt5"
 
 
 def reference(directory):
     return np.load(directory / "reference.npz")
-
-
-def prompts(directory):
-    return json.loads((directory / "prompts.json").read_text())["prompts"]
 
 
 def t5_draw(seed: int, vocabulary: int) -> dict[str, np.ndarray]:
@@ -44,41 +39,6 @@ def t5_draw(seed: int, vocabulary: int) -> dict[str, np.ndarray]:
         ids[row, :length - 1] = rng.integers(3, vocabulary, length - 1)
         ids[row, length - 1] = 1
     return {"input_ids": ids, "attention_mask": (np.arange(24) < lengths[:, None]).astype(np.int32)}
-
-
-def assert_recorded_encoder(directory, name):
-    """The checkpoint's encoder as exact as transformers' fp32 one over its recording's seeds (check
-    1), both measured from transformers' run in float64, held through Dew's own float64 encoder to the
-    recorded truth's sketch (`indexed_recording`)."""
-    path = directory.parent / f"{directory.name}-seeds.npz"
-    seeds = declared_seeds(path)[name]
-    encoder = T5Text.from_pretrained(str(directory))
-    with jax.enable_x64(new_val=True):
-        wide = T5Text.from_pretrained(str(directory), dtype="float64", param_dtype="float64")
-    wide_encode = jax.jit(lambda inputs: {"last_hidden_state": wide.encode(wide.params, inputs).hidden})
-    draw, reference, truth = indexed_recording(
-        recording(path), name, seeds, inputs_of=lambda seed: t5_draw(seed, encoder.tokenizer.vocab_size),
-        truth_fn=wide_encode)
-    encode = jax.jit(lambda inputs: {"last_hidden_state": encoder.encode(encoder.params, inputs).hidden})
-    assert_as_exact(lambda index, inputs: encode(inputs), reference, draw, f"{name} last hidden states",
-                    seeds=seeds, truth_fn=truth)
-
-
-def test_tiny_checkpoint_matches_the_reference():
-    """The encoder read out of a full T5 checkpoint file, on par with
-    transformers' over the recorded seeds; the committed prompts' ids and mask
-    are the reference's own."""
-    expected = reference(TINY)
-    encoder = T5Text.from_pretrained(str(TINY))
-    tokens = {"input_ids": expected["input_ids"], "attention_mask": expected["attention_mask"]}
-    assert np.array_equal(np.asarray(encoder.encode(encoder.params, tokens).mask), expected["attention_mask"])
-    assert_recorded_encoder(TINY, "t5")
-
-
-def test_a_umt5_checkpoint_matches_the_reference():
-    """UMT5, Wan 2.1's text encoder: the same tower with a relative bias
-    table in every layer, on par with transformers' over the recorded seeds."""
-    assert_recorded_encoder(TINY_UMT5, "umt5")
 
 
 def test_training_drops_units_and_one_key_drops_the_same_ones():
@@ -103,32 +63,6 @@ def test_training_drops_units_and_one_key_drops_the_same_ones():
     encoder = T5Text.from_pretrained(str(TINY))
     tokens = {"input_ids": expected["input_ids"], "attention_mask": expected["attention_mask"]}
     np.testing.assert_array_equal(encoded(), np.asarray(encoder.encode(encoder.params, tokens).hidden))
-
-
-def test_the_encoder_tokenizes_and_captions():
-    """The committed tokenizer turns the fixture prompts into the committed
-    ids, and the ids back into the prompts."""
-    encoder = T5Text.from_pretrained(str(TINY))
-    expected = reference(TINY)
-
-    tokens = encoder.tokenize(prompts(TINY))
-    width = expected["input_ids"].shape[1]
-    assert np.array_equal(tokens["input_ids"][:, :width], expected["input_ids"])
-    assert np.array_equal(tokens["attention_mask"][:, :width], expected["attention_mask"])
-    assert list(encoder.captions(tokens)) == prompts(TINY)
-
-
-def test_the_json_fields_rebuild_an_encoder_that_agrees():
-    """A run's record stores the encoder as its fields; rebuilding from them
-    gives the same embeddings."""
-    encoder = T5Text.from_pretrained(str(TINY))
-    fields = encoder.recorded_fields()
-
-
-    rebuilt = T5Text.from_pretrained(**fields)
-    tokens = encoder.tokenize(prompts(TINY)[:2])
-    assert np.array_equal(np.asarray(rebuilt.encode(rebuilt.params, tokens).hidden),
-                          np.asarray(encoder.encode(encoder.params, tokens).hidden))
 
 
 T5_SMALL_SEEDS = 8

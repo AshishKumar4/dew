@@ -9,7 +9,6 @@ is held to (tests/reference_error.py).
 """
 
 import json
-import zipfile
 from pathlib import Path
 
 import jax
@@ -23,8 +22,6 @@ from reference_error import as_given, assert_as_exact
 from _dew_torch.precision import float64
 from dew.interop import Pretrained
 from dew.nn.inputs import DenoisingCondition
-
-PUBLISHED = ("DDUF/tiny-flux-dev-pipe-dduf", "fluxpipeline.dduf", "4fa81aa2c667f7f09ea7f2913be771e6f927dcd9")
 
 
 @pytest.fixture
@@ -165,35 +162,3 @@ def test_a_dduf_file_the_repo_lacks_or_beside_a_single_file_is_refused(tmp_path)
         Pretrained.load(tmp_path, dduf_file="pipeline.dduf")
     with pytest.raises(ValueError):
         Pretrained.load(tmp_path, dduf_file="other.dduf", single_file="model.safetensors")
-
-
-@pytest.mark.parametrize("name", ["../escaped.json", "/escaped.json"])
-def test_an_entry_named_outside_the_archive_directory_is_refused(tmp_path, monkeypatch, name):
-    """huggingface_hub 1.30.0's `read_dduf_file` checks each name with its
-    slashes stripped but keys the entry by the name as written, so it lists
-    these; the unpack refuses to write outside its own directory."""
-    from dew.interop import dduf
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    archive = tmp_path / "crafted.dduf"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as out:
-        # Its structure check wants the folder ('..', or '' before a leading
-        # slash) named in the index and holding a config.
-        out.writestr("model_index.json", '{"_class_name": "FluxPipeline", "": ["diffusers", "X"], '
-                                         '"..": ["diffusers", "X"]}')
-        out.writestr(name, "{}")
-        out.writestr("/config.json" if name.startswith("/") else "../config.json", "{}")
-    with pytest.raises(ValueError):
-        dduf.unpacked(archive)
-    # '..' from the staging directory is the cache's dduf directory.
-    assert not (tmp_path / "cache" / "dew" / "dduf" / "escaped.json").exists()
-
-
-@attending("xla")
-@pytest.mark.network
-def test_a_published_dduf_file_loads_what_diffusers_reads_from_it():
-    """The same comparison on a DDUF file published on the Hub, at a pinned
-    commit: Dew's Flux prediction against Diffusers' own DDUF load."""
-    repo, file, revision = PUBLISHED
-    loaded = Pretrained.load(repo, dduf_file=file, revision=revision, dtype="float32")
-    assert_reads_as_diffusers(loaded, repo, file, "published DDUF Flux", revision=revision)

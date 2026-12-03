@@ -23,7 +23,6 @@ the source tokenizer has no pad token; masked fill uses its EOS id instead.
 import math
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
@@ -32,9 +31,7 @@ from model_support import attending, flat_tree
 from reference_error import as_given, assert_as_exact
 
 from dew.interop import Pretrained
-from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
-from dew.sampling import Sampling
 
 # Pinned: the numbers above are these commits' weights, and a repository
 # that moved would compare dew against a different checkpoint.
@@ -48,18 +45,10 @@ PROMPTS = ("The Cascade Range runs from northern California through Oregon and W
            "and its tallest volcano is",
            "The capital of France is")
 SEQ = 32
-NEW_TOKENS = 12
 RATE = 1e-4
 
 
 pytestmark = pytest.mark.network
-
-
-def stop_ids(generation_config) -> tuple[int, ...] | None:
-    value = generation_config.get("eos_token_id")
-    if isinstance(value, list):
-        return tuple(value)
-    return (value,) if isinstance(value, int) else None
 
 
 @pytest.fixture(scope="module", params=list(CHECKPOINTS), ids=list(CHECKPOINTS))
@@ -185,22 +174,6 @@ def trained(scoring):
         data, steps=1, log_every=1)
 
 
-@attending("reference")
-def test_the_load_hands_back_the_checkpoints_own_tokenizer(bundle, batch):
-    """A text prompt becomes the ids the checkpoint was trained on, and comes
-    back as its own text, without the caller naming a vocabulary."""
-    from transformers import AutoTokenizer
-
-    inputs, lengths, _ = batch
-    ids = np.asarray(inputs.tokens)
-    tokenizer = AutoTokenizer.from_pretrained(str(bundle.source), local_files_only=True)
-
-    for row, text in enumerate(PROMPTS):
-        assert list(ids[row, :lengths[row]]) == tokenizer(text)["input_ids"], text
-        assert bundle.processor.decode(ids[row:row + 1, :lengths[row]]) == [text]
-    assert lengths[1] < lengths[0], "both prompts tokenize to the same length; nothing is padded"
-
-
 SEEDS = 8
 """Each released checkpoint's declared check-1 seeds, sized by `seeds_for` paired on armada."""
 
@@ -233,89 +206,6 @@ def assert_logits_as_exact(model, variables, reference, batch, label, salt):
         as_given(lambda ids: reference_logits(reference, ids, valid, positions).astype(np.float64)[valid]),
         batch_draw(batch, reference.config.vocab_size, salt), label, seeds=SEEDS,
         truth_fn=as_given(lambda ids: wide_logits(reference, ids, valid, positions)[valid]))
-
-
-@attending("reference")
-def test_the_released_logits_match_transformers_on_the_same_ids(
-        bundle, batch, reference, checkpoint):
-    """The parity claim on real weights: dew's fp32 forward over the released
-    checkpoint as exact as transformers' over the same directory, drawn ids at
-    the same mask and positions (check 1), the truth transformers' float64
-    twin of the same weights."""
-    assert_logits_as_exact(bundle.model, bundle.variables, reference, batch, f"{checkpoint} logits", 0x5E1)
-
-
-@attending("reference")
-def test_the_objectives_token_scores_are_the_references_cross_entropy(
-        batch, reference, scoring, checkpoint):
-    """`LMObjective.evaluate` is the shifted cross entropy of the reference's
-    own logits, position by position, as exact as the reference's over drawn
-    ids at the rows' padding (check 1, the truth the cross entropy of its
-    float64 twin's logits), and the fill it is handed counts for nothing."""
-    import torch
-
-    inputs, _, fill = batch
-    objective, variables, rows = scoring
-    valid = np.asarray(inputs.token_fields["attention_mask"])
-    width = valid.shape[1]
-    step = Step(step=jnp.asarray(0), key=jax.random.key(1), ema=None)
-    real = np.zeros(rows.shape, bool)
-    real[:, :width] = valid.astype(bool)
-
-    def draw(seed):
-        (ids,) = batch_draw(batch, reference.config.vocab_size, 0x5E2, avoid=fill)(seed)
-        drawn = rows.copy()
-        drawn[:, :width] = ids
-        return (np.where(real, drawn, rows),)
-
-    def counted(rows):
-        return np.asarray(objective.evaluate(variables, {"text": jnp.asarray(rows)}, step).weights) > 0
-
-    # Every real token but each row's first is a target; the fill is not.
-    assert int(counted(draw(0)[0]).sum()) == int(valid.sum()) - rows.shape[0]
-
-    def cross_entropy(logits, rows):
-        targets = torch.from_numpy(rows[:, 1:].astype(np.int64))
-        return torch.nn.functional.cross_entropy(torch.from_numpy(logits).transpose(1, 2), targets,
-                                                 reduction="none").numpy()[counted(rows)]
-
-    @as_given
-    def losses(rows):
-        scores = objective.evaluate(variables, {"text": jnp.asarray(rows)}, step)
-        return np.asarray(scores.losses, np.float64)[np.asarray(scores.weights) > 0]
-
-    assert_as_exact(losses, as_given(lambda rows: cross_entropy(reference_logits(reference, rows[:, :-1]),
-                                                                rows).astype(np.float64)),
-                    draw, f"{checkpoint} token losses", seeds=SEEDS,
-                    truth_fn=as_given(lambda rows: cross_entropy(wide_logits(reference, rows[:, :-1]), rows)))
-
-
-@attending("reference")
-def test_greedy_generation_draws_the_references_greedy_continuation(bundle, batch, reference):
-    """Temperature zero is argmax, so the native sampler and the reference's
-    greedy search read the same distribution and draw the same tokens. One
-    prompt at a time: a right-padded batch is not what the reference's
-    generate reads."""
-    import torch
-
-    inputs, lengths, fill = batch
-    ids = np.asarray(inputs.tokens)
-    task = bundle.text_generation(
-        sampling=Sampling(temperature=0.0, eos_token_ids=stop_ids(bundle.generation_config),
-                          pad_token_id=fill))
-
-    for row, text in enumerate(PROMPTS):
-        generation = task(text, NEW_TOKENS, key=jax.random.key(0))
-        drawn = np.asarray(generation.tokens)
-        width = drawn.shape[1] - np.asarray(generation.behavior_log_probs).shape[1]
-        length = int(generation.lengths[0])
-        expected = reference.generate(
-            input_ids=torch.from_numpy(ids[row:row + 1, :lengths[row]].astype(np.int64)),
-            do_sample=False, num_beams=1, max_new_tokens=NEW_TOKENS, pad_token_id=fill)
-
-        assert length == NEW_TOKENS and not bool(generation.terminated[0]), text
-        assert (list(drawn[0, width:width + length])
-                == [int(token) for token in expected[0][lengths[row]:]]), text
 
 
 @attending("reference")

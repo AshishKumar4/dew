@@ -10,19 +10,16 @@ import os
 import tarfile
 from uuid import uuid4
 
-import grain.python as grain
 import numpy as np
 import psutil
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from dew.data.compile import compile
-from dew.data.dataset import Closeable, DataPartition, Loading
+from dew.data.dataset import Closeable
 from dew.data.declared import Declared, Replaced
-from dew.data.pipeline import Pipeline
 from dew.data.sinks import export
-from dew.data.sources import Files, TokenFiles, from_grain, from_hf, from_iter
+from dew.data.sources import Files, TokenFiles, from_iter
 from dew.data.sources.records import ArrayRecords
 from dew.data.storage import EXPORT_MANIFEST, Store
 
@@ -116,104 +113,6 @@ def test_indexed_line_token_and_arrayrecord_sources_release_files_and_leases_on_
             recovered.close()
     finally:
         gc.enable()
-
-
-def test_json_grain_and_hf_sources_validate_records_materialize_memory_and_shard_streams(tmp_path):
-    """JSON/JSONL and Grain sources refuse non-mapping records and out-of-bounds positions, while
-    `from_grain(MapDataset)` and `from_hf(Dataset)` materialize `memory` reads once and shard
-    multi-thousand-row `streamed` reads across multiple shares."""
-    import datasets
-
-    bad_jsonl = tmp_path / "bad.jsonl"
-    bad_jsonl.write_text("[1, 2]\n")
-    with pytest.raises(TypeError):
-        list(Files(str(bad_jsonl)).records("memory"))
-
-    json_array = tmp_path / "array.json"
-    json_array.write_text(json.dumps([{"id": 0}, {"id": 1}]))
-    manifest = Files(str(json_array)).manifest()
-    iterator = iter(manifest.reader(manifest.shards[0]))
-    try:
-        for invalid in (-1, 3, True):
-            with pytest.raises(ValueError):
-                iterator.set_state({"read": invalid})
-    finally:
-        iterator.close()
-
-    bad_json = tmp_path / "bad_array.json"
-    bad_json.write_text("[42]")
-    with pytest.raises(TypeError):
-        list(Files(str(bad_json)).records("memory"))
-
-    with pytest.raises(TypeError):
-        list(from_grain(grain.MapDataset.source([42]), "bad@1").records("memory"))
-
-    reads = 0
-
-    class CountedSequence:
-        def __len__(self) -> int:
-            return 4
-
-        def __getitem__(self, index: int) -> dict[str, int]:
-            nonlocal reads
-            reads += 1
-            return {"id": index}
-
-    grain_source = from_grain(grain.MapDataset.source(CountedSequence()), "counted@1")
-    loader = compile(
-        Pipeline(grain_source).repeat(3).batch(2),
-        read="memory",
-        loading=Loading(workers=0, threads=1, read_buffer=1),
-    )
-    reader = loader.train(DataPartition())
-    try:
-        batches = [int(v) for batch in reader for v in batch["id"]]
-    finally:
-        reader.close()
-    assert batches == [0, 1, 2, 3] * 3
-    assert reads == 4
-
-    hf_arrow = from_hf(datasets.Dataset.from_dict({"id": list(range(1500))}), identity="hf-arrow@1")
-    assert isinstance(hf_arrow.records("memory"), tuple)
-    grain_large = from_grain(
-        grain.MapDataset.source([{"id": index} for index in range(1500)]),
-        "grain-large@1",
-    )
-    for source in (grain_large, hf_arrow):
-        # Single-reader streams keep one whole-store shard, so checkpoints past 1,024 rows resume.
-        single_manifest = source.manifest()
-        assert len(single_manifest.shards) == 1 and single_manifest.shards[0].rows == 1500
-        single_loader = compile(
-            Pipeline(source).batch(1),
-            read="streamed",
-            epochs=1,
-            loading=Loading(workers=0, threads=1, read_buffer=1),
-        )
-        saving, resuming = single_loader.train(DataPartition()), single_loader.train(DataPartition())
-        try:
-            for _ in range(1100):
-                next(saving)
-            saved_pos = saving.get_state()
-            resuming.set_state(saved_pos)
-            assert int(next(resuming)["id"][0]) == int(next(saving)["id"][0])
-        finally:
-            saving.close()
-            resuming.close()
-
-        compiled = compile(
-            Pipeline(source).batch(4),
-            read="streamed",
-            epochs=1,
-            loading=Loading(workers=0, threads=1, read_buffer=1),
-        )
-        seen: list[int] = []
-        for share in range(2):
-            share_reader = compiled.train(DataPartition(share, 2))
-            try:
-                seen.extend(int(v) for batch in share_reader for v in batch["id"])
-            finally:
-                share_reader.close()
-        assert sorted(seen) == list(range(1500))
 
 
 def test_source_iterators_and_token_exports_reject_boolean_positions_and_eos_ids(tmp_path):

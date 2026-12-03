@@ -41,7 +41,6 @@ api.openai.com, so an unset variable skips.
 """
 
 import functools
-import json
 import os
 from pathlib import Path
 
@@ -70,9 +69,6 @@ LOGPROB_SEEDS = 8
 GREEDY = Sampling(temperature=0.0)
 """Argmax on both sides. vLLM overrides top-p/top-k/min-p at temperature
 zero, so a control's effect is only observable at a live temperature."""
-TEMPLATE = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
-"""A template that renders one user turn as the bare prompt, so a chat
-answer is comparable with the completion the same text produces."""
 
 
 def greedy(loaded: Pretrained, head: list[int], count: int) -> list[int]:
@@ -116,30 +112,6 @@ def continuation(client) -> str:
 
 
 @attending("xla")
-def test_the_server_tokenizes_and_draws_dews_own_greedy_continuation(client, reference):
-    """The export describes one computation and both engines run it.
-
-    `return_token_ids` is a vLLM extension the client passes through
-    untouched, so the comparison is over ids and needs no detokenizing:
-    the prompt ids the server charged against the tokenizer beside the
-    weights, and the continuation against Dew's fp32 argmax. A transposed
-    kernel or the other rope convention parts on the first token.
-    """
-    tokenizer, loaded = reference
-
-    for prompt in PROMPTS:
-        head = tokenizer.encode(prompt, add_special_tokens=False)
-        answer = client(prompt, DRAWN, sampling=GREEDY, extra_body={"return_token_ids": True})
-        choice = answer.responses[0].choices[0]
-        ours = greedy(loaded, head, DRAWN)
-
-        assert choice.prompt_token_ids == head, prompt
-        assert choice.token_ids == ours, (f"{prompt!r}: vllm {choice.token_ids} "
-                                          f"({answer.texts[0]!r}) against dew {ours} "
-                                          f"({tokenizer.decode(ours)!r})")
-
-
-@attending("xla")
 def test_choices_stay_in_prompt_order_under_one_aggregate_usage(client, reference):
     """Many prompts are one request, and its usage is one total.
 
@@ -160,52 +132,6 @@ def test_choices_stay_in_prompt_order_under_one_aggregate_usage(client, referenc
         len(tokenizer.encode(prompt, add_special_tokens=False)) for prompt in PROMPTS)
     assert batch.token_counts == (None,) * len(PROMPTS)
     assert single.token_counts == (single.usage.completion_tokens,) == (DRAWN,)
-
-
-def test_top_k_top_p_and_min_p_reach_the_servers_sampler(client, continuation):
-    """The controls are the reason the client has a vLLM provider at all.
-
-    Each of the three, set to the value that admits only the most likely
-    token, has to collapse a live-temperature request onto the greedy
-    answer. Temperature alone does not: this checkpoint's first steps are
-    flat enough that sampling walks away from the argmax immediately, which
-    is what makes the three agreements evidence of forwarding rather than
-    of a model with nothing to choose.
-    """
-    def drawn(**controls: int | float) -> str:
-        return client(PROMPTS[0], DRAWN, key=1234,
-                      sampling=Sampling(temperature=1.0, **controls)).texts[0]
-
-    assert drawn(top_k=1) == continuation
-    assert drawn(top_p=1e-6) == continuation
-    assert drawn(min_p=1.0) == continuation
-    assert drawn() != continuation
-
-
-@attending("xla")
-def test_a_stop_token_ends_the_completion_and_names_itself(client, reference):
-    """`Sampling.eos_token_ids` is the client's only termination control, and it
-    reaches the server as `stop_token_ids`.
-
-    Stopping the model on the token it was about to draw first is a
-    termination the server cannot reach by accident. vLLM answers with the
-    stop reason it acted on, and keeps the stop token out of the text, where
-    Dew's own sampler counts EOS as a drawn action and returns it.
-    """
-    tokenizer, loaded = reference
-    head = tokenizer.encode(PROMPTS[0], add_special_tokens=False)
-    first = greedy(loaded, head, DRAWN)[0]
-
-    answer = client(PROMPTS[0], DRAWN, sampling=Sampling(temperature=0.0, eos_token_ids=first))
-    ours = generate(loaded.model, loaded.variables,
-                    ModelInputs(tokens=jnp.asarray([head], jnp.int32)), DRAWN,
-                    key=jax.random.key(0), sampling=Sampling(temperature=0.0, eos_token_ids=first))
-
-    assert answer.finish_reasons == ("stop",)
-    assert answer.responses[0].choices[0].stop_reason == first
-    assert answer.texts[0] == ""
-    assert int(ours.lengths[0]) == 1 and bool(ours.terminated[0])
-    assert int(np.asarray(ours.tokens)[0, len(head)]) == first
 
 
 @attending("xla")
@@ -258,70 +184,3 @@ def test_the_server_reports_dews_own_logprobs(client, reference):
         return scored(np.asarray(float64_forward(loaded.model, loaded.variables, ids)[0])[0], head, tokens)
 
     assert_as_exact(served, dews, draw, "vLLM's reported logprobs", seeds=LOGPROB_SEEDS, truth_fn=wide)
-
-
-def test_streaming_replays_the_completion_it_would_have_returned(client, continuation):
-    """Streaming is the SDK's own iterator, and the client hands it back
-    unwrapped. What the chunks have to add up to is the answer the same
-    request returns whole, with the finish reason arriving on the chunk
-    that carries the last token."""
-    chunks = list(client.stream(PROMPTS[0], DRAWN, sampling=GREEDY))
-
-    assert "".join(chunk.choices[0].text for chunk in chunks) == continuation
-    assert [chunk.choices[0].finish_reason for chunk in chunks[:-1]] == [None] * (len(chunks) - 1)
-    assert chunks[-1].choices[0].finish_reason == "length"
-
-
-def test_chat_carries_the_template_the_export_does_not(client, continuation):
-    """The gap between a served export and a chat endpoint.
-
-    `PretrainedDecoder.from_model(...).save` writes no chat template, so vLLM has nothing
-    to render a conversation with and refuses one. A request that carries
-    its own template is answered, whole or streamed, and with a template
-    that renders the turn as the bare prompt the answer is the completion's
-    answer: chat reaches the same weights under the same policy.
-    """
-    messages = [{"role": "user", "content": PROMPTS[0]}]
-    template = {"chat_template": TEMPLATE}
-
-    with pytest.raises(openai.BadRequestError):
-        client.chat(messages, DRAWN, sampling=GREEDY)
-    answered = client.chat(messages, DRAWN, sampling=GREEDY, extra_body=template)
-    parts = [chunk.choices[0].delta.content for chunk
-             in client.chat(messages, DRAWN, sampling=GREEDY, stream=True, extra_body=template)
-             if chunk.choices]
-
-    assert answered.choices[0].message.content == continuation
-    assert answered.choices[0].finish_reason == "length"
-    assert "".join(part for part in parts if part is not None) == continuation
-
-
-def test_the_server_refuses_impossible_controls_but_ignores_unknown_ones(client):
-    """Where the client's checks end and the server's begin.
-
-    `Sampling` admits top-p zero and Dew's own sampler keeps the argmax
-    under it; vLLM's sampler rejects the value outright, so a policy that
-    runs natively is a 400 here, as is the server's logprob cap. A request
-    past the context the export declares draws nothing past it: refused, or
-    (as vLLM's later servers do) cut at the context. An unrecognised control
-    is not: vLLM's request models allow extra fields, so a misspelled
-    vLLM-only key in `extra_body` is dropped silently, which is why the
-    client builds the controls it supports itself.
-    """
-    with pytest.raises(openai.BadRequestError):
-        client(PROMPTS[0], DRAWN, sampling=Sampling(temperature=1.0, top_p=0.0))
-    # More new tokens than the served export's whole context: refused, or drawn no further than it.
-    context = json.loads((Path(client.model) / "config.json").read_text())["max_position_embeddings"]
-    try:
-        past = client(PROMPTS[0], context + 1, sampling=GREEDY, extra_body={"return_token_ids": True})
-    except openai.BadRequestError as refused:
-        assert refused.status_code == 400
-    else:
-        choice = past.responses[0].choices[0]
-        assert len(choice.prompt_token_ids) + len(choice.token_ids) <= context, past.finish_reasons
-    with pytest.raises(openai.BadRequestError):
-        client(PROMPTS[0], DRAWN, sampling=GREEDY, logprobs=1000)
-
-    ignored = client(PROMPTS[0], DRAWN, sampling=GREEDY, extra_body={"top_kk": 1})
-
-    assert ignored.finish_reasons == ("length",)

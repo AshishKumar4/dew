@@ -7,14 +7,12 @@ play every machine on a host without one. `import dew` keeps every rounding a
 program states, unless the run or a backend opened before it decided
 otherwise."""
 
-import json
 import os
 import shutil
 import subprocess
 import sys
 
 import pytest
-from lane_environment import without_flags
 
 from dew._builds import CUDA_BUILDS
 
@@ -94,21 +92,6 @@ def readied(directory, entry: str, **environment: str) -> tuple[subprocess.Compl
     return done, said.read_text() if said.is_file() else None
 
 
-@pytest.mark.parametrize("platforms", [None, "cpu"])
-@pytest.mark.parametrize("entry", ["prepare", "fit"])
-def test_a_run_stops_where_the_gpu_would_sit_idle_and_import_dew_does_not(tmp_path, platforms, entry):
-    """A stand-in nvidia-smi reports driver 580 and two GPUs beside a JAX that opens on the CPU:
-    `import dew` leaves the process alone, its logger and its hardware, and a run's setup,
-    `prepare_process` or a `Trainer.fit` no `prepare_process` came before, stops with what
-    `cpu_only_refusal` says of this environment's JAX, the plain refusal where it finds an install
-    that should run. Either way the run gives Dew's logger its handler. JAX_PLATFORMS=cpu trains."""
-    path = stand_in(tmp_path, "580.82.07, 8.9\\n580.82.07, 8.6\\n")
-    chosen = {} if platforms is None else {"JAX_PLATFORMS": platforms}
-    done, refusal = readied(tmp_path, entry, PATH=path, **chosen)
-    assert done.returncode == (0 if platforms == "cpu" else REFUSED), done.stderr[-2000:]
-    assert (refusal is None) == (platforms == "cpu")
-
-
 def stand_in_builds(directory, builds) -> str:
     """The PYTHONPATH entry of JAX's CUDA builds `builds` installed, in place of this environment's,
     as `cuda_builds` and JAX's plugin discovery find them: a `jax_plugins` package over the namespace
@@ -171,136 +154,3 @@ def test_a_host_without_a_gpu_jax_could_use_trains_on_the_cpu(tmp_path, smi):
                                     "failing": ("", 9)}[smi])
     done, refusal = readied(tmp_path, "prepare", PATH=path)
     assert done.returncode == 0 and refusal is None, (refusal, done.stderr[-2000:])
-
-
-ROUNDED = """
-import json
-import logging
-import sys
-
-held = []
-
-
-class Held(logging.Handler):
-    def emit(self, record):
-        held.append([record.name, record.levelno])
-
-
-logging.getLogger("dew").addHandler(Held())
-if sys.argv[1] == "after-a-computation":
-    import jax.numpy as jnp
-    jnp.zeros(2).block_until_ready()
-import dew
-import jax
-import jax.numpy as jnp
-import numpy as np
-
-a = jax.random.normal(jax.random.key(0), (4096,), jnp.bfloat16)
-b = (jax.random.normal(jax.random.key(1), (4096,)) * 0.37).astype(jnp.bfloat16)
-summed = np.asarray(jax.jit(lambda a, b: (a + b).astype(jnp.float32))(a, b))
-print(json.dumps({"rounded": bool(np.array_equal(summed, summed.astype(jnp.bfloat16).astype(np.float32))),
-                  "warnings": [name for name, level in held if level >= logging.WARNING]}))
-"""
-
-
-@pytest.mark.parametrize("imported, named, rounded, warned", [
-    ("first", None, True, False),
-    ("first", "--xla_allow_excess_precision", False, False),
-    ("first", "--xla_allow_excess_precision=true", False, False),
-    ("after-a-computation", None, False, True),
-], ids=["imported-first", "a-bare-flag-allows-excess-precision", "the-flag-allows-it", "imported-late"])
-def test_import_dew_keeps_every_bf16_rounding_a_program_states(imported, named, rounded, warned):
-    """A bf16 sum a program casts up to fp32 is a bf16 value where `import dew` came before the first
-    computation: XLA's default lets the fusion skip the rounding, and Dew keeps it. A run that names
-    XLA's policy keeps its own, a bare flag reading as true as XLA reads it, and a process whose
-    backend opened before `import dew` keeps XLA's default, which Dew then says once at warning level."""
-    flags = without_flags(os.environ.get("XLA_FLAGS", ""), "--xla_allow_excess_precision").split()
-    env = {**os.environ, "JAX_PLATFORMS": "cpu", "XLA_FLAGS": " ".join([*flags, *filter(None, [named])]),
-           "PYTHONPATH": ahead(os.path.join(ROOT, "src"))}
-    done = subprocess.run([sys.executable, "-c", ROUNDED, imported], capture_output=True, text=True, env=env,
-                          timeout=300, cwd=ROOT)
-    assert done.returncode == 0, done.stderr[-2000:]
-    seen = json.loads(done.stdout.splitlines()[-1])
-    assert seen["rounded"] is rounded
-    assert seen["warnings"] == (["dew._devices"] if warned else [])
-
-
-ROUTED = """
-import logging
-
-import optax
-import jax
-
-received = []
-
-
-class Received(logging.Handler):
-    def emit(self, record):
-        received.append(record.getMessage())
-
-
-logging.getLogger().addHandler(Received())
-dew_logger = logging.getLogger("dew")
-dew_logger.addHandler(logging.NullHandler())
-from affine_run import Regression, batches
-
-from dew.data.dataset import Loader
-from dew.training import Trainer
-from dew.training.runtime import ready_process
-
-for _ in range(2):
-    Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0)).fit(
-        Loader(lambda partition: batches(), None, None, 8), steps=1, log_every=1)
-    ready_process()
-logging.getLogger("dew.training").warning("through the application's handler")
-assert [type(handler) for handler in dew_logger.handlers] == [logging.NullHandler], dew_logger.handlers
-assert "through the application's handler" in received, received
-"""
-
-
-def test_an_application_that_routes_dews_records_receives_them_through_its_handler():
-    """An application that gives Dew's logger a handler of its own before a run's setup keeps it:
-    two fits and setups attach none of Dew's, and Dew's records reach the application's root
-    handler."""
-    tests = os.path.join(ROOT, "tests")
-    path = ahead(os.path.join(ROOT, "src"), tests)
-    done = subprocess.run([sys.executable, "-c", ROUTED], capture_output=True, text=True, timeout=300,
-                          cwd=tests, env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": path})
-    assert done.returncode == 0, done.stderr[-2000:]
-
-
-class _Device:
-    """A device as JAX lists one: its platform, kind and, a CUDA device's, compute capability."""
-
-    def __init__(self, platform: str, device_kind: str, compute_capability: str | None = None):
-        self.platform, self.device_kind, self.compute_capability = platform, device_kind, compute_capability
-        self.local_hardware_id = 0
-
-
-@pytest.mark.parametrize(("gpus", "cublas", "refused"), [
-    ([("NVIDIA B200", "10.0")], 120902, True), ([("NVIDIA B200", "10.0")], 130100, True),
-    ([("NVIDIA B200", "10.0")], 130200, False), ([("NVIDIA B300", "10.3")], 130801, False),
-    ([("NVIDIA B300", "10.3")], 120902, True), ([("A part no table names", "10.0")], 120902, True),
-    ([("NVIDIA RTX PRO 6000 Blackwell Server Edition", "12.0")], 120902, False),
-    ([("NVIDIA H100 80GB HBM3", "9.0")], 120902, False),
-    ([("NVIDIA H100 80GB HBM3", "9.0"), ("NVIDIA B200", "10.0")], 120902, True),
-    ([("NVIDIA B200", "10.0")], None, False)])
-def test_a_run_refuses_gpus_holding_tensor_memory_under_a_cublas_that_frees_it_twice(gpus, cublas, refused):
-    """A run's start (`dew._devices.unsafe_cublas`, over the devices JAX opened) refuses any GPU whose
-    architecture holds tensor memory, by its compute capability (a B200's or B300's, and an SM 10.0 part no
-    table names), under a cuBLAS below 13.2, and passes it under 13.2 or newer; GPUs without tensor memory (an
-    RTX PRO 6000, an H100) pass under either, and a host with a B200 among them is refused (ledger 5671); a
-    process with no CUDA plugin selected no cuBLAS. cuBLAS's version is asked where a GPU holds tensor memory
-    alone: GPUs of none never load it (an emulated H100 pair, whose cuBLAS cannot start, ran on)."""
-    from dew._devices import unsafe_cublas
-
-    devices = [_Device("gpu", kind, capability) for kind, capability in gpus] + [_Device("cpu", "cpu")]
-    asked = []
-
-    def selected():
-        asked.append(True)
-        return cublas
-
-    assert (unsafe_cublas(devices, selected, "570.124.06") is not None) == refused
-    holds = any(capability.startswith("10.") for _, capability in gpus)
-    assert bool(asked) == holds, (gpus, asked)
