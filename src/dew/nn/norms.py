@@ -20,6 +20,8 @@ from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew.mesh import mesh_axes
+
 from .activations import GATE_ACTIVATIONS, logistic, silu
 from .dense import Dense
 from .derivatives import portable_formed
@@ -32,7 +34,7 @@ from .precision import (
     rms_weighted,
     rounded_to,
 )
-from .sharding import LogicalAxes, constrain, declared
+from .sharding import LogicalAxes, constrain, declared, explicit_spec, placed_like, whole_along
 
 
 class NormSite(enum.StrEnum):
@@ -776,17 +778,29 @@ def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
     *lead, heads, width = out.shape
     if heads % norm.heads:
         raise ValueError(f"a norm over groups of {norm.heads} heads takes a multiple of them, not {heads}")
+    groups = heads // norm.heads
+    placed, like = explicit_spec(out), out
+    # An Explicit split of the heads that cuts a group: the heads whole while their groups are formed,
+    # placed back after.
+    cut = placed is not None and groups % math.prod(placed.mesh.shape[axis] for axis in
+                                                    mesh_axes(placed.spec[-2]))
+    if cut:
+        out, z = whole_along(out, out.ndim - 2), whole_along(z, z.ndim - 2)
+        totals = None if totals is None else whole_along(totals, totals.ndim - 1)
     wide = at_least_fp32(out.dtype)
     activate = GATE_ACTIVATIONS[norm.activation]
     gate = z.astype(wide)
     rows = gated_rows(norm, out.astype(wide), gate, activate=activate)
-    groups = heads // norm.heads
     if totals is None:
-        inverse = rms_statistics(rows.reshape(*lead, groups, norm.heads * width), norm.epsilon)[1]
+        # The heads split into their groups, then a group's values joined: two reshapes, each of which an
+        # Explicit mesh places from its operand, where one splitting and joining at once it refuses.
+        grouped = rows.reshape(*lead, groups, norm.heads, width).reshape(*lead, groups, norm.heads * width)
+        inverse = rms_statistics(grouped, norm.epsilon)[1]
     else:
         total = jnp.sum(totals.astype(wide).reshape(*lead, groups, norm.heads), axis=-1)
         inverse = rms_of_total(total, norm.heads * width, norm.epsilon)[1]
     inverse = jnp.repeat(inverse.reshape(*lead, groups), norm.heads, axis=-1)[..., None]
     weight = jnp.broadcast_to(weight, (heads, width))
-    return gated_norm_rows(norm, rows, inverse, gate, weight, dtype, activate=activate)
+    normed = gated_norm_rows(norm, rows, inverse, gate, weight, dtype, activate=activate)
+    return placed_like(normed, like) if cut else normed
 

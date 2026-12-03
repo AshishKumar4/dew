@@ -366,6 +366,85 @@ def test_a_masked_rows_readout_reaches_no_grouped_norms_weight_gradient():
     assert np.all(np.isfinite(gradient)) and not np.any(gradient), gradient
 
 
+def _grouped_layer(dtype):
+    """A Mamba-2 mixer of four 64-wide heads in two norm groups, two heads each (`Mamba2._in_scan`)."""
+    from dew.nn.mixers.mamba2 import Mamba2
+
+    return Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=16, n_groups=2, conv_kernel=4,
+                  norm_groups=2, dtype=dtype)
+
+
+@pytest.mark.mesh
+def test_a_grouped_norms_layer_trains_with_its_rows_split_over_an_explicit_axis():
+    """The mixer of two-head norm groups, its rows split over an Explicit data axis of two: its output and
+    the gradients of its weights and hidden states on par (check 1) with the same mixer on one device, the
+    float64 mixer the truth (train 1631's re-review of 7873a5d2e3e: the group's reshape split the heads and
+    joined their values at once, which an Explicit mesh refuses where it splits the rows)."""
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+
+    def draw(seed):
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 1631]))
+        hidden, cotangent = (jnp.asarray(rng.standard_normal((2, 32, 32)), jnp.float32) for _ in range(2))
+        return _grouped_layer(jnp.float32).init(jax.random.key(seed), hidden), hidden, cotangent
+
+    def run(dtype):
+        return with_gradients(lambda variables, hidden: _grouped_layer(dtype).apply(
+            variables, hidden.astype(dtype)).astype(hidden.dtype))
+
+    split = jax.jit(run(jnp.float32))
+
+    def on_mesh(variables, hidden, cotangent):
+        with jax.set_mesh(mesh):
+            return jax.device_get(split(variables, jax.device_put(hidden, rows),
+                                        jax.device_put(cotangent, rows)))
+
+    assert_as_exact(on_mesh, jax.jit(run(jnp.float32)), draw,
+                    "a grouped norm's mixer, its rows split over an Explicit axis", seeds=16,
+                    truth_fn=jax.jit(run(jnp.float64)))
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("split", ["rows", "heads"])
+def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_the_unsplit_norm(split):
+    """The grouped norm (`norms.output_normed` of `OutputNorm.heads` two) of fp32 values an Explicit axis of
+    two splits, by their rows (two groups) or by their heads (one group, which the split cuts): bit for bit
+    the norm of the values unsplit, placed as they were. Integers, every sum of squares exact (train 1631's
+    re-review of 7873a5d2e3e: the group's reshape refused either split)."""
+    from dew.nn import norms
+
+    heads = 4 if split == "rows" else 2
+    rng = np.random.default_rng(15329)
+    out, gate = (jnp.asarray(rng.integers(-3, 4, size=(2, 8, heads, 64)), jnp.float32) for _ in range(2))
+    weight = jnp.asarray(rng.integers(1, 4, size=(heads, 64)), jnp.float32)
+    norm = norms.OutputNorm(1e-5, 'silu', gate_first=True, heads=2)
+    mesh = jax.make_mesh((2,), ("x",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    spec = jax.sharding.PartitionSpec("x") if split == "rows" else jax.sharding.PartitionSpec(None, None, "x")
+
+    def normed(out, gate):
+        return norms.output_normed(norm, out, gate, weight, jnp.float32, jnp.float32)
+
+    with jax.set_mesh(mesh):
+        placed = jax.sharding.NamedSharding(mesh, spec)
+        found = jax.jit(normed)(jax.device_put(out, placed), jax.device_put(gate, placed))
+        assert jax.typeof(found).sharding.spec == jax.typeof(jax.device_put(out, placed)).sharding.spec
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(jax.jit(normed)(out, gate)))
+
+
+def test_a_grouped_norms_weight_is_made_where_an_apply_makes_parameters():
+    """The mixer of two-head norm groups applied with every parameter but its norm's weight, making
+    parameters (`mutable`, a parameter key): the weight made as an initialization makes it, ones over its
+    heads' values (train 1631's re-review of 7873a5d2e3e: the scan's norm looked the weight up unmade)."""
+    layer = _grouped_layer(jnp.float32)
+    hidden = jnp.asarray(np.random.default_rng(3).standard_normal((1, 32, 32)), jnp.float32)
+    params = {name: leaf for name, leaf in layer.init(jax.random.key(0), hidden)["params"].items()
+              if name != "norm"}
+    _, made = layer.apply({"params": params}, hidden, rngs={"params": jax.random.key(1)}, mutable=["params"])
+    np.testing.assert_array_equal(made["params"]["norm"]["weight"], np.ones(4 * 64, np.float32))
+
+
 @attending("reference")
 def test_the_layer_in_bfloat16_matches_the_reference_in_bfloat16(seeded_reference):
     """Compute in bfloat16 with fp32 parameters, against the reference run in bfloat16 end to end; the scan
