@@ -1264,7 +1264,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     # first step's.
     from flax import linen as nn
 
-    from dew.batch import PHASE
+    from dew.training.phase_passes import phase_of
 
     with nn.logical_axis_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition()
@@ -1272,7 +1272,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
     else:
-        start, key = batch[PHASE].index if PHASE in batch else 0, phase_key(trainer, partition, batch)[0]
+        start, key = phase_of(batch), phase_key(trainer, partition, batch)[0]
         phased = ((phase, delivered)
                   for phase, _, delivered in later_phases(trainer, loader, partition, start, key))
     # Each later phase's batch read as its step is compiled, none held past it.
@@ -1520,12 +1520,14 @@ class LaterPlans:
         differ in neither pass count nor device steps. A read of one batch whose records mark their own
         phase (`dew.batch.PHASE`) states none of its loader's: its phases are those its pass counts or device
         steps name (`PhasePasses`)."""
-        from dew.batch import PHASE
         from dew.distributed.batches import batch_signature, split_fields
+        from dew.training.phase_passes import phase_of
 
         passes = trainer.phase_passes
         phases = max(phases, len(passes.counts), len(passes.devices))
-        first = int(batch[PHASE].index)
+        # A loader that marks no phase reads its one phase's batches (row 15192: read off the batch as marked,
+        # a one-phase fit over such a loader raised after its first step).
+        first = phase_of(batch)
         if (not trainer.phase_passes.phased or first + 1 >= phases or jax.process_count() > 1
                 or trainer.host_master or trainer.rollout is not None or trainer.tune_kernels or pgle_runs()
                 or state.inner is not None):
