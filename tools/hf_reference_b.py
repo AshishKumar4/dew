@@ -106,7 +106,7 @@ What lands in tests/fixtures/gemma3n, for tests/test_gemma3n.py:
   `Gemma3nTextMLP` at sparsity 0.95, each on random weights with its
   inputs and outputs.
 
-What lands in tests/fixtures/gemma4, for tests/test_gemma4_moe.py:
+What lands in tests/fixtures/gemma4:
 
 - moe.npz: one `Gemma4TextDecoderLayer` feed-forward half on random
   weights: the residual it reads, the dense MLP's output, the router's

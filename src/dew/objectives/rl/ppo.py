@@ -475,11 +475,15 @@ class PPORollout:
         return {OLD_VALUES_KEY: values.astype(np.float32), ADVANTAGES_KEY: placed_advantages.reshape(shape),
                 RETURNS_KEY: placed_returns.reshape(shape)}
 
-    def __call__(
-        self, state: TrainState, batch: Mapping[str, object], key: jax.Array, *, objective: PPOObjective
-    ) -> dict[str, np.ndarray]:
+    def __call__[LossT, EffectsT](self, state: TrainState, batch: Batch, key: jax.Array, *,
+                                  objective: Objective[LossT, EffectsT]) -> Batch:
         """Collect one cohort of episodes for a step of `objective`, the one the step trains (its phase's,
-        `dew.training.phase_passes`), and return its packed rows with its critic's targets."""
+        `dew.training.phase_passes`), and return its packed rows with its critic's targets. The rows' values
+        come from the objective's critic (`PPOObjective.values`), so a step training an objective of another
+        kind is refused (`dew.training.rollout.Rollout`)."""
+        if not isinstance(objective, PPOObjective):
+            raise TypeError(f"PPORollout samples for a PPOObjective's step, not a "
+                            f"{type(objective).__name__}'s: its rows' values are that objective's critic's")
         projected = self.rollout(state, batch, key, objective=objective)
         episodes = len(task_ids(batch)) * self.groups
         count = sum(from_every_process(min(2, int(np.count_nonzero(projected[RESPONSE_MASK_KEY])))))

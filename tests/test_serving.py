@@ -715,8 +715,7 @@ def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged):
     """A server whose keys and values live in host memory (`KVCache.offloaded`, Hugging Face's offloaded
     cache), each layer's brought to the device for its step and written back after it, serves every
     request what the same server over a resident cache serves, its pool held in pinned host memory: the
-    same program over the same values, moved and not recomputed, so the draws are the same bits; a prefix
-    cache's host tier beside it is `test_a_host_tier_keeps_prefix_pages_the_pool_reclaims`'s."""
+    same program over the same values, moved and not recomputed, so the draws are the same bits."""
     bound = task()
     resident, offloaded = (Server.from_task(bound, slots=4, capacity=128, admission=2, cache=(
         PagedKV(layout=KVCache(page_size=16, offloaded=held)) if paged else DenseKV(KVCache(offloaded=held))))

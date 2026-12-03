@@ -5,7 +5,7 @@
 
 (~/.cache/dew/reference-venvs/qwen-image carries a diffusers whose pipelines
 import.) Each records a SHA-256 of every tensor `from_single_file` converts,
-per component, which tests/test_single_file.py compares Dew's conversion to.
+per component.
 
 `sd` and `sdxl` make the offline fixtures in tests/fixtures/single_file/<kind>/.
 Each builds a random tiny pipeline at the block and layer counts diffusers'
