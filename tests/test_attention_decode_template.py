@@ -1577,7 +1577,8 @@ def _query_gated(o, q_p):
     return o * jax.nn.sigmoid(q_p[:, :1])
 
 
-FUSED_OUTPUT_HOOKS = [*((kind, "split") for kind in ("stateless", "head", "query", "output")), ("output", "single")]
+FUSED_OUTPUT_HOOKS = [*((kind, "split") for kind in ("stateless", "head", "query", "output")),
+                      ("output", "single")]
 
 
 @INTERPRETS
