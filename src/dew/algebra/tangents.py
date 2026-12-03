@@ -20,7 +20,7 @@ from jax.extend import core as jcore
 from dew.algebra import _generated
 
 
-def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> tuple[core.ClosedJaxpr, int]:
+def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> tuple[core.Jaxpr, int]:
     """`spec`'s tangent at `primals`' types as one program over `(*primals, *directions, *values)`, and the
     count of its tangents: JAX's derivative of the meaning (`jax.jvp`), each of the meaning's outputs' values
     an operand of its own (`values`, the forward's), read wherever the derivative reads that output, so a
@@ -253,15 +253,15 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     values, structure = jax.tree.flatten(value)
     forms = _forms(name)
 
-    def form(*operands):
-        if _generated.found(forms, operands, policy(), TARGET) is None:
-            work = tuple(operand.astype(jnp.promote_types(operand.dtype, jnp.float32))
-                         for operand in operands)
-            found = _generated.call(forms, work, policy(), TARGET)
-            found = (found,) if forms.single else tuple(found)
-            return tuple(leaf.astype(of.dtype) for leaf, of in zip(found, values, strict=True))
+    def run(operands) -> tuple:
         found = _generated.call(forms, operands, policy(), TARGET)
         return (found,) if forms.single else tuple(found)
+
+    def form(*operands) -> tuple:
+        if _generated.found(forms, operands, policy(), TARGET) is not None:
+            return run(operands)
+        work = tuple(operand.astype(jnp.promote_types(operand.dtype, jnp.float32)) for operand in operands)
+        return tuple(leaf.astype(of.dtype) for leaf, of in zip(run(work), values, strict=True))
 
     if layout == "elementwise":
         shape = jnp.broadcast_shapes(*(jnp.shape(operand) for operand in (*primals, *values)))

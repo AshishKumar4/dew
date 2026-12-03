@@ -603,17 +603,18 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
 
             # Anywhere else the site is differentiated while its form is chosen, the meaning's own
             # derivative, the form as written, stands in for it.
+            def chose(held: Callable, policy=policy, gate=gate, own=own) -> error.Choice:
+                return error.choose(whole, operands, accurate=policy == "accurate",
+                                    saturation=algebra.SATURATION, admits=gate,
+                                    in_range=functools.partial(own, held=held), equal=equal)
+
             with _generating(policy, target), _provisional(name, single, {**made, key: function}):
-                tiers = (strict, excused) if form.excused else (strict,)
-                for tier, held in enumerate(tiers):
-                    try:
-                        choice = error.choose(whole, operands, accurate=policy == "accurate",
-                                              saturation=algebra.SATURATION, admits=gate,
-                                              in_range=functools.partial(own, held=held), equal=equal)
-                        break
-                    except error.OutOfRange:
-                        if tier == len(tiers) - 1:
-                            raise
+                try:
+                    choice = chose(strict)
+                except error.OutOfRange:
+                    if not form.excused:
+                        raise
+                    choice = chose(excused)
                 candidate = choice.chosen
                 chosen = tangents.sliced(candidate.form or candidate.function, count)
                 closed = jax.make_jaxpr(chosen)(*operands)
@@ -621,13 +622,10 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
                 closed = closed.replace(jaxpr=programs.with_equations(
                     closed.jaxpr, programs.live(closed.jaxpr.eqns, closed.jaxpr.outvars)))
             made[key] = tangents.sliced(candidate.function, count)
-            # A body of bindings (`printed.formed`), whose spans the module's other forms share factor into
-            # helpers (`_component_sharing`); a compensated form's printed text, checked as it prints.
-            if candidate.compensated:
-                text, _ = printed.source(closed, "form", compensated=True, borrow_shapes=True)
-            else:
-                text, _ = printed.formed(closed, borrow_shapes=True)
-                printed.held(printed.loaded(text.render("form"), "form"), closed)
+            # A body of bindings (`printed.formed`), a compensated one's sums kept as pairs, whose spans the
+            # module's other forms share factor into helpers (`_component_sharing`).
+            text, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True)
+            printed.held(printed.loaded(text.render("form"), "form"), closed)
             found.append(_Chosen(name, policy, target, case, operands, text,
                                  len(closed.jaxpr.outvars) == 1, shaped=False))
     return found
@@ -771,7 +769,11 @@ def _bootstrap(module: str, chosen: Sequence[_Chosen], declared: Sequence[str]) 
     names = [qualified for qualified in declared if qualified.rsplit(".", 1)[1] in made]
     _, text = _written(module, chosen, names, emitted[module], factored)
     loaded = printed.loaded_module(text, f"{module}_derived")
-    tables = {name: loaded[_generated.table_name(name)] for name in made}
+    tables: dict[str, _generated.Forms] = {}
+    for name in made:
+        if not isinstance(table := loaded[_generated.table_name(name)], _generated.Forms):
+            raise TypeError(f"{module}'s generated {name} holds no table of forms")
+        tables[name] = table
     tangents.stand_in(tables)
 
 
