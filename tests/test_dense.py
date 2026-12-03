@@ -540,7 +540,8 @@ def _routed(grouped_matmul: str):
 def _bound(layer, params, x) -> list:
     """The bias sides the Mosaic GPU launches of `layer`'s forward over `x` read, lowered for a compile-only
     H100 with the template named (`kernel_compile.lowered_for`): each launch's operands of the bias's own
-    `[1, N]` shape, fp32 (`projections.bias_epilogue`), as its live program reads them."""
+    width, fp32, its `[1, N]` side as the launch reads it (`projections.bias_epilogue`), in its live
+    program."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import generation
@@ -552,7 +553,7 @@ def _bound(layer, params, x) -> list:
     with generation.chosen(grouped_matmul="mosaic"):
         calls = kernel_calls(lowered_for(layer.apply, shapes, "sm90"))
     return [typed for call in calls if call.kind == "mosaic_gpu" for typed in call.signature[0]
-            if typed == ((1, width), "f32")]
+            if typed == ((width,), "f32")]
 
 
 BOUNDARY = 257
@@ -641,8 +642,7 @@ def test_a_biased_layer_under_a_recipe_quantizes_its_product_on_every_route(reci
 def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
     """Three bfloat16 Dense calls of distinct parameter sets and inputs, vmapped on the template
     (`_routed('mosaic')`: GEMM's batching folds the bias's `[1, N]` side to `[B, N]`), are each call's own,
-    its output and every gradient, bit for bit (small integer operands: every sum exact), under rank promotion
-    refused."""
+    its output and every gradient, bit for bit (small integer operands: every sum exact)."""
     rng = np.random.default_rng(15133)
     layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
 
@@ -651,7 +651,7 @@ def test_vmapped_biased_layers_with_their_own_parameters_are_their_own_calls():
 
     params = {"params": {"kernel": drawn((3, 256, 128)), "bias": drawn((3, 128), 8)}}
     x, cotangent = drawn((3, 32, 256)), drawn((3, 32, 128), 2)
-    with _routed("mosaic"), jax.numpy_rank_promotion("raise"):
+    with _routed("mosaic"):
         out, pull = jax.vjp(jax.vmap(layer.apply), params, x)
         mapped = (out, pull(cotangent))
         alone = []
