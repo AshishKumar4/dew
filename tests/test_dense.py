@@ -739,35 +739,26 @@ def test_nested_vmaps_over_a_bias_bank_alone_are_each_biased_call():
                 np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(want, np.float32))
 
 
-def test_a_biased_layer_whose_bias_alone_a_mesh_splits_launches_without_it():
-    """A bfloat16 Dense whose rows and kernel are whole on two compile-only H100s and whose bias alone an
-    axis splits, lowered with the template named (`kernel_compile.lowered_for`): its launch takes no split
-    side (`launched_whole`), so the live program's launches read no bias operand, the bias added after them,
-    where the epilogue's hook was admitted and its launch refused; on one device its launch reads it."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
+def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
+    """On two compile-only H100s with the template named, a bfloat16 Dense's product whose rows and kernel
+    are whole: its bias whole on both devices joins the launch's epilogue (`projections.bias_hook`), and the
+    same bias split along an axis takes none (`launched_whole`: a launch refuses a split side), so the
+    product runs its bare launch and adds the bias after it."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels import generation, projections
 
-    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    gpus = generation.compile_only_gpus("sm90", 2, 80 * 2 ** 30)
+    mesh = Mesh(np.asarray(gpus), ("data",))
 
-    def call(kernel, bias, x):
-        return layer.apply({"params": {"kernel": kernel, "bias": bias}}, x)
+    def placed(shape, spec):
+        return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
 
-    shapes = (jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((128,), jnp.bfloat16),
-              jax.ShapeDtypeStruct((16, 256), jnp.bfloat16))
-    split = Expected(axes=(("data", 2),), specs=(None, PartitionSpec("data"), None), launches=frozenset())
-
-    def biases(expected):
-        with generation.chosen(grouped_matmul="mosaic"):
-            calls = kernel_calls(lowered_for(call, shapes, "sm90", expected))
-        assert any(each.kind == "mosaic_gpu" for each in calls), calls
-        return [typed for each in calls if each.kind == "mosaic_gpu" for typed in each.signature[0]
-                if typed[1] == "f32" and typed[0][-1:] in ((128,), (64,))]
-
-    assert not biases(split)
-    assert biases(None)
+    rows, kernel = placed((16, 256), PartitionSpec()), placed((256, 128), PartitionSpec())
+    whole, split = placed((128,), PartitionSpec()), placed((128,), PartitionSpec("data"))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        assert projections.bias_hook(rows, kernel, whole, jnp.bfloat16, None) is not None
+        assert projections.bias_hook(rows, kernel, split, jnp.bfloat16, None) is None
 
 
 def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutlass_launch(monkeypatch):
